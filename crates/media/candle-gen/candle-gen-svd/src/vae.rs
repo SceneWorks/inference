@@ -43,6 +43,10 @@ const SVD_VAE_FRAME_BYTES_PER_OUT_PX: f64 = 18_000.0;
 const SVD_VAE_SPATIAL_PX: [i32; 7] = [768, 640, 512, 448, 384, 320, 256];
 const SVD_VAE_SPATIAL_OVERLAP_PX: i32 = 128;
 const SVD_VAE_TEMPORAL_FR: [(i32, i32); 0] = [];
+/// Published Rung-2 spatial tile edges (output pixels) for SVD's temporal VAE.
+pub const DECODE_TILE_EDGES: &[u32] = &[768, 640, 512, 448, 384, 320, 256];
+/// Published Rung-2 spatial tile overlap (output pixels) paired with [`DECODE_TILE_EDGES`].
+pub const DECODE_OVERLAP: u32 = 128;
 
 fn estimated_svd_decode_peak_gib(
     out_f: i64,
@@ -682,6 +686,19 @@ impl SvdVae {
         cancel: &CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<Tensor> {
+        self.decode_budgeted_with_spatial_cap(z, num_frames, None, cancel, on_progress)
+    }
+
+    /// Like [`Self::decode_budgeted_with_progress`], additionally enforcing an explicit Rung-2
+    /// spatial tile cap `(tile_edge_px, overlap_px)` from `GenerationMemory` when supplied.
+    pub fn decode_budgeted_with_spatial_cap(
+        &self,
+        z: &Tensor,
+        num_frames: usize,
+        spatial_cap: Option<(u32, u32)>,
+        cancel: &CancelFlag,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> CResult<Tensor> {
         let (f, c, h, w) = z.dims4()?;
         if f != num_frames {
             return Err(candle_gen::CandleError::Msg(format!(
@@ -692,11 +709,14 @@ impl SvdVae {
             .reshape((1, f, c, h, w))?
             .permute((0, 2, 1, 3, 4))?
             .contiguous()?;
-        let cfg = auto_tiling_budgeted_svd(
-            (h * Self::VAE_TILING.spatial_scale as usize) as i32,
-            (w * Self::VAE_TILING.spatial_scale as usize) as i32,
-            f as i32,
-        )?;
+        let cfg = match spatial_cap {
+            Some((edge, overlap)) => Some(TilingConfig::spatial_only(edge as i32, overlap as i32)),
+            None => auto_tiling_budgeted_svd(
+                (h * Self::VAE_TILING.spatial_scale as usize) as i32,
+                (w * Self::VAE_TILING.spatial_scale as usize) as i32,
+                f as i32,
+            )?,
+        };
 
         candle_gen::execution::policy(
             "svd_decode_chunk",
@@ -995,5 +1015,256 @@ mod budget_tests {
             max_diff < 1e-2,
             "tile offsets/order/overlap must preserve spatially varying content; max diff {max_diff}"
         );
+    }
+
+    /// Tiny synthetic SVD resident-vs-optimized parity proof (`SW-7441` AC2):
+    /// compares resident untiled SVD encode+decode against staged (encode → explicit drop +
+    /// `CandleExecPolicy::synchronize` → reload decoder) and spatially tiled decode
+    /// (`decode_budgeted_with_spatial_cap`).
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_staged_and_tiled_decode_parity() {
+        use candle_gen::candle_core::{DType, Device};
+        use std::collections::HashMap;
+
+        let dev = Device::Cpu;
+        let cfg = VaeConfig {
+            in_channels: 3,
+            out_channels: 3,
+            latent_channels: 4,
+            block_out_channels: vec![32, 32, 32, 32],
+            layers_per_block: 1,
+            scaling_factor: 0.18215,
+        };
+        let rnd = |shape: &[usize], seed: u64, scale: f32| -> Tensor {
+            let n: usize = shape.iter().product();
+            let data: Vec<f32> = (0..n)
+                .map(|i| {
+                    (((i as u64).wrapping_mul(2_654_435_761).wrapping_add(seed)) as f32 * 1e-6)
+                        .sin()
+                        * scale
+                })
+                .collect();
+            Tensor::from_vec(data, shape, &dev).unwrap()
+        };
+        let mut w: HashMap<String, Tensor> = HashMap::new();
+        let put_gn = |w: &mut HashMap<String, Tensor>, pfx: &str, c: usize| {
+            w.insert(
+                format!("{pfx}.weight"),
+                Tensor::ones(c, DType::F32, &dev).unwrap(),
+            );
+            w.insert(
+                format!("{pfx}.bias"),
+                Tensor::zeros(c, DType::F32, &dev).unwrap(),
+            );
+        };
+        let put_conv2 = |w: &mut HashMap<String, Tensor>,
+                         pfx: &str,
+                         out_c: usize,
+                         in_c: usize,
+                         k: usize,
+                         seed: u64| {
+            w.insert(
+                format!("{pfx}.weight"),
+                rnd(&[out_c, in_c, k, k], seed, 0.02),
+            );
+            w.insert(
+                format!("{pfx}.bias"),
+                Tensor::zeros(out_c, DType::F32, &dev).unwrap(),
+            );
+        };
+        let put_tconv = |w: &mut HashMap<String, Tensor>,
+                         pfx: &str,
+                         out_c: usize,
+                         in_c: usize,
+                         kd: usize,
+                         seed: u64| {
+            w.insert(
+                format!("{pfx}.weight"),
+                rnd(&[out_c, in_c, kd, 1, 1], seed, 0.02),
+            );
+            w.insert(
+                format!("{pfx}.bias"),
+                Tensor::zeros(out_c, DType::F32, &dev).unwrap(),
+            );
+        };
+        let put_lin = |w: &mut HashMap<String, Tensor>, pfx: &str, c: usize, seed: u64| {
+            w.insert(format!("{pfx}.weight"), rnd(&[c, c], seed, 0.02));
+            w.insert(
+                format!("{pfx}.bias"),
+                Tensor::zeros(c, DType::F32, &dev).unwrap(),
+            );
+        };
+        let put_spatial_res = |w: &mut HashMap<String, Tensor>, pfx: &str, c: usize, seed: u64| {
+            put_gn(w, &format!("{pfx}.norm1"), c);
+            put_conv2(w, &format!("{pfx}.conv1"), c, c, 3, seed);
+            put_gn(w, &format!("{pfx}.norm2"), c);
+            put_conv2(w, &format!("{pfx}.conv2"), c, c, 3, seed + 1);
+        };
+        let put_st_res = |w: &mut HashMap<String, Tensor>, pfx: &str, c: usize, seed: u64| {
+            put_spatial_res(w, &format!("{pfx}.spatial_res_block"), c, seed);
+            put_gn(w, &format!("{pfx}.temporal_res_block.norm1"), c);
+            put_tconv(
+                w,
+                &format!("{pfx}.temporal_res_block.conv1"),
+                c,
+                c,
+                3,
+                seed + 2,
+            );
+            put_gn(w, &format!("{pfx}.temporal_res_block.norm2"), c);
+            put_tconv(
+                w,
+                &format!("{pfx}.temporal_res_block.conv2"),
+                c,
+                c,
+                3,
+                seed + 3,
+            );
+            w.insert(
+                format!("{pfx}.time_mixer.mix_factor"),
+                Tensor::from_vec(vec![0.0f32], 1, &dev).unwrap(),
+            );
+        };
+        let put_attn = |w: &mut HashMap<String, Tensor>, pfx: &str, c: usize, seed: u64| {
+            put_gn(w, &format!("{pfx}.group_norm"), c);
+            put_lin(w, &format!("{pfx}.to_q"), c, seed);
+            put_lin(w, &format!("{pfx}.to_k"), c, seed + 1);
+            put_lin(w, &format!("{pfx}.to_v"), c, seed + 2);
+            put_lin(w, &format!("{pfx}.to_out.0"), c, seed + 3);
+        };
+
+        let c = 32usize;
+        let moments = 2 * cfg.latent_channels;
+        put_conv2(&mut w, "quant_conv", moments, moments, 1, 1);
+
+        // Encoder
+        put_conv2(&mut w, "encoder.conv_in", c, cfg.in_channels, 3, 10);
+        for i in 0..4 {
+            for j in 0..cfg.layers_per_block {
+                put_spatial_res(
+                    &mut w,
+                    &format!("encoder.down_blocks.{i}.resnets.{j}"),
+                    c,
+                    100 + (i * 10 + j) as u64,
+                );
+            }
+            if i < 3 {
+                put_conv2(
+                    &mut w,
+                    &format!("encoder.down_blocks.{i}.downsamplers.0.conv"),
+                    c,
+                    c,
+                    3,
+                    200 + i as u64,
+                );
+            }
+        }
+        put_spatial_res(&mut w, "encoder.mid_block.resnets.0", c, 300);
+        put_attn(&mut w, "encoder.mid_block.attentions.0", c, 310);
+        put_spatial_res(&mut w, "encoder.mid_block.resnets.1", c, 320);
+        put_gn(&mut w, "encoder.conv_norm_out", c);
+        put_conv2(&mut w, "encoder.conv_out", moments, c, 3, 330);
+
+        // TemporalDecoder
+        put_conv2(&mut w, "decoder.conv_in", c, cfg.latent_channels, 3, 400);
+        put_st_res(&mut w, "decoder.mid_block.resnets.0", c, 410);
+        put_attn(&mut w, "decoder.mid_block.attentions.0", c, 420);
+        put_st_res(&mut w, "decoder.mid_block.resnets.1", c, 430);
+        for i in 0..4 {
+            for j in 0..(cfg.layers_per_block + 1) {
+                put_st_res(
+                    &mut w,
+                    &format!("decoder.up_blocks.{i}.resnets.{j}"),
+                    c,
+                    500 + (i * 20 + j * 5) as u64,
+                );
+            }
+            if i < 3 {
+                put_conv2(
+                    &mut w,
+                    &format!("decoder.up_blocks.{i}.upsamplers.0.conv"),
+                    c,
+                    c,
+                    3,
+                    700 + i as u64,
+                );
+            }
+        }
+        put_gn(&mut w, "decoder.conv_norm_out", c);
+        put_conv2(&mut w, "decoder.conv_out", cfg.out_channels, c, 3, 750);
+        put_tconv(
+            &mut w,
+            "decoder.time_conv_out",
+            cfg.out_channels,
+            cfg.out_channels,
+            3,
+            760,
+        );
+
+        let image = rnd(&[1, 3, 48, 48], 900, 0.5);
+        let cancel = CancelFlag::new();
+
+        // Resident path: encode and untiled decode on one resident VAE instance.
+        let resident_vae =
+            SvdVae::new(&cfg, VarBuilder::from_tensors(w.clone(), DType::F32, &dev)).unwrap();
+        let lat_res = resident_vae.encode_mode(&image).unwrap();
+        let lat_2f = Tensor::cat(&[&lat_res, &lat_res], 0).unwrap();
+        let out_res = resident_vae.decode(&lat_2f, 2).unwrap();
+
+        // Optimized staged + spatially tiled path:
+        // Phase 1: encode conditioning -> explicitly drop encoder VAE + synchronize.
+        let lat_staged = {
+            let phase1_vae =
+                SvdVae::new(&cfg, VarBuilder::from_tensors(w.clone(), DType::F32, &dev)).unwrap();
+            let lat = phase1_vae.encode_mode(&image).unwrap();
+            drop(phase1_vae);
+            let exec = candle_gen::exec_policy::CandleExecPolicy::new(dev.clone());
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(&exec).unwrap();
+            Tensor::cat(&[&lat, &lat], 0).unwrap()
+        };
+        // Phase 2: reload decoder and verify both exact staged untiled decode AND spatially tiled
+        // decode (32px tile with 8px overlap over 48x48 output -> 2x2 tiles).
+        let phase2_vae = SvdVae::new(&cfg, VarBuilder::from_tensors(w, DType::F32, &dev)).unwrap();
+        let out_staged_untiled = phase2_vae.decode(&lat_staged, 2).unwrap();
+        let staged_diff = (&out_res - &out_staged_untiled)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert_eq!(
+            staged_diff, 0.0,
+            "staged untiled decode must be bit-identical"
+        );
+
+        let out_tiled = phase2_vae
+            .decode_budgeted_with_spatial_cap(&lat_staged, 2, Some((32, 8)), &cancel, &mut |_| {})
+            .unwrap();
+        assert_eq!(out_tiled.dims(), out_res.dims());
+        assert!(out_tiled
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .iter()
+            .all(|x| x.is_finite()));
+        let tiled_diff = (&out_res - &out_tiled)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            tiled_diff < 5e-2,
+            "SVD resident vs staged+tiled decode max_diff={tiled_diff:.3e}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED vae::budget_tests::resident_vs_optimized_staged_and_tiled_decode_parity");
     }
 }

@@ -78,6 +78,8 @@ struct SdxlHooks {
     /// The SDXL noise schedule (the same sigma table the inference Euler-Ancestral sampler uses);
     /// training reuses its [`EulerSampler::add_noise_with`] for the renormalized DDPM noising.
     sampler: EulerSampler,
+    /// Exact U-Net safetensors file for 1-block-window streamed training (`SW-7433`).
+    unet_file: Option<PathBuf>,
 }
 
 impl SdxlHooks {
@@ -208,6 +210,10 @@ impl SdxlFamilyHooks for SdxlHooks {
             steps,
         )
     }
+
+    fn unet_weight_file(&self) -> Option<&std::path::Path> {
+        self.unet_file.as_deref()
+    }
 }
 
 /// LoRA/LoKr trainer for Stable Diffusion XL, implementing the core [`Trainer`] surface: a frozen
@@ -306,6 +312,7 @@ fn load_weights(spec: &LoadSpec) -> Result<SdxlTrainer> {
         MODEL_ID,
         &["unet", "text_encoder", "text_encoder_2"],
     )?;
+    let unet_file = crate::loader::resolve_unet_weight_file(root, Dtype::Float32)?;
     Ok(SdxlTrainer {
         descriptor: trainer_descriptor(),
         vae: crate::loader::load_vae(root)?,
@@ -315,6 +322,7 @@ fn load_weights(spec: &LoadSpec) -> Result<SdxlTrainer> {
             te1: Some(crate::loader::load_text_encoder_1(root)?),
             te2: Some(crate::loader::load_text_encoder_2(root)?),
             sampler: EulerSampler::new(&DiffusionConfig::sdxl_base(), true)?,
+            unet_file: Some(unet_file),
         },
     })
 }
@@ -681,6 +689,7 @@ mod first_step_repro {
                 te1: Some(crate::loader::load_text_encoder_1(&root).unwrap()),
                 te2: Some(crate::loader::load_text_encoder_2(&root).unwrap()),
                 sampler: EulerSampler::new(&DiffusionConfig::sdxl_base(), true).unwrap(),
+                unet_file: None,
             },
         };
         let cfg = TrainingConfig {
@@ -1078,6 +1087,7 @@ mod depth_anchoring_tests {
             te1: None,
             te2: None,
             sampler: EulerSampler::new(&DiffusionConfig::sdxl_base(), true).unwrap(),
+            unet_file: None,
         }
     }
 
@@ -1909,5 +1919,285 @@ mod depth_anchoring_tests {
             .expect("must fail")
             .to_string();
         assert!(err.contains("TAESDXL"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod block_swap_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    use gen_core_train::block_residency::{
+        ResolvedBlockResidency, MODEL_OPTION_OPTIMIZED_COMPOSITION,
+    };
+    use mlx_gen::exec_policy::MlxExecPolicy;
+    use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+    use mlx_gen::gen_core::TrainerBlockResidency;
+    use mlx_gen::train::block_swap::LazyBlockWeights;
+    use mlx_gen::train::lora::{build_lora_targets, TrainAdapter};
+    use mlx_gen::TrainingConfig;
+
+    use crate::test_support::{
+        tiny_unet_config, tiny_unet_weights, TINY_CONTEXT_DIM, TINY_POOLED_DIM,
+    };
+    use family::{compute_step_loss_grads, compute_step_loss_grads_streamed, resolve_target_paths};
+
+    fn test_hooks() -> SdxlHooks {
+        let tmp = tempfile::tempdir().unwrap();
+        let vocab = tmp.path().join("vocab.json");
+        let merges = tmp.path().join("merges.txt");
+        std::fs::write(&vocab, r#"{"<|startoftext|>": 0, "<|endoftext|>": 1}"#).unwrap();
+        std::fs::write(&merges, "#version: 0.2\n").unwrap();
+        SdxlHooks {
+            tokenizer: ClipBpeTokenizer::from_files(&vocab, &merges).unwrap(),
+            te1: None,
+            te2: None,
+            sampler: EulerSampler::new(&DiffusionConfig::sdxl_base(), true).unwrap(),
+            unet_file: None,
+        }
+    }
+
+    fn save_weights_safetensors(w: &mlx_gen::weights::Weights, path: &std::path::Path) {
+        let map: HashMap<String, Array> = w
+            .keys()
+            .map(|k| (k.to_string(), w.get(k).unwrap().clone()))
+            .collect();
+        MlxExecPolicy::new().materialize_all(map.values()).unwrap();
+        Array::save_safetensors(map.iter(), None, path).unwrap();
+    }
+
+    /// AC2 (`SW-7433`): shared residency planner selects resident when budget covers the UNet and
+    /// 1-block-window streaming in optimized composition or tight budget, with peak-weight
+    /// accounting equal to `1 largest macro-block + trunk`.
+    #[test]
+    fn block_residency_planner_accounts_for_mlx_sdxl_1_block_plus_trunk() {
+        let w = tiny_unet_weights(7).unwrap();
+        let unet = UNet2DConditionModel::from_weights(&w, &tiny_unet_config()).unwrap();
+        let (trunk, blocks) = unet.residency_weight_bytes(Dtype::Float32);
+        assert_eq!(blocks.len(), unet.num_swappable_blocks());
+        assert!(trunk > 0);
+        assert!(blocks.iter().all(|&b| b > 0));
+        let max_block = blocks.iter().copied().max().unwrap();
+        let all_blocks: u64 = blocks.iter().copied().sum();
+        assert!(all_blocks > max_block);
+
+        let cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            ..Default::default()
+        };
+        let roomy_budget = trunk + all_blocks + 1024 * 1024;
+        let resident = unet
+            .block_residency_plan(&cfg, Dtype::Float32, 0, Some(roomy_budget))
+            .unwrap();
+        assert_eq!(resident.residency, ResolvedBlockResidency::Resident);
+        assert_eq!(resident.peak_device_weight_bytes, trunk + all_blocks);
+
+        // Tight budget between 1 block + trunk and all blocks + trunk selects 1-block streaming.
+        let tight_budget = trunk + max_block + 64;
+        assert!(tight_budget < trunk + all_blocks);
+        let auto_streamed = unet
+            .block_residency_plan(&cfg, Dtype::Float32, 0, Some(tight_budget))
+            .unwrap();
+        assert_eq!(
+            auto_streamed.residency,
+            ResolvedBlockResidency::Streamed1Block
+        );
+        assert_eq!(auto_streamed.peak_device_weight_bytes, trunk + max_block);
+
+        // Optimized composition forces 1-block streaming even when budget covers resident.
+        let mut opt_cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            ..Default::default()
+        };
+        opt_cfg.model_options.insert(
+            MODEL_OPTION_OPTIMIZED_COMPOSITION.into(),
+            serde_json::Value::Bool(true),
+        );
+        let opt_plan = unet
+            .block_residency_plan(&opt_cfg, Dtype::Float32, 0, Some(roomy_budget))
+            .unwrap();
+        assert_eq!(opt_plan.residency, ResolvedBlockResidency::Streamed1Block);
+        assert_eq!(opt_plan.peak_device_weight_bytes, trunk + max_block);
+
+        // Explicit Streamed1Block override matches peak = 1 block + trunk.
+        let explicit_cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            block_residency: TrainerBlockResidency::Streamed1Block,
+            ..Default::default()
+        };
+        let explicit_plan = unet
+            .block_residency_plan(&explicit_cfg, Dtype::Float32, 0, Some(roomy_budget))
+            .unwrap();
+        assert_eq!(
+            explicit_plan.residency,
+            ResolvedBlockResidency::Streamed1Block
+        );
+        assert_eq!(explicit_plan.peak_device_weight_bytes, trunk + max_block);
+    }
+
+    /// AC1 (`SW-7433`): 1-block-window streamed training on a tiny synthetic SDXL UNet (with all
+    /// resident macro-blocks released and re-materialized 1-at-a-time from safetensors) matches
+    /// resident block-checkpointed training loss and every down/mid/up adapter gradient.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_matches_resident_checkpointed_grads() {
+        let _guard = crate::test_device::cpu_only();
+        let cfg_unet = tiny_unet_config();
+        let w = tiny_unet_weights(11).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let st_path = tmp.path().join("sdxl_tiny_unet.safetensors");
+        save_weights_safetensors(&w, &st_path);
+
+        let mut resident = UNet2DConditionModel::from_weights(&w, &cfg_unet).unwrap();
+        let mut streamed = UNet2DConditionModel::from_weights(&w, &cfg_unet).unwrap();
+
+        let cfg = TrainingConfig {
+            rank: 4,
+            alpha: 4.0,
+            seed: 19,
+            gradient_checkpointing: true,
+            ..Default::default()
+        };
+        let target_paths = resolve_target_paths(&resident, &cfg);
+        assert!(target_paths.iter().any(|p| p.starts_with("down_blocks.")));
+        assert!(target_paths.iter().any(|p| p.starts_with("mid_block.")));
+        assert!(target_paths.iter().any(|p| p.starts_with("up_blocks.")));
+
+        let (targets, mut params) =
+            build_lora_targets(&mut resident, &target_paths, cfg.rank as i32, cfg.seed).unwrap();
+        // Give lora_b small non-zero values so gradients flow through both A and B on step 1.
+        for (idx, (k, v)) in params.iter_mut().enumerate() {
+            if k.ends_with(".lora_b") {
+                let key = random::key(10_000 + idx as u64).unwrap();
+                *v = mlx_rs::ops::multiply(
+                    random::normal::<f32>(v.shape(), None, None, Some(&key)).unwrap(),
+                    Array::from_f32(0.05),
+                )
+                .unwrap();
+            }
+        }
+        MlxExecPolicy::new()
+            .materialize_all(params.values())
+            .unwrap();
+        let adapter = TrainAdapter::Lora { targets };
+
+        let lazy_src = LazyBlockWeights::from_file(st_path);
+        let released = streamed.release_resident_blocks();
+        assert_eq!(released, streamed.num_swappable_blocks());
+        assert!(!streamed.has_resident_blocks());
+
+        let x0 = random::normal::<f32>(&[1, 4, 4, 4], None, None, Some(&random::key(1).unwrap()))
+            .unwrap();
+        let noise =
+            random::normal::<f32>(&[1, 4, 4, 4], None, None, Some(&random::key(2).unwrap()))
+                .unwrap();
+        let cond = random::normal::<f32>(
+            &[1, 4, TINY_CONTEXT_DIM],
+            None,
+            None,
+            Some(&random::key(3).unwrap()),
+        )
+        .unwrap();
+        let pooled = random::normal::<f32>(
+            &[1, TINY_POOLED_DIM],
+            None,
+            None,
+            Some(&random::key(4).unwrap()),
+        )
+        .unwrap();
+        let time_ids = text_time_ids(1);
+        MlxExecPolicy::new()
+            .materialize_all([&x0, &noise, &cond, &pooled, &time_ids])
+            .unwrap();
+
+        let h = test_hooks();
+        let t = TrainTimestep::Sigma(250.0);
+
+        let (res_losses, res_grads) = compute_step_loss_grads(
+            &h,
+            &mut resident,
+            &params,
+            &adapter,
+            cfg.alpha,
+            cfg.rank as f32,
+            &x0,
+            &cond,
+            &pooled,
+            &time_ids,
+            t,
+            &noise,
+            false,
+            None,
+            Dtype::Float32,
+            Some(target_paths.clone()),
+            None,
+        )
+        .unwrap();
+        MlxExecPolicy::new()
+            .materialize_all(res_grads.values())
+            .unwrap();
+
+        let (str_losses, str_grads, diag) = compute_step_loss_grads_streamed(
+            &h,
+            &streamed,
+            Some(&lazy_src),
+            &params,
+            &adapter,
+            cfg.alpha,
+            cfg.rank as f32,
+            &x0,
+            &cond,
+            &pooled,
+            &time_ids,
+            t,
+            &noise,
+            false,
+            None,
+            Dtype::Float32,
+            None,
+            true,
+        )
+        .unwrap();
+        MlxExecPolicy::new()
+            .materialize_all(str_grads.values())
+            .unwrap();
+
+        assert_eq!(diag.peak_live_blocks, 1);
+        assert_eq!(diag.forward_stages, streamed.num_swappable_blocks());
+        assert_eq!(diag.backward_stages, streamed.num_swappable_blocks());
+        assert!(
+            (res_losses.total - str_losses.total).abs() <= 1e-5 * res_losses.total.abs().max(1.0),
+            "loss mismatch: resident={} streamed={}",
+            res_losses.total,
+            str_losses.total
+        );
+        assert_eq!(res_grads.len(), str_grads.len());
+        let mut nonzero_checked = 0usize;
+        for (k, rv) in &res_grads {
+            let sv = str_grads
+                .get(k)
+                .unwrap_or_else(|| panic!("missing streamed grad for {k}"));
+            let max_diff = rv
+                .subtract(sv)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max(None)
+                .unwrap()
+                .item::<f32>();
+            let max_ref = rv.abs().unwrap().max(None).unwrap().item::<f32>();
+            if max_ref > 1e-6 {
+                nonzero_checked += 1;
+            }
+            assert!(
+                max_diff <= 1e-4 * max_ref.max(1.0),
+                "grad mismatch for {k}: max_diff={max_diff} max_ref={max_ref}"
+            );
+        }
+        assert!(nonzero_checked > 0, "expected non-zero gradients");
+        crate::test_device::record_model_inference_device();
+        println!(
+            "MODEL_INFERENCE_BODY_COMPLETED training::block_swap_tests::streamed_1_block_matches_resident_checkpointed_grads"
+        );
     }
 }

@@ -4,6 +4,9 @@ inputs:
   dev-host:
     description: Own this Windows job's temporary files under DEV_HOST_ROOT and remove them after uploads
     default: 'false'
+  build-slot:
+    description: Export the allocated reusable build slot as DEV_HOST_BUILD_SLOT
+    default: 'false'
   moss:
     description: Sweep completed private MOSS run caches on this listener
     default: 'false'

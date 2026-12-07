@@ -225,6 +225,7 @@ impl Flux2PromptEncoder {
             yarn: None,
             mrope_section: None,
             gemma4: None,
+            stored_overrides: Default::default(),
         };
         let weights = LlmWeights::from_map_with_native(tensors, native, vb.device().clone());
         let lm = CausalLm::from_weights_on_device_with_options(

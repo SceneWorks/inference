@@ -278,3 +278,268 @@ fn shared_adamw_matches_torch_on_identical_source_gradients() {
         }
     }
 }
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows() {
+    use gen_core_flux3::training::options::Workflow;
+
+    let device = Device::Cpu;
+    let mut config = tiny_config();
+    config.dit.flow_map = false;
+    let golden = fixture("flux3_training_golden.safetensors");
+    let build_graph = || {
+        let weights = safetensors::load(tiny_package().join("model.safetensors"), &device)
+            .unwrap()
+            .into_iter()
+            .filter(|(k, _)| !k.starts_with("ref_time_in."))
+            .collect();
+        let vb = VarBuilder::from_tensors(weights, DType::F32, &device);
+        let dit = Flux3Dit::from_var_builder(&vb, &config.dit, DType::F32, &device).unwrap();
+        let initial = lora_targets(&config.dit, &[])
+            .unwrap()
+            .into_iter()
+            .map(|t| {
+                let a = golden
+                    .require(&format!("initial/{}.lora_A.weight", t.native))
+                    .clone();
+                (t.native, a)
+            })
+            .collect::<BTreeMap<_, _>>();
+        TrainingGraph::new(dit, 3, 1.5, &[], initial).unwrap()
+    };
+
+    let (clean, noise) = (golden.require("clean"), golden.require("noise"));
+    let target = noise.sub(clean).unwrap();
+    let text_ids = ids_of(golden.require("text_ids"));
+    let image_ids = ids_of(golden.require("image_ids"));
+    let reference_ids = ids_of(golden.require("reference_ids"));
+
+    for workflow in [Workflow::PairedEdit, Workflow::Captioned] {
+        let mono = build_graph();
+        let ckpt = build_graph();
+        let mut opt_mono =
+            TrainOptimizer::from_config("adamw", mono.vars(), 0.0003, 0.0001).unwrap();
+        let mut opt_ckpt =
+            TrainOptimizer::from_config("adamw", ckpt.vars(), 0.0003, 0.0001).unwrap();
+
+        for step in 0..2 {
+            let sigma = host_f32(golden.require(&format!("step{step}/sigma")))[0];
+            let image = ((clean * (1.0 - sigma) as f64).unwrap() + (noise * sigma as f64).unwrap())
+                .unwrap();
+            let image_cond = (workflow == Workflow::PairedEdit)
+                .then(|| (golden.require("reference"), reference_ids.as_slice()));
+            let samples = [SampleTokens {
+                text: golden.require("text"),
+                text_ids: &text_ids,
+                image: &image,
+                image_ids: &image_ids,
+                image_cond,
+                timestep: sigma,
+                target_timestep: None,
+            }];
+
+            let (loss_mono, grads_mono) = mono
+                .loss_and_grads_with_checkpointing(&samples, &target, 1.0, false)
+                .unwrap();
+            let (loss_ckpt, grads_ckpt) = ckpt
+                .loss_and_grads_with_checkpointing(&samples, &target, 1.0, true)
+                .unwrap();
+            assert!(
+                (loss_ckpt - loss_mono).abs() <= 1e-6,
+                "{workflow:?} step {step}: loss mismatch ckpt={loss_ckpt} vs mono={loss_mono}"
+            );
+
+            for (mf, cf) in mono.factors.iter().zip(&ckpt.factors) {
+                assert_eq!(mf.target.native, cf.target.native);
+                for (suffix, mv, cv) in [
+                    ("lora_A.weight", &mf.down, &cf.down),
+                    ("lora_B.weight", &mf.up, &cf.up),
+                ] {
+                    let name = format!("{}.{}", mf.target.native, suffix);
+                    let gm = grads_mono.get(mv.as_tensor());
+                    let gc = grads_ckpt.get(cv.as_tensor());
+                    if !workflow.trains(&name) {
+                        assert!(
+                            gm.is_none() && gc.is_none(),
+                            "{workflow:?} step {step}: unreached factor {name} must stay absent"
+                        );
+                        continue;
+                    }
+                    let gm = gm.unwrap_or_else(|| panic!("mono missing {name}"));
+                    let gc = gc.unwrap_or_else(|| panic!("ckpt missing {name}"));
+                    numeric(
+                        &format!("{workflow:?} step {step} {name}"),
+                        gc,
+                        gm,
+                        1e-6,
+                        1e-5,
+                    );
+                    if step == 1 {
+                        assert!(
+                            host_f32(gc).iter().any(|g| g.abs() > 0.0),
+                            "{workflow:?}: zero checkpointed gradient {name}"
+                        );
+                    }
+                }
+            }
+
+            opt_mono.step(&grads_mono).unwrap();
+            opt_ckpt.step(&grads_ckpt).unwrap();
+        }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED training_parity::gradient_checkpointing_matches_uncheckpointed_gradients_on_both_workflows");
+}
+
+/// SW-7433 AC2: FLUX3 residency planner selects Resident when budget fits all early + single
+/// blocks + trunk, and Streamed1Block (1 block + trunk) when resident exceeds budget.
+#[test]
+fn block_residency_planner_accounts_for_flux3_1_block_plus_trunk() {
+    let device = Device::Cpu;
+    let mut config = tiny_config();
+    config.dit.flow_map = false;
+    let weights = safetensors::load(tiny_package().join("model.safetensors"), &device)
+        .unwrap()
+        .into_iter()
+        .filter(|(k, _)| !k.starts_with("ref_time_in."))
+        .collect();
+    let vb = VarBuilder::from_tensors(weights, DType::F32, &device);
+    let dit = Flux3Dit::from_var_builder(&vb, &config.dit, DType::F32, &device).unwrap();
+    let initial = lora_targets(&config.dit, &[])
+        .unwrap()
+        .into_iter()
+        .map(|t| {
+            let a = Tensor::zeros((2, t.input), DType::F32, &device).unwrap();
+            (t.native, a)
+        })
+        .collect::<BTreeMap<_, _>>();
+    let graph = TrainingGraph::new(dit, 2, 2.0, &[], initial).unwrap();
+    let trunk = graph.trunk_weight_bytes();
+    let blocks = graph.block_weight_bytes();
+    let max_blk = *blocks.iter().max().unwrap();
+    let all_blks: u64 = blocks.iter().sum();
+    assert!(blocks.len() >= 2 && max_blk > 0 && all_blks > max_blk);
+
+    let cfg = candle_gen::gen_core::TrainingConfig {
+        gradient_checkpointing: true,
+        ..Default::default()
+    };
+    let resident = graph
+        .plan_block_residency(&cfg, Some(trunk + all_blks + 1024))
+        .unwrap();
+    assert!(!resident.is_streamed());
+    assert_eq!(resident.peak_device_weight_bytes, trunk + all_blks);
+
+    let streamed = graph
+        .plan_block_residency(&cfg, Some(trunk + max_blk + 1))
+        .unwrap();
+    assert!(streamed.is_streamed());
+    assert_eq!(streamed.peak_device_weight_bytes, trunk + max_blk);
+    assert_eq!(streamed.window_blocks, 1);
+}
+
+/// SW-7433 AC1: 1-block-window streaming matches resident checkpointed loss and adapter gradients
+/// across both FLUX3 training workflows (`PairedEdit` and `Captioned`).
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn streamed_1_block_matches_resident_checkpointed_grads_on_both_workflows() {
+    use gen_core_flux3::training::options::Workflow;
+    let device = Device::Cpu;
+    let mut config = tiny_config();
+    config.dit.flow_map = false;
+    let golden = fixture("flux3_training_golden.safetensors");
+    let build_graph = || {
+        let weights = safetensors::load(tiny_package().join("model.safetensors"), &device)
+            .unwrap()
+            .into_iter()
+            .filter(|(k, _)| !k.starts_with("ref_time_in."))
+            .collect();
+        let vb = VarBuilder::from_tensors(weights, DType::F32, &device);
+        let dit = Flux3Dit::from_var_builder(&vb, &config.dit, DType::F32, &device).unwrap();
+        let initial = lora_targets(&config.dit, &[])
+            .unwrap()
+            .into_iter()
+            .map(|t| {
+                let a = golden
+                    .require(&format!("initial/{}.lora_A.weight", t.native))
+                    .clone();
+                (t.native, a)
+            })
+            .collect::<BTreeMap<_, _>>();
+        TrainingGraph::new(dit, 3, 1.5, &[], initial).unwrap()
+    };
+
+    let (clean, noise) = (golden.require("clean"), golden.require("noise"));
+    let target = noise.sub(clean).unwrap();
+    let text_ids = ids_of(golden.require("text_ids"));
+    let image_ids = ids_of(golden.require("image_ids"));
+    let reference_ids = ids_of(golden.require("reference_ids"));
+
+    for workflow in [Workflow::PairedEdit, Workflow::Captioned] {
+        let res = build_graph();
+        let mut streamed = build_graph();
+        let offloaded = streamed.offload_blocks_for_training().unwrap();
+        assert!(offloaded >= 2 && streamed.is_block_swapped());
+        let mut opt_res = TrainOptimizer::from_config("adamw", res.vars(), 0.0003, 0.0001).unwrap();
+        let mut opt_stream =
+            TrainOptimizer::from_config("adamw", streamed.vars(), 0.0003, 0.0001).unwrap();
+
+        for step in 0..2 {
+            let sigma = host_f32(golden.require(&format!("step{step}/sigma")))[0];
+            let image = ((clean * (1.0 - sigma) as f64).unwrap() + (noise * sigma as f64).unwrap())
+                .unwrap();
+            let image_cond = (workflow == Workflow::PairedEdit)
+                .then(|| (golden.require("reference"), reference_ids.as_slice()));
+            let samples = [SampleTokens {
+                text: golden.require("text"),
+                text_ids: &text_ids,
+                image: &image,
+                image_ids: &image_ids,
+                image_cond,
+                timestep: sigma,
+                target_timestep: None,
+            }];
+
+            let (loss_res, grads_res) = res
+                .loss_and_grads_with_checkpointing(&samples, &target, 1.0, true)
+                .unwrap();
+            let (loss_stream, grads_stream) = streamed
+                .loss_and_grads_with_checkpointing(&samples, &target, 1.0, true)
+                .unwrap();
+            assert!(
+                (loss_res - loss_stream).abs() <= 1e-6,
+                "{workflow:?} step {step}: loss mismatch streamed={loss_stream} vs res={loss_res}"
+            );
+
+            for (rf, sf) in res.factors.iter().zip(&streamed.factors) {
+                for (suffix, rv, sv) in [
+                    ("lora_A.weight", &rf.down, &sf.down),
+                    ("lora_B.weight", &rf.up, &sf.up),
+                ] {
+                    let name = format!("{}.{}", rf.target.native, suffix);
+                    let gr = grads_res.get(rv.as_tensor());
+                    let gs = grads_stream.get(sv.as_tensor());
+                    if !workflow.trains(&name) {
+                        assert!(gr.is_none() && gs.is_none());
+                        continue;
+                    }
+                    numeric(
+                        &format!("{workflow:?} step {step} {name}"),
+                        gs.unwrap(),
+                        gr.unwrap(),
+                        1e-6,
+                        1e-5,
+                    );
+                }
+            }
+
+            opt_res.step(&grads_res).unwrap();
+            opt_stream.step(&grads_stream).unwrap();
+        }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED training_parity::streamed_1_block_matches_resident_checkpointed_grads_on_both_workflows");
+}

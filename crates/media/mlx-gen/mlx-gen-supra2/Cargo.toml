@@ -17,6 +17,10 @@ serde_json = { workspace = true }
 sceneworks-gen-core-checkpoint = { workspace = true }
 sceneworks-gen-model-supra2 = { workspace = true }
 
+[features]
+default = []
+model-inference-proof = []
+
 [dev-dependencies]
 image = { workspace = true }
 tempfile = { workspace = true }

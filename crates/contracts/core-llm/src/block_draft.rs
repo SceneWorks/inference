@@ -318,6 +318,11 @@ pub enum BlockDraftFamily {
     /// mix of the residual streams (SGLang's Qwen4 support, the reference of
     /// `RadixArk/Qwen4-35B-A3B-Dflash2`). So the last layer has none.
     Qwen4,
+    /// Gemma 4 (`Gemma4ForConditionalGeneration` / `Gemma4ForCausalLM`, e.g. 31B): a tapped
+    /// layer's rows are its pre-final-norm decoder output (`aux_hidden_state_layer_ids` 1-based
+    /// mapped via `idx - 1`), and DFlash2 consumes raw unscaled `embed_tokens` with no
+    /// `final_logit_softcapping`.
+    Gemma4,
 }
 
 /// What a target offers a block draft: the geometry the draft must match.
@@ -371,6 +376,10 @@ pub struct BlockDraftConfig {
     /// Candidates per row the format's head scores (top-k of the draft row's logits): DSpine's
     /// refinement width, DFlash2's `selector_top_k`.
     pub head_topk: usize,
+    /// Target decoder family declared by the checkpoint's verifier metadata (e.g.
+    /// `speculators_config.verifier.architectures` naming `Gemma4*`), when present. Checked by
+    /// architecture only (no vendor/org coupling).
+    pub verifier_family: Option<BlockDraftFamily>,
     /// The format's own head.
     pub head: BlockDraftHead,
 }
@@ -561,23 +570,39 @@ impl BlockDraftConfig {
             bridge_rank: uint(bridge, "rank")?,
             bridge_eps: float(bridge, "eps")?,
         };
+        let target_layer_ids = parse_target_layer_ids(d)?;
         Self::common(
             raw,
             d,
             BlockDraftFormat::DSpine,
             uint(raw, "block_size")?,
             head_topk,
+            target_layer_ids,
+            None,
+            false,
             head,
         )
     }
 
-    /// The DFlash2 inference contract (the z-lab reference's `load_draft` for a
-    /// `DFlash2DraftModel`): a grouped dynamic causal convolution pair around every layer's
-    /// attention and MLP, a candidate-path selector over the top `selector_top_k` candidates of
-    /// each row, default RoPE and at most one sliding window. DSpine's code-bridge heads are
-    /// refused by name.
+    /// The DFlash2 inference contract (both the z-lab/Inco `dflash_config` schema and RedHatAI's
+    /// Speculators `speculators_model_type: "dflash2"` + `transformer_layer_config` schema): a
+    /// grouped dynamic causal convolution pair around every layer's attention and MLP, a
+    /// candidate-path selector over the top `selector_top_k` candidates of each row, default RoPE
+    /// and at most one sliding window. DSpine's code-bridge heads are refused by name.
     fn dflash2(raw: &Value) -> std::result::Result<Self, BlockDraftRefusal> {
-        let d = dflash_config(raw)?;
+        let is_speculators =
+            raw.get("speculators_model_type").and_then(Value::as_str) == Some("dflash2");
+        let (t_raw, d) = if is_speculators {
+            let tl = raw
+                .get("transformer_layer_config")
+                .filter(|v| v.is_object())
+                .ok_or_else(|| {
+                    BlockDraftRefusal::Format("missing `transformer_layer_config`".into())
+                })?;
+            (tl, raw)
+        } else {
+            (raw, dflash_config(raw)?)
+        };
         for key in [
             "selected_prefix_code_bridge",
             "selected_prefix_feature_writes",
@@ -594,13 +619,29 @@ impl BlockDraftConfig {
             "`code_bridge_second_pass` is a head a DFlash2 draft does not have".into()
         })?;
         for key in ["attention_sink_bias", "use_gemma_norm"] {
-            need(absent(raw, key), || format!("`{key}` is not supported"))?;
+            need(absent(raw, key) && absent(t_raw, key), || {
+                format!("`{key}` is not supported")
+            })?;
         }
+        need(absent(d, "sample_from_anchor"), || {
+            "`sample_from_anchor` = true is not supported".into()
+        })?;
         need(
             d.get("attention_mode").is_none_or(|mode| mode == "gqa"),
             || "DFlash2 requires `attention_mode` = \"gqa\"".into(),
         )?;
-        let hidden = uint(raw, "hidden_size")?;
+        let hidden = uint(t_raw, "hidden_size")?;
+        if let Some(target_hidden) = raw.get("target_hidden_size").filter(|v| !v.is_null()) {
+            let th = target_hidden
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    BlockDraftRefusal::Format("`target_hidden_size` is not an integer".into())
+                })?;
+            need(th == hidden, || {
+                format!("target_hidden_size {th} != hidden_size {hidden}")
+            })?;
+        }
         let conv_kernel_size = uint(d, "conv_kernel_size")?;
         let conv_group_size = uint(d, "conv_group_size")?;
         need(conv_kernel_size > 0, || "`conv_kernel_size` is 0".into())?;
@@ -612,16 +653,26 @@ impl BlockDraftConfig {
         need(selector_rank > 0 && head_topk > 0, || {
             "the candidate selector needs a positive `selector_rank` and `selector_top_k`".into()
         })?;
-        let sliding = raw
+        let sliding = t_raw
             .get("layer_types")
             .and_then(Value::as_array)
             .is_some_and(|t| t.iter().any(|x| x.as_str() == Some("sliding_attention")));
-        let causal = match raw.get("is_causal") {
-            None | Some(Value::Null) => sliding,
-            Some(Value::Bool(b)) => *b,
+        let causal = match d.get("sliding_window_non_causal") {
+            Some(Value::Bool(non_causal)) => !*non_causal,
+            Some(Value::Null) | None => {
+                match raw.get("is_causal").or_else(|| t_raw.get("is_causal")) {
+                    None | Some(Value::Null) => sliding,
+                    Some(Value::Bool(b)) => *b,
+                    Some(other) => {
+                        return Err(BlockDraftRefusal::Format(format!(
+                            "`is_causal` = {other} is not a boolean"
+                        )))
+                    }
+                }
+            }
             Some(other) => {
                 return Err(BlockDraftRefusal::Format(format!(
-                    "`is_causal` = {other} is not a boolean"
+                    "`sliding_window_non_causal` = {other} is not a boolean"
                 )))
             }
         };
@@ -636,18 +687,24 @@ impl BlockDraftConfig {
         };
         let softcap = d
             .get("final_logit_softcapping")
-            .or_else(|| raw.get("final_logit_softcapping"))
+            .or_else(|| t_raw.get("final_logit_softcapping"))
             .and_then(Value::as_f64)
             .map(|x| x as f32)
             .filter(|&x| x > 0.0);
-        // The reference reads `dflash_config.block_size`, then the top level, then 16.
+        // The reference reads `dflash_config.block_size` (or top-level for Speculators), then 16.
         let block_size = if d.get("block_size").is_some() {
             uint(d, "block_size")?
-        } else if raw.get("block_size").is_some() {
-            uint(raw, "block_size")?
+        } else if t_raw.get("block_size").is_some() {
+            uint(t_raw, "block_size")?
         } else {
             16
         };
+        let target_layer_ids = if is_speculators {
+            parse_aux_hidden_state_layer_ids(d)?
+        } else {
+            parse_target_layer_ids(d)?
+        };
+        let verifier_family = parse_speculators_verifier_family(raw);
         let head = BlockDraftHead::DFlash2 {
             conv_kernel_size,
             conv_group_size,
@@ -658,11 +715,14 @@ impl BlockDraftConfig {
             final_logit_softcapping: softcap,
         };
         let cfg = Self::common(
-            raw,
+            t_raw,
             d,
             BlockDraftFormat::DFlash2,
             block_size,
             head_topk,
+            target_layer_ids,
+            verifier_family,
+            is_speculators,
             head,
         )?;
         need(head_topk <= cfg.vocab_size, || {
@@ -676,12 +736,16 @@ impl BlockDraftConfig {
 
     /// What every block-draft format shares: a Qwen3 decoder body over the target's tapped rows,
     /// default RoPE, at most one sliding window, a mask token and the target layers it reads.
+    #[allow(clippy::too_many_arguments)]
     fn common(
         raw: &Value,
         d: &Value,
         format: BlockDraftFormat,
         block_size: usize,
         head_topk: usize,
+        target_layer_ids: Vec<usize>,
+        verifier_family: Option<BlockDraftFamily>,
+        allow_oversized_max_window_layers: bool,
         head: BlockDraftHead,
     ) -> std::result::Result<Self, BlockDraftRefusal> {
         let name = match format {
@@ -717,28 +781,35 @@ impl BlockDraftConfig {
             .ok_or_else(|| BlockDraftRefusal::Format("missing `rope_theta`".into()))?
             as f32;
         let vocab_size = uint(raw, "vocab_size")?;
-        if let Some(dv) = raw.get("draft_vocab_size").and_then(Value::as_u64) {
-            need(dv as usize == vocab_size, || {
-                format!("draft_vocab_size {dv} != vocab_size {vocab_size}")
-            })?;
+        for container in [raw, d] {
+            if let Some(dv) = container.get("draft_vocab_size").and_then(Value::as_u64) {
+                need(dv as usize == vocab_size, || {
+                    format!("draft_vocab_size {dv} != vocab_size {vocab_size}")
+                })?;
+            }
         }
         let num_hidden_layers = uint(raw, "num_hidden_layers")?;
-        let sliding_window = sliding_window(raw, num_hidden_layers)?;
-        let target_layer_ids = d
-            .get("target_layer_ids")
-            .and_then(Value::as_array)
-            .and_then(|a| {
-                a.iter()
-                    .map(|x| x.as_u64().map(|n| n as usize))
-                    .collect::<Option<Vec<_>>>()
-            })
-            .filter(|ids| !ids.is_empty())
-            .ok_or_else(|| BlockDraftRefusal::Format("missing `target_layer_ids`".into()))?;
+        let sliding_window =
+            sliding_window(raw, num_hidden_layers, allow_oversized_max_window_layers)?;
         let mask_token_id = d
             .get("mask_token_id")
             .and_then(Value::as_i64)
             .ok_or_else(|| BlockDraftRefusal::Format("missing `mask_token_id`".into()))?;
         need(block_size >= 2, || format!("block_size {block_size} < 2"))?;
+        let num_target_layers = match raw
+            .get("num_target_layers")
+            .filter(|v| !v.is_null())
+            .or_else(|| d.get("num_target_layers"))
+        {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| {
+                        BlockDraftRefusal::Format("`num_target_layers` is not an integer".into())
+                    })?,
+            ),
+        };
         Ok(Self {
             format,
             hidden_size: uint(raw, "hidden_size")?,
@@ -753,12 +824,10 @@ impl BlockDraftConfig {
             block_size,
             mask_token_id,
             target_layer_ids,
-            num_target_layers: match raw.get("num_target_layers") {
-                None | Some(Value::Null) => None,
-                Some(_) => Some(uint(raw, "num_target_layers")?),
-            },
+            num_target_layers,
             sliding_window,
             head_topk,
+            verifier_family,
             head,
         })
     }
@@ -787,6 +856,18 @@ impl BlockDraftConfig {
     /// 24 × 256).
     pub fn mismatches(&self, target: &BlockDraftTarget) -> Vec<BlockDraftRefusal> {
         let mut out = Vec::new();
+        if let Some(expected) = self.verifier_family {
+            if expected != target.family {
+                out.push(BlockDraftRefusal::TargetFamily(format!(
+                    "this block draft was trained for {expected:?}, not {:?}",
+                    target.family
+                )));
+            }
+        } else if target.family == BlockDraftFamily::Gemma4 {
+            out.push(BlockDraftRefusal::TargetFamily(
+                "this block draft was not trained for a Gemma 4 target".into(),
+            ));
+        }
         // The drafts for Qwen3.6-35B-A3B have the width, vocabulary, depth and mask token of one for
         // Qwen4, but they are not causal.
         if target.family == BlockDraftFamily::Qwen4
@@ -813,7 +894,7 @@ impl BlockDraftConfig {
         // The mask token of Qwen4's draft is the first id that its target's tokenizer does not
         // define. The target's embedding has a row for it.
         let defined = match target.family {
-            BlockDraftFamily::Qwen35 => target.tokenizer_vocab,
+            BlockDraftFamily::Qwen35 | BlockDraftFamily::Gemma4 => target.tokenizer_vocab,
             BlockDraftFamily::Qwen4 => target.vocab_size,
         };
         let mask_ok = usize::try_from(self.mask_token_id)
@@ -829,7 +910,7 @@ impl BlockDraftConfig {
         sorted.sort_unstable();
         sorted.dedup();
         let tapped = match target.family {
-            BlockDraftFamily::Qwen35 => target.num_layers,
+            BlockDraftFamily::Qwen35 | BlockDraftFamily::Gemma4 => target.num_layers,
             BlockDraftFamily::Qwen4 => target.num_layers.saturating_sub(1),
         };
         if self
@@ -1270,11 +1351,72 @@ impl BlockDraftConfig {
     }
 }
 
+/// Parse 0-based `target_layer_ids` from `dflash_config`.
+fn parse_target_layer_ids(d: &Value) -> std::result::Result<Vec<usize>, BlockDraftRefusal> {
+    d.get("target_layer_ids")
+        .and_then(Value::as_array)
+        .and_then(|a| {
+            a.iter()
+                .map(|x| x.as_u64().map(|n| n as usize))
+                .collect::<Option<Vec<_>>>()
+        })
+        .filter(|ids| !ids.is_empty())
+        .ok_or_else(|| BlockDraftRefusal::Format("missing `target_layer_ids`".into()))
+}
+
+/// Parse 1-based `aux_hidden_state_layer_ids` from a Speculators DFlash2 config and map each
+/// `idx` via `idx - 1` to the 0-based decoder layer output (pre-`model.norm`).
+fn parse_aux_hidden_state_layer_ids(
+    d: &Value,
+) -> std::result::Result<Vec<usize>, BlockDraftRefusal> {
+    let arr = d
+        .get("aux_hidden_state_layer_ids")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| BlockDraftRefusal::Format("missing `aux_hidden_state_layer_ids`".into()))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        let idx = v.as_u64().ok_or_else(|| {
+            BlockDraftRefusal::Format("`aux_hidden_state_layer_ids` must contain integers".into())
+        })?;
+        if idx == 0 {
+            return Err(BlockDraftRefusal::Format(
+                "`aux_hidden_state_layer_ids` must be 1-based (>= 1)".into(),
+            ));
+        }
+        out.push((idx - 1) as usize);
+    }
+    Ok(out)
+}
+
+/// Infer the target decoder family from `speculators_config.verifier.architectures`, matching by
+/// architecture name only (no vendor/org strings).
+fn parse_speculators_verifier_family(raw: &Value) -> Option<BlockDraftFamily> {
+    let archs = raw
+        .get("speculators_config")?
+        .get("verifier")?
+        .get("architectures")?
+        .as_array()?;
+    for arch in archs.iter().filter_map(Value::as_str) {
+        if arch.starts_with("Gemma4") {
+            return Some(BlockDraftFamily::Gemma4);
+        }
+        if arch.starts_with("Qwen4") {
+            return Some(BlockDraftFamily::Qwen4);
+        }
+        if arch.starts_with("Qwen3_5") || arch.starts_with("Qwen35") {
+            return Some(BlockDraftFamily::Qwen35);
+        }
+    }
+    None
+}
+
 /// One sliding window shared by every draft layer, or full attention (`None`); mixed layer
 /// types are refused.
 fn sliding_window(
     raw: &Value,
     layers: usize,
+    allow_oversized_max_window_layers: bool,
 ) -> std::result::Result<Option<usize>, BlockDraftRefusal> {
     let types: Option<Vec<&str>> = raw
         .get("layer_types")
@@ -1302,9 +1444,14 @@ fn sliding_window(
         .get("max_window_layers")
         .and_then(Value::as_u64)
         .unwrap_or(layers as u64);
+    let window_layers_ok = if allow_oversized_max_window_layers {
+        max_window_layers >= layers as u64
+    } else {
+        max_window_layers == layers as u64
+    };
     need(
         uses && types.as_deref() == Some(&vec!["sliding_attention"; layers][..])
-            && max_window_layers == layers as u64
+            && window_layers_ok
             && window.is_some_and(|w| w > 0),
         || "only one sliding window on every draft layer is supported".into(),
     )?;

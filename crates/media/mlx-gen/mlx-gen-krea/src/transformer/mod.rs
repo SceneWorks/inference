@@ -88,6 +88,12 @@ pub struct Krea2Transformer {
     blocks: Vec<SingleStreamBlock>,
     /// Re-openable description of `transformer_blocks`, present only for deferred snapshot loads.
     block_stream: Option<crate::residency::KreaBlockStream>,
+    /// Whether the snapshot loaded pre-quantized Q4/Q8 weights (`SW-7436`); retained across
+    /// [`Self::release_resident_blocks`] so `is_quantized()` stays truthful during 1-block streaming.
+    prequantized: bool,
+    /// Runtime Q4/Q8 bit-width applied in-memory to a dense snapshot (`SW-7436`), replayed by
+    /// [`Self::load_train_block`] on streamed dense blocks before `cast_weights`.
+    pub(crate) runtime_quant_bits: Option<i32>,
     final_norm: RmsScale,
     final_linear: AdaptableLinear,
     final_sstable: Array, // [1, 2, hidden]
@@ -152,10 +158,27 @@ impl Krea2Transformer {
             .require("final_layer.scale_shift_table")?
             .reshape(&[1, 2, hidden])?;
 
+        let img_in = lin(w, "img_in", true)?;
+        let blocks: Vec<SingleStreamBlock> = (0..resident_block_slots(cfg, resident_blocks))
+            .map(|i| {
+                SingleStreamBlock::from_weights(
+                    w,
+                    &format!("transformer_blocks.{i}"),
+                    heads,
+                    kv,
+                    hd,
+                    hidden,
+                    eps,
+                )
+            })
+            .collect::<Result<_>>()?;
+        let prequantized =
+            img_in.is_quantized() || blocks.first().is_some_and(SingleStreamBlock::is_quantized);
+
         Ok(Self {
             cfg: cfg.clone(),
             dtype,
-            img_in: lin(w, "img_in", true)?,
+            img_in,
             time_embed_l1: lin(w, "time_embed.linear_1", true)?,
             time_embed_l2: lin(w, "time_embed.linear_2", true)?,
             time_mod_proj: lin(w, "time_mod_proj", true)?,
@@ -171,20 +194,10 @@ impl Krea2Transformer {
                 hd,
                 eps,
             )?,
-            blocks: (0..resident_block_slots(cfg, resident_blocks))
-                .map(|i| {
-                    SingleStreamBlock::from_weights(
-                        w,
-                        &format!("transformer_blocks.{i}"),
-                        heads,
-                        kv,
-                        hd,
-                        hidden,
-                        eps,
-                    )
-                })
-                .collect::<Result<_>>()?,
+            blocks,
             block_stream: None,
+            prequantized,
+            runtime_quant_bits: None,
             final_norm: RmsScale::from_weights(w, "final_layer.norm.weight", eps)?,
             final_linear: lin(w, "final_layer.linear", true)?,
             final_sstable,
@@ -1861,6 +1874,147 @@ impl Krea2Transformer {
         self.finalize(&combined, &j.t, &j)
     }
 
+    /// Release all resident single-stream blocks after switching to 1-block-window training
+    /// streaming (`SW-7433`), freeing their device allocations before the training loop begins.
+    pub(crate) fn release_resident_blocks(&mut self) -> usize {
+        let count = self.blocks.len();
+        self.blocks.clear();
+        self.blocks.shrink_to_fit();
+        mlx_rs::memory::clear_cache();
+        count
+    }
+
+    /// Run the pre-block preamble (`prepare` + `joint_inputs`) for 1-block-window streaming
+    /// training (`SW-7433`).
+    pub(crate) fn train_prepare(
+        &self,
+        latent: &Array,
+        timestep: &Array,
+        context: &Array,
+    ) -> Result<JointInputs> {
+        let prep = self.prepare(context, None, latent)?;
+        self.joint_inputs(latent, timestep, &prep)
+    }
+
+    /// Run the final output head after the block stack (`SW-7433`).
+    pub(crate) fn train_finalize(&self, combined: &Array, j: &JointInputs) -> Result<Array> {
+        self.finalize(combined, &j.t, j)
+    }
+
+    /// Load a single Krea 2 block on demand for 1-block-window streaming (`SW-7433`).
+    pub(crate) fn load_train_block(
+        &self,
+        source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
+        index: usize,
+    ) -> Result<SingleStreamBlock> {
+        if let Some(src) = source {
+            let mut view = src.open_view()?;
+            let mut block = SingleStreamBlock::from_weights(
+                &view,
+                &format!("transformer_blocks.{index}"),
+                self.cfg.num_attention_heads as i32,
+                self.cfg.num_kv_heads as i32,
+                self.cfg.attention_head_dim as i32,
+                self.cfg.hidden_size as i32,
+                self.cfg.norm_eps,
+            )?;
+            if let Some(bits) = self.runtime_quant_bits {
+                block.quantize(bits)?;
+            }
+            block.cast_weights(self.dtype)?;
+            view.materialize_accessed()?;
+            view.remove_accessed();
+            return Ok(block);
+        }
+        if let Some(stream) = &self.block_stream {
+            let mut view = stream.open()?;
+            let mut block = stream.materialize(&mut view, index)?;
+            if let Some(bits) = self.runtime_quant_bits {
+                block.quantize(bits)?;
+            }
+            block.cast_weights(self.dtype)?;
+            return Ok(block);
+        }
+        self.blocks.get(index).cloned().ok_or_else(|| {
+            mlx_gen::Error::Msg(format!(
+                "krea block swap: block {index} is neither streamed nor resident"
+            ))
+        })
+    }
+
+    /// Run one Krea 2 single-stream block with explicit trainable LoRA factors (`SW-7433`).
+    pub(crate) fn forward_train_block(
+        index: usize,
+        block: &mut SingleStreamBlock,
+        state: &[Array],
+        j: &JointInputs,
+        locals: &[String],
+        block_params: &LoraParams,
+        alpha: f32,
+    ) -> MlxResult<Vec<Array>> {
+        let dt = state[0].dtype();
+        for local in locals {
+            let ak = format!("transformer_blocks.{index}.{local}.lora_a");
+            let bk = format!("transformer_blocks.{index}.{local}.lora_b");
+            let a_raw = block_params
+                .get(ak.as_str())
+                .ok_or_else(|| Exception::custom(format!("LoRA param missing: {ak}")))?;
+            let b_raw = block_params
+                .get(bk.as_str())
+                .ok_or_else(|| Exception::custom(format!("LoRA param missing: {bk}")))?;
+            let a = a_raw.t().as_dtype(dt)?;
+            let rank = a.shape()[1] as f32;
+            let bb = b_raw
+                .t()
+                .multiply(Array::from_slice(&[alpha / rank], &[1]))?
+                .as_dtype(dt)?;
+            let segs: Vec<&str> = local.split('.').collect();
+            block
+                .adaptable_mut(&segs)
+                .ok_or_else(|| {
+                    Exception::custom(format!("checkpoint LoRA target not found: {local}"))
+                })?
+                .set_training_adapters(vec![Adapter::Lora {
+                    a,
+                    b: bb,
+                    scale: 1.0,
+                }]);
+        }
+        let out = block
+            .forward(&state[0], &j.tvec, &j.rcos, &j.rsin)
+            .map_err(|e| Exception::custom(e.to_string()))?;
+        Ok(vec![out])
+    }
+
+    /// Inference/preview forward staging 1 block at a time while resident blocks are released
+    /// (`SW-7433`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_streamed_train(
+        &self,
+        source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
+        latent: &Array,
+        timestep: &Array,
+        context: &Array,
+        params: &LoraParams,
+        block_locals: &[Vec<String>],
+        alpha: f32,
+    ) -> Result<Array> {
+        let j = self.train_prepare(latent, timestep, context)?;
+        let mut h = j.combined.clone();
+        for i in 0..self.cfg.num_layers {
+            let mut blk = self.load_train_block(source, i)?;
+            let locals = block_locals.get(i).map(Vec::as_slice).unwrap_or(&[]);
+            let out = Self::forward_train_block(i, &mut blk, &[h], &j, locals, params, alpha)?;
+            h = out.into_iter().next().ok_or_else(|| {
+                mlx_gen::Error::Msg("krea streamed preview block produced no output".into())
+            })?;
+            mlx_gen::exec_policy::materialize(&h)?;
+            drop(blk);
+            mlx_rs::memory::clear_cache();
+        }
+        self.train_finalize(&h, &j)
+    }
+
     /// The step-invariant + value-dependent embed/fuse preamble shared by [`forward`](Self::forward)
     /// and [`forward_with_blocks_checkpointed`](Self::forward_with_blocks_checkpointed): image patch
     /// embed, timestep + shared modulation, text-fusion + text-in projection, the joint `[ctx; img]`
@@ -1936,6 +2090,17 @@ impl Krea2Transformer {
         self.dtype
     }
 
+    /// Whether the DiT carries a packed Q4/Q8 quantized base (`SW-7436`).
+    pub fn is_quantized(&self) -> bool {
+        self.prequantized
+            || self.runtime_quant_bits.is_some()
+            || self.img_in.is_quantized()
+            || self
+                .blocks
+                .first()
+                .is_some_and(SingleStreamBlock::is_quantized)
+    }
+
     /// Number of single-stream `transformer_blocks` (`num_layers`) — the trainer's gradient-checkpoint
     /// bookkeeping indexes per block.
     pub fn num_blocks(&self) -> usize {
@@ -1994,8 +2159,7 @@ impl Krea2Transformer {
         let (scale, shift) = (&parts[0], &parts[1]); // each [b, 1, hidden]
                                                      // Strong-f32 `1`: the shared eager `nn::modulate_eager` (SW-6140), the same three-op chain
                                                      // as the inline affine it replaced.
-        let normed =
-            mlx_gen::nn::modulate_eager(&self.final_norm.forward(x)?, scale, shift, false)?;
+        let normed = mlx_gen::nn::modulate(&self.final_norm.forward(x)?, scale, shift, false)?;
         self.final_linear.forward_with_phase(&normed, adapters)
     }
 
@@ -2003,12 +2167,16 @@ impl Krea2Transformer {
     /// block (the 256 targets [`crate::convert::transformer_quant_targets`] packs). The embedders,
     /// `time_mod_proj`, `txt_in`, `projector`, and `final_layer` stay dense, matching the converter.
     pub fn quantize(&mut self, bits: i32) -> Result<()> {
+        let was_quantized = self.is_quantized();
         if let Some(stream) = self.block_stream.as_mut() {
             stream.set_quant_bits(bits);
         }
         self.text_fusion.quantize(bits)?;
         for b in &mut self.blocks {
             b.quantize(bits)?;
+        }
+        if !was_quantized {
+            self.runtime_quant_bits = Some(bits);
         }
         Ok(())
     }
@@ -3476,5 +3644,109 @@ mod tests {
             .unwrap();
         assert_eq!(streamed_prefixes, vec![None, Some(19), Some(37), None]);
         assert_eq!(streamed_diag.perturbations_applied, 2);
+    }
+
+    /// SW-7436: runtime `quantize(4)` on a dense Krea directory records `runtime_quant_bits =
+    /// Some(4)` and quantizes streamed blocks loaded from that dense directory before `cast_weights`.
+    #[test]
+    fn runtime_quantize_dense_dir_quantizes_streamed_block() {
+        let mut cfg = Krea2Config::turbo();
+        cfg.hidden_size = 64;
+        cfg.num_attention_heads = 2;
+        cfg.num_kv_heads = 2;
+        cfg.attention_head_dim = 32;
+        cfg.num_layers = 1;
+        cfg.intermediate_size = 64;
+        cfg.axes_dims_rope = [8, 12, 12];
+        cfg.timestep_embed_dim = 64;
+        cfg.num_text_layers = 1;
+        cfg.num_layerwise_text_blocks = 0;
+        cfg.num_refiner_text_blocks = 0;
+        cfg.text_hidden_dim = 64;
+        cfg.text_intermediate_size = 64;
+        cfg.text_num_attention_heads = 2;
+        cfg.text_num_kv_heads = 2;
+
+        let mut named: Vec<(String, Array)> = Vec::new();
+        fn push_lin(named: &mut Vec<(String, Array)>, base: &str, out: i32, inp: i32, bias: bool) {
+            named.push((
+                format!("{base}.weight"),
+                Array::zeros::<f32>(&[out, inp]).unwrap(),
+            ));
+            if bias {
+                named.push((format!("{base}.bias"), Array::zeros::<f32>(&[out]).unwrap()));
+            }
+        }
+        push_lin(&mut named, "img_in", 64, 64, true);
+        push_lin(&mut named, "time_embed.linear_1", 64, 64, true);
+        push_lin(&mut named, "time_embed.linear_2", 64, 64, true);
+        push_lin(&mut named, "time_mod_proj", 384, 64, true);
+        push_lin(&mut named, "txt_in.linear_1", 64, 64, true);
+        push_lin(&mut named, "txt_in.linear_2", 64, 64, true);
+        push_lin(&mut named, "final_layer.linear", 64, 64, true);
+        push_lin(&mut named, "text_fusion.projector", 1, 1, false);
+        for key in ["txt_in.norm.weight", "final_layer.norm.weight"] {
+            named.push((key.into(), Array::zeros::<f32>(&[64]).unwrap()));
+        }
+        named.push((
+            "final_layer.scale_shift_table".into(),
+            Array::zeros::<f32>(&[2, 64]).unwrap(),
+        ));
+        let prefix = "transformer_blocks.0";
+        named.push((
+            format!("{prefix}.scale_shift_table"),
+            Array::zeros::<f32>(&[6, 64]).unwrap(),
+        ));
+        for key in ["norm1.weight", "norm2.weight"] {
+            named.push((
+                format!("{prefix}.{key}"),
+                Array::zeros::<f32>(&[64]).unwrap(),
+            ));
+        }
+        for key in ["attn.norm_q.weight", "attn.norm_k.weight"] {
+            named.push((
+                format!("{prefix}.{key}"),
+                Array::zeros::<f32>(&[32]).unwrap(),
+            ));
+        }
+        for name in [
+            "attn.to_q",
+            "attn.to_k",
+            "attn.to_v",
+            "attn.to_gate",
+            "attn.to_out.0",
+            "ff.gate",
+            "ff.up",
+            "ff.down",
+        ] {
+            push_lin(&mut named, &format!("{prefix}.{name}"), 64, 64, false);
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let refs: Vec<(&str, &Array)> = named.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        Array::save_safetensors(refs, None, tmp.path().join("model.safetensors")).unwrap();
+
+        let w = Weights::from_dir(tmp.path()).unwrap();
+        let mut dit = Krea2Transformer::from_weights(&w, &cfg).unwrap();
+        assert!(!dit.is_quantized());
+        dit.quantize(4).unwrap();
+        assert_eq!(dit.runtime_quant_bits, Some(4));
+        assert!(dit.is_quantized());
+        dit.cast_weights(Dtype::Float32).unwrap();
+        assert_eq!(dit.release_resident_blocks(), 1);
+        assert!(dit.is_quantized());
+
+        let src = mlx_gen::train::block_swap::LazyBlockWeights::from_dir(tmp.path()).unwrap();
+        let mut blk = dit.load_train_block(Some(&src), 0).unwrap();
+        assert!(
+            blk.is_quantized(),
+            "streamed dense Krea block must be quantized when runtime_quant_bits = Some(4)"
+        );
+        assert_eq!(
+            blk.adaptable_mut(&["attn", "to_q"])
+                .unwrap()
+                .compute_dtype(),
+            Some(Dtype::Float32)
+        );
     }
 }

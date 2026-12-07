@@ -293,6 +293,27 @@ pub fn build_tokenizer(root: &Path, te_cfg: &TextEncoderConfig) -> CResult<TextT
     build_tokenizer_from_path(root.join("tokenizer/tokenizer.json"), te_cfg)
 }
 
+/// Preserve typed [`CandleError::Canceled`] across `candle_core::Result` forward boundaries when
+/// deferred block streaming aborts on cooperative cancellation (`SW-7440`).
+fn map_forward_err(err: candle_gen::candle_core::Error, cancel: &CancelFlag) -> CandleError {
+    if cancel.is_cancelled() {
+        CandleError::Canceled
+    } else {
+        CandleError::Candle(err)
+    }
+}
+
+/// Per-stage component loaders + device fence for staged S+D+A+T execution (`SW-7440`).
+pub(crate) struct StagedLoaders<'a> {
+    pub device: &'a Device,
+    pub load_text_encoder: &'a dyn Fn() -> CResult<(Umt5Encoder, TextTokenizer)>,
+    pub load_clip: &'a dyn Fn() -> CResult<ScailClip>,
+    pub load_vae_encoder: &'a dyn Fn() -> CResult<ProviderVae>,
+    pub load_vae_decoder: &'a dyn Fn() -> CResult<ProviderVae>,
+    pub load_dit: &'a dyn Fn(Option<usize>, &CancelFlag) -> CResult<Scail2Dit>,
+    pub sync: &'a dyn Fn() -> CResult<()>,
+}
+
 /// Run the full SCAIL-2 generation for `job` against the resident `comps`. `cancel` is polled each
 /// denoise step.
 #[allow(clippy::too_many_arguments)]
@@ -311,9 +332,25 @@ pub(crate) fn generate_with_observer<C: Deref<Target = Components>>(
     te_cfg: &TextEncoderConfig,
     job: &Scail2Job,
     cancel: &CancelFlag,
+    observer: Option<&mut dyn PhaseObserver>,
+    on_progress: &mut dyn FnMut(Progress),
+) -> CResult<GenerationOutput> {
+    generate_with_observer_and_memory(load, te_cfg, job, None, cancel, observer, on_progress)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_with_observer_and_memory<C: Deref<Target = Components>>(
+    load: impl Fn() -> CResult<C>,
+    te_cfg: &TextEncoderConfig,
+    job: &Scail2Job,
+    memory: Option<candle_gen::gen_core::GenerationMemory>,
+    cancel: &CancelFlag,
     mut observer: Option<&mut dyn PhaseObserver>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> CResult<GenerationOutput> {
+    let attn_budget = crate::memory_strategy::attention_budget_from_memory(memory)?;
+    let decode_cap = crate::memory_strategy::selected_decode_cap(memory)?;
+    let _ = crate::memory_strategy::transformer_window_from_memory(memory)?;
     if job.driving_frames.is_empty() {
         return Err(CandleError::Msg(
             "scail2: a driving video is required".into(),
@@ -441,43 +478,51 @@ pub(crate) fn generate_with_observer<C: Deref<Target = Components>>(
                 .reshape((16, lat_t, lat_h, lat_w))?;
 
         // --- denoise (plain CFG, clean-history pinned) ---
-        let latent = denoise_segment(
-            &phase,
-            seg_count,
-            &noise,
-            history_latent.as_ref(),
-            cancel,
-            on_progress,
-            |i, x, latent| {
-                let t = sched.timestep(i);
-                let mut inp = Scail2Inputs {
-                    x,
-                    ref_latent: &conditioning.ref_latent,
-                    ref_masks: &ref_masks,
-                    pose_latent: &pose_latent,
-                    driving_masks: &driving_masks,
-                    history_mask: history_mask.as_ref(),
-                    additional_ref_latent: conditioning.additional_ref_latent.as_ref(),
-                    additional_ref_masks: conditioning.additional_ref_masks.as_ref(),
-                    clip_fea: &conditioning.clip_fea,
-                    context: &conditioning.context,
-                    t,
-                    replace_flag: job.replace_flag,
-                };
-                let pred_cond = comps.dit.forward(&inp)?;
-                let pred = if cfg_disabled {
-                    pred_cond
-                } else {
-                    if cancel.is_cancelled() {
-                        return Err(CandleError::Canceled);
-                    }
-                    inp.context = &conditioning.context_null;
-                    let pred_uncond = comps.dit.forward(&inp)?;
-                    cfg_combine(&pred_uncond, &pred_cond, job.guidance)?
-                };
-                Ok(sched.step(&pred, latent)?)
-            },
-        )?;
+        let latent = crate::common::with_scail2_attn_scores_budget(attn_budget, || {
+            denoise_segment(
+                &phase,
+                seg_count,
+                &noise,
+                history_latent.as_ref(),
+                cancel,
+                on_progress,
+                |i, x, latent| {
+                    let t = sched.timestep(i);
+                    let mut inp = Scail2Inputs {
+                        x,
+                        ref_latent: &conditioning.ref_latent,
+                        ref_masks: &ref_masks,
+                        pose_latent: &pose_latent,
+                        driving_masks: &driving_masks,
+                        history_mask: history_mask.as_ref(),
+                        additional_ref_latent: conditioning.additional_ref_latent.as_ref(),
+                        additional_ref_masks: conditioning.additional_ref_masks.as_ref(),
+                        clip_fea: &conditioning.clip_fea,
+                        context: &conditioning.context,
+                        t,
+                        replace_flag: job.replace_flag,
+                    };
+                    let pred_cond = comps
+                        .dit
+                        .forward(&inp)
+                        .map_err(|err| map_forward_err(err, cancel))?;
+                    let pred = if cfg_disabled {
+                        pred_cond
+                    } else {
+                        if cancel.is_cancelled() {
+                            return Err(CandleError::Canceled);
+                        }
+                        inp.context = &conditioning.context_null;
+                        let pred_uncond = comps
+                            .dit
+                            .forward(&inp)
+                            .map_err(|err| map_forward_err(err, cancel))?;
+                        cfg_combine(&pred_uncond, &pred_cond, job.guidance)?
+                    };
+                    Ok(sched.step(&pred, latent)?)
+                },
+            )
+        })?;
         active.finish()?;
 
         // --- decode this segment → pixels; stitch + carry history ---
@@ -486,9 +531,14 @@ pub(crate) fn generate_with_observer<C: Deref<Target = Components>>(
         if seg_idx + 1 == seg_count {
             on_progress(Progress::Decoding);
         }
-        let video = comps
-            .vae
-            .decode_with_cancel(&latent.reshape((1, 16, lat_t, lat_h, lat_w))?, cancel)?; // [1,3,T_out,H,W]
+        let z5 = latent.reshape((1, 16, lat_t, lat_h, lat_w))?;
+        let video = if decode_cap.is_some() {
+            comps
+                .vae
+                .decode_budgeted_with_cancel_and_tile_cap(&z5, cancel, decode_cap)?
+        } else {
+            comps.vae.decode_with_cancel(&z5, cancel)?
+        }; // [1,3,T_out,H,W]
         let (_, vc, vt, vh, vw) = video.dims5()?;
         let seg_video = video.reshape((vc, vt, vh, vw))?; // [3,T_out,H,W]
         let t_out = seg_video.dim(1)?;
@@ -513,6 +563,360 @@ pub(crate) fn generate_with_observer<C: Deref<Target = Components>>(
         frames,
         fps: job.fps,
         audio: None,
+    })
+}
+
+/// Staged S+D+A+T SCAIL-2 generation driver (`SW-7440`): conditioning (UMT5 -> drop+sync ->
+/// CLIP -> drop+sync -> VAE-encode -> drop+sync) releases all conditioning weights before
+/// loading/streaming `Scail2Dit`, and `Scail2Dit` drops + synchronizes before loading the VAE
+/// decoder.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_staged_with_observer_and_memory(
+    loaders: &StagedLoaders<'_>,
+    te_cfg: &TextEncoderConfig,
+    job: &Scail2Job,
+    memory: Option<candle_gen::gen_core::GenerationMemory>,
+    cancel: &CancelFlag,
+    mut observer: Option<&mut dyn PhaseObserver>,
+    on_progress: &mut dyn FnMut(Progress),
+) -> CResult<GenerationOutput> {
+    let attn_budget = crate::memory_strategy::attention_budget_from_memory(memory)?;
+    let decode_cap = crate::memory_strategy::selected_decode_cap(memory)?;
+    let block_window = crate::memory_strategy::transformer_window_from_memory(memory)?;
+    if job.driving_frames.is_empty() {
+        return Err(CandleError::Msg(
+            "scail2: a driving video is required".into(),
+        ));
+    }
+    if job.driving_masks.len() != job.driving_frames.len() {
+        return Err(CandleError::Msg(format!(
+            "scail2: driving_masks ({}) must match driving_frames ({})",
+            job.driving_masks.len(),
+            job.driving_frames.len()
+        )));
+    }
+    let segments = job_segments(job)?;
+    if job.steps == 0 {
+        return Err(CandleError::Msg("scail2: steps must be positive".into()));
+    }
+    let (tw, th) = validate_job_geometry(job.width, job.height)?;
+    let cfg_disabled = job.guidance <= 1.0;
+    candle_gen::execution::policy(
+        "scail2_segment_policy",
+        serde_json::json!({
+            "length": job.segment_len, "overlap": job.segment_overlap,
+            "guidance_bits": job.guidance.to_bits(), "cfg_disabled": cfg_disabled,
+            "replace": job.replace_flag, "vae": "z16_causal_streaming_no_spatial_tiles",
+            "staged": true
+        }),
+    );
+
+    let dev = loaders.device;
+    let mut out_pieces: Vec<Tensor> = Vec::new();
+    let mut prev_history_pixel: Option<Tensor> = None;
+    let seg_count = segments.len();
+    let mut prepared: Option<StagedPrepared> = None;
+
+    for segment in &segments {
+        let seg_idx = segment.identity.pass;
+        let (seg_start, seg_end) = (segment.source.start, segment.source.end);
+        let mut sched = FlowScheduler::new(job.sampler, job.steps, job.shift);
+        let phase = segment.denoise_phase(
+            job.sampler,
+            sched.sigmas().iter().map(|&sigma| sigma as f32).collect(),
+            job.seed,
+        );
+        let active = candle_gen::execution::enter_video_phase(
+            &phase,
+            cancel,
+            observer
+                .as_mut()
+                .map(|obs| &mut **obs as &mut dyn PhaseObserver),
+        )?;
+        let conditioning = match &prepared {
+            Some(conditioning) => conditioning,
+            None => {
+                let built = prepare_staged(
+                    loaders,
+                    te_cfg,
+                    job,
+                    &segments,
+                    cancel,
+                    on_progress,
+                    (tw, th),
+                    cfg_disabled,
+                )?;
+                prepared.insert(built)
+            }
+        };
+        let (lat_h, lat_w) = conditioning.latent_size;
+        let pose_latent = &conditioning.pose_latents[seg_idx];
+        let lat_t = pose_latent.dim(1)?;
+        if lat_t != phase.latent_frames as usize {
+            return Err(CandleError::Msg(format!(
+                "scail2: pose encoder produced {lat_t} latent frames for {} source frames, expected {}",
+                seg_end - seg_start,
+                phase.latent_frames
+            )));
+        }
+
+        let dmask_seg = conditioning
+            .driving_mask
+            .narrow(1, seg_start, seg_end - seg_start)?;
+        let dmask_half = downsample_half(&dmask_seg)?.to_device(dev)?;
+        let driving_masks = extract_and_compress_mask_to_latent(&dmask_half, TEMPORAL_STRIDE)?;
+
+        let null_noisy = Tensor::zeros((28, lat_t, lat_h, lat_w), DType::F32, dev)?;
+        let ref_masks = Tensor::cat(&[&conditioning.ref_mask_28, &null_noisy], 1)?;
+
+        let (history_latent, history_mask) = match &prev_history_pixel {
+            Some(hp) if seg_idx > 0 => {
+                cancel.check_or(|| CandleError::Canceled)?;
+                let hl = {
+                    let vae = (loaders.load_vae_encoder)()?;
+                    vae_encode_cthw(&vae, hp)?
+                };
+                (loaders.sync)()?;
+                let h_t = hl.dim(1)?.min(lat_t);
+                let ones = Tensor::ones((4, h_t, lat_h, lat_w), DType::F32, dev)?;
+                let hm = if h_t < lat_t {
+                    let z = Tensor::zeros((4, lat_t - h_t, lat_h, lat_w), DType::F32, dev)?;
+                    Tensor::cat(&[&ones, &z], 1)?
+                } else {
+                    ones
+                };
+                (Some(hl), Some(hm))
+            }
+            _ => (None, None),
+        };
+
+        let noise =
+            candle_gen_wan::pipeline::create_noise(phase.seed, 16, lat_t, lat_h, lat_w, dev)?
+                .reshape((16, lat_t, lat_h, lat_w))?;
+
+        // Stage 2: load/stream Scail2Dit -> denoise -> drop DiT + synchronize before VAE decode.
+        cancel.check_or(|| CandleError::Canceled)?;
+        let latent = {
+            let dit = (loaders.load_dit)(block_window, cancel)?;
+            crate::common::with_scail2_attn_scores_budget(attn_budget, || {
+                denoise_segment(
+                    &phase,
+                    seg_count,
+                    &noise,
+                    history_latent.as_ref(),
+                    cancel,
+                    on_progress,
+                    |i, x, latent| {
+                        let t = sched.timestep(i);
+                        let mut inp = Scail2Inputs {
+                            x,
+                            ref_latent: &conditioning.ref_latent,
+                            ref_masks: &ref_masks,
+                            pose_latent,
+                            driving_masks: &driving_masks,
+                            history_mask: history_mask.as_ref(),
+                            additional_ref_latent: conditioning.additional_ref_latent.as_ref(),
+                            additional_ref_masks: conditioning.additional_ref_masks.as_ref(),
+                            clip_fea: &conditioning.clip_fea,
+                            context: &conditioning.context,
+                            t,
+                            replace_flag: job.replace_flag,
+                        };
+                        let pred_cond = dit
+                            .forward(&inp)
+                            .map_err(|err| map_forward_err(err, cancel))?;
+                        let pred = if cfg_disabled {
+                            pred_cond
+                        } else {
+                            if cancel.is_cancelled() {
+                                return Err(CandleError::Canceled);
+                            }
+                            inp.context = &conditioning.context_null;
+                            let pred_uncond = dit
+                                .forward(&inp)
+                                .map_err(|err| map_forward_err(err, cancel))?;
+                            cfg_combine(&pred_uncond, &pred_cond, job.guidance)?
+                        };
+                        Ok(sched.step(&pred, latent)?)
+                    },
+                )
+            })?
+        };
+        (loaders.sync)()?;
+        active.finish()?;
+
+        // Stage 3: load VAE decoder -> decode segment -> drop VAE + synchronize.
+        cancel.check_or(|| CandleError::Canceled)?;
+        if seg_idx + 1 == seg_count {
+            on_progress(Progress::Decoding);
+        }
+        let z5 = latent.reshape((1, 16, lat_t, lat_h, lat_w))?;
+        let video = {
+            let vae = (loaders.load_vae_decoder)()?;
+            if decode_cap.is_some() {
+                vae.decode_budgeted_with_cancel_and_tile_cap(&z5, cancel, decode_cap)?
+            } else {
+                vae.decode_with_cancel(&z5, cancel)?
+            }
+        };
+        (loaders.sync)()?;
+        let (_, vc, vt, vh, vw) = video.dims5()?;
+        let seg_video = video.reshape((vc, vt, vh, vw))?;
+        let t_out = seg_video.dim(1)?;
+
+        let keep_from = segment.history_frames;
+        let piece = seg_video.narrow(1, keep_from, t_out - keep_from)?;
+        out_pieces.push(piece);
+
+        let ov = segments
+            .get(seg_idx + 1)
+            .map_or(0, |next| next.history_frames);
+        if ov > 0 {
+            prev_history_pixel = Some(seg_video.narrow(1, t_out - ov, ov)?.contiguous()?);
+        }
+    }
+
+    let piece_refs: Vec<&Tensor> = out_pieces.iter().collect();
+    let full = Tensor::cat(&piece_refs, 1)?;
+    let (fc, ft, fh, fw) = full.dims4()?;
+    let frames = frames_to_images(&full.reshape((1, fc, ft, fh, fw))?)?;
+    Ok(GenerationOutput::Video {
+        frames,
+        fps: job.fps,
+        audio: None,
+    })
+}
+
+struct StagedPrepared {
+    ref_latent: Tensor,
+    ref_mask_28: Tensor,
+    pose_latents: Vec<Tensor>,
+    driving_mask: Tensor,
+    additional_ref_latent: Option<Tensor>,
+    additional_ref_masks: Option<Tensor>,
+    context: Tensor,
+    context_null: Tensor,
+    clip_fea: Tensor,
+    latent_size: (usize, usize),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_staged(
+    loaders: &StagedLoaders<'_>,
+    te_cfg: &TextEncoderConfig,
+    job: &Scail2Job,
+    segments: &[Scail2Segment],
+    cancel: &CancelFlag,
+    on_progress: &mut dyn FnMut(Progress),
+    render_size: (usize, usize),
+    cfg_disabled: bool,
+) -> CResult<StagedPrepared> {
+    let (tw, th) = render_size;
+    let dev = loaders.device;
+    cancel.check_or(|| CandleError::Canceled)?;
+    let ref_chw = image_to_chw(job.reference.image, tw, th, Interp::Bicubic, dev)?;
+    let ref_mask_chw = image_to_chw(job.reference.mask, tw, th, Interp::Bilinear, dev)?;
+    let driving = stack_frames(job.driving_frames, tw, th)?;
+    let driving_mask = stack_masks(job.driving_masks, tw, th)?;
+    let ref_mask_28 = extract_and_compress_mask_to_latent(
+        &ref_mask_chw.reshape((3, 1, th, tw))?,
+        TEMPORAL_STRIDE,
+    )?;
+
+    // Stage 1a: UMT5 text encode -> drop TE + sync.
+    cancel.check_or(|| CandleError::Canceled)?;
+    let (context, context_null) = {
+        let (te, tok) = (loaders.load_text_encoder)()?;
+        let pad_id = te_cfg.pad_token_id.max(0) as u32;
+        candle_gen::gen_core::with_prompt_encoding(
+            on_progress,
+            || -> std::result::Result<_, candle_gen::CandleError> {
+                let context = encode_text(&te, &tok, job.prompt, pad_id, dev)?;
+                let context_null = if cfg_disabled {
+                    context.clone()
+                } else {
+                    encode_text(&te, &tok, job.negative_prompt, pad_id, dev)?
+                };
+                Ok((context, context_null))
+            },
+        )?
+    };
+    (loaders.sync)()?;
+
+    // Stage 1b: CLIP reference-image features -> drop CLIP + sync.
+    cancel.check_or(|| CandleError::Canceled)?;
+    let clip_fea = {
+        let clip = (loaders.load_clip)()?;
+        let pixel = clip_preprocess(&ref_chw.reshape((1, 3, th, tw))?, 224)?;
+        clip.encode(&pixel)?
+    };
+    (loaders.sync)()?;
+
+    // Stage 1c: VAE-encode reference, optional additional references, and segment pose latents ->
+    // drop VAE + sync before DiT loads.
+    cancel.check_or(|| CandleError::Canceled)?;
+    let (ref_latent, additional_ref_latent, additional_ref_masks, pose_latents) = {
+        let vae = (loaders.load_vae_encoder)()?;
+        let ref_latent = vae_encode_cthw(&vae, &ref_chw.reshape((3, 1, th, tw))?)?;
+        let (additional_ref_latent, additional_ref_masks) = if job.additional.is_empty() {
+            (None, None)
+        } else {
+            let encoded = map_additional_references(
+                &job.additional,
+                cancel,
+                |c| {
+                    let img = image_to_chw(c.image, tw, th, Interp::Bicubic, dev)?
+                        .reshape((3, 1, th, tw))?;
+                    vae_encode_cthw(&vae, &img)
+                },
+                |c| {
+                    let mk = image_to_chw(c.mask, tw, th, Interp::Bilinear, dev)?
+                        .reshape((3, 1, th, tw))?;
+                    Ok(extract_and_compress_mask_to_latent(&mk, TEMPORAL_STRIDE)?)
+                },
+            )?;
+            let (lats, masks): (Vec<_>, Vec<_>) = encoded.into_iter().unzip();
+            let lr: Vec<&Tensor> = lats.iter().collect();
+            let mr: Vec<&Tensor> = masks.iter().collect();
+            (Some(Tensor::cat(&lr, 1)?), Some(Tensor::cat(&mr, 1)?))
+        };
+        let mut pose_latents = Vec::with_capacity(segments.len());
+        for segment in segments {
+            cancel.check_or(|| CandleError::Canceled)?;
+            let pose_seg = driving.narrow(
+                0,
+                segment.source.start,
+                segment.source.end - segment.source.start,
+            )?;
+            let pose_half = downsample_half(&pose_seg)?;
+            let pose_cthw = pose_half
+                .permute((1, 0, 2, 3))?
+                .contiguous()?
+                .to_device(dev)?;
+            pose_latents.push(vae_encode_cthw(&vae, &pose_cthw)?);
+        }
+        (
+            ref_latent,
+            additional_ref_latent,
+            additional_ref_masks,
+            pose_latents,
+        )
+    };
+    (loaders.sync)()?;
+
+    let lat_h = ref_latent.dim(2)?;
+    let lat_w = ref_latent.dim(3)?;
+    Ok(StagedPrepared {
+        ref_latent,
+        ref_mask_28,
+        pose_latents,
+        driving_mask,
+        additional_ref_latent,
+        additional_ref_masks,
+        context,
+        context_null,
+        clip_fea,
+        latent_size: (lat_h, lat_w),
     })
 }
 
@@ -1230,5 +1634,85 @@ mod tests {
             !later_conditioning_entered,
             "later text/image conditioning must not begin"
         );
+    }
+
+    #[test]
+    fn staged_driver_honors_cancel_before_loading_any_component() {
+        let img = sample_image(32, 32, 7);
+        let frames = vec![sample_image(32, 32, 3); 5];
+        let job = super::Scail2Job {
+            prompt: "test",
+            negative_prompt: "",
+            width: 32,
+            height: 32,
+            reference: CharacterRef {
+                image: &img,
+                mask: &img,
+            },
+            additional: Vec::new(),
+            driving_frames: &frames,
+            driving_masks: &frames,
+            replace_flag: false,
+            seed: 42,
+            steps: 1,
+            shift: 5.0,
+            guidance: 1.0,
+            sampler: super::Sampler::Euler,
+            fps: 16,
+            segment_len: 5,
+            segment_overlap: 1,
+        };
+        let dev = Device::Cpu;
+        let load_te = || -> super::CResult<_> { panic!("text encoder loaded after cancel") };
+        let load_clip = || -> super::CResult<_> { panic!("clip loaded after cancel") };
+        let load_vae_enc = || -> super::CResult<_> { panic!("vae encoder loaded after cancel") };
+        let load_vae_dec = || -> super::CResult<_> { panic!("vae decoder loaded after cancel") };
+        let load_dit = |_: Option<usize>, _: &CancelFlag| -> super::CResult<_> {
+            panic!("dit loaded after cancel")
+        };
+        let sync = || -> super::CResult<()> { Ok(()) };
+        let loaders = super::StagedLoaders {
+            device: &dev,
+            load_text_encoder: &load_te,
+            load_clip: &load_clip,
+            load_vae_encoder: &load_vae_enc,
+            load_vae_decoder: &load_vae_dec,
+            load_dit: &load_dit,
+            sync: &sync,
+        };
+        let cancel = CancelFlag::new();
+        cancel.cancel();
+        let err = super::generate_staged_with_observer_and_memory(
+            &loaders,
+            &super::TextEncoderConfig::umt5_xxl(),
+            &job,
+            Some(candle_gen::gen_core::GenerationMemory {
+                stage_residency: true,
+                ..Default::default()
+            }),
+            &cancel,
+            None,
+            &mut |_| panic!("progress emitted after cancel"),
+        )
+        .expect_err("cancelled staged run must abort before loading");
+        assert!(matches!(err, CandleError::Canceled), "got {err:?}");
+    }
+
+    #[test]
+    fn map_forward_err_preserves_cancel_flag_as_typed_canceled() {
+        let live = CancelFlag::new();
+        let plain = candle_gen::candle_core::Error::Msg("other".into());
+        assert!(matches!(
+            super::map_forward_err(plain, &live),
+            CandleError::Candle(_)
+        ));
+
+        let cancelled = CancelFlag::new();
+        cancelled.cancel();
+        let wrapped = candle_gen::candle_core::Error::wrap(CandleError::Canceled);
+        assert!(matches!(
+            super::map_forward_err(wrapped, &cancelled),
+            CandleError::Canceled
+        ));
     }
 }

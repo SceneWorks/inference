@@ -42,10 +42,11 @@ use crate::decode::step::{StepModel, StepOutput, StepRequest, StepTokens, TreeOu
 use crate::error::{Error, Result};
 use crate::models::block_draft::{DraftShadowHead, TargetHead};
 use crate::models::{
-    BlockDraft, BlockDraftContext, BlockDraftPrefixSnapshot, Qwen35Cache, Qwen35Model,
+    BlockDraft, BlockDraftContext, BlockDraftPrefixSnapshot, CausalLm, Qwen35Cache, Qwen35Model,
 };
 use crate::primitives::attention::AttnFormulation;
 use crate::primitives::input_ids;
+use crate::primitives::StepKvCache;
 
 #[cfg(test)]
 mod tree_tests;
@@ -75,6 +76,10 @@ impl<'m> TappedQwen35<'m> {
 
 impl StepModel for TappedQwen35<'_> {
     type Cache = Qwen35Cache;
+
+    fn single_row_target(&self) -> bool {
+        self.model.single_row_target()
+    }
 
     fn new_cache(&self) -> Qwen35Cache {
         StepModel::new_cache(self.model)
@@ -173,8 +178,142 @@ impl StepModel for TappedQwen35<'_> {
     }
 }
 
-/// A block draft as the engine's proposer over a [`TappedQwen35`] target, whichever its format:
-/// both yield per-row candidates and a predecessor-conditioned score table
+/// A Gemma 4 [`CausalLm`] as a block draft's target (SW-7413): its hidden rows are the
+/// pre-final-norm decoder outputs of `layers` (0-based, mapped from 1-based
+/// `aux_hidden_state_layer_ids`), concatenated, capped at the last `keep` rows (E5).
+pub struct TappedCausalLm<'m> {
+    /// The target decoder.
+    pub model: &'m CausalLm,
+    /// The 0-based decoder layer indices whose outputs the draft reads.
+    pub layers: Vec<usize>,
+    /// The most rows a step returns (`None`: all).
+    pub keep: Option<usize>,
+}
+
+impl<'m> TappedCausalLm<'m> {
+    /// `model` tapped for `draft`.
+    pub fn for_draft(model: &'m CausalLm, draft: &BlockDraft) -> Self {
+        Self {
+            model,
+            layers: draft.config().target_layer_ids.clone(),
+            keep: draft.config().context_rows(),
+        }
+    }
+}
+
+impl StepModel for TappedCausalLm<'_> {
+    type Cache = StepKvCache;
+
+    fn new_cache(&self) -> StepKvCache {
+        StepModel::new_cache(self.model)
+    }
+
+    fn new_cache_for(&self, capacity: usize, overshoot: usize) -> Result<StepKvCache> {
+        StepModel::new_cache_for(self.model, capacity, overshoot)
+    }
+
+    fn attn_formulation(&self, cache: &StepKvCache) -> AttnFormulation {
+        StepModel::attn_formulation(self.model, cache)
+    }
+
+    fn graph_support(&self) -> std::result::Result<(), &'static str> {
+        StepModel::graph_support(self.model)
+    }
+
+    fn device(&self) -> &candle_core::Device {
+        StepModel::device(self.model)
+    }
+
+    fn vocab_size(&self) -> usize {
+        StepModel::vocab_size(self.model)
+    }
+
+    fn stage_step(&self, cache: &mut StepKvCache, tokens: &StepTokens<'_>) -> Result<()> {
+        StepModel::stage_step(self.model, cache, tokens)
+    }
+
+    fn forward_step(
+        &self,
+        cache: &mut StepKvCache,
+        request: StepRequest<'_>,
+    ) -> Result<StepOutput> {
+        self.model
+            .forward_step_tapped(cache, request, Some((&self.layers, self.keep)))
+    }
+
+    fn tree_unsupported(&self, cache: &StepKvCache) -> Option<&'static str> {
+        StepModel::tree_unsupported(self.model, cache)
+    }
+
+    fn forward_tree(&self, cache: &mut StepKvCache, tree: &TreeVerify<'_>) -> Result<TreeOutput> {
+        StepModel::forward_tree(self.model, cache, tree)
+    }
+
+    fn shared_kv(
+        &self,
+        cache: &StepKvCache,
+    ) -> Result<Option<crate::models::gemma4_assistant::Gemma4SharedKv>> {
+        StepModel::shared_kv(self.model, cache)
+    }
+}
+
+/// Target model seam borrowed by [`BlockDraftProposer`] for block embedding and LM-head scoring.
+#[derive(Clone, Copy)]
+enum BlockDraftTargetModel<'d> {
+    Qwen35(&'d Qwen35Model),
+    Causal(&'d CausalLm),
+}
+
+impl<'d> BlockDraftTargetModel<'d> {
+    fn vocab_size(&self) -> usize {
+        match self {
+            Self::Qwen35(m) => StepModel::vocab_size(*m),
+            Self::Causal(m) => StepModel::vocab_size(*m),
+        }
+    }
+
+    fn embed_host(&self, block: &[i32]) -> Result<Tensor> {
+        match self {
+            Self::Qwen35(m) => m.embed_known_ids(block, || input_ids(block, m.device())),
+            // CRITICAL (SW-7413): RedHatAI DFlash2 consumes RAW unscaled `embed_tokens.weight`.
+            Self::Causal(m) => {
+                let ids = input_ids(block, StepModel::device(*m))?;
+                m.embed_raw(&ids)
+            }
+        }
+    }
+
+    fn embed_device(
+        &self,
+        block: &[i32],
+        cur_ids: &Tensor,
+        mask_id: u32,
+        len: usize,
+    ) -> Result<Tensor> {
+        match self {
+            Self::Qwen35(m) => m.embed_known_ids(block, || {
+                let masks = Tensor::full(mask_id, (1, len - 1), m.device())?;
+                Ok(Tensor::cat(&[cur_ids, &masks], 1)?)
+            }),
+            // CRITICAL (SW-7413): RedHatAI DFlash2 consumes RAW unscaled `embed_tokens.weight`.
+            Self::Causal(m) => {
+                let masks = Tensor::full(mask_id, (1, len - 1), StepModel::device(*m))?;
+                let ids = Tensor::cat(&[cur_ids, &masks], 1)?;
+                m.embed_raw(&ids)
+            }
+        }
+    }
+
+    fn as_target_head(&self) -> &'d dyn TargetHead {
+        match self {
+            Self::Qwen35(m) => *m,
+            Self::Causal(m) => *m,
+        }
+    }
+}
+
+/// A block draft as the engine's proposer over a [`TappedQwen35`] or [`TappedCausalLm`] target,
+/// whichever its format: both yield per-row candidates and a predecessor-conditioned score table
 /// ([`BlockDraft::propose`]) the proposer walks into the linear proposal.
 ///
 /// Its only state is the draft's context ([`BlockDraftContext`]): the target-confirmed rows, never
@@ -183,9 +322,10 @@ impl StepModel for TappedQwen35<'_> {
 /// rollback and the context never holds overwritten history (E2).
 pub struct BlockDraftProposer<'d> {
     draft: &'d BlockDraft,
-    target: &'d Qwen35Model,
+    target: BlockDraftTargetModel<'d>,
     shadow: Option<&'d DraftShadowHead>,
     context: Option<BlockDraftContext>,
+    context_complete: bool,
     resume: Option<BlockDraftContext>,
     capture_at: Vec<usize>,
     captured: Vec<BlockDraftPrefixSnapshot>,
@@ -204,11 +344,22 @@ pub struct BlockDraftProposer<'d> {
 impl<'d> BlockDraftProposer<'d> {
     /// A proposer over `draft`, embedding its blocks and scoring its rows with `target`.
     pub fn new(draft: &'d BlockDraft, target: &'d Qwen35Model) -> Self {
+        Self::with_target(draft, BlockDraftTargetModel::Qwen35(target))
+    }
+
+    /// A proposer over `draft`, embedding its blocks (raw unscaled) and scoring its rows (raw
+    /// unsoftcapped) with a Gemma 4 `CausalLm` target (SW-7413).
+    pub fn for_causal(draft: &'d BlockDraft, target: &'d CausalLm) -> Self {
+        Self::with_target(draft, BlockDraftTargetModel::Causal(target))
+    }
+
+    fn with_target(draft: &'d BlockDraft, target: BlockDraftTargetModel<'d>) -> Self {
         Self {
             draft,
             target,
             shadow: None,
             context: None,
+            context_complete: false,
             resume: None,
             capture_at: Vec::new(),
             captured: Vec::new(),
@@ -236,6 +387,24 @@ impl<'d> BlockDraftProposer<'d> {
     /// Take all snapshots captured during warm-up.
     pub fn take_captured_all(&mut self) -> Vec<BlockDraftPrefixSnapshot> {
         std::mem::take(&mut self.captured)
+    }
+
+    /// Snapshot the live draft context after generation (for `PrefixReuse::AnyPrefix` conversation
+    /// storage), returning `Ok(None)` when the context is absent, empty, or incomplete (missing
+    /// in-window history before its first row).
+    pub fn snapshot_current(&self) -> Result<Option<BlockDraftPrefixSnapshot>> {
+        let Some(ctx) = self.context.as_ref() else {
+            return Ok(None);
+        };
+        if ctx.rows() == 0 {
+            return Ok(None);
+        }
+        let keep = self.draft.config().context_rows();
+        let complete = self.context_complete || keep.is_some_and(|w| ctx.rows() >= w);
+        if !complete {
+            return Ok(None);
+        }
+        self.draft.snapshot_context(ctx).map(Some)
     }
 
     /// Warm a leading pure-text span `prompt` (with `hidden` covering the newly prefilled tail)
@@ -311,6 +480,7 @@ impl<'d> BlockDraftProposer<'d> {
         if capture_end && can_capture_at(prompt.len()) {
             self.captured.push(self.draft.snapshot_context(&context)?);
         }
+        self.context_complete = can_capture_at(prompt.len());
         self.context = Some(context);
         self.candidates.clear();
         self.table.clear();
@@ -327,7 +497,7 @@ impl<'d> BlockDraftProposer<'d> {
     fn draft_head(&self) -> &'d dyn TargetHead {
         match self.shadow {
             Some(shadow) => shadow,
-            None => self.target,
+            None => self.target.as_target_head(),
         }
     }
 
@@ -384,7 +554,7 @@ impl<'d> BlockDraftProposer<'d> {
         let len = block_len(draft.causal(), cfg.block_size, depth, ctx.budget_drafts);
         let mut block = vec![ctx.cur];
         block.resize(len, cfg.mask_token_id as i32);
-        let embeds = target.embed_known_ids(&block, || input_ids(&block, target.device()))?;
+        let embeds = target.embed_host(&block)?;
         let context = self
             .context
             .as_ref()
@@ -400,7 +570,7 @@ impl<'d> BlockDraftProposer<'d> {
         self.draft_forwards += 1;
         self.candidates = candidates;
         self.table = table;
-        Ok(StepModel::vocab_size(target))
+        Ok(target.vocab_size())
     }
 
     /// Run one draft proposal completely on the device (`[1, depth]` `U32`), clearing host-side
@@ -415,10 +585,7 @@ impl<'d> BlockDraftProposer<'d> {
         let len = block_len(draft.causal(), cfg.block_size, depth, ctx.budget_drafts);
         let mut block = vec![ctx.cur];
         block.resize(len, cfg.mask_token_id as i32);
-        let embeds = target.embed_known_ids(&block, || {
-            let masks = Tensor::full(cfg.mask_token_id as u32, (1, len - 1), target.device())?;
-            Ok(Tensor::cat(&[ctx.cur_ids, &masks], 1)?)
-        })?;
+        let embeds = target.embed_device(&block, ctx.cur_ids, cfg.mask_token_id as u32, len)?;
         let context = self
             .context
             .as_ref()

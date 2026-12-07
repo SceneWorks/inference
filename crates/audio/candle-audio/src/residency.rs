@@ -210,6 +210,12 @@ pub fn prepared_audio_execution_observer(
     let lifetimes = component_lifetimes_for_route(route);
     let strategy = match request_memory {
         Some(mem)
+            if mem.stream_transformer_blocks
+                && contract_implements(&contract, MemoryStrategy::BoundedTransformerResidency) =>
+        {
+            MemoryStrategy::BoundedTransformerResidency
+        }
+        Some(mem)
             if mem.chunk_attention
                 && contract_implements(&contract, MemoryStrategy::BoundedAttention) =>
         {
@@ -256,7 +262,7 @@ pub fn prepared_audio_execution_observer(
         },
         calibration_abi,
         calibration_fingerprint,
-        load_shape: LoadShape::EagerMaterialization,
+        load_shape: spec.load_shape,
         mode: MemoryMode::Other("audio".into()),
         has_reference: false,
         use_pid: false,

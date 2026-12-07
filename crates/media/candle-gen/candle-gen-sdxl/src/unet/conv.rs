@@ -78,6 +78,17 @@ impl Conv2d {
         }
         Ok(())
     }
+
+    pub(crate) fn base_weight_bytes(&self) -> u64 {
+        candle_gen::train::block_swap::conv2d_bytes(&self.inner)
+    }
+
+    /// Move ONLY the frozen base convolution weights onto `device`, leaving any trainable
+    /// additive conv-LoRA residuals resident on their training device (`SW-7433`).
+    pub(crate) fn migrate_frozen_base(&mut self, device: &Device) -> Result<()> {
+        self.inner = candle_gen::train::block_swap::conv2d_to_device(&self.inner, device)?;
+        Ok(())
+    }
 }
 
 impl Module for Conv2d {

@@ -17,6 +17,8 @@ use mlx_gen::codecs::causal3d_kit::{
     CausalConv3d as KitCausalConv3d, SpatialPadMode3d, TemporalPadMode3d,
 };
 use mlx_gen::codecs::{LatentCodec, LatentDecoder, SEEDVR2_TILING_LAW};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::tiling::TilingConfig;
 use mlx_gen::gen_core::{LatentSpace, TilingLaw, SEEDVR2_VIDEO_LATENT_SPACE};
 use mlx_gen::nn::{group_norm, silu};
@@ -494,10 +496,15 @@ pub struct Seedvr2Vae {
 
 impl Seedvr2Vae {
     pub fn from_weights(w: &Weights) -> Result<Self> {
-        let cfg = VaeConfig::seedvr2();
+        Self::from_weights_with_config(w, &VaeConfig::seedvr2())
+    }
+
+    /// Build a SeedVR2 3D causal video VAE with an explicit [`VaeConfig`] (also used by tiny
+    /// synthetic parity fixtures).
+    pub fn from_weights_with_config(w: &Weights, cfg: &VaeConfig) -> Result<Self> {
         Ok(Self {
-            encoder: Encoder3d::load(w, &cfg)?,
-            decoder: Decoder3d::load(w, &cfg)?,
+            encoder: Encoder3d::load(w, cfg)?,
+            decoder: Decoder3d::load(w, cfg)?,
             scaling_factor: cfg.scaling_factor,
             spatial_scale: cfg.spatial_scale,
         })
@@ -525,6 +532,18 @@ impl Seedvr2Vae {
         let z = multiply(&z, Array::from_f32(1.0 / self.scaling_factor))?;
         self.decoder.forward(&z)
     }
+}
+
+fn validate_decode_tiling(tiling: &TilingConfig) -> Result<()> {
+    if tiling.temporal.is_some() {
+        return Err(Error::Unsupported(
+            "seedvr2 vae decode_tiled does not support inner temporal tiling (the causal 3D \
+             decoder maps f=1 -> 1 frame and f>=2 -> f*4 frames); use outer temporal chunking \
+             (video::plan_chunks) instead"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 impl LatentCodec for Seedvr2Vae {
@@ -559,21 +578,41 @@ impl LatentCodec for Seedvr2Vae {
         if cancel.is_some_and(CancelFlag::is_cancelled) {
             return Err(Error::Canceled);
         }
+        validate_decode_tiling(tiling)?;
         let was_4d = latents.ndim() == 4;
         let z5 = if was_4d {
             latents.expand_dims(2)?
         } else {
             latents.clone()
         };
-        let vae_tiling = self
+        let mut vae_tiling = self
             .tiling_law()
             .to_vae_tiling()
             .expect("seedvr2 tiling law exposes VaeTiling");
         let sh = z5.shape();
-        let plan = tiling.plan(vae_tiling, sh[2], sh[3], sh[4]);
-        let out = mlx_gen::vae_tiling::tiled_decode(&z5, &plan, [2, 3, 4], cancel, |tile| {
-            Seedvr2Vae::decode(self, tile)
-        })?;
+        // SeedVR2's causal 3D decoder outputs 1 frame for f=1 and f*4 frames for f>=2
+        // (not 1 + (f-1)*4); temporal chunking handles inter-chunk causal overlap outside the VAE.
+        vae_tiling.causal_temporal = false;
+        if sh[2] == 1 {
+            vae_tiling.temporal_scale = 1;
+        }
+        let out = if !tiling.needs_tiling(vae_tiling, sh[2], sh[3], sh[4]) {
+            Seedvr2Vae::decode(self, &z5)?
+        } else {
+            let plan = tiling.plan(vae_tiling, sh[2], sh[3], sh[4]);
+            mlx_gen::vae_tiling::tiled_decode_with_hooks(
+                &z5,
+                &plan,
+                [2, 3, 4],
+                cancel,
+                |tile| Seedvr2Vae::decode(self, tile),
+                |accumulators| {
+                    MlxExecPolicy::new().materialize_all(accumulators.iter().copied())?;
+                    Ok(())
+                },
+                mlx_rs::memory::clear_cache,
+            )?
+        };
         if was_4d && out.shape()[2] == 1 {
             Ok(out.squeeze_axes(&[2])?)
         } else {
@@ -692,5 +731,41 @@ mod stage_tests {
         cmp("d_convout", &o, io.require("d_convout").unwrap());
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED vae::stage_tests::decoder_stage_localize");
+    }
+
+    #[test]
+    fn decode_tiled_refuses_inner_temporal_tiling_and_accepts_spatial_only() {
+        use mlx_gen::gen_core::tiling::{SpatialTiling, TemporalTiling};
+
+        let spatial_only = TilingConfig {
+            spatial: Some(SpatialTiling {
+                tile_px: 512,
+                overlap_px: 64,
+            }),
+            temporal: None,
+        };
+        assert!(validate_decode_tiling(&spatial_only).is_ok());
+
+        let with_temporal = TilingConfig {
+            spatial: Some(SpatialTiling {
+                tile_px: 512,
+                overlap_px: 64,
+            }),
+            temporal: Some(TemporalTiling {
+                tile_frames: 8,
+                overlap_frames: 4,
+            }),
+        };
+        let err = validate_decode_tiling(&with_temporal)
+            .expect_err("inner temporal VAE tiling must be refused");
+        assert!(
+            matches!(err, Error::Unsupported(_)),
+            "expected typed Unsupported, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("temporal chunking"),
+            "error should direct callers to outer temporal chunking, got: {msg}"
+        );
     }
 }

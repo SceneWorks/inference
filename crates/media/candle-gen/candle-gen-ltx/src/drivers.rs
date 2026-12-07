@@ -125,6 +125,9 @@ fn check_schedule_match<L>(
             schedule.num_steps()
         )));
     }
+    if input.span.start == 0 {
+        candle_gen::step_cache::reset_cache();
+    }
     Ok(())
 }
 
@@ -145,6 +148,7 @@ fn make_step_info(
     next_sigma: f32,
     kind: DriverEvaluationKind,
 ) -> DriverStepInfo {
+    candle_gen::step_cache::begin_step(step, total_outer_steps);
     DriverStepInfo {
         pass,
         phase,

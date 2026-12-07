@@ -118,6 +118,11 @@ impl PromptSegment {
 
 /// Renders a conversation into a prompt the tokenizer then encodes.
 pub trait ChatTemplate {
+    /// Whether the template specifies a supported pair of structural reply markers for tool calls.
+    fn supports_strict_tool_completion(&self) -> bool {
+        false
+    }
+
     /// Render `messages`. When `add_generation_prompt` is set, append the opening of an assistant
     /// turn so the model continues as the assistant.
     fn render(&self, messages: &[Message], add_generation_prompt: bool) -> Result<String>;
@@ -164,6 +169,26 @@ impl ChatTemplate for Llama3Template {
             out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
         }
         Ok(out)
+    }
+}
+
+/// What Python's `str.strip` removes: Unicode whitespace plus the four ASCII separators.
+pub(crate) fn is_python_space(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\x1c'..='\x1f')
+}
+
+/// Write an `f64` using Python `repr(float)` / `str(float)` spelling (shared by Qwen4 and Gemma 4).
+pub(crate) fn format_python_f64<W: std::fmt::Write + ?Sized>(writer: &mut W, value: f64) {
+    let scientific = format!("{value:e}");
+    let (digits, exponent) = scientific.split_once('e').expect("exponent form");
+    let exponent: i32 = exponent.parse().expect("exponent");
+    if value != 0.0 && !(-4..16).contains(&exponent) {
+        let sign = if exponent < 0 { '-' } else { '+' };
+        let _ = write!(writer, "{digits}e{sign}{:02}", exponent.abs());
+    } else if value.fract() == 0.0 {
+        let _ = write!(writer, "{value:.1}");
+    } else {
+        let _ = write!(writer, "{value}");
     }
 }
 
@@ -272,6 +297,14 @@ impl JinjaChatTemplate {
 }
 
 impl ChatTemplate for JinjaChatTemplate {
+    fn supports_strict_tool_completion(&self) -> bool {
+        let source = self.source();
+        let tagged = source.contains("<tool_call>") && source.contains("</tool_call>");
+        let bare_json = source.contains("respond with JSON for a function call");
+        let gemma4 = source.contains("<|tool_call>") && source.contains("<tool_call|>");
+        (tagged ^ gemma4) && !bare_json
+    }
+
     fn render(&self, messages: &[Message], add_generation_prompt: bool) -> Result<String> {
         self.render_with(
             messages,
@@ -557,9 +590,147 @@ fn format_date(fmt: &str, y: i64, m: u32, d: u32) -> String {
     out
 }
 
+/// Default thinking open/close markers (`"<think>"`, `"</think>"`).
+pub const DEFAULT_THINKING_MARKERS: (&str, &str) = ("<think>", "</think>");
+
+/// Gemma 4 thinking open/close markers (`"<|channel>thought\n"`, `"<channel|>"`).
+pub const GEMMA4_THINKING_MARKERS: (&str, &str) = ("<|channel>thought\n", "<channel|>");
+
+/// Whether a rendered prompt ends with an **unclosed** reasoning block inside its control segments
+/// ([`PromptSegment::control`]), ignoring caller [`PromptSegment::data`] text so literal
+/// `"<think>"` or `"<|channel>thought\n"` in user messages never primes reasoning segmentation.
+pub fn prompt_opens_thinking_segments(segments: &[PromptSegment], open: &str, close: &str) -> bool {
+    let control_only: String = segments
+        .iter()
+        .filter(|segment| segment.control)
+        .map(|segment| segment.text.as_str())
+        .collect();
+    prompt_opens_thinking_str(&control_only, open, close)
+}
+
+/// String form of [`prompt_opens_thinking_segments`], matching the last `open` marker that appears
+/// after any `close` marker (or with no `close`).
+pub fn prompt_opens_thinking_str(prompt: &str, open: &str, close: &str) -> bool {
+    match prompt.rfind(open) {
+        None => false,
+        Some(open_idx) => prompt
+            .rfind(close)
+            .is_none_or(|close_idx| open_idx > close_idx),
+    }
+}
+
+/// Chat template selection result: the template renderer plus its advertised request capabilities
+/// and output marker/tool configuration.
+pub struct ResolvedChatTemplate {
+    pub template: Box<dyn ChatTemplate>,
+    pub supports_thinking: bool,
+    pub supports_reasoning_effort: bool,
+    pub supports_preserve_thinking: bool,
+    pub supports_tools: bool,
+    pub tool_call_format: Option<crate::tool::ToolCallFormat>,
+    pub thinking_markers: (&'static str, &'static str),
+}
+
+impl ResolvedChatTemplate {
+    /// Typed built-in chat template for models whose format isolates control tokens in
+    /// [`PromptSegment`]s (`Qwen4` via [`Qwen4Moe`](crate::qwen4::Qwen4Moe) or canonical
+    /// [`Architecture::Gemma4`](crate::model_config::Architecture::Gemma4)).
+    pub fn builtin(
+        arch: crate::model_config::Architecture,
+        qwen4: Option<&crate::qwen4::Qwen4Moe>,
+    ) -> Option<Self> {
+        if let Some(q) = qwen4 {
+            return Some(Self {
+                template: Box::new(crate::qwen4::Qwen4ChatTemplate::new(q.temporal_patch_size)),
+                supports_thinking: true,
+                supports_reasoning_effort: true,
+                supports_preserve_thinking: true,
+                supports_tools: true,
+                tool_call_format: Some(crate::tool::ToolCallFormat::Qwen4),
+                thinking_markers: DEFAULT_THINKING_MARKERS,
+            });
+        }
+        if arch == crate::model_config::Architecture::Gemma4 {
+            return Some(Self {
+                template: Box::new(crate::gemma4::Gemma4ChatTemplate::new()),
+                supports_thinking: true,
+                supports_reasoning_effort: false,
+                supports_preserve_thinking: true,
+                supports_tools: true,
+                tool_call_format: Some(crate::tool::ToolCallFormat::Gemma4),
+                thinking_markers: GEMMA4_THINKING_MARKERS,
+            });
+        }
+        None
+    }
+
+    /// Inspect a Jinja template's source for supported request controls and reply syntax.
+    pub fn from_jinja(template: JinjaChatTemplate) -> Self {
+        let source = template.source();
+        let supports_thinking = source.contains("enable_thinking");
+        let supports_reasoning_effort = source.contains("reasoning_effort");
+        let supports_preserve_thinking = source.contains("preserve_thinking");
+        let supports_tools = source.contains("tool_call");
+        let tool_call_format = crate::tool::ToolCallFormat::from_template_source(source);
+        let thinking_markers = if source.contains("<|channel>thought") {
+            GEMMA4_THINKING_MARKERS
+        } else {
+            DEFAULT_THINKING_MARKERS
+        };
+        Self {
+            template: Box::new(template),
+            supports_thinking,
+            supports_reasoning_effort,
+            supports_preserve_thinking,
+            supports_tools,
+            tool_call_format,
+            thinking_markers,
+        }
+    }
+
+    /// Typed Llama-3 fallback when no Jinja template is shipped.
+    pub fn llama3_default() -> Self {
+        Self {
+            template: Box::new(Llama3Template),
+            supports_thinking: false,
+            supports_reasoning_effort: false,
+            supports_preserve_thinking: false,
+            supports_tools: false,
+            tool_call_format: None,
+            thinking_markers: DEFAULT_THINKING_MARKERS,
+        }
+    }
+
+    /// Construct a [`ThinkingSegmenter`](crate::ThinkingSegmenter) matching this template's markers.
+    pub fn thinking_segmenter(&self) -> crate::ThinkingSegmenter {
+        crate::ThinkingSegmenter::new(self.thinking_markers.0, self.thinking_markers.1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_tool_completion_admits_known_qwen_template_markers() {
+        let qwen38 = JinjaChatTemplate::new(include_str!(
+            "../../../../docs/reference/qwen38/chat_template.jinja"
+        ));
+        let qwen4 = crate::qwen4::Qwen4ChatTemplate::new(2);
+        for template in [&qwen38 as &dyn ChatTemplate, &qwen4] {
+            assert!(template.supports_strict_tool_completion());
+        }
+
+        for source in [
+            "{{ message.tool_calls }}",
+            "<tool_call>",
+            "respond with JSON for a function call",
+            "<tool_call></tool_call> or respond with JSON for a function call",
+        ] {
+            assert!(!JinjaChatTemplate::new(source).supports_strict_tool_completion());
+        }
+        assert!(!Llama3Template.supports_strict_tool_completion());
+    }
     use crate::message::{Message, Role};
 
     #[test]
@@ -1067,8 +1238,7 @@ mod tests {
     /// Locate a staged `Qwen/Qwen3-VL-8B-Instruct` snapshot for the real chat-template oracle from an
     /// explicit passed-in env path (`MLX_LLM_QWEN3VL_MODEL` / `QWEN3VL_SNAPSHOT`). Inference never
     /// self-fetches or derives a cache location (epic 13657). `None` ⇒ the gated test self-skips
-    /// cleanly (CI sets the var for sc-8077).
-    #[cfg(test)]
+    /// `None` ⇒ the gated test self-skips cleanly (CI sets the var for sc-8077).
     fn qwen3vl_snapshot_dir() -> Option<std::path::PathBuf> {
         for var in ["MLX_LLM_QWEN3VL_MODEL", "QWEN3VL_SNAPSHOT"] {
             if let Ok(path) = std::env::var(var) {

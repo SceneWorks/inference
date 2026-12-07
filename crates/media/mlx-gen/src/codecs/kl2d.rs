@@ -3121,7 +3121,7 @@ mod tests {
         assert_eq!(flux3.normalization, Some(FLUX3_BATCHNORM_NORMALIZATION));
         assert_eq!(
             flux3.tiling_law.spatial.quality_class,
-            TilingQualityClass::UntiledLaunchBounded
+            TilingQualityClass::ExactGlobalNormHalo
         );
     }
 

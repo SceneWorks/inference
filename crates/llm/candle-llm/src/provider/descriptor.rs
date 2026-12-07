@@ -110,8 +110,20 @@ pub(super) fn provider_descriptor_on(backend: core_llm::DecodeBackend) -> TextLl
                 supports_hybrid_boundaries: true,
             }),
             supports_lora_adapter: true,
+            image_soft_token_budgets: Vec::new(),
         },
     }
+}
+
+/// Populate or clear `image_soft_token_budgets` to agree with `d.capabilities.supports_vision`.
+pub(super) fn sync_gemma4_vision_budgets(d: &mut TextLlmDescriptor, cfg: &ModelConfig) {
+    d.capabilities.image_soft_token_budgets = if d.capabilities.supports_vision {
+        cfg.gemma4_vision()
+            .map(|v| v.supported_budgets())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 }
 
 /// A descriptor reflecting a *loaded* model: family from the dispatched architecture and the context
@@ -121,6 +133,7 @@ pub(super) fn descriptor_for(cfg: &ModelConfig, device: &Device) -> TextLlmDescr
     d.family = cfg.architecture.family().to_string();
     d.capabilities.max_context_tokens = cfg.max_position_embeddings.max(0) as usize;
     d.capabilities.supports_lora_adapter = false;
+    sync_gemma4_vision_budgets(&mut d, cfg);
     d
 }
 
@@ -131,7 +144,8 @@ pub(super) fn descriptor_for_qwen35(cfg: &Qwen35Config, device: &Device) -> Text
     let mut d = provider_descriptor_on(crate::device::decode_backend(device));
     d.family = Architecture::Qwen35.family().to_string();
     d.capabilities.max_context_tokens = cfg.max_position_embeddings.max(0) as usize;
-    d.capabilities.supports_lora_adapter = cfg.sensenova_loop.is_none() && cfg.moe.is_none();
+    d.capabilities.supports_lora_adapter =
+        cfg.sensenova_loop.is_none() && (cfg.moe.is_none() || cfg.qwen4.is_some());
     d
 }
 
@@ -260,16 +274,17 @@ pub fn can_load_vision(spec: &LoadSpec) -> bool {
             && v.get("vision_config").is_some()
             && v.pointer("/components/vision").and_then(Value::as_bool) == Some(true);
     }
-    let qwen_vl = v.get("vision_config").is_some()
+    let qwen_vl = v.get("vision_config").is_some_and(Value::is_object)
         && matches!(
             Architecture::from_config(&v),
             Ok(Architecture::Qwen35) | Ok(Architecture::Qwen3Vl)
         )
         && Qwen4Moe::from_config(&v).is_ok();
-    // Gemma 4 is deliberately absent: its vision path is loaded but unvalidated and therefore
-    // unadvertised (see `gemma4_vision_is_validated`). The probe must agree with the loaded
-    // descriptor, or a model-first vision-required load would resolve here and then be rejected.
-    qwen_vl
+    // Canonical Gemma 4 (`model_type: "gemma4"` / `Gemma4ForConditionalGeneration`) serves its
+    // ViT vision tower (`gemma4_vision`); `Gemma4Unified` (12B) remains disabled on vision.
+    let gemma4_vision = matches!(Architecture::from_config(&v), Ok(Architecture::Gemma4))
+        && gemma4_multimodal(&v, "vision_config", "image_token_id");
+    qwen_vl || gemma4_vision
 }
 
 /// Weightless per-snapshot **audio** probe (core-llm `weightless_audio`, sc-18772): does this
@@ -308,7 +323,7 @@ pub(super) fn probe_config(spec: &LoadSpec) -> Option<serde_json::Value> {
 /// exactly the advertised-but-absent case. The load path refuses such a config for the same reason,
 /// which keeps probe and loader agreeing.
 pub(super) fn gemma4_multimodal(v: &serde_json::Value, block: &str, token_key: &str) -> bool {
-    if v.get(block).is_none() {
+    if !v.get(block).is_some_and(Value::is_object) {
         return false;
     }
     if !matches!(Architecture::from_config(v), Ok(a) if a.is_gemma4()) {
@@ -378,7 +393,7 @@ pub fn can_load(spec: &LoadSpec) -> bool {
     let arch = Architecture::from_config(&v);
     let serves_multimodal = matches!(arch, Ok(Architecture::Qwen35) | Ok(Architecture::Qwen3Vl))
         || matches!(arch, Ok(a) if a.is_gemma4());
-    if v.get("vision_config").is_some() && !serves_multimodal {
+    if v.get("vision_config").is_some_and(Value::is_object) && !serves_multimodal {
         return false;
     }
     arch.is_ok() && Qwen4Moe::from_config(&v).is_ok()

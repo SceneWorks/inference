@@ -917,6 +917,34 @@ impl BlockDraftPrefixSnapshot {
         self.next
     }
 
+    /// Return a snapshot aligned to `len` (`next == len`), slicing `[0..len]` when this snapshot
+    /// retains all rows from position `0` (`rows == next >= len`), or `None` when older rows
+    /// inside the draft's window were already evicted before `len`.
+    pub(crate) fn slice_to(&self, len: usize) -> Result<Option<Self>> {
+        let next = self.next.max(0) as usize;
+        if len == next {
+            return Ok(Some(self.clone()));
+        }
+        if len == 0 || len > next {
+            return Ok(None);
+        }
+        if self.rows() != next {
+            return Ok(None);
+        }
+        let mut keys = Vec::with_capacity(self.keys.len());
+        let mut values = Vec::with_capacity(self.values.len());
+        for (k, v) in self.keys.iter().zip(&self.values) {
+            keys.push(k.narrow(2, 0, len)?.force_contiguous()?);
+            values.push(v.narrow(2, 0, len)?.force_contiguous()?);
+        }
+        Ok(Some(Self {
+            identity: self.identity.clone(),
+            keys,
+            values,
+            next: len as i32,
+        }))
+    }
+
     /// Synthetic snapshot for non-inference prefix-cache accounting & isolation unit tests.
     #[cfg(test)]
     pub(crate) fn dummy_for_test(
@@ -2264,6 +2292,27 @@ impl BlockDraft {
         {
             let _ = ctx;
             (0, 0, None)
+        }
+    }
+
+    /// Test-only helper exposing projected + normalized DFlash2 context rows (`[1, n, hidden]`).
+    #[cfg(test)]
+    pub(crate) fn test_project_context(&self, taps: &Tensor) -> Result<Tensor> {
+        let body = self.body();
+        let taps = taps.to_dtype(body.dtype)?;
+        rms_norm(&body.fc.forward(&taps)?, &body.hidden_norm, body.eps())
+    }
+
+    /// Test-only helper exposing normalized DFlash2 draft block rows (`[T - 1, hidden]`).
+    #[cfg(test)]
+    pub(crate) fn test_dflash2_block_rows(
+        &self,
+        ctx: &BlockDraftContext,
+        embeds: &Tensor,
+    ) -> Result<Tensor> {
+        match self {
+            Self::DFlash2(d) => d.block(ctx, embeds),
+            Self::DSpine(_) => Err(Error::Msg("expected DFlash2 block draft".into())),
         }
     }
 }

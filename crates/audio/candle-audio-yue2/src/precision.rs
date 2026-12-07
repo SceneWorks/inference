@@ -471,6 +471,59 @@ pub fn weight_residency(
     r
 }
 
+/// Price host-streamed MoT layer residency of `plan` (`OPT-20`) on `backend` in compute dtype
+/// `compute` with a streaming window of `window` layers.
+///
+/// Trunk tensors (`embed_tokens`, `model.norm`, `lm_head`, and NAR heads) stay resident on
+/// `backend`. All decoder layers (`model.layers.*`, both AR and NAR paths) stay host-resident in
+/// [`Residency::host_bytes`], and because AR and NAR paths never execute concurrently, peak device
+/// weight residency is `trunk + max_chunk(min(window, layers) × active_path)`.
+pub fn streamed_weight_residency(
+    plan: &[PlannedTensor],
+    backend: Backend,
+    compute: DType,
+    window: usize,
+) -> gen_core::Result<Residency> {
+    if window == 0 {
+        return Err(gen_core::Error::Unsupported(
+            "yue2: host-streamed layer window must be >= 1".into(),
+        ));
+    }
+    let mut trunk_device = 0u64;
+    let mut host_layers = 0u64;
+    let mut per_layer: std::collections::BTreeMap<usize, (u64, u64)> =
+        std::collections::BTreeMap::new();
+    for t in plan {
+        if let Some(rest) = t.name.strip_prefix("model.layers.") {
+            if let Some((idx_str, leaf)) = rest.split_once('.') {
+                if let Ok(idx) = idx_str.parse::<usize>() {
+                    host_layers += loaded_bytes(t.storage, &t.logical_shape, Backend::Cpu, compute);
+                    let dev = loaded_bytes(t.storage, &t.logical_shape, backend, compute);
+                    let entry = per_layer.entry(idx).or_insert((0, 0));
+                    if leaf.starts_with("nar_") {
+                        entry.1 += dev;
+                    } else {
+                        entry.0 += dev;
+                    }
+                    continue;
+                }
+            }
+        }
+        trunk_device += loaded_bytes(t.storage, &t.logical_shape, backend, compute);
+    }
+    let layers: Vec<(u64, u64)> = per_layer.into_values().collect();
+    let mut peak_window = 0u64;
+    for chunk in layers.chunks(window) {
+        let ar_sum: u64 = chunk.iter().map(|(ar, _)| *ar).sum();
+        let nar_sum: u64 = chunk.iter().map(|(_, nar)| *nar).sum();
+        peak_window = peak_window.max(ar_sum.max(nar_sum));
+    }
+    Ok(Residency {
+        device_bytes: trunk_device + peak_window,
+        host_bytes: host_layers,
+    })
+}
+
 /// Whether an owner-visible precision / distribution item is settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecisionStatus {
@@ -699,6 +752,43 @@ mod tests {
             fp8.device_bytes as f64 / 1e9,
             fp8.host_bytes as f64 / 1e9,
         );
+    }
+
+    #[test]
+    fn streamed_residency_drops_yue2_device_peak_to_one_layer_plus_trunk() {
+        for tier in Tier::ALL {
+            let p = plan_of(tier);
+            let resident = weight_residency(&p, Backend::Cuda, DType::BF16, false);
+            let w1 = streamed_weight_residency(&p, Backend::Cuda, DType::BF16, 1).unwrap();
+            let w2 = streamed_weight_residency(&p, Backend::Cuda, DType::BF16, 2).unwrap();
+            let w4 = streamed_weight_residency(&p, Backend::Cuda, DType::BF16, 4).unwrap();
+            assert!(
+                w1.device_bytes < w2.device_bytes
+                    && w2.device_bytes < w4.device_bytes
+                    && w4.device_bytes < resident.device_bytes,
+                "{tier}: w1={} w2={} w4={} resident={}",
+                w1.device_bytes,
+                w2.device_bytes,
+                w4.device_bytes,
+                resident.device_bytes
+            );
+            assert!(w1.host_bytes > 0);
+            assert_eq!(w1.host_bytes, w2.host_bytes);
+            assert_eq!(w1.host_bytes, w4.host_bytes);
+            // Window increment equals exactly 1 active path's bytes.
+            let one_path = w2.device_bytes - w1.device_bytes;
+            assert_eq!(w4.device_bytes - w1.device_bytes, one_path * 3);
+        }
+        // Released BF16 YuE2-3B on CUDA: ~7.26 GB resident -> ~1.63 GB at window=1 (trunk ~1.53 GB + 1 path ~102 MB).
+        let bf16_res = weight_residency(&plan_of(Tier::Bf16), Backend::Cuda, DType::BF16, false);
+        let bf16_w1 =
+            streamed_weight_residency(&plan_of(Tier::Bf16), Backend::Cuda, DType::BF16, 1).unwrap();
+        assert!(bf16_res.device_bytes > 7_000_000_000);
+        assert!(bf16_w1.device_bytes < 1_750_000_000);
+        assert!(matches!(
+            streamed_weight_residency(&plan_of(Tier::Bf16), Backend::Cuda, DType::BF16, 0),
+            Err(gen_core::Error::Unsupported(_))
+        ));
     }
 
     #[test]

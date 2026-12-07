@@ -1,0 +1,1660 @@
+{
+  "schema_version": 1,
+  "kind": "qwen4-official-builds",
+  "feature": "SW-F395",
+  "item": "SW-7388",
+  "downstream_consumer": "DevWorks/DW-468",
+  "model": {
+    "repository": "Qwen/Qwen4-35B-A3B",
+    "revision": "849378c8db0d4537b7c6731738147378729d8920",
+    "license": "Apache-2.0",
+    "model_type": "qwen4_moe"
+  },
+  "generated_by": "python3 scripts/release/qwen4_official_manifest.py write --tier-revision q4:candle=951fbb7ac3744ecb7edc421227c4320d4157d40f --tier-revision q4:mlx=9530cfc25e8cfa80771f262bbc91dd48a8e23d4f --tier-revision q8:candle=951fbb7ac3744ecb7edc421227c4320d4157d40f --tier-revision q8:mlx=9530cfc25e8cfa80771f262bbc91dd48a8e23d4f --evidence-revision q4:candle=c599884130e74b5364ed4195c4f05e24fcb6fcb7 --evidence-revision q4:mlx=f2c70e1bbee8be41d1f41aba40670bc0ec0c392f --evidence-revision q8:candle=343d973f308f04268999432889c3ef205972ae81 --evidence-revision q8:mlx=d32c0dc7ad8b6d5111e9ad4100f8307c82535725 --run bf16:mlx=47657686917 --run q4:mlx=47663059467 --run q8:mlx=47665533867 --run bf16:candle=47659212289 --run q4:candle=47660819930 --run q8:candle=47662424247",
+  "path_convention": "Every file path is relative to the repository root at the build's revision; a tier's paths already begin with its subfolder, so do not join subfolder and path.",
+  "efforts_note": "reasoning_efforts are those the loaded model offers (its capabilities.reasoning_efforts). Thinking off is not an effort: thinking_can_be_disabled (capabilities.supports_thinking) says a request may turn it off. default_effort is what a request without an effort gets.",
+  "default_effort_source": "crates/contracts/core-llm/src/qwen4/chat.rs:138 (DEFAULT_REASONING_EFFORT)",
+  "capabilities_note": "capabilities is the loaded model's record, unchanged. max_new_tokens 0 means unspecified (TextLlmCapabilities::max_new_tokens): the model declares no cap on a request's max_new_tokens, so request validation applies none.",
+  "revision_note": "A tier's revision is the commit to download; evidence_revision is the commit its capability run loaded. The two differ at most in README.md and SOURCE_REVISION.json files (checked through the Hub's tree API by the generator and by `check --hub`).",
+  "builds": [
+    {
+      "build": "bf16",
+      "backend": "mlx",
+      "repository": "Qwen/Qwen4-35B-A3B",
+      "revision": "849378c8db0d4537b7c6731738147378729d8920",
+      "subfolder": "",
+      "content": "the source's weight files, unchanged",
+      "storage": "Qwen's safetensors, unchanged",
+      "files": [
+        {
+          "path": ".gitattributes",
+          "size": 2348,
+          "sha256": "5d76896964ae0c772979e2b81e46f0b3721c7a1c34339b0d96f2a933bac2279c"
+        },
+        {
+          "path": "LICENSE",
+          "size": 11544,
+          "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+        },
+        {
+          "path": "README-tokenizer.md",
+          "size": 7431,
+          "sha256": "2470b1f6cfb53ba6315270c97cf290e8cd5458a491cc5cd5a47c64709428df75"
+        },
+        {
+          "path": "README.md",
+          "size": 16298,
+          "sha256": "7703ae6c7d083ae929fdc70e014905f8b97b6417ca750bbeed2a71eca670a47e"
+        },
+        {
+          "path": "config.json",
+          "size": 3831,
+          "sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+        },
+        {
+          "path": "configuration.json",
+          "size": 29,
+          "sha256": "8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa"
+        },
+        {
+          "path": "encoding_qwen4.py",
+          "size": 32745,
+          "sha256": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7"
+        },
+        {
+          "path": "generation_config.json",
+          "size": 201,
+          "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+        },
+        {
+          "path": "model-00001-of-00033.safetensors",
+          "size": 3840087952,
+          "sha256": "8c92922add67a7155277f19a690a2c55714d8076cacfee9d773be4a81c1d8980"
+        },
+        {
+          "path": "model-00002-of-00033.safetensors",
+          "size": 3840087968,
+          "sha256": "d2a8ff40a2b7c3b35748dea244a2ccd6e39a8cb7a9fffa27d5bf7e1afd40fefb"
+        },
+        {
+          "path": "model-00003-of-00033.safetensors",
+          "size": 3840087968,
+          "sha256": "cfd22a6460b68b546f030d45ec2b3aadb8533ec7bf892ec7465f5fb17eaebe71"
+        },
+        {
+          "path": "model-00004-of-00033.safetensors",
+          "size": 3840087968,
+          "sha256": "04315039a4bf4e8db8015ea58252997982064e70ff1c05de0f8b012d99e3b1be"
+        },
+        {
+          "path": "model-00005-of-00033.safetensors",
+          "size": 3840087968,
+          "sha256": "41d12065433d708ff932f6afab0023fdf7a11cb739ed48cafd683614f583a044"
+        },
+        {
+          "path": "model-00006-of-00033.safetensors",
+          "size": 3840087968,
+          "sha256": "d1ed925b6c04a25805199b398ddc6b36c13a65fe533a1d5760b98c3e6918fdce"
+        },
+        {
+          "path": "model-00007-of-00033.safetensors",
+          "size": 3840087968,
+          "sha256": "0bd48269eebf069e28e7ae44f1b63313e10a69c2bcfa1319d2240d3a2d892751"
+        },
+        {
+          "path": "model-00008-of-00033.safetensors",
+          "size": 3840087968,
+          "sha256": "c1db7c60efe11de5d13915f2fb76cbaff5377fc10ec1888aaf800c36cb893779"
+        },
+        {
+          "path": "model-00009-of-00033.safetensors",
+          "size": 3840087976,
+          "sha256": "e46d2f21ee3bacce976e531a09bc08b37609e9ed4c4929cf9b973592b9efe640"
+        },
+        {
+          "path": "model-00010-of-00033.safetensors",
+          "size": 3840087976,
+          "sha256": "5351b09ce9de1f430a3c50b90a1b6b6c17eef3b3299d8468ffc378b0908a5017"
+        },
+        {
+          "path": "model-00011-of-00033.safetensors",
+          "size": 3657863056,
+          "sha256": "fffcdb3f48d07ba205a2c268e33de09fdbe8e6f84134a84f61c2f24bba984e81"
+        },
+        {
+          "path": "model-00012-of-00033.safetensors",
+          "size": 3758097088,
+          "sha256": "40d540e2978e05d088f83514012da5d0af293fc93bfb6805922915eddc41bbfd"
+        },
+        {
+          "path": "model-00013-of-00033.safetensors",
+          "size": 3221226048,
+          "sha256": "9f0e53b093e383e5094d78776288912ddd6f22cb455ae11911167e207d6f6561"
+        },
+        {
+          "path": "model-00014-of-00033.safetensors",
+          "size": 3221226048,
+          "sha256": "b90ae5dfa42b65d406537bf7325bf66e2458e535271c8988b259ee7705d56cb0"
+        },
+        {
+          "path": "model-00015-of-00033.safetensors",
+          "size": 3221226048,
+          "sha256": "c7981bd332476b6f129b9b06a082b5200792eaa23c78a8f66c45c78b601c93e0"
+        },
+        {
+          "path": "model-00016-of-00033.safetensors",
+          "size": 3221226048,
+          "sha256": "d16bc0f0645b20b3e69b62c9b0ad70464cf4507158da52af3d4a41dbcea16eb6"
+        },
+        {
+          "path": "model-00017-of-00033.safetensors",
+          "size": 3221291720,
+          "sha256": "29ff0d4b9865f8f3eb8f9b880838d694784f2d30e073ce9778db59d221be74bb"
+        },
+        {
+          "path": "model-00018-of-00033.safetensors",
+          "size": 3221226048,
+          "sha256": "a09b09057cdb1621da2715158b94b9f90ba69aec5ca7e2e854fdd0ef7e3bab2a"
+        },
+        {
+          "path": "model-00019-of-00033.safetensors",
+          "size": 3238003400,
+          "sha256": "3aef173e0c7d7d9d57cad34ca7fd8ddf25cd388d954b66584351a1cbe1477ee8"
+        },
+        {
+          "path": "model-00020-of-00033.safetensors",
+          "size": 3223389032,
+          "sha256": "5fe2bf09c2b79565ba1e7ca0b9073696b2c7f640c4fbae14ea764b7e1cfaee29"
+        },
+        {
+          "path": "model-00021-of-00033.safetensors",
+          "size": 3225420512,
+          "sha256": "3ce355340220964cec43e80402abdead97509ced363795275813aa17111f0607"
+        },
+        {
+          "path": "model-00022-of-00033.safetensors",
+          "size": 3221226048,
+          "sha256": "f3c4b078e4cbe7922797294fbabe4a2c9d53c86dce2f1248a7efbbe6e1120e84"
+        },
+        {
+          "path": "model-00023-of-00033.safetensors",
+          "size": 3221242576,
+          "sha256": "87a0ffac7540780cd412f98ffffd4036b1f944699bd59c8fea445e3f24eac4a4"
+        },
+        {
+          "path": "model-00024-of-00033.safetensors",
+          "size": 3221226048,
+          "sha256": "47f2123ba0debbacf836e9eba9c14b41455f1ffb9a290e55938900f8436a4285"
+        },
+        {
+          "path": "model-00025-of-00033.safetensors",
+          "size": 3222274752,
+          "sha256": "6431fbd1cc52602fb46e742c2a216522212ed3ba4cebc157a107b0251bcb86be"
+        },
+        {
+          "path": "model-00026-of-00033.safetensors",
+          "size": 3221226048,
+          "sha256": "8c23f517390f25e7c0055f106d3e62617f36a8e8155c4b11564d1ff1713baba8"
+        },
+        {
+          "path": "model-00027-of-00033.safetensors",
+          "size": 3292529656,
+          "sha256": "eaa49b3fea36f5f95493041e681e93bb87b593a5e96d64a852cc7200bb0c2f3a"
+        },
+        {
+          "path": "model-00028-of-00033.safetensors",
+          "size": 3223323344,
+          "sha256": "bc0b4441e9367b0bac72c40d5dc34ae289237c9bb9890f1c7d5e74f87f655990"
+        },
+        {
+          "path": "model-00029-of-00033.safetensors",
+          "size": 3221291736,
+          "sha256": "52b574aedde474bc0628d10f5ba200cc7940ae6827ca9925ec438ef0fc058e4c"
+        },
+        {
+          "path": "model-00030-of-00033.safetensors",
+          "size": 3221242576,
+          "sha256": "e740b7b0c20952d7b1469da82fe041473f8e5527b93f71781b4c894050ffc865"
+        },
+        {
+          "path": "model-00031-of-00033.safetensors",
+          "size": 3990681344,
+          "sha256": "9e8e75e76c5ab79ead919ca3cf76d81490caa8f1efef5fe6e6ecf4f0794b5b2c"
+        },
+        {
+          "path": "model-00032-of-00033.safetensors",
+          "size": 3983571640,
+          "sha256": "8b1e94aea5e9092801b0fa849c2d49bf81392c9afc783a76ba04667f459cd2ca"
+        },
+        {
+          "path": "model-00033-of-00033.safetensors",
+          "size": 1775812056,
+          "sha256": "f0a4425c3f49eeae2ef8c75f4f9b9be314281f179d9f09af378951cb9c7f8089"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "size": 150088,
+          "sha256": "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "size": 476,
+          "sha256": "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+        },
+        {
+          "path": "processing_qwen4.py",
+          "size": 31336,
+          "sha256": "8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8"
+        },
+        {
+          "path": "processor_config.json",
+          "size": 132,
+          "sha256": "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+        },
+        {
+          "path": "qwen4_detector.py",
+          "size": 7781,
+          "sha256": "c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05"
+        },
+        {
+          "path": "tiktoken.model",
+          "size": 4827458,
+          "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+        },
+        {
+          "path": "tokenization_qwen4.py",
+          "size": 14766,
+          "sha256": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18"
+        },
+        {
+          "path": "tokenizer-compat/chat_template.jinja",
+          "size": 11897,
+          "sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+        },
+        {
+          "path": "tokenizer-compat/merges.txt",
+          "size": 3600846,
+          "sha256": "c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd"
+        },
+        {
+          "path": "tokenizer-compat/tokenizer.json",
+          "size": 13305274,
+          "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+        },
+        {
+          "path": "tokenizer-compat/tokenizer_config.json",
+          "size": 8645,
+          "sha256": "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+        },
+        {
+          "path": "tokenizer-compat/vocab.json",
+          "size": 6970804,
+          "sha256": "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "size": 7334,
+          "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+        },
+        {
+          "path": "video_preprocessor_config.json",
+          "size": 471,
+          "sha256": "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
+        }
+      ],
+      "license": "Apache-2.0",
+      "source": {
+        "repository": "Qwen/Qwen4-35B-A3B",
+        "revision": "849378c8db0d4537b7c6731738147378729d8920"
+      },
+      "total_bytes": 113675734287,
+      "reasoning_efforts": [
+        "xhigh",
+        "high",
+        "low"
+      ],
+      "default_effort": "high",
+      "thinking_can_be_disabled": true,
+      "capabilities": {
+        "max_context_tokens": 1048576,
+        "max_new_tokens": 0,
+        "supports_system_prompt": true,
+        "supports_vision": true,
+        "supports_video": true,
+        "supports_audio": false,
+        "supports_thinking": true,
+        "supports_reasoning_effort": true,
+        "reasoning_efforts": [
+          "xhigh",
+          "high",
+          "low"
+        ],
+        "model_sampling_defaults": null,
+        "supports_preserve_thinking": true,
+        "supports_tools": true,
+        "speculative": [
+          {
+            "proposer": "mtp",
+            "max_depth": 3,
+            "recommended_depth": 3
+          },
+          {
+            "proposer": "prompt_lookup",
+            "max_depth": 3,
+            "recommended_depth": 3
+          }
+        ],
+        "tree_verify": null,
+        "prefix_checkpoints": {
+          "max_checkpoints_per_request": 4,
+          "supports_document_span": true,
+          "supports_hybrid_boundaries": true
+        },
+        "supported_constraints": [
+          "json",
+          "json_schema"
+        ],
+        "supports_lora_adapter": false
+      },
+      "evidence": {
+        "workflow_run": 47657686917,
+        "url": "https://github.com/SceneWorks/inference/actions/runs/47657686917",
+        "profile": "qwen4-mlx",
+        "provider": "mlx-llama",
+        "load_seconds": 123.086060708,
+        "conversations_finished": [
+          "describe"
+        ]
+      }
+    },
+    {
+      "build": "q4",
+      "backend": "mlx",
+      "repository": "SceneWorks/qwen4-35b-a3b-mlx",
+      "revision": "9530cfc25e8cfa80771f262bbc91dd48a8e23d4f",
+      "evidence_revision": "f2c70e1bbee8be41d1f41aba40670bc0ec0c392f",
+      "subfolder": "q4",
+      "content": "4-bit projections, experts, MTP head and lookup table; 8-bit token embedding and output head; bf16 for the rest, vision encoder included",
+      "storage": "MLX affine groups of 64: 4-bit projections, experts and MTP head, 8-bit token embedding and output head; GGML Q4_0 blocks for the lookup table; bf16 for the rest",
+      "tensor_formats": {
+        "BF16": 992,
+        "I64": 3,
+        "Q4_0": 128,
+        "mlx-affine-4bit-g64": 341,
+        "mlx-affine-8bit-g64": 2
+      },
+      "recipe": "mlx-llm's `prepare_snapshot <source> <folder> q4`",
+      "published_by": {
+        "workflow_run": 47658930818,
+        "url": "https://github.com/SceneWorks/inference/actions/runs/47658930818"
+      },
+      "files": [
+        {
+          "path": "q4/LICENSE",
+          "size": 11544,
+          "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+        },
+        {
+          "path": "q4/README.md",
+          "size": 814,
+          "sha256": "4c0fd86b55625af78663e8011422e4758200fa578ccd2cb08296417924e97b5d"
+        },
+        {
+          "path": "q4/SOURCE_REVISION.json",
+          "size": 873,
+          "sha256": "225b01ec839f97b6d6ddbdf9d07abf9a27c90b848e65c20e8e5e3b7ba732aed7"
+        },
+        {
+          "path": "q4/config.json",
+          "size": 4314,
+          "sha256": "328c3b3fb420e207068722b4379e914d7c5383113dc7dbebbc4f3629e74697f5"
+        },
+        {
+          "path": "q4/generation_config.json",
+          "size": 201,
+          "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+        },
+        {
+          "path": "q4/model-00001.safetensors",
+          "size": 4070350635,
+          "sha256": "e6c05d5e1a04a879175ac68ab174b90fd5767879439236e81d006e0f21553f95"
+        },
+        {
+          "path": "q4/model-00002.safetensors",
+          "size": 4123126286,
+          "sha256": "52cd6e6ad21dfc8a623b42ae89e92f4baf2e192f05547ef4be9e87e592ac0047"
+        },
+        {
+          "path": "q4/model-00003.safetensors",
+          "size": 4235151097,
+          "sha256": "d208719c6607f86046371a249ac51c28adeebc2a9f10172721b9b3ae51a7a62b"
+        },
+        {
+          "path": "q4/model-00004.safetensors",
+          "size": 4121882653,
+          "sha256": "a4914fed8c577e2f80f295860391b55783d45d599a42fbca75b6d7c9a9a4fcc0"
+        },
+        {
+          "path": "q4/model-00005.safetensors",
+          "size": 4235150832,
+          "sha256": "3f7592b30bba14f1e314d0eb747b56002a0e041842ffaa5f77e8c324ce623dbe"
+        },
+        {
+          "path": "q4/model-00006.safetensors",
+          "size": 1408331283,
+          "sha256": "5cd0ae3b74d2c48c0fe0294688a667898c27beb727af546c7efa078e85937fd8"
+        },
+        {
+          "path": "q4/model.safetensors.index.json",
+          "size": 204325,
+          "sha256": "27ec2bf984522c647a80f9c9d14f5d98cb3f7f3fa33f502c869fd8bcd64ff47c"
+        },
+        {
+          "path": "q4/ngram-table-00001-of-00003.safetensors",
+          "size": 4950119768,
+          "sha256": "07bec129a2ce7c1063383d376cdcbca05103132eb650e22f1fc41ab35c2b0ecd"
+        },
+        {
+          "path": "q4/ngram-table-00002-of-00003.safetensors",
+          "size": 4950119600,
+          "sha256": "702bac25eb905a7679ef5cb150a9487402a456ad9e0f9e87a2422e0cc7196dee"
+        },
+        {
+          "path": "q4/ngram-table-00003-of-00003.safetensors",
+          "size": 1620039664,
+          "sha256": "1a5b87c14b30699efa6e0741f5c1fe355b55eb3d1e02df0b30f1de3483323f14"
+        },
+        {
+          "path": "q4/preprocessor_config.json",
+          "size": 476,
+          "sha256": "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+        },
+        {
+          "path": "q4/processor_config.json",
+          "size": 132,
+          "sha256": "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+        },
+        {
+          "path": "q4/tokenizer.json",
+          "size": 13305274,
+          "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+        },
+        {
+          "path": "q4/tokenizer_config.json",
+          "size": 7334,
+          "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+        },
+        {
+          "path": "q4/video_preprocessor_config.json",
+          "size": 471,
+          "sha256": "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
+        }
+      ],
+      "license": "Apache-2.0",
+      "source": {
+        "repository": "Qwen/Qwen4-35B-A3B",
+        "revision": "849378c8db0d4537b7c6731738147378729d8920"
+      },
+      "total_bytes": 33727807576,
+      "reasoning_efforts": [
+        "xhigh",
+        "high",
+        "low"
+      ],
+      "default_effort": "high",
+      "thinking_can_be_disabled": true,
+      "capabilities": {
+        "max_context_tokens": 1048576,
+        "max_new_tokens": 0,
+        "supports_system_prompt": true,
+        "supports_vision": true,
+        "supports_video": true,
+        "supports_audio": false,
+        "supports_thinking": true,
+        "supports_reasoning_effort": true,
+        "reasoning_efforts": [
+          "xhigh",
+          "high",
+          "low"
+        ],
+        "model_sampling_defaults": null,
+        "supports_preserve_thinking": true,
+        "supports_tools": true,
+        "speculative": [
+          {
+            "proposer": "mtp",
+            "max_depth": 3,
+            "recommended_depth": 3
+          },
+          {
+            "proposer": "prompt_lookup",
+            "max_depth": 3,
+            "recommended_depth": 3
+          }
+        ],
+        "tree_verify": null,
+        "prefix_checkpoints": {
+          "max_checkpoints_per_request": 4,
+          "supports_document_span": true,
+          "supports_hybrid_boundaries": true
+        },
+        "supported_constraints": [
+          "json",
+          "json_schema"
+        ],
+        "supports_lora_adapter": false
+      },
+      "evidence": {
+        "workflow_run": 47663059467,
+        "url": "https://github.com/SceneWorks/inference/actions/runs/47663059467",
+        "profile": "qwen4-mlx",
+        "provider": "mlx-llama",
+        "load_seconds": 123.5451795,
+        "conversations_finished": [
+          "describe"
+        ]
+      }
+    },
+    {
+      "build": "q8",
+      "backend": "mlx",
+      "repository": "SceneWorks/qwen4-35b-a3b-mlx",
+      "revision": "9530cfc25e8cfa80771f262bbc91dd48a8e23d4f",
+      "evidence_revision": "d32c0dc7ad8b6d5111e9ad4100f8307c82535725",
+      "subfolder": "q8",
+      "content": "8-bit projections, experts, MTP head, lookup table, token embedding and output head; bf16 for the rest, vision encoder included",
+      "storage": "MLX affine groups of 64, 8-bit: projections, experts, MTP head, token embedding and output head; GGML Q8_0 blocks for the lookup table; bf16 for the rest",
+      "tensor_formats": {
+        "BF16": 992,
+        "I64": 3,
+        "Q8_0": 128,
+        "mlx-affine-8bit-g64": 343
+      },
+      "recipe": "mlx-llm's `prepare_snapshot <source> <folder> q8`",
+      "published_by": {
+        "workflow_run": 47658930818,
+        "url": "https://github.com/SceneWorks/inference/actions/runs/47658930818"
+      },
+      "files": [
+        {
+          "path": "q8/LICENSE",
+          "size": 11544,
+          "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+        },
+        {
+          "path": "q8/README.md",
+          "size": 772,
+          "sha256": "06bb6c573ee8bb36d86ade7903aa8236e9c108f40e5486c63586ef4e9ab398bf"
+        },
+        {
+          "path": "q8/SOURCE_REVISION.json",
+          "size": 826,
+          "sha256": "819b1e382ae8235ac354041c0a8c34e1cebd50ea544cd5c7ef9174b47d2549fe"
+        },
+        {
+          "path": "q8/config.json",
+          "size": 3960,
+          "sha256": "92bf114c34997f0f8ed47bda006a8de229f0f3ed05c79c759584fdde342f3ece"
+        },
+        {
+          "path": "q8/generation_config.json",
+          "size": 201,
+          "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+        },
+        {
+          "path": "q8/model-00001.safetensors",
+          "size": 4163715257,
+          "sha256": "1220f84231aa9dabc7f63fd4d63e683b8b8e00b8ee20b402b83f4f94439f40d0"
+        },
+        {
+          "path": "q8/model-00002.safetensors",
+          "size": 4217873540,
+          "sha256": "80a3d362a8450f6bc45514b654df018ea88b4d32787c475f41ef0e5d604eb4de"
+        },
+        {
+          "path": "q8/model-00003.safetensors",
+          "size": 4021573364,
+          "sha256": "0e618a30df56c0838551bd481c4f83dee84406c7f8e8bf20c3d994f277485251"
+        },
+        {
+          "path": "q8/model-00004.safetensors",
+          "size": 4186281252,
+          "sha256": "19152eeecb20d7b0243a0a7113ed1d0a409210d05fcd7a0278e2aa50b8dbebe0"
+        },
+        {
+          "path": "q8/model-00005.safetensors",
+          "size": 4021573318,
+          "sha256": "8091851deaea15314b1813c1d2b4ece4a4af3134d72c0e52ed398b48a55c2f1d"
+        },
+        {
+          "path": "q8/model-00006.safetensors",
+          "size": 4181891839,
+          "sha256": "b1cb393f0826456794d69f47206fa00e92e83d2a91cc841b5d27e359739488b5"
+        },
+        {
+          "path": "q8/model-00007.safetensors",
+          "size": 4021573390,
+          "sha256": "bc7300edd75dea8ea8751d44bfa410a2f80cdd719fb7ecf6a9e7643ff9d6170d"
+        },
+        {
+          "path": "q8/model-00008.safetensors",
+          "size": 4217873467,
+          "sha256": "26a56d8ef3039b08d4be8408e89f660c5cc1a216e85a33f84e388bbd4e25c61f"
+        },
+        {
+          "path": "q8/model-00009.safetensors",
+          "size": 4560406843,
+          "sha256": "8d00d43fd863040d9d63520903e2a46ca99fa8bd922a25a3e6b2babdfde40c45"
+        },
+        {
+          "path": "q8/model-00010.safetensors",
+          "size": 1831956219,
+          "sha256": "476954a4e55389e6c51e8a22d6327d307cfc79a631cbd5e7b8e207664d4d4aa1"
+        },
+        {
+          "path": "q8/model.safetensors.index.json",
+          "size": 204325,
+          "sha256": "2b8d2a9eb91eb30ec0294d9b568452f97decbe7936a843717d68d64bae595f33"
+        },
+        {
+          "path": "q8/ngram-table-00001-of-00005.safetensors",
+          "size": 4930115200,
+          "sha256": "a6d1491bae6c7956a8739b537fa3e76042a4ec3466873d18dd2b11281f79e6be"
+        },
+        {
+          "path": "q8/ngram-table-00002-of-00005.safetensors",
+          "size": 4930115040,
+          "sha256": "ea52799c052cdfef0f74e63fe09c11cd523d59a1b5d83c03230fe04ae47cce35"
+        },
+        {
+          "path": "q8/ngram-table-00003-of-00005.safetensors",
+          "size": 4930115032,
+          "sha256": "b030e6f8b21ed21028067892e9cdb7406b643a3aaac0ee7f3a719f70b3c456f3"
+        },
+        {
+          "path": "q8/ngram-table-00004-of-00005.safetensors",
+          "size": 4930115032,
+          "sha256": "e6d62d74e89f1d3a7175d2e75b7a0ac7ee15ebf3d2a3266bb749c453fce33fe4"
+        },
+        {
+          "path": "q8/ngram-table-00005-of-00005.safetensors",
+          "size": 2040048136,
+          "sha256": "f14d1c40289a4b15bebd0c3dd7041022324e6b9bcfcde47b911fea314596be35"
+        },
+        {
+          "path": "q8/preprocessor_config.json",
+          "size": 476,
+          "sha256": "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+        },
+        {
+          "path": "q8/processor_config.json",
+          "size": 132,
+          "sha256": "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+        },
+        {
+          "path": "q8/tokenizer.json",
+          "size": 13305274,
+          "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+        },
+        {
+          "path": "q8/tokenizer_config.json",
+          "size": 7334,
+          "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+        },
+        {
+          "path": "q8/video_preprocessor_config.json",
+          "size": 471,
+          "sha256": "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
+        }
+      ],
+      "license": "Apache-2.0",
+      "source": {
+        "repository": "Qwen/Qwen4-35B-A3B",
+        "revision": "849378c8db0d4537b7c6731738147378729d8920"
+      },
+      "total_bytes": 61198762244,
+      "reasoning_efforts": [
+        "xhigh",
+        "high",
+        "low"
+      ],
+      "default_effort": "high",
+      "thinking_can_be_disabled": true,
+      "capabilities": {
+        "max_context_tokens": 1048576,
+        "max_new_tokens": 0,
+        "supports_system_prompt": true,
+        "supports_vision": true,
+        "supports_video": true,
+        "supports_audio": false,
+        "supports_thinking": true,
+        "supports_reasoning_effort": true,
+        "reasoning_efforts": [
+          "xhigh",
+          "high",
+          "low"
+        ],
+        "model_sampling_defaults": null,
+        "supports_preserve_thinking": true,
+        "supports_tools": true,
+        "speculative": [
+          {
+            "proposer": "mtp",
+            "max_depth": 3,
+            "recommended_depth": 3
+          },
+          {
+            "proposer": "prompt_lookup",
+            "max_depth": 3,
+            "recommended_depth": 3
+          }
+        ],
+        "tree_verify": null,
+        "prefix_checkpoints": {
+          "max_checkpoints_per_request": 4,
+          "supports_document_span": true,
+          "supports_hybrid_boundaries": true
+        },
+        "supported_constraints": [
+          "json",
+          "json_schema"
+        ],
+        "supports_lora_adapter": false
+      },
+      "evidence": {
+        "workflow_run": 47665533867,
+        "url": "https://github.com/SceneWorks/inference/actions/runs/47665533867",
+        "profile": "qwen4-mlx",
+        "provider": "mlx-llama",
+        "load_seconds": 122.474345792,
+        "conversations_finished": [
+          "describe"
+        ]
+      }
+    },
+    {
+      "build": "bf16",
+      "backend": "candle",
+      "repository": "Qwen/Qwen4-35B-A3B",
+      "revision": "849378c8db0d4537b7c6731738147378729d8920",
+      "subfolder": "",
+      "content": "the source's weight files, unchanged",
+      "storage": "Qwen's safetensors, unchanged",
+      "files": [
+        {
+          "path": ".gitattributes",
+          "size": 2348,
+          "sha256": "5d76896964ae0c772979e2b81e46f0b3721c7a1c34339b0d96f2a933bac2279c"
+        },
+        {
+          "path": "LICENSE",
+          "size": 11544,
+          "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+        },
+        {
+          "path": "README-tokenizer.md",
+          "size": 7431,
+          "sha256": "2470b1f6cfb53ba6315270c97cf290e8cd5458a491cc5cd5a47c64709428df75"
+        },
+        {
+          "path": "README.md",
+          "size": 16298,
+          "sha256": "7703ae6c7d083ae929fdc70e014905f8b97b6417ca750bbeed2a71eca670a47e"
+        },
+        {
+          "path": "config.json",
+          "size": 3831,
+          "sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+        },
+        {
+          "path": "configuration.json",
+          "size": 29,
+          "sha256": "8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa"
+        },
+        {
+          "path": "encoding_qwen4.py",
+          "size": 32745,
+          "sha256": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7"
+        },
+        {
+          "path": "generation_config.json",
+          "size": 201,
+          "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+        },
+        {
+          "path": "model-00001-of-00033.safetensors",
+          "size": 3840087952,
+          "sha256": "8c92922add67a7155277f19a690a2c55714d8076cacfee9d773be4a81c1d8980"
+        },
+        {
+          "path": "model-00002-of-00033.safetensors",
+          "size": 3840087968,
+          "sha256": "d2a8ff40a2b7c3b35748dea244a2ccd6e39a8cb7a9fffa27d5bf7e1afd40fefb"
+        },
+        {
+          "path": "model-00003-of-00033.safetensors",
+          "size": 3840087968,
+          "sha256": "cfd22a6460b68b546f030d45ec2b3aadb8533ec7bf892ec7465f5fb17eaebe71"
+        },
+        {
+          "path": "model-00004-of-00033.safetensors",
+          "size": 3840087968,
+          "sha256": "04315039a4bf4e8db8015ea58252997982064e70ff1c05de0f8b012d99e3b1be"
+        },
+        {
+          "path": "model-00005-of-00033.safetensors",
+          "size": 3840087968,
+          "sha256": "41d12065433d708ff932f6afab0023fdf7a11cb739ed48cafd683614f583a044"
+        },
+        {
+          "path": "model-00006-of-00033.safetensors",
+          "size": 3840087968,
+          "sha256": "d1ed925b6c04a25805199b398ddc6b36c13a65fe533a1d5760b98c3e6918fdce"
+        },
+        {
+          "path": "model-00007-of-00033.safetensors",
+          "size": 3840087968,
+          "sha256": "0bd48269eebf069e28e7ae44f1b63313e10a69c2bcfa1319d2240d3a2d892751"
+        },
+        {
+          "path": "model-00008-of-00033.safetensors",
+          "size": 3840087968,
+          "sha256": "c1db7c60efe11de5d13915f2fb76cbaff5377fc10ec1888aaf800c36cb893779"
+        },
+        {
+          "path": "model-00009-of-00033.safetensors",
+          "size": 3840087976,
+          "sha256": "e46d2f21ee3bacce976e531a09bc08b37609e9ed4c4929cf9b973592b9efe640"
+        },
+        {
+          "path": "model-00010-of-00033.safetensors",
+          "size": 3840087976,
+          "sha256": "5351b09ce9de1f430a3c50b90a1b6b6c17eef3b3299d8468ffc378b0908a5017"
+        },
+        {
+          "path": "model-00011-of-00033.safetensors",
+          "size": 3657863056,
+          "sha256": "fffcdb3f48d07ba205a2c268e33de09fdbe8e6f84134a84f61c2f24bba984e81"
+        },
+        {
+          "path": "model-00012-of-00033.safetensors",
+          "size": 3758097088,
+          "sha256": "40d540e2978e05d088f83514012da5d0af293fc93bfb6805922915eddc41bbfd"
+        },
+        {
+          "path": "model-00013-of-00033.safetensors",
+          "size": 3221226048,
+          "sha256": "9f0e53b093e383e5094d78776288912ddd6f22cb455ae11911167e207d6f6561"
+        },
+        {
+          "path": "model-00014-of-00033.safetensors",
+          "size": 3221226048,
+          "sha256": "b90ae5dfa42b65d406537bf7325bf66e2458e535271c8988b259ee7705d56cb0"
+        },
+        {
+          "path": "model-00015-of-00033.safetensors",
+          "size": 3221226048,
+          "sha256": "c7981bd332476b6f129b9b06a082b5200792eaa23c78a8f66c45c78b601c93e0"
+        },
+        {
+          "path": "model-00016-of-00033.safetensors",
+          "size": 3221226048,
+          "sha256": "d16bc0f0645b20b3e69b62c9b0ad70464cf4507158da52af3d4a41dbcea16eb6"
+        },
+        {
+          "path": "model-00017-of-00033.safetensors",
+          "size": 3221291720,
+          "sha256": "29ff0d4b9865f8f3eb8f9b880838d694784f2d30e073ce9778db59d221be74bb"
+        },
+        {
+          "path": "model-00018-of-00033.safetensors",
+          "size": 3221226048,
+          "sha256": "a09b09057cdb1621da2715158b94b9f90ba69aec5ca7e2e854fdd0ef7e3bab2a"
+        },
+        {
+          "path": "model-00019-of-00033.safetensors",
+          "size": 3238003400,
+          "sha256": "3aef173e0c7d7d9d57cad34ca7fd8ddf25cd388d954b66584351a1cbe1477ee8"
+        },
+        {
+          "path": "model-00020-of-00033.safetensors",
+          "size": 3223389032,
+          "sha256": "5fe2bf09c2b79565ba1e7ca0b9073696b2c7f640c4fbae14ea764b7e1cfaee29"
+        },
+        {
+          "path": "model-00021-of-00033.safetensors",
+          "size": 3225420512,
+          "sha256": "3ce355340220964cec43e80402abdead97509ced363795275813aa17111f0607"
+        },
+        {
+          "path": "model-00022-of-00033.safetensors",
+          "size": 3221226048,
+          "sha256": "f3c4b078e4cbe7922797294fbabe4a2c9d53c86dce2f1248a7efbbe6e1120e84"
+        },
+        {
+          "path": "model-00023-of-00033.safetensors",
+          "size": 3221242576,
+          "sha256": "87a0ffac7540780cd412f98ffffd4036b1f944699bd59c8fea445e3f24eac4a4"
+        },
+        {
+          "path": "model-00024-of-00033.safetensors",
+          "size": 3221226048,
+          "sha256": "47f2123ba0debbacf836e9eba9c14b41455f1ffb9a290e55938900f8436a4285"
+        },
+        {
+          "path": "model-00025-of-00033.safetensors",
+          "size": 3222274752,
+          "sha256": "6431fbd1cc52602fb46e742c2a216522212ed3ba4cebc157a107b0251bcb86be"
+        },
+        {
+          "path": "model-00026-of-00033.safetensors",
+          "size": 3221226048,
+          "sha256": "8c23f517390f25e7c0055f106d3e62617f36a8e8155c4b11564d1ff1713baba8"
+        },
+        {
+          "path": "model-00027-of-00033.safetensors",
+          "size": 3292529656,
+          "sha256": "eaa49b3fea36f5f95493041e681e93bb87b593a5e96d64a852cc7200bb0c2f3a"
+        },
+        {
+          "path": "model-00028-of-00033.safetensors",
+          "size": 3223323344,
+          "sha256": "bc0b4441e9367b0bac72c40d5dc34ae289237c9bb9890f1c7d5e74f87f655990"
+        },
+        {
+          "path": "model-00029-of-00033.safetensors",
+          "size": 3221291736,
+          "sha256": "52b574aedde474bc0628d10f5ba200cc7940ae6827ca9925ec438ef0fc058e4c"
+        },
+        {
+          "path": "model-00030-of-00033.safetensors",
+          "size": 3221242576,
+          "sha256": "e740b7b0c20952d7b1469da82fe041473f8e5527b93f71781b4c894050ffc865"
+        },
+        {
+          "path": "model-00031-of-00033.safetensors",
+          "size": 3990681344,
+          "sha256": "9e8e75e76c5ab79ead919ca3cf76d81490caa8f1efef5fe6e6ecf4f0794b5b2c"
+        },
+        {
+          "path": "model-00032-of-00033.safetensors",
+          "size": 3983571640,
+          "sha256": "8b1e94aea5e9092801b0fa849c2d49bf81392c9afc783a76ba04667f459cd2ca"
+        },
+        {
+          "path": "model-00033-of-00033.safetensors",
+          "size": 1775812056,
+          "sha256": "f0a4425c3f49eeae2ef8c75f4f9b9be314281f179d9f09af378951cb9c7f8089"
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "size": 150088,
+          "sha256": "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "size": 476,
+          "sha256": "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+        },
+        {
+          "path": "processing_qwen4.py",
+          "size": 31336,
+          "sha256": "8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8"
+        },
+        {
+          "path": "processor_config.json",
+          "size": 132,
+          "sha256": "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+        },
+        {
+          "path": "qwen4_detector.py",
+          "size": 7781,
+          "sha256": "c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05"
+        },
+        {
+          "path": "tiktoken.model",
+          "size": 4827458,
+          "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+        },
+        {
+          "path": "tokenization_qwen4.py",
+          "size": 14766,
+          "sha256": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18"
+        },
+        {
+          "path": "tokenizer-compat/chat_template.jinja",
+          "size": 11897,
+          "sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+        },
+        {
+          "path": "tokenizer-compat/merges.txt",
+          "size": 3600846,
+          "sha256": "c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd"
+        },
+        {
+          "path": "tokenizer-compat/tokenizer.json",
+          "size": 13305274,
+          "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+        },
+        {
+          "path": "tokenizer-compat/tokenizer_config.json",
+          "size": 8645,
+          "sha256": "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+        },
+        {
+          "path": "tokenizer-compat/vocab.json",
+          "size": 6970804,
+          "sha256": "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "size": 7334,
+          "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+        },
+        {
+          "path": "video_preprocessor_config.json",
+          "size": 471,
+          "sha256": "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
+        }
+      ],
+      "license": "Apache-2.0",
+      "source": {
+        "repository": "Qwen/Qwen4-35B-A3B",
+        "revision": "849378c8db0d4537b7c6731738147378729d8920"
+      },
+      "total_bytes": 113675734287,
+      "reasoning_efforts": [
+        "xhigh",
+        "high",
+        "low"
+      ],
+      "default_effort": "high",
+      "thinking_can_be_disabled": true,
+      "capabilities": {
+        "max_context_tokens": 1048576,
+        "max_new_tokens": 0,
+        "supports_system_prompt": true,
+        "supports_vision": true,
+        "supports_video": true,
+        "supports_audio": false,
+        "supports_thinking": true,
+        "supports_reasoning_effort": true,
+        "reasoning_efforts": [
+          "xhigh",
+          "high",
+          "low"
+        ],
+        "model_sampling_defaults": null,
+        "supports_preserve_thinking": true,
+        "supports_tools": true,
+        "speculative": [
+          {
+            "proposer": "mtp",
+            "max_depth": 7,
+            "recommended_depth": 3
+          },
+          {
+            "proposer": "prompt_lookup",
+            "max_depth": 7,
+            "recommended_depth": 4
+          }
+        ],
+        "tree_verify": null,
+        "prefix_checkpoints": {
+          "max_checkpoints_per_request": 4,
+          "supports_document_span": true,
+          "supports_hybrid_boundaries": true
+        },
+        "supported_constraints": [
+          "json",
+          "json_schema"
+        ],
+        "supports_lora_adapter": false
+      },
+      "evidence": {
+        "workflow_run": 47659212289,
+        "url": "https://github.com/SceneWorks/inference/actions/runs/47659212289",
+        "profile": "qwen4-cuda",
+        "provider": "candle-llama",
+        "load_seconds": 37.9339309,
+        "conversations_finished": [
+          "describe"
+        ]
+      }
+    },
+    {
+      "build": "q4",
+      "backend": "candle",
+      "repository": "SceneWorks/qwen4-35b-a3b-candle",
+      "revision": "951fbb7ac3744ecb7edc421227c4320d4157d40f",
+      "evidence_revision": "c599884130e74b5364ed4195c4f05e24fcb6fcb7",
+      "subfolder": "q4",
+      "content": "4-bit projections, experts, MTP head and lookup table; 8-bit token embedding and output head; bf16 for the rest, vision encoder included",
+      "storage": "GGML blocks: Q4_K projections, experts and MTP head, Q8_0 token embedding and output head, Q4_0 lookup table; bf16 for the rest",
+      "tensor_formats": {
+        "BF16": 992,
+        "I64": 3,
+        "Q4_0": 128,
+        "Q4_K": 341,
+        "Q8_0": 2
+      },
+      "recipe": "candle-llm's `prepare_snapshot <source> <folder> q4`",
+      "published_by": {
+        "workflow_run": 47657576113,
+        "url": "https://github.com/SceneWorks/inference/actions/runs/47657576113"
+      },
+      "files": [
+        {
+          "path": "q4/LICENSE",
+          "size": 11544,
+          "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+        },
+        {
+          "path": "q4/README.md",
+          "size": 753,
+          "sha256": "93740081a465693ce00e135a461cb20f99016d4baf55dc8c25a36241062ea0ac"
+        },
+        {
+          "path": "q4/SOURCE_REVISION.json",
+          "size": 812,
+          "sha256": "0db9f6b58342522c03a37d12f7f9798aa092f732b63e008f88fea83b4bbdc242"
+        },
+        {
+          "path": "q4/config.json",
+          "size": 3998,
+          "sha256": "9fb1d3dbcc2df700271989ed8075c3bcab7189375b822ca1ac749da6eaf05cad"
+        },
+        {
+          "path": "q4/generation_config.json",
+          "size": 201,
+          "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+        },
+        {
+          "path": "q4/model-00011-of-00033.safetensors",
+          "size": 326052416,
+          "sha256": "60061e2f74d1abfbbd1552fac5b6797c383682b8426fea2cf392642d981ded21"
+        },
+        {
+          "path": "q4/model-00012-of-00033.safetensors",
+          "size": 1056965272,
+          "sha256": "4be73b7ad0df33ecb1234042f6e6b674b0c4ef288d6124863ba93e5d51b606a2"
+        },
+        {
+          "path": "q4/model-00013-of-00033.safetensors",
+          "size": 905970200,
+          "sha256": "eff2b782917e0e7679b5104af466e866cf384f7e714a054c46aa8871ee25b4a2"
+        },
+        {
+          "path": "q4/model-00014-of-00033.safetensors",
+          "size": 905970200,
+          "sha256": "9b4d89d599f6cfdf63e46d37d5acb10dcaacae0b8c9e1a7bfa3f7bea191a8c92"
+        },
+        {
+          "path": "q4/model-00015-of-00033.safetensors",
+          "size": 905970200,
+          "sha256": "913e2ba5bbac92d54fd90bfe13786fe0a8c76cba83699333d16ccc831736fcc2"
+        },
+        {
+          "path": "q4/model-00016-of-00033.safetensors",
+          "size": 905970200,
+          "sha256": "b10f6329d411e2761a410f0b10f56d7799789644b25b70bb9b19cb2d7c6d3747"
+        },
+        {
+          "path": "q4/model-00017-of-00033.safetensors",
+          "size": 906035864,
+          "sha256": "788bdea7911f8ebfbe2e329baf783bb53e150d040378d5e8b04d38af182ba222"
+        },
+        {
+          "path": "q4/model-00018-of-00033.safetensors",
+          "size": 905970200,
+          "sha256": "a6e6a2dd5f64549690d118a51318405e6056967a307d5cb2015fc56da7e768b9"
+        },
+        {
+          "path": "q4/model-00019-of-00033.safetensors",
+          "size": 910688928,
+          "sha256": "33ae1bfd02b9f802d42759a66678c4bbfb0162acead90fabca205882bee60235"
+        },
+        {
+          "path": "q4/model-00020-of-00033.safetensors",
+          "size": 906625848,
+          "sha256": "00bb504bb8a404fc915a354ef78ac90b516147da1bf4b460fa3584cff4835356"
+        },
+        {
+          "path": "q4/model-00021-of-00033.safetensors",
+          "size": 910164656,
+          "sha256": "6fc7db8f2481f28f1e72f92901adbb21033fdc55ae4927894d92270cf56e92db"
+        },
+        {
+          "path": "q4/model-00022-of-00033.safetensors",
+          "size": 905970200,
+          "sha256": "9a1a82e0c5721045fe2c4a22a04812364a2e867e9b0a415c6eb25335e0fbb09f"
+        },
+        {
+          "path": "q4/model-00023-of-00033.safetensors",
+          "size": 905986720,
+          "sha256": "b1f4eb924253c490d46c8394797367def9342110aa37d7d9da937b60c1dfb3a7"
+        },
+        {
+          "path": "q4/model-00024-of-00033.safetensors",
+          "size": 905970200,
+          "sha256": "2047ddb1de25088e26beed807ffef23a5fb9b0946150ec556380acc76bdf5be5"
+        },
+        {
+          "path": "q4/model-00025-of-00033.safetensors",
+          "size": 907018896,
+          "sha256": "4f0794d7b50eb0000ab852445199d287b065696ea3442b9d4d308a4d164cef21"
+        },
+        {
+          "path": "q4/model-00026-of-00033.safetensors",
+          "size": 905970200,
+          "sha256": "43a281965d79287e3a273ad28e99b23d8759736fd476cbccd454852c66884e29"
+        },
+        {
+          "path": "q4/model-00027-of-00033.safetensors",
+          "size": 929039296,
+          "sha256": "2aa462316a9e1c33b6e1cd129a6b3c81d3262b9ff7fccafb5c2195d3f751f434"
+        },
+        {
+          "path": "q4/model-00028-of-00033.safetensors",
+          "size": 906560168,
+          "sha256": "0b6fc506e9b94410a3cca81abd237cc4011dfaf7c88ade36c84b6d960d547c5b"
+        },
+        {
+          "path": "q4/model-00029-of-00033.safetensors",
+          "size": 906035880,
+          "sha256": "588d21bd4519c07cd81f538279f9f380d2b30df750b41dd501c595cca884d789"
+        },
+        {
+          "path": "q4/model-00030-of-00033.safetensors",
+          "size": 905986720,
+          "sha256": "bfe8c017d57f836993cb9f8d58e6d1761fc8532dbabff73dcc916abb5b395d4f"
+        },
+        {
+          "path": "q4/model-00031-of-00033.safetensors",
+          "size": 1357379056,
+          "sha256": "ef705c1fb617e8cbb6b4e80393271116b13e6b8fdabf4552d15b71bea9091219"
+        },
+        {
+          "path": "q4/model-00032-of-00033.safetensors",
+          "size": 2151249736,
+          "sha256": "b62c2ab246909de8fd748a92e32254490824f166e8a5883fb7c5d522b3370c80"
+        },
+        {
+          "path": "q4/model-00033-of-00033.safetensors",
+          "size": 960346064,
+          "sha256": "4012c52b40a33a5d5c95011d8dbbaff0914fb8424fd50f4c0310dd630cbc7c4a"
+        },
+        {
+          "path": "q4/model.safetensors.index.json",
+          "size": 150870,
+          "sha256": "9568e5d2ac8f63c4eb1e6c989bc27818ce4469d17da1f9a13e5d2b0429580979"
+        },
+        {
+          "path": "q4/ngram-table-00001-of-00003.safetensors",
+          "size": 4950119768,
+          "sha256": "07bec129a2ce7c1063383d376cdcbca05103132eb650e22f1fc41ab35c2b0ecd"
+        },
+        {
+          "path": "q4/ngram-table-00002-of-00003.safetensors",
+          "size": 4950119600,
+          "sha256": "702bac25eb905a7679ef5cb150a9487402a456ad9e0f9e87a2422e0cc7196dee"
+        },
+        {
+          "path": "q4/ngram-table-00003-of-00003.safetensors",
+          "size": 1620039664,
+          "sha256": "1a5b87c14b30699efa6e0741f5c1fe355b55eb3d1e02df0b30f1de3483323f14"
+        },
+        {
+          "path": "q4/processor_config.json",
+          "size": 132,
+          "sha256": "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+        },
+        {
+          "path": "q4/tokenizer.json",
+          "size": 13305274,
+          "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+        },
+        {
+          "path": "q4/tokenizer_config.json",
+          "size": 7334,
+          "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+        }
+      ],
+      "license": "Apache-2.0",
+      "source": {
+        "repository": "Qwen/Qwen4-35B-A3B",
+        "revision": "849378c8db0d4537b7c6731738147378729d8920"
+      },
+      "total_bytes": 33727657070,
+      "reasoning_efforts": [
+        "xhigh",
+        "high",
+        "low"
+      ],
+      "default_effort": "high",
+      "thinking_can_be_disabled": true,
+      "capabilities": {
+        "max_context_tokens": 1048576,
+        "max_new_tokens": 0,
+        "supports_system_prompt": true,
+        "supports_vision": true,
+        "supports_video": true,
+        "supports_audio": false,
+        "supports_thinking": true,
+        "supports_reasoning_effort": true,
+        "reasoning_efforts": [
+          "xhigh",
+          "high",
+          "low"
+        ],
+        "model_sampling_defaults": null,
+        "supports_preserve_thinking": true,
+        "supports_tools": true,
+        "speculative": [
+          {
+            "proposer": "mtp",
+            "max_depth": 7,
+            "recommended_depth": 3
+          },
+          {
+            "proposer": "prompt_lookup",
+            "max_depth": 7,
+            "recommended_depth": 4
+          }
+        ],
+        "tree_verify": null,
+        "prefix_checkpoints": {
+          "max_checkpoints_per_request": 4,
+          "supports_document_span": true,
+          "supports_hybrid_boundaries": true
+        },
+        "supported_constraints": [
+          "json",
+          "json_schema"
+        ],
+        "supports_lora_adapter": false
+      },
+      "evidence": {
+        "workflow_run": 47660819930,
+        "url": "https://github.com/SceneWorks/inference/actions/runs/47660819930",
+        "profile": "qwen4-cuda",
+        "provider": "candle-llama",
+        "load_seconds": 20.6062077,
+        "conversations_finished": [
+          "describe"
+        ]
+      }
+    },
+    {
+      "build": "q8",
+      "backend": "candle",
+      "repository": "SceneWorks/qwen4-35b-a3b-candle",
+      "revision": "951fbb7ac3744ecb7edc421227c4320d4157d40f",
+      "evidence_revision": "343d973f308f04268999432889c3ef205972ae81",
+      "subfolder": "q8",
+      "content": "8-bit projections, experts, MTP head, lookup table, token embedding and output head; bf16 for the rest, vision encoder included",
+      "storage": "GGML Q8_0 blocks: projections, experts, MTP head, lookup table, token embedding and output head; bf16 for the rest",
+      "tensor_formats": {
+        "BF16": 992,
+        "I64": 3,
+        "Q8_0": 471
+      },
+      "recipe": "candle-llm's `prepare_snapshot <source> <folder> q8`",
+      "published_by": {
+        "workflow_run": 47657576113,
+        "url": "https://github.com/SceneWorks/inference/actions/runs/47657576113"
+      },
+      "files": [
+        {
+          "path": "q8/LICENSE",
+          "size": 11544,
+          "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+        },
+        {
+          "path": "q8/README.md",
+          "size": 709,
+          "sha256": "f4c8820f13bac835cce83caf2df1c980e16e1836d26cbd119284ff3357d41bc0"
+        },
+        {
+          "path": "q8/SOURCE_REVISION.json",
+          "size": 758,
+          "sha256": "9aec75a3233255f89a81aa9334f701cdd8d7aac05b05db7420e31c6d52472d5a"
+        },
+        {
+          "path": "q8/config.json",
+          "size": 3892,
+          "sha256": "64ad39519139ed6ac8d53090710f3f3a0ded4ed415cb9fe391eada9b5c226da6"
+        },
+        {
+          "path": "q8/generation_config.json",
+          "size": 201,
+          "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+        },
+        {
+          "path": "q8/model-00011-of-00033.safetensors",
+          "size": 594487872,
+          "sha256": "2de4fc2835bdf242ccb9bc3fc6216be2022e71eaaa018954d8a504c254717dad"
+        },
+        {
+          "path": "q8/model-00012-of-00033.safetensors",
+          "size": 1996489376,
+          "sha256": "537af67fc0879a9dc5d1350994ea4eac7b740dc87c034b64b8f46732aa23abc2"
+        },
+        {
+          "path": "q8/model-00013-of-00033.safetensors",
+          "size": 1711276568,
+          "sha256": "03939f1cf0ec504cdd1afd6985095d53b4752385e93373905f3ef7ed14437e82"
+        },
+        {
+          "path": "q8/model-00014-of-00033.safetensors",
+          "size": 1711276568,
+          "sha256": "30942ff2a2245dcf28364d58143716043d8ef0937218b4970d95bd74ac351e7c"
+        },
+        {
+          "path": "q8/model-00015-of-00033.safetensors",
+          "size": 1711276568,
+          "sha256": "16346958c64a80854ddb04dd3eb3669aadaf999a553999fdbeeeae88dbee885c"
+        },
+        {
+          "path": "q8/model-00016-of-00033.safetensors",
+          "size": 1711276568,
+          "sha256": "d87d6c417efcc58b3d9435abd3ffc8e2ba3c834a5e30469c6e7181fc370e28d8"
+        },
+        {
+          "path": "q8/model-00017-of-00033.safetensors",
+          "size": 1711342232,
+          "sha256": "0946cb5f410393ef416e9ca8fbcee6f91b358a9050173be8da8aacb2d046ef3d"
+        },
+        {
+          "path": "q8/model-00018-of-00033.safetensors",
+          "size": 1711276576,
+          "sha256": "50dc7c214b96ec717977dcdd965eebf404ffaec9aa7f9d3f96a3c2d6e53a0940"
+        },
+        {
+          "path": "q8/model-00019-of-00033.safetensors",
+          "size": 1720189608,
+          "sha256": "a99d28541f39e1827239231aba4b2d0191119023c53c73c72d4a0cf431d37e79"
+        },
+        {
+          "path": "q8/model-00020-of-00033.safetensors",
+          "size": 1712456512,
+          "sha256": "16452b63e6f3fcd26302eabaf6f0fc579e3d75d6af54f77636d8fdf4bb5ae3cf"
+        },
+        {
+          "path": "q8/model-00021-of-00033.safetensors",
+          "size": 1715471032,
+          "sha256": "fc46f989499eead7334082fe09628405460db85e8609ad276337a01f48d09288"
+        },
+        {
+          "path": "q8/model-00022-of-00033.safetensors",
+          "size": 1711276576,
+          "sha256": "c7641d4bcc28afe12cd7ab78b0ebdba2eb81616310748f25c63388911bcca6c4"
+        },
+        {
+          "path": "q8/model-00023-of-00033.safetensors",
+          "size": 1711293088,
+          "sha256": "2d8f21567430679d3c1ba29d2d9c4866913f0fac2046e58ee115d35308c28666"
+        },
+        {
+          "path": "q8/model-00024-of-00033.safetensors",
+          "size": 1711276576,
+          "sha256": "40f9a87f60d1279154b23ed99a7b5beae3c5e15ae06e22ca9ecb75abcd4d06c7"
+        },
+        {
+          "path": "q8/model-00025-of-00033.safetensors",
+          "size": 1712325264,
+          "sha256": "7d01ae43b3aedce46d8ad109e6c4271a07ddfac2ef922cd24cecbbd35375b268"
+        },
+        {
+          "path": "q8/model-00026-of-00033.safetensors",
+          "size": 1711276576,
+          "sha256": "1078bedcd11ac24e6d7ba56084863dc9640c143b287abd70c0b1777dd2ae9ac1"
+        },
+        {
+          "path": "q8/model-00027-of-00033.safetensors",
+          "size": 1751122888,
+          "sha256": "e141c7f464ef99ac16f07c69f5f1640345188617320bd5013ddc7be024eddbe7"
+        },
+        {
+          "path": "q8/model-00028-of-00033.safetensors",
+          "size": 1712390832,
+          "sha256": "95b9cf34fecdec4c0a5a76c66edd8f974595b5b06145b80ab43dea78f3a2749d"
+        },
+        {
+          "path": "q8/model-00029-of-00033.safetensors",
+          "size": 1711342256,
+          "sha256": "60db812f4b13bdf365cf42e46b956c8a1968481cef978f97884983d9c1076770"
+        },
+        {
+          "path": "q8/model-00030-of-00033.safetensors",
+          "size": 1711293088,
+          "sha256": "ecde3c9f26dfb765adadc5ca649f684bf7da6e217f2ccffc0a5d63d4fed7488e"
+        },
+        {
+          "path": "q8/model-00031-of-00033.safetensors",
+          "size": 2273310200,
+          "sha256": "2bbdfc52020a260d1fdeca4172cce93445dbb5211ca01a2650ed1443fcc27104"
+        },
+        {
+          "path": "q8/model-00032-of-00033.safetensors",
+          "size": 2456909640,
+          "sha256": "998ae2971519c8ea67fda865893f2b237aad94b88953059b510d3eb697ad9f90"
+        },
+        {
+          "path": "q8/model-00033-of-00033.safetensors",
+          "size": 1243985968,
+          "sha256": "ce92cca7d2647ec5f8777087041ca0e2df95e8eaa49c6d7e7d629668e7a2d0b4"
+        },
+        {
+          "path": "q8/model.safetensors.index.json",
+          "size": 150870,
+          "sha256": "8fc228a2a7d999dd841f5cb6eeb811ffc84376edf9bfc1384893e5de38995889"
+        },
+        {
+          "path": "q8/ngram-table-00001-of-00005.safetensors",
+          "size": 4930115200,
+          "sha256": "a6d1491bae6c7956a8739b537fa3e76042a4ec3466873d18dd2b11281f79e6be"
+        },
+        {
+          "path": "q8/ngram-table-00002-of-00005.safetensors",
+          "size": 4930115040,
+          "sha256": "ea52799c052cdfef0f74e63fe09c11cd523d59a1b5d83c03230fe04ae47cce35"
+        },
+        {
+          "path": "q8/ngram-table-00003-of-00005.safetensors",
+          "size": 4930115032,
+          "sha256": "b030e6f8b21ed21028067892e9cdb7406b643a3aaac0ee7f3a719f70b3c456f3"
+        },
+        {
+          "path": "q8/ngram-table-00004-of-00005.safetensors",
+          "size": 4930115032,
+          "sha256": "e6d62d74e89f1d3a7175d2e75b7a0ac7ee15ebf3d2a3266bb749c453fce33fe4"
+        },
+        {
+          "path": "q8/ngram-table-00005-of-00005.safetensors",
+          "size": 2040048136,
+          "sha256": "f14d1c40289a4b15bebd0c3dd7041022324e6b9bcfcde47b911fea314596be35"
+        },
+        {
+          "path": "q8/processor_config.json",
+          "size": 132,
+          "sha256": "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+        },
+        {
+          "path": "q8/tokenizer.json",
+          "size": 13305274,
+          "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+        },
+        {
+          "path": "q8/tokenizer_config.json",
+          "size": 7334,
+          "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+        }
+      ],
+      "license": "Apache-2.0",
+      "source": {
+        "repository": "Qwen/Qwen4-35B-A3B",
+        "revision": "849378c8db0d4537b7c6731738147378729d8920"
+      },
+      "total_bytes": 61198611586,
+      "reasoning_efforts": [
+        "xhigh",
+        "high",
+        "low"
+      ],
+      "default_effort": "high",
+      "thinking_can_be_disabled": true,
+      "capabilities": {
+        "max_context_tokens": 1048576,
+        "max_new_tokens": 0,
+        "supports_system_prompt": true,
+        "supports_vision": true,
+        "supports_video": true,
+        "supports_audio": false,
+        "supports_thinking": true,
+        "supports_reasoning_effort": true,
+        "reasoning_efforts": [
+          "xhigh",
+          "high",
+          "low"
+        ],
+        "model_sampling_defaults": null,
+        "supports_preserve_thinking": true,
+        "supports_tools": true,
+        "speculative": [
+          {
+            "proposer": "mtp",
+            "max_depth": 7,
+            "recommended_depth": 3
+          },
+          {
+            "proposer": "prompt_lookup",
+            "max_depth": 7,
+            "recommended_depth": 4
+          }
+        ],
+        "tree_verify": null,
+        "prefix_checkpoints": {
+          "max_checkpoints_per_request": 4,
+          "supports_document_span": true,
+          "supports_hybrid_boundaries": true
+        },
+        "supported_constraints": [
+          "json",
+          "json_schema"
+        ],
+        "supports_lora_adapter": false
+      },
+      "evidence": {
+        "workflow_run": 47662424247,
+        "url": "https://github.com/SceneWorks/inference/actions/runs/47662424247",
+        "profile": "qwen4-cuda",
+        "provider": "candle-llama",
+        "load_seconds": 36.9702358,
+        "conversations_finished": [
+          "describe"
+        ]
+      }
+    }
+  ]
+}

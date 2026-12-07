@@ -658,6 +658,9 @@ pub struct TextLlmRequest {
     /// Exact multi-boundary prefix-checkpoint policy (feature SW-F356). `None` defers to the
     /// backend's [`DecodeDefaults::prefix_checkpoints`](crate::DecodeDefaults::prefix_checkpoints).
     pub prefix_checkpoints: Option<PrefixCheckpointPolicy>,
+    /// Requested image soft-token budget (SW-F397 E2: `70`, `140`, `280`, `560`, or `1120` for
+    /// Gemma 4). `None` uses the loaded vision processor's default (`280` for images).
+    pub image_soft_token_budget: Option<crate::gemma4::ImageSoftTokenBudget>,
 }
 
 impl TextLlmRequest {
@@ -1231,6 +1234,41 @@ mod tests {
         );
         assert!(with_builder.verify_source_pins().is_ok());
     }
+
+    #[test]
+    fn load_spec_offload_policy_defaults_resident_and_supports_sequential() {
+        let default_spec = LoadSpec::dense("/tmp/model");
+        assert_eq!(default_spec.offload_policy, crate::OffloadPolicy::Resident);
+        assert!(!default_spec.offload_policy.is_sequential());
+        assert_eq!(default_spec.layer_residency, crate::OffloadPolicy::Resident);
+        assert!(!default_spec.layer_residency.is_sequential());
+
+        let seq_spec = default_spec
+            .clone()
+            .with_offload_policy(crate::OffloadPolicy::Sequential);
+        assert_eq!(seq_spec.offload_policy, crate::OffloadPolicy::Sequential);
+        assert!(seq_spec.offload_policy.is_sequential());
+        assert_eq!(
+            seq_spec.layer_residency,
+            crate::OffloadPolicy::Resident,
+            "vision-tower offload_policy must remain independent of layer_residency"
+        );
+
+        let layer_seq_spec = default_spec.with_layer_residency(crate::LayerResidency::Sequential);
+        assert_eq!(
+            layer_seq_spec.offload_policy,
+            crate::OffloadPolicy::Resident
+        );
+        assert_eq!(
+            layer_seq_spec.layer_residency,
+            crate::OffloadPolicy::Sequential
+        );
+        assert!(layer_seq_spec.layer_residency.is_sequential());
+
+        let both = layer_seq_spec.with_offload_policy(crate::OffloadPolicy::Sequential);
+        assert!(both.offload_policy.is_sequential());
+        assert!(both.layer_residency.is_sequential());
+    }
 }
 
 /// How a provider should load a model. Backend-neutral: the provider interprets `source` (a
@@ -1291,7 +1329,15 @@ pub struct LoadSpec {
     /// [`TextLlmCapabilities::speculative`](crate::TextLlmCapabilities::speculative) only while a
     /// compatible draft is resident.
     pub draft_source: Option<String>,
+    /// An optional dedicated **block draft** source (e.g. `RedHatAI/gemma-4-31B-it-speculator.dflash2`)
+    /// loaded alongside [`draft_source`](Self::draft_source) so a model with both a separate
+    /// assistant (`draft_model`) and a block draft (`block_draft`) can advertise both proposers
+    /// simultaneously and let [`Speculative::Auto`] select the faster one per backend and tier
+    /// (SW-7413 AC2). When `None`, [`draft_source`](Self::draft_source) continues to accept either
+    /// an ordinary draft/assistant model or a block draft.
+    pub block_draft_source: Option<String>,
     /// The load-time precision of a **block draft** named by [`draft_source`](Self::draft_source)
+    /// or [`block_draft_source`](Self::block_draft_source)
     /// (SW-F360 E8): `None` or [`Quantize::Q8`] quantizes its projections to 8-bit (the default),
     /// [`Quantize::Q4`] to 4-bit. Independent of the target's [`quantize`](Self::quantize) tier,
     /// which a prequantized target snapshot leaves unset. Any other value refuses the draft by
@@ -1324,6 +1370,26 @@ pub struct LoadSpec {
     /// (XL-2 axis 5). When present in prepared mode, loads enforce finalization, coverage of
     /// configured single-file sources, and pre/post-read stat integrity before serving weights.
     pub prepared_pins: Option<crate::seal::PreparedSourcePins>,
+    /// Component-residency strategy for this load (`SW-7429`, `OPT-2`).
+    ///
+    /// [`OffloadPolicy::Resident`](crate::OffloadPolicy::Resident) (the default) keeps default
+    /// residency semantics while still permitting tight-memory release and `SmallPieces` fallback.
+    /// [`OffloadPolicy::Sequential`](crate::OffloadPolicy::Sequential) selects optimized staged
+    /// residency: VLM vision towers stay unloaded until an image/video request needs them, drop
+    /// immediately after visual encoding before autoregressive decode, and run `SmallPieces`
+    /// chunked prefill and bounded vision attention.
+    pub offload_policy: crate::source::OffloadPolicy,
+    /// Decoder-layer residency strategy for this load (`SW-7428`, `OPT-1`).
+    ///
+    /// [`OffloadPolicy::Resident`](crate::OffloadPolicy::Resident) (the default) keeps every
+    /// decoder layer resident on device for the lifetime of the loaded model.
+    /// [`OffloadPolicy::Sequential`](crate::OffloadPolicy::Sequential) streams decoder layers in
+    /// bounded windows (`SequentialStack` / layer-window materialization), reducing decoder weight
+    /// peak residency from all N layers to a bounded layer window plus resident trunk (embeddings,
+    /// final norm, LM head) while preserving numerically equivalent output. Independent of
+    /// [`offload_policy`](Self::offload_policy), so callers can enable vision-tower staging alone
+    /// or combine it with decoder layer streaming.
+    pub layer_residency: crate::source::LayerResidency,
 }
 
 /// Load-time quantization request.
@@ -1399,6 +1465,18 @@ impl LoadSpec {
         self
     }
 
+    /// Select the component-residency [`crate::OffloadPolicy`] for this load.
+    pub fn with_offload_policy(mut self, policy: crate::source::OffloadPolicy) -> Self {
+        self.offload_policy = policy;
+        self
+    }
+
+    /// Select the decoder-layer residency [`crate::LayerResidency`] for this load (`SW-7428`).
+    pub fn with_layer_residency(mut self, policy: crate::source::LayerResidency) -> Self {
+        self.layer_residency = policy;
+        self
+    }
+
     /// Return the effective local source path: [`weights_source`](Self::weights_source) when set,
     /// otherwise [`source`](Self::source).
     pub fn source_path(&self) -> &std::path::Path {
@@ -1441,6 +1519,7 @@ impl LoadSpec {
             self.projector_source.as_deref(),
             self.mtp_head_source.as_deref(),
             self.draft_source.as_deref(),
+            self.block_draft_source.as_deref(),
             self.adapter.as_ref().map(|a| a.source.as_str()),
         ]
         .into_iter()
@@ -1536,6 +1615,14 @@ impl LoadSpec {
     /// ([`draft_source`](Self::draft_source)).
     pub fn with_draft(mut self, source: impl Into<String>) -> Self {
         self.draft_source = Some(source.into());
+        self
+    }
+
+    /// Name a block draft (e.g. DFlash2) to load beside the target for `block_draft` speculation,
+    /// optionally alongside [`draft_source`](Self::draft_source)
+    /// ([`block_draft_source`](Self::block_draft_source)).
+    pub fn with_block_draft(mut self, source: impl Into<String>) -> Self {
+        self.block_draft_source = Some(source.into());
         self
     }
 

@@ -209,6 +209,7 @@ impl ChatRequest {
             progress: None,
             kv_compression,
             prefix_checkpoints: None,
+            image_soft_token_budget: None,
         })
     }
 }

@@ -548,7 +548,7 @@ impl SelfAttention {
                 &v_read,
                 self.scale,
                 mask.map_or(AttnMask::None, AttnMask::Additive),
-                AttnPolicy::dense(),
+                AttnPolicy::dense().with_plan(AttentionPlan::budgeted(self.attn_budget)),
             )?,
         };
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
@@ -1024,6 +1024,13 @@ pub struct WanTransformer {
     /// inferred from `blocks.is_empty()` so "deferred" and "degenerate zero-layer config" cannot be
     /// confused by a reader or by a future `num_layers` overlay.
     blocks_deferred: bool,
+    /// Optional attached [`WanBlockStream`](crate::residency::WanBlockStream) + window size + cancel
+    /// handle for deferred block streaming (`SW-7440`), enabling all cached, per-token, packed, and
+    /// causal forwards to execute through `MlxBlockStack::run_streamed`.
+    attached_stream: Option<(crate::residency::WanBlockStream, usize, mlx_gen::CancelFlag)>,
+    /// Stored rung-3 attention budget so `set_attention_budget` applies both before and after
+    /// `attach_block_stream`.
+    attn_budget: AttentionBudget,
     head_modulation: Array, // [1, 2, dim]
     head: AdaptableLinear,
     rope: RopeTable,
@@ -1180,6 +1187,8 @@ impl WanTransformer {
             time_projection: load_linear(w, "time_projection", None)?,
             blocks: Vec::new(),
             blocks_deferred: false,
+            attached_stream: None,
+            attn_budget: AttentionBudget::UNBOUNDED,
             head_modulation: f32(w.require("head.modulation")?)?,
             head: load_linear(w, "head.head", None)?,
             rope: RopeTable::new(cfg.dim / cfg.num_heads),
@@ -1199,6 +1208,9 @@ impl WanTransformer {
     /// [[zimage-q8-f32-checkpoint-scales-sc2604]] chokepoint applies but never bites). Per-step compute
     /// then runs `quantized_matmul` (fp32-accumulate) on the bf16 activations the blocks already feed.
     pub fn quantize(&mut self, bits: i32, group: Option<i32>) -> Result<()> {
+        if let Some((stream, _, _)) = &mut self.attached_stream {
+            stream.set_quant_bits(bits);
+        }
         for block in &mut self.blocks {
             block.quantize(bits, group)?;
         }
@@ -1255,15 +1267,30 @@ impl WanTransformer {
         Ok(dit)
     }
 
-    /// Apply ladder rung 3's attention budget to every resident block (sc-15528).
-    ///
-    /// A **deferred** stack has no resident block to configure; its budget travels on the stream
-    /// ([`WanBlockStream::set_attention_budget`](crate::residency::WanBlockStream::set_attention_budget)),
-    /// so this is a no-op there rather than a silent half-application.
+    /// Apply ladder rung 3's attention budget to every resident block and any attached block stream.
     pub fn set_attention_budget(&mut self, budget: mlx_gen::attention::AttentionBudget) {
+        self.attn_budget = budget;
         for block in &mut self.blocks {
             block.set_attention_budget(budget);
         }
+        if let Some((stream, _, _)) = &mut self.attached_stream {
+            stream.set_attention_budget(budget);
+        }
+    }
+
+    /// Attach a [`WanBlockStream`](crate::residency::WanBlockStream) and window size to a deferred
+    /// transformer so `prepare_cross_kv`, `forward_cached`, `forward_tokens_cached`, `forward_packed`,
+    /// and `forward_causal_chunk` stream blocks through `MlxBlockStack::run_streamed` (`SW-7440`).
+    pub fn attach_block_stream(
+        &mut self,
+        mut stream: crate::residency::WanBlockStream,
+        window: usize,
+        cancel: mlx_gen::CancelFlag,
+    ) -> Result<()> {
+        let plan = mlx_gen::block_residency::BlockPlan::new(self.num_blocks(), window)?;
+        stream.set_attention_budget(self.attn_budget);
+        self.attached_stream = Some((stream, plan.window(), cancel));
+        Ok(())
     }
 
     /// [`forward_packed`](Self::forward_packed) over a **windowed** block schedule (ladder rung 4).
@@ -1450,6 +1477,132 @@ impl WanTransformer {
         unpatchify(&xb, grid, self.cfg.out_dim, self.cfg.patch_size)
     }
 
+    /// Pre-block training prelude for 1-block-window streaming (`SW-7433`): patchify, embed, time
+    /// modulation, and RoPE tables — identical to [`Self::forward_train_checkpointed`].
+    #[cfg(feature = "training")]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn train_prelude(
+        &self,
+        latent: &Array,
+        t: f32,
+    ) -> Result<(Array, Array, Array, Array, Array, (usize, usize, usize))> {
+        let (tokens, grid) = patchify(latent, self.cfg.patch_size)?;
+        let l = (grid.0 * grid.1 * grid.2) as i32;
+        let dim = self.cfg.dim as i32;
+        let x = bf16(&self.patch_embedding.forward(&tokens)?)?.reshape(&[1, l, dim])?;
+        let (e, e0) = self.time_embed(t)?;
+        let (cos_t, sin_t) = self.prepare_rope(grid)?;
+        Ok((x, e, e0, cos_t, sin_t, grid))
+    }
+
+    /// Post-block training head + unpatchify (`SW-7433`).
+    #[cfg(feature = "training")]
+    pub(crate) fn train_head(
+        &self,
+        x: &Array,
+        e: &Array,
+        grid: (usize, usize, usize),
+    ) -> Result<Array> {
+        let l = (grid.0 * grid.1 * grid.2) as i32;
+        let x = self.apply_head(x, e)?;
+        let op = x.shape()[2];
+        let xb = x.reshape(&[l, op])?;
+        unpatchify(&xb, grid, self.cfg.out_dim, self.cfg.patch_size)
+    }
+
+    /// Load a single frozen block `layer` from a fresh lazy [`Weights`] view (`SW-7433`).
+    #[cfg(feature = "training")]
+    pub(crate) fn load_train_block(&self, w: &Weights, layer: usize) -> Result<Block> {
+        let mut blk = Block::load(w, layer, &self.cfg)?;
+        blk.set_attention_budget(self.attn_budget);
+        Ok(blk)
+    }
+
+    /// Clone a resident block `layer` for in-memory streaming fallback when no lazy file backing
+    /// is attached.
+    #[cfg(feature = "training")]
+    pub(crate) fn clone_train_block(&self, layer: usize) -> Result<Block> {
+        self.blocks.get(layer).cloned().ok_or_else(|| {
+            Error::Msg(format!(
+                "wan trainer block swap: block {layer} not resident (deferred={})",
+                self.blocks_deferred
+            ))
+        })
+    }
+
+    /// Release resident blocks when switching an expert onto lazy 1-block-window streaming.
+    #[cfg(feature = "training")]
+    pub(crate) fn release_resident_blocks(&mut self) {
+        self.blocks.clear();
+        self.blocks.shrink_to_fit();
+        self.blocks_deferred = true;
+        mlx_rs::memory::clear_cache();
+    }
+
+    /// Re-materialize resident blocks from `source` (used around periodic preview rendering while
+    /// 1-block-window streaming is enabled, `SW-7433`).
+    #[cfg(feature = "training")]
+    pub(crate) fn restore_blocks_from_source(
+        &mut self,
+        source: &mlx_gen::train::block_swap::LazyBlockWeights,
+    ) -> Result<()> {
+        let n = self.num_blocks();
+        if self.blocks.len() == n && !self.blocks_deferred {
+            return Ok(());
+        }
+        let mut view = source.open_view()?;
+        let mut blocks = Vec::with_capacity(n);
+        for layer in 0..n {
+            blocks.push(self.load_train_block(&view, layer)?);
+        }
+        view.materialize_accessed()?;
+        view.remove_accessed();
+        self.blocks = blocks;
+        self.blocks_deferred = false;
+        Ok(())
+    }
+
+    /// Execute one Wan block with the given block-local LoRA params installed (`SW-7433`).
+    #[cfg(feature = "training")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_train_block(
+        blk: &mut Block,
+        x: &Array,
+        e0: &Array,
+        context_embed: &Array,
+        cos: &Array,
+        sin: &Array,
+        refs: &[BlockLoraRef],
+        params: &LoraParams,
+        alpha: f32,
+    ) -> MlxResult<Array> {
+        for r in refs {
+            let a_raw = params.get(r.a_key.as_str()).ok_or_else(|| {
+                Exception::custom(format!("wan block swap: LoRA param missing: {}", r.a_key))
+            })?;
+            let b_raw = params.get(r.b_key.as_str()).ok_or_else(|| {
+                Exception::custom(format!("wan block swap: LoRA param missing: {}", r.b_key))
+            })?;
+            let a = a_raw.t();
+            let rank = a.shape()[1] as f32;
+            let b = b_raw.t().multiply(scalar(alpha / rank))?;
+            let seg_refs: Vec<&str> = r.local.iter().map(String::as_str).collect();
+            blk.adaptable_mut(&seg_refs)
+                .ok_or_else(|| {
+                    Exception::custom(format!(
+                        "wan block swap: LoRA target not found: {}",
+                        r.local.join(".")
+                    ))
+                })?
+                .set_training_adapters(vec![Adapter::Lora { a, b, scale: 1.0 }]);
+        }
+        let kv = blk
+            .prepare_kv(context_embed)
+            .map_err(|e| Exception::custom(e.to_string()))?;
+        blk.forward(x, e0, &kv, cos, sin)
+            .map_err(|e| Exception::custom(e.to_string()))
+    }
+
     /// Embed a single T5 prompt embedding `[L_text, text_dim]` → `[1, text_len, dim]` (bf16),
     /// zero-padded to `text_len`. Mirrors `WanModel.embed_text` for one prompt.
     pub fn embed_text(&self, t5_embed: &Array) -> Result<Array> {
@@ -1590,6 +1743,17 @@ impl WanTransformer {
     /// cond/uncond contexts stacked on the batch axis when CFG is on. Returns one `(k, v)` per block,
     /// each `[B, n, text_len, d]`.
     pub fn prepare_cross_kv(&self, context_batch: &Array) -> Result<Vec<(Array, Array)>> {
+        if self.blocks_deferred {
+            let (stream, window, cancel) = self.attached_stream.as_ref().ok_or_else(|| {
+                Error::Msg(
+                    "wan: deferred transformer requires an attached block stream or \
+                     WanBlockStream::prepare_cross_kv_windowed"
+                        .into(),
+                )
+            })?;
+            let plan = mlx_gen::block_residency::BlockPlan::new(self.num_blocks(), *window)?;
+            return stream.prepare_cross_kv_windowed(context_batch, &plan, cancel);
+        }
         self.blocks
             .iter()
             .map(|block| block.prepare_kv(context_batch))
@@ -1650,11 +1814,57 @@ impl WanTransformer {
         // before returning, so the two approximate mechanisms compose without either knowing about the
         // other and `apply_head` / `unpatchify` below see the shape they always saw (sc-18322).
         let run_blocks = |mut x: Array| -> Result<Array> {
+            if self.blocks_deferred {
+                let (stream, window, cancel) = self.attached_stream.as_ref().ok_or_else(|| {
+                    Error::Msg("wan: deferred transformer requires an attached block stream".into())
+                })?;
+                let stack = stream.block_stack()?;
+                let config = mlx_gen::block_stack::BlockStackConfig::windowed(*window);
+                let mut hooks = mlx_gen::step_cache::StepCacheSingleBlockHooks::new(
+                    mlx_gen::block_stack::NoopBlockHooks,
+                );
+                let (out, _diag) = stack.run_streamed(
+                    0,
+                    &config,
+                    cancel,
+                    x,
+                    &mut hooks,
+                    || stream.open(),
+                    |view, index| stream.materialize(view, index),
+                    |state: &Array| {
+                        MlxExecPolicy::new().materialize(state)?;
+                        Ok(())
+                    },
+                    |block, state, _kv, ctx| {
+                        let kv = &cross_kv[ctx.local_index];
+                        match prune {
+                            None => block.forward(&state, e0, kv, cos, sin),
+                            Some(pruner) => {
+                                let keep = pruner.keep_for_block(ctx.local_index)?;
+                                block.forward_pruned(&state, e0, kv, cos, sin, keep)
+                            }
+                        }
+                    },
+                )?;
+                return Ok(out);
+            }
             match prune {
-                // The pre-sc-18322 block loop, unchanged.
+                // The pre-sc-18322 block loop, unchanged when step_cache is inactive.
                 None => {
-                    for (block, kv) in self.blocks.iter().zip(cross_kv.iter()) {
-                        x = block.forward(&x, e0, kv, cos, sin)?;
+                    if let Some(((first_block, rest_blocks), (first_kv, rest_kvs))) =
+                        self.blocks.split_first().zip(cross_kv.split_first())
+                    {
+                        x = mlx_gen::step_cache::run_single_stream(
+                            self.blocks.len(),
+                            x,
+                            |h_in| first_block.forward(&h_in, e0, first_kv, cos, sin),
+                            |mut h| {
+                                for (block, kv) in rest_blocks.iter().zip(rest_kvs.iter()) {
+                                    h = block.forward(&h, e0, kv, cos, sin)?;
+                                }
+                                Ok(h)
+                            },
+                        )?;
                     }
                 }
                 Some(pruner) => {
@@ -1910,6 +2120,18 @@ impl WanTransformer {
         cos: &Array,
         sin: &Array,
     ) -> Result<Array> {
+        if self.blocks_deferred {
+            let (stream, window, cancel) = self.attached_stream.as_ref().ok_or_else(|| {
+                Error::Msg(
+                    "wan: deferred transformer requires forward_packed_windowed or an attached \
+                     block stream"
+                        .into(),
+                )
+            })?;
+            let plan = mlx_gen::block_residency::BlockPlan::new(self.num_blocks(), *window)?;
+            return self
+                .forward_packed_windowed(tokens, t, cross_kv, cos, sin, stream, &plan, cancel);
+        }
         let (e, e0) = self.time_embed(t)?;
         let mut x = tokens.clone();
         for (block, kv) in self.blocks.iter().zip(cross_kv.iter()) {
@@ -1945,14 +2167,65 @@ impl WanTransformer {
         prev_self_kv: &[(Array, Array)],
         mask: Option<&Array>,
     ) -> Result<(Array, Vec<(Array, Array)>)> {
-        if !prev_self_kv.is_empty() && prev_self_kv.len() != self.blocks.len() {
+        let n_blocks = self.num_blocks();
+        if !prev_self_kv.is_empty() && prev_self_kv.len() != n_blocks {
             return Err(Error::Msg(format!(
-                "wan causal: prev_self_kv must be empty or one (k,v) per layer ({}), got {}",
-                self.blocks.len(),
+                "wan causal: prev_self_kv must be empty or one (k,v) per layer ({n_blocks}), got {}",
                 prev_self_kv.len()
             )));
         }
         let (e, e0) = self.time_embed(t)?;
+        if self.blocks_deferred {
+            let (stream, window, cancel) = self.attached_stream.as_ref().ok_or_else(|| {
+                Error::Msg(
+                    "wan causal: deferred transformer requires an attached block stream".into(),
+                )
+            })?;
+            let stack = stream.block_stack()?;
+            let config = mlx_gen::block_stack::BlockStackConfig::windowed(*window);
+            let ((x, new_self_kv), _diag) = stack.run_streamed(
+                0,
+                &config,
+                cancel,
+                (tokens.clone(), Vec::with_capacity(n_blocks)),
+                &mut mlx_gen::block_stack::NoopBlockHooks,
+                || stream.open(),
+                |view, index| stream.materialize(view, index),
+                |(state, kv_acc): &(Array, Vec<(Array, Array)>)| {
+                    // Detach the activation and every appended KV pair from the window's weights
+                    // before the window drops, so Metal buffers are actually released.
+                    let mut arrays: Vec<&Array> = Vec::with_capacity(1 + kv_acc.len() * 2);
+                    arrays.push(state);
+                    for (k, v) in kv_acc {
+                        arrays.push(k);
+                        arrays.push(v);
+                    }
+                    MlxExecPolicy::new().materialize_all(arrays)?;
+                    Ok(())
+                },
+                |block, (state, mut kv_acc), _kv, ctx| {
+                    let i = ctx.local_index;
+                    let (pk, pv) = match prev_self_kv.get(i) {
+                        Some((k, v)) => (Some(k), Some(v)),
+                        None => (None, None),
+                    };
+                    let (xo, nk, nv) = block.forward_causal(
+                        &state,
+                        &e0,
+                        &cross_kv[i],
+                        cos,
+                        sin,
+                        pk,
+                        pv,
+                        mask,
+                        None,
+                    )?;
+                    kv_acc.push((nk, nv));
+                    Ok((xo, kv_acc))
+                },
+            )?;
+            return Ok((self.apply_head(&x, &e)?, new_self_kv));
+        }
         let mut x = tokens.clone();
         let mut new_self_kv = Vec::with_capacity(self.blocks.len());
         for (i, (block, kv)) in self.blocks.iter().zip(cross_kv.iter()).enumerate() {

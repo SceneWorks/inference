@@ -62,9 +62,10 @@ use gen_core_iris::{
         export_config_yaml, file_stem, full_model_metadata, full_param_route, grad_group,
         latest_checkpoint, linear_paths_from_keys, prune_checkpoints, publish_checkpoint,
         read_checkpoint_state, select_caption, AdapterMetadata, ArtifactPlan, CheckpointState,
-        GradScaler, HostRng, InitMode, IrisTrainPlan, MixedPrecision, ParamRoute, Prediction,
-        ResumeDataPolicy, TextConditioningMode, TrainFlowDefaults, TrainSchedule, WeightsSelect,
-        CKPT_EMA, CKPT_OPTIMIZER, CKPT_STATE, CKPT_TRAINABLE, TRAINER_ID,
+        GradScaler, HostRng, InitMode, IrisTrainPlan, MixedPrecision, OptimizerOffload, ParamRoute,
+        Prediction, RepaConditioningMode, ResumeDataPolicy, TextConditioningMode,
+        TrainFlowDefaults, TrainSchedule, WeightsSelect, CKPT_EMA, CKPT_OPTIMIZER, CKPT_STATE,
+        CKPT_TRAINABLE, TRAINER_ID,
     },
 };
 use gen_core_iris::{IrisConfig, TextEncoderConfig, TEXT_ENCODER_COMPONENT};
@@ -215,7 +216,15 @@ impl IrisTrainer {
         req: &TrainingRequest,
         linear_paths: &[String],
     ) -> gen_core::Result<IrisTrainPlan> {
-        IrisTrainPlan::resolve(req, &self.config, &self.flow_defaults, linear_paths)
+        let plan = IrisTrainPlan::resolve(req, &self.config, &self.flow_defaults, linear_paths)?;
+        if plan.optimizer_offload == OptimizerOffload::Cpu {
+            return Err(gen_core::Error::Unsupported(
+                "iris training: optimizer_offload = cpu is not supported on MLX unified memory \
+                 (CPU and GPU share one physical memory pool; host offload saves zero bytes)"
+                    .into(),
+            ));
+        }
+        Ok(plan)
     }
 
     fn resolve_plan(
@@ -414,6 +423,111 @@ impl TextSource {
         }
         Ok(())
     }
+
+    fn is_encoder_resident(&self) -> bool {
+        self.encoder.is_some()
+    }
+}
+
+/// Precomputed FP32 DINOv2 REPA target tokens for one training item (already spatially normalized
+/// for iREPA).
+struct CachedRepaTarget {
+    /// `[1, gh*gw, D]` FP32 materialized array.
+    tokens: Array,
+    student_grid: (usize, usize),
+    teacher_grid: (usize, usize),
+}
+
+/// The frozen DINOv2 REPA teacher conditioning of a run: resident (`OnTheFly`) or precomputed
+/// per-item targets (`Cached`, teacher dropped before step 0).
+struct RepaSource {
+    teacher: Option<Teacher>,
+    memo: HashMap<usize, CachedRepaTarget>,
+}
+
+impl RepaSource {
+    fn disabled() -> Self {
+        Self {
+            teacher: None,
+            memo: HashMap::new(),
+        }
+    }
+
+    fn is_teacher_resident(&self) -> bool {
+        self.teacher.is_some()
+    }
+
+    fn cached_items(&self) -> usize {
+        self.memo.len()
+    }
+
+    fn prepare(
+        trainer: &IrisTrainer,
+        plan: &IrisTrainPlan,
+        patch_size: usize,
+        pipeline: &DataPipeline,
+        req: &TrainingRequest,
+    ) -> Result<Self> {
+        let Some(repa) = &plan.repa else {
+            return Ok(Self::disabled());
+        };
+        let teacher_path = resolve_teacher_path(&trainer.teacher_dir, repa)?;
+        let teacher = match Teacher::load(&teacher_path, repa.teacher.clone()) {
+            Ok(teacher) => teacher,
+            Err(err) => {
+                mlx_rs::memory::clear_cache();
+                return Err(err);
+            }
+        };
+        if plan.repa_conditioning == RepaConditioningMode::OnTheFly {
+            return Ok(Self {
+                teacher: Some(teacher),
+                memo: HashMap::new(),
+            });
+        }
+        let cache_res: Result<HashMap<usize, CachedRepaTarget>> = (|| {
+            let mut memo = HashMap::new();
+            for &item_idx in &pipeline.train {
+                if memo.contains_key(&item_idx) {
+                    continue;
+                }
+                if req.cancel.is_cancelled() {
+                    return Err(Error::Canceled);
+                }
+                let item = &req.items[item_idx];
+                let img = preprocess_file_to_shape(&item.image_path, &pipeline.policy)?;
+                let student_grid = (img.height / patch_size, img.width / patch_size);
+                let teacher_grid = repa.teacher_grid(student_grid);
+                let x0 = Array::from_slice(&img.chw, &[1, 3, img.height as i32, img.width as i32]);
+                let mut t = teacher.tokens(&x0, teacher_grid)?;
+                if repa.variant == gen_core_iris::train::repa::RepaVariant::Irepa {
+                    t = spatial_normalize(&t, repa.spatial_norm_gamma)?;
+                }
+                materialize(&t)?;
+                memo.insert(
+                    item_idx,
+                    CachedRepaTarget {
+                        tokens: t,
+                        student_grid,
+                        teacher_grid,
+                    },
+                );
+            }
+            if req.cancel.is_cancelled() {
+                return Err(Error::Canceled);
+            }
+            Ok(memo)
+        })();
+        // Drop the frozen FP32 DINOv2 teacher and reclaim MLX cache on both success and
+        // cancel/error exit before backbone/optimizer allocation (or caller cleanup).
+        drop(teacher);
+        mlx_rs::memory::clear_cache();
+        let memo = cache_res?;
+        Ok(Self {
+            teacher: None,
+            memo,
+        })
+    }
 }
 
 // =============================================================================================
@@ -445,7 +559,7 @@ struct Run {
     ckpt_root: PathBuf,
     base_identity: String,
     dataset_fingerprint: String,
-    teacher: Option<Teacher>,
+    repa_source: RepaSource,
     topo: Topology,
     scaler: Option<GradScaler>,
     // position / counters
@@ -768,6 +882,7 @@ fn adapter_model(
                 kind,
                 targets,
                 base,
+                block_source: None,
             },
         },
         params,
@@ -814,7 +929,13 @@ fn build_optimizer(
             full_rows.insert(k.clone(), v.shape()[0] as usize);
         }
     }
-    let opt = IrisOptimizer::new_sharded(&plan.optimizer, &rows, &full_rows, route)?;
+    let opt = IrisOptimizer::new_sharded_with_precision(
+        &plan.optimizer,
+        &rows,
+        &full_rows,
+        plan.optimizer_precision,
+        route,
+    )?;
     let core_ema = |m: &Params| -> Params {
         m.iter()
             .filter(|(k, _)| !k.starts_with(PROJECTOR_PREFIX))
@@ -840,41 +961,73 @@ fn prepare_text(
     trainer: &IrisTrainer,
     config: &IrisConfig,
     plan: &IrisTrainPlan,
-    topo: &Topology,
+    is_main: bool,
     req: &TrainingRequest,
     on_progress: &mut dyn FnMut(TrainingProgress),
 ) -> Result<PreparedText> {
     let mut te_cfg: TextEncoderConfig = config.text_encoder.clone();
     te_cfg.on_caption_overflow = plan.on_caption_overflow.clone();
-    let encoder = IrisTextEncoder::load(&trainer.text_encoder_dir, &te_cfg)?;
+    let encoder = match IrisTextEncoder::load(&trainer.text_encoder_dir, &te_cfg) {
+        Ok(encoder) => encoder,
+        Err(err) => {
+            mlx_rs::memory::clear_cache();
+            return Err(err);
+        }
+    };
     let mut text = TextSource {
         encoder: Some(encoder),
         memo: HashMap::new(),
         policy: plan.on_caption_overflow.clone(),
         max_length: config.text_encoder.max_length,
     };
-    let null = text.encode("")?;
-    let mut preview = Vec::new();
-    let mut preview_negative = None;
-    if plan.preview.every > 0 && topo.is_main() {
-        for p in &plan.preview.prompts {
-            preview.push((p.clone(), text.encode(p)?));
+    struct EncodedPrompts {
+        null: Encoded,
+        preview: Vec<(String, Encoded)>,
+        preview_negative: Option<Encoded>,
+    }
+    let stage_res: Result<EncodedPrompts> = (|| {
+        let null = text.encode("")?;
+        let mut preview = Vec::new();
+        let mut preview_negative = None;
+        if plan.preview.every > 0 && is_main {
+            for p in &plan.preview.prompts {
+                preview.push((p.clone(), text.encode(p)?));
+            }
+            if plan.preview.cfg_scale != 1.0 {
+                preview_negative = Some(text.encode(&plan.preview.negative_prompt)?);
+            }
         }
-        if plan.preview.cfg_scale != 1.0 {
-            preview_negative = Some(text.encode(&plan.preview.negative_prompt)?);
+        cache_captions(&mut text, plan, req, on_progress)?;
+        Ok(EncodedPrompts {
+            null,
+            preview,
+            preview_negative,
+        })
+    })();
+    match stage_res {
+        Ok(EncodedPrompts {
+            null,
+            preview,
+            preview_negative,
+        }) => {
+            if plan.text_conditioning == TextConditioningMode::Cached {
+                text.encoder = None;
+                mlx_rs::memory::clear_cache();
+            }
+            Ok(PreparedText {
+                text,
+                null,
+                preview,
+                preview_negative,
+            })
+        }
+        Err(err) => {
+            text.encoder = None;
+            drop(text);
+            mlx_rs::memory::clear_cache();
+            Err(err)
         }
     }
-    cache_captions(&mut text, plan, req, on_progress)?;
-    if plan.text_conditioning == TextConditioningMode::Cached {
-        text.encoder = None;
-        mlx_rs::memory::clear_cache();
-    }
-    Ok(PreparedText {
-        text,
-        null,
-        preview,
-        preview_negative,
-    })
 }
 
 /// The dataset pass (one `Caching` event per item): every image must decode as an image, every
@@ -937,7 +1090,7 @@ struct DataPlan {
 fn prepare_data(
     req: &TrainingRequest,
     plan: &IrisTrainPlan,
-    topo: &mut Topology,
+    coll: &mut dyn Collective,
 ) -> Result<DataPlan> {
     let world = plan.dist.world.clone();
     let mut pipeline = DataPipeline::new(
@@ -952,7 +1105,7 @@ fn prepare_data(
     }
     // `_agree_batch_count`: every rank walks the global minimum of shape batches.
     let mut local = [pipeline.epoch_batches() as f64];
-    topo.reduce_scalars(&mut local, ReduceOp::Min)?;
+    coll.all_reduce_f64(&mut local, ReduceOp::Min)?;
     pipeline.set_epoch_batches(local[0] as usize)?;
     let holdout_sizes = pipeline.holdout_sizes(&req.items)?;
     let total_steps = contract::total_optimizer_steps(
@@ -1263,23 +1416,63 @@ impl Run {
         };
 
         // ---- the topology (rendezvous before anything heavy loads) ----------------------
-        let coll = connect_collective(&pre, req, &failure)?;
+        let mut coll = connect_collective(&pre, req, &failure)?;
 
-        on_progress(TrainingProgress::LoadingModel);
-        let adapter_compute = (!req.config.full_finetune).then_some(compute);
-        let source = load_init_source(trainer, &pre.init, adapter_compute)?;
-        if let Some(src) = &source {
-            check_backbone_keys(&config.model, src, "the source weights")?;
-        }
         let shapes = contract::backbone_tensor_shapes(&config.model);
         let linear_paths =
             linear_paths_from_keys(shapes.iter().map(|(k, s)| (k.as_str(), s.len())));
         let plan = trainer.resolve_plan(req, &linear_paths)?;
+
+        on_progress(TrainingProgress::LoadingModel);
+
+        // ---- stage 1: text conditioning (drops Qwen3-VL before REPA/backbone when Cached) --
+        let text = prepare_text(
+            trainer,
+            &config,
+            &plan,
+            plan.dist.world.rank == 0,
+            req,
+            on_progress,
+        )?;
+
+        // ---- stage 2: the data plan of this rank -------------------------------------------
+        let mut data = prepare_data(req, &plan, coll.as_mut())?;
+
+        // ---- stage 3: the REPA teacher (drops DINOv2 before backbone/optimizer when Cached) -
+        let repa_source =
+            RepaSource::prepare(trainer, &plan, config.model.patch_size, &data.pipeline, req)?;
+
+        // ---- stage 4: backbone, trainable params, optimizer, EMA ---------------------------
+        let adapter_compute = (!req.config.full_finetune).then_some(compute);
+        let source = load_init_source(trainer, &plan.init, adapter_compute)?;
+        if let Some(src) = &source {
+            check_backbone_keys(&config.model, src, "the source weights")?;
+        }
         let base_identity = backbone_identity(&trainer.backbone_dir, source.is_some())?;
         let adaln_zero_init = trainer.flow_defaults.adaln_zero_init;
 
-        let (model, mut params) =
+        let (mut model, mut params) =
             build_model(&config.model, compute, &plan, source, adaln_zero_init)?;
+        if matches!(model.trainable, Trainable::Adapter { .. }) {
+            let residency_plan = model.plan_block_residency(
+                &req.config,
+                plan.ac.active(),
+                mlx_gen::memory::recommended_working_set_bytes(),
+            )?;
+            let weights_file = trainer
+                .backbone_dir
+                .join(gen_core_iris::BACKBONE_WEIGHTS_FILE);
+            if plan.ac.active() && residency_plan.is_streamed() && weights_file.exists() {
+                let freed = model.enable_streamed_1_block(
+                    mlx_gen::train::block_swap::LazyBlockWeights::from_file(&weights_file),
+                );
+                eprintln!(
+                    "iris training (mlx): 1-block-window streaming enabled ({freed} block tensors released; peak weights {} MiB vs resident {} MiB)",
+                    residency_plan.peak_device_weight_bytes / (1024 * 1024),
+                    residency_plan.resident_estimated_device_bytes / (1024 * 1024),
+                );
+            }
+        }
         if let Some(r) = &plan.repa {
             params.extend(init_projector(r, plan.seed)?);
         }
@@ -1299,22 +1492,7 @@ impl Run {
         let (rows, mut opt, mut ema) =
             build_optimizer(&plan, &config.model, &model, &params, &topo)?;
 
-        // ---- text conditioning -------------------------------------------------------------
-        let text = prepare_text(trainer, &config, &plan, &topo, req, on_progress)?;
-
-        // ---- the REPA teacher (frozen, fp32) --------------------------------------------------
-        let teacher = match &plan.repa {
-            Some(r) => Some(Teacher::load(
-                &resolve_teacher_path(&trainer.teacher_dir, r)?,
-                r.teacher.clone(),
-            )?),
-            None => None,
-        };
-
-        // ---- the data plan of this rank -------------------------------------------------------
-        let mut data = prepare_data(req, &plan, &mut topo)?;
-
-        // ---- resume -------------------------------------------------------------------------
+        // ---- stage 5: resume ---------------------------------------------------------------
         let resumed = resume_run(
             &plan,
             &mut topo,
@@ -1346,7 +1524,7 @@ impl Run {
             ckpt_root: data.ckpt_root,
             base_identity,
             dataset_fingerprint: data.dataset_fingerprint,
-            teacher,
+            repa_source,
             topo,
             scaler: resumed.scaler,
             step: resumed.step,
@@ -1378,6 +1556,12 @@ impl Run {
                 "parent_stage": self.plan.parent_stage,
                 "shape_policy": self.plan.shape_policy_id,
                 "activation_checkpointing": self.plan.ac.name(),
+                "text_conditioning": self.plan.text_conditioning.as_str(),
+                "text_encoder_resident": self.text.is_encoder_resident(),
+                "repa_conditioning": self.plan.repa_conditioning.as_str(),
+                "repa_teacher_resident": self.repa_source.is_teacher_resident(),
+                "repa_cached_items": self.repa_source.cached_items(),
+                "optimizer_offload": self.plan.optimizer_offload.as_str(),
                 "repa": self.plan.repa.as_ref().map(|r| json!({
                     "variant": r.variant.as_str(), "weight": r.weight, "layer": r.layer,
                     "teacher": r.teacher.entrypoint,
@@ -1449,8 +1633,11 @@ impl Run {
         let mut pixels = Vec::with_capacity(b * numel);
         let mut states = Vec::with_capacity(b);
         let mut masks = Vec::with_capacity(b);
+        let mut item_indices = Vec::with_capacity(b);
         for (row, &pos) in positions.iter().enumerate() {
-            let item = &req.items[self.pipeline.train[pos]];
+            let item_idx = self.pipeline.train[pos];
+            item_indices.push(item_idx);
+            let item = &req.items[item_idx];
             let img = preprocess_file_to_shape(&item.image_path, &self.pipeline.policy)?;
             if (img.height, img.width) != (hh, ww) {
                 return Err(Error::Msg(format!(
@@ -1495,25 +1682,55 @@ impl Run {
             states: concatenate_axis(&states, 0)?,
             masks,
         };
-        let targets = self.repa_targets(&batch.x0, (hh, ww))?;
+        let targets = self.repa_targets(&batch.x0, (hh, ww), &item_indices)?;
         Ok((batch, targets))
     }
 
-    /// The frozen teacher's targets for clean images `x0` of `size` (fp32, outside the trace).
-    fn repa_targets(&self, x0: &Array, size: (usize, usize)) -> Result<Option<RepaTargets>> {
-        let (Some(plan), Some(teacher)) = (&self.plan.repa, &self.teacher) else {
+    /// The frozen teacher's targets for clean images `x0` of `size` (fp32, outside the trace),
+    /// either evaluated on the fly or gathered from the precomputed cache.
+    fn repa_targets(
+        &self,
+        x0: &Array,
+        size: (usize, usize),
+        item_indices: &[usize],
+    ) -> Result<Option<RepaTargets>> {
+        let Some(plan) = &self.plan.repa else {
             return Ok(None);
         };
         let p = self.config.model.patch_size;
         let student_grid = (size.0 / p, size.1 / p);
         let teacher_grid = plan.teacher_grid(student_grid);
-        let mut t = teacher.tokens(x0, teacher_grid)?;
-        if plan.variant == gen_core_iris::train::repa::RepaVariant::Irepa {
-            t = spatial_normalize(&t, plan.spatial_norm_gamma)?;
+        if let Some(teacher) = &self.repa_source.teacher {
+            let mut t = teacher.tokens(x0, teacher_grid)?;
+            if plan.variant == gen_core_iris::train::repa::RepaVariant::Irepa {
+                t = spatial_normalize(&t, plan.spatial_norm_gamma)?;
+            }
+            materialize(&t)?;
+            return Ok(Some(RepaTargets {
+                teacher: t,
+                student_grid,
+                teacher_grid,
+            }));
         }
-        materialize(&t)?;
+        let mut rows = Vec::with_capacity(item_indices.len());
+        for &item_idx in item_indices {
+            let cached = self.repa_source.memo.get(&item_idx).ok_or_else(|| {
+                Error::Msg(format!(
+                    "iris training: item {item_idx} is not in the REPA teacher cache"
+                ))
+            })?;
+            if cached.student_grid != student_grid || cached.teacher_grid != teacher_grid {
+                return Err(Error::Msg(format!(
+                    "iris training: cached REPA grid {:?}/{:?} differs from batch {:?}/{:?}",
+                    cached.student_grid, cached.teacher_grid, student_grid, teacher_grid
+                )));
+            }
+            rows.push(cached.tokens.clone());
+        }
+        let stacked = concatenate_axis(&rows, 0)?;
+        materialize(&stacked)?;
         Ok(Some(RepaTargets {
-            teacher: t,
+            teacher: stacked,
             student_grid,
             teacher_grid,
         }))
@@ -2599,4 +2816,73 @@ fn render_preview(
             .map(|(s, n)| (s, n.mask.as_slice())),
         seed,
     )
+}
+
+#[cfg(test)]
+mod opt8_mlx_contract_tests {
+    use super::*;
+    use gen_core_iris::train::OPTIONS_KEY;
+    use mlx_gen::gen_core::{LrSchedule, TrainingConfig, TrainingItem};
+
+    #[test]
+    fn mlx_generation_trainer_refuses_cpu_optimizer_offload_and_accepts_cached_repa() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_yaml =
+            "model:\n  patch_size: 4\n  hidden_size: 16\n  depth: 2\n  num_heads: 2\n\
+            flow:\n  prediction: v\n  shift: 1.0\n  num_train_timesteps: 1000\n\
+            text_encoder:\n  max_length: 16\n  hidden_size: 16\n";
+        std::fs::write(dir.path().join("config.yaml"), config_yaml).unwrap();
+        std::fs::write(dir.path().join(gen_core_iris::BACKBONE_WEIGHTS_FILE), b"").unwrap();
+        let config = IrisConfig::parse(config_yaml).unwrap();
+        let flow_defaults = TrainFlowDefaults::parse(config_yaml).unwrap();
+        let trainer = IrisTrainer {
+            descriptor: trainer_descriptor(),
+            backbone_dir: dir.path().to_path_buf(),
+            text_encoder_dir: dir.path().to_path_buf(),
+            teacher_dir: None,
+            config,
+            flow_defaults,
+        };
+
+        let make_req = |iris_opts: JsonValue| {
+            let mut cfg = TrainingConfig {
+                learning_rate: 1e-4,
+                steps: 2,
+                batch_size: 1,
+                resolution: 16,
+                lr_scheduler: LrSchedule::Constant,
+                full_finetune: true,
+                optimizer: "adamw".into(),
+                ..Default::default()
+            };
+            cfg.model_options.insert(OPTIONS_KEY.into(), iris_opts);
+            TrainingRequest {
+                items: vec![TrainingItem::captioned(
+                    dir.path().join("img.png"),
+                    "fox".into(),
+                )],
+                config: cfg,
+                output_dir: dir.path().to_path_buf(),
+                file_name: "out.safetensors".into(),
+                trigger_words: Vec::new(),
+                cancel: Default::default(),
+            }
+        };
+
+        let err = trainer
+            .validate(&make_req(json!({"optimizer_offload": "cpu"})))
+            .unwrap_err();
+        assert!(
+            matches!(&err, gen_core::Error::Unsupported(m) if m.contains("MLX unified memory")),
+            "expected MLX unified memory refusal, got {err:?}"
+        );
+
+        trainer
+            .validate(&make_req(json!({
+                "text_conditioning": "cached",
+                "repa_conditioning": "cached",
+                "optimizer_offload": "none",
+            })))
+            .unwrap();
+    }
 }

@@ -111,12 +111,23 @@ impl IrisRestorer {
         let memory_strategy = crate::memory_strategy::restoration_contract(spec)?;
         let resources = RestorationResources::from_spec(spec, MODEL_ID)?;
         let prompt = resources.empty_prompt()?;
-        let dit = load_backbone(
-            &resources.export.dir,
-            &resources.export.config,
-            compute_dtype(spec),
-            device,
-        )?;
+        let dit = if spec.load_shape == gen_core::LoadShape::DeferredMaterialization {
+            crate::model::load_backbone_streamed(
+                &resources.export.dir,
+                &resources.export.config,
+                compute_dtype(spec),
+                device,
+                None,
+                crate::memory_strategy::DEFAULT_TRANSFORMER_WINDOW,
+            )?
+        } else {
+            load_backbone(
+                &resources.export.dir,
+                &resources.export.config,
+                compute_dtype(spec),
+                device,
+            )?
+        };
         let states = Tensor::from_vec(prompt.embeddings, prompt.shape.to_vec(), device)?;
         Ok(Self {
             descriptor: descriptor(),
@@ -181,6 +192,11 @@ impl IrisRestorer {
         req: &TransformRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<(Image, RestorationPlan)> {
+        let attention_budget = crate::memory_strategy::downstream_attention_budget(
+            MODEL_ID,
+            req.memory,
+            self.dit.is_streamed(),
+        )?;
         let plan = self.plan(req)?;
         let image = restore(
             &req.image,
@@ -188,7 +204,12 @@ impl IrisRestorer {
             self.settings.sigma,
             &req.cancel,
             on_progress,
-            &mut |tile, h, w| self.velocity(tile, h, w).map_err(Into::into),
+            &mut |tile, h, w| {
+                crate::nn::with_attention_budget(attention_budget, &req.cancel, || {
+                    self.velocity(tile, h, w)
+                })
+                .map_err(Into::into)
+            },
         )?;
         Ok((image, plan))
     }
@@ -200,6 +221,11 @@ impl Transform for IrisRestorer {
     }
 
     fn validate(&self, req: &TransformRequest) -> gen_core::Result<()> {
+        crate::memory_strategy::downstream_attention_budget(
+            MODEL_ID,
+            req.memory,
+            self.dit.is_streamed(),
+        )?;
         plan_request(req, self.geometry(), MODEL_ID).map(|_| ())
     }
 

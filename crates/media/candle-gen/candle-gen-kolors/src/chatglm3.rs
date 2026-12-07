@@ -61,6 +61,7 @@ fn to_llm_config(cfg: &ChatGlmConfig) -> ModelConfig {
         yarn: None,
         mrope_section: None,
         gemma4: None,
+        stored_overrides: Default::default(),
     }
 }
 

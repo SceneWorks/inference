@@ -122,7 +122,7 @@ impl FlowMatchScheduler {
 /// `x*(1+scale) + shift` (DiT adaLN modulation), strong-f32 `1`: the shared eager
 /// [`mlx_gen::nn::modulate_eager`] (SW-6140), the same three-op chain as this crate's private copy.
 fn modulate(x: &Array, shift: &Array, scale: &Array) -> Result<Array> {
-    mlx_gen::nn::modulate_eager(x, scale, shift, false)
+    mlx_gen::nn::modulate(x, scale, shift, false)
 }
 
 /// GLIDE sinusoidal timestep embedding `[N, dim]` (f32): `half = dim/2`,
@@ -184,7 +184,7 @@ impl ResBlock {
         let h = layer_norm(x, Some(&self.in_ln_w), Some(&self.in_ln_b), LN_EPS)?;
         let h = modulate(&h, &parts[0], &parts[1])?;
         let h = self.mlp2.forward(&silu(&self.mlp0.forward(&h)?)?)?;
-        add(x, &multiply(&parts[2], &h)?).map_err(Error::from)
+        mlx_gen::nn::gated(x, &parts[2], &h)
     }
 
     fn quantize(&mut self, bits: i32) -> Result<()> {
@@ -357,6 +357,7 @@ impl DiffLossFm {
         img_cfg: Option<f32>,
         noise_base: &Array,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         // The externally-supplied noise must be `[n, in_channels]` (the head denoises in-channel-space);
         // a mismatch is a caller bug that would otherwise surface as an opaque matmul error. Anchors the
         // `in_channels` field.
@@ -443,5 +444,35 @@ mod tests {
         let mut sched = FlowMatchScheduler::new(2.0, true);
         sched.set_timesteps(3);
         assert_eq!(sched.timesteps().len(), 3);
+    }
+
+    #[test]
+    fn compiled_clip_diff_modulate_matches_eager() {
+        let x = Array::from_slice(&[1.0f32, -0.5, 0.25, 2.0], &[1, 4]);
+        let shift = Array::from_slice(&[-0.25f32, 0.75, -0.5, 0.5], &[1, 4]);
+        let scale = Array::from_slice(&[0.25f32, -0.5, 1.0, 0.125], &[1, 4]);
+
+        mlx_gen::nn::set_compile_glue(false);
+        let eager = modulate(&x, &shift, &scale).unwrap();
+
+        let _guard = mlx_gen::nn::CompileGlueGuard::enable();
+        let scope = mlx_gen::diagnostics::begin_observed_request(
+            "bernini-opt16-epilogue-parity",
+            "bernini",
+        )
+        .unwrap();
+        let compiled = modulate(&x, &shift, &scale).unwrap();
+        let report = scope.finish();
+
+        assert!(
+            mlx_gen::nn::max_rel_diff(&compiled, &eager) <= mlx_gen::nn::COMPILED_GLUE_F32_ULP_TOL
+        );
+        assert!(report.counters.iter().any(|c| matches!(
+            c,
+            mlx_gen::diagnostics::DiagnosticCounter::Compile {
+                site: mlx_gen::exec_policy::SITE_MODULATE,
+                ..
+            }
+        )));
     }
 }

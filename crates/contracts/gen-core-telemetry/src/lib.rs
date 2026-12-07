@@ -85,6 +85,14 @@ pub struct TelemetryEvent {
     pub transition: Option<TelemetryPhaseTransition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Number of denoise forward passes skipped via optional user-selected step caching
+    /// (`SW-7444` / `OPT-17`). Omitted when step caching was not requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_cache_skipped_steps: Option<u32>,
+    /// Number of denoise forward passes fully evaluated under optional user-selected step caching
+    /// (`SW-7444` / `OPT-17`). Omitted when step caching was not requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_cache_evaluated_steps: Option<u32>,
 }
 
 impl TelemetryEvent {
@@ -100,6 +108,8 @@ impl TelemetryEvent {
             device: None,
             transition: None,
             detail,
+            step_cache_skipped_steps: None,
+            step_cache_evaluated_steps: None,
         }
     }
 
@@ -115,6 +125,8 @@ impl TelemetryEvent {
             device: None,
             transition: None,
             detail: None,
+            step_cache_skipped_steps: None,
+            step_cache_evaluated_steps: None,
         }
     }
 
@@ -135,6 +147,8 @@ impl TelemetryEvent {
             device: Some(device),
             transition: None,
             detail: None,
+            step_cache_skipped_steps: None,
+            step_cache_evaluated_steps: None,
         }
     }
 
@@ -150,6 +164,8 @@ impl TelemetryEvent {
             device: None,
             transition: Some(transition),
             detail: None,
+            step_cache_skipped_steps: None,
+            step_cache_evaluated_steps: None,
         }
     }
 }
@@ -203,6 +219,8 @@ pub struct Collector {
     sampled_max: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     sampler: Option<std::thread::JoinHandle<()>>,
+    step_cache_skipped_steps: Option<u32>,
+    step_cache_evaluated_steps: Option<u32>,
 }
 
 impl Default for Collector {
@@ -230,6 +248,8 @@ impl Default for Collector {
             sampled_max,
             stop,
             sampler: Some(sampler),
+            step_cache_skipped_steps: None,
+            step_cache_evaluated_steps: None,
         }
     }
 }
@@ -286,6 +306,23 @@ impl Collector {
         self.push_event(event);
     }
 
+    /// Record optional diffusion step-cache skip/eval counts (`SW-7444` / `OPT-17`).
+    ///
+    /// Emits a `RunComplete`-compatible summary field in `finish()` only when called, keeping
+    /// existing telemetry top-level keys unchanged for runs without step caching.
+    pub fn record_step_cache(&mut self, skipped_steps: u32, evaluated_steps: u32) {
+        self.step_cache_skipped_steps = Some(
+            self.step_cache_skipped_steps
+                .unwrap_or(0)
+                .saturating_add(skipped_steps),
+        );
+        self.step_cache_evaluated_steps = Some(
+            self.step_cache_evaluated_steps
+                .unwrap_or(0)
+                .saturating_add(evaluated_steps),
+        );
+    }
+
     /// Borrow all stage, phase, and lifecycle events recorded so far.
     pub fn events(&self) -> &[TelemetryEvent] {
         &self.lifecycle_events
@@ -328,6 +365,8 @@ impl Collector {
                 device: Some(device.clone()),
                 transition: None,
                 detail: None,
+                step_cache_skipped_steps: None,
+                step_cache_evaluated_steps: None,
             });
         }
         self.steps.push(step_value(
@@ -364,6 +403,22 @@ impl Collector {
                 map.insert(
                     "lifecycleEvents".to_owned(),
                     serde_json::to_value(&self.lifecycle_events).unwrap_or(serde_json::Value::Null),
+                );
+            }
+        }
+        if let Some(skipped) = self.step_cache_skipped_steps {
+            if let Some(map) = value.as_object_mut() {
+                map.insert(
+                    "stepCacheSkippedSteps".to_owned(),
+                    serde_json::Value::from(skipped),
+                );
+            }
+        }
+        if let Some(evaluated) = self.step_cache_evaluated_steps {
+            if let Some(map) = value.as_object_mut() {
+                map.insert(
+                    "stepCacheEvaluatedSteps".to_owned(),
+                    serde_json::Value::from(evaluated),
                 );
             }
         }
@@ -598,5 +653,30 @@ mod tests {
             serde_json::to_value(&expected_stage_end).unwrap()
         );
         assert_eq!(lifecycle[3]["transition"]["toPhase"], "full_res");
+    }
+
+    #[test]
+    fn opt17_step_cache_telemetry_fields_are_opt_in_and_backwards_compatible() {
+        let mut event = TelemetryEvent::lifecycle(TelemetryLifecycleKind::RunComplete, None);
+        let baseline_json = serde_json::to_value(&event).unwrap();
+        assert!(baseline_json.get("stepCacheSkippedSteps").is_none());
+        assert!(baseline_json.get("stepCacheEvaluatedSteps").is_none());
+
+        // Legacy payload without step cache fields deserializes cleanly.
+        let decoded: TelemetryEvent = serde_json::from_value(baseline_json).unwrap();
+        assert_eq!(decoded.step_cache_skipped_steps, None);
+        assert_eq!(decoded.step_cache_evaluated_steps, None);
+
+        event.step_cache_skipped_steps = Some(5);
+        event.step_cache_evaluated_steps = Some(7);
+        let with_cache = serde_json::to_value(&event).unwrap();
+        assert_eq!(with_cache["stepCacheSkippedSteps"], 5);
+        assert_eq!(with_cache["stepCacheEvaluatedSteps"], 7);
+
+        let mut collector = Collector::default();
+        collector.record_step_cache(3, 5);
+        let report = collector.finish("mlx");
+        assert_eq!(report["stepCacheSkippedSteps"], 3);
+        assert_eq!(report["stepCacheEvaluatedSteps"], 5);
     }
 }

@@ -253,6 +253,8 @@ pub fn load_from_text_registry(
     };
     let mut llm_spec = LlmLoadSpec::dense(source);
     llm_spec.quantize = quantize;
+    llm_spec.offload_policy = spec.offload_policy;
+    llm_spec.layer_residency = spec.offload_policy;
     let provider = text_registry
         .load_textllm(llm_provider_id, &llm_spec)
         .map_err(map_llm_error)?;

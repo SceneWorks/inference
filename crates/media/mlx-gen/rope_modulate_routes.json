@@ -121,12 +121,6 @@
       "fn": "rotate_axis",
       "route": "table",
       "reason": "Builds this VAE's per-axis angles inline (positions along one of the three axes of a rank-6 tile, pos·inv_freq); the pair rotation itself is the shared nn::rope_rotate_eager."
-    },
-    {
-      "file": "crates/media/mlx-gen/mlx-gen-seedvr2/src/dit.rs",
-      "fn": "modulate_out",
-      "route": "kept",
-      "reason": "The adaLN-single output gate x·(emb_gate + p_gate): a single multiply, not a modulation affine, so there is nothing to share."
     }
   ]
 }

@@ -46,8 +46,17 @@ mod contract_roundtrip;
 #[path = "draft_model.rs"]
 mod draft_model;
 
+#[path = "gemma4_assistant.rs"]
+mod gemma4_assistant;
+
 #[path = "gemma4_decoder.rs"]
 mod gemma4_decoder;
+
+#[path = "gemma4_dflash2.rs"]
+mod gemma4_dflash2;
+
+#[path = "gemma4_moe.rs"]
+mod gemma4_moe;
 
 #[path = "gemma4_primitives.rs"]
 mod gemma4_primitives;
@@ -57,6 +66,9 @@ mod gemma4_real_weights;
 
 #[path = "gemma4_sequential_residency.rs"]
 mod gemma4_sequential_residency;
+
+#[path = "gemma4_vision.rs"]
+mod gemma4_vision;
 
 #[path = "gguf.rs"]
 mod gguf;

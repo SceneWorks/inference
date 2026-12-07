@@ -12,6 +12,7 @@
 //! branch's [`PrefixKvCache`], every later one decodes the target tokens against it.
 
 use gen_core_family::qwen_image_2_1::pag::{pag_perturb_block_flags, pag_step_index_for_eval};
+use mlx_gen::attention::{AttentionBudget, AttentionPlan};
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::sampling::TimestepConvention;
@@ -411,6 +412,7 @@ impl BranchRun<'_> {
     /// more. The slot is filled only by a completed, materialized extract — an evaluation that
     /// fails or is cancelled leaves it empty, so no later evaluation can decode from a missing or
     /// partial cache.
+    #[allow(clippy::too_many_arguments)]
     fn evaluate(
         &mut self,
         transformer: &QwenImage21Transformer,
@@ -418,45 +420,81 @@ impl BranchRun<'_> {
         latents: &Array,
         sigma: f32,
         grid: (usize, usize),
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: Option<usize>,
+        cancel: &CancelFlag,
         report: &mut DenoiseReport,
     ) -> Result<Array> {
         let (h, w) = grid;
         let (velocity, path, block_tokens) = if !cached {
             match self.conditioned {
                 Some((reference_latents, layout)) => (
-                    transformer.forward_joint(
+                    transformer.run_joint_pag_planned(
                         self.text,
                         &joint_images(reference_latents, latents),
                         sigma,
                         layout,
+                        None,
+                        attention_plan,
+                        transformer_window,
+                        cancel,
+                        Trace::none(),
                     )?,
                     EvaluationPath::Prefill,
                     layout.total_len(),
                 ),
-                None => (
-                    transformer.forward(latents, self.text, sigma, h, w)?,
-                    EvaluationPath::Prefill,
-                    self.text.shape()[1] as usize + h * w,
-                ),
+                None => {
+                    let layout = JointLayout::text_to_image(self.text.shape()[1] as usize, h, w);
+                    let total = layout.total_len();
+                    (
+                        transformer.run_joint_pag_planned(
+                            self.text,
+                            &[latents],
+                            sigma,
+                            &layout,
+                            None,
+                            attention_plan,
+                            transformer_window,
+                            cancel,
+                            Trace::none(),
+                        )?,
+                        EvaluationPath::Prefill,
+                        total,
+                    )
+                }
             }
         } else if let Some(cache) = &self.cache {
-            let (velocity, block_tokens) =
-                transformer.run_joint_cached(latents, sigma, cache, Trace::none())?;
+            let (velocity, block_tokens) = transformer.run_joint_cached_pag_planned(
+                latents,
+                sigma,
+                cache,
+                None,
+                attention_plan,
+                transformer_window,
+                cancel,
+                Trace::none(),
+            )?;
             (velocity, EvaluationPath::Cached, block_tokens)
         } else {
             let (velocity, cache, block_tokens) = match self.conditioned {
-                Some((reference_latents, layout)) => transformer.run_joint_extract(
+                Some((reference_latents, layout)) => transformer.run_joint_extract_planned(
                     self.text,
                     &joint_images(reference_latents, latents),
                     sigma,
                     layout,
+                    attention_plan,
+                    transformer_window,
+                    cancel,
                     Trace::none(),
                 )?,
-                None => transformer.run_joint_extract(
+                None => transformer.run_joint_extract_planned(
                     self.text,
                     &[latents],
                     sigma,
                     &JointLayout::text_to_image(self.text.shape()[1] as usize, h, w),
+                    attention_plan,
+                    transformer_window,
+                    cancel,
                     Trace::none(),
                 )?,
             };
@@ -486,18 +524,24 @@ impl BranchRun<'_> {
         sigma: f32,
         grid: (usize, usize),
         perturb_blocks: &[bool],
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: Option<usize>,
+        cancel: &CancelFlag,
         report: &mut DenoiseReport,
     ) -> Result<Array> {
         let (h, w) = grid;
         let (velocity, path, block_tokens) = if !cached {
             match self.conditioned {
                 Some((reference_latents, layout)) => (
-                    transformer.run_joint_pag(
+                    transformer.run_joint_pag_planned(
                         self.text,
                         &joint_images(reference_latents, latents),
                         sigma,
                         layout,
                         Some(perturb_blocks),
+                        attention_plan,
+                        transformer_window,
+                        cancel,
                         Trace::none(),
                     )?,
                     EvaluationPath::Prefill,
@@ -507,12 +551,15 @@ impl BranchRun<'_> {
                     let layout = JointLayout::text_to_image(self.text.shape()[1] as usize, h, w);
                     let total = layout.total_len();
                     (
-                        transformer.run_joint_pag(
+                        transformer.run_joint_pag_planned(
                             self.text,
                             &[latents],
                             sigma,
                             &layout,
                             Some(perturb_blocks),
+                            attention_plan,
+                            transformer_window,
+                            cancel,
                             Trace::none(),
                         )?,
                         EvaluationPath::Prefill,
@@ -527,11 +574,14 @@ impl BranchRun<'_> {
                         .into(),
                 )
             })?;
-            let (velocity, block_tokens) = transformer.run_joint_cached_pag(
+            let (velocity, block_tokens) = transformer.run_joint_cached_pag_planned(
                 latents,
                 sigma,
                 cache,
                 Some(perturb_blocks),
+                attention_plan,
+                transformer_window,
+                cancel,
                 Trace::none(),
             )?;
             (velocity, EvaluationPath::Cached, block_tokens)
@@ -598,6 +648,32 @@ pub fn denoise_reported_with_pag_and_run(
     report: &mut DenoiseReport,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Array> {
+    denoise_reported_with_pag_run_and_memory(
+        inputs,
+        pag,
+        run,
+        AttentionBudget::UNBOUNDED,
+        None,
+        report,
+        on_progress,
+    )
+}
+
+/// [`denoise_reported_with_pag_and_run`] with explicit rung-3 attention score budget and rung-4
+/// transformer block window.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn denoise_reported_with_pag_run_and_memory(
+    inputs: DenoiseInputs<'_>,
+    pag: Option<&PagResolved>,
+    run: Option<&mlx_gen::gen_core::RenderRun<'_, '_>>,
+    attention_budget: AttentionBudget,
+    transformer_window: Option<usize>,
+    report: &mut DenoiseReport,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
+    let attention_plan = AttentionPlan::budgeted(attention_budget).with_cancel(inputs.cancel);
+    let cancel = inputs.cancel;
     let (h, w) = latent_grid(inputs.width, inputs.height);
     let grid = (h as usize, w as usize);
     let (p0_w, p0_h) = run
@@ -677,12 +753,31 @@ pub fn denoise_reported_with_pag_and_run(
             report,
             ..
         } = &mut *st;
-        let velocity = positive.evaluate(transformer, cached, latents, sigma, step_grid, report)?;
+        let velocity = positive.evaluate(
+            transformer,
+            cached,
+            latents,
+            sigma,
+            step_grid,
+            attention_plan,
+            transformer_window,
+            cancel,
+            report,
+        )?;
         let has_negative = negative.is_some();
         let guided = match negative.as_mut() {
             Some(negative) => {
-                let uncond =
-                    negative.evaluate(transformer, cached, latents, sigma, step_grid, report)?;
+                let uncond = negative.evaluate(
+                    transformer,
+                    cached,
+                    latents,
+                    sigma,
+                    step_grid,
+                    attention_plan,
+                    transformer_window,
+                    cancel,
+                    report,
+                )?;
                 // `neg_noise_pred + true_cfg_scale * (noise_pred - neg_noise_pred)`
                 let diff = subtract(&velocity, &uncond)?;
                 add(&uncond, &multiply(&diff, Array::from_f32(scale))?)?
@@ -711,6 +806,9 @@ pub fn denoise_reported_with_pag_and_run(
                     sigma,
                     step_grid,
                     &perturb_blocks,
+                    attention_plan,
+                    transformer_window,
+                    cancel,
                     report,
                 )?;
                 let pag_diff = subtract(&velocity, &perturbed)?;

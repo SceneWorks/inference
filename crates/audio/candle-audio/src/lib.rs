@@ -101,6 +101,7 @@ pub fn linear_b(
 use thiserror::Error;
 
 pub mod codec;
+pub mod cuda_graph;
 pub mod dsp;
 pub mod harness;
 pub mod mel;

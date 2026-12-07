@@ -1469,15 +1469,22 @@ impl BenchBound {
 
 /// One option a benchmark runs every prompt under (`SPECULATIVE_BENCH_OPTIONS`): either a
 /// speculative option exactly as the request wire spells it (`"off"`, `"auto"`,
-/// `{"proposer", "depth": N}`), verified linearly — every pre-SW-7200 option — or a **path**
-/// (SW-7200) `{"proposer", "depth": N | "max" | "recommended", "verify": "linear" | {"tree":
-/// {"max_rows": N | "max"}}}` whose `"max"` reads the loaded model's advertised bound and
-/// `"recommended"` its recommended depth, so a campaign row asks for the verify bound — or the
-/// depth `auto` runs — on each backend without naming it.
+/// `{"proposer", "depth": N}`), verified linearly — every pre-SW-7200 option — an adaptive `auto`
+/// option with an explicit verify layout `{"mode": "auto", "verify": "linear" | {"tree":
+/// {"max_rows": N | "max"}}}` (SW-7430: exercises SW-7354's adaptive tree resizing under
+/// [`Speculative::Auto`]), or a **path** (SW-7200) `{"proposer", "depth": N | "max" |
+/// "recommended", "verify": "linear" | {"tree": {"max_rows": N | "max"}}}` whose `"max"` reads the
+/// loaded model's advertised bound and `"recommended"` its recommended depth, so a campaign row
+/// asks for the verify bound — or the depth `auto` runs — on each backend without naming it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BenchOption {
     /// A request-wire speculative option, verified linearly.
     Plain(Speculative),
+    /// Adaptive `auto` speculation paired with a verify layout (SW-7430).
+    Auto {
+        /// `None` verifies linearly; `Some` asks for an adaptive tree bounded by this many rows.
+        tree_rows: Option<BenchBound>,
+    },
     /// A proposer at a depth, under a verify layout.
     Path {
         /// The proposal source.
@@ -1501,9 +1508,45 @@ impl PartialEq<Speculative> for BenchOption {
     }
 }
 
+fn parse_verify_wire(value: Option<&Value>) -> Result<Option<BenchBound>, String> {
+    match value {
+        None => Ok(None),
+        Some(Value::String(s)) if s == "linear" => Ok(None),
+        Some(Value::Object(verify)) if verify.len() == 1 && verify.contains_key("tree") => {
+            let tree = verify["tree"]
+                .as_object()
+                .filter(|t| t.len() == 1 && t.contains_key("max_rows"))
+                .ok_or("`verify.tree` must be {\"max_rows\": N | \"max\"}")?;
+            Ok(Some(BenchBound::from_wire(&tree["max_rows"], "max_rows")?))
+        }
+        Some(other) => Err(format!(
+            "`verify` must be \"linear\" or {{\"tree\": {{\"max_rows\": N | \"max\"}}}}, got {other}"
+        )),
+    }
+}
+
 impl BenchOption {
     /// Parse one option (see the type docs), naming what was wrong on a refusal.
     pub fn from_wire(value: &Value) -> Result<Self, String> {
+        if let Some(map) = value
+            .as_object()
+            .filter(|map| map.contains_key("mode") && map.contains_key("verify"))
+        {
+            if let Some(extra) = map
+                .keys()
+                .find(|k| !["mode", "verify"].contains(&k.as_str()))
+            {
+                return Err(format!("unexpected option field `{extra}`"));
+            }
+            if map.get("mode").and_then(Value::as_str) != Some("auto") {
+                return Err(format!(
+                    "`verify` with `mode` requires `mode: \"auto\"`, got {}",
+                    map["mode"]
+                ));
+            }
+            let tree_rows = parse_verify_wire(map.get("verify"))?;
+            return Ok(Self::Auto { tree_rows });
+        }
         let path = value.as_object().filter(|map| {
             map.contains_key("verify") || map.get("depth").is_some_and(Value::is_string)
         });
@@ -1525,22 +1568,7 @@ impl BenchOption {
             .parse::<SpeculativeProposer>()
             .map_err(|e| e.to_string())?;
         let depth = BenchBound::from_wire(map.get("depth").unwrap_or(&Value::Null), "depth")?;
-        let tree_rows = match map.get("verify") {
-            None => None,
-            Some(Value::String(s)) if s == "linear" => None,
-            Some(Value::Object(verify)) if verify.len() == 1 && verify.contains_key("tree") => {
-                let tree = verify["tree"]
-                    .as_object()
-                    .filter(|t| t.len() == 1 && t.contains_key("max_rows"))
-                    .ok_or("`verify.tree` must be {\"max_rows\": N | \"max\"}")?;
-                Some(BenchBound::from_wire(&tree["max_rows"], "max_rows")?)
-            }
-            Some(other) => {
-                return Err(format!(
-                    "`verify` must be \"linear\" or {{\"tree\": {{\"max_rows\": N | \"max\"}}}}, got {other}"
-                ))
-            }
-        };
+        let tree_rows = parse_verify_wire(map.get("verify"))?;
         Ok(Self::Path {
             proposer,
             depth,
@@ -1552,6 +1580,12 @@ impl BenchOption {
     pub fn to_wire(&self) -> Value {
         match *self {
             Self::Plain(speculative) => json!(speculative),
+            Self::Auto { tree_rows } => json!({
+                "mode": "auto",
+                "verify": tree_rows.map_or(json!("linear"), |rows| {
+                    json!({"tree": {"max_rows": rows.to_wire()}})
+                }),
+            }),
             Self::Path {
                 proposer,
                 depth,
@@ -1571,8 +1605,17 @@ impl BenchOption {
     /// not advertise is still requested (at depth 1 / [`core_llm::MAX_TREE_ROWS`]), so the
     /// request falls back with the reason named in its report instead of the row going missing.
     pub fn request(&self, caps: &TextLlmCapabilities) -> (Speculative, SpeculativeVerify) {
+        let resolve_verify = |tree_rows: Option<BenchBound>| {
+            tree_rows.map_or(SpeculativeVerify::Linear, |rows| SpeculativeVerify::Tree {
+                max_rows: rows.resolve(
+                    caps.tree_verify.map(|t| (t.max_rows, t.max_rows)),
+                    core_llm::MAX_TREE_ROWS,
+                ),
+            })
+        };
         match *self {
             Self::Plain(speculative) => (speculative, SpeculativeVerify::Linear),
+            Self::Auto { tree_rows } => (Speculative::Auto, resolve_verify(tree_rows)),
             Self::Path {
                 proposer,
                 depth,
@@ -1582,14 +1625,10 @@ impl BenchOption {
                     .proposer(proposer)
                     .map(|c| (c.max_depth, c.recommended_depth));
                 let depth = depth.resolve(advertised, 1);
-                let verify =
-                    tree_rows.map_or(SpeculativeVerify::Linear, |rows| SpeculativeVerify::Tree {
-                        max_rows: rows.resolve(
-                            caps.tree_verify.map(|t| (t.max_rows, t.max_rows)),
-                            core_llm::MAX_TREE_ROWS,
-                        ),
-                    });
-                (Speculative::proposer(proposer, depth), verify)
+                (
+                    Speculative::proposer(proposer, depth),
+                    resolve_verify(tree_rows),
+                )
             }
         }
     }
@@ -1631,8 +1670,13 @@ pub const BENCH_PATH_ROW_KEYS: [&str; 17] = [
     "token_digest",
 ];
 
-/// The document keys the harness writes beyond the pre-epic schema (SW-7200/SW-7352).
-pub const BENCH_PATH_DOCUMENT_KEYS: [&str; 3] = ["memory", "prompt_set", "constraint"];
+/// The document keys the harness writes beyond the pre-epic schema (SW-7200/SW-7352/SW-7430).
+pub const BENCH_PATH_DOCUMENT_KEYS: [&str; 4] = [
+    "memory",
+    "prompt_set",
+    "constraint",
+    "draft_lm_head_quantize",
+];
 
 /// What a benchmark run measures and labels.
 #[derive(Clone, Debug)]
@@ -2019,6 +2063,9 @@ pub struct BenchDocument {
     pub rows: Vec<BenchRow>,
     /// The memory reader's `{"source", "peak"}` (SW-7200), or `null` without one.
     pub memory: Value,
+    /// Optional load-time shadow `lm_head` quantization (`LoadSpec::draft_lm_head_quantize`,
+    /// `SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE`, SW-7430); `None` when disabled or unset.
+    pub draft_lm_head_quantize: Option<Quantize>,
 }
 
 /// The `load` object of a benchmark document ([`BenchDocument::to_json`]).
@@ -2031,13 +2078,22 @@ pub(crate) fn load_report_json(report: &LoadReport) -> Value {
     })
 }
 
+fn bench_quantize_label(q: Quantize) -> &'static str {
+    match q {
+        Quantize::Q4 => "q4",
+        Quantize::Q8 => "q8",
+        Quantize::Nvfp4 => "nvfp4",
+    }
+}
+
 impl BenchDocument {
     /// The baseline-format JSON document ([`BENCH_SCHEMA`]): `schema`, `model`, `backend`,
     /// `max_new_tokens`, `sampling` ([`sampling_json`]), `thinking` ([`BenchThinking::to_json`]),
     /// `warmup`, `repeats`, `options`, `load` (`{"prefix_cache_bytes", "draft": {"source",
     /// "refusal"} | null, "cuda_graphs", "fallbacks"}` from the load report — the settled
     /// prefix-cache budget and what became of a named draft / MTP head — or `null`), `provenance`
-    /// ([`BenchProvenance::to_json`]), and `rows` ([`BenchRow`]'s schema).
+    /// ([`BenchProvenance::to_json`]), `rows` ([`BenchRow`]'s schema), `memory`, `prompt_set`,
+    /// `constraint`, and `draft_lm_head_quantize` (`"q8"`, `"q4"`, or `null`).
     pub fn to_json(&self) -> Value {
         let load = self.load.as_ref().map(load_report_json);
         json!({
@@ -2056,6 +2112,7 @@ impl BenchDocument {
             "memory": self.memory,
             "prompt_set": self.config.prompt_set.label(),
             "constraint": self.config.constraint.map(BenchConstraint::label),
+            "draft_lm_head_quantize": self.draft_lm_head_quantize.map(bench_quantize_label),
         })
     }
 
@@ -2305,6 +2362,7 @@ pub fn run_speculative_bench_with(
         provenance: BenchProvenance::collect(Vec::new(), &bench_env)?,
         rows,
         memory: memory.map_or(Value::Null, BenchMemory::to_json),
+        draft_lm_head_quantize: None,
     })
 }
 
@@ -2470,6 +2528,8 @@ pub fn bench_config(
 /// | `SPECULATIVE_BENCH_SAMPLING` | JSON sampling spec (default `"greedy"`; [`parse_bench_sampling`]), e.g. `{"temperature":0.7,"top_p":0.9}` (seed pinned to 0) |
 /// | `SPECULATIVE_BENCH_FORMAT` | projection format quantized at load ([`parse_bench_format`]): `bf16` (default), `q8`, `q4`, `nvfp4` |
 /// | `SPECULATIVE_BENCH_DRAFT` | draft model snapshot (`LoadSpec::draft_source`; default none) |
+/// | `SPECULATIVE_BENCH_DRAFT_QUANTIZE` | block-draft load precision (`LoadSpec::draft_quantize`): `none` (default, backend loads block draft at `q8`), `q8`, `q4` |
+/// | `SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE` | draft-only shadow `lm_head` quantization beside a dense BF16 target (`LoadSpec::draft_lm_head_quantize`): `none` (default), `q8`, `q4` |
 /// | `SPECULATIVE_BENCH_MTP_HEAD` | companion MTP head artifact (`LoadSpec::mtp_head_source`; default none) |
 /// | `SPECULATIVE_BENCH_PREFIX_CACHE_BYTES` | prefix-cache budget (`LoadSpec::prefix_cache_bytes`): default `0` (off — a cold-prefill TTFT), a byte count, or `default` for the backend default |
 /// | `SPECULATIVE_BENCH_PROMPT_SET` | prompt suite (`default` for [`speculative_prompt_set`], `prefix_checkpoints` for [`prefix_checkpoint_prompt_set`]) |
@@ -2513,6 +2573,7 @@ pub fn run_speculative_bench_from_env(
     let provider = load(&spec).map_err(|e| format!("load {snapshot}: {e}"))?;
     let mut doc = run_speculative_bench_with(provider.as_ref(), &prompts, &config, memory)?;
     doc.provenance = BenchProvenance::collect(switches(), &bench_env)?;
+    doc.draft_lm_head_quantize = spec.draft_lm_head_quantize;
     doc.write_new(&output)
         .map_err(|e| format!("write {}: {e}", output.display()))?;
     Ok((output, doc))
@@ -3048,6 +3109,7 @@ mod tests {
             [
                 "backend",
                 "constraint",
+                "draft_lm_head_quantize",
                 "load",
                 "max_new_tokens",
                 "memory",
@@ -4223,6 +4285,129 @@ mod tests {
         }
         for key in BENCH_PATH_DOCUMENT_KEYS {
             assert!(json.get(key).is_some(), "doc lacks {key}");
+        }
+    }
+
+    /// SW-7430: `SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE` parses into
+    /// `LoadSpec::draft_lm_head_quantize`, rejects unsupported precisions, and is recorded on the
+    /// benchmark JSON document (`draft_lm_head_quantize`).
+    #[test]
+    fn draft_lm_head_quantize_parses_validates_and_records_in_document() {
+        let single = |name: &'static str, value: &'static str| {
+            move |k: &str| (k == name).then(|| value.to_string())
+        };
+        assert_eq!(
+            bench_load_spec("/snap/m", &|_| None)
+                .unwrap()
+                .draft_lm_head_quantize,
+            None
+        );
+        for (raw, expected) in [
+            ("", None),
+            ("none", None),
+            ("off", None),
+            ("q8", Some(Quantize::Q8)),
+            ("q4", Some(Quantize::Q4)),
+        ] {
+            let spec = bench_load_spec(
+                "/snap/m",
+                &single("SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE", raw),
+            )
+            .unwrap();
+            assert_eq!(spec.draft_lm_head_quantize, expected, "raw={raw:?}");
+            let draft_spec =
+                bench_load_spec("/snap/m", &single("SPECULATIVE_BENCH_DRAFT_QUANTIZE", raw))
+                    .unwrap();
+            assert_eq!(draft_spec.draft_quantize, expected, "draft raw={raw:?}");
+        }
+        for bad in ["bf16", "nvfp4", "q2", "Q8", "true"] {
+            let err = bench_load_spec(
+                "/snap/m",
+                &single("SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE", bad),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE"),
+                "{bad}: {err}"
+            );
+        }
+
+        // Document serialization records `null`, `"q8"`, and `"q4"`.
+        let prompts = &speculative_prompt_set()[..1];
+        let config = BenchConfig {
+            options: vec![Speculative::Off.into()],
+            repeats: 1,
+            warmup: false,
+            ..stub_config()
+        };
+        let mut doc = run_speculative_bench(&stub(false, false), prompts, &config).unwrap();
+        assert_eq!(doc.to_json()["draft_lm_head_quantize"], Value::Null);
+        doc.draft_lm_head_quantize = Some(Quantize::Q8);
+        assert_eq!(doc.to_json()["draft_lm_head_quantize"], json!("q8"));
+        doc.draft_lm_head_quantize = Some(Quantize::Q4);
+        assert_eq!(doc.to_json()["draft_lm_head_quantize"], json!("q4"));
+    }
+
+    /// SW-7430: `{"mode": "auto", "verify": ...}` parses as `BenchOption::Auto`, round-trips its
+    /// wire form, and resolves to `(Speculative::Auto, SpeculativeVerify::Tree { max_rows })` so
+    /// CI probes can measure SW-7354 adaptive tree verification directly.
+    #[test]
+    fn auto_verify_bench_option_round_trips_and_resolves_adaptive_tree() {
+        let parse = |text: &str| BenchOption::from_wire(&serde_json::from_str(text).unwrap());
+        let auto_tree_max =
+            parse(r#"{"mode": "auto", "verify": {"tree": {"max_rows": "max"}}}"#).unwrap();
+        assert_eq!(
+            auto_tree_max,
+            BenchOption::Auto {
+                tree_rows: Some(BenchBound::Max),
+            }
+        );
+        let auto_tree_8 =
+            parse(r#"{"mode": "auto", "verify": {"tree": {"max_rows": 8}}}"#).unwrap();
+        let auto_linear = parse(r#"{"mode": "auto", "verify": "linear"}"#).unwrap();
+        for option in [auto_tree_max, auto_tree_8, auto_linear] {
+            assert_eq!(BenchOption::from_wire(&option.to_wire()), Ok(option));
+        }
+        // Legacy `{"mode": "auto"}` without `verify` remains a plain option.
+        assert_eq!(
+            parse(r#"{"mode": "auto"}"#),
+            Ok(BenchOption::Plain(Speculative::Auto))
+        );
+
+        let caps = TextLlmCapabilities {
+            tree_verify: Some(core_llm::TreeVerifyCapabilities { max_rows: 12 }),
+            ..Default::default()
+        };
+        assert_eq!(
+            auto_tree_max.request(&caps),
+            (Speculative::Auto, SpeculativeVerify::Tree { max_rows: 12 })
+        );
+        assert_eq!(
+            auto_tree_8.request(&caps),
+            (Speculative::Auto, SpeculativeVerify::Tree { max_rows: 8 })
+        );
+        assert_eq!(
+            auto_linear.request(&caps),
+            (Speculative::Auto, SpeculativeVerify::Linear)
+        );
+        assert_eq!(
+            auto_tree_max.request(&TextLlmCapabilities::default()),
+            (
+                Speculative::Auto,
+                SpeculativeVerify::Tree {
+                    max_rows: core_llm::MAX_TREE_ROWS,
+                }
+            )
+        );
+
+        for bad in [
+            r#"{"mode": "off", "verify": {"tree": {"max_rows": "max"}}}"#,
+            r#"{"mode": "enabled", "draft_tokens": 3, "verify": "linear"}"#,
+            r#"{"mode": "auto", "verify": "tree"}"#,
+            r#"{"mode": "auto", "verify": {"tree": {"max_rows": 0}}}"#,
+            r#"{"mode": "auto", "verify": "linear", "extra": 1}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
         }
     }
 }

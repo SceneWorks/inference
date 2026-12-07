@@ -21,6 +21,7 @@ pub mod block_draft;
 pub mod cancel;
 pub mod continuous;
 pub mod engine;
+pub mod gemma4_batch;
 pub mod graph;
 pub mod prefix;
 pub mod proposers;
@@ -31,11 +32,15 @@ pub mod step;
 pub mod step_profile;
 pub mod stream;
 
-pub use batch::{generate_batch, BatchRequest};
-pub use block_draft::{BlockDraftProposer, TappedQwen35};
+pub use batch::{
+    generate_batch, generate_embeds_batch, generate_embeds_batch_with_cancels, BatchRequest,
+    BatchedEmbedsOutcome, EmbedsBatchRequest,
+};
+pub use block_draft::{BlockDraftProposer, TappedCausalLm, TappedQwen35};
 pub use cancel::CancelFlag;
 pub use continuous::{
-    generate_continuous, generate_continuous_qwen35, BatchExactness, ContinuousConfig,
+    generate_continuous, generate_continuous_qwen35, generate_continuous_qwen35_speculative,
+    BatchExactness, ContinuousConfig, ContinuousSpeculative, ContinuousSpeculativeOutput,
 };
 pub use engine::{
     generate_speculative, generate_speculative_adaptive, generate_speculative_monitored,
@@ -43,18 +48,22 @@ pub use engine::{
     DraftSample, DraftSampler, Drafts, NoProposer, Proposal, ProposeContext, Proposer,
     RewindableConstraintMask, SpeculativePrompt, SpeculativeRun, TokenSampler,
 };
+pub use gemma4_batch::{generate_gemma4_speculative_batch, BatchedGemma4SpeculativeOutcome};
 pub use graph::{
-    cuda_graphs_enabled, cuda_graphs_scope, graph_param_cache_load_bytes, graph_tally,
-    graph_workspace_admission_bytes, graph_workspace_admission_bytes_with_hidden_row,
-    graph_workspace_tree_admission_bytes, set_cuda_graphs, CudaGraphsScope, GraphRunner,
-    GraphTally, GraphWorkspace, CUDA_GRAPHS_ENV, PARAM_CACHE_ADMISSION_BYTES,
+    cuda_graphs_default_for, cuda_graphs_enabled, cuda_graphs_scope, graph_param_cache_load_bytes,
+    graph_tally, graph_workspace_admission_bytes, graph_workspace_admission_bytes_with_hidden_row,
+    graph_workspace_tree_admission_bytes, set_cuda_graphs, CudaGraphsScope, GraphCensus,
+    GraphRunner, GraphState, GraphTally, GraphWorkspace, CUDA_GRAPHS_ENV,
+    PARAM_CACHE_ADMISSION_BYTES,
 };
 pub use prefix::{
     generate_cached, prefill_restored, prefill_restored_with_plan, Boundary, PrefixCache,
     PrefixEntry, PrefixPrefill, PrefixRestoreOutcome, PrefixSnapshot, PrefixStats,
     PrefixStoreOutcome, Restored,
 };
-pub use proposers::{DraftModelProposer, MtpBoundary, MtpProposer, NgramProposer};
+pub use proposers::{
+    DraftModelProposer, Gemma4AssistantProposer, MtpBoundary, MtpProposer, NgramProposer,
+};
 pub use record::{
     CountingDecode, DecodePath, DecodeRecord, RequestSpan, SamplerTelemetry, SpanCounters,
 };
@@ -91,21 +100,21 @@ pub(super) fn record_lane_token(
         tok,
         history,
         next_token,
-        None,
+        None::<&mut dyn ConstraintMask>,
         None,
         on_event,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn record_lane_token_with_stop<'obj>(
+pub(super) fn record_lane_token_with_stop<M: ConstraintMask + ?Sized>(
     sched: &mut Scheduler,
     seq: SeqId,
     request_index: usize,
     tok: i32,
     history: &mut Vec<i32>,
     next_token: &mut i32,
-    constraint: Option<&mut (dyn ConstraintMask + 'obj)>,
+    constraint: Option<&mut M>,
     should_stop: Option<&dyn Fn() -> bool>,
     on_event: &mut dyn FnMut(usize, DecodeEvent),
 ) -> LaneStep {

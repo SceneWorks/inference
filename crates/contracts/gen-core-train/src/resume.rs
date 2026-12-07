@@ -249,6 +249,16 @@ pub fn training_config_fingerprint(cfg: &TrainingConfig) -> String {
             }
         }
     }
+    // OPT-9 (SW-7436): explicit opt-in QLoRA or 8-bit AdamW changes the numeric regime, so append
+    // only when non-default; default dense BF16 + FP32 AdamW fingerprints remain byte-identical.
+    if crate::qlora_quantized_base_from_config(cfg).unwrap_or(cfg.qlora_quantized_base) {
+        fingerprint.push_str(";qlora_quantized_base=true");
+    }
+    let opt_precision =
+        crate::optimizer_precision_from_config(cfg).unwrap_or(cfg.optimizer_precision);
+    if opt_precision.is_int8() {
+        fingerprint.push_str(&format!(";optimizer_precision={}", opt_precision.as_str()));
+    }
     fingerprint
 }
 

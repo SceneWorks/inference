@@ -237,8 +237,26 @@ pub(crate) fn diagnostic_language_with_fixed_vision(
 
 /// The DiT from `<root>/transformer/`.
 pub fn load_transformer(root: &Path) -> Result<QwenImage21Transformer> {
+    load_transformer_with(root, false)
+}
+
+/// The DiT from `<root>/transformer/`, optionally deferring `transformer_blocks.*` materialization
+/// for rung-4 block streaming: only the non-block globals (`img_in`, `txt_in`, `time_text_embed`,
+/// `modulation`, `norm_out`, `proj_out`) are materialized at load time.
+pub(crate) fn load_transformer_with(root: &Path, streamed: bool) -> Result<QwenImage21Transformer> {
     let (w, transformer) = transformer_graph(root)?;
-    w.materialize_accessed()?;
+    if streamed {
+        let resident: Vec<(String, mlx_rs::Array)> = w
+            .accessed_entries()
+            .into_iter()
+            .filter(|(key, _)| !key.starts_with("transformer_blocks."))
+            .collect();
+        let mut named: Vec<(&str, &mlx_rs::Array)> =
+            resident.iter().map(|(k, a)| (k.as_str(), a)).collect();
+        Weights::materialize_named(&mut named)?;
+    } else {
+        w.materialize_accessed()?;
+    }
     Ok(transformer)
 }
 

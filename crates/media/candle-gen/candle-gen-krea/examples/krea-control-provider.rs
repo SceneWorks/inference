@@ -186,6 +186,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         seed: a.seed,
         tile_vae_decode,
         stage_residency: false,
+        stream_transformer_blocks: false,
+        transformer_window_size: None,
         cancel: CancelFlag::new(),
         preview,
     };

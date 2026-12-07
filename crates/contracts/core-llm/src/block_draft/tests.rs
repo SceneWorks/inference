@@ -902,3 +902,188 @@ fn a_switched_on_feature_of_the_qwen4_dflash2_config_is_refused_by_name() {
         assert!(refused.to_string().contains(key), "{refused}");
     }
 }
+
+fn gemma4_testdata_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../llm/testdata/gemma4")
+}
+
+fn read_gemma4_json(rel: &str) -> Value {
+    let path = gemma4_testdata_dir().join(rel);
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
+}
+
+fn gemma4_target_from_config(raw: &Value) -> BlockDraftTarget {
+    let desc = crate::Gemma4Descriptor::from_json(raw)
+        .expect("parse Gemma4Descriptor")
+        .expect("is Gemma4");
+    BlockDraftTarget {
+        family: BlockDraftFamily::Gemma4,
+        hidden_size: desc.decoder.hidden_size as usize,
+        num_layers: desc.decoder.num_hidden_layers,
+        vocab_size: desc.decoder.vocab_size as usize,
+        tokenizer_vocab: desc.decoder.vocab_size as usize,
+    }
+}
+
+#[test]
+fn redhat_gemma4_31b_dflash2_speculators_config_parses_and_matches_google_and_huihui() {
+    let real_raw = read_gemma4_json("redhat_31b_dflash2_config.json");
+    assert_eq!(
+        BlockDraftFormat::from_config(&real_raw),
+        Some(BlockDraftFormat::DFlash2)
+    );
+    let real_cfg = BlockDraftConfig::from_json(&real_raw).unwrap();
+    assert_eq!(real_cfg.format, BlockDraftFormat::DFlash2);
+    assert_eq!(real_cfg.verifier_family, Some(BlockDraftFamily::Gemma4));
+    assert_eq!(real_cfg.hidden_size, 5376);
+    assert_eq!(real_cfg.num_hidden_layers, 5);
+    assert_eq!(real_cfg.intermediate_size, 21504);
+    assert_eq!(real_cfg.num_attention_heads, 32);
+    assert_eq!(real_cfg.num_key_value_heads, 16);
+    assert_eq!(real_cfg.head_dim, 256);
+    assert_eq!(real_cfg.vocab_size, 262_144);
+    assert_eq!(real_cfg.rope_theta, 10_000.0);
+    assert_eq!(real_cfg.block_size, 8);
+    assert_eq!(real_cfg.max_depth(), 7);
+    assert_eq!(real_cfg.mask_token_id, 4);
+    // 1-based [1, 17, 29, 47, 59] maps via idx - 1 to 0-based decoder layer outputs.
+    assert_eq!(real_cfg.target_layer_ids, [0, 16, 28, 46, 58]);
+    assert_eq!(real_cfg.sliding_window, Some(2048));
+    assert_eq!(real_cfg.context_rows(), Some(2047));
+    assert_eq!(real_cfg.head_topk, 16);
+    assert_eq!(
+        real_cfg.head,
+        BlockDraftHead::DFlash2 {
+            conv_kernel_size: 2,
+            conv_group_size: 16,
+            selector_rank: 256,
+            causal: false,
+            input_embedding_scale: 1.0,
+            output_multiplier: 1.0,
+            final_logit_softcapping: None,
+        }
+    );
+
+    // E9: Google's 31B and huihui-ai's 31B use the exact same compatibility contract.
+    let google_31b = gemma4_target_from_config(&read_gemma4_json("google_31b_config.json"));
+    let huihui_31b = gemma4_target_from_config(&read_gemma4_json("huihui_31b_config.json"));
+    assert_eq!(google_31b, huihui_31b);
+    assert_eq!(real_cfg.mismatches(&google_31b), []);
+    assert_eq!(real_cfg.mismatches(&huihui_31b), []);
+
+    // Rejects 26B-A4B (both Google and huihui-ai) on hidden_size + target_layers.
+    for cfg_name in ["google_26b_config.json", "huihui_26b_config.json"] {
+        let target_26b = gemma4_target_from_config(&read_gemma4_json(cfg_name));
+        let kinds: Vec<&str> = real_cfg
+            .mismatches(&target_26b)
+            .iter()
+            .map(BlockDraftRefusal::kind)
+            .collect();
+        assert_eq!(kinds, ["hidden_size", "target_layers"], "{cfg_name}");
+    }
+
+    // Rejects mismatched vocab, mismatched hidden size, and non-Gemma4 target families.
+    let wrong_vocab = BlockDraftTarget {
+        vocab_size: 128_000,
+        ..google_31b
+    };
+    assert!(real_cfg
+        .mismatches(&wrong_vocab)
+        .iter()
+        .any(|r| r.kind() == "vocabulary"));
+    let wrong_hidden = BlockDraftTarget {
+        hidden_size: 4096,
+        ..google_31b
+    };
+    assert!(real_cfg
+        .mismatches(&wrong_hidden)
+        .iter()
+        .any(|r| r.kind() == "hidden_size"));
+    for other_family in [BlockDraftFamily::Qwen35, BlockDraftFamily::Qwen4] {
+        let wrong_family = BlockDraftTarget {
+            family: other_family,
+            ..google_31b
+        };
+        assert!(real_cfg
+            .mismatches(&wrong_family)
+            .iter()
+            .any(|r| r.kind() == "target_family"));
+    }
+
+    // Conversely, non-Gemma4 Qwen DFlash2/DSpine drafts are refused on Gemma 4 targets.
+    let qwen_dflash2 = BlockDraftConfig::from_json(&dflash2_27b()).unwrap();
+    assert!(qwen_dflash2
+        .mismatches(&google_31b)
+        .iter()
+        .any(|r| r.kind() == "target_family"));
+    let qwen_dspine = BlockDraftConfig::from_json(&dspine_b16()).unwrap();
+    assert!(qwen_dspine
+        .mismatches(&google_31b)
+        .iter()
+        .any(|r| r.kind() == "target_family"));
+}
+
+#[test]
+fn tiny_gemma4_31b_dflash2_config_parses_and_rejects_invalid_speculators_fields() {
+    let tiny_raw = read_gemma4_json("tiny_31b_dflash2/config.json");
+    let tiny_cfg = BlockDraftConfig::from_json(&tiny_raw).unwrap();
+    assert_eq!(tiny_cfg.format, BlockDraftFormat::DFlash2);
+    assert_eq!(tiny_cfg.verifier_family, Some(BlockDraftFamily::Gemma4));
+    assert_eq!(tiny_cfg.target_layer_ids, [0, 2, 4]);
+    assert_eq!(tiny_cfg.sliding_window, Some(64));
+    assert_eq!(tiny_cfg.context_rows(), Some(63));
+    assert_eq!(tiny_cfg.mask_token_id, 4);
+    assert_eq!(tiny_cfg.block_size, 8);
+    assert_eq!(tiny_cfg.head_topk, 4);
+    assert_eq!(
+        tiny_cfg.head,
+        BlockDraftHead::DFlash2 {
+            conv_kernel_size: 2,
+            conv_group_size: 16,
+            selector_rank: 8,
+            causal: false,
+            input_embedding_scale: 1.0,
+            output_multiplier: 1.0,
+            final_logit_softcapping: None,
+        }
+    );
+
+    let tiny_target = gemma4_target_from_config(&read_gemma4_json("tiny_31b/config.json"));
+    assert_eq!(tiny_cfg.mismatches(&tiny_target), []);
+
+    // 0-based aux_hidden_state_layer_ids must be rejected.
+    let mut bad_aux = tiny_raw.clone();
+    bad_aux["aux_hidden_state_layer_ids"] = serde_json::json!([0, 3, 5]);
+    let err = BlockDraftConfig::from_json(&bad_aux).unwrap_err();
+    assert_eq!(err.kind(), "format");
+    assert!(err.to_string().contains("aux_hidden_state_layer_ids"));
+
+    // sample_from_anchor = true must be rejected.
+    let mut bad_anchor = tiny_raw.clone();
+    bad_anchor["sample_from_anchor"] = Value::Bool(true);
+    assert_eq!(
+        BlockDraftConfig::from_json(&bad_anchor).unwrap_err().kind(),
+        "format"
+    );
+
+    // Mismatched target_hidden_size must be rejected.
+    let mut bad_th = tiny_raw.clone();
+    bad_th["target_hidden_size"] = serde_json::json!(128);
+    assert_eq!(
+        BlockDraftConfig::from_json(&bad_th).unwrap_err().kind(),
+        "format"
+    );
+
+    // Missing transformer_layer_config must be rejected.
+    let mut no_tl = tiny_raw;
+    no_tl
+        .as_object_mut()
+        .unwrap()
+        .remove("transformer_layer_config");
+    assert_eq!(
+        BlockDraftConfig::from_json(&no_tl).unwrap_err().kind(),
+        "format"
+    );
+}

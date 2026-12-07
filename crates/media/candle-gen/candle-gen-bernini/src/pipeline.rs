@@ -1021,7 +1021,15 @@ impl Generator for BerniniRenderer {
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
-        self.render_plan(req).map(|_| ())
+        self.render_plan(req)?;
+        if req.memory.is_some() {
+            crate::memory_strategy::resolve_request_memory_options(
+                MODEL_ID,
+                req,
+                !self.adapters.is_empty(),
+            )?;
+        }
+        Ok(())
     }
 
     fn generate_with_execution_report(
@@ -1038,8 +1046,62 @@ impl Generator for BerniniRenderer {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
         self.validate(req)?;
+        let mem_opts = crate::memory_strategy::resolve_request_memory_options(
+            MODEL_ID,
+            req,
+            !self.adapters.is_empty(),
+        )?;
+        if let Some(window_size) = mem_opts.stream_window_size {
+            let evicted = self
+                .components
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if evicted.is_some() {
+                drop(evicted);
+                let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                );
+            }
+            if let (Some(contract), Some(tier)) = (&self.memory_strategy, self.memory_tier) {
+                crate::memory_strategy::validate_loaded_contract(
+                    MODEL_ID,
+                    &self.loaded_spec,
+                    contract,
+                    tier,
+                )?;
+            }
+            let comps = RendererComponents::load_cancelable_streamed(
+                &self.root,
+                &self.device,
+                MODEL_ID,
+                &self.adapters,
+                window_size,
+                &req.cancel,
+            )?;
+            if let (Some(contract), Some(tier)) = (&self.memory_strategy, self.memory_tier) {
+                crate::memory_strategy::validate_loaded_contract(
+                    MODEL_ID,
+                    &self.loaded_spec,
+                    contract,
+                    tier,
+                )?;
+            }
+            let out = candle_gen_wan::transformer::with_attention_budget(
+                mem_opts.attn_scores_budget,
+                || self.render(req, &comps, on_progress),
+            );
+            drop(comps);
+            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            );
+            return Ok(out?);
+        }
         let comps = self.components(&req.cancel)?;
-        Ok(self.render(req, &comps, on_progress)?)
+        Ok(candle_gen_wan::transformer::with_attention_budget(
+            mem_opts.attn_scores_budget,
+            || self.render(req, &comps, on_progress),
+        )?)
     }
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {

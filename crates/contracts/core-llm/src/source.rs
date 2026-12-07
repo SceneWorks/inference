@@ -72,6 +72,70 @@ impl OffloadPolicy {
     }
 }
 
+/// Decoder-layer residency strategy (`SW-7428`, `OPT-1`), unified directly onto [`OffloadPolicy`].
+pub type LayerResidency = OffloadPolicy;
+
+/// What a sequential decoder-layer stream actually did — the shared loader-identity record
+/// (`sc-18798`, `SW-7428`).
+///
+/// Counters are cumulative across forwards and shared with every clone of the `Arc`, so a caller
+/// can snapshot before a pass and diff after. A resident model exposes `None` instead of a
+/// zero-valued observation, distinguishing "no streaming loader exists" from "a streaming loader
+/// ran over zero layers".
+#[derive(Debug, Default)]
+pub struct StreamObservation {
+    layers_materialized: std::sync::atomic::AtomicUsize,
+    view_drains: std::sync::atomic::AtomicUsize,
+    passes: std::sync::atomic::AtomicUsize,
+    layers_per_pass: std::sync::atomic::AtomicUsize,
+}
+
+impl StreamObservation {
+    /// Layers materialized out of a streamed weight view and then dropped, over every forward so far.
+    pub fn layers_materialized(&self) -> usize {
+        self.layers_materialized
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Per-layer view/device drain calls — one per materialized layer when the stream is correct.
+    /// A drain count below the materialization count means layers were built without releasing
+    /// their backing tensors.
+    pub fn view_drains(&self) -> usize {
+        self.view_drains.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Completed stack passes.
+    pub fn passes(&self) -> usize {
+        self.passes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Layers the most recent completed pass covered.
+    pub fn layers_in_last_pass(&self) -> usize {
+        self.layers_per_pass
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record one materialized decoder layer.
+    pub fn record_layer(&self) {
+        self.layers_materialized
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Record one per-layer weight-view drain / release.
+    pub fn record_drain(&self) {
+        self.view_drains
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Record one completed stack pass covering `layers` layer visits.
+    pub fn record_pass(&self, layers: usize) {
+        self.passes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.layers_per_pass
+            .store(layers, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Mutation-sensitive identity for one filesystem entry or its resolved file target.
 ///
 /// The source entry and target are intentionally separate. Hugging Face snapshots commonly expose

@@ -83,6 +83,7 @@ impl Gemma2Config {
             yarn: None,
             mrope_section: None,
             gemma4: None,
+            stored_overrides: Default::default(),
         }
     }
 }

@@ -14,7 +14,10 @@
 //! [`SiglipVisionConfig::default`] is the `so400m-patch14-384` geometry; nothing here is
 //! VLM-specific (the feature-layer choice lives with the VLM in [`crate::llava`]).
 
-use candle_core::{DType, Tensor};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use candle_core::{DType, Device, Tensor};
 
 use crate::error::{Error, Result};
 use crate::primitives::attention::AttnMask;
@@ -169,13 +172,54 @@ impl SiglipVisionTower {
         Ok(patches.broadcast_add(&pos)?)
     }
 
+    /// The required tensor keys of a SigLIP vision tower under `prefix`.
+    pub(crate) fn required_keys(prefix: &str, cfg: &SiglipVisionConfig) -> Vec<String> {
+        let p = |leaf: &str| join(prefix, leaf);
+        let mut keys = vec![
+            p("embeddings.patch_embedding.weight"),
+            p("embeddings.position_embedding.weight"),
+            p("post_layernorm.weight"),
+            p("post_layernorm.bias"),
+        ];
+        for i in 0..cfg.num_hidden_layers {
+            let l = |leaf: &str| p(&format!("encoder.layers.{i}.{leaf}"));
+            keys.extend([
+                l("layer_norm1.weight"),
+                l("layer_norm1.bias"),
+                l("layer_norm2.weight"),
+                l("layer_norm2.bias"),
+                l("self_attn.q_proj.weight"),
+                l("self_attn.k_proj.weight"),
+                l("self_attn.v_proj.weight"),
+                l("self_attn.out_proj.weight"),
+                l("mlp.fc1.weight"),
+                l("mlp.fc2.weight"),
+            ]);
+        }
+        keys
+    }
+
     /// Run the tower over preprocessed NCHW `pixel_values`, collecting the per-layer hidden states.
     pub fn forward(&self, pixel_values: &Tensor) -> Result<SiglipVisionOutput> {
+        let budget = crate::models::qwen35::qwen4::SmallPieces::active().then(|| {
+            crate::models::qwen35::qwen4::SmallPieces::attn_scores_cap(
+                candle_layers::attention::ATTN_SCORES_BUDGET,
+            )
+        });
+        self.forward_within(pixel_values, budget)
+    }
+
+    /// Like [`Self::forward`], capping per-tile attention scores to `attention_scores` when `Some`.
+    pub(crate) fn forward_within(
+        &self,
+        pixel_values: &Tensor,
+        attention_scores: Option<usize>,
+    ) -> Result<SiglipVisionOutput> {
         let mut hidden = self.embeddings(pixel_values)?;
         let mut hidden_states = Vec::with_capacity(self.layers.len() + 1);
         hidden_states.push(hidden.clone());
         for layer in &self.layers {
-            hidden = layer.forward(&hidden)?;
+            hidden = layer.forward_within(&hidden, attention_scores)?;
             hidden_states.push(hidden.clone());
         }
         let last_hidden_state = __model_proof_output!(layer_norm(
@@ -193,6 +237,138 @@ impl SiglipVisionTower {
     /// The tower geometry.
     pub fn config(&self) -> &SiglipVisionConfig {
         &self.cfg
+    }
+}
+
+/// A SigLIP vision tower that is either permanently resident or staged on demand from disk and
+/// released after visual encoding (`SW-7429` / `OPT-2`).
+pub(crate) struct StagedSiglipVision {
+    cfg: SiglipVisionConfig,
+    source: Option<SiglipTowerSource>,
+    loaded: Mutex<Option<Arc<SiglipVisionTower>>>,
+}
+
+struct SiglipTowerSource {
+    dir: PathBuf,
+    device: Device,
+    prefix: String,
+}
+
+impl StagedSiglipVision {
+    pub(crate) fn resident(tower: SiglipVisionTower) -> Self {
+        Self {
+            cfg: *tower.config(),
+            source: None,
+            loaded: Mutex::new(Some(Arc::new(tower))),
+        }
+    }
+
+    pub(crate) fn on_demand(
+        dir: &Path,
+        device: &Device,
+        prefix: impl Into<String>,
+        cfg: SiglipVisionConfig,
+    ) -> Result<Self> {
+        let prefix = prefix.into();
+        let tensors =
+            crate::provider::snapshot_tensor_headers(dir).map_err(|e| Error::Msg(e.to_string()))?;
+        let mut missing = SiglipVisionTower::required_keys(&prefix, &cfg);
+        missing.retain(|key| !tensors.contains_key(key));
+        if !missing.is_empty() {
+            return Err(Error::Msg(format!(
+                "siglip vision encoder is incomplete; missing {}",
+                missing.join(", ")
+            )));
+        }
+        Ok(Self {
+            cfg,
+            source: Some(SiglipTowerSource {
+                dir: dir.to_path_buf(),
+                device: device.clone(),
+                prefix,
+            }),
+            loaded: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.slot().is_some()
+    }
+
+    pub(crate) fn get(&self) -> Result<Arc<SiglipVisionTower>> {
+        let mut slot = self.slot();
+        if let Some(tower) = &*slot {
+            return Ok(tower.clone());
+        }
+        let source = self
+            .source
+            .as_ref()
+            .ok_or_else(|| Error::Msg("siglip vision: no backing snapshot to load from".into()))?;
+        let prefix_dot = format!("{}.", source.prefix);
+        let stored = Weights::from_dir_without(&source.dir, &Device::Cpu, |name| {
+            !name.starts_with(&prefix_dot)
+        })?;
+        let tensors = stored
+            .try_into_map()?
+            .into_iter()
+            .map(|(name, tensor)| {
+                let tensor = tensor.to_dtype(DType::F32)?.to_device(&source.device)?;
+                Ok((name, tensor))
+            })
+            .collect::<candle_core::Result<_>>()?;
+        let tower = Arc::new(SiglipVisionTower::from_weights(
+            &Weights::from_map(tensors, source.device.clone()),
+            &source.prefix,
+            self.cfg,
+        )?);
+        *slot = Some(tower.clone());
+        Ok(tower)
+    }
+
+    pub(crate) fn release(&self) {
+        if self.source.is_some() {
+            *self.slot() = None;
+        }
+    }
+
+    pub(crate) fn release_guard<'a>(&'a self, device: &'a Device) -> SiglipReleaseGuard<'a> {
+        SiglipReleaseGuard {
+            vision: self,
+            device,
+            disarmed: false,
+        }
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Arc<SiglipVisionTower>>> {
+        self.loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// RAII guard that synchronizes `device` and releases a staged [`StagedSiglipVision`] on both
+/// success ([`Self::finish`]) and error/unwind (`Drop`).
+pub(crate) struct SiglipReleaseGuard<'a> {
+    vision: &'a StagedSiglipVision,
+    device: &'a Device,
+    disarmed: bool,
+}
+
+impl SiglipReleaseGuard<'_> {
+    pub(crate) fn finish(mut self) -> Result<()> {
+        let sync = crate::provider::sync_device(self.device);
+        self.vision.release();
+        self.disarmed = true;
+        sync.map_err(Into::into)
+    }
+}
+
+impl Drop for SiglipReleaseGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = crate::provider::sync_device(self.device);
+            self.vision.release();
+        }
     }
 }
 
@@ -235,9 +411,9 @@ impl SiglipEncoderLayer {
         })
     }
 
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+    fn forward_within(&self, x: &Tensor, attention_scores: Option<usize>) -> Result<Tensor> {
         let y = __model_proof_output!(layer_norm(x, &self.ln1_w, &self.ln1_b, self.eps))?;
-        let x = (x + self.attn.forward(&y)?)?;
+        let x = (x + self.attn.forward_within(&y, attention_scores)?)?;
         let y = __model_proof_output!(layer_norm(&x, &self.ln2_w, &self.ln2_b, self.eps))?;
         Ok((&x + self.mlp.forward(&y)?)?)
     }
@@ -290,7 +466,7 @@ impl SiglipAttention {
         })
     }
 
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+    fn forward_within(&self, x: &Tensor, attention_scores: Option<usize>) -> Result<Tensor> {
         let (b, n, _) = x.dims3()?;
         let to_heads = |a: Tensor| -> Result<Tensor> {
             Ok(a.reshape((b, n, self.num_heads, self.head_dim))?
@@ -301,7 +477,18 @@ impl SiglipAttention {
         let k = to_heads(__model_proof_output!(self.k_w.forward(x))?)?;
         let v = to_heads(__model_proof_output!(self.v_w.forward(x))?)?;
         // SigLIP attention is fully bidirectional — no mask, no softcap.
-        let out = sdpa(&q, &k, &v, self.scale, None, AttnMask::None)?;
+        let out = match attention_scores {
+            Some(budget) => candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+                &q,
+                &k,
+                &v,
+                f64::from(self.scale),
+                None,
+                candle_nn::ops::softmax_last_dim,
+                budget,
+            )?,
+            None => sdpa(&q, &k, &v, self.scale, None, AttnMask::None)?,
+        };
         let out = out
             .transpose(1, 2)?
             .reshape((b, n, self.num_heads * self.head_dim))?;

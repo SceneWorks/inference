@@ -638,10 +638,21 @@ impl MmapedSafetensors {
     /// Index the exact immutable buffers authenticated by a provider. The owned representation
     /// moves each Vec without copying its data or reopening its path.
     pub fn from_buffers(buffers: impl IntoIterator<Item = Result<Vec<u8>>>) -> Result<Self> {
+        Self::from_shared_buffers(
+            buffers
+                .into_iter()
+                .map(|buffer| buffer.map(std::sync::Arc::new)),
+        )
+    }
+
+    /// Index shared immutable RAM buffers without copying their payload or reopening files.
+    pub fn from_shared_buffers(
+        buffers: impl IntoIterator<Item = Result<std::sync::Arc<Vec<u8>>>>,
+    ) -> Result<Self> {
         let mut owned = Vec::new();
         let mut routing = HashMap::new();
         for buffer in buffers {
-            let shard = BufferedSafetensors::new(buffer?)?;
+            let shard = BufferedSafetensors::from_shared(buffer?)?;
             for (key, _) in shard.tensors() {
                 if routing.insert(key.clone(), owned.len()).is_some() {
                     crate::bail!("duplicate tensor across owned shards: {key}")
@@ -687,6 +698,22 @@ impl MmapedSafetensors {
     pub fn bind_source_paths(&mut self, paths: &[std::path::PathBuf]) {
         if self.owned.len() == paths.len() && !self.owned.is_empty() {
             self.buffer_paths = paths.to_vec();
+        }
+    }
+
+    /// Observe logical reads from shared RAM sources using the current load observer. Paths are
+    /// provenance only; no file is reopened. Keeps transfer progress visible on warm requests.
+    pub fn track_buffer_reads(&mut self) {
+        if self.owned.len() == self.buffer_paths.len() && !self.owned.is_empty() {
+            self._reads = self
+                .owned
+                .iter()
+                .zip(&self.buffer_paths)
+                .map(|(buffer, path)| {
+                    let bytes = buffer.safetensors.backing_cart().as_slice();
+                    crate::safetensors_progress::MappedRead::new(path, bytes)
+                })
+                .collect();
         }
     }
 
@@ -774,25 +801,30 @@ impl<'a> SliceSafetensors<'a> {
 }
 
 pub struct BufferedSafetensors {
-    safetensors: yoke::Yoke<SafeTensors_<'static>, Vec<u8>>,
+    safetensors: yoke::Yoke<SafeTensors_<'static>, std::sync::Arc<Vec<u8>>>,
 }
 
 impl BufferedSafetensors {
     /// Creates a wrapper around a binary buffer and deserialize the safetensors header.
     pub fn new(buffer: Vec<u8>) -> Result<Self> {
+        Self::from_shared(std::sync::Arc::new(buffer))
+    }
+
+    fn from_shared(buffer: std::sync::Arc<Vec<u8>>) -> Result<Self> {
         #[cfg(feature = "model-inference-proof")]
         let __input_digest: Option<[u8; 32]> =
             std::env::var_os("MODEL_INFERENCE_CASE_FQN").map(|_| {
                 use sha2::Digest;
-                sha2::Sha256::digest(&buffer).into()
+                sha2::Sha256::digest(buffer.as_slice()).into()
             });
-        let safetensors = yoke::Yoke::<SafeTensors_<'static>, Vec<u8>>::try_attach_to_cart(
-            buffer,
-            |data: &[u8]| {
-                let st = safetensors::SafeTensors::deserialize(data)?;
-                Ok::<_, Error>(SafeTensors_(st))
-            },
-        )?;
+        let safetensors =
+            yoke::Yoke::<SafeTensors_<'static>, std::sync::Arc<Vec<u8>>>::try_attach_to_cart(
+                buffer,
+                |data: &Vec<u8>| {
+                    let st = safetensors::SafeTensors::deserialize(data)?;
+                    Ok::<_, Error>(SafeTensors_(st))
+                },
+            )?;
         #[cfg(feature = "model-inference-proof")]
         if let Some(digest) = __input_digest {
             crate::model_input_proof::record_inputs(

@@ -72,6 +72,21 @@ impl ThinkingSegmenter {
         }
     }
 
+    /// Build a segmenter for Gemma 4's reasoning channel markers: `<|channel>thought\n` … `<channel|>`.
+    pub fn gemma4() -> Self {
+        Self::new("<|channel>thought\n", "<channel|>")
+    }
+
+    /// Marker that opens a reasoning block for this segmenter.
+    pub fn open_marker(&self) -> &str {
+        &self.open
+    }
+
+    /// Marker that closes a reasoning block for this segmenter.
+    pub fn close_marker(&self) -> &str {
+        &self.close
+    }
+
     /// Whether the segmenter is currently inside a reasoning block (after the last fully-seen
     /// marker). The channel that subsequently-emitted text will carry.
     pub fn in_thinking(&self) -> bool {
@@ -131,13 +146,50 @@ impl ThinkingSegmenter {
 
     /// Feed the text that `token` decoded to, for a tokenizer that has dedicated marker tokens.
     /// `structural` is [`Tokenizer::is_structural`](crate::Tokenizer::is_structural) of that token.
-    /// Text of any other token is emitted as it is, even when it spells a marker.
+    /// Text of any other token is emitted as it is, even when it spells a marker — unless an earlier
+    /// structural token already began a partial marker prefix (such as Gemma 4's `<|channel>` token
+    /// awaiting non-structural `"thought\n"`), in which case only that in-flight prefix continues.
     pub fn push_token(&mut self, delta: &str, structural: bool) -> Vec<ThinkingSpan> {
         if structural {
             return self.push(delta);
         }
+        if self.pending.is_empty() {
+            return if delta.is_empty() {
+                Vec::new()
+            } else {
+                vec![ThinkingSpan {
+                    channel: self.channel(),
+                    text: delta.to_string(),
+                }]
+            };
+        }
+        let channel = self.channel();
+        let marker = if self.in_thinking {
+            &self.close
+        } else {
+            &self.open
+        };
         self.pending.push_str(delta);
-        self.flush()
+        if let Some(rest) = self.pending.strip_prefix(marker.as_str()) {
+            let tail = rest.to_string();
+            self.pending.clear();
+            self.in_thinking = !self.in_thinking;
+            return if tail.is_empty() {
+                Vec::new()
+            } else {
+                vec![ThinkingSpan {
+                    channel: self.channel(),
+                    text: tail,
+                }]
+            };
+        }
+        if marker.starts_with(self.pending.as_str()) {
+            return Vec::new();
+        }
+        vec![ThinkingSpan {
+            channel,
+            text: std::mem::take(&mut self.pending),
+        }]
     }
 
     /// Take any held-back tail — text that looked like it might begin a marker but that generation
@@ -319,5 +371,58 @@ mod tests {
         let (content, thinking, _) = run(&["intro <think>r</think> outro"]);
         assert_eq!(content, "intro  outro");
         assert_eq!(thinking, "r");
+    }
+
+    #[test]
+    fn gemma4_extracts_channel_thought_and_ignores_non_structural_markers() {
+        // Real Gemma 4 stream: `<|channel>` (structural) + `"thought"` (plain) + `"\n"` (plain)
+        // opens thinking, non-structural `<channel|>` stays inside thinking, structural `<channel|>`
+        // switches back to content, and non-structural `<|channel>thought\n` stays content.
+        let mut seg = ThinkingSegmenter::gemma4();
+        let mut thinking = String::new();
+        let mut content = String::new();
+        let mut push_all = |spans: Vec<ThinkingSpan>| {
+            for span in spans {
+                match span.channel {
+                    Channel::Thinking => thinking.push_str(&span.text),
+                    Channel::Content => content.push_str(&span.text),
+                }
+            }
+        };
+
+        for (delta, structural) in [
+            ("<|channel>", true),
+            ("thought", false),
+            ("\n", false),
+            ("Step 1 ", false),
+            ("<channel|>", false),
+            (" done", false),
+            ("<channel|>", true),
+            ("Answer: ", false),
+            ("<|channel>", false),
+            ("thought\n", false),
+            ("not thinking", false),
+        ] {
+            push_all(seg.push_token(delta, structural));
+        }
+        push_all(seg.flush());
+        assert_eq!(thinking, "Step 1 <channel|> done");
+        assert_eq!(content, "Answer: <|channel>thought\nnot thinking");
+
+        // Structural `<|channel>` followed by something other than `"thought\n"` flushes cleanly
+        // without opening thinking, even if that token contains `<|channel>thought\n`.
+        let mut false_alarm = ThinkingSegmenter::gemma4();
+        let mut out = String::new();
+        for (delta, structural) in [
+            ("<|channel>", true),
+            ("other\n<|channel>thought\nstill content", false),
+        ] {
+            for span in false_alarm.push_token(delta, structural) {
+                assert_eq!(span.channel, Channel::Content);
+                out.push_str(&span.text);
+            }
+        }
+        assert!(!false_alarm.in_thinking());
+        assert_eq!(out, "<|channel>other\n<|channel>thought\nstill content");
     }
 }

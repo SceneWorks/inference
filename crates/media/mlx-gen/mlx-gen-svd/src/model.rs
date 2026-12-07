@@ -16,10 +16,13 @@
 //! (`config.resample = "lanczos"`). Both are identity when the input already matches the target
 //! size (the production case) and byte-faithful to the reference when they differ.
 
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+
 use mlx_rs::ops::{add, broadcast_to, divide, multiply, subtract};
 use mlx_rs::{random, Array, Dtype};
 
-use mlx_gen::gen_core;
+use mlx_gen::gen_core::{self, OffloadPolicy};
 use mlx_gen::weights::Weights;
 use mlx_gen::{
     curated_sampler_names, default_seed, Conditioning, ConditioningKind, Error, GenerationOutput,
@@ -117,12 +120,12 @@ pub(crate) fn route_svd() -> gen_core::RouteRecord {
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::ConditioningEncode,
                         ["clip_vit_h14", "svd_temporal_vae"],
-                        false,
+                        true,
                     ),
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::Denoise,
                         ["svd_unet_spatiotemporal"],
-                        false,
+                        true,
                     ),
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::Decode,
@@ -130,7 +133,7 @@ pub(crate) fn route_svd() -> gen_core::RouteRecord {
                         false,
                     ),
                 ],
-                supports_sequential_offload: false,
+                supports_sequential_offload: true,
                 ..Default::default()
             },
             memory_contract: Some(crate::memory_strategy::svd_memory_contract_spec()),
@@ -184,7 +187,8 @@ pub(crate) fn route_svd() -> gen_core::RouteRecord {
             provider_id: MODEL_ID,
             compile: compile_video_plan,
         })
-        .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION),
+        .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
+        .with_memory_execution_registration(crate::memory_strategy::memory_execution()),
     }
 }
 
@@ -193,13 +197,87 @@ pub fn descriptor() -> ModelDescriptor {
     route_svd().compute_descriptor()
 }
 
-/// The loaded SVD model: the assembled pipeline + the cached descriptor.
+/// The loaded SVD model: the assembled resident pipeline (or deferred staged root) + descriptor.
 pub struct Svd {
+    root: PathBuf,
     compute_dtype: Dtype,
-    pipeline: SvdPipeline,
+    offload: OffloadPolicy,
+    scheduler: SchedulerConfig,
+    resident: RefCell<Option<SvdPipeline>>,
     descriptor: ModelDescriptor,
     load_binding: gen_core::RenderLoadBinding,
     memory: Option<crate::memory_strategy::PreparedSvdMemory>,
+}
+
+fn load_component_weights(root: &Path, sub: &str, stem: &str, dtype: Dtype) -> Result<Weights> {
+    let dir = root.join(sub);
+    let path = if dtype == Dtype::Float16 {
+        let fp16 = dir.join(format!("{stem}.fp16.safetensors"));
+        if fp16.exists() {
+            fp16
+        } else {
+            dir.join(format!("{stem}.safetensors"))
+        }
+    } else {
+        dir.join(format!("{stem}.safetensors"))
+    };
+    let plan = crate::weight_plan::svd_component_plan(sub);
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        sub,
+        &WeightsSource::File(path.clone()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| {
+            let mut w = Weights::from_file(&path)?;
+            w.cast_all(dtype)?;
+            Ok(w)
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |w, _receipt| Ok(w),
+    )
+}
+
+fn load_vae_component(root: &Path) -> Result<SvdVae> {
+    let vae_w = load_component_weights(root, "vae", "diffusion_pytorch_model", Dtype::Float32)?;
+    let vae = SvdVae::from_weights(&vae_w, &VaeConfig::default())?;
+    vae_w.materialize_accessed()?;
+    Ok(vae)
+}
+
+fn load_unet_component(root: &Path, dense: Dtype) -> Result<SvdUnet> {
+    let unet_w = load_component_weights(root, "unet", "diffusion_pytorch_model", dense)?;
+    let unet = SvdUnet::from_weights(&unet_w, &UnetConfig::default())?;
+    unet_w.materialize_accessed()?;
+    Ok(unet)
+}
+
+fn load_image_encoder_component(root: &Path, dense: Dtype) -> Result<SvdImageEncoder> {
+    let image_encoder_w = load_component_weights(root, "image_encoder", "model", dense)?;
+    let image_encoder =
+        SvdImageEncoder::from_weights(&image_encoder_w, &ImageEncoderConfig::default())?;
+    image_encoder_w.materialize_accessed()?;
+    Ok(image_encoder)
+}
+
+fn load_resident_pipeline(root: &Path, dense: Dtype) -> Result<SvdPipeline> {
+    let vae = load_vae_component(root)?;
+    let unet = load_unet_component(root, dense)?;
+    let image_encoder = load_image_encoder_component(root, dense)?;
+    Ok(SvdPipeline::new(
+        image_encoder,
+        vae,
+        unet,
+        SchedulerConfig::default(),
+    ))
 }
 
 fn validate_load_options(spec: &LoadSpec) -> Result<()> {
@@ -253,65 +331,23 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
         Precision::Fp32 => Dtype::Float32,
     };
 
-    // Prefer the on-disk fp16 variant when running fp16 (half the load IO, already half precision);
-    // otherwise the full-precision file, cast to the target dtype.
-    let load = |sub: &str, stem: &str, dtype: Dtype| -> Result<Weights> {
-        let dir = root.join(sub);
-        let path = if dtype == Dtype::Float16 {
-            let fp16 = dir.join(format!("{stem}.fp16.safetensors"));
-            if fp16.exists() {
-                fp16
-            } else {
-                dir.join(format!("{stem}.safetensors"))
-            }
-        } else {
-            dir.join(format!("{stem}.safetensors"))
-        };
-        let plan = crate::weight_plan::svd_component_plan(sub);
-        let cancel = mlx_gen::CancelFlag::new();
-        let mut hooks = gen_core::weight_plan::NoopLifecycleHooks;
-        mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
-            &plan,
-            sub,
-            &WeightsSource::File(path.clone()),
-            None,
-            None,
-            &cancel,
-            &mut hooks,
-            |_compiled| {
-                let mut w = Weights::from_file(&path)?;
-                w.cast_all(dtype)?;
-                Ok(w)
-            },
-            |_compiled, w| Ok(w),
-            |_compiled, w| Ok(w),
-            |_compiled, w| Ok(w),
-            |_compiled, w| Ok(w),
-            |_compiled, w| Ok(w),
-            |w, _receipt| Ok(w),
-        )
+    // Materialize eagerly on Resident loads (sc-24245); keep Sequential loads staged so
+    // conditioning -> UNet -> VAE never co-reside.
+    let resident = if spec.offload_policy == OffloadPolicy::Resident {
+        Some(load_resident_pipeline(root, dense)?)
+    } else {
+        None
     };
-
-    // Each component is materialized at load (after its cast): left lazy, the first forward's
-    // command buffers wait on the safetensors reads — past the GPU watchdog on a cold page cache
-    // (sc-24245; see `mlx_gen_qwen_image::loader::load_transformer_with`).
-    let vae_w = load("vae", "diffusion_pytorch_model", Dtype::Float32)?;
-    let vae = SvdVae::from_weights(&vae_w, &VaeConfig::default())?;
-    vae_w.materialize_accessed()?;
-    let unet_w = load("unet", "diffusion_pytorch_model", dense)?;
-    let unet = SvdUnet::from_weights(&unet_w, &UnetConfig::default())?;
-    unet_w.materialize_accessed()?;
-    let image_encoder_w = load("image_encoder", "model", dense)?;
-    let image_encoder =
-        SvdImageEncoder::from_weights(&image_encoder_w, &ImageEncoderConfig::default())?;
-    image_encoder_w.materialize_accessed()?;
     if let Some(memory) = &memory {
         memory.ensure_unchanged()?;
     }
 
     Ok(Box::new(Svd {
+        root: root.to_path_buf(),
         compute_dtype: dense,
-        pipeline: SvdPipeline::new(image_encoder, vae, unet, SchedulerConfig::default()),
+        offload: spec.offload_policy,
+        scheduler: SchedulerConfig::default(),
+        resident: RefCell::new(resident),
         descriptor: descriptor(),
         load_binding: gen_core::RenderLoadBinding::from_video_spec(spec),
         memory,
@@ -537,7 +573,7 @@ impl Svd {
 
     /// CLIP `image_embeds` `[1, 1, 1024]` from the reference: diffusers `_resize_with_antialiasing`
     /// to 224 (gaussian-blur + align-corners bicubic, in `[-1,1]`) → CLIP mean/std normalize.
-    fn clip_embeds(&self, img: &Image) -> Result<Array> {
+    fn clip_embeds_with(image_encoder: &SvdImageEncoder, img: &Image) -> Result<Array> {
         if img.pixels.len()
             != mlx_gen::gen_core::imageops::checked_image_buffer_len(
                 img.width as usize,
@@ -559,15 +595,15 @@ impl Svd {
         let mean = Array::from_slice(&CLIP_MEAN, &[1, 1, 1, 3]);
         let std = Array::from_slice(&CLIP_STD, &[1, 1, 1, 3]);
         let normed = divide(&subtract(&unit, &mean)?, &std)?;
-        let embeds = self.pipeline.image_encoder.image_embeds(&normed)?; // [1, 1024]
+        let embeds = image_encoder.image_embeds(&normed)?; // [1, 1024]
         let s = embeds.shape();
         Ok(embeds.reshape(&[s[0], 1, s[1]])?) // [1, 1, 1024]
     }
 
     /// Per-frame VAE image latent `[1, F, h, w, 4]`: preprocess to `[-1,1]`, add `noise_aug·N(0,1)`,
     /// VAE-encode (`mode()`), repeat over frames.
-    fn image_latents(
-        &self,
+    fn image_latents_with(
+        vae: &SvdVae,
         img: &Image,
         height: u32,
         width: u32,
@@ -591,7 +627,7 @@ impl Svd {
             &centered,
             &multiply(&noise, mlx_gen::array::scalar(noise_aug))?,
         )?;
-        let latent = self.pipeline.vae.encode_mode(&augmented)?; // [1,h,w,4]
+        let latent = vae.encode_mode(&augmented)?; // [1,h,w,4]
         let s = latent.shape();
         let l5 = latent.reshape(&[s[0], 1, s[1], s[2], s[3]])?;
         Ok(broadcast_to(&l5, &[s[0], num_frames, s[1], s[2], s[3]])?)
@@ -743,21 +779,24 @@ impl Svd {
 
         let params = SvdParams::from_request(req);
         let seed = req.seed.unwrap_or_else(default_seed);
+        let staged = self.offload == OffloadPolicy::Sequential
+            || req.memory.is_some_and(|memory| memory.stage_residency);
+        let spatial_cap = req
+            .memory
+            .filter(|memory| memory.tile_vae_decode)
+            .map(|memory| {
+                (
+                    memory.decode_tile_edge.unwrap_or(
+                        *crate::vae::DECODE_TILE_EDGES
+                            .last()
+                            .expect("svd decode edges"),
+                    ),
+                    memory.decode_overlap.unwrap_or(crate::vae::DECODE_OVERLAP),
+                )
+            });
 
-        // Conditioning.
-        let image_embeds = self.clip_embeds(img)?;
-        let image_latents = self.image_latents(
-            img,
-            req.height,
-            req.width,
-            params.num_frames,
-            params.noise_aug_strength,
-            seed,
-        )?;
         let added_time_ids = SvdPipeline::added_time_ids(&params);
-
-        // Seeded init noise scaled by `init_noise_sigma` (NHWC-with-frames).
-        let sched = EdmSchedule::karras(params.num_inference_steps, &self.pipeline.scheduler);
+        let sched = EdmSchedule::karras(params.num_inference_steps, &self.scheduler);
         mlx_gen::video_execution::schedule("svd_karras", &sched.sigmas);
         let (h, w) = (
             (req.height / VAE_SCALE) as i32,
@@ -772,40 +811,140 @@ impl Svd {
             Some(&key),
         )?;
         let latents = multiply(&noise, mlx_gen::array::scalar(sched.init_noise_sigma()))?;
-
         let total_steps = params.num_inference_steps as u32;
-        on_progress(Progress::Step {
-            current: 0,
-            total: total_steps,
-        });
-        let final_latents = self.pipeline.denoise_observed(
-            sched,
-            req.sampler.as_deref(),
-            seed,
-            &latents,
-            &image_embeds,
-            &image_latents,
-            &added_time_ids,
-            params.num_frames,
-            params.min_guidance_scale,
-            params.max_guidance_scale,
-            &req.cancel,
-            observer,
-            on_progress,
-        )?;
 
-        on_progress(Progress::Decoding);
-        mlx_gen::video_execution::policy(
-            "svd_decode",
-            serde_json::json!({"decode_chunk_size":params.decode_chunk_size,"noise_aug_bits":params.noise_aug_strength.to_bits(),"motion_bucket_id":params.motion_bucket_id,"conditioning_fps":params.fps,"compute_dtype":format!("{:?}",self.compute_dtype),"vae_dtype":"Float32"}),
-        );
-        let decoded = self.pipeline.decode(
-            &final_latents,
-            params.num_frames,
-            params.decode_chunk_size,
-            &req.cancel,
-            &mut || on_progress(Progress::Decoding),
-        )?; // [1,F,H,W,3]
+        let decoded = if staged {
+            if let Some(memory) = &self.memory {
+                memory.ensure_unchanged()?;
+            }
+            // Drop any previously cached resident aggregate before staged execution begins.
+            *self.resident.borrow_mut() = None;
+            mlx_rs::memory::clear_cache();
+
+            // Phase 1: Conditioning (CLIP image encoder + VAE encoder), then release.
+            let (image_embeds, image_latents) = {
+                let image_encoder = load_image_encoder_component(&self.root, self.compute_dtype)?;
+                let vae = load_vae_component(&self.root)?;
+                let image_embeds = Self::clip_embeds_with(&image_encoder, img)?;
+                let image_latents = Self::image_latents_with(
+                    &vae,
+                    img,
+                    req.height,
+                    req.width,
+                    params.num_frames,
+                    params.noise_aug_strength,
+                    seed,
+                )?;
+                mlx_gen::exec_policy::materialize_all([&image_embeds, &image_latents])?;
+                (image_embeds, image_latents)
+            };
+            mlx_rs::memory::clear_cache();
+
+            // Phase 2: UNet denoise, then release.
+            on_progress(Progress::Step {
+                current: 0,
+                total: total_steps,
+            });
+            let final_latents = {
+                let unet = load_unet_component(&self.root, self.compute_dtype)?;
+                let out = crate::pipeline::denoise_unet_observed(
+                    &unet,
+                    sched,
+                    req.sampler.as_deref(),
+                    seed,
+                    &latents,
+                    &image_embeds,
+                    &image_latents,
+                    &added_time_ids,
+                    params.num_frames,
+                    params.min_guidance_scale,
+                    params.max_guidance_scale,
+                    &req.cancel,
+                    observer,
+                    on_progress,
+                )?;
+                mlx_gen::exec_policy::materialize(&out)?;
+                out
+            };
+            drop((image_embeds, image_latents));
+            mlx_rs::memory::clear_cache();
+
+            // Phase 3: Temporal VAE decode (with optional spatial tiling), then release.
+            on_progress(Progress::Decoding);
+            mlx_gen::video_execution::policy(
+                "svd_decode",
+                serde_json::json!({"decode_chunk_size":params.decode_chunk_size,"spatial_cap":spatial_cap,"staged":true,"noise_aug_bits":params.noise_aug_strength.to_bits(),"motion_bucket_id":params.motion_bucket_id,"conditioning_fps":params.fps,"compute_dtype":format!("{:?}",self.compute_dtype),"vae_dtype":"Float32"}),
+            );
+            let decoded = {
+                let vae = load_vae_component(&self.root)?;
+                crate::pipeline::decode_frames_with_tiling(
+                    &vae,
+                    &final_latents,
+                    params.num_frames,
+                    params.decode_chunk_size,
+                    spatial_cap,
+                    &req.cancel,
+                    &mut || on_progress(Progress::Decoding),
+                )?
+            };
+            mlx_rs::memory::clear_cache();
+            decoded
+        } else {
+            if self.resident.borrow().is_none() {
+                if let Some(memory) = &self.memory {
+                    memory.ensure_unchanged()?;
+                }
+                *self.resident.borrow_mut() =
+                    Some(load_resident_pipeline(&self.root, self.compute_dtype)?);
+            }
+            let resident_ref = self.resident.borrow();
+            let pipeline = resident_ref
+                .as_ref()
+                .expect("resident SVD pipeline populated");
+            let image_embeds = Self::clip_embeds_with(&pipeline.image_encoder, img)?;
+            let image_latents = Self::image_latents_with(
+                &pipeline.vae,
+                img,
+                req.height,
+                req.width,
+                params.num_frames,
+                params.noise_aug_strength,
+                seed,
+            )?;
+            on_progress(Progress::Step {
+                current: 0,
+                total: total_steps,
+            });
+            let final_latents = pipeline.denoise_observed(
+                sched,
+                req.sampler.as_deref(),
+                seed,
+                &latents,
+                &image_embeds,
+                &image_latents,
+                &added_time_ids,
+                params.num_frames,
+                params.min_guidance_scale,
+                params.max_guidance_scale,
+                &req.cancel,
+                observer,
+                on_progress,
+            )?;
+
+            on_progress(Progress::Decoding);
+            mlx_gen::video_execution::policy(
+                "svd_decode",
+                serde_json::json!({"decode_chunk_size":params.decode_chunk_size,"spatial_cap":spatial_cap,"staged":false,"noise_aug_bits":params.noise_aug_strength.to_bits(),"motion_bucket_id":params.motion_bucket_id,"conditioning_fps":params.fps,"compute_dtype":format!("{:?}",self.compute_dtype),"vae_dtype":"Float32"}),
+            );
+            pipeline.decode_with_tiling(
+                &final_latents,
+                params.num_frames,
+                params.decode_chunk_size,
+                spatial_cap,
+                &req.cancel,
+                &mut || on_progress(Progress::Decoding),
+            )?
+        }; // [1,F,H,W,3]
         let frames = frames_to_images(&decoded)?;
 
         Ok(GenerationOutput::Video {

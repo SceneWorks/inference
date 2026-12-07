@@ -336,6 +336,7 @@ fn the_baseline_driver_writes_the_harness_schema() {
         provenance: BenchProvenance::collect(switches.clone(), &var).unwrap(),
         rows: Vec::new(),
         memory: serde_json::Value::Null,
+        draft_lm_head_quantize: None,
     }
     .to_json();
     let baseline_config = baseline::Config {

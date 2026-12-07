@@ -493,11 +493,15 @@ fn replace_person_seals_vace_and_vace_fun_routes_rungs_tiers_and_full_carrier() 
                 );
                 let contract = request_contract(&prepared, &request).unwrap();
                 for strategy in MemoryStrategy::ALL {
-                    let expected = matches!(
-                        strategy,
-                        MemoryStrategy::Resident | MemoryStrategy::BoundedDecode
-                    ) || (route == WanI2vRoute::VaceFun
-                        && strategy == MemoryStrategy::StagedResidency);
+                    let expected = match strategy {
+                        MemoryStrategy::Resident
+                        | MemoryStrategy::StagedResidency
+                        | MemoryStrategy::BoundedDecode
+                        | MemoryStrategy::BoundedAttention => true,
+                        MemoryStrategy::BoundedTransformerResidency => {
+                            contract.load_shape == gen_core::LoadShape::DeferredMaterialization
+                        }
+                    };
                     assert_eq!(
                         contract.capability(strategy).unwrap().support,
                         if expected {
@@ -678,10 +682,15 @@ fn video_bridge_is_zero_reference_with_sealed_vace_and_keyframe_carriers() {
         let mut request = vace_bridge_request();
         let contract = request_contract(&prepared, &request).unwrap();
         for strategy in MemoryStrategy::ALL {
-            let expected = matches!(
-                strategy,
-                MemoryStrategy::Resident | MemoryStrategy::BoundedDecode
-            );
+            let expected = match strategy {
+                MemoryStrategy::Resident
+                | MemoryStrategy::StagedResidency
+                | MemoryStrategy::BoundedDecode
+                | MemoryStrategy::BoundedAttention => true,
+                MemoryStrategy::BoundedTransformerResidency => {
+                    contract.load_shape == gen_core::LoadShape::DeferredMaterialization
+                }
+            };
             assert_eq!(
                 contract.capability(strategy).unwrap().support,
                 if expected {
@@ -716,10 +725,15 @@ fn video_bridge_is_zero_reference_with_sealed_vace_and_keyframe_carriers() {
         let mut request = bridge_keyframes_request();
         let contract = request_contract(&prepared, &request).unwrap();
         for strategy in MemoryStrategy::ALL {
-            let expected = matches!(
-                strategy,
-                MemoryStrategy::Resident | MemoryStrategy::BoundedDecode
-            );
+            let expected = match strategy {
+                MemoryStrategy::Resident
+                | MemoryStrategy::StagedResidency
+                | MemoryStrategy::BoundedDecode
+                | MemoryStrategy::BoundedAttention => true,
+                MemoryStrategy::BoundedTransformerResidency => {
+                    contract.load_shape == gen_core::LoadShape::DeferredMaterialization
+                }
+            };
             assert_eq!(
                 contract.capability(strategy).unwrap().support,
                 if expected {
@@ -761,10 +775,15 @@ fn vace_extend_seals_all_mlx_tiers_and_dense_candle_with_only_resident_and_decod
             assert_eq!(prepared.revision.len(), 64);
             let contract = request_contract(&prepared, &vace_extend_request()).unwrap();
             for strategy in MemoryStrategy::ALL {
-                let expected = matches!(
-                    strategy,
-                    MemoryStrategy::Resident | MemoryStrategy::BoundedDecode
-                );
+                let expected = match strategy {
+                    MemoryStrategy::Resident
+                    | MemoryStrategy::StagedResidency
+                    | MemoryStrategy::BoundedDecode
+                    | MemoryStrategy::BoundedAttention => true,
+                    MemoryStrategy::BoundedTransformerResidency => {
+                        contract.load_shape == gen_core::LoadShape::DeferredMaterialization
+                    }
+                };
                 assert_eq!(
                     contract.capability(strategy).unwrap().support,
                     if expected {
@@ -888,10 +907,15 @@ fn ti2v_extend_is_an_mlx_only_single_boundary_keyframe_with_the_exact_frame_menu
         let mut request = ti2v_extend_request();
         let contract = request_contract(&prepared, &request).unwrap();
         for strategy in MemoryStrategy::ALL {
-            let expected = matches!(
-                strategy,
-                MemoryStrategy::Resident | MemoryStrategy::BoundedDecode
-            );
+            let expected = match strategy {
+                MemoryStrategy::Resident
+                | MemoryStrategy::StagedResidency
+                | MemoryStrategy::BoundedDecode
+                | MemoryStrategy::BoundedAttention => true,
+                MemoryStrategy::BoundedTransformerResidency => {
+                    contract.load_shape == gen_core::LoadShape::DeferredMaterialization
+                }
+            };
             assert_eq!(
                 contract.capability(strategy).unwrap().support,
                 if expected {
@@ -1085,6 +1109,7 @@ fn mlx_q4_q8_bf16_facts_are_nonzero_differentiated_and_rsd_only() {
                     MemoryStrategy::Resident
                         | MemoryStrategy::StagedResidency
                         | MemoryStrategy::BoundedDecode
+                        | MemoryStrategy::BoundedAttention
                 ) {
                     MemoryStrategySupport::Implemented
                 } else {
@@ -1554,14 +1579,27 @@ fn flf_request(backend: WanI2vBackend) -> GenerationRequest {
 fn selection(prepared: &PreparedWanI2vMemory, strategy: MemoryStrategy) -> MemorySelection {
     MemorySelection {
         strategy,
-        parameters: if strategy == MemoryStrategy::BoundedDecode {
-            MemoryStrategyParameters {
+        parameters: match strategy {
+            MemoryStrategy::BoundedDecode => MemoryStrategyParameters {
                 decode_tile_edge: Some(192),
                 decode_overlap: Some(64),
                 ..Default::default()
-            }
-        } else {
-            Default::default()
+            },
+            MemoryStrategy::BoundedAttention => MemoryStrategyParameters {
+                decode_tile_edge: Some(192),
+                decode_overlap: Some(64),
+                attention_chunk_size: Some(ATTENTION_CHUNK_SIZES[0]),
+                ..Default::default()
+            },
+            MemoryStrategy::BoundedTransformerResidency => MemoryStrategyParameters {
+                decode_tile_edge: Some(192),
+                decode_overlap: Some(64),
+                attention_chunk_size: Some(ATTENTION_CHUNK_SIZES[0]),
+                transformer_window_size: Some(TRANSFORMER_WINDOW_SIZES[0]),
+                transformer_window_component: Some(TRANSFORMER_WINDOW_COMPONENTS[0]),
+                ..Default::default()
+            },
+            _ => Default::default(),
         },
         tier: prepared.tier,
     }
@@ -1752,22 +1790,29 @@ fn first_last_frame_exact_menu_and_request_specific_rungs_cover_both_backends_an
             let contract = request_contract(&prepared, &request).unwrap();
             for strategy in MemoryStrategy::ALL {
                 let expected = match strategy {
-                    MemoryStrategy::Resident | MemoryStrategy::BoundedDecode => {
-                        MemoryStrategySupport::Implemented
+                    MemoryStrategy::Resident
+                    | MemoryStrategy::StagedResidency
+                    | MemoryStrategy::BoundedDecode
+                    | MemoryStrategy::BoundedAttention => MemoryStrategySupport::Implemented,
+                    MemoryStrategy::BoundedTransformerResidency => {
+                        if contract.load_shape == gen_core::LoadShape::DeferredMaterialization {
+                            MemoryStrategySupport::Implemented
+                        } else {
+                            MemoryStrategySupport::Missing
+                        }
                     }
-                    MemoryStrategy::StagedResidency if backend == WanI2vBackend::Candle => {
-                        MemoryStrategySupport::Implemented
-                    }
-                    _ => MemoryStrategySupport::Missing,
                 };
                 assert_eq!(contract.capability(strategy).unwrap().support, expected);
             }
             let bounded = selection(&prepared, MemoryStrategy::BoundedDecode);
             let memory = contract.generation_memory(&bounded).unwrap();
             assert!(memory.tile_vae_decode);
-            if backend == WanI2vBackend::Mlx {
-                assert!(!memory.stage_residency);
-            }
+            let staged = selection(&prepared, MemoryStrategy::StagedResidency);
+            let staged_memory = contract.generation_memory(&staged).unwrap();
+            assert!(staged_memory.stage_residency);
+            let attn = selection(&prepared, MemoryStrategy::BoundedAttention);
+            let attn_memory = contract.generation_memory(&attn).unwrap();
+            assert!(attn_memory.chunk_attention);
 
             for (fps, frames) in [(16, [61, 77, 93, 109, 125]), (24, [93, 117, 141, 165, 189])] {
                 request.fps = Some(fps);
@@ -2285,7 +2330,8 @@ fn the_weights_free_contract_is_filesystem_free_and_publishes_the_isolated_ident
                         panic!("{:?} {} {quant:?}: {error}", backend, route.provider_id())
                     });
                 assert_eq!(contract.provider_id, route.provider_id());
-                assert_eq!(contract.backend, backend.realization());
+                let streamable = spec_of.load_shape == gen_core::LoadShape::DeferredMaterialization;
+                assert_eq!(contract.backend, backend.realization(streamable));
                 assert_eq!(contract.load_shape, spec_of.load_shape);
                 assert_eq!(contract.asset_facts, MemoryAssetFacts::default());
                 let tier = MemoryNumericTier {
@@ -2380,4 +2426,121 @@ fn video_plan_wan_projection_preserves_selected_rung_and_seals_real_pixels() {
     assert_ne!(ctx.evidence_revision, old);
     ctx.overlay = Some("unrelated".into());
     assert!(!project_video_context(&prepared, &request, &mut ctx).unwrap());
+}
+
+#[test]
+fn sdat_deferred_contract_conforms_across_all_wan_routes_and_backends() {
+    for backend in [WanI2vBackend::Mlx, WanI2vBackend::Candle] {
+        for route in WanI2vRoute::ALL {
+            let (_tmp, mut spec) = match route {
+                WanI2vRoute::Vace => vace_fixture(backend, None),
+                WanI2vRoute::VaceFun => vace_fun_fixture(backend, None),
+                _ => match backend {
+                    WanI2vBackend::Mlx => mlx_fixture(route, None),
+                    WanI2vBackend::Candle => candle_fixture(route, None),
+                },
+            };
+            spec.load_shape = gen_core::LoadShape::DeferredMaterialization;
+            let prepared =
+                PreparedWanI2vMemory::prepare(&spec, backend, route.provider_id()).unwrap();
+            assert!(
+                prepared.contract.conformance_errors().is_empty(),
+                "{backend:?} {} errors: {:?}",
+                route.provider_id(),
+                prepared.contract.conformance_errors()
+            );
+            for strategy in MemoryStrategy::ALL {
+                assert_eq!(
+                    prepared.contract.capability(strategy).unwrap().support,
+                    MemoryStrategySupport::Implemented,
+                    "{backend:?} {} must implement {strategy:?} under deferred materialization",
+                    route.provider_id()
+                );
+            }
+            assert!(prepared.contract.lifecycle.synchronized_phase_release);
+            assert!(prepared.contract.lifecycle.decode_tiling);
+            assert!(prepared.contract.lifecycle.attention_chunking);
+            assert!(
+                prepared
+                    .contract
+                    .lifecycle
+                    .transformer_window_materialization
+            );
+            assert_eq!(
+                load_policy_for_selection(MemoryStrategy::BoundedAttention),
+                OffloadPolicy::Sequential
+            );
+            assert_eq!(
+                load_policy_for_selection(MemoryStrategy::BoundedTransformerResidency),
+                OffloadPolicy::Sequential
+            );
+        }
+    }
+}
+
+#[test]
+fn adapted_deferred_load_advertises_bounded_transformer_residency_missing() {
+    for backend in [WanI2vBackend::Mlx, WanI2vBackend::Candle] {
+        for route in [
+            WanI2vRoute::Ti2v5b,
+            WanI2vRoute::T2v14b,
+            WanI2vRoute::I2v14b,
+            WanI2vRoute::VaceFun,
+        ] {
+            let (tmp, base_spec) = match route {
+                WanI2vRoute::VaceFun => vace_fun_fixture(backend, None),
+                _ => match backend {
+                    WanI2vBackend::Mlx => mlx_fixture(route, None),
+                    WanI2vBackend::Candle => candle_fixture(route, None),
+                },
+            };
+            let adapter_path = tmp.path().join("adapter.safetensors");
+            write_safetensors(&adapter_path, &[("lora_a", "BF16", &[4, 4])]);
+            let mut spec =
+                LoadSpec::new(base_spec.weights).with_resolved_route(route.provider_id());
+            spec.quantize = base_spec.quantize;
+            spec.adapters.push(AdapterSpec::new(
+                adapter_path,
+                1.0,
+                gen_core::AdapterKind::Lora,
+            ));
+            spec.load_shape = gen_core::LoadShape::DeferredMaterialization;
+            prepare_load_spec(&mut spec, backend, route.provider_id()).unwrap();
+            let prepared =
+                PreparedWanI2vMemory::prepare(&spec, backend, route.provider_id()).unwrap();
+            assert!(
+                prepared.contract.conformance_errors().is_empty(),
+                "{backend:?} {} adapted errors: {:?}",
+                route.provider_id(),
+                prepared.contract.conformance_errors()
+            );
+            assert_eq!(
+                prepared
+                    .contract
+                    .capability(MemoryStrategy::BoundedTransformerResidency)
+                    .unwrap()
+                    .support,
+                MemoryStrategySupport::Missing,
+                "{backend:?} {} must advertise BoundedTransformerResidency Missing when adapted",
+                route.provider_id()
+            );
+            assert!(
+                !prepared
+                    .contract
+                    .lifecycle
+                    .transformer_window_materialization,
+                "{backend:?} {} must mark transformer_window_materialization false when adapted",
+                route.provider_id()
+            );
+            let MemoryFormulaKind::PhaseEnvelope { variables, .. } = &prepared.contract.formula
+            else {
+                panic!("expected PhaseEnvelope formula");
+            };
+            assert!(
+                !variables.contains(&MemoryFormulaVariable::TransformerWindowSize),
+                "{backend:?} {} must omit TransformerWindowSize variable when adapted",
+                route.provider_id()
+            );
+        }
+    }
 }

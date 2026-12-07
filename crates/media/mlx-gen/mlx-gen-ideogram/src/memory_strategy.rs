@@ -15,9 +15,14 @@
 //! * **[`MemoryStrategy::StagedResidency`]** — executable exactly under
 //!   [`OffloadPolicy::Sequential`]. See [`stages_residency`] for the code path and why the load-time
 //!   policy, not the request, is the discriminator.
-//! * **[`MemoryStrategy::BoundedDecode`]** — `Missing` (route has no decode-tiling path).
-//! * **[`MemoryStrategy::BoundedAttention`]** — `Missing` (unbudgeted attention only).
-//! * **[`MemoryStrategy::BoundedTransformerResidency`]** — `Missing` (no block-streaming loader).
+//! * **[`MemoryStrategy::BoundedDecode`]** — `Implemented`: spatial VAE decode tiling via
+//!   `Flux2Vae::decode_tiled_nhwc` (`GlobalGroupNorm`) on the shared `KL2D_FLUX2_TILING_LAW`
+//!   domain (`512`, `640`, `768`, overlap `64`).
+//! * **[`MemoryStrategy::BoundedAttention`]** — `Implemented`: constrained query-row chunked
+//!   attention via single-owner `mlx_gen::attention::AttentionOp` at `ATTENTION_CHUNK_SIZE`.
+//! * **[`MemoryStrategy::BoundedTransformerResidency`]** — `Implemented` on
+//!   `Sequential + DeferredMaterialization`: single-owner `mlx_gen::block_stack::MlxBlockStack`
+//!   streaming over `IdeogramBlockStream` (`layers.*`, window sizes `1` and `4`).
 //!
 //! # Production calibration identity
 //!
@@ -37,19 +42,85 @@
 use mlx_gen::gen_core::{
     standard_safety_check, ComponentLifetimes, Error as CoreError, MemoryCalibrationIdentity,
     MemoryFingerprintTable, MemoryFixturePhases, MemoryFixtureRoute, MemoryFormulaVariable,
-    MemoryNumericTier, MemoryProfileFixtures, MemoryProviderContract, MemoryRunContext,
-    MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, ProviderMemoryProfile,
-    Result as CoreResult, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
-    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
-    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
-    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
-    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
-    RoutePhaseFactsSpec, RouteStagedResidencyMode, RouteStaticArchitectureFacts,
-    RouteSynchronizedPhaseRelease, StagedWeightSchedule,
+    MemoryNumericTier, MemoryPrerequisiteScope, MemoryProfileFixtures, MemoryProfileGates,
+    MemoryProviderContract, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision,
+    MemoryStrategy, ProviderMemoryProfile, Result as CoreResult, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec, RoutePrerequisiteEdge,
+    RoutePrerequisiteEmission, RouteStagedResidencyMode, RouteStaticArchitectureFacts,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    StagedWeightSchedule, TransformerComponent,
 };
-use mlx_gen::{LoadSpec, OffloadPolicy, Precision, Quant, WeightsSource};
+use mlx_gen::{
+    GenerationRequest, LoadShape, LoadSpec, OffloadPolicy, Precision, Quant, TilingConfig,
+    WeightsSource,
+};
 
 use crate::config::Ideogram4DitConfig;
+
+/// Cross-backend bounded-decode tile edge (matches `candle-gen-ideogram`).
+pub const DECODE_TILE_EDGE: u32 = 512;
+/// Cross-backend bounded-decode overlap (matches `candle-gen-ideogram`).
+pub const DECODE_OVERLAP: u32 = 64;
+/// Cross-backend bounded-attention score budget (matches `candle-gen-ideogram` and MLX constrained budget).
+pub const ATTENTION_CHUNK_SIZE: u32 = 64 * 1024 * 1024;
+const _: () =
+    assert!(ATTENTION_CHUNK_SIZE == mlx_gen::attention::CONSTRAINED_ATTN_SCORES_BUDGET as u32);
+/// Cross-backend transformer streaming window size (matches `candle-gen-ideogram`).
+pub const TRANSFORMER_WINDOW_SIZE: u32 = 4;
+
+const IDEOGRAM_DECODE_EDGES: &[u32] = &[768, 640, DECODE_TILE_EDGE];
+const IDEOGRAM_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+const IDEOGRAM_ATTENTION_CHUNKS: &[u32] = &[ATTENTION_CHUNK_SIZE];
+const IDEOGRAM_WINDOW_SIZES: &[u32] = &[1, TRANSFORMER_WINDOW_SIZE];
+const IDEOGRAM_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
+const IDEOGRAM_ADDITIONAL_PREREQUISITES: &[RoutePrerequisiteEdge] = &[RoutePrerequisiteEdge {
+    strategy: MemoryStrategy::BoundedTransformerResidency,
+    prerequisite: MemoryStrategy::StagedResidency,
+    scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+    emission: RoutePrerequisiteEmission::Always,
+}];
+
+fn ideogram_decode_routes(provider_id: &str) -> CoreResult<mlx_gen_pid::DecodeRoutes> {
+    mlx_gen_pid::DecodeRoutes::new_core(
+        provider_id,
+        IDEOGRAM_DECODE_EDGES.iter().copied(),
+        DECODE_OVERLAP,
+    )
+}
+
+fn apply_ideogram_pid_routes(
+    contract: &mut MemoryProviderContract,
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> CoreResult<()> {
+    if spec.pid.is_none() {
+        return Ok(());
+    }
+    let routes = ideogram_decode_routes(provider_id)?;
+    contract.pid_decode_routes = Some(mlx_gen::gen_core::MemoryPidDecodeRoutes {
+        native: mlx_gen::gen_core::MemoryDecodeRouteDomain {
+            tile_edges: routes.native_edges().to_vec(),
+            tile_overlap: DECODE_OVERLAP,
+        },
+        pid: mlx_gen::gen_core::MemoryDecodeRouteDomain {
+            tile_edges: mlx_gen_pid::DecodeRoutes::pid_edges(),
+            tile_overlap: mlx_gen_pid::DecodeRoutes::pid_overlap(),
+        },
+    });
+    if let Some(bounded_decode) = contract
+        .strategies
+        .iter_mut()
+        .find(|capability| capability.strategy == MemoryStrategy::BoundedDecode)
+    {
+        bounded_decode.parameters.decode_tile_edges = routes.published_edges();
+        bounded_decode.parameters.decode_overlaps = routes.published_overlaps();
+    }
+    Ok(())
+}
 
 /// Source-owned identity of the **weights-free registry-conformance** surface.
 ///
@@ -81,6 +152,7 @@ fn route_label(provider_id: &str) -> Option<&'static str> {
 /// text-to-image fixture per implemented optimized rung (staged when it engages rung 1 — rung 1 IS
 /// the phase schedule here), and the production fingerprint spelling.
 const MEMORY_PROFILE: ProviderMemoryProfile = ProviderMemoryProfile {
+    gates: MemoryProfileGates::within(ideogram_route_gate),
     fixtures: MemoryProfileFixtures::routes(&[
         MemoryFixtureRoute::TEXT_TO_IMAGE.with_phases(MemoryFixturePhases::WhenStaged)
     ])
@@ -394,19 +466,40 @@ pub(crate) fn memory_contract_spec(route_label: &'static str) -> RouteMemoryCont
         },
         staged_residency: RouteStagedResidencyMode::FromResidencySurface,
         synchronized_phase_release: RouteSynchronizedPhaseRelease::WhenStagedImplemented,
-        codec: RouteCodecMemorySpec::Missing,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: IDEOGRAM_DECODE_EDGES,
+            overlaps: IDEOGRAM_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
         pid_decode: None,
-        attention: RouteAttentionMemorySpec::Missing,
-        block_stack: RouteBlockStackMemorySpec::Unsupported,
-        additional_prerequisites: &[],
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: IDEOGRAM_ATTENTION_CHUNKS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: IDEOGRAM_WINDOW_SIZES,
+            components: IDEOGRAM_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::StagedSequential,
+            require_streamable_weight_plan: true,
+            overlay_policy: RouteWindowOverlayPolicy::AllowAny,
+            withheld_reason: None,
+            dense_only: false,
+        },
+        additional_prerequisites: IDEOGRAM_ADDITIONAL_PREREQUISITES,
         default_engagement_exclusions: &[],
         resident_request_memory: mlx_gen::gen_core::ResidentRequestMemory::PreserveLoadDefaults,
         formula: RouteMemoryFormulaSpec {
             mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
             base_variables: IDEOGRAM_FORMULA_VARIABLES,
-            include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
-            include_decode_tile_when_implemented: false,
+            include_attention_chunk_when_implemented: true,
+            include_transformer_window_when_implemented: true,
+            include_decode_tile_when_implemented: true,
             include_overlay_when_resident_overlay_present: false,
             formula_phases_override: None,
             static_resident_components: &[],
@@ -491,8 +584,10 @@ pub fn memory_strategy_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
-    route_for_provider(provider_id)?
-        .derive_memory_contract(spec, RouteMemoryDerivationMode::Production)
+    let mut contract = route_for_provider(provider_id)?
+        .derive_memory_contract(spec, RouteMemoryDerivationMode::Production)?;
+    apply_ideogram_pid_routes(&mut contract, provider_id, spec)?;
+    Ok(contract)
 }
 
 /// Declaration-equivalent contract for weights-free registry conformance: identical structure,
@@ -505,6 +600,24 @@ pub fn weights_free_memory_strategy_contract(
     spec: &LoadSpec,
 ) -> CoreResult<MemoryProviderContract> {
     route_for_provider(provider_id)?.weights_free_memory_contract(spec)
+}
+
+fn ideogram_route_gate(
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    _tier: MemoryNumericTier,
+) -> CoreResult<()> {
+    validate_provider(&contract.provider_id)?;
+    if contract.engages(context.selection.strategy, MemoryStrategy::BoundedDecode) {
+        ideogram_decode_routes(&contract.provider_id)?
+            .validate(
+                context.use_pid,
+                context.selection.parameters.decode_tile_edge,
+                context.selection.parameters.decode_overlap,
+            )
+            .map_err(CoreError::Unsupported)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn safety_check(
@@ -598,6 +711,74 @@ pub(crate) fn prepare_execution(
         contract,
         context,
         mlx_gen::request_scope::MlxScopeCleanup::Device,
+    )
+}
+
+/// Whether a load spec is eligible for transformer block streaming (rung 4): requires
+/// `Sequential` residency and `DeferredMaterialization` load shape.
+pub(crate) fn ideogram_streamable(spec: &LoadSpec) -> bool {
+    stages_residency(spec) && spec.load_shape == LoadShape::DeferredMaterialization
+}
+
+/// Rung 3: constrained query-row attention plan for bounded attention requests.
+pub(crate) use mlx_gen::request_scope::constrained_attention_plan as attention_plan;
+
+/// Rung 4: resolve the requested transformer streaming window cadence, validating against
+/// `IDEOGRAM_WINDOW_SIZES` and failing closed when the load spec is not streamable.
+pub(crate) fn transformer_window(
+    provider_id: &str,
+    spec: &LoadSpec,
+    req: &GenerationRequest,
+) -> mlx_gen::Result<Option<usize>> {
+    let window = mlx_gen::request_scope::requested_transformer_window(
+        provider_id,
+        req.memory,
+        TransformerComponent::Dit,
+        IDEOGRAM_WINDOW_COMPONENTS,
+        TRANSFORMER_WINDOW_SIZE,
+        |size| {
+            mlx_gen::request_scope::validate_calibrated_window(
+                provider_id,
+                size,
+                IDEOGRAM_WINDOW_SIZES,
+            )
+        },
+    )?;
+    if window.is_some()
+        && (!ideogram_streamable(spec)
+            || !mlx_gen::request_scope::requested_stage_residency(
+                req.memory,
+                stages_residency(spec),
+            ))
+    {
+        return Err(mlx_gen::Error::Unsupported(format!(
+            "{provider_id}: transformer block streaming requires Sequential offload, \
+             DeferredMaterialization load shape, and StagedResidency"
+        )));
+    }
+    Ok(window)
+}
+
+/// Rung 2: resolve spatial VAE decode tiling against `KL2D_FLUX2_TILING_LAW` and Ideogram's
+/// published `(tile_edge, overlap)` domain.
+pub(crate) fn decode_tiling(
+    provider_id: &str,
+    req: &GenerationRequest,
+) -> mlx_gen::Result<Option<TilingConfig>> {
+    mlx_gen::request_scope::requested_decode_tiling_with_law(
+        provider_id,
+        &mlx_gen::gen_core::KL2D_FLUX2_TILING_LAW,
+        req.memory,
+        IDEOGRAM_DECODE_EDGES,
+        DECODE_TILE_EDGE,
+        DECODE_OVERLAP,
+        |_, _| {
+            if req.cancel.is_cancelled() {
+                Err(mlx_gen::Error::Canceled)
+            } else {
+                Ok(())
+            }
+        },
     )
 }
 
@@ -939,8 +1120,9 @@ mod tests {
         }
     }
 
-    /// Rung 1 is declared exactly where [`stages_residency`] says the engine executes it, and rungs
-    /// 2-4 are declared `Missing` everywhere because this crate implements none of them.
+    /// Every rung on the Ideogram ladder is declared exactly where the engine executes it:
+    /// Resident + BoundedDecode + BoundedAttention everywhere, StagedResidency under Sequential,
+    /// and BoundedTransformerResidency under Sequential + DeferredMaterialization.
     #[test]
     fn the_published_ladder_is_the_ladder_the_engine_executes() {
         for provider in PROVIDERS {
@@ -949,40 +1131,59 @@ mod tests {
                 (OffloadPolicy::Resident, false),
                 (OffloadPolicy::Sequential, true),
             ] {
-                let spec = spec_for(&root, None).with_offload_policy(policy);
-                let contract = memory_strategy_contract(provider, &spec).unwrap();
-                assert_eq!(
-                    contract
-                        .capability(MemoryStrategy::Resident)
-                        .unwrap()
-                        .support,
-                    MemoryStrategySupport::Implemented
-                );
-                assert_eq!(
-                    contract
-                        .capability(MemoryStrategy::StagedResidency)
-                        .unwrap()
-                        .support
-                        == MemoryStrategySupport::Implemented,
-                    staged,
-                    "{provider} {policy:?}"
-                );
-                assert_eq!(contract.lifecycle.synchronized_phase_release, staged);
-                for missing in [
-                    MemoryStrategy::BoundedDecode,
-                    MemoryStrategy::BoundedAttention,
-                    MemoryStrategy::BoundedTransformerResidency,
+                for (load_shape, deferred) in [
+                    (LoadShape::EagerMaterialization, false),
+                    (LoadShape::DeferredMaterialization, true),
                 ] {
+                    let streamable = staged && deferred;
+                    let spec = spec_for(&root, None)
+                        .with_offload_policy(policy)
+                        .with_load_shape(load_shape);
+                    let contract = memory_strategy_contract(provider, &spec).unwrap();
                     assert_eq!(
-                        contract.capability(missing).unwrap().support,
-                        MemoryStrategySupport::Missing,
-                        "{provider} {policy:?} {missing:?}"
+                        contract
+                            .capability(MemoryStrategy::Resident)
+                            .unwrap()
+                            .support,
+                        MemoryStrategySupport::Implemented
                     );
+                    assert_eq!(
+                        contract
+                            .capability(MemoryStrategy::StagedResidency)
+                            .unwrap()
+                            .support
+                            == MemoryStrategySupport::Implemented,
+                        staged,
+                        "{provider} {policy:?} {load_shape:?}"
+                    );
+                    assert_eq!(contract.lifecycle.synchronized_phase_release, staged);
+                    for always_implemented in [
+                        MemoryStrategy::BoundedDecode,
+                        MemoryStrategy::BoundedAttention,
+                    ] {
+                        assert_eq!(
+                            contract.capability(always_implemented).unwrap().support,
+                            MemoryStrategySupport::Implemented,
+                            "{provider} {policy:?} {load_shape:?} {always_implemented:?}"
+                        );
+                    }
+                    assert_eq!(
+                        contract
+                            .capability(MemoryStrategy::BoundedTransformerResidency)
+                            .unwrap()
+                            .support
+                            == MemoryStrategySupport::Implemented,
+                        streamable,
+                        "{provider} {policy:?} {load_shape:?}"
+                    );
+                    assert!(contract.lifecycle.decode_tiling);
+                    assert!(contract.lifecycle.attention_chunking);
+                    assert_eq!(
+                        contract.lifecycle.transformer_window_materialization,
+                        streamable
+                    );
+                    assert!(contract.conformance_errors().is_empty());
                 }
-                assert!(!contract.lifecycle.decode_tiling);
-                assert!(!contract.lifecycle.attention_chunking);
-                assert!(!contract.lifecycle.transformer_window_materialization);
-                assert!(contract.conformance_errors().is_empty());
             }
         }
     }
@@ -1005,6 +1206,55 @@ mod tests {
                 "{provider}"
             );
             assert!(production_calibration_fingerprint(provider, None).is_none());
+        }
+    }
+
+    #[test]
+    fn transformer_window_rejects_unstaged_requests_and_non_streamable_specs() {
+        let streamable = LoadSpec::new(WeightsSource::Dir("/nonexistent/ideogram".into()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        let eager = LoadSpec::new(WeightsSource::Dir("/nonexistent/ideogram".into()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::EagerMaterialization);
+        let resident = LoadSpec::new(WeightsSource::Dir("/nonexistent/ideogram".into()))
+            .with_offload_policy(OffloadPolicy::Resident)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+
+        let staged_req = GenerationRequest {
+            memory: Some(mlx_gen::gen_core::GenerationMemory {
+                stage_residency: true,
+                stream_transformer_blocks: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let unstaged_req = GenerationRequest {
+            memory: Some(mlx_gen::gen_core::GenerationMemory {
+                stage_residency: false,
+                stream_transformer_blocks: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        for provider in PROVIDERS {
+            assert_eq!(
+                transformer_window(provider, &streamable, &staged_req).unwrap(),
+                Some(TRANSFORMER_WINDOW_SIZE as usize)
+            );
+            assert!(matches!(
+                transformer_window(provider, &streamable, &unstaged_req),
+                Err(mlx_gen::Error::Unsupported(_))
+            ));
+            assert!(matches!(
+                transformer_window(provider, &eager, &staged_req),
+                Err(mlx_gen::Error::Unsupported(_))
+            ));
+            assert!(matches!(
+                transformer_window(provider, &resident, &staged_req),
+                Err(mlx_gen::Error::Unsupported(_))
+            ));
         }
     }
 }

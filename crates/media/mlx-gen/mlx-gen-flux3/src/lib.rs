@@ -36,6 +36,9 @@ pub mod text_encoder;
 pub mod training;
 pub mod weight_plan;
 
+#[cfg(test)]
+pub(crate) mod model_inference_device;
+
 pub use autoencoder::Flux3AutoEncoder;
 pub use dit::{Flux3Dit, SampleTokens};
 pub use gen_core_flux3::{
@@ -105,6 +108,6 @@ mod tests {
                 .route_record(id)
                 .is_some_and(|route| route.structure.memory_contract.is_some()));
         }
-        assert_eq!(registry.memory_contract_surfaces().unwrap().len(), 12);
+        assert_eq!(registry.memory_contract_surfaces().unwrap().len(), 24);
     }
 }

@@ -612,3 +612,65 @@ fn activation_checkpointing_leaves_the_run_unchanged() {
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED restoration_train_lifecycle::activation_checkpointing_leaves_the_run_unchanged");
 }
+
+/// SW-7435 (OPT-8) AC2: CPU-offloaded FP32 AdamW + EMA on Candle `iris_3b_restore` matches
+/// resident FP32 weights, EMA, optimizer states, and exported weights within 1e-6.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6() {
+    let (data, out_res, out_cpu) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let items = clean_items(data.path(), 1);
+    let run = |offload: &str, out: &Path| {
+        let mut cfg = config(
+            2,
+            json!({
+                "degradation": mini_degradation(),
+                "ema_enabled": true,
+                "ema_decay": 0.9,
+                "export_weights": "ema",
+                "preview_weights": "ema",
+                "optimizer_offload": offload,
+            }),
+        );
+        cfg.save_every = 2;
+        cfg.sample_every = 2;
+        let res = trainer()
+            .train(&request(&items, cfg, out), &mut |_| {})
+            .unwrap();
+        let ckpt = latest_checkpoint(&checkpoint_root(out, "restorer.safetensors")).unwrap();
+        (res.adapter_path, ckpt)
+    };
+    let (exp_res, ckpt_res) = run("none", out_res.path());
+    let (exp_cpu, ckpt_cpu) = run("cpu", out_cpu.path());
+
+    let assert_same = |pa: &Path, pb: &Path, label: &str| {
+        let ta = tensors(pa);
+        let tb = tensors(pb);
+        assert_eq!(ta.len(), tb.len(), "{label}: count");
+        for (k, va) in &ta {
+            let vb = &tb[k];
+            let worst = va
+                .iter()
+                .zip(vb)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max);
+            assert!(worst <= 1e-6, "{label} {k}: max |Δ| = {worst:.3e}");
+        }
+    };
+    for f in [
+        "trainable.safetensors",
+        "ema.safetensors",
+        "optimizer.safetensors",
+        "critic_optimizer.safetensors",
+    ] {
+        assert_same(&ckpt_res.join(f), &ckpt_cpu.join(f), f);
+    }
+    assert_same(&exp_res, &exp_cpu, "restore export");
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED restoration_train_lifecycle::cpu_offloaded_fp32_adamw_and_ema_match_resident_within_1e6");
+}

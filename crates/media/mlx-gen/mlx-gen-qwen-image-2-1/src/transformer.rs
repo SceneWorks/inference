@@ -31,20 +31,24 @@
 
 use std::rc::Rc;
 
-use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
+use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear, Adapter};
 use mlx_gen::array::scalar;
-use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::attention::{AttentionOp, AttentionPlan, AttnMask, AttnPolicy};
+use mlx_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout,
+    BranchKind, BranchSet, MlxBlockStack, NoopBlockHooks,
+};
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::mlp::SwiGluMlp;
 use mlx_gen::nn::{gelu_tanh, rope_sincos_from_ids, silu, timestep_sincos};
 use mlx_gen::train::lora::{LoraParams, TrainAdapter};
 use mlx_gen::weights::Weights;
-use mlx_gen::{Error, Result};
+use mlx_gen::{CancelFlag, Error, Result, WeightsSource};
 use mlx_rs::error::{Exception, Result as MlxResult};
 use mlx_rs::fast::{layer_norm, rms_norm};
 use mlx_rs::ops::indexing::IndexOp;
-use mlx_rs::ops::{add, broadcast_to, concatenate_axis, mean_axis, multiply, r#where, split, tanh};
+use mlx_rs::ops::{add, broadcast_to, concatenate_axis, mean_axis, multiply, r#where, split};
 use mlx_rs::transforms::checkpoint;
 use mlx_rs::{Array, Dtype};
 
@@ -187,9 +191,10 @@ fn zero_center_rms_norm(x: &Array, weight: &Array, eps: f32) -> Result<Array> {
 }
 
 /// `x · (1 + scale)` with the literal `1` in `scale`'s dtype (upstream's bf16 `1 + scale`).
+/// Routes through the shared retained-compiled [`mlx_gen::nn::scale_modulate`] epilogue when
+/// compile glue is enabled (`SW-7443`), falling back cleanly in composable mode or when disabled.
 fn scale_residual(x: &Array, scale: &Array) -> Result<Array> {
-    let one = Array::from_f32(1.0).as_dtype(scale.dtype())?;
-    Ok(multiply(x, &add(&one, scale)?)?)
+    mlx_gen::nn::scale_modulate(x, scale, true)
 }
 
 /// Adjacent-pair complex rotation of `x` `[B, S, H, D]` by `cos`/`sin` `[S, D/2]`, in f32 and cast
@@ -283,6 +288,7 @@ impl Attention {
         sin: &Array,
         prefix_segments: &[(usize, usize, bool)],
         prefix_len: usize,
+        attention_plan: AttentionPlan<'_>,
         capture: Option<&mut Vec<(Array, Array)>>,
         perturb_target: bool,
     ) -> Result<Array> {
@@ -300,6 +306,7 @@ impl Attention {
         let k = k.transpose_axes(&[0, 2, 1, 3])?;
         let v = v.transpose_axes(&[0, 2, 1, 3])?;
         let scale = (self.head_dim as f32).powf(-0.5);
+        let policy = AttnPolicy::dense().with_plan(attention_plan);
 
         let mut outputs = Vec::with_capacity(prefix_segments.len() + 1);
         for &(start, end, is_text) in prefix_segments {
@@ -316,12 +323,7 @@ impl Attention {
                 AttnMask::None
             };
             outputs.push(AttentionOp::attend_bhsd(
-                &qs,
-                &ks,
-                &vs,
-                scale,
-                mask,
-                AttnPolicy::dense(),
+                &qs, &ks, &vs, scale, mask, policy,
             )?);
         }
         let prefix_len = prefix_len as i32;
@@ -335,7 +337,7 @@ impl Attention {
                 &v,
                 scale,
                 AttnMask::None,
-                AttnPolicy::dense(),
+                policy,
             )?);
         }
         let refs: Vec<&Array> = outputs.iter().collect();
@@ -346,6 +348,7 @@ impl Attention {
     /// `[B, T, inner]`, `cos`/`sin` their RoPE rows, and the target attends — unmasked, as the
     /// block-causal mask degenerates to for target rows — over `[cached prefix, target]` keys and
     /// values (or bypasses SDPA/cache to `to_out(to_v(x))` when `perturb_target`).
+    #[allow(clippy::too_many_arguments)]
     fn forward_cached_with_pag(
         &self,
         x: &Array,
@@ -353,6 +356,7 @@ impl Attention {
         sin: &Array,
         cached_k: &Array,
         cached_v: &Array,
+        attention_plan: AttentionPlan<'_>,
         perturb_target: bool,
     ) -> Result<Array> {
         if perturb_target {
@@ -377,7 +381,8 @@ impl Attention {
         let k = k.transpose_axes(&[0, 2, 1, 3])?;
         let v = v.transpose_axes(&[0, 2, 1, 3])?;
         let scale = (self.head_dim as f32).powf(-0.5);
-        let out = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
+        let policy = AttnPolicy::dense().with_plan(attention_plan);
+        let out = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, policy)?;
         self.merge(&out, b, s)
     }
 }
@@ -467,11 +472,11 @@ impl Trace<'_> {
 /// Per-token modulation rows for one forward: `[1, S, inner]` each, already selected between the
 /// sampled-timestep row (target tokens) and the `t = 0` row (prefix tokens).
 #[derive(Clone)]
-struct Modulation {
-    scale1: Array,
-    gate1: Array,
-    scale2: Array,
-    gate2: Array,
+pub(crate) struct Modulation {
+    pub(crate) scale1: Array,
+    pub(crate) gate1: Array,
+    pub(crate) scale2: Array,
+    pub(crate) gate2: Array,
 }
 
 /// How one block's attention runs: the block-causal prefill over the whole joint sequence
@@ -489,7 +494,7 @@ enum BlockAttention<'a> {
 }
 
 #[derive(Clone)]
-struct Block {
+pub(crate) struct Block {
     attn: Attention,
     mlp: FeedForward,
     eps: f32,
@@ -527,6 +532,7 @@ impl Block {
                 prefix_len,
                 capture: None,
             },
+            AttentionPlan::UNBOUNDED,
             trace,
         )
     }
@@ -541,9 +547,20 @@ impl Block {
         cos: &Array,
         sin: &Array,
         attention: BlockAttention<'_>,
+        attention_plan: AttentionPlan<'_>,
         trace: &mut Trace<'_>,
     ) -> Result<Array> {
-        self.forward_with_pag(index, x, m, cos, sin, attention, false, trace)
+        self.forward_with_pag(
+            index,
+            x,
+            m,
+            cos,
+            sin,
+            attention,
+            attention_plan,
+            false,
+            trace,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -555,6 +572,7 @@ impl Block {
         cos: &Array,
         sin: &Array,
         attention: BlockAttention<'_>,
+        attention_plan: AttentionPlan<'_>,
         perturb_target: bool,
         trace: &mut Trace<'_>,
     ) -> Result<Array> {
@@ -574,16 +592,22 @@ impl Block {
                 sin,
                 prefix_segments,
                 prefix_len,
+                attention_plan,
                 capture,
                 perturb_target,
             )?,
-            BlockAttention::Cached { k, v } => {
-                self.attn
-                    .forward_cached_with_pag(&h, cos, sin, k, v, perturb_target)?
-            }
+            BlockAttention::Cached { k, v } => self.attn.forward_cached_with_pag(
+                &h,
+                cos,
+                sin,
+                k,
+                v,
+                attention_plan,
+                perturb_target,
+            )?,
         };
         trace.push(format!("block_{index}_attn"), &a)?;
-        let x = add(x, &multiply(&tanh(&m.gate1)?, &a)?)?;
+        let x = mlx_gen::nn::gated_tanh(x, &m.gate1, &a)?;
         let h = scale_residual(&layer_norm(&x, None, None, self.eps)?, &m.scale2)?;
         #[cfg(test)]
         if index == 0 && crate::q4_diagnostic::capture_enabled() {
@@ -594,7 +618,7 @@ impl Block {
         }
         let f = self.mlp.forward(&h)?;
         trace.push(format!("block_{index}_mlp"), &f)?;
-        let out = add(&x, &multiply(&tanh(&m.gate2)?, &f)?)?;
+        let out = mlx_gen::nn::gated_tanh(&x, &m.gate2, &f)?;
         trace.push(format!("block_{index}_out"), &out)?;
         Ok(out)
     }
@@ -664,16 +688,16 @@ pub struct CheckpointedTrainables<'a> {
 }
 
 /// Everything the block stack and the output head consume, built once per forward.
-struct JointInputs {
-    x: Array,
-    m: Modulation,
-    out_scale: Array,
-    cos: Array,
-    sin: Array,
-    prefix_segments: Vec<(usize, usize, bool)>,
-    prefix_len: usize,
-    seq: i32,
-    target: i32,
+pub(crate) struct JointInputs {
+    pub(crate) x: Array,
+    pub(crate) m: Modulation,
+    pub(crate) out_scale: Array,
+    pub(crate) cos: Array,
+    pub(crate) sin: Array,
+    pub(crate) prefix_segments: Vec<(usize, usize, bool)>,
+    pub(crate) prefix_len: usize,
+    pub(crate) seq: i32,
+    pub(crate) target: i32,
 }
 
 /// A fresh, exactly-sized buffer holding `x`'s values.
@@ -770,6 +794,126 @@ pub const BLOCK_ADAPTER_TARGETS: [&str; 7] = [
     "img_mlp.out",
 ];
 
+#[derive(Clone, Default)]
+struct BlockAdapters {
+    per_path: Vec<(String, Vec<Adapter>)>,
+}
+
+impl BlockAdapters {
+    fn install(&self, block: &mut Block) -> Result<()> {
+        for (path, adapters) in &self.per_path {
+            let segments: Vec<&str> = path.split('.').collect();
+            let target = block.adaptable_mut(&segments).ok_or_else(|| {
+                Error::Msg(format!(
+                    "qwen_image_2_1 block stream: adapter target `{path}` is absent from the rebuilt block"
+                ))
+            })?;
+            target.set_adapters(adapters.clone());
+        }
+        Ok(())
+    }
+}
+
+/// Re-openable checkpoint descriptor for rung-4 `MlxBlockStack` streaming over the 32 single-stream
+/// `transformer_blocks.{i}` without retaining all blocks materialized at once.
+#[derive(Clone)]
+struct Qwen21BlockStream {
+    source: WeightsSource,
+    cfg: TransformerConfig,
+    quant_bits: Option<i32>,
+    adapters: Vec<BlockAdapters>,
+}
+
+impl Qwen21BlockStream {
+    fn new(source: WeightsSource, cfg: TransformerConfig) -> Self {
+        let n_blocks = cfg.num_layers;
+        Self {
+            source,
+            cfg,
+            quant_bits: None,
+            adapters: vec![BlockAdapters::default(); n_blocks],
+        }
+    }
+
+    fn set_quant_bits(&mut self, bits: i32) {
+        self.quant_bits = Some(bits);
+    }
+
+    fn capture_adapters(&mut self, blocks: &mut [Block]) {
+        self.adapters = blocks
+            .iter_mut()
+            .map(|block| {
+                let mut per_path = Vec::new();
+                for path in block.adaptable_paths() {
+                    let segments: Vec<&str> = path.split('.').collect();
+                    if block
+                        .adaptable_facts(&segments)
+                        .is_some_and(|facts| facts.adapter_count > 0)
+                    {
+                        let adapters = block
+                            .adaptable_mut(&segments)
+                            .expect("resolved through adaptable_facts above")
+                            .adapters()
+                            .to_vec();
+                        per_path.push((path, adapters));
+                    }
+                }
+                BlockAdapters { per_path }
+            })
+            .collect();
+    }
+
+    fn open(&self) -> Result<Weights> {
+        match &self.source {
+            WeightsSource::Dir(path) => Weights::from_dir(path),
+            WeightsSource::File(path) => Weights::from_file(path),
+        }
+    }
+
+    fn materialize(&self, view: &mut Weights, index: usize) -> Result<Block> {
+        if index >= self.cfg.num_layers {
+            return Err(Error::Msg(format!(
+                "qwen_image_2_1 block stream: block {index} is out of range for {} blocks",
+                self.cfg.num_layers
+            )));
+        }
+        let prefix = format!("transformer_blocks.{index}");
+        let mut block = Block::from_weights(view, &prefix, &self.cfg)?;
+        // Materialize this single block's safetensors reads on the CPU stream before dropping the
+        // view references so dropping the window returns its Metal buffers immediately.
+        view.materialize_accessed()?;
+        view.remove_accessed();
+        if let Some(bits) = self.quant_bits {
+            quantize_block(&mut block, bits)?;
+        }
+        if let Some(adapters) = self.adapters.get(index) {
+            adapters.install(&mut block)?;
+        }
+        Ok(block)
+    }
+}
+
+fn quantize_one_linear(lin: &mut AdaptableLinear, bits: i32) -> Result<()> {
+    let group = if lin.is_quant_aligned(Some(GROUP_SIZE)) {
+        GROUP_SIZE
+    } else if lin.is_quant_aligned(Some(32)) {
+        32
+    } else {
+        return Ok(());
+    };
+    lin.quantize(bits, Some(group))
+}
+
+fn quantize_block(block: &mut Block, bits: i32) -> Result<()> {
+    for lin in block.attn.linears() {
+        quantize_one_linear(lin, bits)?;
+    }
+    for lin in block.mlp.0.projections_mut() {
+        quantize_one_linear(lin, bits)?;
+    }
+    Ok(())
+}
+
 /// The single-stream Qwen-Image 2.1 transformer.
 pub struct QwenImage21Transformer {
     cfg: TransformerConfig,
@@ -781,6 +925,7 @@ pub struct QwenImage21Transformer {
     time_out: AdaptableLinear,
     modulation: AdaptableLinear,
     blocks: Vec<Block>,
+    block_stream: Option<Qwen21BlockStream>,
     norm_out: AdaptableLinear,
     proj_out: AdaptableLinear,
 }
@@ -856,9 +1001,49 @@ impl QwenImage21Transformer {
             time_out: lin("time_text_embed.timestep_embedder.linear_2")?,
             modulation: lin("modulation.1")?,
             blocks,
+            block_stream: None,
             norm_out: lin("norm_out.linear")?,
             proj_out: lin("proj_out")?,
         })
+    }
+
+    /// Arm rung-4 windowed block streaming from `source` (`<root>/transformer`).
+    pub(crate) fn with_block_stream(mut self, source: WeightsSource) -> Self {
+        self.block_stream = Some(Qwen21BlockStream::new(source, self.cfg.clone()));
+        self
+    }
+
+    /// Whether rung-4 block streaming is armed on this transformer.
+    pub fn is_block_streamed(&self) -> bool {
+        self.block_stream.is_some()
+    }
+
+    /// Capture forward-time LoRA/LoKr residuals installed on `self.blocks` so streamed windows
+    /// replay the exact same adapters on every reconstructed block.
+    pub(crate) fn capture_block_adapters(&mut self) {
+        if let Some(stream) = self.block_stream.as_mut() {
+            stream.capture_adapters(&mut self.blocks);
+        }
+    }
+
+    /// Declarative [`BlockStackLayout`] for Qwen-Image 2.1 given block count and streamability.
+    pub fn block_stack_layout_for(num_blocks: usize, streamable: bool) -> BlockStackLayout {
+        BlockStackLayout::single_group(
+            "qwen_image_2_1",
+            BlockGroupLayout::new(
+                "transformer_blocks",
+                "transformer_blocks.",
+                BlockGroupKind::SingleStream,
+                num_blocks,
+            )
+            .with_streamable(streamable)
+            .with_perturbation(true),
+        )
+    }
+
+    /// Declarative [`BlockStackLayout`] describing Qwen-Image 2.1's single-stream DiT stack.
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        Self::block_stack_layout_for(self.num_blocks(), self.is_block_streamed())
     }
 
     pub fn config(&self) -> &TransformerConfig {
@@ -884,6 +1069,10 @@ impl QwenImage21Transformer {
             &self.proj_out,
         ];
         globals.iter().any(|lin| lin.is_quantized())
+            || self
+                .block_stream
+                .as_ref()
+                .is_some_and(|stream| stream.quant_bits.is_some())
             || self.blocks.iter().any(|block| {
                 [
                     &block.attn.to_q,
@@ -915,15 +1104,20 @@ impl QwenImage21Transformer {
         }
         self.txt_norm = self.txt_norm.as_dtype(dtype)?;
         for block in &mut self.blocks {
-            for lin in block.attn.linears() {
-                lin.cast_weights(dtype)?;
-            }
-            for lin in block.mlp.0.projections_mut() {
-                lin.cast_weights(dtype)?;
-            }
-            block.attn.norm_q = block.attn.norm_q.as_dtype(dtype)?;
-            block.attn.norm_k = block.attn.norm_k.as_dtype(dtype)?;
+            Self::cast_block_weights(block, dtype)?;
         }
+        Ok(())
+    }
+
+    fn cast_block_weights(block: &mut Block, dtype: Dtype) -> Result<()> {
+        for lin in block.attn.linears() {
+            lin.cast_weights(dtype)?;
+        }
+        for lin in block.mlp.0.projections_mut() {
+            lin.cast_weights(dtype)?;
+        }
+        block.attn.norm_q = block.attn.norm_q.as_dtype(dtype)?;
+        block.attn.norm_k = block.attn.norm_k.as_dtype(dtype)?;
         Ok(())
     }
 
@@ -937,16 +1131,6 @@ impl QwenImage21Transformer {
     /// a Linear whose input width is not a multiple of 64 (only the miniature parity snapshot has
     /// one) takes 32, and a width below 32 stays dense rather than failing the load.
     pub fn quantize(&mut self, bits: i32) -> Result<()> {
-        fn quantize_one(lin: &mut AdaptableLinear, bits: i32) -> Result<()> {
-            let group = if lin.is_quant_aligned(Some(GROUP_SIZE)) {
-                GROUP_SIZE
-            } else if lin.is_quant_aligned(Some(32)) {
-                32
-            } else {
-                return Ok(());
-            };
-            lin.quantize(bits, Some(group))
-        }
         for lin in [
             &mut self.img_in,
             &mut self.txt_in,
@@ -957,14 +1141,13 @@ impl QwenImage21Transformer {
             &mut self.norm_out,
             &mut self.proj_out,
         ] {
-            quantize_one(lin, bits)?;
+            quantize_one_linear(lin, bits)?;
         }
-        for block in &mut self.blocks {
-            for lin in block.attn.linears() {
-                quantize_one(lin, bits)?;
-            }
-            for lin in block.mlp.0.projections_mut() {
-                quantize_one(lin, bits)?;
+        if let Some(stream) = self.block_stream.as_mut() {
+            stream.set_quant_bits(bits);
+        } else {
+            for block in &mut self.blocks {
+                quantize_block(block, bits)?;
             }
         }
         Ok(())
@@ -1044,22 +1227,129 @@ impl QwenImage21Transformer {
         last: usize,
     ) -> Result<Vec<(String, Array)>> {
         let mut sink = Vec::new();
-        let mut trace = Trace(Some(&mut sink));
-        let j = self.embed_joint(text, images, timestep, layout, &mut trace)?;
+        let j = self.embed_joint(text, images, timestep, layout, &mut Trace(Some(&mut sink)))?;
         let mut x = j.x.clone();
-        for (index, block) in self.blocks.iter().enumerate().take(last + 1) {
-            x = block.forward(
-                index,
-                &x,
-                &j.m,
-                &j.cos,
-                &j.sin,
-                &j.prefix_segments,
-                j.prefix_len,
-                &mut trace,
-            )?;
+        let take_count = last.saturating_add(1).min(self.num_blocks());
+        if let Some(stream) = self.block_stream.as_ref() {
+            let mut view = stream.open()?;
+            let exec = MlxExecPolicy::new();
+            for index in 0..take_count {
+                let start = sink.len();
+                let block = stream.materialize(&mut view, index)?;
+                x = block.forward(
+                    index,
+                    &x,
+                    &j.m,
+                    &j.cos,
+                    &j.sin,
+                    &j.prefix_segments,
+                    j.prefix_len,
+                    &mut Trace(Some(&mut sink)),
+                )?;
+                let mut to_eval: Vec<&Array> = Vec::with_capacity(1 + (sink.len() - start));
+                to_eval.push(&x);
+                to_eval.extend(sink[start..].iter().map(|(_, arr)| arr));
+                exec.materialize_all(to_eval)?;
+            }
+        } else {
+            let mut trace = Trace(Some(&mut sink));
+            for (index, block) in self.blocks.iter().enumerate().take(take_count) {
+                x = block.forward(
+                    index,
+                    &x,
+                    &j.m,
+                    &j.cos,
+                    &j.sin,
+                    &j.prefix_segments,
+                    j.prefix_len,
+                    &mut trace,
+                )?;
+            }
         }
         Ok(sink)
+    }
+
+    fn run_block_stack(
+        &self,
+        init: Array,
+        pag_perturb: Option<&[bool]>,
+        prefix_len: usize,
+        transformer_window: Option<usize>,
+        cancel: &CancelFlag,
+        mut run_block: impl FnMut(&Block, usize, Array, bool) -> Result<Array>,
+    ) -> Result<Array> {
+        let num_blocks = self.blocks.len();
+        if let Some(mask) = pag_perturb {
+            if mask.len() != num_blocks {
+                return Err(Error::Msg(format!(
+                    "qwen_image_2_1 PAG: perturb mask length {} does not match {} blocks",
+                    mask.len(),
+                    num_blocks
+                )));
+            }
+        }
+        if num_blocks == 0 {
+            return Ok(init);
+        }
+        let pag_layers: Vec<u32> = pag_perturb
+            .map(|mask| {
+                mask.iter()
+                    .enumerate()
+                    .filter_map(|(i, &p)| p.then_some(i as u32))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let mut stack_config = BlockStackConfig::resident_default();
+        if !pag_layers.is_empty() {
+            stack_config = stack_config.with_branch(BranchKind::Pag).with_perturbation(
+                BlockPerturbationPolicy::pag_layers(&pag_layers, prefix_len, BranchSet::PAG),
+            );
+        }
+        let effective_window =
+            transformer_window.or_else(|| self.block_stream.as_ref().map(|_| num_blocks));
+        match effective_window {
+            None => {
+                let mut hooks = mlx_gen::step_cache::StepCacheSingleBlockHooks::new(NoopBlockHooks);
+                let (out, _) = stack.run_resident(
+                    0,
+                    &self.blocks,
+                    &stack_config,
+                    cancel,
+                    init,
+                    &mut hooks,
+                    |block, x, _kv, ctx| {
+                        run_block(block, ctx.local_index, x, ctx.perturbation.is_active())
+                    },
+                )?;
+                Ok(out)
+            }
+            Some(window) => {
+                let stream = self.block_stream.as_ref().ok_or_else(|| {
+                    Error::Unsupported(
+                        "qwen_image_2_1: window requested without a re-openable block stream"
+                            .into(),
+                    )
+                })?;
+                let streamed_cfg = stack_config
+                    .with_window(Some(window.max(1)))
+                    .with_cancel_per_block(false);
+                let mut hooks = mlx_gen::step_cache::StepCacheSingleBlockHooks::new(NoopBlockHooks);
+                let (out, _) = stack.run_streamed_state(
+                    0,
+                    &streamed_cfg,
+                    cancel,
+                    init,
+                    &mut hooks,
+                    || stream.open(),
+                    |view, index| stream.materialize(view, index),
+                    |block, x, _kv, ctx| {
+                        run_block(block, ctx.local_index, x, ctx.perturbation.is_active())
+                    },
+                )?;
+                Ok(out)
+            }
+        }
     }
 
     fn run_joint(
@@ -1080,38 +1370,59 @@ impl QwenImage21Transformer {
         timestep: f32,
         layout: &JointLayout,
         pag_perturb: Option<&[bool]>,
+        trace: Trace<'_>,
+    ) -> Result<Array> {
+        self.run_joint_pag_planned(
+            text,
+            images,
+            timestep,
+            layout,
+            pag_perturb,
+            AttentionPlan::UNBOUNDED,
+            None,
+            &CancelFlag::default(),
+            trace,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_joint_pag_planned(
+        &self,
+        text: &Array,
+        images: &[&Array],
+        timestep: f32,
+        layout: &JointLayout,
+        pag_perturb: Option<&[bool]>,
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: Option<usize>,
+        cancel: &CancelFlag,
         mut trace: Trace<'_>,
     ) -> Result<Array> {
-        if let Some(mask) = pag_perturb {
-            if mask.len() != self.blocks.len() {
-                return Err(Error::Msg(format!(
-                    "qwen_image_2_1 PAG: perturb mask length {} does not match {} blocks",
-                    mask.len(),
-                    self.blocks.len()
-                )));
-            }
-        }
         let j = self.embed_joint(text, images, timestep, layout, &mut trace)?;
-        let mut x = j.x.clone();
-        for (index, block) in self.blocks.iter().enumerate() {
-            let perturb = pag_perturb
-                .and_then(|mask| mask.get(index).copied())
-                .unwrap_or(false);
-            x = block.forward_with_pag(
-                index,
-                &x,
-                &j.m,
-                &j.cos,
-                &j.sin,
-                BlockAttention::Prefill {
-                    prefix_segments: &j.prefix_segments,
-                    prefix_len: j.prefix_len,
-                    capture: None,
-                },
-                perturb,
-                &mut trace,
-            )?;
-        }
+        let x = self.run_block_stack(
+            j.x.clone(),
+            pag_perturb,
+            j.prefix_len,
+            transformer_window,
+            cancel,
+            |block, index, x, perturb| {
+                block.forward_with_pag(
+                    index,
+                    &x,
+                    &j.m,
+                    &j.cos,
+                    &j.sin,
+                    BlockAttention::Prefill {
+                        prefix_segments: &j.prefix_segments,
+                        prefix_len: j.prefix_len,
+                        capture: None,
+                    },
+                    attention_plan,
+                    perturb,
+                    &mut trace,
+                )
+            },
+        )?;
         self.head(&x, &j, &mut trace)
     }
 
@@ -1333,6 +1644,30 @@ impl QwenImage21Transformer {
         images: &[&Array],
         timestep: f32,
         layout: &JointLayout,
+        trace: Trace<'_>,
+    ) -> Result<(Array, PrefixKvCache, usize)> {
+        self.run_joint_extract_planned(
+            text,
+            images,
+            timestep,
+            layout,
+            AttentionPlan::UNBOUNDED,
+            None,
+            &CancelFlag::default(),
+            trace,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_joint_extract_planned(
+        &self,
+        text: &Array,
+        images: &[&Array],
+        timestep: f32,
+        layout: &JointLayout,
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: Option<usize>,
+        cancel: &CancelFlag,
         mut trace: Trace<'_>,
     ) -> Result<(Array, PrefixKvCache, usize)> {
         #[cfg(test)]
@@ -1340,39 +1675,47 @@ impl QwenImage21Transformer {
         self.require_causal_condition()?;
         let j = self.embed_joint(text, images, timestep, layout, &mut trace)?;
         let mut layers: Vec<(Array, Array)> = Vec::with_capacity(self.blocks.len());
-        let mut x = j.x.clone();
-        for (index, block) in self.blocks.iter().enumerate() {
-            let mut captured: Vec<(Array, Array)> = Vec::with_capacity(1);
-            x = block.forward_with(
-                index,
-                &x,
-                &j.m,
-                &j.cos,
-                &j.sin,
-                BlockAttention::Prefill {
-                    prefix_segments: &j.prefix_segments,
-                    prefix_len: j.prefix_len,
-                    capture: Some(&mut captured),
-                },
-                &mut trace,
-            )?;
-            let (k, v) = captured.pop().ok_or_else(|| {
-                Error::Msg(format!(
-                    "qwen_image_2_1: block {index} captured no prefix K/V"
-                ))
-            })?;
-            let owned = (owned_copy(&k)?, owned_copy(&v)?);
-            drop((k, v));
-            // Materialize this block's cache entry — and the block's output — before the next
-            // block is built. A captured slice is a view of the block's full
-            // `[1, prefix + target, heads, head_dim]` K or V; evaluating only at the end of the
-            // forward would keep every block's full K/V alive until then
-            // (`blocks · 2 · (prefix + target) · inner · itemsize` on top of the prefill). After
-            // this eval the copies are plain buffers and the block's K/V are released exactly as
-            // on the prefill path.
-            MlxExecPolicy::new().materialize_all([&x, &owned.0, &owned.1])?;
-            layers.push(owned);
-        }
+        let x = self.run_block_stack(
+            j.x.clone(),
+            None,
+            j.prefix_len,
+            transformer_window,
+            cancel,
+            |block, index, x, _perturb| {
+                let mut captured: Vec<(Array, Array)> = Vec::with_capacity(1);
+                let next_x = block.forward_with(
+                    index,
+                    &x,
+                    &j.m,
+                    &j.cos,
+                    &j.sin,
+                    BlockAttention::Prefill {
+                        prefix_segments: &j.prefix_segments,
+                        prefix_len: j.prefix_len,
+                        capture: Some(&mut captured),
+                    },
+                    attention_plan,
+                    &mut trace,
+                )?;
+                let (k, v) = captured.pop().ok_or_else(|| {
+                    Error::Msg(format!(
+                        "qwen_image_2_1: block {index} captured no prefix K/V"
+                    ))
+                })?;
+                let owned = (owned_copy(&k)?, owned_copy(&v)?);
+                drop((k, v));
+                // Materialize this block's cache entry — and the block's output — before the next
+                // block is built. A captured slice is a view of the block's full
+                // `[1, prefix + target, heads, head_dim]` K or V; evaluating only at the end of the
+                // forward would keep every block's full K/V alive until then
+                // (`blocks · 2 · (prefix + target) · inner · itemsize` on top of the prefill).
+                // After this eval the copies are plain buffers and the block's K/V are released
+                // exactly as on the prefill path.
+                MlxExecPolicy::new().materialize_all([&next_x, &owned.0, &owned.1])?;
+                layers.push(owned);
+                Ok(next_x)
+            },
+        )?;
         let block_tokens = x.shape()[1] as usize;
         let velocity = self.head(&x, &j, &mut trace)?;
 
@@ -1410,6 +1753,30 @@ impl QwenImage21Transformer {
         timestep: f32,
         cache: &PrefixKvCache,
         pag_perturb: Option<&[bool]>,
+        trace: Trace<'_>,
+    ) -> Result<(Array, usize)> {
+        self.run_joint_cached_pag_planned(
+            target,
+            timestep,
+            cache,
+            pag_perturb,
+            AttentionPlan::UNBOUNDED,
+            None,
+            &CancelFlag::default(),
+            trace,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_joint_cached_pag_planned(
+        &self,
+        target: &Array,
+        timestep: f32,
+        cache: &PrefixKvCache,
+        pag_perturb: Option<&[bool]>,
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: Option<usize>,
+        cancel: &CancelFlag,
         mut trace: Trace<'_>,
     ) -> Result<(Array, usize)> {
         #[cfg(test)]
@@ -1468,22 +1835,27 @@ impl QwenImage21Transformer {
             seq: tokens,
             target: tokens,
         };
-        let mut x = j.x.clone();
-        for (index, (block, (k, v))) in self.blocks.iter().zip(&cache.layers).enumerate() {
-            let perturb = pag_perturb
-                .and_then(|mask| mask.get(index).copied())
-                .unwrap_or(false);
-            x = block.forward_with_pag(
-                index,
-                &x,
-                &j.m,
-                &j.cos,
-                &j.sin,
-                BlockAttention::Cached { k, v },
-                perturb,
-                &mut trace,
-            )?;
-        }
+        let x = self.run_block_stack(
+            j.x.clone(),
+            pag_perturb,
+            j.prefix_len,
+            transformer_window,
+            cancel,
+            |block, index, x, perturb| {
+                let (k, v) = &cache.layers[index];
+                block.forward_with_pag(
+                    index,
+                    &x,
+                    &j.m,
+                    &j.cos,
+                    &j.sin,
+                    BlockAttention::Cached { k, v },
+                    attention_plan,
+                    perturb,
+                    &mut trace,
+                )
+            },
+        )?;
         let block_tokens = x.shape()[1] as usize;
         Ok((self.head(&x, &j, &mut trace)?, block_tokens))
     }
@@ -1617,6 +1989,139 @@ impl QwenImage21Transformer {
         }
         self.head(&x, &j, &mut trace)
     }
+
+    pub(crate) fn train_embed_joint(
+        &self,
+        text: &Array,
+        images: &[&Array],
+        timestep: f32,
+        layout: &JointLayout,
+    ) -> Result<JointInputs> {
+        self.embed_joint(text, images, timestep, layout, &mut Trace(None))
+    }
+
+    pub(crate) fn train_head_joint(&self, x: &Array, j: &JointInputs) -> Result<Array> {
+        self.head(x, j, &mut Trace(None))
+    }
+
+    /// Materialize ONLY block `index` for 1-block-window streamed training (`SW-7433`): opens a
+    /// fresh view from `source` when provided, falls back to the transformer's own `stream` if
+    /// deferred, or clones the resident block for in-memory fixtures.
+    pub(crate) fn load_train_block(
+        &self,
+        source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
+        index: usize,
+    ) -> Result<Block> {
+        if let Some(src) = source {
+            let mut view = src.open_view()?;
+            let prefix = format!("transformer_blocks.{index}");
+            let mut block = Block::from_weights(&view, &prefix, &self.cfg)?;
+            let target_dt = self.compute_dtype();
+            if block.attn.norm_q.dtype() != target_dt {
+                Self::cast_block_weights(&mut block, target_dt)?;
+            }
+            view.materialize_accessed()?;
+            view.remove_accessed();
+            return Ok(block);
+        }
+        if let Some(stream) = &self.block_stream {
+            let mut view = stream.open()?;
+            return stream.materialize(&mut view, index);
+        }
+        self.blocks.get(index).cloned().ok_or_else(|| {
+            Error::Msg(format!(
+                "qwen_image_2_1 block swap: block {index} is neither streamed nor resident"
+            ))
+        })
+    }
+
+    /// Release all resident transformer blocks once 1-block-window training streaming is armed
+    /// (`SW-7433`), reclaiming device allocations before the training loop begins.
+    pub(crate) fn release_resident_blocks(&mut self) -> usize {
+        let count = self.blocks.len();
+        self.blocks.clear();
+        self.blocks.shrink_to_fit();
+        mlx_rs::memory::clear_cache();
+        count
+    }
+
+    /// Re-materialize resident transformer blocks from `source` (used around periodic preview
+    /// rendering while 1-block-window streaming is enabled, `SW-7433`).
+    pub(crate) fn restore_blocks_from_source(
+        &mut self,
+        source: &mlx_gen::train::block_swap::LazyBlockWeights,
+    ) -> Result<()> {
+        let n = self.num_blocks();
+        if self.blocks.len() == n {
+            return Ok(());
+        }
+        let target_dt = self.compute_dtype();
+        let mut view = source.open_view()?;
+        let mut blocks = Vec::with_capacity(n);
+        for index in 0..n {
+            let prefix = format!("transformer_blocks.{index}");
+            let mut block = Block::from_weights(&view, &prefix, &self.cfg)?;
+            if block.attn.norm_q.dtype() != target_dt {
+                Self::cast_block_weights(&mut block, target_dt)?;
+            }
+            blocks.push(block);
+        }
+        view.materialize_accessed()?;
+        view.remove_accessed();
+        self.blocks = blocks;
+        Ok(())
+    }
+
+    /// Run one Qwen-Image 2.1 block with `block_params` installed via [`BlockHost`] (`SW-7433`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_train_block(
+        index: usize,
+        block: &mut Block,
+        state: &[Array],
+        j: &JointInputs,
+        trainable: &BlockTrainables,
+        block_params: &LoraParams,
+        alpha: f32,
+        rank: f32,
+        lora_dtype: Option<Dtype>,
+        lokr_dtype: Dtype,
+    ) -> MlxResult<Vec<Array>> {
+        if let Some(adapter) = trainable.adapter.as_deref() {
+            adapter.install_as(
+                &mut BlockHost { index, block },
+                block_params,
+                alpha,
+                rank,
+                lora_dtype,
+                lokr_dtype,
+            )?;
+        }
+        let m = Modulation {
+            scale1: state[1].clone(),
+            gate1: state[2].clone(),
+            scale2: state[3].clone(),
+            gate2: state[4].clone(),
+        };
+        let out = block
+            .forward(
+                index,
+                &state[0],
+                &m,
+                &j.cos,
+                &j.sin,
+                &j.prefix_segments,
+                j.prefix_len,
+                &mut Trace(None),
+            )
+            .map_err(|e| Exception::custom(e.to_string()))?;
+        Ok(vec![
+            out,
+            state[1].clone(),
+            state[2].clone(),
+            state[3].clone(),
+            state[4].clone(),
+        ])
+    }
 }
 
 #[cfg(test)]
@@ -1667,5 +2172,379 @@ mod tests {
         // token sits at 4 and the target block freezes its frame axis at 5.
         assert_eq!(ids[6], [4, 4, 4]);
         assert_eq!(ids[7], [5, -1, -1]);
+    }
+
+    /// Tiny synthetic numerical parity test (SW-7438 / OPT-11): verifies that combining
+    /// block-causal chunked attention (forcing multiple query chunks across causal text segments,
+    /// bidirectional reference image segments, target rows, and cached decode) with 1-block and
+    /// 2-block streaming through `MlxBlockStack` matches the resident unbounded transformer
+    /// within tight f32 tolerance across prefill, multi-segment edit, and prefix-KV-cached decode.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_block_stream_and_chunked_attention_parity() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny-snapshot");
+        let resident = crate::loader::load_transformer(&root).unwrap();
+        let streamed = crate::loader::load_transformer_with(&root, true)
+            .unwrap()
+            .with_block_stream(WeightsSource::Dir(root.join("transformer")));
+        assert!(!resident.is_block_streamed());
+        assert!(streamed.is_block_streamed());
+        assert_eq!(resident.num_blocks(), streamed.num_blocks());
+
+        let cfg = resident.config();
+        let layout = JointLayout {
+            segments: vec![
+                Segment::Text { len: 5 },
+                Segment::Image {
+                    height: 2,
+                    width: 2,
+                },
+                Segment::Text { len: 3 },
+                Segment::Image {
+                    height: 2,
+                    width: 3,
+                },
+            ],
+        };
+        let mk = |dims: &[i32], seed: usize| -> Array {
+            let n: usize = dims.iter().map(|&d| d as usize).product();
+            let vals: Vec<f32> = (0..n)
+                .map(|i| (((i * 19 + seed * 37) % 101) as f32 / 101.0) - 0.5)
+                .collect();
+            Array::from_slice(&vals, dims)
+        };
+        let text = mk(&[1, 8, cfg.context_in_dim as i32], 1);
+        let ref_img = mk(&[1, 4, cfg.in_channels as i32], 2);
+        let target = mk(&[1, 6, cfg.in_channels as i32], 3);
+        let images = [&ref_img, &target];
+        let cancel = CancelFlag::default();
+
+        let tight_plan = AttentionPlan::budgeted(
+            mlx_gen::attention::AttentionBudget::from_score_elements(32, true),
+        )
+        .with_cancel(&cancel);
+
+        let want_prefill = resident
+            .forward_joint(&text, &images, 0.625, &layout)
+            .unwrap();
+        MlxExecPolicy::new().materialize(&want_prefill).unwrap();
+
+        let max_abs_diff = |a: &Array, b: &Array| -> f32 {
+            let diff = mlx_rs::ops::abs(mlx_rs::ops::subtract(a, b).unwrap())
+                .unwrap()
+                .max(None)
+                .unwrap();
+            MlxExecPolicy::new().materialize(&diff).unwrap();
+            diff.try_item::<f32>().unwrap()
+        };
+
+        let peak_rel_diff = |want: &Array, got: &Array| -> f32 {
+            let diff = max_abs_diff(want, got);
+            let peak = mlx_rs::ops::abs(want).unwrap().max(None).unwrap();
+            MlxExecPolicy::new().materialize(&peak).unwrap();
+            diff / peak.try_item::<f32>().unwrap().max(1e-12)
+        };
+
+        // 1. Block streaming alone (window=1, unbounded attention) is bit-exact against resident.
+        let got_streamed_only = streamed
+            .run_joint_pag_planned(
+                &text,
+                &images,
+                0.625,
+                &layout,
+                None,
+                AttentionPlan::UNBOUNDED,
+                Some(1),
+                &cancel,
+                Trace::none(),
+            )
+            .unwrap();
+        MlxExecPolicy::new()
+            .materialize(&got_streamed_only)
+            .unwrap();
+        let stream_diff = max_abs_diff(&want_prefill, &got_streamed_only);
+        assert!(
+            stream_diff < 1e-6,
+            "prefill streamed-only (window=1) max_diff={stream_diff}"
+        );
+
+        // 2. Chunked block-causal attention on Metal uses different fused SDPA kernel
+        // specializations across query-block sizes (SC-15615, `mlx_gen::attention` tolerance
+        // class ~2e-3 peak-relative per SDPA call); over 2 transformer blocks, peak-relative diff
+        // stays well below 5e-3, and composing block streaming with chunked attention adds zero
+        // additional drift over resident + chunked.
+        let got_resident_chunked = resident
+            .run_joint_pag_planned(
+                &text,
+                &images,
+                0.625,
+                &layout,
+                None,
+                tight_plan,
+                None,
+                &cancel,
+                Trace::none(),
+            )
+            .unwrap();
+        MlxExecPolicy::new()
+            .materialize(&got_resident_chunked)
+            .unwrap();
+        let chunk_rel = peak_rel_diff(&want_prefill, &got_resident_chunked);
+        assert!(
+            chunk_rel < 5e-3,
+            "prefill resident+chunked vs unbounded peak_rel_diff={chunk_rel}"
+        );
+
+        for window in [1usize, 2] {
+            mlx_gen::attention::reset_chunk_count();
+            let got_prefill = streamed
+                .run_joint_pag_planned(
+                    &text,
+                    &images,
+                    0.625,
+                    &layout,
+                    None,
+                    tight_plan,
+                    Some(window),
+                    &cancel,
+                    Trace::none(),
+                )
+                .unwrap();
+            MlxExecPolicy::new().materialize(&got_prefill).unwrap();
+            assert!(
+                mlx_gen::attention::last_chunk_count() > 1,
+                "tight attention budget must exercise multi-chunk block-causal SDPA (window={window})"
+            );
+            let stream_compose_diff = max_abs_diff(&got_resident_chunked, &got_prefill);
+            assert!(
+                stream_compose_diff < 1e-6,
+                "prefill streamed+chunked vs resident+chunked (window={window}) max_diff={stream_compose_diff}"
+            );
+            let rel = peak_rel_diff(&want_prefill, &got_prefill);
+            assert!(
+                rel < 5e-3,
+                "prefill resident vs optimized (window={window}) peak_rel_diff={rel}"
+            );
+        }
+
+        // 3. Prefix KV cache extract + cached decode parity under streamed window=1 + chunked attn.
+        let (want_ext, want_cache) = resident
+            .forward_joint_extract(&text, &images, 0.75, &layout)
+            .unwrap();
+        let target_step2 = mk(&[1, 6, cfg.in_channels as i32], 9);
+        let want_cached = resident
+            .forward_joint_cached(&target_step2, 0.25, &want_cache)
+            .unwrap();
+        MlxExecPolicy::new()
+            .materialize_all([&want_ext, &want_cached])
+            .unwrap();
+
+        mlx_gen::attention::reset_chunk_count();
+        let (got_ext, got_cache, _) = streamed
+            .run_joint_extract_planned(
+                &text,
+                &images,
+                0.75,
+                &layout,
+                tight_plan,
+                Some(1),
+                &cancel,
+                Trace::none(),
+            )
+            .unwrap();
+        let ext_rel = peak_rel_diff(&want_ext, &got_ext);
+        assert!(ext_rel < 5e-3, "extract peak_rel_diff={ext_rel}");
+
+        mlx_gen::attention::reset_chunk_count();
+        let (got_cached, _) = streamed
+            .run_joint_cached_pag_planned(
+                &target_step2,
+                0.25,
+                &got_cache,
+                None,
+                tight_plan,
+                Some(1),
+                &cancel,
+                Trace::none(),
+            )
+            .unwrap();
+        assert!(
+            mlx_gen::attention::last_chunk_count() > 1,
+            "tight attention budget must exercise multi-chunk cached decode SDPA"
+        );
+        let cached_rel = peak_rel_diff(&want_cached, &got_cached);
+        assert!(
+            cached_rel < 5e-3,
+            "cached decode peak_rel_diff={cached_rel}"
+        );
+
+        // 4. Deferred/quantized block_stream checks (SW-7438):
+        //    - `is_quantized()` reflects `block_stream.quant_bits` even when globals are dense and
+        //      lazy `self.blocks` are untouched;
+        //    - `transformer_window = None` (`run_joint_pag_planned` / `forward_joint`) and
+        //      `forward_joint_traced_through` stream through `block_stream` rather than falling
+        //      back to lazy unquantized `self.blocks`.
+        let mut deferred_stream_only = crate::loader::load_transformer_with(&root, true)
+            .unwrap()
+            .with_block_stream(WeightsSource::Dir(root.join("transformer")));
+        assert!(!deferred_stream_only.is_quantized());
+        deferred_stream_only
+            .block_stream
+            .as_mut()
+            .unwrap()
+            .set_quant_bits(8);
+        assert!(
+            deferred_stream_only.is_quantized(),
+            "is_quantized() must report true when block_stream.quant_bits is set"
+        );
+        let got_stream_only_q8 = deferred_stream_only
+            .run_joint_pag_planned(
+                &text,
+                &images,
+                0.625,
+                &layout,
+                None,
+                AttentionPlan::UNBOUNDED,
+                None,
+                &cancel,
+                Trace::none(),
+            )
+            .unwrap();
+        MlxExecPolicy::new()
+            .materialize(&got_stream_only_q8)
+            .unwrap();
+        let stream_only_vs_dense = max_abs_diff(&want_prefill, &got_stream_only_q8);
+        assert!(
+            stream_only_vs_dense > 1e-4,
+            "transformer_window=None on deferred block_stream must execute quantized streamed blocks, not lazy unquantized self.blocks (diff={stream_only_vs_dense})"
+        );
+
+        let mut resident_q8 = crate::loader::load_transformer(&root).unwrap();
+        resident_q8.quantize(8).unwrap();
+        let mut deferred_q8 = crate::loader::load_transformer_with(&root, true)
+            .unwrap()
+            .with_block_stream(WeightsSource::Dir(root.join("transformer")));
+        deferred_q8.quantize(8).unwrap();
+        assert!(deferred_q8.is_quantized());
+
+        let want_q8 = resident_q8
+            .forward_joint(&text, &images, 0.625, &layout)
+            .unwrap();
+        let got_q8_default_window = deferred_q8
+            .run_joint_pag_planned(
+                &text,
+                &images,
+                0.625,
+                &layout,
+                None,
+                AttentionPlan::UNBOUNDED,
+                None,
+                &cancel,
+                Trace::none(),
+            )
+            .unwrap();
+        MlxExecPolicy::new()
+            .materialize_all([&want_q8, &got_q8_default_window])
+            .unwrap();
+        let q8_default_diff = max_abs_diff(&want_q8, &got_q8_default_window);
+        assert!(
+            q8_default_diff < 1e-6,
+            "deferred Q8 with transformer_window=None must match resident Q8 (max_diff={q8_default_diff})"
+        );
+
+        let want_traced = resident_q8
+            .forward_joint_traced_through(&text, &images, 0.625, &layout, 0)
+            .unwrap();
+        let got_traced = deferred_q8
+            .forward_joint_traced_through(&text, &images, 0.625, &layout, 0)
+            .unwrap();
+        assert_eq!(want_traced.len(), got_traced.len());
+        for ((wn, wa), (gn, ga)) in want_traced.iter().zip(got_traced.iter()) {
+            assert_eq!(wn, gn);
+            let diff = max_abs_diff(wa, ga);
+            assert!(
+                diff < 1e-6,
+                "deferred Q8 forward_joint_traced_through stage `{wn}` max_diff={diff}"
+            );
+        }
+
+        // Cancellation mid-streamed-forward surfaces typed Error::Canceled.
+        let canceled = CancelFlag::default();
+        canceled.cancel();
+        let err = streamed
+            .run_joint_pag_planned(
+                &text,
+                &images,
+                0.5,
+                &layout,
+                None,
+                AttentionPlan::budgeted(mlx_gen::attention::AttentionBudget::from_score_elements(
+                    32, true,
+                ))
+                .with_cancel(&canceled),
+                Some(1),
+                &canceled,
+                Trace::none(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Canceled),
+            "expected Error::Canceled, got {err:?}"
+        );
+
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::resident_vs_optimized_block_stream_and_chunked_attention_parity");
+    }
+
+    #[test]
+    fn compiled_scale_residual_matches_eager_and_records_compile_disposition() {
+        let x = Array::from_slice(
+            &[1.0f32, -0.5, 0.25, 2.0, -1.5, 0.75, 0.125, -0.25],
+            &[1, 2, 4],
+        );
+        let scale = Array::from_slice(
+            &[0.25f32, -0.5, 1.0, 0.125, -0.25, 0.5, 0.75, -0.125],
+            &[1, 2, 4],
+        );
+        let gate = Array::from_slice(
+            &[0.5f32, -0.75, 0.25, 1.25, -0.5, 0.125, -1.0, 0.375],
+            &[1, 2, 4],
+        );
+        let y = Array::from_slice(
+            &[-0.25f32, 1.5, -0.75, 0.5, 1.0, -0.5, 0.25, 0.75],
+            &[1, 2, 4],
+        );
+
+        mlx_gen::nn::set_compile_glue(false);
+        let eager_scaled = scale_residual(&x, &scale).unwrap();
+        let eager_gated = mlx_gen::nn::gated_tanh_eager(&x, &gate, &y).unwrap();
+
+        let _guard = mlx_gen::nn::CompileGlueGuard::enable();
+        let scope = mlx_gen::diagnostics::begin_observed_request(
+            "qwen21-opt16-epilogue-parity",
+            "qwen_image_2_1",
+        )
+        .unwrap();
+        let compiled_scaled = scale_residual(&x, &scale).unwrap();
+        let compiled_gated = mlx_gen::nn::gated_tanh(&x, &gate, &y).unwrap();
+        let report = scope.finish();
+
+        assert!(
+            mlx_gen::nn::max_rel_diff(&compiled_scaled, &eager_scaled)
+                <= mlx_gen::nn::COMPILED_GLUE_F32_ULP_TOL
+        );
+        assert!(
+            mlx_gen::nn::max_rel_diff(&compiled_gated, &eager_gated)
+                <= mlx_gen::nn::COMPILED_GLUE_F32_ULP_TOL
+        );
+        assert!(report.counters.iter().any(|c| matches!(
+            c,
+            mlx_gen::diagnostics::DiagnosticCounter::Compile {
+                site: mlx_gen::exec_policy::SITE_SCALE_MODULATE,
+                ..
+            }
+        )));
     }
 }

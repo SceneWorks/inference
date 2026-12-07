@@ -70,6 +70,8 @@ pub fn load_joycaption(spec: &LoadSpec) -> Result<JoyCaption> {
         .load_for_model_with(
             &CoreLoadSpec {
                 source: root.to_string_lossy().into_owned(),
+                offload_policy: spec.offload_policy,
+                layer_residency: spec.offload_policy,
                 cancel: Some(cancel),
                 ..CoreLoadSpec::default()
             },

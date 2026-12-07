@@ -15,7 +15,7 @@ use gen_core_iris::ModelConfig;
 use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
-use mlx_rs::nn::{gelu, sigmoid, silu};
+use mlx_rs::nn::{gelu, silu};
 use mlx_rs::{Array, Dtype};
 
 use crate::retention::{Attention, Kind, LinearShape, NormInput, Retention};
@@ -915,7 +915,7 @@ impl IrisDiT {
         compute: Dtype,
         input_channels: usize,
     ) -> Result<Self> {
-        Self::build(w, cfg, compute, input_channels, None, None, None)
+        Self::build(w, cfg, compute, input_channels, None, None, None, true)
     }
 
     /// The skeleton of a streamed backbone (rung 4): `w` holds every tensor but the four block
@@ -928,7 +928,29 @@ impl IrisDiT {
         input_channels: usize,
         stream: BlockStream,
     ) -> Result<Self> {
-        Self::build(w, cfg, compute, input_channels, None, None, Some(stream))
+        Self::build(
+            w,
+            cfg,
+            compute,
+            input_channels,
+            None,
+            None,
+            Some(stream),
+            false,
+        )
+    }
+
+    /// Trunk-only skeleton for 1-block-window streamed adapter training (`SW-7433`): keeps
+    /// `y_embedder` (layer + refiner blocks), embedders, modulation cores, and final layer
+    /// resident while leaving `blocks` and `pixel_blocks` empty to be streamed 1 block at a time.
+    #[cfg(feature = "training")]
+    pub(crate) fn from_weights_deferred_trunk(
+        w: &Weights,
+        cfg: &ModelConfig,
+        compute: Dtype,
+        adapted: Option<&AdaptedLinears>,
+    ) -> Result<Self> {
+        Self::build(w, cfg, compute, cfg.in_channels, adapted, None, None, false)
     }
 
     /// [`from_weights`](Self::from_weights) with the projections of an adapter install
@@ -954,7 +976,7 @@ impl IrisDiT {
         adapted: Option<&AdaptedLinears>,
         quant: Option<BackboneQuant>,
     ) -> Result<Self> {
-        let dit = Self::build(w, cfg, compute, cfg.in_channels, adapted, quant, None)?;
+        let dit = Self::build(w, cfg, compute, cfg.in_channels, adapted, quant, None, true)?;
         if let Some(adapted) = adapted {
             let orphans = adapted.unconsumed();
             if !orphans.is_empty() {
@@ -966,6 +988,7 @@ impl IrisDiT {
         Ok(dit)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         w: &Weights,
         cfg: &ModelConfig,
@@ -974,6 +997,7 @@ impl IrisDiT {
         adapted: Option<&AdaptedLinears>,
         quant: Option<BackboneQuant>,
         stream: Option<BlockStream>,
+        build_trunk_pixel_blocks: bool,
     ) -> Result<Self> {
         let adapter_facts = adapted
             .map(AdaptedLinears::adapter_facts)
@@ -994,18 +1018,38 @@ impl IrisDiT {
         };
         // A streamed backbone builds no stack here: each block is built per window by
         // `BlockStream::build`, through these same constructors.
-        let resident = stream.is_none();
-        let depth = |stack: Stack| if resident { stack.depth(cfg) } else { 0 };
-        let mut blocks = Vec::with_capacity(depth(Stack::Trunk));
-        for i in 0..depth(Stack::Trunk) {
+        let resident_text = stream.is_none();
+        let resident_blocks = stream.is_none() && build_trunk_pixel_blocks;
+        let trunk_depth = if resident_blocks {
+            Stack::Trunk.depth(cfg)
+        } else {
+            0
+        };
+        let layer_depth = if resident_text {
+            Stack::Layer.depth(cfg)
+        } else {
+            0
+        };
+        let refiner_depth = if resident_text {
+            Stack::Refiner.depth(cfg)
+        } else {
+            0
+        };
+        let pixel_depth = if resident_blocks {
+            Stack::Pixel.depth(cfg)
+        } else {
+            0
+        };
+        let mut blocks = Vec::with_capacity(trunk_depth);
+        for i in 0..trunk_depth {
             blocks.push(Self::load_block(&l, cfg, i, eps, gqa)?);
         }
-        let mut layer_blocks = Vec::with_capacity(depth(Stack::Layer));
-        for i in 0..depth(Stack::Layer) {
+        let mut layer_blocks = Vec::with_capacity(layer_depth);
+        for i in 0..layer_depth {
             layer_blocks.push(Self::load_layer_block(&l, cfg, i, eps)?);
         }
-        let mut adapter_blocks = Vec::with_capacity(depth(Stack::Refiner));
-        for i in 0..depth(Stack::Refiner) {
+        let mut adapter_blocks = Vec::with_capacity(refiner_depth);
+        for i in 0..refiner_depth {
             adapter_blocks.push(Self::load_refiner_block(&l, cfg, i, eps)?);
         }
         let y_embedder = TextAdapter {
@@ -1016,8 +1060,8 @@ impl IrisDiT {
             norm: l.norm("y_embedder.refiner.norm", eps)?,
         };
 
-        let mut pixel_blocks = Vec::with_capacity(depth(Stack::Pixel));
-        for i in 0..depth(Stack::Pixel) {
+        let mut pixel_blocks = Vec::with_capacity(pixel_depth);
+        for i in 0..pixel_depth {
             pixel_blocks.push(Self::load_pit(&l, cfg, i, eps)?);
         }
 
@@ -2864,6 +2908,18 @@ impl IrisDiT {
         t_emb: &Array,
         s: &Array,
     ) -> Result<(Array, Array)> {
+        self.pixel_embed_body_with_proj(x, t_emb, s, None)
+    }
+
+    /// [`Self::pixel_embed_body`] with an optional traced `pixel_embedder.proj` override for
+    /// 1-block-window streamed training (`SW-7433`).
+    pub(crate) fn pixel_embed_body_with_proj(
+        &self,
+        x: &Array,
+        t_emb: &Array,
+        s: &Array,
+        pixel_proj: Option<&Linear>,
+    ) -> Result<(Array, Array)> {
         let cfg = &self.cfg;
         let sh = x.shape();
         let (b, h, w) = (sh[0], sh[2], sh[3]);
@@ -2875,7 +2931,8 @@ impl IrisDiT {
         let s_cond = s.reshape(&[b * n_patches, -1])?;
 
         // PixelEmbedder: per-pixel Linear + full-resolution sincos, grouped per patch.
-        let tokens = self.pixel_proj.forward(&x.transpose_axes(&[0, 2, 3, 1])?)?;
+        let proj = pixel_proj.unwrap_or(&self.pixel_proj);
+        let tokens = proj.forward(&x.transpose_axes(&[0, 2, 3, 1])?)?;
         let tokens = tokens.add(
             &self
                 .pixel_pos(h as usize, w as usize)?
@@ -2919,11 +2976,24 @@ impl IrisDiT {
     /// Body of the final norm, the final projection and the fold back to `[B, C, H, W]` f32 (one
     /// quantum).
     pub(crate) fn output_body(&self, pixels: &Array, b: i32, h: i32, w: i32) -> Result<Array> {
+        self.output_body_with_linear(pixels, b, h, w, None)
+    }
+
+    /// [`Self::output_body`] with an optional traced `final_layer.linear` override for
+    /// 1-block-window streamed training (`SW-7433`).
+    pub(crate) fn output_body_with_linear(
+        &self,
+        pixels: &Array,
+        b: i32,
+        h: i32,
+        w: i32,
+        final_linear: Option<&Linear>,
+    ) -> Result<Array> {
         let cfg = &self.cfg;
         let p = cfg.patch_size as i32;
         let (hp, wp) = (h / p, w / p);
-        let out = self
-            .final_linear
+        let out = final_linear
+            .unwrap_or(&self.final_linear)
             .forward(&self.final_norm.forward(pixels)?)?;
         // fold: [B·L, p·p, C] → [B, C, H, W] (C = model.in_channels, whatever x carried)
         let c_out = cfg.in_channels as i32;
@@ -3220,22 +3290,30 @@ impl IrisDiT {
         let out_x = halves.swap_remove(1);
         let out_y = halves.swap_remove(0);
 
-        let out_x = out_x.multiply(&sigmoid(blk.gate_x.forward(&hx)?)?)?;
+        let out_x = mlx_gen::nn::sigmoid_gate(&out_x, &blk.gate_x.forward(&hx)?)?;
         let attn_x = blk.proj_x.forward(&out_x)?;
-        let mut x = x.add(&mx[2].multiply(&blk.attn_post_norm_x.forward(&attn_x)?)?)?;
+        let mut x = mlx_gen::nn::gated(x, &mx[2], &blk.attn_post_norm_x.forward(&attn_x)?)?;
         barrier(&[&x])?;
         let mlp_in = modulate(&blk.norm_x2.forward(&x)?, &mx[3], &mx[4])?;
-        x = x.add(&mx[5].multiply(&blk.mlp_post_norm_x.forward(&blk.mlp_x.forward(&mlp_in)?)?)?)?;
+        x = mlx_gen::nn::gated(
+            &x,
+            &mx[5],
+            &blk.mlp_post_norm_x.forward(&blk.mlp_x.forward(&mlp_in)?)?,
+        )?;
         barrier(&[&x])?;
         let Some(text) = &blk.text else {
             return Ok((x, y.clone()));
         };
-        let out_y = out_y.multiply(&sigmoid(text.gate.forward(&hy)?)?)?;
+        let out_y = mlx_gen::nn::sigmoid_gate(&out_y, &text.gate.forward(&hy)?)?;
         let attn_y = text.proj.forward(&out_y)?;
-        let mut y = y.add(&my[2].multiply(&text.attn_post_norm.forward(&attn_y)?)?)?;
+        let mut y = mlx_gen::nn::gated(y, &my[2], &text.attn_post_norm.forward(&attn_y)?)?;
         barrier(&[&y])?;
         let mlp_in = modulate(&text.norm2.forward(&y)?, &my[3], &my[4])?;
-        y = y.add(&my[5].multiply(&text.mlp_post_norm.forward(&text.mlp.forward(&mlp_in)?)?)?)?;
+        y = mlx_gen::nn::gated(
+            &y,
+            &my[5],
+            &text.mlp_post_norm.forward(&text.mlp.forward(&mlp_in)?)?,
+        )?;
         Ok((x, y))
     }
 
@@ -3273,14 +3351,14 @@ impl IrisDiT {
             h = h.split_axis(&[n_txt], 1)?.swap_remove(1);
             tokens = x.clone();
         }
-        let attn = attn.multiply(&sigmoid(blk.attn_gate.forward(&h)?)?)?;
+        let attn = mlx_gen::nn::sigmoid_gate(&attn, &blk.attn_gate.forward(&h)?)?;
         let attn = blk.attn_post_norm.forward(&blk.attn_proj.forward(&attn)?)?;
-        let tokens = tokens.add(&m[2].multiply(&attn)?)?;
+        let tokens = mlx_gen::nn::gated(&tokens, &m[2], &attn)?;
         barrier(&[&tokens])?;
         let mlp = blk
             .mlp
             .forward(&modulate(&blk.norm2.forward(&tokens)?, &m[3], &m[4])?)?;
-        let tokens = tokens.add(&m[5].multiply(&blk.mlp_post_norm.forward(&mlp)?)?)?;
+        let tokens = mlx_gen::nn::gated(&tokens, &m[5], &blk.mlp_post_norm.forward(&mlp)?)?;
         if !blk.text_out {
             return Ok((tokens, y.clone()));
         }

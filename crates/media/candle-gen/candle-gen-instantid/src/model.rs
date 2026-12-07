@@ -42,7 +42,7 @@ use candle_gen_pid::{PidDecoder, PidEngine};
 use candle_gen_sdxl::ip_adapter::{load_ip_kv_pairs, Resampler, ResamplerConfig};
 use candle_gen_sdxl::weights::Weights;
 use candle_gen_sdxl::{
-    decode_image, denoise_curated, denoise_ip_multi_control, load_instantid_unet,
+    denoise_curated, denoise_ip_multi_control, load_instantid_unet,
     load_instantid_unet_with_adapters, load_sdxl_controlnet, load_sdxl_vae,
     preprocess_control_image, seeded_prior, seeded_sigma_prior, text_time_ids, ControlContext,
     ControlNet, Denoiser, EulerAncestralSampler, SdxlConditioner, SdxlVaeDecoder,
@@ -441,6 +441,9 @@ pub struct InstantId {
     memory_contract: Option<candle_gen::gen_core::MemoryProviderContract>,
     memory_identity: Option<crate::memory_strategy::InstantIdMemoryIdentity>,
     active_memory_observer: RefCell<Option<Rc<SharedMemoryObserver>>>,
+    active_decode_tiling: Option<candle_gen::gen_core::tiling::TilingConfig>,
+    active_attention_memory: Option<candle_gen::gen_core::GenerationMemory>,
+    active_stream_window: Option<usize>,
 }
 
 struct SharedMemoryObserver {
@@ -560,7 +563,20 @@ impl InstantId {
         }
         let paths = &self.reload.paths;
         let root = paths.sdxl_base.as_path();
-        let mut unet = if paths.adapters.is_empty() {
+        let mut unet = if let Some(window_size) = self.active_stream_window {
+            if !paths.adapters.is_empty() {
+                return Err(CandleError::Msg(
+                    "instantid: transformer block streaming does not support runtime adapters"
+                        .into(),
+                ));
+            }
+            candle_gen_sdxl::loaders::load_instantid_unet_streamed(
+                root,
+                &self.device,
+                DTYPE,
+                window_size,
+            )?
+        } else if paths.adapters.is_empty() {
             load_instantid_unet(root, &self.device, DTYPE)?
         } else {
             load_instantid_unet_with_adapters(root, &self.device, DTYPE, &paths.adapters)?
@@ -731,6 +747,9 @@ impl InstantId {
             memory_contract: None,
             memory_identity: None,
             active_memory_observer: RefCell::new(None),
+            active_decode_tiling: None,
+            active_attention_memory: None,
+            active_stream_window: None,
         })
     }
 
@@ -740,11 +759,27 @@ impl InstantId {
         identity: crate::memory_strategy::InstantIdMemoryIdentity,
         context: MemoryRunContext,
     ) -> Result<Self> {
-        let contract = crate::memory_strategy::provider_contract_for_paths(paths)
-            .map_err(|error| CandleError::Msg(error.to_string()))?;
+        let load_shape = context.load_shape;
+        let offload_policy = if load_shape
+            == candle_gen::gen_core::LoadShape::DeferredMaterialization
+            || matches!(
+                context.selection.strategy,
+                MemoryStrategy::StagedResidency | MemoryStrategy::BoundedTransformerResidency
+            ) {
+            candle_gen::gen_core::OffloadPolicy::Sequential
+        } else {
+            candle_gen::gen_core::OffloadPolicy::Resident
+        };
+        let contract = crate::memory_strategy::provider_contract_for_paths_with_load_shape(
+            paths,
+            offload_policy,
+            load_shape,
+        )
+        .map_err(|error| CandleError::Msg(error.to_string()))?;
         crate::memory_strategy::validate_context(&contract, &identity, &context)
             .map_err(|error| CandleError::Msg(error.to_string()))?;
-        let staged_residency = context.selection.strategy == MemoryStrategy::StagedResidency;
+        let staged_residency =
+            contract.engages(context.selection.strategy, MemoryStrategy::StagedResidency);
         let mut model = if staged_residency {
             Self {
                 conditioner: None,
@@ -767,6 +802,9 @@ impl InstantId {
                 memory_contract: None,
                 memory_identity: None,
                 active_memory_observer: RefCell::new(None),
+                active_decode_tiling: None,
+                active_attention_memory: None,
+                active_stream_window: None,
             }
         } else {
             Self::load(paths)?
@@ -814,12 +852,82 @@ impl InstantId {
         }
         crate::memory_strategy::validate_context(&contract, identity, context)
             .map_err(|error| CandleError::Msg(error.to_string()))?;
-        let staged = context.selection.strategy == MemoryStrategy::StagedResidency;
-        if staged != self.staged_residency {
+        let staged = contract.engages(context.selection.strategy, MemoryStrategy::StagedResidency);
+        let next_decode_tiling =
+            if contract.engages(context.selection.strategy, MemoryStrategy::BoundedDecode) {
+                let edge = context
+                    .selection
+                    .parameters
+                    .decode_tile_edge
+                    .unwrap_or(crate::memory_strategy::DECODE_TILE_EDGE);
+                let overlap = context
+                    .selection
+                    .parameters
+                    .decode_overlap
+                    .unwrap_or(crate::memory_strategy::DECODE_OVERLAP);
+                Some(candle_gen::gen_core::tiling::TilingConfig::spatial_only(
+                    edge as i32,
+                    overlap as i32,
+                ))
+            } else {
+                None
+            };
+        let next_attention_memory =
+            if contract.engages(context.selection.strategy, MemoryStrategy::BoundedAttention) {
+                Some(candle_gen::gen_core::GenerationMemory {
+                    stage_residency: staged,
+                    chunk_attention: true,
+                    attention_chunk_size: Some(
+                        context
+                            .selection
+                            .parameters
+                            .attention_chunk_size
+                            .unwrap_or(crate::memory_strategy::ATTENTION_CHUNK_SIZE),
+                    ),
+                    ..Default::default()
+                })
+            } else if staged {
+                Some(candle_gen::gen_core::GenerationMemory {
+                    stage_residency: true,
+                    ..Default::default()
+                })
+            } else {
+                None
+            };
+        let next_stream_window = if contract.engages(
+            context.selection.strategy,
+            MemoryStrategy::BoundedTransformerResidency,
+        ) {
+            if !self.reload.paths.adapters.is_empty() {
+                return Err(CandleError::Msg(
+                    "instantid: transformer block streaming does not support runtime adapters"
+                        .into(),
+                ));
+            }
+            Some(
+                context
+                    .selection
+                    .parameters
+                    .transformer_window_size
+                    .unwrap_or(crate::memory_strategy::TRANSFORMER_WINDOW_SIZE)
+                    as usize,
+            )
+        } else {
+            None
+        };
+        let stream_changed = next_stream_window != self.active_stream_window;
+        self.active_decode_tiling = next_decode_tiling;
+        self.active_attention_memory = next_attention_memory;
+        self.active_stream_window = next_stream_window;
+        if staged != self.staged_residency || stream_changed {
             if staged {
                 self.staged_residency = true;
                 self.release_all_staged_components()?;
             } else {
+                if stream_changed && self.unet.is_some() {
+                    self.synchronize_phase()?;
+                    drop_resident_component(&mut self.unet);
+                }
                 let load = (|| {
                     self.load_conditioning_components()?;
                     self.load_denoise_components()?;
@@ -841,14 +949,25 @@ impl InstantId {
             &contract,
             context,
         )?
-        .with_component_lifetimes(Some(lifetimes));
+        .with_component_lifetimes(Some(lifetimes))
+        .with_transformer_blocks(70)?;
         let shared = Rc::new(SharedMemoryObserver {
             inner: RefCell::new(Box::new(
                 PreparedExecutionObserver::owned(plan.execution.clone()).with_decode_validator(
-                    |_, _, _| {
-                        Err(candle_gen::gen_core::Error::Unsupported(
-                            "instantid: bounded decode is Missing".into(),
-                        ))
+                    |use_pid, edge, overlap| {
+                        if use_pid {
+                            return Err(candle_gen::gen_core::Error::Unsupported(
+                                "instantid: PiD decode is not supported on the Candle route".into(),
+                            ));
+                        }
+                        if !crate::memory_strategy::DECODE_TILE_EDGES.contains(&edge)
+                            || overlap != crate::memory_strategy::DECODE_OVERLAP
+                        {
+                            return Err(candle_gen::gen_core::Error::Unsupported(format!(
+                                "instantid: decode tile geometry ({edge}, {overlap}) is outside published domain"
+                            )));
+                        }
+                        Ok(())
                     },
                 ),
             )),
@@ -1253,11 +1372,12 @@ impl InstantId {
             .into(),
         );
         let pid_ref = pid_decoder.as_ref().map(|d| d as &dyn LatentDecoder);
-        let image = decode_image(
+        let image = candle_gen_sdxl::denoise::decode_image_with_tiling(
             Self::require(&self.vae, "VAE")?,
             &latents,
             pid_ref,
             Some(&req.cancel),
+            self.active_decode_tiling,
         )?;
         self.release_decode_components()?;
         Ok(image)
@@ -1318,6 +1438,34 @@ impl InstantId {
     /// mode; `controlnet_encoder` is the face tokens both branches cross-attend to.
     #[allow(clippy::too_many_arguments)]
     fn run_identity_denoise(
+        &self,
+        req: &InstantIdRequest,
+        width: u32,
+        height: u32,
+        controls: &[ControlContext],
+        conditioning: &Tensor,
+        pooled: &Tensor,
+        time_ids: &Tensor,
+        controlnet_encoder: &Tensor,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<Tensor> {
+        candle_gen_sdxl::with_attention_memory(self.active_attention_memory, || {
+            self.run_identity_denoise_inner(
+                req,
+                width,
+                height,
+                controls,
+                conditioning,
+                pooled,
+                time_ids,
+                controlnet_encoder,
+                on_progress,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_identity_denoise_inner(
         &self,
         req: &InstantIdRequest,
         width: u32,
@@ -1586,11 +1734,12 @@ impl InstantId {
             .into(),
         );
         let pid_ref = pid_decoder.as_ref().map(|d| d as &dyn LatentDecoder);
-        let image = decode_image(
+        let image = candle_gen_sdxl::denoise::decode_image_with_tiling(
             Self::require(&self.vae, "VAE")?,
             &latents,
             pid_ref,
             Some(&req.cancel),
+            self.active_decode_tiling,
         )?;
         self.release_decode_components()?;
         Ok(image)
@@ -2379,5 +2528,99 @@ mod tests {
             (18.0, 20.0),
         ];
         assert!(build_instantid_ref_bundle(vec![0.0f32; 4], kps, zero).is_err());
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_streamed_instantid_unet_and_chunked_attention_parity() {
+        use candle_gen::candle_core::{DType, Device, Tensor};
+        use candle_gen::candle_nn::{VarBuilder, VarMap};
+        use candle_gen_sdxl::{BlockConfig, UNet2DConditionModel, UNet2DConditionModelConfig};
+        let dev = Device::Cpu;
+        let cfg = UNet2DConditionModelConfig {
+            center_input_sample: false,
+            flip_sin_to_cos: true,
+            freq_shift: 0.,
+            blocks: vec![
+                BlockConfig {
+                    out_channels: 32,
+                    use_cross_attn: None,
+                    attention_head_dim: 8,
+                },
+                BlockConfig {
+                    out_channels: 64,
+                    use_cross_attn: Some(1),
+                    attention_head_dim: 8,
+                },
+            ],
+            layers_per_block: 1,
+            downsample_padding: 1,
+            mid_block_scale_factor: 1.,
+            norm_num_groups: 32,
+            norm_eps: 1e-5,
+            cross_attention_dim: 16,
+            use_linear_projection: false,
+        };
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let resident = UNet2DConditionModel::new(vb.clone(), 4, 4, false, cfg.clone())
+            .unwrap()
+            .with_add_embedding(vb, 8, 32)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("instantid_unet_tiny.safetensors");
+        vm.save(&path).unwrap();
+
+        let source = std::sync::Arc::new(candle_gen_sdxl::SpatialTransformerStreamSource {
+            files: vec![path.clone()],
+            dtype: DType::F32,
+            device: dev.clone(),
+            group_size: 64,
+            window_size: 1,
+        });
+        let streamed =
+            candle_gen_sdxl::with_spatial_transformer_stream_source(Some(source), || {
+                // SAFETY: freshly written temp safetensors owned by this test.
+                let vb_s = unsafe {
+                    VarBuilder::from_mmaped_safetensors(&[path.as_path()], DType::F32, &dev)
+                }
+                .unwrap();
+                UNet2DConditionModel::new(vb_s.clone(), 4, 4, false, cfg.clone())?
+                    .with_add_embedding(vb_s, 8, 32)
+            })
+            .unwrap();
+
+        let x = Tensor::randn(0f32, 0.5f32, (1, 4, 16, 16), &dev).unwrap();
+        let ehs = Tensor::randn(0f32, 0.5f32, (1, 5, 16), &dev).unwrap();
+        let pooled = Tensor::randn(0f32, 0.5f32, (1, 16), &dev).unwrap();
+        let time_ids = Tensor::randn(0f32, 0.5f32, (1, 2), &dev).unwrap();
+
+        let want = resident
+            .forward_instantid(&x, 500.0, &ehs, &pooled, &time_ids, None, None)
+            .unwrap();
+        let mem = candle_gen::gen_core::GenerationMemory {
+            chunk_attention: true,
+            attention_chunk_size: Some(64),
+            ..Default::default()
+        };
+        let got = candle_gen_sdxl::with_attention_memory(Some(mem), || {
+            streamed.forward_instantid(&x, 500.0, &ehs, &pooled, &time_ids, None, None)
+        })
+        .unwrap();
+        let max_diff = (&want - &got)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            max_diff < 1e-5,
+            "instantid resident vs streamed+chunked max_diff={max_diff}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::resident_vs_optimized_streamed_instantid_unet_and_chunked_attention_parity");
     }
 }

@@ -28,6 +28,9 @@ candle-audio = { path = "../candle-audio" }
 # and the YuE2 request/plan protocol and cover-request construction (sc-22990 / this story). A
 # one-way dependency: the Apache-2.0 YuE2 crate never depends on this one.
 candle-audio-yue2 = { path = "../candle-audio-yue2" }
+# Shared preallocated KV cache (`StaticKvCache`) and zero-copy SDPA (`sdpa_gqa`) reused by the BART
+# decoder (OPT-21 / SW-7448), matching `candle-audio-yue` and `candle-audio-yue2`.
+candle-llm = { workspace = true }
 # LayerNorm / softmax / conv helpers at the workspace's pinned candle revision.
 candle-nn = { workspace = true }
 # Source identity and artifact digests.
@@ -41,10 +44,13 @@ thiserror = { workspace = true }
 tempfile = { workspace = true }
 
 [features]
-model-inference-proof = ["candle-audio-yue2/model-inference-proof", "candle-audio/model-inference-proof"]
+model-inference-proof = ["candle-audio-yue2/model-inference-proof", "candle-audio/model-inference-proof", "candle-llm/model-inference-proof"]
 default = []
-# Apple Metal / NVIDIA CUDA backends, forwarded to the audio commons. Not in `default`. Validated on
-# the CPU only. `provider::Transcriber::load` refuses a Metal device: the ConvNeXt GRN reduction runs
-# in float64, which candle's Metal backend cannot cast to, so on macOS transcription runs on the CPU.
-metal = ["candle-audio/metal", "candle-nn/metal", "candle-audio-yue2/metal"]
-cuda = ["candle-audio/cuda", "candle-nn/cuda", "candle-audio-yue2/cuda"]
+# Apple Metal / NVIDIA CUDA backends, forwarded to the audio commons and `candle-llm`. Not in
+# `default`. Both GPU backends run SheetSage2 + MERT-v2-FullSong as a droppable speed rung
+# (OPT-21 / SW-7448): CUDA executes all ops including the ConvNeXt GRN's float64 reduction
+# natively, while Metal bridges only that `[B, 1, C]` GRN L2 time-reduction through CPU float64
+# and executes every Conformer block and BART decoder layer on Metal. `Device::Cpu` remains the
+# minimum-memory / optimized-composition fallback.
+metal = ["candle-audio/metal", "candle-llm/metal", "candle-nn/metal", "candle-audio-yue2/metal"]
+cuda = ["candle-audio/cuda", "candle-llm/cuda", "candle-nn/cuda", "candle-audio-yue2/cuda"]

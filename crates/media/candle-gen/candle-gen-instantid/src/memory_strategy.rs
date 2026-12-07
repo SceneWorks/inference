@@ -9,15 +9,16 @@ use std::path::Path;
 #[cfg(test)]
 use candle_gen::gen_core::MemoryStrategySupport;
 use candle_gen::gen_core::{
-    self, AdapterResidencyMode, LoadSpec, MemoryAssetFacts, MemoryFormulaVariable, MemoryMode,
-    MemoryNumericTier, MemoryProviderContract, MemoryRunContext, MemorySafetyDecision, Precision,
-    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
-    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
-    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
-    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
+    self, AdapterResidencyMode, LoadShape, LoadSpec, MemoryAssetFacts, MemoryFormulaVariable,
+    MemoryMode, MemoryNumericTier, MemoryProviderContract, MemoryRunContext, MemorySafetyDecision,
+    OffloadPolicy, Precision, ResidentRequestMemory, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    TransformerComponent, WeightsSource,
 };
 
 use crate::model::InstantIdPaths;
@@ -122,10 +123,34 @@ pub fn asset_facts(paths: &InstantIdPaths) -> gen_core::Result<MemoryAssetFacts>
 /// The executable contract for a real InstantID composition: identical to [`provider_contract`]
 /// except that its declared [`MemoryFormulaVariable::AssetBytes`] / [`MemoryFormulaVariable::OverlayBytes`]
 /// inputs are the exact on-disk component inventory rather than zero placeholders.
+pub const DECODE_TILE_EDGES: &[u32] = &[768, 640, 512];
+pub const DECODE_TILE_EDGE: u32 = 768;
+pub const DECODE_OVERLAP: u32 = 128;
+pub const ATTENTION_CHUNK_SIZE: u32 = 67_108_864;
+pub const TRANSFORMER_WINDOW_SIZE: u32 = 1;
+const INSTANTID_TRANSFORMER_WINDOW_SIZES: &[u32] = &[TRANSFORMER_WINDOW_SIZE];
+const INSTANTID_TRANSFORMER_WINDOW_COMPONENTS: &[TransformerComponent] =
+    &[TransformerComponent::Dit];
+
 pub fn provider_contract_for_paths(
     paths: &InstantIdPaths,
 ) -> gen_core::Result<MemoryProviderContract> {
-    let spec = LoadSpec::new(WeightsSource::Dir(paths.sdxl_base.clone()));
+    provider_contract_for_paths_with_load_shape(
+        paths,
+        OffloadPolicy::Resident,
+        LoadShape::EagerMaterialization,
+    )
+}
+
+pub fn provider_contract_for_paths_with_load_shape(
+    paths: &InstantIdPaths,
+    offload_policy: OffloadPolicy,
+    load_shape: LoadShape,
+) -> gen_core::Result<MemoryProviderContract> {
+    let mut spec = LoadSpec::new(WeightsSource::Dir(paths.sdxl_base.clone()));
+    spec.offload_policy = offload_policy;
+    spec.load_shape = load_shape;
+    spec.adapters = paths.adapters.clone();
     crate::registry::route_instantid().derive_memory_contract_with_overrides(
         &spec,
         RouteMemoryDerivationMode::Production,
@@ -214,27 +239,43 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
     RouteMemoryContractSpec {
         resident_only: false,
         surface_universe: RouteMemorySurfaceUniverse::Bf16Only,
-        backend: RouteMemoryBackendSpec::CandleCuda {
-            device_residency: true,
-            host_backed_weights: RouteCudaCapabilityMode::Always,
-            host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
-            window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
-        },
+        backend: RouteMemoryBackendSpec::CANDLE_STAGED,
         staged_residency: RouteStagedResidencyMode::Unconditional,
         synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
-        codec: RouteCodecMemorySpec::Missing,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: &[DECODE_OVERLAP],
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
         pid_decode: None,
-        attention: RouteAttentionMemorySpec::Missing,
-        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: &[ATTENTION_CHUNK_SIZE],
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: INSTANTID_TRANSFORMER_WINDOW_SIZES,
+            components: INSTANTID_TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::StagedSequential,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
         additional_prerequisites: &[],
         default_engagement_exclusions: &[],
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
         formula: RouteMemoryFormulaSpec {
             mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
             base_variables: INSTANTID_FORMULA_VARIABLES,
-            include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
-            include_decode_tile_when_implemented: false,
+            include_attention_chunk_when_implemented: true,
+            include_transformer_window_when_implemented: true,
+            include_decode_tile_when_implemented: true,
             include_overlay_when_resident_overlay_present: false,
             formula_phases_override: None,
             static_resident_components: &[],
@@ -327,24 +368,41 @@ pub(crate) mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn only_resident_and_staged_are_selectable() {
+    fn eager_resident_selects_s_d_a_and_deferred_sequential_adds_t() {
         let contract = provider_contract();
         for capability in contract.strategies {
             assert_eq!(
-                capability.support,
-                if matches!(
+                matches!(capability.support, MemoryStrategySupport::Implemented),
+                matches!(
                     capability.strategy,
-                    MemoryStrategy::Resident | MemoryStrategy::StagedResidency
-                ) {
-                    MemoryStrategySupport::Implemented
-                } else {
-                    MemoryStrategySupport::Missing
-                }
+                    MemoryStrategy::Resident
+                        | MemoryStrategy::StagedResidency
+                        | MemoryStrategy::BoundedDecode
+                        | MemoryStrategy::BoundedAttention
+                )
             );
         }
-        assert!(!contract.lifecycle.decode_tiling);
-        assert!(!contract.lifecycle.attention_chunking);
+        assert!(contract.lifecycle.decode_tiling);
+        assert!(contract.lifecycle.attention_chunking);
         assert!(!contract.lifecycle.transformer_window_materialization);
+        let deferred = LoadSpec::new(WeightsSource::Dir(PathBuf::new()))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        let deferred_contract = crate::registry::route_instantid()
+            .weights_free_memory_contract(&deferred)
+            .unwrap();
+        assert_eq!(
+            deferred_contract
+                .capability(MemoryStrategy::BoundedTransformerResidency)
+                .unwrap()
+                .support,
+            MemoryStrategySupport::Implemented
+        );
+        assert!(
+            deferred_contract
+                .lifecycle
+                .transformer_window_materialization
+        );
     }
 
     #[test]

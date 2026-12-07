@@ -11,7 +11,8 @@
 //! 1. **Propose** `K` drafts after the current token `cur` (the last committed token, not yet in
 //!    the cache). A greedy proposer keeps its drafts **on the device** — each draft step's argmax
 //!    tensor feeds the next draft step as ids — so proposing issues no device->host transfer.
-//! 2. **Verify** `[cur, d₁ … dₖ]` in one target step ([`LogitsScope::All`]); the cache now holds
+//! 2. **Verify** `[cur, d₁ … dₖ]` with all-position logits ([`LogitsScope::All`]), using
+//!    individual token forwards for targets that require the ordinary row geometry. The cache holds
 //!    `K + 1` provisional positions past the step start.
 //! 3. **Decide** on host from **one** transfer: the target's per-position argmax (computed on the
 //!    device) concatenated with the device drafts, `2K + 1` integers, for a plain greedy run; or
@@ -169,6 +170,23 @@ pub struct DraftSampler<'a, 'c> {
     rng: &'a mut SplitMix64,
     constraint: Option<&'a mut (dyn RewindableConstraintMask + 'c)>,
     device_greedy: bool,
+}
+
+impl<'a, 'c> DraftSampler<'a, 'c> {
+    /// Construct a draft sampler for continuous batched speculative decoding (`continuous.rs`).
+    pub(crate) fn new(
+        config: &'a GenerationConfig,
+        rng: &'a mut SplitMix64,
+        constraint: Option<&'a mut (dyn RewindableConstraintMask + 'c)>,
+        device_greedy: bool,
+    ) -> Self {
+        Self {
+            config,
+            rng,
+            constraint,
+            device_greedy,
+        }
+    }
 }
 
 impl DraftSampler<'_, '_> {
@@ -564,6 +582,20 @@ pub trait Proposer {
         _tokens: &[i32],
         _preceding_hidden: Option<&Tensor>,
         _position: i32,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether this proposer consumes Gemma 4 target shared donor KV tensors (`sliding_attention`
+    /// and `full_attention`) before each [`propose`](Self::propose).
+    fn wants_shared_kv(&self) -> bool {
+        false
+    }
+
+    /// Deliver target shared donor KV tensors right before [`propose`](Self::propose).
+    fn set_shared_kv(
+        &mut self,
+        _shared_kv: Option<crate::models::gemma4_assistant::Gemma4SharedKv>,
     ) -> Result<()> {
         Ok(())
     }
@@ -1352,6 +1384,9 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             let draft_started = std::time::Instant::now();
             let what = if use_lookup { "lookup" } else { "draft" };
             let _timed = event(what, k);
+            if !use_lookup && proposer.wants_shared_kv() {
+                proposer.set_shared_kv(model.shared_kv(cache)?)?;
+            }
             let tree = if active_tree_rows > 0 {
                 if use_lookup {
                     // Only build a branching lookup tree when tree workspace was provisioned and
@@ -1521,7 +1556,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                 break;
             }
 
-            // 2. Verify `[cur, drafts…]` in one target step.
+            // 2. Verify `[cur, drafts…]` with the target's ordinary arithmetic.
             let (on_host, on_device);
             let tokens = match &drafted {
                 Drafts::Host(d) => {
@@ -1535,7 +1570,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             };
             let ver_clock = clock.as_ref().map(|c| c.now());
             let timed = event("step", 1 + num_drafts);
-            let out = model.forward_step(
+            let verified = model.verify_tokens(
                 cache,
                 StepRequest {
                     tokens,
@@ -1545,20 +1580,22 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                     snapshot_at: None,
                     snapshot_points: Vec::new(),
                 },
-            )?;
+            );
             drop(timed);
             verify_ns = elapsed_ns(ver_clock);
-            stats.forwards += 1;
-            stats.verify_steps += 1;
-            if cancel.is_cancelled() {
-                // The old loop checked right after the verify forward too (E7): nothing of this step
-                // is committed; the cache goes back to the step start.
-                let rb_clock = clock.as_ref().map(|c| c.now());
-                cache.rollback_to(base)?;
+            if let Ok((_, forwards)) = &verified {
+                stats.forwards += forwards;
+                stats.verify_steps += 1;
+            }
+            let rb_clock = clock
+                .as_ref()
+                .filter(|_| cancel.is_cancelled())
+                .map(|c| c.now());
+            let Some((out, _)) = completed_target_step(verified, cache, base, cancel)? else {
                 record_phase_step(&mut stats.phase_timings, verify_ns, 0, elapsed_ns(rb_clock));
                 finish = FinishReason::Cancelled;
                 break;
-            }
+            };
 
             // 3. Decide, on host, from one transfer. A caller sampler only ever runs without drafts:
             //    its one row is the caller's draw.
@@ -1586,6 +1623,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                     &mut rng,
                     greedy,
                     plain_greedy,
+                    model.single_row_target(),
                     constraint.as_deref_mut(),
                 )?,
             };
@@ -1598,7 +1636,6 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             // still holds all `num_drafts + 1` verify positions, so `accepted < num_drafts` below
             // rolls it back to the kept prefix.
             stats.proposed -= num_drafts - draft_ids.len();
-            stats.accepted += accepted;
 
             // 4. Recover the cache to `[cur, accepted…]`: a direct rollback when the cache can, else
             //    back to the step start plus a replay of the kept prefix (a cache without per-token
@@ -1622,17 +1659,26 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                         let mut replay = Vec::with_capacity(keep_len);
                         replay.push(cur);
                         replay.extend_from_slice(&draft_ids[..accepted]);
-                        let replayed = model.forward_step(
+                        let replay = model.verify_tokens(
                             cache,
                             StepRequest::last(&replay).with_hidden(step_want_hidden),
-                        )?;
-                        stats.forwards += 1;
-                        stats.replays += 1;
+                        );
+                        if let Ok((_, forwards)) = &replay {
+                            stats.forwards += forwards;
+                            stats.replays += forwards;
+                        }
+                        let Some((replayed, _)) =
+                            completed_target_step(replay, cache, base, cancel)?
+                        else {
+                            finish = FinishReason::Cancelled;
+                            break;
+                        };
                         replayed.hidden
                     }
                     Err(e) => return Err(e),
                 }
             };
+            stats.accepted += accepted;
             rollback_ns = elapsed_ns(rb_clock);
             (draft_ids, committed, accepted, kept_hidden, num_drafts)
         };
@@ -1809,6 +1855,26 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
     ))
 }
 
+/// Cancellation during verify or replay ends the stream at the preceding committed step.
+fn completed_target_step<T>(
+    result: Result<T>,
+    cache: &mut impl DecodeCache,
+    base: i32,
+    cancel: &CancelFlag,
+) -> Result<Option<T>> {
+    let cancelled = cancel.is_cancelled();
+    match result {
+        Ok(value) if !cancelled => return Ok(Some(value)),
+        Ok(_) => {}
+        Err(Error::Canceled) if cancelled => {}
+        Err(error) => return Err(error),
+    }
+    if cache.len() != base {
+        cache.rollback_to(base)?;
+    }
+    Ok(None)
+}
+
 fn clock_elapsed_ns(clock: Option<&dyn DecodeClock>, started: Option<std::time::Duration>) -> u64 {
     started.zip(clock).map_or(0, |(s, c)| {
         u64::try_from(c.now().saturating_sub(s).as_nanos()).unwrap_or(u64::MAX)
@@ -1955,6 +2021,7 @@ fn decide(
     rng: &mut SplitMix64,
     greedy: bool,
     plain_greedy: bool,
+    single_row_target: bool,
     mut constraint: Option<&mut (dyn RewindableConstraintMask + '_)>,
 ) -> Result<(Vec<i32>, Vec<i32>, usize)> {
     let n = logits.dim(1)?; // 1 + K verify positions
@@ -1970,7 +2037,11 @@ fn decide(
     }
     if plain_greedy && constraint.is_none() {
         // The greedy fast path: argmax on device, one transfer of `[argmax (K+1) ‖ drafts (K)]`.
-        let argmax = argmax_rows_tensor(logits)?; // [K + 1] u32
+        let argmax = if single_row_target {
+            crate::primitives::sampler::ordinary_target_argmaxes(logits)?
+        } else {
+            argmax_rows_tensor(logits)?
+        }; // [K + 1] u32
         let (target_argmax, draft_ids): (Vec<i32>, Vec<i32>) = match drafts {
             Drafts::Device(d) => {
                 let both = Tensor::cat(&[&argmax, &d.flatten_all()?], 0)?;
@@ -3012,6 +3083,7 @@ pub(crate) mod tests {
                 &mut SplitMix64::new(3),
                 false,
                 false,
+                false,
                 None,
             )
             .unwrap();
@@ -3983,6 +4055,7 @@ pub(crate) mod tests {
                     &mut rng,
                     false,
                     false,
+                    false,
                     None,
                 )
                 .unwrap();
@@ -4177,14 +4250,19 @@ pub(crate) mod tests {
 
     /// A target whose `forward_step` fires a cancel as its `at`-th forward returns — a cancel
     /// that lands while a step's forward is in flight.
-    struct CancelInForward<'a> {
-        inner: &'a Qwen35Model,
+    struct CancelInForward<'a, M> {
+        inner: &'a M,
+        split: bool,
+        return_cancel_error: bool,
         flag: CancelFlag,
         at: u64,
         forwards: Cell<u64>,
     }
-    impl StepModel for CancelInForward<'_> {
-        type Cache = <Qwen35Model as StepModel>::Cache;
+    impl<M: StepModel> StepModel for CancelInForward<'_, M> {
+        type Cache = M::Cache;
+        fn single_row_target(&self) -> bool {
+            self.split
+        }
         fn new_cache(&self) -> Self::Cache {
             StepModel::new_cache(self.inner)
         }
@@ -4206,8 +4284,73 @@ pub(crate) mod tests {
             self.forwards.set(self.forwards.get() + 1);
             if self.forwards.get() == self.at {
                 self.flag.cancel();
+                if self.return_cancel_error {
+                    return Err(Error::Canceled);
+                }
             }
             Ok(out)
+        }
+    }
+
+    #[test]
+    fn a_cancelled_target_step_keeps_the_previously_emitted_tokens_and_cache() {
+        // Two wrong drafts: the first completed verify emits one correction. Cancel on
+        // the next verify's first split row, or on the replay of that second verify.
+        let at = 4;
+        for (split, return_cancel_error) in [(true, false), (false, false), (false, true)] {
+            let ramp = Ramp {
+                vocab: 8,
+                forwards: Cell::new(0),
+                step_start_only: !split,
+            };
+            let prompt = [0, 1];
+            let mut cache = ramp.new_cache();
+            let prefill = ramp
+                .forward_step(&mut cache, StepRequest::last(&prompt))
+                .unwrap();
+            let flag = CancelFlag::new();
+            let wrapped = CancelInForward {
+                inner: &ramp,
+                split,
+                return_cancel_error,
+                flag: flag.clone(),
+                at,
+                forwards: Cell::new(0),
+            };
+            let mut events = Vec::new();
+            let run = generate_speculative(
+                &wrapped,
+                &mut Wrong(vec![7, 7]),
+                SpeculativePrompt::Prefilled {
+                    cache: &mut cache,
+                    logits: prefill.logits,
+                    hidden: None,
+                    history: &prompt,
+                    position_delta: 0,
+                    warm_proposer: false,
+                },
+                &greedy(12),
+                2,
+                &flag,
+                &mut |e| events.push(e),
+                None,
+            )
+            .unwrap();
+            assert_eq!(wrapped.forwards.get(), at);
+            assert_eq!(cache.len(), 3);
+            assert_eq!(run.output.tokens, [2, 3]);
+            assert_eq!(run.output.finish_reason, FinishReason::Cancelled);
+            assert_eq!(
+                events,
+                [
+                    StreamEvent::Token { id: 2, step: 0 },
+                    StreamEvent::Token { id: 3, step: 1 },
+                    StreamEvent::Done {
+                        reason: FinishReason::Cancelled,
+                        generated: 2
+                    },
+                ]
+            );
         }
     }
 
@@ -4232,6 +4375,8 @@ pub(crate) mod tests {
             let flag = CancelFlag::new();
             let wrapped = CancelInForward {
                 inner: &model,
+                split: false,
+                return_cancel_error: false,
                 flag: flag.clone(),
                 at,
                 forwards: Cell::new(0),

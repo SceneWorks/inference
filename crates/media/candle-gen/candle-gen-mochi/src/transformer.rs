@@ -22,16 +22,33 @@
 //! transient per-weight view), so f32 activations flow through bf16-stored projections; when the weight
 //! is already f32 (the CPU synthetic path) it is a no-op.
 
+use candle_gen::block_stack::{
+    AtomicBlockStackDiagnostics, BlockGroupKind, BlockGroupLayout, BlockStackConfig,
+    BlockStackDiagnostics, BlockStackLayout, CandleBlockStack, NoopBlockHooks,
+};
 use candle_gen::candle_core::{DType, Device, Tensor, D};
 use candle_gen::candle_nn::VarBuilder;
 use candle_gen::gen_core::safetensors_shards::{
     resolve_directory_safetensors_shards, resolve_indexed_safetensors_shards, snapshot_shard_roots,
 };
+use candle_gen::gen_core::CancelFlag;
 use candle_gen::quant::QLinear;
 use candle_gen::{CandleError, Result};
 
 use crate::nn::{linear_b, rms_weighted, silu, timestep_sincos};
 use crate::rope::MochiRope;
+
+static BLOCK_STACK_DIAGNOSTICS: AtomicBlockStackDiagnostics = AtomicBlockStackDiagnostics::new();
+
+/// Reset the process-wide block-stack diagnostics for Mochi AsymmDiT (`SW-7441`).
+pub fn reset_block_stack_diagnostics() {
+    BLOCK_STACK_DIAGNOSTICS.reset();
+}
+
+/// Snapshot unified [`BlockStackDiagnostics`] since the last reset (`SW-7441`).
+pub fn block_stack_diagnostics() -> BlockStackDiagnostics {
+    BLOCK_STACK_DIAGNOSTICS.snapshot()
+}
 
 /// AsymmDiT geometry (`transformer/config.json`). `inner_dim = num_heads · head_dim = 3072`.
 #[derive(Debug, Clone, Copy)]
@@ -197,6 +214,7 @@ pub struct MochiAttention {
     to_add_out: Option<QLinear>,
     num_heads: usize,
     head_dim: usize,
+    attn_budget: usize,
 }
 
 impl MochiAttention {
@@ -232,7 +250,12 @@ impl MochiAttention {
             to_add_out,
             num_heads: cfg.num_heads,
             head_dim: cfg.head_dim,
+            attn_budget: candle_gen::ATTN_SCORES_BUDGET,
         })
+    }
+
+    pub fn set_attention_budget(&mut self, budget: usize) {
+        self.attn_budget = budget.max(1);
     }
 
     /// Split `[B, S, inner]` → `[B, S, heads, head_dim]`.
@@ -283,7 +306,14 @@ impl MochiAttention {
         let full_v = Tensor::cat(&[&t(&v)?, &t(&ev)?], 2)?.contiguous()?;
 
         let scale = 1.0f64 / (self.head_dim as f64).sqrt();
-        let out = crate::nn::sdpa(&full_q, &full_k, &full_v, scale, Some(joint_mask))?;
+        let out = crate::nn::sdpa_with_budget(
+            &full_q,
+            &full_k,
+            &full_v,
+            scale,
+            Some(joint_mask),
+            self.attn_budget,
+        )?;
 
         // → [B, Sv+St, inner]; split back to visual / text.
         let (b, _, _, _) = out.dims4()?;
@@ -377,6 +407,10 @@ impl MochiTransformerBlock {
             ff_context,
             eps: cfg.eps,
         })
+    }
+
+    pub fn set_attention_budget(&mut self, budget: usize) {
+        self.attn.set_attention_budget(budget);
     }
 
     /// Forward the block. `hidden [B, Sv, inner]`, `enc [B, St, pooled]`, `temb [B, inner]`,
@@ -570,6 +604,20 @@ impl TimeEmbed {
 
 // ---------------------------------------------------------------------- full model
 
+enum MochiBlocks {
+    Resident(Vec<MochiTransformerBlock>),
+    Streamed {
+        vb: VarBuilder<'static>,
+        window_size: Option<usize>,
+    },
+}
+
+impl MochiBlocks {
+    fn is_streamed(&self) -> bool {
+        matches!(self, Self::Streamed { .. })
+    }
+}
+
 /// The full Mochi 1 AsymmDiT — `MochiTransformer3DModel`. One `forward` = one CFG-branch velocity
 /// prediction (call with the `[neg, pos]` batch for a full CFG step; combine downstream via
 /// [`crate::scheduler::cfg_combine`]).
@@ -578,7 +626,8 @@ pub struct MochiTransformer3DModel {
     patch_b: Tensor,
     pos_frequencies: Tensor, // [3, heads, head_dim/2]
     time_embed: TimeEmbed,
-    blocks: Vec<MochiTransformerBlock>,
+    blocks: MochiBlocks,
+    attn_budget: usize,
     norm_out_w: Tensor, // [2·inner, inner]
     norm_out_b: Tensor,
     proj_out_w: Tensor, // [patch²·out_ch, inner]
@@ -600,7 +649,8 @@ impl MochiTransformer3DModel {
             patch_b: vb.get_unchecked("patch_embed.proj.bias")?,
             pos_frequencies: vb.get_unchecked("pos_frequencies")?,
             time_embed: TimeEmbed::load(&vb.pp("time_embed"), cfg)?,
-            blocks,
+            blocks: MochiBlocks::Resident(blocks),
+            attn_budget: candle_gen::ATTN_SCORES_BUDGET,
             norm_out_w: vb.get_unchecked("norm_out.linear.weight")?,
             norm_out_b: vb.get_unchecked("norm_out.linear.bias")?,
             proj_out_w: vb.get_unchecked("proj_out.weight")?,
@@ -608,6 +658,98 @@ impl MochiTransformer3DModel {
             cfg: *cfg,
             device: device.clone(),
         })
+    }
+
+    /// Build a block-streamed `MochiTransformer3DModel` whose `transformer_blocks.{i}` are loaded
+    /// per window through [`CandleBlockStack`] (`SW-7441` rung 4).
+    pub fn new_block_streamed(
+        vb: VarBuilder<'static>,
+        cfg: &MochiDitConfig,
+        device: &Device,
+    ) -> Result<Self> {
+        Ok(Self {
+            patch_w: vb.get_unchecked("patch_embed.proj.weight")?,
+            patch_b: vb.get_unchecked("patch_embed.proj.bias")?,
+            pos_frequencies: vb.get_unchecked("pos_frequencies")?,
+            time_embed: TimeEmbed::load(&vb.pp("time_embed"), cfg)?,
+            blocks: MochiBlocks::Streamed {
+                vb: vb.clone(),
+                window_size: None,
+            },
+            attn_budget: candle_gen::ATTN_SCORES_BUDGET,
+            norm_out_w: vb.get_unchecked("norm_out.linear.weight")?,
+            norm_out_b: vb.get_unchecked("norm_out.linear.bias")?,
+            proj_out_w: vb.get_unchecked("proj_out.weight")?,
+            proj_out_b: vb.get_unchecked("proj_out.bias")?,
+            cfg: *cfg,
+            device: device.clone(),
+        })
+    }
+
+    /// Whether transformer blocks stream per window instead of staying resident.
+    pub fn is_block_streamed(&self) -> bool {
+        self.blocks.is_streamed()
+    }
+
+    /// Current attention score-element budget (rung 3).
+    pub fn attention_budget(&self) -> usize {
+        self.attn_budget
+    }
+
+    /// Set the attention score-element budget across resident blocks and future streamed blocks.
+    pub fn set_attention_budget(&mut self, budget: usize) {
+        self.attn_budget = budget.max(1);
+        if let MochiBlocks::Resident(blocks) = &mut self.blocks {
+            for block in blocks {
+                block.set_attention_budget(self.attn_budget);
+            }
+        }
+    }
+
+    /// Set the bounded transformer-residency window size (rung 4).
+    pub fn set_transformer_window(&mut self, window: usize) -> Result<()> {
+        if window == 0 {
+            return Err(CandleError::Msg(
+                "mochi: transformer window size must be at least 1".into(),
+            ));
+        }
+        match &mut self.blocks {
+            MochiBlocks::Streamed { window_size, .. } => {
+                *window_size = Some(window);
+                Ok(())
+            }
+            MochiBlocks::Resident(_) => Err(CandleError::Unsupported(
+                "mochi: transformer_window requires a block-streamed MochiTransformer3DModel"
+                    .into(),
+            )),
+        }
+    }
+
+    /// Configured transformer block window size, if streamed.
+    pub fn transformer_window(&self) -> Option<usize> {
+        match &self.blocks {
+            MochiBlocks::Streamed { window_size, .. } => *window_size,
+            MochiBlocks::Resident(_) => None,
+        }
+    }
+
+    /// Declarative [`BlockStackLayout`] for Mochi AsymmDiT.
+    pub fn block_stack_layout_for(num_blocks: usize, streamable: bool) -> BlockStackLayout {
+        BlockStackLayout::single_group(
+            "mochi_1",
+            BlockGroupLayout::new(
+                "transformer_blocks",
+                "transformer_blocks.",
+                BlockGroupKind::DoubleStream,
+                num_blocks,
+            )
+            .with_streamable(streamable),
+        )
+    }
+
+    /// Declarative [`BlockStackLayout`] for this model instance.
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        Self::block_stack_layout_for(self.cfg.num_layers, self.is_block_streamed())
     }
 
     /// Forward. `hidden [B, in_ch, F, H, W]` (latent), `enc [B, L, text_embed]` (raw T5), `timestep
@@ -618,6 +760,18 @@ impl MochiTransformer3DModel {
         enc: &Tensor,
         timestep: &Tensor,
         enc_mask: &Tensor,
+    ) -> Result<Tensor> {
+        self.forward_cancellable(hidden, enc, timestep, enc_mask, &CancelFlag::new())
+    }
+
+    /// Cancellable forward driving both resident and streamed blocks through [`CandleBlockStack`].
+    pub fn forward_cancellable(
+        &self,
+        hidden: &Tensor,
+        enc: &Tensor,
+        timestep: &Tensor,
+        enc_mask: &Tensor,
+        cancel: &CancelFlag,
     ) -> Result<Tensor> {
         let (b, c, f, h, wd) = hidden.dims5()?;
         let p = self.cfg.patch_size;
@@ -632,7 +786,7 @@ impl MochiTransformer3DModel {
         let enc_mask = enc_mask.to_dtype(DType::F32)?;
 
         // Time / caption embedding (raw T5 → temb + 1536-dim text stream).
-        let (temb, mut enc_stream) = self.time_embed.forward(timestep, &enc, &enc_mask)?;
+        let (temb, enc_stream) = self.time_embed.forward(timestep, &enc, &enc_mask)?;
 
         // Patchify (channels-first, candle-native NCHW conv2d): [B,C,F,H,W] → [B·F, C, H, W] →
         // Conv2d(patch, stride p) → [B·F, inner, ph, pw] → [B, F·ph·pw, inner].
@@ -644,7 +798,7 @@ impl MochiTransformer3DModel {
         let pb_f32 = self.patch_b.to_dtype(DType::F32)?;
         let x = __model_proof_output!(x.conv2d(&pw_f32, 0, p, 1, 1))?; // [B·F, inner, ph, pw]
         let x = __model_proof_output!(x.broadcast_add(&pb_f32.reshape((1, inner, 1, 1))?))?;
-        let mut hs = x
+        let hs = x
             .reshape((b * f, inner, ph * pw))?
             .transpose(1, 2)?
             .contiguous()?
@@ -656,11 +810,62 @@ impl MochiTransformer3DModel {
         // upload happen once per transformer forward.
         let joint_mask = build_joint_mask(&enc_mask, hs.dim(1)?)?;
 
-        for block in &self.blocks {
-            let (h_new, e_new) = block.forward(&hs, &enc_stream, &temb, &rope, &joint_mask)?;
-            hs = h_new;
-            enc_stream = e_new;
-        }
+        let stack = CandleBlockStack::new(self.block_stack_layout())?;
+        let stack_config = BlockStackConfig::resident_default();
+        let (hs, _enc_stream) = match &self.blocks {
+            MochiBlocks::Resident(blocks) => {
+                let mut hooks =
+                    candle_gen::step_cache::StepCachePairFirstBlockHooks::new(NoopBlockHooks);
+                let (out, diag) = stack.run_resident(
+                    0,
+                    blocks,
+                    &stack_config,
+                    cancel,
+                    (hs, enc_stream),
+                    &mut hooks,
+                    |block, (h_in, e_in), _kv, _ctx| {
+                        block.forward(&h_in, &e_in, &temb, &rope, &joint_mask)
+                    },
+                )?;
+                BLOCK_STACK_DIAGNOSTICS.record(&diag);
+                out
+            }
+            MochiBlocks::Streamed { vb, window_size } => {
+                let window = window_size.unwrap_or(self.cfg.num_layers).max(1);
+                let streamed_cfg = stack_config
+                    .with_window(Some(window))
+                    .with_cancel_per_block(true);
+                let last_layer = self.cfg.num_layers.saturating_sub(1);
+                let cfg = self.cfg;
+                let attn_budget = self.attn_budget;
+                let mut hooks =
+                    candle_gen::step_cache::StepCachePairFirstBlockHooks::new(NoopBlockHooks);
+                let (out, diag) = candle_gen::block_stack::run_streamed(
+                    &stack,
+                    &self.device,
+                    0,
+                    &streamed_cfg,
+                    cancel,
+                    (hs, enc_stream),
+                    &mut hooks,
+                    || Ok(vb.pp("transformer_blocks")),
+                    |view, index| {
+                        let mut block = MochiTransformerBlock::load(
+                            &view.pp(index),
+                            &cfg,
+                            index == last_layer,
+                        )?;
+                        block.set_attention_budget(attn_budget);
+                        Ok(block)
+                    },
+                    |block, (h_in, e_in), _kv, _ctx| {
+                        block.forward(&h_in, &e_in, &temb, &rope, &joint_mask)
+                    },
+                )?;
+                BLOCK_STACK_DIAGNOSTICS.record(&diag);
+                out
+            }
+        };
 
         // AdaLayerNormContinuous (layer_norm, no affine) → proj_out.
         let emb = linear_b(&silu(&temb)?, &self.norm_out_w, &self.norm_out_b)?;
@@ -1222,6 +1427,62 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::context_pre_only_block_returns_enc_unchanged");
+    }
+
+    /// Tiny synthetic resident-vs-optimized parity proof (`SW-7441` AC2): compares resident
+    /// unbounded AsymmDiT against block-streamed (`CandleBlockStack`, window=1) + chunked
+    /// attention (`attn_budget = 16`) and verifies exact block-stack diagnostics and numerical
+    /// parity.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_s_d_a_t_parity() {
+        let dev = Device::Cpu;
+        let cfg = tiny_full_cfg();
+        let weights = tiny_full_weights(&cfg, &dev);
+
+        let vb_res = VarBuilder::from_tensors(weights.clone(), DType::F32, &dev);
+        let resident = MochiTransformer3DModel::new(vb_res, &cfg, &dev).unwrap();
+        assert!(!resident.is_block_streamed());
+
+        let vb_opt = VarBuilder::from_tensors(weights, DType::F32, &dev);
+        let mut optimized =
+            MochiTransformer3DModel::new_block_streamed(vb_opt, &cfg, &dev).unwrap();
+        assert!(optimized.is_block_streamed());
+        optimized.set_transformer_window(1).unwrap();
+        optimized.set_attention_budget(16);
+
+        let hidden = rnd(&[2, 4, 1, 4, 4], 300, &dev);
+        let enc = rnd(&[2, 3, 16], 301, &dev);
+        let timestep = Tensor::from_vec(vec![0.0f32, 25.0], 2, &dev).unwrap();
+        let enc_mask =
+            Tensor::from_vec(vec![1.0f32, 1.0, 0.0, 1.0, 0.0, 0.0], (2, 3), &dev).unwrap();
+
+        let out_res = resident
+            .forward(&hidden, &enc, &timestep, &enc_mask)
+            .unwrap();
+        reset_block_stack_diagnostics();
+        let out_opt = optimized
+            .forward(&hidden, &enc, &timestep, &enc_mask)
+            .unwrap();
+        let diag = block_stack_diagnostics();
+        assert_eq!(diag.windows_opened, cfg.num_layers as u64);
+        assert_eq!(diag.blocks_materialized, cfg.num_layers as u64);
+
+        let max_diff = (&out_res - &out_opt)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            max_diff < 1e-5,
+            "resident vs S+D+A+T optimized Mochi DiT max_diff={max_diff:.3e}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::resident_vs_optimized_s_d_a_t_parity");
     }
 }
 

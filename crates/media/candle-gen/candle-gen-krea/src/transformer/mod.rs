@@ -211,6 +211,10 @@ pub struct Krea2Transformer {
     /// ([`candle_gen::fused_attention::with_int8_attention_config`]) with that `P·V` mode instead
     /// of FlashAttention. `None` (the default) is off; see [`Self::set_int8_attention`].
     int8_attention: Option<PvPrecision>,
+    /// Target device for 1-block-window training block swap (`SW-7433`). When `Some(dev)`, the
+    /// frozen base weights of [`Self::blocks`] are resident on CPU host memory while trainable
+    /// adapter `Var`s stay resident on `dev`.
+    block_swap_device: Option<Device>,
 }
 
 thread_local! {
@@ -534,6 +538,7 @@ impl Krea2Transformer {
             phase_adapters: PhaseAdapterBindings::default(),
             rope_cache: RopeCache::new(ROPE_CACHE_CAP),
             int8_attention: None,
+            block_swap_device: None,
         })
     }
 
@@ -667,6 +672,7 @@ impl Krea2Transformer {
             phase_adapters: PhaseAdapterBindings::default(),
             rope_cache: RopeCache::new(ROPE_CACHE_CAP),
             int8_attention: None,
+            block_swap_device: None,
         })
     }
 
@@ -1157,6 +1163,121 @@ impl Krea2Transformer {
             .collect())
     }
 
+    /// 1-block-window streamed variant of [`Self::main_layer_segments`] (`SW-7433`): each segment
+    /// stages only its own frozen base block onto the training device for the forward/recompute
+    /// call and immediately drops it afterwards, keeping peak device block residency at 1 block.
+    pub(crate) fn main_layer_segments_windowed<'a>(
+        &'a self,
+        ctx: &'a MainCtx,
+        window: &'a candle_gen::train::block_swap::HostBlockWindow<'a, SingleStreamBlock>,
+    ) -> candle_gen::Result<Vec<Segment<'a>>> {
+        let count = self.blocks()?.len();
+        Ok((0..count)
+            .map(|i| -> Segment<'a> {
+                Box::new(move |st: &[Tensor]| {
+                    let blk = window
+                        .stage_block(i)
+                        .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                    Ok(vec![blk.forward(&st[0], &ctx.tvec, &ctx.rcos, &ctx.rsin)?])
+                })
+            })
+            .collect())
+    }
+
+    /// Resident frozen trunk bytes outside [`Self::blocks`] (`SW-7433`).
+    pub(crate) fn trunk_weight_bytes(&self) -> u64 {
+        self.img_in.base_weight_bytes()
+            + self.time_embed_l1.base_weight_bytes()
+            + self.time_embed_l2.base_weight_bytes()
+            + self.time_mod_proj.base_weight_bytes()
+            + self.txt_in_norm.weight_bytes()
+            + self.txt_in_l1.base_weight_bytes()
+            + self.txt_in_l2.base_weight_bytes()
+            + self.text_fusion.base_weight_bytes()
+            + self.final_norm.weight_bytes()
+            + self.final_linear.base_weight_bytes()
+            + candle_gen::train::block_swap::tensor_bytes(&self.final_sstable)
+    }
+
+    /// Plan training block residency (`Resident` vs `Streamed1Block`) for this Krea DiT (`SW-7433`).
+    pub(crate) fn plan_block_residency(
+        &self,
+        cfg: &candle_gen::gen_core::TrainingConfig,
+        extra_trunk_bytes: u64,
+        budget_bytes: Option<u64>,
+    ) -> candle_gen::Result<gen_core_train::block_residency::TrainerBlockResidencyPlan> {
+        let blocks = self.blocks()?;
+        candle_gen::train::block_swap::plan_swappable_blocks(
+            blocks,
+            cfg,
+            self.trunk_weight_bytes().saturating_add(extra_trunk_bytes),
+            0,
+            budget_bytes,
+        )
+    }
+
+    /// Offload frozen single-stream block base weights to host CPU while keeping installed
+    /// trainable adapter `Var`s resident on `device` (`SW-7433`).
+    pub(crate) fn offload_blocks_for_training(
+        &mut self,
+        device: &Device,
+    ) -> candle_gen::Result<usize> {
+        let blocks = match &mut self.blocks {
+            TransformerBlocks::Resident(blocks) => blocks,
+            TransformerBlocks::Streamed(_) => {
+                return Err(candle_gen::CandleError::Msg(
+                    "Krea streamed blocks cannot be offloaded for training".into(),
+                ));
+            }
+        };
+        let count = blocks.len();
+        let _bytes = candle_gen::train::block_swap::offload_blocks_to_host(blocks)?;
+        self.block_swap_device = Some(device.clone());
+        Ok(count)
+    }
+
+    /// Whether [`Self::blocks`] are host-offloaded for 1-block-window streaming (`SW-7433`).
+    pub(crate) fn is_block_swapped(&self) -> bool {
+        self.block_swap_device.is_some()
+    }
+
+    /// Build a 1-block-window host stager targeting `device` (`SW-7433`).
+    pub(crate) fn host_block_window<'a>(
+        &'a self,
+        device: &Device,
+    ) -> candle_gen::Result<candle_gen::train::block_swap::HostBlockWindow<'a, SingleStreamBlock>>
+    {
+        let blocks = self.blocks()?;
+        let target = self.block_swap_device.as_ref().unwrap_or(device);
+        let residency = if self.block_swap_device.is_some() {
+            gen_core_train::block_residency::ResolvedBlockResidency::Streamed1Block
+        } else {
+            gen_core_train::block_residency::ResolvedBlockResidency::Resident
+        };
+        Ok(candle_gen::train::block_swap::HostBlockWindow::new(
+            blocks,
+            target.clone(),
+            residency,
+        ))
+    }
+
+    /// Forward pass staging 1 frozen block at a time (for previews while host-offloaded, `SW-7433`).
+    pub(crate) fn forward_windowed(
+        &self,
+        latent: &Tensor,
+        timestep: &Tensor,
+        context: &Tensor,
+    ) -> candle_gen::Result<Tensor> {
+        let (mut combined, ctx) = self.forward_pre_main(latent, timestep, context)?;
+        let window = self.host_block_window(latent.device())?;
+        let count = self.blocks()?.len();
+        for i in 0..count {
+            let blk = window.stage_block(i)?;
+            combined = blk.forward(&combined, &ctx.tvec, &ctx.rcos, &ctx.rsin)?;
+        }
+        Ok(self.velocity_out(&combined, &ctx)?)
+    }
+
     /// The continuous-AdaLN output head: `LastLayer` (SimpleModulation on `t`) over the joint
     /// sequence, then slice the image tokens and unpatchify back to a velocity `[b, 16, H, W]`.
     pub fn velocity_out(&self, combined: &Tensor, ctx: &MainCtx) -> Result<Tensor> {
@@ -1214,6 +1335,85 @@ impl Krea2Transformer {
 
     /// The resident single-stream stack, exposed for control-branch injection and checkpointed
     /// training. Refuses streamed trunks with a typed error.
+    /// Execute the main single-stream block stack through [`CandleBlockStack`] (supporting both
+    /// resident and windowed-streamed `Krea2Transformer` instances) with a per-block pre-hook for
+    /// control-branch residual injection (`SW-7439` / OPT-12).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_main_blocks_with_hook<F>(
+        &self,
+        combined: Tensor,
+        tvec: &Tensor,
+        rcos: &Tensor,
+        rsin: &Tensor,
+        transformer_window: usize,
+        cancel: &candle_gen::gen_core::CancelFlag,
+        mut pre_block: F,
+    ) -> candle_gen::Result<Tensor>
+    where
+        F: FnMut(usize, Tensor) -> candle_gen::Result<Tensor>,
+    {
+        let stack = CandleBlockStack::new(self.block_stack_layout())?;
+        let stack_config = BlockStackConfig::resident_default();
+        let (out, _diag) = match &self.blocks {
+            TransformerBlocks::Resident(blocks) => stack.run_resident(
+                0,
+                blocks,
+                &stack_config,
+                cancel,
+                combined,
+                &mut NoopBlockHooks,
+                |blk, state, _kv, ctx| {
+                    let state = pre_block(ctx.local_index, state)?;
+                    blk.forward(&state, tvec, rcos, rsin)
+                        .map_err(candle_gen::CandleError::from)
+                },
+            )?,
+            TransformerBlocks::Streamed(weights) => {
+                let cfg = &self.cfg;
+                let dit_plan = DitPlan::baseline().with_num_layers(cfg.num_layers);
+                let streamed_cfg = stack_config
+                    .with_window(Some(transformer_window))
+                    .with_cancel_per_block(true);
+                candle_gen::block_stack::run_streamed_windows(
+                    &stack,
+                    &self.device,
+                    0,
+                    &streamed_cfg,
+                    cancel,
+                    combined,
+                    &mut NoopBlockHooks,
+                    || {
+                        weights.ensure_source_unchanged()?;
+                        Ok(std::sync::Arc::clone(weights))
+                    },
+                    |view, range| {
+                        let blocks = view.read_source_unchanged(|| {
+                            let blocks = materialize_window(view, cfg, &dit_plan, range)?;
+                            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                                &candle_gen::exec_policy::CandleExecPolicy::new(
+                                    view.device().clone(),
+                                ),
+                            )
+                            .map_err(|err| match err {
+                                candle_gen::CandleError::Candle(ce) => ce,
+                                other => candle_gen::candle_core::Error::Msg(other.to_string()),
+                            })?;
+                            Ok(blocks)
+                        })?;
+                        Ok(blocks)
+                    },
+                    |block, state, _kv, ctx| {
+                        let state = pre_block(ctx.local_index, state)?;
+                        block
+                            .forward(&state, tvec, rcos, rsin)
+                            .map_err(candle_gen::CandleError::from)
+                    },
+                )?
+            }
+        };
+        Ok(out)
+    }
+
     pub(crate) fn blocks(&self) -> candle_gen::Result<&[SingleStreamBlock]> {
         match &self.blocks {
             TransformerBlocks::Resident(blocks) => Ok(blocks),
@@ -2128,6 +2328,43 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::streamed_trunk_is_bit_identical_to_the_resident_trunk_at_every_window");
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_krea_raw_and_control_streamed_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (resident, streamed, latent, timestep, context) = streamed_pair(&tmp);
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+
+        let want = resident
+            .forward_with_memory(
+                &latent,
+                &timestep,
+                &context,
+                candle_gen::ATTN_SCORES_BUDGET,
+                DEFAULT_TRANSFORMER_WINDOW,
+                &cancel,
+            )
+            .unwrap();
+        let got = streamed
+            .forward_with_memory(&latent, &timestep, &context, 32, 1, &cancel)
+            .unwrap();
+        let max_diff = (&got - &want)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_vec0::<f32>()
+            .unwrap();
+        assert!(
+            max_diff < 1e-5,
+            "krea resident vs streamed+chunked max_diff={max_diff}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::resident_vs_optimized_krea_raw_and_control_streamed_parity");
     }
 
     /// The parity assertion above is only worth its green if it can go red. A window that silently

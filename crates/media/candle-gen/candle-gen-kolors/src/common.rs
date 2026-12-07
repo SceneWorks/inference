@@ -89,6 +89,16 @@ pub(crate) fn decode(
     pid: Option<&PidDecoder>,
     latents: &Tensor,
 ) -> Result<Image> {
+    decode_with_tiling(vae, pid, latents, None, None)
+}
+
+pub(crate) fn decode_with_tiling(
+    vae: &SdxlVaeDecoder,
+    pid: Option<&PidDecoder>,
+    latents: &Tensor,
+    decode_tiling: Option<&TilingConfig>,
+    cancel: Option<&candle_gen::gen_core::CancelFlag>,
+) -> Result<Image> {
     let img = match pid {
         Some(pid) => {
             candle_gen::ensure_decoder_compatible(
@@ -98,8 +108,9 @@ pub(crate) fn decode(
             pid.decode(latents)?
         }
         None => {
-            let tiling = TilingConfig::spatial_only(1024, 0);
-            <SdxlVaeDecoder as LatentCodec>::decode_tiled(vae, latents, &tiling, None)?
+            let default_tiling = TilingConfig::spatial_only(1024, 0);
+            let tiling = decode_tiling.unwrap_or(&default_tiling);
+            <SdxlVaeDecoder as LatentCodec>::decode_tiled(vae, latents, tiling, cancel)?
         }
     };
     to_image(&img)

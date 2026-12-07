@@ -93,10 +93,68 @@ pub fn validate_active_request(
 }
 
 pub fn staged(request: &GenerationRequest) -> bool {
-    request.memory.is_some_and(|memory| memory.stage_residency)
+    request.memory.is_some_and(|memory| {
+        memory.stage_residency || memory.chunk_attention || memory.stream_transformer_blocks
+    })
+}
+
+pub fn selected_attention_budget(request: &GenerationRequest) -> gen_core::Result<Option<usize>> {
+    let Some(memory) = request.memory else {
+        return Ok(None);
+    };
+    if !memory.chunk_attention {
+        if memory.attention_chunk_size.is_some() {
+            return Err(gen_core::Error::Unsupported(
+                "Wan attention chunk size requires BoundedAttention".to_owned(),
+            ));
+        }
+        return Ok(None);
+    }
+    let size = memory
+        .attention_chunk_size
+        .unwrap_or(gen_core_memory_wan::ATTENTION_CHUNK_SIZES[0]);
+    if size == 0 {
+        return Err(gen_core::Error::Unsupported(
+            "Wan attention chunk size must be > 0".to_owned(),
+        ));
+    }
+    Ok(Some(size as usize))
+}
+
+pub fn selected_transformer_window(request: &GenerationRequest) -> gen_core::Result<Option<usize>> {
+    let Some(memory) = request.memory else {
+        return Ok(None);
+    };
+    if !memory.stream_transformer_blocks {
+        if memory.transformer_window_size.is_some() || memory.transformer_window_component.is_some()
+        {
+            return Err(gen_core::Error::Unsupported(
+                "Wan transformer window parameters require BoundedTransformerResidency".to_owned(),
+            ));
+        }
+        return Ok(None);
+    }
+    if let Some(component) = memory.transformer_window_component {
+        if !gen_core_memory_wan::TRANSFORMER_WINDOW_COMPONENTS.contains(&component) {
+            return Err(gen_core::Error::Unsupported(format!(
+                "Wan transformer window component {component:?} is not supported"
+            )));
+        }
+    }
+    let window = memory
+        .transformer_window_size
+        .unwrap_or(gen_core_memory_wan::TRANSFORMER_WINDOW_SIZES[0]);
+    if window == 0 {
+        return Err(gen_core::Error::Unsupported(
+            "Wan transformer window size must be > 0".to_owned(),
+        ));
+    }
+    Ok(Some(window as usize))
 }
 
 pub fn selected_decode_cap(request: &GenerationRequest) -> gen_core::Result<Option<u32>> {
+    let _ = selected_attention_budget(request)?;
+    let _ = selected_transformer_window(request)?;
     let Some(memory) = request.memory else {
         return Ok(None);
     };
@@ -107,16 +165,6 @@ pub fn selected_decode_cap(request: &GenerationRequest) -> gen_core::Result<Opti
             ));
         }
         return Ok(None);
-    }
-    if memory.chunk_attention
-        || memory.stream_transformer_blocks
-        || memory.attention_chunk_size.is_some()
-        || memory.transformer_window_size.is_some()
-        || memory.transformer_window_component.is_some()
-    {
-        return Err(gen_core::Error::Unsupported(
-            "Wan Attention/Transformer rungs are Missing".to_owned(),
-        ));
     }
     let selected = candle_gen::request_scope::explicit_decode_tiling_with_law(
         "wan_i2v",
@@ -304,39 +352,6 @@ fn a14b_route(provider_id: &str) -> gen_core::Result<gen_core_memory_wan::WanI2v
     Ok(route)
 }
 
-const A14B_SURFACE_SELECTORS: &[gen_core::MemoryContractSurfaceSelector] = &[
-    gen_core::MemoryContractSurfaceSelector {
-        tier: gen_core::MemoryContractSurfaceTier::Bf16,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: gen_core::LoadShape::EagerMaterialization,
-    },
-    gen_core::MemoryContractSurfaceSelector {
-        tier: gen_core::MemoryContractSurfaceTier::Bf16,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: gen_core::LoadShape::EagerMaterialization,
-    },
-    gen_core::MemoryContractSurfaceSelector {
-        tier: gen_core::MemoryContractSurfaceTier::Q4,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: gen_core::LoadShape::EagerMaterialization,
-    },
-    gen_core::MemoryContractSurfaceSelector {
-        tier: gen_core::MemoryContractSurfaceTier::Q4,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: gen_core::LoadShape::EagerMaterialization,
-    },
-    gen_core::MemoryContractSurfaceSelector {
-        tier: gen_core::MemoryContractSurfaceTier::Q8,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: gen_core::LoadShape::EagerMaterialization,
-    },
-    gen_core::MemoryContractSurfaceSelector {
-        tier: gen_core::MemoryContractSurfaceTier::Q8,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: gen_core::LoadShape::EagerMaterialization,
-    },
-];
-
 const A14B_FORMULA_VARIABLES: &[gen_core::MemoryFormulaVariable] = &[
     gen_core::MemoryFormulaVariable::AssetBytes,
     gen_core::MemoryFormulaVariable::OverlayBytes,
@@ -361,11 +376,11 @@ fn a14b_memory_contract_spec(
 ) -> gen_core::RouteMemoryContractSpec {
     gen_core::RouteMemoryContractSpec {
         resident_only: false,
-        surface_universe: gen_core::RouteMemorySurfaceUniverse::Custom(A14B_SURFACE_SELECTORS),
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::StandardCandle,
         backend: gen_core::RouteMemoryBackendSpec::CandleCuda {
             device_residency: true,
-            host_backed_weights: gen_core::RouteCudaCapabilityMode::Disabled,
-            host_to_device_block_materialization: gen_core::RouteCudaCapabilityMode::Disabled,
+            host_backed_weights: gen_core::RouteCudaCapabilityMode::WhenStreamable,
+            host_to_device_block_materialization: gen_core::RouteCudaCapabilityMode::WhenStreamable,
             window_conformance: gen_core::RouteCudaWindowMaterialization::DeviceFormatTransfer,
         },
         staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
@@ -380,15 +395,28 @@ fn a14b_memory_contract_spec(
             absent_when_component: None,
         },
         pid_decode: None,
-        attention: gen_core::RouteAttentionMemorySpec::Missing,
-        block_stack: gen_core::RouteBlockStackMemorySpec::Unsupported,
+        attention: gen_core::RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: gen_core_memory_wan::ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: gen_core_memory_wan::TRANSFORMER_WINDOW_SIZES,
+            components: gen_core_memory_wan::TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: true,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
         additional_prerequisites: &[],
         resident_request_memory: gen_core::ResidentRequestMemory::ExplicitResident,
         formula: gen_core::RouteMemoryFormulaSpec {
             mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
             base_variables: A14B_FORMULA_VARIABLES,
-            include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
+            include_attention_chunk_when_implemented: true,
+            include_transformer_window_when_implemented: true,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
             include_decode_tile_when_implemented: false,
@@ -562,6 +590,20 @@ fn a14b_valid_fixtures(
         context.selection.parameters.decode_overlap =
             gen_core_memory_wan::DECODE_OVERLAPS.first().copied();
     }
+    if contract.engages(strategy, MemoryStrategy::BoundedAttention) {
+        context.selection.parameters.attention_chunk_size =
+            gen_core_memory_wan::ATTENTION_CHUNK_SIZES.first().copied();
+    }
+    if contract.engages(strategy, MemoryStrategy::BoundedTransformerResidency) {
+        context.selection.parameters.transformer_window_size =
+            gen_core_memory_wan::TRANSFORMER_WINDOW_SIZES
+                .first()
+                .copied();
+        context.selection.parameters.transformer_window_component =
+            gen_core_memory_wan::TRANSFORMER_WINDOW_COMPONENTS
+                .first()
+                .copied();
+    }
     contract.validate_selection(&context.selection)?;
     let mut fixture = gen_core::MemoryBehaviorFixture::new(context);
     fixture.request.prompt = format!("weights-free Candle {provider_id} memory behavior");
@@ -669,7 +711,11 @@ a14b_registration!(i2v_14b, crate::config::MODEL_ID_I2V_14B);
 
 pub fn selected_strategy(request: &GenerationRequest) -> Option<MemoryStrategy> {
     request.memory.map(|memory| {
-        if memory.tile_vae_decode {
+        if memory.stream_transformer_blocks {
+            MemoryStrategy::BoundedTransformerResidency
+        } else if memory.chunk_attention {
+            MemoryStrategy::BoundedAttention
+        } else if memory.tile_vae_decode {
             MemoryStrategy::BoundedDecode
         } else if memory.stage_residency {
             MemoryStrategy::StagedResidency

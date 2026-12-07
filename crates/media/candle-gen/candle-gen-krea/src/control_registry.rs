@@ -216,6 +216,12 @@ impl Generator for ControlGenerator {
                     .and_then(|ext| ext.text_style_gain),
                 tile_vae_decode: request.memory.is_some_and(|memory| memory.tile_vae_decode),
                 stage_residency: request.memory.is_some_and(|memory| memory.stage_residency),
+                stream_transformer_blocks: request
+                    .memory
+                    .is_some_and(|memory| memory.stream_transformer_blocks),
+                transformer_window_size: request
+                    .memory
+                    .and_then(|memory| memory.transformer_window_size),
                 cancel: request.cancel.clone(),
                 preview: request.preview.clone(),
             };

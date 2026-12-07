@@ -41,7 +41,7 @@ fn transformer_component(blocks: usize) -> ComponentPlan {
         block_layout: BlockLayout::IndexedBlocks {
             prefix: "blocks.".into(),
             count: blocks,
-            streamable: false,
+            streamable: true,
         },
         expectations: WeightExpectation {
             required_keys: Vec::new(),

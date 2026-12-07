@@ -44,21 +44,21 @@ use candle_gen::gen_core::weightsmeta::{safetensors_path_tensor_headers, Safeten
 #[cfg(not(test))]
 use candle_gen::gen_core::MemoryBehaviorFixture;
 use candle_gen::gen_core::{
-    self, Error as CoreError, LoadShape, LoadSpec, MemoryArchitectureFacts, MemoryAssetFacts,
-    MemoryContractSurfaceSelector, MemoryContractSurfaceTier, MemoryFormulaVariable,
-    MemoryNumericTier, MemoryProviderContract, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, OffloadPolicy, Precision, Quant, ResidentRequestMemory, Result as CoreResult,
-    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
-    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule, RoutePhaseFactsSpec,
-    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease,
+    self, Error as CoreError, LoadSpec, MemoryArchitectureFacts, MemoryAssetFacts,
+    MemoryFormulaVariable, MemoryNumericTier, MemoryProviderContract, MemoryRunContext,
+    MemorySafetyDecision, MemoryStrategy, Precision, Quant, ResidentRequestMemory,
+    Result as CoreResult, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
+    RouteMemoryContractSpec, RouteMemoryDerivationMode, RouteMemoryFormulaSpec,
+    RouteMemoryLoadRules, RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RoutePhaseFactsSpec, RouteStagedResidencyMode, RouteSynchronizedPhaseRelease,
+    RouteWindowOverlayPolicy, RouteWindowSequentialOffload, TransformerComponent,
 };
 #[cfg(test)]
 use candle_gen::gen_core::{
-    MemoryBackendRealization, MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryFormulaKind,
-    MemoryMode, MemoryStrategySupport,
+    LoadShape, MemoryBackendRealization, MemoryBehaviorFixture, MemoryBehaviorRoute,
+    MemoryFormulaKind, MemoryMode, MemoryStrategySupport, OffloadPolicy,
 };
 use gen_core_flux3::artifacts::NativeDitStorage;
 use gen_core_flux3::quantization::DitFormat;
@@ -103,16 +103,17 @@ fn loaded_tier(spec: &LoadSpec) -> MemoryNumericTier {
     }
 }
 
-/// Refuse a deferred-materialization load shape: the loader has none and would otherwise accept
-/// the spec and silently load eagerly.
-pub(crate) fn refuse_deferred_load_shape(id: &str, spec: &LoadSpec) -> CoreResult<()> {
-    if spec.load_shape != LoadShape::EagerMaterialization {
-        return Err(CoreError::Unsupported(format!(
-            "{id}: LoadSpec::load_shape {:?} is not supported; the FLUX 3 loader has no \
-             deferred/block-window load path, use EagerMaterialization",
-            spec.load_shape
-        )));
-    }
+pub const DECODE_TILE_EDGES: &[u32] = &[768, 640, 512];
+pub const DECODE_TILE_EDGE: u32 = 768;
+pub const DECODE_OVERLAP: u32 = 128;
+pub const ATTENTION_CHUNK_SIZE: u32 = 67_108_864;
+pub const TRANSFORMER_WINDOW_SIZE: u32 = 1;
+const FLUX3_TRANSFORMER_WINDOW_SIZES: &[u32] = &[TRANSFORMER_WINDOW_SIZE];
+const FLUX3_TRANSFORMER_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
+
+/// Both `EagerMaterialization` and `DeferredMaterialization` are supported (the latter routes
+/// DiT blocks through `CandleBlockStack` on demand).
+pub(crate) fn refuse_deferred_load_shape(_id: &str, _spec: &LoadSpec) -> CoreResult<()> {
     Ok(())
 }
 
@@ -394,92 +395,11 @@ fn architecture_facts(
 const BASE_CALIBRATION_FINGERPRINT: &str = "flux3-klein-base-candle-cfg-source-v1";
 
 #[cfg(feature = "cuda")]
-const FLUX3_SURFACE_SELECTORS: &[MemoryContractSurfaceSelector] = &[
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Bf16,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Bf16,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q4,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q4,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q8,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q8,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Nvfp4,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Nvfp4,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Fp8Rowwise,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Fp8Rowwise,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-];
-
+const FLUX3_SURFACE_UNIVERSE: RouteMemorySurfaceUniverse =
+    RouteMemorySurfaceUniverse::CandlePublisher;
 #[cfg(not(feature = "cuda"))]
-const FLUX3_SURFACE_SELECTORS: &[MemoryContractSurfaceSelector] = &[
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Bf16,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Bf16,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q4,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q4,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q8,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q8,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-];
+const FLUX3_SURFACE_UNIVERSE: RouteMemorySurfaceUniverse =
+    RouteMemorySurfaceUniverse::StandardCandle;
 
 const FLUX3_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
     MemoryFormulaVariable::AssetBytes,
@@ -515,24 +435,45 @@ pub(crate) fn memory_contract_spec(provider_id: &str) -> RouteMemoryContractSpec
     };
     RouteMemoryContractSpec {
         resident_only: false,
-        surface_universe: RouteMemorySurfaceUniverse::Custom(FLUX3_SURFACE_SELECTORS),
-        backend: RouteMemoryBackendSpec::CANDLE_STREAMABLE,
+        surface_universe: FLUX3_SURFACE_UNIVERSE,
+        backend: RouteMemoryBackendSpec::CANDLE_STAGED,
         staged_residency: RouteStagedResidencyMode::Unconditional,
         synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
-        codec: RouteCodecMemorySpec::Missing,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: &[DECODE_OVERLAP],
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
+        },
         pid_decode: None,
-        attention: RouteAttentionMemorySpec::Missing,
-        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: &[ATTENTION_CHUNK_SIZE],
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: FLUX3_TRANSFORMER_WINDOW_SIZES,
+            components: FLUX3_TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::StagedSequential,
+            require_streamable_weight_plan: false,
+            overlay_policy: RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
         additional_prerequisites: &[],
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
         formula: RouteMemoryFormulaSpec {
             mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
             base_variables: FLUX3_FORMULA_VARIABLES,
-            include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
+            include_attention_chunk_when_implemented: true,
+            include_transformer_window_when_implemented: true,
             include_overlay_when_resident_overlay_present: true,
             static_resident_components: &[],
-            include_decode_tile_when_implemented: false,
+            include_decode_tile_when_implemented: true,
             formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
@@ -743,7 +684,7 @@ pub(crate) fn generation_contract(
         let fingerprint = tier_fingerprint(id, base_fp, storage.quant()?)?;
         Some(Some(gen_core::MemoryCalibrationIdentity::new(
             fingerprint,
-            LoadShape::EagerMaterialization,
+            spec.load_shape,
         )))
     };
 
@@ -971,10 +912,7 @@ pub(crate) fn prepare_execution_with_device(
         context.reference_resources.clone(),
     );
     let reference_plan_norm = reference_plan.clone();
-    let transformer_blocks = contract
-        .architecture_facts
-        .transformer_blocks
-        .unwrap_or_default() as usize;
+    let transformer_blocks = contract.architecture_facts.transformer_blocks.unwrap_or(20) as usize;
     candle_gen::request_scope::prepare_candle_execution(
         MemorySafetyDecision::Accept,
         id,
@@ -995,6 +933,98 @@ pub(crate) fn prepare_execution_with_device(
                 }))
         },
     )
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Flux3MemoryOptions {
+    pub(crate) decode_tiling: Option<candle_gen::gen_core::tiling::TilingConfig>,
+    pub(crate) attn_scores_budget: Option<usize>,
+    pub(crate) stream_window_size: Option<usize>,
+}
+
+pub(crate) fn resolve_request_memory_options(
+    id: &str,
+    req: &gen_core::GenerationRequest,
+    has_adapters: bool,
+) -> CoreResult<Flux3MemoryOptions> {
+    let Some(memory) = req.memory else {
+        return Ok(Flux3MemoryOptions::default());
+    };
+    let decode_tiling = if memory.tile_vae_decode {
+        let edge = memory.decode_tile_edge.unwrap_or(DECODE_TILE_EDGE);
+        let overlap = memory.decode_overlap.unwrap_or(DECODE_OVERLAP);
+        if !DECODE_TILE_EDGES.contains(&edge) || overlap != DECODE_OVERLAP {
+            return Err(CoreError::Unsupported(format!(
+                "{id}: decode tile geometry ({edge}, {overlap}) is outside published domain"
+            )));
+        }
+        Some(candle_gen::gen_core::tiling::TilingConfig::spatial_only(
+            edge as i32,
+            overlap as i32,
+        ))
+    } else if memory.decode_tile_edge.is_some() || memory.decode_overlap.is_some() {
+        return Err(CoreError::Unsupported(format!(
+            "{id}: decode tile parameters require tile_vae_decode=true"
+        )));
+    } else {
+        None
+    };
+    let attn_scores_budget = if memory.chunk_attention {
+        let chunk = memory.attention_chunk_size.unwrap_or(ATTENTION_CHUNK_SIZE);
+        if chunk != ATTENTION_CHUNK_SIZE {
+            return Err(CoreError::Unsupported(format!(
+                "{id}: unsupported attention_chunk_size={chunk}; expected {ATTENTION_CHUNK_SIZE}"
+            )));
+        }
+        Some(chunk as usize)
+    } else if memory.attention_chunk_size.is_some() {
+        return Err(CoreError::Unsupported(format!(
+            "{id}: attention_chunk_size requires chunk_attention=true"
+        )));
+    } else {
+        None
+    };
+    let stream_window_size = if memory.stream_transformer_blocks {
+        if !memory.stage_residency {
+            return Err(CoreError::Unsupported(format!(
+                "{id}: stream_transformer_blocks requires stage_residency=true"
+            )));
+        }
+        if has_adapters {
+            return Err(CoreError::Unsupported(format!(
+                "{id}: transformer block streaming does not support runtime adapters"
+            )));
+        }
+        let window = memory
+            .transformer_window_size
+            .unwrap_or(TRANSFORMER_WINDOW_SIZE);
+        if window != TRANSFORMER_WINDOW_SIZE {
+            return Err(CoreError::Unsupported(format!(
+                "{id}: unsupported transformer_window_size={window}; expected {TRANSFORMER_WINDOW_SIZE}"
+            )));
+        }
+        if let Some(component) = memory.transformer_window_component {
+            if component != TransformerComponent::Dit {
+                return Err(CoreError::Unsupported(format!(
+                    "{id}: unsupported transformer_window_component={component:?}; expected Dit"
+                )));
+            }
+        }
+        Some(window as usize)
+    } else if memory.transformer_window_size.is_some()
+        || memory.transformer_window_component.is_some()
+    {
+        return Err(CoreError::Unsupported(format!(
+            "{id}: transformer window parameters require stream_transformer_blocks=true"
+        )));
+    } else {
+        None
+    };
+    Ok(Flux3MemoryOptions {
+        decode_tiling,
+        attn_scores_budget,
+        stream_window_size,
+    })
 }
 
 pub(crate) fn registered_prepare_execution(
@@ -1429,7 +1459,9 @@ mod tests {
             .flat_map(|t| {
                 [
                     format!("{t}:resident:eager"),
+                    format!("{t}:resident:deferred"),
                     format!("{t}:sequential:eager"),
+                    format!("{t}:sequential:deferred"),
                 ]
             })
             .collect();
@@ -1439,7 +1471,10 @@ mod tests {
             .map(|s| s.selector.id().to_string())
             .collect();
         selectors.sort();
-        assert_eq!(selectors, want, "eager tiers x 2 offload policies");
+        assert_eq!(
+            selectors, want,
+            "tiers x 2 offload policies x 2 load shapes"
+        );
         for surface in &surfaces {
             let contract = weights_free_memory_strategy_contract(MODEL_ID, &surface.spec).unwrap();
             gen_core_testkit::memory_strategy_conformance(&contract);
@@ -1460,21 +1495,26 @@ mod tests {
                 .into_iter()
                 .map(|strategy| support(&contract, strategy))
                 .collect();
+            let streamed = surface.spec.load_shape == LoadShape::DeferredMaterialization
+                && surface.spec.offload_policy == OffloadPolicy::Sequential;
             assert_eq!(
                 declared,
                 [
                     "implemented",
                     "implemented",
-                    "missing",
-                    "missing",
-                    "missing"
+                    "implemented",
+                    "implemented",
+                    if streamed { "implemented" } else { "missing" },
                 ],
                 "[{}]",
                 surface.selector.id()
             );
-            assert!(!contract.lifecycle.decode_tiling);
-            assert!(!contract.lifecycle.attention_chunking);
-            assert!(!contract.lifecycle.transformer_window_materialization);
+            assert!(contract.lifecycle.decode_tiling);
+            assert!(contract.lifecycle.attention_chunking);
+            assert_eq!(
+                contract.lifecycle.transformer_window_materialization,
+                streamed
+            );
             assert!(contract.lifecycle.synchronized_phase_release);
             assert!(contract.phase_facts.is_some());
             assert!(matches!(
@@ -1502,10 +1542,7 @@ mod tests {
             pass_scales: None,
             moe_expert: None,
         });
-        let mut refused = vec![
-            sentinel().with_load_shape(LoadShape::DeferredMaterialization),
-            adapters,
-        ];
+        let mut refused = vec![adapters];
         let publisher = [
             sentinel().with_quant(Quant::Nvfp4),
             sentinel().with_quant(Quant::Fp8Rowwise),

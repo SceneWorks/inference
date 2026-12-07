@@ -1,0 +1,133 @@
+{
+  "cases": {
+    "vision_non_square": {
+      "input_hw": [
+        160,
+        240
+      ],
+      "budget": 70,
+      "resized_hw": [
+        288,
+        480
+      ],
+      "patch_grid": [
+        18,
+        30
+      ],
+      "num_soft_tokens": 60,
+      "seq_len": 111,
+      "greedy_ids": [
+        175,
+        118,
+        34,
+        34
+      ]
+    },
+    "vision_budget_alt": {
+      "input_hw": [
+        160,
+        240
+      ],
+      "budget": 140,
+      "resized_hw": [
+        432,
+        672
+      ],
+      "patch_grid": [
+        27,
+        42
+      ],
+      "num_soft_tokens": 126,
+      "seq_len": 177,
+      "reuses_raw_rgb_from": "vision_non_square.raw_rgb"
+    },
+    "multi_image": {
+      "input_hws": [
+        [
+          48,
+          96
+        ],
+        [
+          84,
+          48
+        ]
+      ],
+      "budget": 70,
+      "num_soft_tokens_per_image": [
+        55,
+        66
+      ],
+      "seq_len": 165,
+      "bidir_vs_causal_max_diff": 4.158615589141846,
+      "greedy_ids": [
+        235,
+        143,
+        143
+      ]
+    },
+    "video": {
+      "num_frames": 3,
+      "frame_hw": [
+        48,
+        64
+      ],
+      "budget_per_frame": 70,
+      "soft_tokens_per_frame": 63,
+      "total_soft_tokens": 189,
+      "seq_len": 255,
+      "greedy_ids": [
+        225,
+        24,
+        11
+      ]
+    },
+    "long_context": {
+      "seq_len": 1040,
+      "sliding_window": 1024,
+      "greedy_ids": [
+        184,
+        118
+      ]
+    },
+    "batch_pair": {
+      "req0": {
+        "input_hw": [
+          64,
+          96
+        ],
+        "budget": 70,
+        "num_soft_tokens": 60,
+        "seq_len": 93,
+        "greedy_ids": [
+          125,
+          241,
+          241
+        ]
+      },
+      "req1": {
+        "seq_len": 29,
+        "greedy_ids": [
+          42,
+          65,
+          65
+        ]
+      },
+      "batched_vs_single_max_diff": 0.0
+    }
+  },
+  "checkpoint": "tiny_31b",
+  "reference_file": "tiny_31b_reference.safetensors",
+  "tokenizer_file": "tiny_tokenizer.json",
+  "special_tokens": {
+    "pad_token_id": 0,
+    "eos_token_ids": [
+      1,
+      106
+    ],
+    "bos_token_id": 2,
+    "boi_token_id": 249,
+    "image_token_id": 250,
+    "eoi_token_id": 251,
+    "video_token_id": 252
+  }
+}

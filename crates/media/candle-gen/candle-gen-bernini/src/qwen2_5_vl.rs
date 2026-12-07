@@ -136,6 +136,7 @@ impl QwenVlTextConfig {
                 self.mrope_section[2] as i32,
             ]),
             gemma4: None,
+            stored_overrides: Default::default(),
         }
     }
 }

@@ -165,6 +165,7 @@ impl Qwen3TextEncoder {
             yarn: None,
             mrope_section: None,
             gemma4: None,
+            quantization_overrides: Default::default(),
             activation_role: ActivationRole::LlmDecode,
         };
         let prefix_dot = if prefix.is_empty() {

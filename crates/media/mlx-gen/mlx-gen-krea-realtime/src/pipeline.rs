@@ -151,6 +151,7 @@ pub fn route() -> RouteRecord {
         },
         bindings: RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
             .with_memory_registration(crate::memory_strategy::REGISTRATION)
+            .with_memory_execution_registration(crate::memory_strategy::MEMORY_EXECUTION)
             .with_memory_runtime_facts(crate::memory_strategy::runtime_facts),
     }
 }
@@ -369,6 +370,20 @@ impl Generator for KreaRealtime {
         )
     }
 
+    fn prepare_memory_execution<'a>(
+        &'a self,
+        _request: &GenerationRequest,
+        context: &mlx_gen::gen_core::MemoryRunContext,
+        _plan: Option<&mlx_gen::gen_core::RenderPlan>,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'a>>> {
+        crate::memory_strategy::prepare_loaded_execution(
+            &self.loaded_spec,
+            &self.memory_strategy,
+            &self.loaded_artifact_identity,
+            context,
+        )
+    }
+
     fn validate(&self, req: &GenerationRequest) -> mlx_gen::gen_core::Result<()> {
         self.validate_and_compile_plan(req)
             .map(|_| ())
@@ -398,6 +413,9 @@ impl KreaRealtime {
         self.descriptor
             .capabilities
             .validate_request(self.descriptor.id, req)?;
+        let _ = crate::memory_strategy::explicit_decode_tiling(req.memory)?;
+        let _ = crate::memory_strategy::attention_budget_from_memory(req.memory)?;
+        let _ = crate::memory_strategy::transformer_window_from_memory(req.memory)?;
         // sc-20265 & PIPE-16: compile and validate the complete pre-load render/residency plan
         // before opening or allocating any weights. Both `validate` and `run` route through here.
         KreaRealtimeRenderPlan::from_generation_request(&self.config, req)

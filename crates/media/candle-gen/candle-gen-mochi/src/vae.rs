@@ -445,13 +445,42 @@ impl MochiVaeDecoder {
         chunk_frames: usize,
         cancel: Option<&CancelFlag>,
     ) -> Result<Tensor> {
+        self.decode_with_tiling(latents, chunk_frames, None, cancel)
+    }
+
+    /// Decode a raw latent with causal temporal chunking and optional blended spatial tiling
+    /// (`SW-7441` rung 2 bounded decode).
+    pub fn decode_with_tiling(
+        &self,
+        latents: &Tensor,
+        chunk_frames: usize,
+        spatial_cap: Option<(u32, u32)>,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Tensor> {
         if cancel.is_some_and(CancelFlag::is_cancelled) {
             return Err(CandleError::Canceled);
         }
         // De-normalization is per-element on the *latent*, so doing it once up front costs a latent-
         // sized tensor (12 ch), not a decode-sized one.
         let denorm = self.denormalize(latents)?;
-        self.decode_denormalized_chunked_cancellable(&denorm, chunk_frames, cancel)
+        let Some((tile_edge, overlap)) = spatial_cap else {
+            return self.decode_denormalized_chunked_cancellable(&denorm, chunk_frames, cancel);
+        };
+        let cfg = TilingConfig {
+            spatial: Some(candle_gen::gen_core::tiling::SpatialTiling {
+                tile_px: tile_edge as i32,
+                overlap_px: overlap as i32,
+            }),
+            temporal: None,
+        };
+        let vae_tiling = candle_gen::codecs::MOCHI_TILING_LAW
+            .to_vae_tiling()
+            .ok_or_else(|| {
+                CandleError::Msg("mochi: MOCHI_TILING_LAW has no VAE tiling geometry".into())
+            })?;
+        candle_gen::vae_tiling::decode_tiled(vae_tiling, "mochi_asymm_vae", &denorm, &cfg, |tile| {
+            self.decode_denormalized_chunked_cancellable(tile, chunk_frames, cancel)
+        })
     }
 
     /// Drop the leading `temporal_ratio − 1` decoded frames (`drop_last_temporal_frames=True`), which
@@ -466,6 +495,11 @@ impl MochiVaeDecoder {
         }
     }
 }
+
+/// Published spatial tile edges (px) for Mochi bounded VAE decode (`SW-7441`).
+pub const DECODE_TILE_EDGES: &[u32] = &[512, 384, 256];
+/// Published spatial tile overlap (px) for Mochi bounded VAE decode (`SW-7441`).
+pub const DECODE_OVERLAP: u32 = 64;
 
 impl LatentCodec for MochiVaeDecoder {
     fn latent_space(&self) -> Option<&LatentSpace> {
@@ -492,7 +526,10 @@ impl LatentCodec for MochiVaeDecoder {
         let chunk_frames = tiling.temporal.map_or(DEFAULT_DECODE_CHUNK_FRAMES, |t| {
             (t.tile_frames / 6).max(1) as usize
         });
-        self.decode_chunked_cancellable(latents, chunk_frames, cancel)
+        let spatial_cap = tiling
+            .spatial
+            .map(|s| (s.tile_px.max(0) as u32, s.overlap_px.max(0) as u32));
+        self.decode_with_tiling(latents, chunk_frames, spatial_cap, cancel)
     }
 }
 

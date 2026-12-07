@@ -262,3 +262,214 @@ fn captioned_runs_never_reach_the_reference_only_projections() {
     assert!(Workflow::PairedEdit.trains(reference));
     assert!(Workflow::PairedEdit.trains(image));
 }
+
+#[test]
+fn gradient_checkpointing_toggle_is_accepted_and_bound_in_resume_identity() {
+    use gen_core_flux3::{Flux3Config, SamplerConfig, TextEncoderConfig, VaeConfig};
+    use options::TrainingOptions;
+    use std::collections::BTreeMap;
+
+    let temp = tempfile::tempdir().unwrap();
+    let image = temp.path().join("item.png");
+    std::fs::write(&image, b"metadata-only-hash-input").unwrap();
+    let make_req = |gradient_checkpointing: bool| {
+        let mut req = options_request(serde_json::json!({}));
+        req.items[0].image_path = image.clone();
+        req.config.gradient_checkpointing = gradient_checkpointing;
+        req
+    };
+
+    let resident_req = make_req(false);
+    let resident_opts = TrainingOptions::parse(&resident_req).unwrap();
+    assert!(!resident_opts.gradient_checkpointing);
+
+    let ckpt_req = make_req(true);
+    let ckpt_opts = TrainingOptions::parse(&ckpt_req).unwrap();
+    assert!(ckpt_opts.gradient_checkpointing);
+
+    let cfg = Flux3Config {
+        format_version: 1,
+        model: "flux3-klein-base".into(),
+        quantization: None,
+        torch_dtype: "f32".into(),
+        dit: DitConfig {
+            hidden: 32,
+            heads: 4,
+            depth: 1,
+            depth_single: 2,
+            mlp_ratio: 2.0,
+            axes_dim: vec![2, 2, 2, 2],
+            theta: 10000.0,
+            image_in_channels: 8,
+            image_cond_in_channels: 8,
+            text_in_channels: 12,
+            out_modes: vec!["image".into()],
+            vec_in_dim: None,
+            image_rope_scale: 0.5,
+            flow_map: false,
+        },
+        text_encoder: TextEncoderConfig {
+            path: "text_encoder".into(),
+            tokenizer: "text_encoder".into(),
+            layers: vec![1],
+            pad_multiple: 8,
+            max_tokens: 512,
+            dtype: "f32".into(),
+        },
+        vae: VaeConfig {
+            path: "ae.safetensors".into(),
+            dtype: "f32".into(),
+        },
+        sampler: SamplerConfig {
+            steps: 50,
+            guidance: Some(3.5),
+            alpha: 1.0,
+            size: [64, 64],
+        },
+    };
+    let targets = lora_targets(&cfg.dit, &[]).unwrap();
+    let artifacts = BTreeMap::from([("synthetic".into(), "a".repeat(64))]);
+    let resident_id = identity::build(
+        &resident_req,
+        &cfg,
+        &resident_opts,
+        artifacts.clone(),
+        &targets,
+        &[],
+        "candle",
+    )
+    .unwrap();
+    let ckpt_id = identity::build(
+        &ckpt_req,
+        &cfg,
+        &ckpt_opts,
+        artifacts,
+        &targets,
+        &[],
+        "candle",
+    )
+    .unwrap();
+    assert_eq!(
+        resident_id.configuration.get("gradient_checkpointing"),
+        None
+    );
+    assert_eq!(
+        ckpt_id
+            .configuration
+            .get("gradient_checkpointing")
+            .map(String::as_str),
+        Some("true")
+    );
+    assert_ne!(
+        resident_id.configuration.get("config_sha256"),
+        ckpt_id.configuration.get("config_sha256")
+    );
+    assert_ne!(resident_id.preprocessing, ckpt_id.preprocessing);
+    assert_ne!(
+        resident_id.configuration.get("recipe_sha256"),
+        ckpt_id.configuration.get("recipe_sha256")
+    );
+    assert!(resident_id.ensure_matches(&ckpt_id).is_err());
+    assert!(ckpt_id.ensure_matches(&resident_id).is_err());
+
+    // Backward compatibility: gradient_checkpointing=false must reproduce the exact pre-SW-7434
+    // recipe digest (`preprocessing`/`recipe_sha256`), `config_sha256`, and `configuration` map
+    // (no `"gradient_checkpointing"` entry and pre-SW-7434 `TrainingOptions` Debug string).
+    use sha2::{Digest, Sha256};
+    let pre_sw7434_source_options = "TrainingOptions { precision: F32, workflow: Captioned, caption_dropout: 0.0, max_sequence_length: 512, center_crop: false, random_flip: false, weighting: None, logit_mean: 0.0, logit_std: 1.0, mode_scale: 1.29, max_grad_norm: 1.0, scheduler: Constant, cycles: 1, power: 1.0 }";
+    let pre_sw7434_recipe = serde_json::json!({
+        "native_algorithm": "flux3-source-training-v1",
+        "training_reference": TRAINING_REFERENCE_REVISION,
+        "forward_reference": gen_core_flux3::UPSTREAM_CODE_REVISION,
+        "intake": "S3 dataset-oriented RGB/RGBA boundary; datasets4.4.1 source audit, not publisher dependency pin/universal raw PIL",
+        "reference_prepass": "source >1MP Lanczos; effective16 pure center crop; conditional inverse and truncating byte roundtrip",
+        "pair_transform": "target-derived ties-even cover resize, PIL bilinear, shared crop/flip",
+        "geometry": Vec::<serde_json::Value>::new(),
+        "precision": "f32",
+        "vae": "selected precision frozen encoder; deterministic mean; patch2; ORIGINAL F32 BN stats exactly once; normalized F32 cache",
+        "teacher": "selected compute/output; Module.to frequency-round then F32 phase/trig; text-only",
+        "max_sequence_length": 512usize,
+        "pad_multiple": cfg.text_encoder.pad_multiple,
+        "layers": cfg.text_encoder.layers,
+        "batch_window": "dataset-wide largest window for batch>1, per-caption for batch1; empty prompt matches dropped window",
+        "sampler": "within-bucket membership shuffle once, per-bucket drop-last; epoch batch-order shuffle; configured-N loss scale before backward incl epoch/final tails",
+        "noise": "native standard normal F32, NOT inference bf16-rounded noise",
+        "rng": rng::RNG_ALGORITHM,
+        "source_options": pre_sw7434_source_options,
+    });
+    let expected_pre_sw7434_preprocessing = format!(
+        "{:x}",
+        Sha256::digest(pre_sw7434_recipe.to_string().as_bytes())
+    );
+    let mut pre_sw7434_cfg = resident_req.config.clone();
+    pre_sw7434_cfg.resume = false;
+    let expected_pre_sw7434_config_sha256 = format!(
+        "{:x}",
+        Sha256::digest(
+            format!(
+                "{pre_sw7434_cfg:?}|trigger_words={:?}",
+                resident_req.trigger_words
+            )
+            .as_bytes()
+        )
+    );
+    assert_eq!(resident_id.preprocessing, expected_pre_sw7434_preprocessing);
+    assert_eq!(
+        resident_id.configuration.get("recipe_sha256"),
+        Some(&expected_pre_sw7434_preprocessing)
+    );
+    assert_eq!(
+        resident_id.configuration.get("config_sha256"),
+        Some(&expected_pre_sw7434_config_sha256)
+    );
+    let pre_sw7434_id = ResumeIdentity {
+        preprocessing: expected_pre_sw7434_preprocessing.clone(),
+        configuration: BTreeMap::from([
+            ("optimizer".into(), "adamw".into()),
+            (
+                "learning_rate".into(),
+                format!("{:?}", resident_req.config.learning_rate),
+            ),
+            ("rank".into(), resident_req.config.rank.to_string()),
+            (
+                "alpha".into(),
+                format!("{:?}", resident_req.config.alpha as f64),
+            ),
+            ("scaling".into(), "alpha/rank".into()),
+            ("precision".into(), "f32".into()),
+            (
+                "backend".into(),
+                format!(
+                    "candle;os={};arch={}",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+            ),
+            (
+                "scheduler".into(),
+                format!(
+                    "{:?};warmup={};cycles={};power={}",
+                    resident_opts.scheduler,
+                    resident_req.config.lr_warmup_steps,
+                    resident_opts.cycles,
+                    resident_opts.power
+                ),
+            ),
+            (
+                "accumulation".into(),
+                resident_req.config.gradient_accumulation.to_string(),
+            ),
+            (
+                "accumulation_scaling".into(),
+                "loss/configured_N_before_backward; epoch-tail flush".into(),
+            ),
+            ("rng".into(), rng::RNG_ALGORITHM.into()),
+            ("config_sha256".into(), expected_pre_sw7434_config_sha256),
+            ("recipe_sha256".into(), expected_pre_sw7434_preprocessing),
+        ]),
+        ..resident_id.clone()
+    };
+    assert_eq!(resident_id, pre_sw7434_id);
+    pre_sw7434_id.ensure_matches(&resident_id).unwrap();
+    assert!(pre_sw7434_id.ensure_matches(&ckpt_id).is_err());
+}

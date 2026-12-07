@@ -58,6 +58,10 @@ impl Qwen4ChatTemplate {
 }
 
 impl ChatTemplate for Qwen4ChatTemplate {
+    fn supports_strict_tool_completion(&self) -> bool {
+        true
+    }
+
     fn render(&self, messages: &[Message], add_generation_prompt: bool) -> Result<String> {
         self.render_with(
             messages,
@@ -129,6 +133,10 @@ impl ChatTemplate for Qwen4ChatTemplate {
     }
 }
 
+/// The reasoning effort a Qwen4 prompt names when the request sets none. The release manifest
+/// (`scripts/release/qwen4_official_manifest.py`) reads it as each build's default effort.
+pub const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
+
 /// The effort the prompt names. `off` is how the format spells thinking turned off.
 fn effort(opts: &RenderOptions<'_>) -> Result<&'static str> {
     match (opts.enable_thinking, opts.reasoning_effort) {
@@ -140,7 +148,7 @@ fn effort(opts: &RenderOptions<'_>) -> Result<&'static str> {
             effort.as_str()
         ))),
         (Some(false), None) => Ok("off"),
-        (_, None) => Ok(ReasoningEffort::High.as_str()),
+        (_, None) => Ok(DEFAULT_REASONING_EFFORT.as_str()),
         (_, Some(effort)) => Ok(effort.as_str()),
     }
 }
@@ -193,20 +201,30 @@ impl Prompt {
         temporal_patch_size: usize,
     ) -> Result<()> {
         self.control("<think>");
-        self.data(reasoning.unwrap_or_default().trim_matches(is_python_space));
+        self.data(
+            reasoning
+                .unwrap_or_default()
+                .trim_matches(crate::template::is_python_space),
+        );
         self.control("</think>");
 
         let mut answer = Prompt(Vec::new());
         answer.content(&message.content, temporal_patch_size)?;
         let mut answer = answer.0;
         for segment in answer.iter_mut().take_while(|s| !s.control) {
-            segment.text = segment.text.trim_start_matches(is_python_space).to_owned();
+            segment.text = segment
+                .text
+                .trim_start_matches(crate::template::is_python_space)
+                .to_owned();
             if !segment.text.is_empty() {
                 break;
             }
         }
         for segment in answer.iter_mut().rev().take_while(|s| !s.control) {
-            segment.text = segment.text.trim_end_matches(is_python_space).to_owned();
+            segment.text = segment
+                .text
+                .trim_end_matches(crate::template::is_python_space)
+                .to_owned();
             if !segment.text.is_empty() {
                 break;
             }
@@ -261,11 +279,6 @@ impl Prompt {
     }
 }
 
-/// What Python's `str.strip` removes: Unicode whitespace plus the four ASCII separators.
-fn is_python_space(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '\x1c'..='\x1f')
-}
-
 /// `json.dumps(value, ensure_ascii=False)`.
 fn python_json(value: &Value) -> Result<String> {
     let mut out = Vec::new();
@@ -303,16 +316,8 @@ impl serde_json::ser::Formatter for PythonJson {
 
     /// `repr(float)`: the shortest digits that round-trip, in exponent form outside `1e-4..1e16`.
     fn write_f64<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
-        let scientific = format!("{value:e}");
-        let (digits, exponent) = scientific.split_once('e').expect("exponent form");
-        let exponent: i32 = exponent.parse().expect("exponent");
-        if value != 0.0 && !(-4..16).contains(&exponent) {
-            let sign = if exponent < 0 { '-' } else { '+' };
-            write!(writer, "{digits}e{sign}{:02}", exponent.abs())
-        } else if value.fract() == 0.0 {
-            write!(writer, "{value:.1}")
-        } else {
-            write!(writer, "{value}")
-        }
+        let mut s = String::new();
+        crate::template::format_python_f64(&mut s, value);
+        writer.write_all(s.as_bytes())
     }
 }

@@ -215,16 +215,24 @@ fn audio_routes_close_cleanly_without_stale_missing_render_plan_or_false_image_r
             "{route_id}: 1D audio codec tiling law must report SinglePassDecodeOnly"
         );
 
-        // R4 `block_residency` requires streamable indexed blocks in WeightPlan.blocks.
-        assert!(!apps_from_record[BlockResidencyFeature::ID].applicable);
+        // R4 `block_residency` requires streamable indexed blocks in WeightPlan.blocks
+        // (`OPT-20` / SW-7447: implemented on `yue2` and all six `yue_*` routes).
+        let expects_r4 = route_id == "yue2" || route_id.starts_with("yue_");
         assert_eq!(
-            apps_from_record[BlockResidencyFeature::ID]
-                .reasons
-                .iter()
-                .map(|r| r.code)
-                .collect::<Vec<_>>(),
-            vec![FeatureInapplicabilityCode::MissingStreamableBlockLayout]
+            apps_from_record[BlockResidencyFeature::ID].applicable,
+            expects_r4,
+            "{route_id}: block_residency applicability mismatch"
         );
+        if !expects_r4 {
+            assert_eq!(
+                apps_from_record[BlockResidencyFeature::ID]
+                    .reasons
+                    .iter()
+                    .map(|r| r.code)
+                    .collect::<Vec<_>>(),
+                vec![FeatureInapplicabilityCode::MissingStreamableBlockLayout]
+            );
+        }
 
         // R3 `bounded_attention` and `head_chunked_attention` apply on audio ONLY where
         // `MemoryStrategy::BoundedAttention` is explicitly implemented (`yue2`).
@@ -391,21 +399,35 @@ fn retained_eng16_diffusion_rows_export_clean_inventory_memory_rungs_and_adapter
             assert!(!exported.adapters.supports_per_phase, "{route_id}");
         }
 
-        // Memory rung surface parity: only `yue2` is non-resident with R1/R2/R3; all 20 other
-        // audio routes are resident-only (`has_memory_fixture == false`, empty request rungs).
+        // Memory rung surface parity (`OPT-20` / SW-7447): `yue2` is non-resident with
+        // R1/R2/R3/R4, the 6 `yue_*` routes are non-resident with R4 stage-1 layer streaming, and
+        // the remaining 14 audio routes are resident-only (`has_memory_fixture == false`).
         if route_id == "yue2" {
             assert!(exported.memory.has_memory_contract);
             assert!(exported.memory.has_memory_fixture);
             assert!(exported.memory.supports_sequential_offload);
             assert_eq!(
                 exported.memory.request_memory_strategies,
-                vec!["staged_residency", "bounded_decode", "bounded_attention"]
+                vec![
+                    "staged_residency",
+                    "bounded_decode",
+                    "bounded_attention",
+                    "bounded_transformer_residency",
+                ]
             );
             assert!(exported
                 .decoders
                 .tiling_law
                 .as_ref()
                 .is_some_and(|law| law.temporal_supported && !law.spatial_supported));
+        } else if route_id.starts_with("yue_") {
+            assert!(exported.memory.has_memory_contract, "{route_id}");
+            assert!(exported.memory.has_memory_fixture, "{route_id}");
+            assert_eq!(
+                exported.memory.request_memory_strategies,
+                vec!["bounded_transformer_residency"],
+                "{route_id}"
+            );
         } else {
             assert!(exported.memory.has_memory_contract, "{route_id}");
             assert!(!exported.memory.has_memory_fixture, "{route_id}");
@@ -416,7 +438,7 @@ fn retained_eng16_diffusion_rows_export_clean_inventory_memory_rungs_and_adapter
         }
     }
 
-    // Confirm `yue2` declares R1/R2/R3 in `RouteStructure` as well.
+    // Confirm `yue2` declares R1/R2/R3/R4 in `RouteStructure` as well.
     let yue2 = registry.route_record("yue2").expect("yue2 route");
     assert_eq!(
         yue2.structure.residency.request_memory_strategies,
@@ -424,6 +446,7 @@ fn retained_eng16_diffusion_rows_export_clean_inventory_memory_rungs_and_adapter
             MemoryStrategy::StagedResidency,
             MemoryStrategy::BoundedDecode,
             MemoryStrategy::BoundedAttention,
+            MemoryStrategy::BoundedTransformerResidency,
         ]
     );
 }

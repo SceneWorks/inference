@@ -108,6 +108,55 @@ pub fn load_instantid_unet(
     Ok(unet)
 }
 
+/// As [`load_instantid_unet`], but defers every `SpatialTransformer` block to `CandleBlockStack`
+/// streaming at `window_size`.
+pub fn load_instantid_unet_streamed(
+    root: &Path,
+    device: &Device,
+    dtype: DType,
+    window_size: usize,
+) -> Result<UNet2DConditionModel> {
+    let (unet_file, group_size) = match crate::pipeline::detect_packed_unet(root)? {
+        Some((packed_file, gs)) => (packed_file, gs),
+        None => (
+            snapshot_file(root, "unet/diffusion_pytorch_model.fp16.safetensors")?,
+            candle_gen::quant::MLX_GROUP_SIZE,
+        ),
+    };
+    let source = std::sync::Arc::new(crate::unet::attention::SpatialTransformerStreamSource {
+        files: vec![unet_file.clone()],
+        dtype,
+        device: device.clone(),
+        group_size,
+        window_size: window_size.max(1),
+    });
+    let plan = crate::weight_plan::unet_load_plan();
+    let weights_source = WeightsSource::File(unet_file.clone());
+    let cancel = candle_gen::gen_core::CancelFlag::default();
+    let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let (unet, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &plan,
+        "unet",
+        &weights_source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| candle_gen::mmap_var_builder(&[unet_file], dtype, device),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vs| {
+            crate::unet::attention::with_spatial_transformer_stream_source(Some(source), || {
+                new_sdxl_unet(vs)
+            })
+        },
+        |_compiled, unet| Ok(unet),
+        |unet, receipt| Ok((unet, receipt)),
+    )?;
+    Ok(unet)
+}
+
 /// The `unet/` weight file the vendored InstantID/edit/IP-Adapter UNet loads from (sc-10813): the packed
 /// `diffusion_pytorch_model.safetensors` on a packed MLX q4/q8 tier (via
 /// [`crate::pipeline::detect_packed_unet`], group 64 validated there), else the dense `.fp16` file. Split

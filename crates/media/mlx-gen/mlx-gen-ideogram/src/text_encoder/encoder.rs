@@ -70,6 +70,7 @@ impl Ideogram4TextEncoder {
             yarn: None,
             mrope_section: Some(cfg.mrope_section),
             gemma4: None,
+            quantization_overrides: Default::default(),
             activation_role: ActivationRole::LlmDecode,
         };
         let options = EncoderLoadOptions::for_tap_policy(&policy, cfg.num_layers as usize)

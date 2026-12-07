@@ -105,6 +105,7 @@ fn run_krea_sampler<F>(
 where
     F: FnMut(&Array, f32) -> Result<Array>,
 {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     if let Some(run) = phase_scope {
         let spans = run.plan().denoise_spans();
         return run_flow_sampler_with_phase_transition_spans(

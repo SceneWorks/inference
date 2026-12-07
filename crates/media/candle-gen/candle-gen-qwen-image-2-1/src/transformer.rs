@@ -42,10 +42,17 @@
 //! dense path is a plain `candle_nn::Linear`.
 
 use candle_core::{DType, Device, IndexOp, Tensor, TensorId, D};
+use candle_gen::attention::{AttentionBudget, AttentionPlan};
+use candle_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout,
+    BranchKind, BranchSet, CandleBlockStack, NoopBlockHooks,
+};
 use candle_gen::candle_nn::ops::{rms_norm, softmax, softmax_last_dim};
 use candle_gen::candle_nn::rotary_emb::rope_i_slow;
 use candle_gen::candle_nn::VarBuilder;
+use candle_gen::gen_core::CancelFlag;
 use candle_gen::quant::AdaptLinear;
+use candle_gen::train::block_swap::{tensor_bytes, HostBlockWindow, SwappableBlock};
 use candle_gen::train::{norm::rms_normalize_f32, profile, projection::FrozenProjectionPack};
 use candle_gen::{CandleError as Error, Result};
 
@@ -389,6 +396,15 @@ fn gelu_tanh(x: &Tensor) -> Result<Tensor> {
 ///
 /// `softmax` is the score normaliser every call applies: the fused `softmax_last_dim` on the render
 /// path, the composable f32 one on the training path ([`Ops`]).
+/// Default Candle attention plan: enforces the F-003 i32-overflow score budget without rung-3
+/// tightening.
+pub(crate) fn default_attention_plan() -> AttentionPlan<'static> {
+    AttentionPlan::budgeted(AttentionBudget::from_score_elements(
+        candle_gen::ATTN_SCORES_BUDGET as u64,
+        false,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn block_causal_attention_pag(
     q: &Tensor,
@@ -398,21 +414,25 @@ fn block_causal_attention_pag(
     prefix_segments: &[(usize, usize, bool)],
     prefix_len: usize,
     softmax: &dyn Fn(&Tensor) -> candle_core::Result<Tensor>,
-    budget: usize,
+    attention_plan: AttentionPlan<'_>,
     training: bool,
     perturb_target: bool,
 ) -> Result<Tensor> {
     let (_b, _h, s, _d) = q.dims4()?;
-    let attention = |q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>| {
+    let attention = |q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>| -> Result<Tensor> {
         if training {
+            let budget = usize::try_from(attention_plan.budget.max_score_elements())
+                .unwrap_or(candle_gen::ATTN_SCORES_BUDGET);
             // Pinned to the materialized path (SW-6130; the fused kernel has no backward).
-            candle_gen::fused_attention::with_materialized_attention(|| {
-                candle_gen::fused_attention::training_sdpa_budgeted_bhsd(
-                    q, k, v, scale, mask, softmax, budget,
-                )
-            })
+            Ok(candle_gen::fused_attention::with_materialized_attention(
+                || {
+                    candle_gen::fused_attention::training_sdpa_budgeted_bhsd(
+                        q, k, v, scale, mask, softmax, budget,
+                    )
+                },
+            )?)
         } else {
-            candle_gen::sdpa_budgeted_bhsd(q, k, v, scale, mask, softmax, budget)
+            candle_gen::sdpa_planned_bhsd(q, k, v, scale, mask, softmax, attention_plan)
         }
     };
     let device = q.device();
@@ -456,6 +476,44 @@ struct Attention {
     heads: usize,
     head_dim: usize,
     eps: f32,
+}
+
+impl Attention {
+    fn base_weight_bytes(&self) -> u64 {
+        self.to_q
+            .base_weight_bytes()
+            .saturating_add(self.to_k.base_weight_bytes())
+            .saturating_add(self.to_v.base_weight_bytes())
+            .saturating_add(self.to_out.base_weight_bytes())
+            .saturating_add(tensor_bytes(&self.norm_q))
+            .saturating_add(tensor_bytes(&self.norm_k))
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            to_q: self.to_q.copy_base_to_device(device)?,
+            to_k: self.to_k.copy_base_to_device(device)?,
+            to_v: self.to_v.copy_base_to_device(device)?,
+            to_out: self.to_out.copy_base_to_device(device)?,
+            qkv_pack: None,
+            norm_q: self.norm_q.to_device(device)?,
+            norm_k: self.norm_k.to_device(device)?,
+            heads: self.heads,
+            head_dim: self.head_dim,
+            eps: self.eps,
+        })
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.qkv_pack = None;
+        self.to_q.offload_frozen_base_to_host()?;
+        self.to_k.offload_frozen_base_to_host()?;
+        self.to_v.offload_frozen_base_to_host()?;
+        self.to_out.offload_frozen_base_to_host()?;
+        self.norm_q = self.norm_q.to_device(&Device::Cpu)?;
+        self.norm_k = self.norm_k.to_device(&Device::Cpu)?;
+        Ok(())
+    }
 }
 
 impl Attention {
@@ -533,6 +591,7 @@ impl Attention {
         prefix_segments: &[(usize, usize, bool)],
         prefix_len: usize,
         ops: Ops,
+        attention_plan: AttentionPlan<'_>,
         perturb_target: bool,
     ) -> Result<Tensor> {
         let (b, _h, s, _d) = q.dims4()?;
@@ -550,7 +609,7 @@ impl Attention {
             prefix_segments,
             prefix_len,
             softmax,
-            candle_gen::ATTN_SCORES_BUDGET,
+            attention_plan,
             ops == Ops::Composable,
             perturb_target,
         )?;
@@ -571,6 +630,7 @@ impl Attention {
         prefix_segments: &[(usize, usize, bool)],
         prefix_len: usize,
         ops: Ops,
+        attention_plan: AttentionPlan<'_>,
         capture: Option<&mut Option<(Tensor, Tensor)>>,
         perturb_target: bool,
     ) -> Result<Tensor> {
@@ -581,7 +641,16 @@ impl Attention {
                 owned_prefix_rows(&v, prefix_len)?,
             ));
         }
-        self.attend(&q, &k, &v, prefix_segments, prefix_len, ops, perturb_target)
+        self.attend(
+            &q,
+            &k,
+            &v,
+            prefix_segments,
+            prefix_len,
+            ops,
+            attention_plan,
+            perturb_target,
+        )
     }
 
     /// The cached decode (`kv_cache_mode == "cached"`): `x` is the **target tokens only**
@@ -597,6 +666,7 @@ impl Attention {
         cached_k: &Tensor,
         cached_v: &Tensor,
         ops: Ops,
+        attention_plan: AttentionPlan<'_>,
         perturb_target: bool,
     ) -> Result<Tensor> {
         if perturb_target {
@@ -607,7 +677,7 @@ impl Attention {
         // (`prelude`), so no cache can be extracted for one.
         let k = Tensor::cat(&[cached_k, &k], 2)?;
         let v = Tensor::cat(&[cached_v, &v], 2)?;
-        self.attend(&q, &k, &v, &[], 0, ops, false)
+        self.attend(&q, &k, &v, &[], 0, ops, attention_plan, false)
     }
 }
 
@@ -647,6 +717,28 @@ impl FeedForward {
         let gated = (silu(&self.gate_layer.forward(x)?)? * self.proj.forward(x)?)?;
         Ok(self.out.forward(&gated)?)
     }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.gate_layer
+            .base_weight_bytes()
+            .saturating_add(self.proj.base_weight_bytes())
+            .saturating_add(self.out.base_weight_bytes())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            gate_layer: self.gate_layer.copy_base_to_device(device)?,
+            proj: self.proj.copy_base_to_device(device)?,
+            out: self.out.copy_base_to_device(device)?,
+        })
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.gate_layer.offload_frozen_base_to_host()?;
+        self.proj.offload_frozen_base_to_host()?;
+        self.out.offload_frozen_base_to_host()?;
+        Ok(())
+    }
 }
 
 /// Optional per-stage capture for the parity tests: every named intermediate, cast to f32, in
@@ -684,10 +776,32 @@ enum BlockAttention<'a> {
     },
 }
 
-struct Block {
+pub(crate) struct Block {
     attn: Attention,
     mlp: FeedForward,
     eps: f64,
+}
+
+impl SwappableBlock for Block {
+    fn base_weight_bytes(&self) -> u64 {
+        self.attn
+            .base_weight_bytes()
+            .saturating_add(self.mlp.base_weight_bytes())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> candle_gen::Result<Self> {
+        Ok(Self {
+            attn: self.attn.stage_to_device(device)?,
+            mlp: self.mlp.stage_to_device(device)?,
+            eps: self.eps,
+        })
+    }
+
+    fn offload_base_to_host(&mut self) -> candle_gen::Result<()> {
+        self.attn.offload_base_to_host()?;
+        self.mlp.offload_base_to_host()?;
+        Ok(())
+    }
 }
 
 impl Block {
@@ -715,6 +829,7 @@ impl Block {
             geometry,
             BlockAttention::Prefill { capture: None },
             ops,
+            default_attention_plan(),
             trace,
         )
     }
@@ -729,9 +844,20 @@ impl Block {
         geometry: &JointGeometry,
         attention: BlockAttention<'_>,
         ops: Ops,
+        attention_plan: AttentionPlan<'_>,
         trace: &mut Trace<'_>,
     ) -> Result<Tensor> {
-        self.forward_with_pag(index, x, m, geometry, attention, ops, false, trace)
+        self.forward_with_pag(
+            index,
+            x,
+            m,
+            geometry,
+            attention,
+            ops,
+            attention_plan,
+            false,
+            trace,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -743,6 +869,7 @@ impl Block {
         geometry: &JointGeometry,
         attention: BlockAttention<'_>,
         ops: Ops,
+        attention_plan: AttentionPlan<'_>,
         perturb_target: bool,
         trace: &mut Trace<'_>,
     ) -> Result<Tensor> {
@@ -755,6 +882,7 @@ impl Block {
                 &geometry.prefix_segments,
                 geometry.prefix_len,
                 ops,
+                attention_plan,
                 capture,
                 perturb_target,
             )?,
@@ -765,6 +893,7 @@ impl Block {
                 k,
                 v,
                 ops,
+                attention_plan,
                 perturb_target,
             )?,
         };
@@ -885,6 +1014,28 @@ fn frozen_projection_identity(linear: &AdaptLinear) -> Option<Vec<TensorId>> {
     Some(ids)
 }
 
+enum TransformerBlocks {
+    Resident(Vec<Block>),
+    Streamed {
+        weights: VarBuilder<'static>,
+        config: TransformerConfig,
+        count: usize,
+    },
+}
+
+impl TransformerBlocks {
+    fn len(&self) -> usize {
+        match self {
+            Self::Resident(blocks) => blocks.len(),
+            Self::Streamed { count, .. } => *count,
+        }
+    }
+
+    fn is_streamed(&self) -> bool {
+        matches!(self, Self::Streamed { .. })
+    }
+}
+
 /// The single-stream Qwen-Image 2.1 transformer.
 pub struct QwenImage21Transformer {
     cfg: TransformerConfig,
@@ -897,7 +1048,7 @@ pub struct QwenImage21Transformer {
     time_in: AdaptLinear,
     time_out: AdaptLinear,
     modulation: AdaptLinear,
-    blocks: Vec<Block>,
+    blocks: TransformerBlocks,
     norm_out: AdaptLinear,
     proj_out: AdaptLinear,
     training_preparation: TrainingPreparation,
@@ -907,37 +1058,83 @@ impl QwenImage21Transformer {
     /// Build from diffusers-keyed weights (`img_in.weight`, `transformer_blocks.{i}.…`, …) on
     /// `vb`'s device, computing in `vb`'s dtype.
     pub fn new(cfg: &TransformerConfig, vb: VarBuilder) -> Result<Self> {
-        let inner = cfg.inner_dim();
         let mut blocks = Vec::with_capacity(cfg.num_layers);
         for i in 0..cfg.num_layers {
             blocks.push(Block::new(cfg, &vb.pp(format!("transformer_blocks.{i}")))?);
         }
+        Self::from_parts(cfg, &vb, TransformerBlocks::Resident(blocks))
+    }
+
+    /// Build in block-streamed mode (rung 4): only the non-block global projections materialize on
+    /// `vb`'s device at load time; `transformer_blocks.{i}` are materialized per window through
+    /// [`CandleBlockStack`].
+    pub fn new_block_streamed(cfg: &TransformerConfig, vb: VarBuilder<'static>) -> Result<Self> {
+        let blocks = TransformerBlocks::Streamed {
+            weights: vb.clone(),
+            config: cfg.clone(),
+            count: cfg.num_layers,
+        };
+        Self::from_parts(cfg, &vb, blocks)
+    }
+
+    fn from_parts(
+        cfg: &TransformerConfig,
+        vb: &VarBuilder,
+        blocks: TransformerBlocks,
+    ) -> Result<Self> {
+        let inner = cfg.inner_dim();
         Ok(Self {
             cfg: cfg.clone(),
             device: vb.device().clone(),
             dtype: vb.dtype(),
-            img_in: lin(cfg.in_channels, inner, &vb, "img_in")?,
+            img_in: lin(cfg.in_channels, inner, vb, "img_in")?,
             txt_norm: vb.get(cfg.context_in_dim, "txt_in.text_norm.weight")?,
-            txt_in: lin(cfg.context_in_dim, inner, &vb, "txt_in.in_layer")?,
-            txt_out: lin(inner, inner, &vb, "txt_in.out_layer")?,
+            txt_in: lin(cfg.context_in_dim, inner, vb, "txt_in.in_layer")?,
+            txt_out: lin(inner, inner, vb, "txt_in.out_layer")?,
             time_in: lin(
                 TIMESTEP_DIM,
                 inner,
-                &vb,
+                vb,
                 "time_text_embed.timestep_embedder.linear_1",
             )?,
             time_out: lin(
                 inner,
                 inner,
-                &vb,
+                vb,
                 "time_text_embed.timestep_embedder.linear_2",
             )?,
-            modulation: lin(inner, 4 * inner, &vb, "modulation.1")?,
+            modulation: lin(inner, 4 * inner, vb, "modulation.1")?,
             blocks,
-            norm_out: lin(inner, inner, &vb, "norm_out.linear")?,
-            proj_out: lin(inner, cfg.out_channels, &vb, "proj_out")?,
+            norm_out: lin(inner, inner, vb, "norm_out.linear")?,
+            proj_out: lin(inner, cfg.out_channels, vb, "proj_out")?,
             training_preparation: TrainingPreparation::default(),
         })
+    }
+
+    /// Whether the transformer streams `transformer_blocks.{i}` per window instead of holding all
+    /// blocks resident on `self.device`.
+    pub fn is_block_streamed(&self) -> bool {
+        self.blocks.is_streamed()
+    }
+
+    /// Declarative [`BlockStackLayout`] for Qwen-Image 2.1 given block count and streamability.
+    pub fn block_stack_layout_for(num_blocks: usize, streamable: bool) -> BlockStackLayout {
+        BlockStackLayout::single_group(
+            "qwen_image_2_1",
+            BlockGroupLayout::new(
+                "transformer_blocks",
+                "transformer_blocks.",
+                BlockGroupKind::SingleStream,
+                num_blocks,
+            )
+            .with_streamable(streamable)
+            .with_perturbation(true),
+        )
+    }
+
+    /// Declarative [`BlockStackLayout`] describing Qwen-Image 2.1's single-stream DiT stack.
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        Self::block_stack_layout_for(self.num_blocks(), self.is_block_streamed())
     }
 
     /// Visit every adaptable projection under its diffusers dotted key — the candle twin of the MLX
@@ -969,7 +1166,14 @@ impl QwenImage21Transformer {
             &mut self.time_out,
         )?;
         visitor("modulation.1", &mut self.modulation)?;
-        for (index, block) in self.blocks.iter_mut().enumerate() {
+        let TransformerBlocks::Resident(blocks) = &mut self.blocks else {
+            return Err(candle_core::Error::Msg(
+                "qwen_image_2_1: runtime adapters require a resident transformer (cannot install \
+                 onto a block-streamed DiT)"
+                    .to_owned(),
+            ));
+        };
+        for (index, block) in blocks.iter_mut().enumerate() {
             let prefix = format!("transformer_blocks.{index}");
             for (name, linear) in [
                 ("attn.to_q", &mut block.attn.to_q),
@@ -1124,10 +1328,108 @@ impl QwenImage21Transformer {
         let geometry = &prelude.geometry;
         let m = geometry.modulation(&prelude.modulation)?;
         let mut x = prelude.x.clone();
-        for (index, block) in self.blocks.iter().enumerate().take(last + 1) {
-            x = block.forward(index, &x, &m, geometry, Ops::Fused, &mut trace)?;
+        let take_count = (last + 1).min(self.num_blocks());
+        match &self.blocks {
+            TransformerBlocks::Resident(blocks) => {
+                for (index, block) in blocks.iter().enumerate().take(take_count) {
+                    x = block.forward(index, &x, &m, geometry, Ops::Fused, &mut trace)?;
+                }
+            }
+            TransformerBlocks::Streamed {
+                weights, config, ..
+            } => {
+                for index in 0..take_count {
+                    let block =
+                        Block::new(config, &weights.pp(format!("transformer_blocks.{index}")))?;
+                    x = block.forward(index, &x, &m, geometry, Ops::Fused, &mut trace)?;
+                }
+            }
         }
         Ok(sink)
+    }
+
+    fn run_block_stack(
+        &self,
+        init: Tensor,
+        pag_perturb: Option<&[bool]>,
+        prefix_len: usize,
+        transformer_window: Option<usize>,
+        cancel: &CancelFlag,
+        mut run_block: impl FnMut(&Block, usize, Tensor, bool) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        let num_blocks = self.num_blocks();
+        if let Some(mask) = pag_perturb {
+            if mask.len() != num_blocks {
+                return Err(Error::Msg(format!(
+                    "qwen_image_2_1 PAG: perturb mask length {} does not match {} blocks",
+                    mask.len(),
+                    num_blocks
+                )));
+            }
+        }
+        if num_blocks == 0 {
+            return Ok(init);
+        }
+        let pag_layers: Vec<u32> = pag_perturb
+            .map(|mask| {
+                mask.iter()
+                    .enumerate()
+                    .filter_map(|(i, &p)| p.then_some(i as u32))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let stack = CandleBlockStack::new(self.block_stack_layout())?;
+        let mut stack_config = BlockStackConfig::resident_default();
+        if !pag_layers.is_empty() {
+            stack_config = stack_config.with_branch(BranchKind::Pag).with_perturbation(
+                BlockPerturbationPolicy::pag_layers(&pag_layers, prefix_len, BranchSet::PAG),
+            );
+        }
+        match &self.blocks {
+            TransformerBlocks::Resident(blocks) => {
+                let mut hooks =
+                    candle_gen::step_cache::StepCacheSingleBlockHooks::new(NoopBlockHooks);
+                let (out, _) = stack.run_resident(
+                    0,
+                    blocks,
+                    &stack_config,
+                    cancel,
+                    init,
+                    &mut hooks,
+                    |block, x, _kv, ctx| {
+                        run_block(block, ctx.local_index, x, ctx.perturbation.is_active())
+                    },
+                )?;
+                Ok(out)
+            }
+            TransformerBlocks::Streamed {
+                weights, config, ..
+            } => {
+                let window = transformer_window.unwrap_or(num_blocks).max(1);
+                let streamed_cfg = stack_config
+                    .with_window(Some(window))
+                    .with_cancel_per_block(true);
+                let mut hooks =
+                    candle_gen::step_cache::StepCacheSingleBlockHooks::new(NoopBlockHooks);
+                let (out, _) = candle_gen::block_stack::run_streamed(
+                    &stack,
+                    &self.device,
+                    0,
+                    &streamed_cfg,
+                    cancel,
+                    init,
+                    &mut hooks,
+                    || Ok(weights.clone()),
+                    |view, index| {
+                        Block::new(config, &view.pp(format!("transformer_blocks.{index}")))
+                    },
+                    |block, x, _kv, ctx| {
+                        run_block(block, ctx.local_index, x, ctx.perturbation.is_active())
+                    },
+                )?;
+                Ok(out)
+            }
+        }
     }
 
     fn run_joint(
@@ -1151,37 +1453,60 @@ impl QwenImage21Transformer {
         layout: &JointLayout,
         ops: Ops,
         pag_perturb: Option<&[bool]>,
+        trace: Trace<'_>,
+    ) -> Result<Tensor> {
+        self.run_joint_pag_planned(
+            text,
+            images,
+            timestep,
+            layout,
+            ops,
+            pag_perturb,
+            default_attention_plan(),
+            None,
+            &CancelFlag::default(),
+            trace,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_joint_pag_planned(
+        &self,
+        text: &Tensor,
+        images: &[&Tensor],
+        timestep: f32,
+        layout: &JointLayout,
+        ops: Ops,
+        pag_perturb: Option<&[bool]>,
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: Option<usize>,
+        cancel: &CancelFlag,
         mut trace: Trace<'_>,
     ) -> Result<Tensor> {
-        if let Some(mask) = pag_perturb {
-            if mask.len() != self.blocks.len() {
-                return Err(Error::Msg(format!(
-                    "qwen_image_2_1 PAG: perturb mask length {} does not match {} blocks",
-                    mask.len(),
-                    self.blocks.len()
-                )));
-            }
-        }
         let prelude = self.prelude(text, images, timestep, layout, &mut trace)?;
         let geometry = &prelude.geometry;
         let m = geometry.modulation(&prelude.modulation)?;
         let out_scale = geometry.select(&prelude.out_rows, 0)?;
-        let mut x = prelude.x.clone();
-        for (index, block) in self.blocks.iter().enumerate() {
-            let perturb = pag_perturb
-                .and_then(|mask| mask.get(index).copied())
-                .unwrap_or(false);
-            x = block.forward_with_pag(
-                index,
-                &x,
-                &m,
-                geometry,
-                BlockAttention::Prefill { capture: None },
-                ops,
-                perturb,
-                &mut trace,
-            )?;
-        }
+        let x = self.run_block_stack(
+            prelude.x.clone(),
+            pag_perturb,
+            geometry.prefix_len,
+            transformer_window,
+            cancel,
+            |block, index, x, perturb| {
+                block.forward_with_pag(
+                    index,
+                    &x,
+                    &m,
+                    geometry,
+                    BlockAttention::Prefill { capture: None },
+                    ops,
+                    attention_plan,
+                    perturb,
+                    &mut trace,
+                )
+            },
+        )?;
         self.head(&x, &out_scale, geometry, &mut trace)
     }
 
@@ -1406,35 +1731,54 @@ impl QwenImage21Transformer {
     }
 
     /// [`Self::forward_joint_extract`] plus the token count the block stack ran on (read off the
-    /// stack's own output), for the denoise loop's report.
-    pub(crate) fn extract_counted(
+    /// stack's own output), for the denoise loop's report, parameterized by [`AttentionPlan`] and
+    /// optional block-streaming window.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn extract_counted_planned(
         &self,
         text: &Tensor,
         images: &[&Tensor],
         timestep: f32,
         layout: &JointLayout,
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: Option<usize>,
+        cancel: &CancelFlag,
     ) -> Result<(Tensor, PrefixKvCache, usize)> {
-        self.run_joint_extract(text, images, timestep, layout, Trace(None))
+        self.run_joint_extract_planned(
+            text,
+            images,
+            timestep,
+            layout,
+            attention_plan,
+            transformer_window,
+            cancel,
+            Trace(None),
+        )
     }
 
-    /// [`Self::forward_joint_cached`] plus the token count the block stack ran on.
-    pub(crate) fn cached_counted(
-        &self,
-        target: &Tensor,
-        timestep: f32,
-        cache: &PrefixKvCache,
-    ) -> Result<(Tensor, usize)> {
-        self.run_joint_cached(target, timestep, cache, Trace(None))
-    }
-
-    pub(crate) fn cached_counted_pag(
+    /// [`Self::forward_joint_cached`] plus the token count the block stack ran on, parameterized
+    /// by PAG perturbation, [`AttentionPlan`], and optional block-streaming window.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cached_counted_pag_planned(
         &self,
         target: &Tensor,
         timestep: f32,
         cache: &PrefixKvCache,
         pag_perturb: Option<&[bool]>,
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: Option<usize>,
+        cancel: &CancelFlag,
     ) -> Result<(Tensor, usize)> {
-        self.run_joint_cached_pag(target, timestep, cache, pag_perturb, Trace(None))
+        self.run_joint_cached_pag_planned(
+            target,
+            timestep,
+            cache,
+            pag_perturb,
+            attention_plan,
+            transformer_window,
+            cancel,
+            Trace(None),
+        )
     }
 
     /// The typed refusal upstream raises for `kv_cache` without `causal_condition`.
@@ -1456,6 +1800,30 @@ impl QwenImage21Transformer {
         images: &[&Tensor],
         timestep: f32,
         layout: &JointLayout,
+        trace: Trace<'_>,
+    ) -> Result<(Tensor, PrefixKvCache, usize)> {
+        self.run_joint_extract_planned(
+            text,
+            images,
+            timestep,
+            layout,
+            default_attention_plan(),
+            None,
+            &CancelFlag::default(),
+            trace,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_joint_extract_planned(
+        &self,
+        text: &Tensor,
+        images: &[&Tensor],
+        timestep: f32,
+        layout: &JointLayout,
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: Option<usize>,
+        cancel: &CancelFlag,
         mut trace: Trace<'_>,
     ) -> Result<(Tensor, PrefixKvCache, usize)> {
         self.require_causal_condition()?;
@@ -1464,28 +1832,36 @@ impl QwenImage21Transformer {
         let m = geometry.modulation(&prelude.modulation)?;
         let out_scale = geometry.select(&prelude.out_rows, 0)?;
         let mut layers: Vec<(Tensor, Tensor)> = Vec::with_capacity(self.blocks.len());
-        let mut x = prelude.x.clone();
-        for (index, block) in self.blocks.iter().enumerate() {
-            // The slot is filled inside the block's attention with owned, prefix-sized copies; the
-            // block's full `[1, heads, prefix + target, head_dim]` K/V never leave it.
-            let mut captured: Option<(Tensor, Tensor)> = None;
-            x = block.forward_with(
-                index,
-                &x,
-                &m,
-                geometry,
-                BlockAttention::Prefill {
-                    capture: Some(&mut captured),
-                },
-                Ops::Fused,
-                &mut trace,
-            )?;
-            layers.push(captured.ok_or_else(|| {
-                Error::Msg(format!(
-                    "qwen_image_2_1: block {index} captured no prefix K/V"
-                ))
-            })?);
-        }
+        let x = self.run_block_stack(
+            prelude.x.clone(),
+            None,
+            geometry.prefix_len,
+            transformer_window,
+            cancel,
+            |block, index, x, _perturb| {
+                // The slot is filled inside the block's attention with owned, prefix-sized copies;
+                // the block's full `[1, heads, prefix + target, head_dim]` K/V never leave it.
+                let mut captured: Option<(Tensor, Tensor)> = None;
+                let next_x = block.forward_with(
+                    index,
+                    &x,
+                    &m,
+                    geometry,
+                    BlockAttention::Prefill {
+                        capture: Some(&mut captured),
+                    },
+                    Ops::Fused,
+                    attention_plan,
+                    &mut trace,
+                )?;
+                layers.push(captured.ok_or_else(|| {
+                    Error::Msg(format!(
+                        "qwen_image_2_1: block {index} captured no prefix K/V"
+                    ))
+                })?);
+                Ok(next_x)
+            },
+        )?;
         let block_tokens = x.dim(1)?;
         let velocity = self.head(&x, &out_scale, geometry, &mut trace)?;
 
@@ -1510,15 +1886,28 @@ impl QwenImage21Transformer {
         cache: &PrefixKvCache,
         trace: Trace<'_>,
     ) -> Result<(Tensor, usize)> {
-        self.run_joint_cached_pag(target, timestep, cache, None, trace)
+        self.run_joint_cached_pag_planned(
+            target,
+            timestep,
+            cache,
+            None,
+            default_attention_plan(),
+            None,
+            &CancelFlag::default(),
+            trace,
+        )
     }
 
-    fn run_joint_cached_pag(
+    #[allow(clippy::too_many_arguments)]
+    fn run_joint_cached_pag_planned(
         &self,
         target: &Tensor,
         timestep: f32,
         cache: &PrefixKvCache,
         pag_perturb: Option<&[bool]>,
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: Option<usize>,
+        cancel: &CancelFlag,
         mut trace: Trace<'_>,
     ) -> Result<(Tensor, usize)> {
         self.require_causal_condition()?;
@@ -1553,22 +1942,27 @@ impl QwenImage21Transformer {
         let geometry = cache.target_geometry(self.cfg.inner_dim());
         let m = geometry.modulation(&modulation)?;
         let out_scale = geometry.select(&out_rows, 0)?;
-        let mut x = x;
-        for (index, (block, (k, v))) in self.blocks.iter().zip(&cache.layers).enumerate() {
-            let perturb = pag_perturb
-                .and_then(|mask| mask.get(index).copied())
-                .unwrap_or(false);
-            x = block.forward_with_pag(
-                index,
-                &x,
-                &m,
-                &geometry,
-                BlockAttention::Cached { k, v },
-                Ops::Fused,
-                perturb,
-                &mut trace,
-            )?;
-        }
+        let x = self.run_block_stack(
+            x,
+            pag_perturb,
+            geometry.prefix_len,
+            transformer_window,
+            cancel,
+            |block, index, x, perturb| {
+                let (k, v) = &cache.layers[index];
+                block.forward_with_pag(
+                    index,
+                    &x,
+                    &m,
+                    &geometry,
+                    BlockAttention::Cached { k, v },
+                    Ops::Fused,
+                    attention_plan,
+                    perturb,
+                    &mut trace,
+                )
+            },
+        )?;
         let block_tokens = x.dim(1)?;
         Ok((
             self.head(&x, &out_scale, &geometry, &mut trace)?,
@@ -1675,22 +2069,28 @@ impl QwenImage21Transformer {
         }
         // One block's concatenated QKV temporarily coexists with its old bases. After each
         // replacement those bases are storage-sharing views, so no duplicate retained weight.
-        let packing_peak = self
-            .blocks
-            .iter()
-            .filter(|block| block.attn.qkv_pack.is_none())
-            .filter(|block| {
-                [&block.attn.to_q, &block.attn.to_k, &block.attn.to_v]
-                    .iter()
-                    .all(|layer| {
-                        layer
-                            .dense_base()
-                            .is_some_and(|base| !base.weight().track_op())
-                    })
-            })
-            .map(|_| 3 * inner * inner * width)
-            .max()
-            .unwrap_or(0);
+        let packing_peak = match &self.blocks {
+            TransformerBlocks::Resident(blocks) => blocks
+                .iter()
+                .filter(|block| block.attn.qkv_pack.is_none())
+                .filter(|block| {
+                    [&block.attn.to_q, &block.attn.to_k, &block.attn.to_v]
+                        .iter()
+                        .all(|layer| {
+                            layer
+                                .dense_base()
+                                .is_some_and(|base| !base.weight().track_op())
+                        })
+                })
+                .map(|_| 3 * inner * inner * width)
+                .max()
+                .unwrap_or(0),
+            TransformerBlocks::Streamed { .. } => {
+                return Err(Error::Msg(
+                    "qwen_image_2_1: prepare_training requires resident transformer blocks".into(),
+                ));
+            }
+        };
         if bytes.saturating_add(packing_peak) > available_bytes {
             return Err(Error::Msg(format!("qwen_image_2_1: training preparation requires {bytes} retained bytes plus {packing_peak} temporary packing bytes, available {available_bytes}")));
         }
@@ -1744,14 +2144,17 @@ impl QwenImage21Transformer {
                 prepared.geometry.push((layout.clone(), cos, sin));
             }
         }
-        for block in &mut self.blocks {
-            if candle_gen::train::comparison::projection_enabled() && block.attn.qkv_pack.is_none()
-            {
-                block.attn.qkv_pack = FrozenProjectionPack::prepare_adapt(&mut [
-                    &mut block.attn.to_q,
-                    &mut block.attn.to_k,
-                    &mut block.attn.to_v,
-                ])?;
+        if let TransformerBlocks::Resident(blocks) = &mut self.blocks {
+            for block in blocks {
+                if candle_gen::train::comparison::projection_enabled()
+                    && block.attn.qkv_pack.is_none()
+                {
+                    block.attn.qkv_pack = FrozenProjectionPack::prepare_adapt(&mut [
+                        &mut block.attn.to_q,
+                        &mut block.attn.to_k,
+                        &mut block.attn.to_v,
+                    ])?;
+                }
             }
         }
         self.training_preparation = prepared;
@@ -1842,10 +2245,15 @@ impl QwenImage21Transformer {
         modulation: &Tensor,
         geometry: &JointGeometry,
     ) -> Result<Tensor> {
-        let block = self.blocks.get(index).ok_or_else(|| {
+        let TransformerBlocks::Resident(blocks) = &self.blocks else {
+            return Err(Error::Unsupported(
+                "qwen_image_2_1: train_block requires a resident transformer".into(),
+            ));
+        };
+        let block = blocks.get(index).ok_or_else(|| {
             Error::Msg(format!(
                 "qwen_image_2_1: block {index} out of range ({} blocks)",
-                self.blocks.len()
+                blocks.len()
             ))
         })?;
         let m = geometry.modulation(modulation)?;
@@ -1862,6 +2270,46 @@ impl QwenImage21Transformer {
     ) -> Result<Tensor> {
         let out_scale = geometry.select(out_rows, 0)?;
         self.head(x, &out_scale, geometry, &mut Trace(None))
+    }
+
+    pub(crate) fn train_blocks(&self) -> Result<&[Block]> {
+        match &self.blocks {
+            TransformerBlocks::Resident(blocks) => Ok(blocks),
+            TransformerBlocks::Streamed { .. } => Err(Error::Unsupported(
+                "qwen_image_2_1: trainer block swap requires materialized/host-swappable blocks"
+                    .into(),
+            )),
+        }
+    }
+
+    pub(crate) fn train_blocks_mut(&mut self) -> Result<&mut [Block]> {
+        match &mut self.blocks {
+            TransformerBlocks::Resident(blocks) => Ok(blocks),
+            TransformerBlocks::Streamed { .. } => Err(Error::Unsupported(
+                "qwen_image_2_1: trainer block swap requires materialized/host-swappable blocks"
+                    .into(),
+            )),
+        }
+    }
+
+    /// Frozen trunk weight bytes that remain device-resident when blocks stream 1 at a time (`SW-7433`).
+    pub fn trunk_weight_bytes(&self) -> u64 {
+        self.img_in
+            .base_weight_bytes()
+            .saturating_add(self.proj_out.base_weight_bytes())
+    }
+
+    /// Run block `index` through a [`HostBlockWindow`] for 1-block-window streamed training (`SW-7433`).
+    pub(crate) fn train_block_windowed(
+        window: &HostBlockWindow<'_, Block>,
+        index: usize,
+        x: &Tensor,
+        modulation: &Tensor,
+        geometry: &JointGeometry,
+    ) -> Result<Tensor> {
+        let block = window.stage_block(index)?;
+        let m = geometry.modulation(modulation)?;
+        block.forward(index, x, &m, geometry, Ops::Composable, &mut Trace(None))
     }
 }
 
@@ -1991,21 +2439,26 @@ mod tests {
             .split("#[cfg(test)]")
             .next()
             .expect("the file has a shipped half");
-        let calls = shipped.matches("sdpa_budgeted_bhsd(").count();
-        assert_eq!(calls, 2, "one training dispatch and one inference dispatch");
-        // Both SDPA calls forward the parameter, and exactly one production call site supplies the
-        // constant. This is what catches `block_causal_attention` hardcoding a budget of its own
-        // and ignoring its argument — a mutation the equivalence test below cannot see, because
-        // both of its branches would then take the same path and agree trivially.
+        let training_calls = shipped.matches("training_sdpa_budgeted_bhsd(").count();
+        let inference_calls = shipped.matches("sdpa_planned_bhsd(").count();
+        assert_eq!(training_calls, 1, "one training dispatch");
+        assert_eq!(inference_calls, 1, "one inference dispatch");
+        // Both SDPA calls forward the caller's budget/plan, and `default_attention_plan()`
+        // supplies the F-003 i32-overflow budget constant. This catches `block_causal_attention`
+        // hardcoding a budget of its own and ignoring its argument.
         assert_eq!(
             shipped.matches("softmax, budget").count(),
-            calls,
-            "every SDPA call must forward the `budget` parameter"
+            training_calls,
+            "training SDPA call must forward the `budget` parameter"
         );
         assert_eq!(
-            shipped.matches("candle_gen::ATTN_SCORES_BUDGET,\n").count(),
-            1,
-            "exactly one production call site supplies the budget constant"
+            shipped.matches("softmax, attention_plan").count(),
+            inference_calls,
+            "inference SDPA call must forward the `attention_plan` parameter"
+        );
+        assert!(
+            shipped.contains("candle_gen::ATTN_SCORES_BUDGET"),
+            "default attention plan must supply the F-003 budget constant"
         );
         // Code only — the prose above names the sentinel to explain why it is wrong.
         assert!(
@@ -2827,7 +3280,7 @@ mod tests {
             &layout.prefix_segments(),
             prefix,
             &candle_nn::ops::softmax_last_dim,
-            usize::MAX,
+            AttentionPlan::UNBOUNDED,
             false,
             false,
         )
@@ -2840,7 +3293,7 @@ mod tests {
             &layout.prefix_segments(),
             prefix,
             &candle_nn::ops::softmax_last_dim,
-            usize::MAX,
+            AttentionPlan::UNBOUNDED,
             false,
             true,
         )
@@ -2884,6 +3337,8 @@ mod tests {
         budget: usize,
         training: bool,
     ) -> Result<Tensor> {
+        let plan =
+            AttentionPlan::budgeted(candle_gen::attention::attention_budget_from_usize(budget));
         block_causal_attention_pag(
             q,
             k,
@@ -2892,10 +3347,180 @@ mod tests {
             prefix_segments,
             prefix_len,
             softmax,
-            budget,
+            plan,
             training,
             false,
         )
+    }
+
+    /// Tiny synthetic numerical parity test (SW-7438 / OPT-11): verifies that combining
+    /// block-causal chunked attention (forcing multiple query chunks across causal text segments,
+    /// bidirectional reference image segments, target rows, and cached decode) with 1-block and
+    /// 2-block streaming through `CandleBlockStack` matches the resident unbounded transformer
+    /// within tight f32 tolerance across T2I, multi-segment edit, and prefix-KV-cached decode.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_block_stream_and_chunked_attention_parity() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../mlx-gen/mlx-gen-qwen-image-2-1/tests/fixtures/tiny-snapshot");
+        let cfg = TransformerConfig::from_json_file(&root.join("transformer/config.json")).unwrap();
+        let resident = tiny_dit();
+        let vb = candle_gen::loader::component_vb(
+            &root,
+            "transformer",
+            DType::F32,
+            &Device::Cpu,
+            "opt11_stream",
+        )
+        .unwrap();
+        let streamed = QwenImage21Transformer::new_block_streamed(&cfg, vb).unwrap();
+        assert!(!resident.is_block_streamed());
+        assert!(streamed.is_block_streamed());
+        assert_eq!(resident.num_blocks(), streamed.num_blocks());
+
+        let layout = JointLayout {
+            segments: vec![
+                Segment::Text { len: 5 },
+                Segment::Image {
+                    height: 2,
+                    width: 2,
+                },
+                Segment::Text { len: 3 },
+                Segment::Image {
+                    height: 2,
+                    width: 3,
+                },
+            ],
+        };
+        let mk = |dims: &[usize], seed: usize| -> Tensor {
+            let n: usize = dims.iter().product();
+            let vals: Vec<f32> = (0..n)
+                .map(|i| (((i * 19 + seed * 37) % 101) as f32 / 101.0) - 0.5)
+                .collect();
+            Tensor::from_vec(vals, dims, &Device::Cpu).unwrap()
+        };
+        let text = mk(&[1, 8, cfg.context_in_dim], 1);
+        let ref_img = mk(&[1, 4, cfg.in_channels], 2);
+        let target = mk(&[1, 6, cfg.in_channels], 3);
+        let images = [&ref_img, &target];
+        let cancel = CancelFlag::default();
+
+        // Tight score budget forces multiple query-row chunks across text, ref, target, and cached.
+        let tight_plan = AttentionPlan::budgeted(AttentionBudget::from_score_elements(32, false))
+            .with_cancel(&cancel);
+
+        let want_prefill = resident
+            .forward_joint(&text, &images, 0.625, &layout)
+            .unwrap();
+
+        for window in [1usize, 2] {
+            candle_gen::attention::chunk_probe::reset();
+            let got_prefill = streamed
+                .run_joint_pag_planned(
+                    &text,
+                    &images,
+                    0.625,
+                    &layout,
+                    Ops::Fused,
+                    None,
+                    tight_plan,
+                    Some(window),
+                    &cancel,
+                    Trace(None),
+                )
+                .unwrap();
+            assert!(
+                candle_gen::attention::chunk_probe::max_chunk_count() > 1,
+                "tight attention budget must exercise multi-chunk block-causal SDPA (window={window})"
+            );
+            let max_diff = (&want_prefill - &got_prefill)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap();
+            assert!(
+                max_diff < 1e-5,
+                "prefill resident vs optimized (window={window}) max_diff={max_diff}"
+            );
+        }
+
+        // Prefix KV cache extract + cached decode parity under streamed window=1 + chunked attn.
+        let (want_ext, want_cache) = resident
+            .forward_joint_extract(&text, &images, 0.75, &layout)
+            .unwrap();
+        let target_step2 = mk(&[1, 6, cfg.in_channels], 9);
+        let want_cached = resident
+            .forward_joint_cached(&target_step2, 0.25, &want_cache)
+            .unwrap();
+
+        candle_gen::attention::chunk_probe::reset();
+        let (got_ext, got_cache, _) = streamed
+            .extract_counted_planned(&text, &images, 0.75, &layout, tight_plan, Some(1), &cancel)
+            .unwrap();
+        let ext_diff = (&want_ext - &got_ext)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(ext_diff < 1e-5, "extract max_diff={ext_diff}");
+
+        candle_gen::attention::chunk_probe::reset();
+        let (got_cached, _) = streamed
+            .cached_counted_pag_planned(
+                &target_step2,
+                0.25,
+                &got_cache,
+                None,
+                tight_plan,
+                Some(1),
+                &cancel,
+            )
+            .unwrap();
+        assert!(
+            candle_gen::attention::chunk_probe::max_chunk_count() > 1,
+            "tight attention budget must exercise multi-chunk cached decode SDPA"
+        );
+        let cached_diff = (&want_cached - &got_cached)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(cached_diff < 1e-5, "cached decode max_diff={cached_diff}");
+
+        // Cancellation mid-streamed-forward surfaces typed Error::Canceled.
+        let canceled = CancelFlag::default();
+        canceled.cancel();
+        let err = streamed
+            .run_joint_pag_planned(
+                &text,
+                &images,
+                0.5,
+                &layout,
+                Ops::Fused,
+                None,
+                AttentionPlan::budgeted(AttentionBudget::from_score_elements(32, false))
+                    .with_cancel(&canceled),
+                Some(1),
+                &canceled,
+                Trace(None),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Canceled),
+            "expected Error::Canceled, got {err:?}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::resident_vs_optimized_block_stream_and_chunked_attention_parity");
     }
 }
 

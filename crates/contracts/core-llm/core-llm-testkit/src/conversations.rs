@@ -10,7 +10,7 @@
 //! | key | meaning |
 //! |-----|---------|
 //! | `id` | its name in the record |
-//! | `turns` | user turns in order: `{"text", "images": [path, …]}` (`images` optional, placed before the text) |
+//! | `turns` | user turns in order: `{"text", "images": [path, …]}` (`images` optional, placed before the text). A turn can override `thinking`, `schema` or `constraint`, and set `disable_tools: true` for that turn. |
 //! | `max_new_tokens` | the budget of each reply |
 //! | `system` | optional system prompt |
 //! | `thinking` | optional [`BenchThinking`] spelling (default `default`) |
@@ -21,6 +21,7 @@
 //! | `tool_results` | tool name → the result text returned for every call to it |
 //! | `schema` | optional JSON Schema every reply is constrained to |
 //! | `constraint` | optional `"json"`: every reply is any JSON value (not with `schema`) |
+//! | `image_soft_token_budget` | optional Gemma 4 soft-token budget (`70`, `140`, `280`, `560`, `1120`) on a conversation or turn |
 //!
 //! When a reply calls tools, their results are appended and the model replies again, at most
 //! [`MAX_TOOL_ROUNDS`] times per user turn.
@@ -28,8 +29,9 @@
 use crate::speculative::{bench_sample, load_report_json, observe_with, Observed};
 use crate::{parse_bench_sampling, BenchMemory, BenchOption, BenchThinking};
 use core_llm::{
-    AdaptiveSpeculativeReport, Constraint, Content, ImageRef, JsonSchema, Message, Role,
-    SpeculativeProposer, TextLlm, TextLlmRequest, ToolSpec,
+    AdaptiveSpeculativeReport, Constraint, ConstraintKind, Content, ImageRef, ImageSoftTokenBudget,
+    JsonSchema, Message, ReasoningEffort, Role, Sampling, SpeculativeProposer, TextLlm,
+    TextLlmCapabilities, TextLlmRequest, ToolSpec,
 };
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -47,8 +49,40 @@ pub fn run_conversations(
     provider: &dyn TextLlm,
     scenario: &Path,
     output: &Path,
+    header: Map<String, Value>,
+    memory: Option<&BenchMemory<'_>>,
+) -> Result<Value, String> {
+    run_conversations_with_guard(provider, scenario, output, header, memory, &mut ())
+}
+
+/// Scope a qualification request's operational controls around exactly one ordinary reply.
+pub trait ConversationRequestGuard {
+    /// Prepare the exact request outside its timed sample and inspect the provider after it returns.
+    fn run<T>(
+        &mut self,
+        request: &TextLlmRequest,
+        observe: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String>;
+}
+
+impl ConversationRequestGuard for () {
+    fn run<T>(
+        &mut self,
+        _: &TextLlmRequest,
+        observe: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        observe()
+    }
+}
+
+/// Play the same scenario and measure its ordinary replies under an optional request guard.
+pub fn run_conversations_with_guard(
+    provider: &dyn TextLlm,
+    scenario: &Path,
+    output: &Path,
     mut header: Map<String, Value>,
     memory: Option<&BenchMemory<'_>>,
+    guard: &mut impl ConversationRequestGuard,
 ) -> Result<Value, String> {
     let spec = read_json(scenario)?;
     let conversations = spec["conversations"]
@@ -61,11 +95,18 @@ pub fn run_conversations(
             .as_ref()
             .map_or(Value::Null, load_report_json),
     );
+    header.insert(
+        "adapter_digest".into(),
+        json!(provider
+            .adapter_identity()
+            .map(|adapter| &adapter.adapter_digest)),
+    );
     let capabilities = &provider.descriptor().capabilities;
     let proposers = SpeculativeProposer::ALL
         .into_iter()
         .filter(|&p| capabilities.proposer(p).is_some());
     header.insert("proposers".into(), json!(proposers.collect::<Vec<_>>()));
+    header.insert("capabilities".into(), capabilities_json(capabilities));
     header.insert(
         "memory".into(),
         memory.map_or(Value::Null, BenchMemory::to_json),
@@ -81,7 +122,7 @@ pub fn run_conversations(
             return Ok(record);
         };
         let mut replies = Vec::new();
-        let error = run_conversation(provider, conversation, memory, &mut replies).err();
+        let error = run_conversation(provider, conversation, memory, &mut replies, guard).err();
         done.push(json!({
             "id": conversation["id"],
             "speculative": conversation["speculative"],
@@ -89,6 +130,53 @@ pub fn run_conversations(
             "error": error,
         }));
     }
+}
+
+/// What the loaded model advertises (its descriptor's [`TextLlmCapabilities`]), as the record's
+/// `capabilities` (SW-7388): a release manifest takes a build's efforts and capabilities from it.
+pub fn capabilities_json(caps: &TextLlmCapabilities) -> Value {
+    let sampling = |s: &Sampling| {
+        json!({
+            "temperature": s.temperature,
+            "top_p": s.top_p,
+            "top_k": s.top_k,
+            "presence_penalty": s.presence_penalty,
+            "repetition_penalty": s.repetition_penalty,
+        })
+    };
+    json!({
+        "max_context_tokens": caps.max_context_tokens,
+        "max_new_tokens": caps.max_new_tokens,
+        "supports_system_prompt": caps.supports_system_prompt,
+        "supports_vision": caps.supports_vision,
+        "supports_video": caps.supports_video,
+        "supports_audio": caps.supports_audio,
+        "supports_thinking": caps.supports_thinking,
+        "supports_reasoning_effort": caps.supports_reasoning_effort,
+        "reasoning_efforts": caps
+            .reasoning_efforts
+            .iter()
+            .map(|effort| ReasoningEffort::as_str(*effort))
+            .collect::<Vec<_>>(),
+        "model_sampling_defaults": caps.model_sampling_defaults.map(|d| json!({
+            "thinking": sampling(&d.thinking),
+            "non_thinking": sampling(&d.non_thinking),
+        })),
+        "supports_preserve_thinking": caps.supports_preserve_thinking,
+        "supports_tools": caps.supports_tools,
+        "speculative": caps.speculative_proposers(),
+        "tree_verify": caps.tree_verify,
+        "prefix_checkpoints": caps.prefix_checkpoints,
+        "supported_constraints": caps
+            .supported_constraints
+            .iter()
+            .map(|kind| match kind {
+                ConstraintKind::Json => "json",
+                ConstraintKind::JsonSchema => "json_schema",
+            })
+            .collect::<Vec<_>>(),
+        "supports_lora_adapter": caps.supports_lora_adapter,
+    })
 }
 
 /// What a backend's decoder was given for a sequence, without the backend's tensors.
@@ -130,6 +218,11 @@ pub fn run_reference_sequence(
         .and_then(|all| all.iter().find(|c| c["id"] == *id))
         .ok_or_else(|| format!("the scenario has no conversation {id}"))?;
     let mut request = request(spec)?;
+    if let Some(turn_budget) =
+        parse_image_soft_token_budget(spec["turns"][0].get("image_soft_token_budget"))?
+    {
+        request.image_soft_token_budget = Some(turn_budget);
+    }
     request.messages.push(user_message(&spec["turns"][0])?);
     let greedy = token_ids(&reference["greedy"])?;
     let top: Vec<Vec<u32>> = reference["top_ids"]
@@ -184,6 +277,7 @@ fn run_conversation(
     spec: &Value,
     memory: Option<&BenchMemory<'_>>,
     replies: &mut Vec<Value>,
+    guard: &mut impl ConversationRequestGuard,
 ) -> Result<(), String> {
     let mut request = request(spec)?;
     if let Some(option) = spec.get("speculative") {
@@ -192,13 +286,38 @@ fn run_conversation(
         request.speculative = Some(speculative);
         request.speculative_verify = verify;
     }
+    let default_budget = request.image_soft_token_budget;
     let turns = spec["turns"]
         .as_array()
         .ok_or("a conversation needs a `turns` array")?;
+    let (thinking, effort) = (request.thinking, request.reasoning_effort);
+    let constraint = request.constraint.clone();
+    let tools = request.tools.clone();
     for (turn, user) in turns.iter().enumerate() {
+        request.image_soft_token_budget =
+            match parse_image_soft_token_budget(user.get("image_soft_token_budget"))? {
+                Some(budget) => Some(budget),
+                None => default_budget,
+            };
+        (request.thinking, request.reasoning_effort) = (thinking, effort);
+        if let Some(mode) = user.get("thinking") {
+            BenchThinking::parse(mode.as_str().ok_or("turn thinking must be a string")?)?
+                .apply(&mut request);
+        }
+        request.constraint = if user.get("schema").is_some() || user.get("constraint").is_some() {
+            parse_constraint(user)?
+        } else {
+            constraint.clone()
+        };
+        match user.get("disable_tools") {
+            Some(Value::Bool(true)) => request.tools.clear(),
+            Some(Value::Bool(false)) | None => request.tools.clone_from(&tools),
+            _ => return Err("turn disable_tools must be a boolean".into()),
+        }
         request.messages.push(user_message(user)?);
         for round in 0.. {
-            let reply = observe_with(provider, &request, memory)
+            let reply = guard
+                .run(&request, || observe_with(provider, &request, memory))
                 .map_err(|e| format!("turn {turn} round {round}: {e}"))?;
             replies.push(reply_json(turn, round, &reply));
             let calls = reply.tool_calls.clone();
@@ -225,7 +344,7 @@ fn run_conversation(
 }
 
 /// The conversation's request before its first user turn.
-fn request(spec: &Value) -> Result<TextLlmRequest, String> {
+pub(crate) fn request(spec: &Value) -> Result<TextLlmRequest, String> {
     let max_new_tokens = spec["max_new_tokens"]
         .as_u64()
         .and_then(|n| u32::try_from(n).ok())
@@ -245,17 +364,7 @@ fn request(spec: &Value) -> Result<TextLlmRequest, String> {
         request.sampling = core_llm::Sampling::greedy();
     }
     BenchThinking::parse(spec["thinking"].as_str().unwrap_or("default"))?.apply(&mut request);
-    if let Some(schema) = spec.get("schema") {
-        let schema = JsonSchema::compile(schema).map_err(|e| format!("schema: {e}"))?;
-        request.constraint = Some(Constraint::JsonSchema(schema));
-    }
-    match (spec.get("constraint"), &request.constraint) {
-        (None, _) => {}
-        (Some(constraint), None) if constraint == "json" => {
-            request.constraint = Some(Constraint::Json);
-        }
-        _ => return Err("`constraint` must be \"json\", without `schema`".into()),
-    }
+    request.constraint = parse_constraint(spec)?;
     for tool in spec["tools"].as_array().into_iter().flatten() {
         request.tools.push(ToolSpec::new(
             tool["name"].as_str().ok_or("a tool needs a `name`")?,
@@ -266,10 +375,42 @@ fn request(spec: &Value) -> Result<TextLlmRequest, String> {
     if let Some(system) = spec["system"].as_str() {
         request.messages.push(Message::system(system));
     }
+    request.image_soft_token_budget =
+        parse_image_soft_token_budget(spec.get("image_soft_token_budget"))?;
     Ok(request)
 }
 
-fn user_message(turn: &Value) -> Result<Message, String> {
+fn parse_image_soft_token_budget(
+    value: Option<&Value>,
+) -> Result<Option<ImageSoftTokenBudget>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    "`image_soft_token_budget` must be an unsigned integer".to_string()
+                })?;
+            ImageSoftTokenBudget::try_new(raw)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+fn parse_constraint(spec: &Value) -> Result<Option<Constraint>, String> {
+    match (spec.get("schema"), spec.get("constraint")) {
+        (Some(schema), None) => JsonSchema::compile(schema)
+            .map(|schema| Some(Constraint::JsonSchema(schema)))
+            .map_err(|e| format!("schema: {e}")),
+        (None, Some(constraint)) if constraint == "json" => Ok(Some(Constraint::Json)),
+        (None, None) => Ok(None),
+        _ => Err("`constraint` must be \"json\", without `schema`".into()),
+    }
+}
+
+pub(crate) fn user_message(turn: &Value) -> Result<Message, String> {
     let mut content = Vec::new();
     for path in turn["images"].as_array().into_iter().flatten() {
         let path = path.as_str().ok_or("an image must be a path")?;
@@ -411,7 +552,13 @@ mod tests {
                 "speculative": "auto",
                 "tools": [{"name": "lookup", "description": "d", "parameters": {"type": "object"}}],
                 "tool_results": {"lookup": "83.15"},
-                "turns": [{"text": "price?", "images": [picture]}, {"text": "thanks"}],
+                "turns": [
+                    {"text": "price?", "images": [picture]},
+                    {"text": "as JSON", "thinking": "off", "disable_tools": true,
+                     "schema": {"type": "object", "properties": {"price": {"type": "string"}},
+                                "required": ["price"], "additionalProperties": false}},
+                    {"text": "thanks"},
+                ],
             },
             {"id": "broken", "max_new_tokens": 9, "turns": [{"text": "x", "images": ["absent.png"]}]},
             {"id": "plain", "max_new_tokens": 1, "thinking": "off", "turns": [{"text": "hi"}]},
@@ -430,6 +577,9 @@ mod tests {
                         max_draft_tokens: 3,
                         recommended_draft_tokens: 2,
                     }),
+                    supports_thinking: true,
+                    reasoning_efforts: vec![ReasoningEffort::XHigh, ReasoningEffort::Low],
+                    supported_constraints: vec![ConstraintKind::JsonSchema],
                     ..Default::default()
                 },
             },
@@ -450,7 +600,7 @@ mod tests {
         let chat = &record["conversations"][0];
         assert_eq!(chat["error"], Value::Null);
         let at = |i: usize| (&chat["replies"][i]["turn"], &chat["replies"][i]["round"]);
-        assert_eq!(chat["replies"].as_array().unwrap().len(), 3);
+        assert_eq!(chat["replies"].as_array().unwrap().len(), 4);
         assert_eq!(at(1), (&json!(0), &json!(1)));
         assert_eq!(at(2), (&json!(1), &json!(0)));
         assert_eq!(
@@ -466,6 +616,14 @@ mod tests {
         assert_eq!(record["conversations"][2]["replies"][0]["text"], "hi");
         // What was asked for, and what was used.
         assert_eq!(record["proposers"], json!(["mtp"]));
+        let capabilities = &record["capabilities"];
+        assert_eq!(capabilities["supports_thinking"], true);
+        assert_eq!(capabilities["reasoning_efforts"], json!(["xhigh", "low"]));
+        assert_eq!(
+            capabilities["supported_constraints"],
+            json!(["json_schema"])
+        );
+        assert_eq!(capabilities["speculative"][0]["max_depth"], 3);
         assert_eq!(chat["speculative"], "auto");
         assert_eq!(record["conversations"][2]["speculative"], Value::Null);
         let decode = &chat["replies"][0]["decode"];
@@ -493,7 +651,16 @@ mod tests {
         );
         assert_eq!(seen[2].messages[2].thinking.as_deref(), Some("hm"));
         assert_eq!(seen[2].messages[2].tool_calls.len(), 1);
-        assert_eq!(seen[3].thinking, ThinkingMode::Disabled);
+        assert_eq!(seen[2].thinking, ThinkingMode::Disabled);
+        assert!(seen[2].tools.is_empty());
+        assert!(matches!(
+            seen[2].constraint,
+            Some(Constraint::JsonSchema(_))
+        ));
+        assert_eq!(seen[3].thinking, ThinkingMode::Enabled);
+        assert_eq!(seen[3].tools.len(), 1);
+        assert!(seen[3].constraint.is_none());
+        assert_eq!(seen[4].thinking, ThinkingMode::Disabled);
         let asked: Vec<_> = seen.iter().map(|request| request.speculative).collect();
         let (auto, head) = (
             Speculative::Auto,
@@ -501,7 +668,14 @@ mod tests {
         );
         assert_eq!(
             asked,
-            [Some(auto), Some(auto), Some(auto), None, Some(head)]
+            [
+                Some(auto),
+                Some(auto),
+                Some(auto),
+                Some(auto),
+                None,
+                Some(head)
+            ]
         );
     }
 
@@ -557,8 +731,115 @@ mod tests {
             json!({"max_new_tokens": 8, "constraint": "regex"}),
             json!({"max_new_tokens": 8, "constraint": "json", "schema": schema}),
             json!({"max_new_tokens": 8, "seed": -1}),
+            json!({"max_new_tokens": 8, "image_soft_token_budget": 100}),
+            json!({"max_new_tokens": 8, "image_soft_token_budget": -1}),
+            json!({"max_new_tokens": 8, "image_soft_token_budget": "560"}),
         ] {
             assert!(request(&wrong).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn image_soft_token_budget_and_gemma4_speculative_modes_flow_through_conversations() {
+        use core_llm::ProposerCapabilities;
+
+        let dir = tempfile::tempdir().unwrap();
+        let scenario = dir.path().join("scenario.json");
+        let spec = json!({"conversations": [
+            {
+                "id": "budget-and-draft",
+                "max_new_tokens": 8,
+                "image_soft_token_budget": 560,
+                "speculative": {"proposer": "draft_model", "depth": "recommended"},
+                "tool_results": {"lookup": "ok"},
+                "turns": [
+                    {"text": "default budget"},
+                    {"text": "turn override", "image_soft_token_budget": 1120},
+                    {"text": "restored budget"}
+                ]
+            },
+            {
+                "id": "block-draft",
+                "max_new_tokens": 8,
+                "image_soft_token_budget": 280,
+                "speculative": {"proposer": "block_draft", "depth": "recommended"},
+                "turns": [{"text": "dflash2"}]
+            },
+            {
+                "id": "plain-off",
+                "max_new_tokens": 8,
+                "speculative": "off",
+                "turns": [{"text": "off"}]
+            },
+            {
+                "id": "auto-dual",
+                "max_new_tokens": 8,
+                "speculative": "auto",
+                "turns": [{"text": "auto"}]
+            },
+        ]});
+        std::fs::write(&scenario, spec.to_string()).unwrap();
+
+        let provider = Scripted {
+            descriptor: TextLlmDescriptor {
+                id: "gemma4-stub".into(),
+                family: "gemma4".into(),
+                backend: "test".into(),
+                capabilities: TextLlmCapabilities {
+                    speculative: vec![
+                        ProposerCapabilities {
+                            proposer: SpeculativeProposer::DraftModel,
+                            max_depth: 5,
+                            recommended_depth: 4,
+                        },
+                        ProposerCapabilities {
+                            proposer: SpeculativeProposer::BlockDraft,
+                            max_depth: 15,
+                            recommended_depth: 15,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            },
+            seen: RefCell::new(Vec::new()),
+        };
+
+        let output = dir.path().join("record.json");
+        let record = run_conversations(&provider, &scenario, &output, Map::new(), None).unwrap();
+        assert_eq!(record["proposers"], json!(["draft_model", "block_draft"]));
+        for conv in record["conversations"].as_array().unwrap() {
+            assert_eq!(conv["error"], Value::Null, "{conv}");
+        }
+
+        // `Scripted` emits one `lookup` tool call on the first request (turn 0 round 0), so
+        // turn 0 executes two rounds before turn 1 overrides the budget to 1120 and turn 2
+        // restores the conversation default (560).
+        let seen = provider.seen.borrow();
+        let budgets: Vec<_> = seen.iter().map(|r| r.image_soft_token_budget).collect();
+        assert_eq!(
+            budgets,
+            vec![
+                Some(ImageSoftTokenBudget::B560),
+                Some(ImageSoftTokenBudget::B560),
+                Some(ImageSoftTokenBudget::B1120),
+                Some(ImageSoftTokenBudget::B560),
+                Some(ImageSoftTokenBudget::B280),
+                None,
+                None,
+            ]
+        );
+        let specs: Vec<_> = seen.iter().map(|r| r.speculative).collect();
+        assert_eq!(
+            specs,
+            vec![
+                Some(Speculative::proposer(SpeculativeProposer::DraftModel, 4)),
+                Some(Speculative::proposer(SpeculativeProposer::DraftModel, 4)),
+                Some(Speculative::proposer(SpeculativeProposer::DraftModel, 4)),
+                Some(Speculative::proposer(SpeculativeProposer::DraftModel, 4)),
+                Some(Speculative::proposer(SpeculativeProposer::BlockDraft, 15)),
+                Some(Speculative::Off),
+                Some(Speculative::Auto),
+            ]
+        );
     }
 }

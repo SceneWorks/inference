@@ -216,6 +216,13 @@ impl IrisDepthTrainer {
         validate_edit_request(d, req)?;
         refuse_reference_control_model_options(DEPTH_TRAINER_ID, req)?;
         let plan = DepthTrainPlan::resolve(req, &self.config)?;
+        if plan.optimizer_offload == gen_core_iris::train::OptimizerOffload::Cpu {
+            return Err(Error::Unsupported(
+                "iris depth training: optimizer_offload = cpu is not supported on MLX unified \
+                 memory (CPU and GPU share one physical memory pool; host offload saves zero bytes)"
+                    .into(),
+            ));
+        }
         if req.items.is_empty() {
             return Err(Error::Msg(format!(
                 "{DEPTH_TRAINER_ID} trainer: the dataset is empty"
@@ -727,9 +734,12 @@ impl Run {
         let params = rc_map(tensors);
         let cfg_model = config.model.clone();
         let kind = plan.optimizer.kind;
-        let mut opt = IrisOptimizer::new(&plan.optimizer, &params, |k, nd| {
-            full_param_route(k, nd, kind, &cfg_model)
-        })?;
+        let mut opt = IrisOptimizer::new_with_precision(
+            &plan.optimizer,
+            &params,
+            plan.optimizer_precision,
+            |k, nd| full_param_route(k, nd, kind, &cfg_model),
+        )?;
         let mut ema = plan.ema.map(|_| params.clone());
 
         let walk = DataWalk::new(kept.len(), plan.batch_size)?;
@@ -1098,4 +1108,56 @@ path,
 |__model_input_path| Array::load_safetensors(__model_input_path)
 )
     .map_err(|e| Error::Msg(format!("iris checkpoint: read {}: {e}", path.display())))
+}
+
+#[cfg(test)]
+mod opt8_mlx_depth_contract_tests {
+    use super::*;
+    use gen_core_iris::train::OPTIONS_KEY;
+    use mlx_gen::gen_core::{LrSchedule, TrainingConfig, TrainingItem};
+    use serde_json::json;
+
+    #[test]
+    fn mlx_depth_trainer_refuses_cpu_optimizer_offload() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_yaml =
+            "model:\n  patch_size: 4\n  hidden_size: 16\n  depth: 2\n  num_heads: 2\n";
+        let config = IrisConfig::parse(config_yaml).unwrap();
+        let trainer = IrisDepthTrainer {
+            descriptor: trainer_descriptor(),
+            source_dir: dir.path().to_path_buf(),
+            init: DepthInit::Export,
+            config,
+            prompt: PromptSource::Export(dir.path().join("empty_prompt.safetensors")),
+        };
+        let mut cfg = TrainingConfig {
+            learning_rate: 3e-5,
+            steps: 2,
+            batch_size: 1,
+            resolution: 16,
+            lr_scheduler: LrSchedule::Constant,
+            full_finetune: true,
+            optimizer: "adamw".into(),
+            loss_type: "l1".into(),
+            ..Default::default()
+        };
+        cfg.model_options
+            .insert(OPTIONS_KEY.into(), json!({"optimizer_offload": "cpu"}));
+        let req = TrainingRequest {
+            items: vec![TrainingItem::captioned(
+                dir.path().join("img.png"),
+                String::new(),
+            )],
+            config: cfg,
+            output_dir: dir.path().to_path_buf(),
+            file_name: "depth.safetensors".into(),
+            trigger_words: Vec::new(),
+            cancel: Default::default(),
+        };
+        let err = trainer.validate(&req).unwrap_err();
+        assert!(
+            matches!(&err, gen_core::Error::Unsupported(m) if m.contains("MLX unified memory")),
+            "expected MLX unified memory refusal, got {err:?}"
+        );
+    }
 }

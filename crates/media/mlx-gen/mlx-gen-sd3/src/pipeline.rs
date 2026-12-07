@@ -153,6 +153,7 @@ fn denoise_over_sigmas(
     attention: mlx_gen::attention::AttentionPlan<'_>,
     transformer_window: Option<usize>,
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let predict = |x: &Array, timestep: f32| -> Result<Array> {
         // The unified flow sampler hands `timestep = σ`; the MMDiT embeds `σ·1000`.
         let t = Array::from_slice(&[timestep * NUM_TRAIN_TIMESTEPS], &[1]);
@@ -499,6 +500,7 @@ pub(crate) fn denoise_planned_with_memory(
     attention: mlx_gen::attention::AttentionPlan<'_>,
     transformer_window: Option<usize>,
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let sigmas = run.plan().denoise_sigmas();
     let spans = run.plan().denoise_spans();
     let predict = |x: &Array, timestep: f32| -> Result<Array> {

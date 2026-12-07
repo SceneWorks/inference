@@ -308,6 +308,7 @@ pub use candle_layers::cuda_arch;
 // synchronize that has no MLX counterpart because MLX has no driver/pool split.
 pub mod block_stack;
 pub mod block_window;
+pub mod step_cache;
 pub use block_window::BlockPlan;
 
 // Snapshot-read architecture axes shared by every provider's `MemoryArchitectureFacts` (epic
@@ -328,8 +329,8 @@ pub mod testkit;
 
 pub extern crate candle_layers;
 pub use candle_layers::{
-    adaln, exec_policy, mlp, norm, op_mode, patchify, qkv, quantization_cache, timestep,
-    weight_plan, CandleError, CandleWeightSource, Linear, OpMode, OpModeGuard, Result,
+    adaln, exec_policy, mlp, norm, op_mode, patchify, pinned_prefetch, qkv, quantization_cache,
+    timestep, weight_plan, CandleError, CandleWeightSource, Linear, OpMode, OpModeGuard, Result,
     ScaleContext,
 };
 

@@ -364,25 +364,75 @@ pub(super) fn host_embedding_bytes(
     format: Option<CopyFormat>,
     tensors: &SnapshotTensors,
 ) -> Option<u64> {
-    let (PricedDecoder::Qwen35(cfg, _), Some(root)) = (decoder, root) else {
+    let Some(root) = root else {
         return Some(0);
     };
-    let embedding = tensors.get(&format!("{root}.embed_tokens.weight"));
-    let Some(embedding) = embedding.filter(|_| cfg.embedding_on_host()) else {
+    let embed_key = if root.is_empty() {
+        "embed_tokens.weight".to_string()
+    } else {
+        format!("{root}.embed_tokens.weight")
+    };
+    let Some(embedding) = tensors.get(&embed_key) else {
         return Some(0);
     };
     let stored =
         crate::primitives::quant::ggml_block_storage(embedding.dtype == "U8", &embedding.shape);
-    let dims = stored
-        .map(|(_, rows, cols)| (rows, cols))
-        .or_else(|| embedding.dims2());
-    let Some((rows, cols)) = dims else {
-        return Some(0);
-    };
-    if stored.is_some() || matches!(format, Some(CopyFormat::Ggml(_))) {
-        crate::primitives::quant::Q8RowEmbedding::device_bytes(rows, cols)
-    } else {
-        (rows as u64).checked_mul(cols as u64)?.checked_mul(2)
+    match decoder {
+        PricedDecoder::Qwen35(cfg, _) if cfg.embedding_on_host() => {
+            let dims = stored
+                .map(|(_, rows, cols)| (rows, cols))
+                .or_else(|| embedding.dims2());
+            let Some((rows, cols)) = dims else {
+                return Some(0);
+            };
+            if stored.is_some() || matches!(format, Some(CopyFormat::Ggml(_))) {
+                crate::primitives::quant::Q8RowEmbedding::device_bytes(rows, cols)
+            } else {
+                (rows as u64).checked_mul(cols as u64)?.checked_mul(2)
+            }
+        }
+        PricedDecoder::Causal(cfg) => {
+            if let Some((dt, rows, cols)) = stored {
+                if dt == candle_core::quantized::GgmlDType::Q8_0 {
+                    // Stored `Q8_0` embeddings load into device-resident `Q8RowEmbedding`.
+                    return Some(0);
+                }
+                return ggml_device_bytes((rows as u64).checked_mul(cols as u64)?, dt);
+            }
+            let embed_stem = embed_key.strip_suffix(".weight").unwrap_or(&embed_key);
+            if let (Some(scales), Some(biases)) = (
+                tensors.get(&format!("{embed_stem}.scales")),
+                tensors.get(&format!("{embed_stem}.biases")),
+            ) {
+                if let (Some(codes), Some(sc), Some(bi)) =
+                    (embedding.dims2(), scales.dims2(), biases.dims2())
+                {
+                    let hint = match format {
+                        Some(CopyFormat::Ggml(q)) => Some((q.bits() as usize, q.group_size())),
+                        _ => None,
+                    };
+                    if let Some((bits, group_size)) =
+                        crate::primitives::quant::infer_mlx_affine_geometry(
+                            embedding.dtype == "U32",
+                            codes,
+                            sc,
+                            bi,
+                            usize::try_from(cfg.hidden_size).ok(),
+                            hint,
+                        )
+                    {
+                        let in_dim = sc.1.checked_mul(group_size)?;
+                        let dt = match bits {
+                            4 => candle_core::quantized::GgmlDType::Q4_0,
+                            _ => candle_core::quantized::GgmlDType::Q8_0,
+                        };
+                        return ggml_device_bytes((codes.0 as u64).checked_mul(in_dim as u64)?, dt);
+                    }
+                }
+            }
+            Some(0)
+        }
+        _ => Some(0),
     }
 }
 
@@ -477,17 +527,41 @@ impl PricedDecoder {
     /// (sc-24440): for every MoE layer (the MTP head's included), each of the three routed-expert
     /// projections holds [`MAX_TABLE_BYTES_PER_EXPERT`](candle_quant_kernels::MAX_TABLE_BYTES_PER_EXPERT)
     /// per expert at most. `0` for a dense model.
+    #[cfg(test)]
     pub(super) fn moe_indexed_table_bytes(&self) -> u64 {
+        self.moe_indexed_table_bytes_for_residency(false)
+    }
+
+    /// Residency-aware [`Self::moe_indexed_table_bytes`]: when `sequential` is true (`SW-7428` /
+    /// `OPT-1`), at most one decoder layer is resident at once (plus any resident MTP head layers).
+    pub(super) fn moe_indexed_table_bytes_for_residency(&self, sequential: bool) -> u64 {
         let per_layer = |experts: u64| {
             experts.saturating_mul(3 * candle_quant_kernels::MAX_TABLE_BYTES_PER_EXPERT as u64)
         };
         match self {
-            PricedDecoder::Causal(cfg) => cfg.moe.map_or(0, |m| {
-                let layers = cfg.num_layers.saturating_sub(m.first_k_dense_replace) as u64;
-                layers.saturating_mul(per_layer(m.num_experts as u64))
-            }),
+            PricedDecoder::Causal(cfg) => {
+                if let Some(m) = cfg.moe {
+                    let raw = cfg.num_layers.saturating_sub(m.first_k_dense_replace);
+                    let layers = if sequential { raw.min(1) } else { raw } as u64;
+                    layers.saturating_mul(per_layer(m.num_experts as u64))
+                } else if let Some(m) = cfg.gemma4_moe() {
+                    let layers = if sequential {
+                        cfg.num_layers.min(1)
+                    } else {
+                        cfg.num_layers
+                    } as u64;
+                    layers.saturating_mul(per_layer(m.num_experts as u64))
+                } else {
+                    0
+                }
+            }
             PricedDecoder::Qwen35(cfg, _) => cfg.moe.as_ref().map_or(0, |m| {
-                let layers = cfg.num_layers.saturating_add(cfg.mtp_num_hidden_layers) as u64;
+                let decoder_layers = if sequential {
+                    cfg.num_layers.min(1)
+                } else {
+                    cfg.num_layers
+                };
+                let layers = decoder_layers.saturating_add(cfg.mtp_num_hidden_layers) as u64;
                 layers.saturating_mul(per_layer(m.num_experts.max(0) as u64))
             }),
             PricedDecoder::Prism | PricedDecoder::Refused => 0,
@@ -546,7 +620,7 @@ impl PricedDecoder {
 
 /// A checkpoint tensor as its safetensors header describes it (never its data).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct TensorHeader {
+pub(crate) struct TensorHeader {
     /// The safetensors dtype tag (`BF16`, `U32`, …).
     pub(super) dtype: String,
     /// The shape, outermost first.
@@ -567,15 +641,172 @@ impl TensorHeader {
     }
 }
 
+/// [`core_llm::checkpoint_payload_bytes`] and [`core_llm::checkpoint_staging_bytes`] of a
+/// safetensors snapshot without its vision-encoder tensors (`model.visual.*` / `vision_tower.*`),
+/// which stay on disk until an image/video request needs them under sequential residency.
+pub(super) fn checkpoint_bytes_without_vision(dir: &Path) -> CoreResult<(u64, u64)> {
+    let mut bytes = (0u64, 0u64);
+    for shard in snapshot_shards(dir)? {
+        let read = file_bytes_without(&shard, is_any_vision_tensor)
+            .map_err(|e| CoreError::Load(format!("checkpoint admission: {e}")))?;
+        bytes = (bytes.0.saturating_add(read), bytes.1.max(read));
+    }
+    Ok(bytes)
+}
+
+/// Fail-closed pre-allocation guard for `LoadSpec::layer_residency == Sequential` (`SW-7428` /
+/// `OPT-1`): refuses LoRA adapters and single-file GGUF checkpoints before reading any tensor data.
+pub(super) fn validate_sequential_layer_residency(spec: &LoadSpec) -> CoreResult<()> {
+    if !spec.layer_residency.is_sequential() {
+        return Ok(());
+    }
+    if spec.adapter.is_some() {
+        return Err(CoreError::Unsupported(
+            "LoRA adapter (`LoadSpec::adapter`) is not supported with sequential layer residency \
+             (`LoadSpec::layer_residency == Sequential`)"
+                .into(),
+        ));
+    }
+    if crate::gguf::is_gguf_file_path(spec.source_path()) {
+        return Err(CoreError::Unsupported(
+            "sequential layer residency (`LoadSpec::layer_residency == Sequential`) requires a \
+             safetensors checkpoint; GGUF checkpoints are unsupported"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn dtype_byte_width(dtype: &str) -> u64 {
+    match dtype {
+        "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" => 1,
+        "F16" | "BF16" | "I16" | "U16" => 2,
+        "F32" | "I32" | "U32" => 4,
+        "F64" | "I64" | "U64" => 8,
+        _ => 2,
+    }
+}
+
+/// Trunk + heaviest `window` decoder-layer payload bytes and bounded single-open staging bytes for
+/// sequential layer residency (`SW-7428` / `OPT-1`), read from safetensors headers only.
+pub(super) fn sequential_window_bytes(
+    dir: &Path,
+    skip_vision: bool,
+    skip_mtp: bool,
+    window: usize,
+) -> CoreResult<(u64, u64)> {
+    let shards = snapshot_shards(dir)?;
+    sequential_window_bytes_for_shards(&shards, skip_vision, skip_mtp, window)
+}
+
+/// Like [`sequential_window_bytes`] over an explicit shard inventory (e.g. SenseNova-Loop).
+pub(super) fn sequential_window_bytes_for_shards(
+    shards: &[std::path::PathBuf],
+    skip_vision: bool,
+    skip_mtp: bool,
+    window: usize,
+) -> CoreResult<(u64, u64)> {
+    let mut trunk_bytes = 0u64;
+    let mut layer_bytes: std::collections::BTreeMap<usize, u64> = std::collections::BTreeMap::new();
+    let mut max_shard_read = 0u64;
+    for shard in shards {
+        let header = read_safetensors_header(shard)
+            .map_err(|e| CoreError::Load(format!("checkpoint admission: {e}")))?;
+        let mut shard_trunk = 0u64;
+        let mut shard_layers: std::collections::BTreeMap<usize, u64> =
+            std::collections::BTreeMap::new();
+        for (name, entry) in &header {
+            if name == "__metadata__" || core_llm::qwen4::is_table_tensor(name) {
+                continue;
+            }
+            if (skip_vision && is_any_vision_tensor(name)) || (skip_mtp && is_mtp_tensor(name)) {
+                continue;
+            }
+            let Some([start, end]) = entry
+                .get("data_offsets")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    if arr.len() == 2 {
+                        Some([arr[0].as_u64()?, arr[1].as_u64()?])
+                    } else {
+                        None
+                    }
+                })
+            else {
+                continue;
+            };
+            let bytes = end.saturating_sub(start);
+            match crate::residency::layer_index_of(name) {
+                None => {
+                    trunk_bytes = trunk_bytes.saturating_add(bytes);
+                    shard_trunk = shard_trunk.saturating_add(bytes);
+                }
+                Some(idx) => {
+                    *layer_bytes.entry(idx).or_default() += bytes;
+                    *shard_layers.entry(idx).or_default() += bytes;
+                }
+            }
+        }
+        max_shard_read = max_shard_read.max(shard_trunk);
+        for bytes in shard_layers.into_values() {
+            max_shard_read = max_shard_read.max(bytes);
+        }
+    }
+    let mut sorted_layers: Vec<u64> = layer_bytes.into_values().collect();
+    sorted_layers.sort_unstable_by(|a, b| b.cmp(a));
+    let window_bytes: u64 = sorted_layers
+        .into_iter()
+        .take(window.max(1))
+        .fold(0u64, u64::saturating_add);
+    let payload = trunk_bytes.saturating_add(window_bytes);
+    let staging = max_shard_read.max(window_bytes).min(payload);
+    Ok((payload, staging))
+}
+
+/// Retain all non-decoder-layer tensors plus only the heaviest `window` physical decoder layers in
+/// `tensors` so downstream cast/quantized-copy/block-window pricing reflects sequential residency
+/// (`SW-7428` / `OPT-1`).
+pub(super) fn keep_largest_decoder_layer_window(tensors: &mut SnapshotTensors, window: usize) {
+    let mut layer_sizes: std::collections::BTreeMap<usize, u64> = std::collections::BTreeMap::new();
+    for (name, header) in tensors.iter() {
+        if let Some(idx) = crate::residency::layer_index_of(name) {
+            let elems = header.elements().unwrap_or(0);
+            let bytes = elems.saturating_mul(dtype_byte_width(&header.dtype));
+            *layer_sizes.entry(idx).or_default() += bytes;
+        }
+    }
+    if layer_sizes.len() <= window.max(1) {
+        return;
+    }
+    let mut ranked: Vec<(usize, u64)> = layer_sizes.into_iter().collect();
+    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let keep: std::collections::HashSet<usize> = ranked
+        .into_iter()
+        .take(window.max(1))
+        .map(|(idx, _)| idx)
+        .collect();
+    tensors.retain(|name, _| match crate::residency::layer_index_of(name) {
+        None => true,
+        Some(idx) => keep.contains(&idx),
+    });
+}
+
 /// Every tensor header of a snapshot, keyed by name.
-pub(super) type SnapshotTensors = std::collections::HashMap<String, TensorHeader>;
+pub(crate) type SnapshotTensors = std::collections::HashMap<String, TensorHeader>;
 
 /// The tensor headers of the shards `Weights::from_dir` reads — every `*.safetensors` file in
 /// `dir`, in name order, a later shard's tensor replacing an earlier one's — from each shard's
 /// JSON header only. An unreadable directory or header is [`CoreError::Load`] (the load would
 /// fail reading it too).
-pub(super) fn snapshot_tensor_headers(dir: &Path) -> CoreResult<SnapshotTensors> {
+pub(crate) fn snapshot_tensor_headers(dir: &Path) -> CoreResult<SnapshotTensors> {
     let shards = snapshot_shards(dir)?;
+    snapshot_tensor_headers_for_shards(&shards)
+}
+
+/// The tensor headers of an explicit list of safetensors shards, in order.
+pub(crate) fn snapshot_tensor_headers_for_shards(
+    shards: &[std::path::PathBuf],
+) -> CoreResult<SnapshotTensors> {
     let mut tensors = SnapshotTensors::new();
     for shard in shards {
         let malformed = || {
@@ -584,7 +815,7 @@ pub(super) fn snapshot_tensor_headers(dir: &Path) -> CoreResult<SnapshotTensors>
                 shard.display()
             ))
         };
-        for (name, entry) in safetensors_header(&shard).ok_or_else(malformed)? {
+        for (name, entry) in safetensors_header(shard).ok_or_else(malformed)? {
             if name == "__metadata__" || core_llm::qwen4::is_table_tensor(&name) {
                 continue;
             }
@@ -791,10 +1022,31 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                 );
                 let stem = key.strip_suffix(".weight").unwrap_or(key);
                 if let (None, Some(scales)) = (stored, tensors.get(&format!("{stem}.scales"))) {
-                    // Repacked whole, a fused `qkv_proj` / `gate_up_proj` included.
+                    // Repacked whole, a fused `qkv_proj` / `gate_up_proj` or stacked MoE included.
                     let biases = tensors.get(&format!("{stem}.biases"));
                     add(affine_q8_repack_bytes(format, tensor, scales, biases)?)?;
                     continue;
+                }
+                if stored.is_none() {
+                    if let [experts, rows, cols] = tensor.shape[..] {
+                        let per_expert = match (suffix, cfg.gemma4_moe()) {
+                            ("experts.gate_up_proj", Some(moe)) => {
+                                Some((moe.moe_intermediate_size as usize, 2usize))
+                            }
+                            ("experts.down_proj", Some(_)) => Some((rows, 1usize)),
+                            _ => None,
+                        };
+                        if let Some((part_rows, parts_per_expert)) = per_expert {
+                            if !format.keeps_dense(part_rows, cols) {
+                                consumed.insert(key.as_str());
+                            }
+                            let slice = format.projection_bytes(part_rows, cols)?;
+                            for _ in 0..experts.saturating_mul(parts_per_expert) {
+                                add(slice)?;
+                            }
+                            continue;
+                        }
+                    }
                 }
                 let Some((rows, cols)) = stored
                     .map(|(_, rows, cols)| (rows, cols))
@@ -837,8 +1089,22 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
                     add(format.projection_bytes(part, cols)?)?;
                 }
             }
-            // `CausalLm` quantizes a dense head only under NVFP4, and repacks one stored as an
-            // affine triple or as GGML blocks; a tied head is built from the embedding.
+            // Stored `Q8_0` embeddings load into device-resident `Q8RowEmbedding`; `CausalLm`
+            // quantizes a dense head only under NVFP4, and repacks an affine triple or stored GGML
+            // head (tied heads are built from the embedding).
+            let embed = llama::embed_source_key(cfg, |key| tensors.contains_key(key));
+            if let Some(tensor) = tensors.get(&embed) {
+                if let Some((candle_core::quantized::GgmlDType::Q8_0, rows, cols)) =
+                    crate::primitives::quant::ggml_block_storage(
+                        tensor.dtype == "U8",
+                        &tensor.shape,
+                    )
+                {
+                    add(crate::primitives::quant::Q8RowEmbedding::device_bytes(
+                        rows, cols,
+                    )?)?;
+                }
+            }
             let head = llama::head_source_key(cfg, |key| tensors.contains_key(key));
             if let Some((head, tensor)) = tensors.get_key_value(&head) {
                 let stem = head.strip_suffix(".weight").unwrap_or(head);
@@ -1237,20 +1503,24 @@ pub(super) fn snapshot_quantized_copy_bytes<'a>(
 /// `.scales` / `.biases`, which the loader converts on the host. A tensor a multimodal tower casts
 /// to f32 instead is charged its bf16 size; the rest of that cast stays in the headroom, as it
 /// does for a bf16 snapshot. `None` on overflow.
-/// Peak single-layer dense horizontal concatenation transient on CUDA (`SW-7358`):
-/// `Qwen35Model::from_weights_format_consuming` drops fused source tensors from `Weights` right
-/// after each layer finishes, so at most one layer's dense concatenated projections exist beside
-/// their source tensors at a time. Returns `Some(0)` for non-`Qwen35` decoders or ModelOpt
+/// Peak single-layer dense copy transient on CUDA (`SW-7358` / `SW-7409`):
+///
+/// - `Qwen35`: `Qwen35Model::from_weights_format_consuming` drops fused source tensors from
+///   `Weights` right after each layer finishes, so at most one layer's dense concatenated
+///   projections exist beside their source tensors at a time.
+/// - `Causal`: `CausalLm::from_weights_format_consuming` splits fused dense tensors
+///   (`experts.gate_up_proj`, `self_attn.qkv_proj.weight`, `mlp.gate_up_proj.weight`) into
+///   contiguous slice tensors and drops the fused source tensor immediately after each layer, so
+///   at most one layer's split copy exists beside `Weights` at a time.
+///
+/// Returns `Some(0)` when no single-layer dense consuming split/concat applies or on ModelOpt
 /// checkpoints; `None` on overflow.
-pub(super) fn qwen35_horiz_dense_window_bytes(
+pub(super) fn dense_consuming_window_bytes(
     decoder: &PricedDecoder,
     root: Option<&str>,
     format: Option<CopyFormat>,
     tensors: &SnapshotTensors,
 ) -> Option<u64> {
-    let PricedDecoder::Qwen35(cfg, _) = decoder else {
-        return Some(0);
-    };
     let Some(prefix) = root else {
         return Some(0);
     };
@@ -1266,6 +1536,46 @@ pub(super) fn qwen35_horiz_dense_window_bytes(
         } else {
             format!("{prefix}.{s}")
         }
+    };
+    if let PricedDecoder::Causal(cfg) = decoder {
+        if format.is_some() {
+            return Some(0);
+        }
+        let split_copy_bytes = |key: &str, rank: usize| -> Option<u64> {
+            let Some(t) = tensors.get(key) else {
+                return Some(0);
+            };
+            let stem = key.strip_suffix(".weight").unwrap_or(key);
+            let has_bias =
+                key.ends_with(".weight") && tensors.contains_key(&format!("{stem}.bias"));
+            if t.shape.len() != rank
+                || is_stored_block(t)
+                || tensors.contains_key(&format!("{stem}.scales"))
+                || (rank == 2 && has_bias)
+            {
+                return Some(0);
+            }
+            t.elements()?.checked_mul(2)
+        };
+        let mut max_layer = 0u64;
+        for i in 0..cfg.num_layers {
+            let lp = |s: &str| join(&format!("layers.{i}.{s}"));
+            let mut layer_bytes = 0u64;
+            if cfg.gemma4_moe().is_some() {
+                layer_bytes =
+                    layer_bytes.checked_add(split_copy_bytes(&lp("experts.gate_up_proj"), 3)?)?;
+            } else {
+                layer_bytes = layer_bytes
+                    .checked_add(split_copy_bytes(&lp("mlp.gate_up_proj.weight"), 2)?)?;
+            }
+            layer_bytes =
+                layer_bytes.checked_add(split_copy_bytes(&lp("self_attn.qkv_proj.weight"), 2)?)?;
+            max_layer = max_layer.max(layer_bytes);
+        }
+        return Some(max_layer);
+    }
+    let PricedDecoder::Qwen35(cfg, _) = decoder else {
+        return Some(0);
     };
     let dense_group_bytes = |keys: &[&str]| -> Option<u64> {
         let mut total_rows = 0u64;
@@ -1380,13 +1690,16 @@ pub(super) fn affine_q8_repack_bytes(
     let CopyFormat::Ggml(quant) = format else {
         return Some(0);
     };
-    let geometry = (
-        weight.dims2(),
-        scales.dims2(),
-        biases.and_then(TensorHeader::dims2),
-    );
-    let (Some(codes), Some(scales), Some(biases)) = geometry else {
-        return Some(0);
+    let (experts, codes, scales, biases) = match (
+        &weight.shape[..],
+        &scales.shape[..],
+        biases.map(|b| &b.shape[..]),
+    ) {
+        (&[wr, wc], &[sr, sc], Some(&[br, bc])) => (1usize, (wr, wc), (sr, sc), (br, bc)),
+        (&[e, wr, wc], &[es, sr, sc], Some(&[eb, br, bc])) if e == es && e == eb => {
+            (e, (wr, wc), (sr, sc), (br, bc))
+        }
+        _ => return Some(0),
     };
     let in_dim = (quant.bits() == 8)
         .then(|| {
@@ -1401,7 +1714,9 @@ pub(super) fn affine_q8_repack_bytes(
         .flatten();
     match in_dim {
         Some(in_dim) => ggml_device_bytes(
-            (codes.0 as u64).checked_mul(in_dim as u64)?,
+            (experts as u64)
+                .checked_mul(codes.0 as u64)?
+                .checked_mul(in_dim as u64)?,
             candle_core::quantized::GgmlDType::Q8_0,
         ),
         None => Some(0),
@@ -1733,14 +2048,10 @@ pub(super) fn request_available_memory(device: &Device) -> CoreResult<u64> {
     core_llm::effective_memory_budget(capacity, load_memory_budget()?)
 }
 
-/// Pre-allocation contract validation for `LoadSpec::adapter` (SW-7292 / SW-F382).
-///
-/// Runs before any checkpoint weight or device tensor allocation:
-/// 1. Refuses quantized load specs (`CoreError::Unsupported`).
-/// 2. Refuses non-Qwen3.5/3.8 architectures (GGUF, Llama/CausalLm, Prism, SenseNova-Loop, MoE,
-///    packed/quantized checkpoints) with `CoreError::Unsupported`.
-/// 3. Validates the PEFT LoRA adapter config, complete projection mapping, headers, and SHA-256
-///    digests via [`core_llm::adapter::validate_qwen_adapter_load`].
+/// Validates the adapter and its base before allocating model tensors. Qwen4 accepts
+/// dense weights and Candle's prepared GGML tiers. Dense Qwen3.5/3.8 keeps its original
+/// architecture and weight-format restrictions. Shared validation authenticates the
+/// PEFT configuration, projection headers and checkpoint identity.
 pub(super) fn validated_adapter_for_load(
     spec: &LoadSpec,
 ) -> CoreResult<Option<core_llm::ValidatedLlmAdapter>> {
@@ -1756,6 +2067,22 @@ pub(super) fn validated_adapter_for_load(
     }
     if source.is_dir() {
         if let Some(cfg) = read_json(source, "config.json") {
+            if is_qwen4(&cfg) {
+                if let Some(quantization) = cfg
+                    .get("quantization")
+                    .or_else(|| cfg.pointer("/text_config/quantization"))
+                    .filter(|block| !block.is_null())
+                {
+                    if quantization.get("storage").and_then(Value::as_str)
+                        != Some(crate::prepare::GGML_STORAGE)
+                    {
+                        return Err(CoreError::Unsupported(
+                            "Candle Qwen4 LoRA requires a dense or prepared GGML base".into(),
+                        ));
+                    }
+                }
+                return core_llm::adapter::validate_qwen_adapter_load(spec);
+            }
             let root_model_type = cfg.get("model_type").and_then(Value::as_str).map(str::trim);
             let text_model_type = cfg
                 .pointer("/text_config/model_type")
@@ -1847,7 +2174,20 @@ pub(super) fn adapter_load_memory_bytes(
             };
             let elems = (p.rank as u64)
                 .checked_mul((p.in_features as u64).checked_add(p.out_features as u64)?)?;
-            acc.checked_add(elems.checked_mul(dtype_bytes)?)
+            let routed = p.projection.is_expert_parameter();
+            let experts = if routed {
+                validated.geometry.num_experts as u64
+            } else {
+                1
+            };
+            let factors = elems.checked_mul(experts)?.checked_mul(dtype_bytes)?;
+            // IndexedExperts retains one device address per expert per factor.
+            let tables = if cuda && routed {
+                experts.checked_mul(16)?
+            } else {
+                0
+            };
+            acc.checked_add(factors)?.checked_add(tables)
         })
         .ok_or_else(overflow)?;
     let host_bytes = if cuda {

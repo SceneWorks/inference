@@ -18,44 +18,48 @@ use core_llm::Role;
 #[cfg(feature = "campaign")]
 use core_llm::ThinkingMode;
 use core_llm::{
-    AudioRef, BoundaryCandidates, Channel, ChatTemplate, CheckpointTelemetry, Constraint,
-    ConstraintDecodeTable, ConstraintKind, Content, Error as CoreError, FinishReason as CoreFinish,
-    ImageRef, IncrementalDetok, JinjaChatTemplate, JsonConstraint, KvCacheShape, Llama3Template,
-    LlmMemoryGeometry, LoadSpec, Message, ModelSamplingDefaults, NearTailConfig, PlannedBoundary,
-    PrefixCheckpointCapabilities, PrefixCheckpointMode, PrefixCheckpointPolicy, PrefixKind,
-    PrefixPlannedContext, PrefixReuse, ProposerCapabilities, ProposerKind, Quantize,
-    ReasoningEffort, RenderOptions, Result as CoreResult, Sampling, SpeculativePlan,
-    SpeculativeProposer, StopMatcher, StreamEvent as CoreEvent, TextLlm, TextLlmCapabilities,
-    TextLlmDescriptor, TextLlmOutput, TextLlmRequest, ThinkingSegmenter, Tokenizer, ToolCall,
-    ToolCallSegmenter, Usage, VideoRef, MAX_CHECKPOINTS_PER_REQUEST, PREFIX_DOCUMENT_UNALIGNED,
-    PREFIX_MULTIMODAL_BYPASS, PREFIX_PROPOSER_INCOMPATIBLE,
+    prompt_opens_thinking_segments, AudioRef, BoundaryCandidates, Channel, ChatTemplate,
+    CheckpointTelemetry, Constraint, ConstraintDecodeTable, ConstraintKind, Content,
+    Error as CoreError, FinishReason as CoreFinish, ImageRef, IncrementalDetok, JinjaChatTemplate,
+    KvCacheShape, Llama3Template, LlmMemoryGeometry, LoadSpec, Message, ModelSamplingDefaults,
+    NearTailConfig, PlannedBoundary, PrefixCheckpointCapabilities, PrefixCheckpointMode,
+    PrefixCheckpointPolicy, PrefixKind, PrefixPlannedContext, PrefixReuse, ProposerCapabilities,
+    ProposerKind, Quantize, ReasoningEffort, RenderOptions, ResolvedChatTemplate,
+    Result as CoreResult, Sampling, SpeculativePlan, SpeculativeProposer, StopMatcher,
+    StreamEvent as CoreEvent, StrictTextLlmOutput, TextLlm, TextLlmCapabilities, TextLlmDescriptor,
+    TextLlmOutput, TextLlmRequest, ThinkingSegmenter, Tokenizer, ToolCall, ToolCallFormat,
+    ToolCallSegmenter, Usage, VideoRef, DEFAULT_THINKING_MARKERS, MAX_CHECKPOINTS_PER_REQUEST,
+    PREFIX_DOCUMENT_UNALIGNED, PREFIX_MULTIMODAL_BYPASS, PREFIX_PROPOSER_INCOMPATIBLE,
 };
 
 use core_llm::merged_frame_timestamps;
-use core_llm::qwen4::{Qwen4ChatTemplate, Qwen4Moe};
+use core_llm::qwen4::Qwen4Moe;
 use core_llm::DraftReport;
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 
-use crate::config::{Architecture, ModelConfig};
+use crate::config::{Architecture, BidirectionalAttention, ModelConfig};
 #[cfg(any(test, feature = "campaign"))]
 use crate::decode::CancelFlag;
 #[cfg(feature = "campaign")]
-use crate::decode::{generate_batch, BatchRequest, GenerationOutput};
+use crate::decode::{generate_batch, GenerationOutput};
 use crate::decode::{
-    generate_speculative, generate_with_observer, prefill_restored_with_plan, BlockDraftProposer,
-    Boundary, ConstraintMask, Decode, DraftModelProposer, DynCacheTarget, EngineOptions,
-    FinishReason, GenerationConfig, MtpBoundary, MtpProposer, NgramProposer, NoProposer,
-    PrefixCache, PrefixPrefill, PrefixRestoreOutcome, PrefixStats, Proposer,
-    Qwen35MtpMultimodalPrompt, RewindableConstraintMask, SpeculativePrompt, SpeculativeRun,
-    SpeculativeTarget, StreamEvent, TappedQwen35,
+    generate_gemma4_assistant_batch, generate_speculative, generate_with_observer,
+    prefill_restored_with_plan, AssistantBatchSlot, BatchRequest, BlockDraftProposer, Boundary,
+    ConstraintMask, Decode, DraftModelProposer, DynCacheTarget, EngineOptions, FinishReason,
+    Gemma4AssistantProposer, Gemma4AssistantTarget, GenerationConfig, MtpBoundary, MtpProposer,
+    NgramProposer, NoProposer, PrefixCache, PrefixPrefill, PrefixRestoreOutcome, PrefixStats,
+    Proposer, Qwen35MtpMultimodalPrompt, RewindableConstraintMask, SpeculativePrompt,
+    SpeculativeRun, SpeculativeTarget, StreamEvent, TappedCausalLm, TappedQwen35,
 };
 use crate::error::to_core;
 use crate::image::{Qwen35ImageProcessor, Qwen35Preprocess};
 use crate::models::gemma4_mm;
 use crate::models::{
-    BlockDraftPrefixSnapshot, CausalLm, Gemma4Layout, Gemma4Mm, Gemma4MmConfig, Qwen35Cache,
-    Qwen35Config, Qwen35Model, Qwen35VisionConfig, Qwen35VisionModel, VlmDecode,
+    is_gemma4_assistant_dir, read_num_assistant_tokens, BlockDraftPrefixSnapshot, CausalLm,
+    Gemma4AssistantConfig, Gemma4AssistantDraft, Gemma4Layout, Gemma4Mm, Gemma4MmConfig,
+    Qwen35Cache, Qwen35Config, Qwen35Model, Qwen35VisionConfig, Qwen35VisionModel, VlmDecode,
+    DEFAULT_NUM_ASSISTANT_TOKENS,
 };
 use crate::primitives::attention::{prefill_attention_tile_bytes, SDPA_MAX_FUSED_QLEN};
 use crate::primitives::kv_cache::{ContiguousKvCache, KvCache};
@@ -70,7 +74,9 @@ use mlx_rs::{Array, Dtype};
 #[cfg(feature = "model-inference-proof")]
 mod sensenova_proof;
 mod sequence_logits;
+mod vision_tower;
 pub use sequence_logits::SequenceInputs;
+use vision_tower::{is_vision_tensor_for, VisionTower, VisionTowerLayout};
 
 /// The registry id of this provider.
 pub const PROVIDER_ID: &str = "mlx-llama";
@@ -503,9 +509,11 @@ impl Decoder {
 
     /// How a block draft reads this decoder.
     fn block_draft_family(&self) -> core_llm::BlockDraftFamily {
-        match self.qwen4() {
-            Some(_) => core_llm::BlockDraftFamily::Qwen4,
-            None => core_llm::BlockDraftFamily::Qwen35,
+        match self {
+            Decoder::Qwen35(m) if m.config().qwen4.is_some() => core_llm::BlockDraftFamily::Qwen4,
+            Decoder::Qwen35(_) => core_llm::BlockDraftFamily::Qwen35,
+            Decoder::Causal(m) if m.config().is_gemma4() => core_llm::BlockDraftFamily::Gemma4,
+            Decoder::Causal(_) => core_llm::BlockDraftFamily::Qwen35,
         }
     }
 
@@ -524,15 +532,20 @@ impl Decoder {
         match self {
             Decoder::Causal(m) => {
                 let c = m.config();
+                let (kv_heads, head_dim) = causal_widest_kv_layer(c);
+                let moe_extra = c.gemma4_moe().map_or(0, |g4| {
+                    (g4.top_k_experts as u64).saturating_mul(g4.moe_intermediate_size.max(0) as u64)
+                });
                 LlmMemoryGeometry {
                     query_heads: c.num_heads.max(0) as u64,
-                    kv_heads: c.num_kv_heads.max(0) as u64,
-                    head_dim: c.head_dim.max(0) as u64,
+                    kv_heads,
+                    head_dim,
                     layers: c.num_layers as u64,
                     element_bytes: priced_compute_element_bytes(m.compute_dtype(), false),
                     score_element_bytes: EAGER_SCORE_ELEMENT_BYTES,
                     hidden_size: c.hidden_size as u64,
-                    intermediate_size: c.intermediate_size as u64,
+                    intermediate_size: (c.intermediate_size.max(0) as u64)
+                        .saturating_add(moe_extra),
                     vocab_size: c.vocab_size as u64,
                     recurrent_bytes: 0,
                 }
@@ -565,7 +578,7 @@ impl Decoder {
                 prism: m.is_prism(),
             },
             Decoder::Qwen35(m) if m.config().qwen4.is_some() => {
-                MlxWorkspaceContract::Qwen4(m.config())
+                MlxWorkspaceContract::Qwen4(m.config(), m.adapter_workspace_per_token)
             }
             // The MoE expert gather/scatter lifetime differs from the dense path below and has no
             // complete-model allocator calibration yet. Retain the safe eager estimate rather than
@@ -573,7 +586,9 @@ impl Decoder {
             Decoder::Qwen35(_) => MlxWorkspaceContract::Eager,
             Decoder::Causal(m) => {
                 let c = m.config();
-                if c.attn_logit_softcap.is_none() && !c.is_mla() && c.gemma4.is_none() {
+                if c.gemma4.is_some() {
+                    MlxWorkspaceContract::Gemma4(c)
+                } else if c.attn_logit_softcap.is_none() && !c.is_mla() {
                     MlxWorkspaceContract::Chunked
                 } else {
                     MlxWorkspaceContract::Eager
@@ -586,6 +601,13 @@ impl Decoder {
         match self {
             Decoder::Causal(m) => m.is_quantized(),
             Decoder::Qwen35(m) => m.is_quantized(),
+        }
+    }
+
+    fn stream_observation(&self) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        match self {
+            Decoder::Causal(m) => m.stream_observation(),
+            Decoder::Qwen35(m) => m.stream_observation(),
         }
     }
 
@@ -671,7 +693,7 @@ fn qwen4_request_bytes(
     let streams = cfg.qwen4.as_ref()?.residual_streams.count as u64;
     let row = (cfg.stream_width() as u64).checked_mul(element)?;
     let beyond_first = row - row / streams;
-    let piece = prompt.min(crate::models::qwen35::qwen4::PREFILL_TOKENS as usize);
+    let piece = prompt.min(crate::models::qwen35::qwen4::prefill_tokens() as usize);
     let prompt_rows = if route.is_mtp() { 2 * prompt as u64 } else { 0 };
     let keep = route.width() + 1;
     let tokens = prompt.checked_add(new as usize)?.checked_add(keep)?;
@@ -683,13 +705,16 @@ fn qwen4_request_bytes(
 
 /// What a load of the snapshot in `source` leaves free before it takes anything optional: nothing for
 /// another family than Qwen4, and for that what describing a picture needs.
-fn working_room(source: &Path) -> CoreResult<u64> {
+fn working_room(
+    source: &Path,
+    adapter: Option<&core_llm::adapter::ValidatedLlmAdapter>,
+) -> CoreResult<u64> {
     match read_config_value(source) {
         Ok(config) if matches!(Qwen4Moe::from_config(&config), Ok(Some(_))) => {
             let facts = crate::load_memory::SnapshotFacts::read(source)?;
             let has_encoder = config.get("vision_config").is_some_and(|v| v.is_object())
                 && facts.stores("model.visual.patch_embed.proj.weight");
-            describe_bytes(&config, has_encoder)
+            describe_bytes(&config, has_encoder, adapter)
         }
         _ => Ok(0),
     }
@@ -736,8 +761,15 @@ pub struct LoadMemoryEstimate {
 /// price of a request with a photograph of a megapixel and a few thousand prompt tokens
 /// ([`LlamaProvider::speculative_request_bytes`]). Without an encoder in the snapshot
 /// (`has_encoder`), that of the tokens alone.
-fn describe_bytes(config: &serde_json::Value, has_encoder: bool) -> CoreResult<u64> {
+fn describe_bytes(
+    config: &serde_json::Value,
+    has_encoder: bool,
+    adapter: Option<&core_llm::adapter::ValidatedLlmAdapter>,
+) -> CoreResult<u64> {
     let cfg = Qwen35Config::from_json(config).map_err(to_core)?;
+    let workspace = adapter
+        .map_or(Some(0), |a| cfg.adapter_workspace_per_token(a))
+        .ok_or_else(|| CoreError::Load("adapter workspace geometry overflow".into()))?;
     let vision = has_encoder
         .then(|| Qwen35VisionConfig::from_json(config).map_err(to_core))
         .transpose()?;
@@ -758,7 +790,7 @@ fn describe_bytes(config: &serde_json::Value, has_encoder: bool) -> CoreResult<u
                 qwen35_memory_geometry(&cfg, element),
                 encoding,
                 0,
-                MlxWorkspaceContract::Qwen4(&cfg),
+                MlxWorkspaceContract::Qwen4(&cfg, workspace),
             )
         })
         .zip(qwen4_request_bytes(
@@ -778,7 +810,7 @@ fn describe_bytes(config: &serde_json::Value, has_encoder: bool) -> CoreResult<u
 /// share the identical Qwen3-VL ViT tower (`Qwen3VLVisionModel == Qwen35VisionModel`); only the
 /// decoder prefill differs ([`Decoder::Qwen35`] vs [`Decoder::Causal`]).
 struct Qwen35Vision {
-    tower: Qwen35VisionModel,
+    tower: VisionTower,
     processor: Qwen35ImageProcessor,
     vision_start_token_id: Option<i32>,
     image_token_id: i32,
@@ -844,7 +876,12 @@ impl Qwen35Vision {
                     .saturating_mul(12),
             );
         }
-        let required = vision_workspace_bytes(cfg, tokens, pixels, largest_frame)
+        let workspace = vision_workspace_bytes(cfg, tokens, pixels, largest_frame)
+            .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
+        let required = self
+            .tower
+            .load_bytes()
+            .checked_add(workspace)
             .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
         Ok((tokens, required))
     }
@@ -861,15 +898,39 @@ impl Qwen35Vision {
             .map_err(to_core)?;
         let out = self
             .tower
-            .forward_with_deepstack(&pixels, &grid)
+            .get()?
+            .forward_within(&pixels, &grid, self.tower.attention_scores())
             .map_err(to_core)?;
         Ok((out.pooler_output, out.deepstack_features, grid[0]))
+    }
+
+    /// What a request that needs `required` bytes, `encoding` of them to encode its images, needs
+    /// when the encoder is freed as soon as it has run (before the request, if it has no images):
+    /// the larger of encoding and decoding, where decoding also holds the encoder's output and
+    /// gains the bytes of an encoder that is loaded now. `None` for an encoder that stays loaded.
+    fn required_freeing_tower(
+        &self,
+        required: u64,
+        encoding: u64,
+        visual_tokens: usize,
+    ) -> Option<u64> {
+        let freed = self.tower.freeable_bytes()?;
+        let cfg = self.tower.config();
+        let features = (visual_tokens as u64)
+            .saturating_mul(cfg.out_hidden_size.max(0) as u64)
+            .saturating_mul(1 + cfg.deepstack_visual_indexes.len() as u64)
+            .saturating_mul(4);
+        let decoding = required
+            .saturating_sub(encoding)
+            .saturating_add(features)
+            .saturating_sub(freed);
+        Some(encoding.max(decoding))
     }
 
     /// Encode one **video** (sampled frames) to its merged patch rows `[grid_t·n_per_frame, hidden]`,
     /// the per-tap DeepStack features, and the `video_grid_thw` (`[grid_t, h, w]`). The ViT tower is
     /// modality-agnostic — it processes the `grid_t` temporal patches as a block-diagonal-masked
-    /// frame sequence exactly like multiple images — so this reuses `forward_with_deepstack`. The
+    /// frame sequence exactly like multiple images — so this reuses `forward_within`. The
     /// per-frame timestamp tokens are rendered separately (Text–Timestamp Alignment); here we only
     /// produce the visual features and the grid.
     fn encode_video(&self, video: &VideoRef) -> CoreResult<(Array, Vec<Array>, [i32; 3])> {
@@ -881,7 +942,8 @@ impl Qwen35Vision {
         let (pixels, grid) = self.processor.preprocess_video(&frames).map_err(to_core)?;
         let out = self
             .tower
-            .forward_with_deepstack(&pixels, &[grid])
+            .get()?
+            .forward_within(&pixels, &[grid], self.tower.attention_scores())
             .map_err(to_core)?;
         Ok((out.pooler_output, out.deepstack_features, grid))
     }
@@ -904,11 +966,16 @@ fn vision_workspace_bytes(
     // Pricing all frames together is conservative even when attention is frame-local.
     let merge = cfg.spatial_merge_size.max(1) as u64;
     let patches = (tokens as u64).checked_mul(merge)?.checked_mul(merge)?;
-    let attention = patches
+    let mut attention = patches
         .checked_mul(patches)?
         .checked_mul(dim(cfg.num_heads))?
         .checked_mul(12)?
         .min(vision_attention_bytes(cfg, largest_frame)?);
+    if let Some(cap) = crate::models::qwen35::qwen4::SmallPieces::vision_attn_scores_cap() {
+        let row = (largest_frame as u64).checked_mul(dim(cfg.num_heads))?;
+        let capped = row.max(cap as u64).checked_mul(12)?;
+        attention = attention.min(capped);
+    }
     let mlp = patches
         .checked_mul(dim(cfg.intermediate_size))?
         .checked_mul(12)?;
@@ -918,22 +985,236 @@ fn vision_workspace_bytes(
         .checked_add(mlp)
 }
 
+/// Shared transient attention tile + command-buffer-window pricing for vision towers attending
+/// over `batch` concurrent frames of `largest_frame` patches each.
+fn batched_vision_attention_bytes(
+    batch: usize,
+    largest_frame: usize,
+    query_heads: i32,
+    kv_heads: i32,
+    head_dim: i32,
+) -> Option<u64> {
+    let heads = u64::try_from(query_heads).ok()?;
+    let kv_heads = u64::try_from(kv_heads).ok()?;
+    let head_dim = u64::try_from(head_dim).ok()?;
+    let batch = u64::try_from(batch.max(1)).ok()?;
+    let tile = prefill_attention_tile_bytes(
+        u64::try_from(largest_frame).ok()?,
+        heads,
+        kv_heads,
+        head_dim,
+        EAGER_SCORE_ELEMENT_BYTES,
+    )?
+    .checked_mul(batch)?;
+    tile.checked_add(
+        MLX_EVAL_BUFFER_WINDOW.checked_mul(MLX_MAX_BUFFER_BYTES.checked_add(tile / 3)?)?,
+    )
+}
+
 /// Scores a Qwen-VL vision tower holds at once. It attends within one frame at a time, in the tiles
 /// `sdpa` cuts a frame into: one tile being computed, and what MLX's window of command buffers keeps
 /// of the ones before it.
 fn vision_attention_bytes(cfg: &Qwen35VisionConfig, largest_frame: usize) -> Option<u64> {
-    let heads = u64::try_from(cfg.num_heads).ok()?;
-    let head_dim = u64::try_from(cfg.head_dim()).ok()?;
-    let tile = prefill_attention_tile_bytes(
-        u64::try_from(largest_frame).ok()?,
-        heads,
-        heads,
-        head_dim,
-        EAGER_SCORE_ELEMENT_BYTES,
-    )?;
-    tile.checked_add(
-        MLX_EVAL_BUFFER_WINDOW.checked_mul(MLX_MAX_BUFFER_BYTES.checked_add(tile / 3)?)?,
+    batched_vision_attention_bytes(
+        1,
+        largest_frame,
+        cfg.num_heads,
+        cfg.num_heads,
+        cfg.head_dim(),
     )
+}
+
+/// Peak workspace required by [`crate::models::Gemma4VisionTower`] alongside `total_pixels` input
+/// bytes and `total_soft_tokens` retained projected rows, when the heaviest encoder chunk runs
+/// `chunk_batch` concurrent frames of `chunk_frame_patches` unpooled patches each.
+fn gemma4_vision_workspace_bytes(
+    cfg: &core_llm::gemma4::Gemma4VisionConfig,
+    text_hidden_size: i32,
+    total_soft_tokens: usize,
+    total_pixels: u64,
+    chunk_batch: usize,
+    chunk_frame_patches: usize,
+) -> Option<u64> {
+    let dim = |n: i32| u64::try_from(n.max(0)).ok();
+    let batch = u64::try_from(chunk_batch.max(1)).ok()?;
+    let frame_patches = u64::try_from(chunk_frame_patches).ok()?;
+    let chunk_patches = batch.checked_mul(frame_patches)?;
+    let checkpoint_depth = (cfg
+        .num_hidden_layers
+        .min(crate::models::gemma4_vision::ENCODER_CHECKPOINT_STRIDE)
+        + 2) as u64;
+    // Residual/activation tensors live across one checkpoint window, plus retained projected rows.
+    let encoder_activations = chunk_patches
+        .checked_mul(dim(cfg.hidden_size)?)?
+        .checked_mul(checkpoint_depth)?
+        .checked_mul(4)?;
+    let retained_projected = (total_soft_tokens as u64)
+        .checked_mul(dim(text_hidden_size)?)?
+        .checked_mul(4)?;
+    let activations = encoder_activations.checked_add(retained_projected)?;
+
+    let raw_scores = batch
+        .checked_mul(frame_patches)?
+        .checked_mul(frame_patches)?
+        .checked_mul(dim(cfg.num_attention_heads)?)?
+        .checked_mul(12)?;
+    let tiled_attn = batched_vision_attention_bytes(
+        chunk_batch.max(1),
+        chunk_frame_patches,
+        cfg.num_attention_heads,
+        cfg.num_key_value_heads,
+        cfg.head_dim,
+    )?;
+    let attention = raw_scores.min(tiled_attn);
+
+    let mlp = chunk_patches
+        .checked_mul(dim(cfg.intermediate_size)?)?
+        .checked_mul(12)?;
+
+    total_pixels
+        .checked_add(activations)?
+        .checked_add(attention)?
+        .checked_add(mlp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemma4_vision_admission_for_config(
+    vcfg: &core_llm::Gemma4VisionConfig,
+    tokens: crate::models::Gemma4VisionTokens,
+    text_hidden_size: i32,
+    tokenizer: &Tokenizer,
+    req: &TextLlmRequest,
+    prompt_ids: &[i32],
+    images: &[&ImageRef],
+    videos: &[&VideoRef],
+) -> CoreResult<(usize, u64)> {
+    if images.is_empty() && videos.is_empty() {
+        return Ok((prompt_ids.len(), 0));
+    }
+    let (img_budget, vid_budget) = LlamaProvider::gemma4_vision_budgets(req, vcfg);
+    let space_len = tokenizer.encode(" ", false)?.len();
+    let mut visual_tokens = 0usize;
+    let mut total_soft_tokens = 0usize;
+    let mut total_pixels = 0u64;
+    let mut peak_transient = 0u64;
+
+    let pixel_bytes_for = |geom: crate::models::Gemma4VisionGeometry| -> Option<u64> {
+        (geom.target_height as u64)
+            .checked_mul(geom.target_width as u64)?
+            .checked_mul(12)
+    };
+
+    for &img in images {
+        let geom = crate::models::soft_token_geometry(
+            img.width as usize,
+            img.height as usize,
+            vcfg,
+            img_budget,
+        )
+        .map_err(to_core)?;
+        visual_tokens = visual_tokens
+            .checked_add(2 + geom.num_soft_tokens())
+            .ok_or_else(|| CoreError::InvalidRequest("expanded prompt geometry overflow".into()))?;
+        total_soft_tokens = total_soft_tokens
+            .checked_add(geom.num_soft_tokens())
+            .ok_or_else(|| CoreError::InvalidRequest("expanded prompt geometry overflow".into()))?;
+        total_pixels = pixel_bytes_for(geom)
+            .and_then(|b| total_pixels.checked_add(b))
+            .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
+        let chunk_ws =
+            gemma4_vision_workspace_bytes(vcfg, text_hidden_size, 0, 0, 1, geom.num_patches())
+                .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
+        peak_transient = peak_transient.max(chunk_ws);
+    }
+
+    for &vid in videos {
+        if tokens.video_token_id.is_none() {
+            return Err(CoreError::Unsupported(
+                "[mlx-llama] Gemma 4: this checkpoint declares no `video_token_id`".into(),
+            ));
+        }
+        let Some(first) = vid.frames.first() else {
+            return Err(CoreError::InvalidRequest("video has no frames".into()));
+        };
+        let same_size = vid
+            .frames
+            .iter()
+            .all(|f| f.width == first.width && f.height == first.height);
+        let mut max_frame_patches = 0usize;
+        for (frame_idx, (frame, &ts)) in vid.frames.iter().zip(&vid.timestamps).enumerate() {
+            let geom = crate::models::soft_token_geometry(
+                frame.width as usize,
+                frame.height as usize,
+                vcfg,
+                vid_budget,
+            )
+            .map_err(to_core)?;
+            let ts_len = gemma4_timestamp_tokens_with(tokenizer, ts)?.len();
+            let sep = usize::from(frame_idx > 0) * space_len;
+            visual_tokens = visual_tokens
+                .checked_add(sep + ts_len + 2 + geom.num_soft_tokens())
+                .ok_or_else(|| {
+                    CoreError::InvalidRequest("expanded prompt geometry overflow".into())
+                })?;
+            total_soft_tokens = total_soft_tokens
+                .checked_add(geom.num_soft_tokens())
+                .ok_or_else(|| {
+                    CoreError::InvalidRequest("expanded prompt geometry overflow".into())
+                })?;
+            total_pixels = pixel_bytes_for(geom)
+                .and_then(|b| total_pixels.checked_add(b))
+                .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
+            max_frame_patches = max_frame_patches.max(geom.num_patches());
+        }
+        let chunk_batch = if same_size {
+            vid.frames
+                .len()
+                .min(crate::models::gemma4_vision::VIDEO_FRAME_CHUNK)
+        } else {
+            1
+        };
+        let chunk_ws = gemma4_vision_workspace_bytes(
+            vcfg,
+            text_hidden_size,
+            0,
+            0,
+            chunk_batch,
+            max_frame_patches,
+        )
+        .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
+        peak_transient = peak_transient.max(chunk_ws);
+    }
+
+    let retained_projected = (total_soft_tokens as u64)
+        .checked_mul(u64::try_from(text_hidden_size.max(0)).unwrap_or(0))
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
+    let workspace = total_pixels
+        .checked_add(retained_projected)
+        .and_then(|n| n.checked_add(peak_transient))
+        .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
+
+    let replaced = prompt_ids
+        .iter()
+        .filter(|&&id| id == tokens.image_token_id || Some(id) == tokens.video_token_id)
+        .count();
+    let admitted_prompt = prompt_ids
+        .len()
+        .checked_sub(replaced)
+        .and_then(|n| n.checked_add(visual_tokens))
+        .ok_or_else(|| CoreError::InvalidRequest("expanded prompt geometry overflow".into()))?;
+    Ok((admitted_prompt, workspace))
+}
+
+fn gemma4_timestamp_tokens_with(
+    tokenizer: &Tokenizer,
+    timestamp_secs: f32,
+) -> CoreResult<Vec<i32>> {
+    let secs = timestamp_secs.max(0.0).floor() as u64;
+    let label = format!("{:02}:{:02} ", secs / 60, secs % 60);
+    tokenizer
+        .encode(&label, false)
+        .map(|ids| ids.into_iter().map(|id| id as i32).collect())
 }
 
 /// The prepared multimodal prefill: the image-token-expanded prompt ids, the decoder input embeds
@@ -1066,6 +1347,16 @@ const GEMMA4_AUDIO_MARKER: &str = "<|audio|>";
 /// audio part. Video is refused rather than silently rendered as an image: Gemma 4 declares a
 /// `video_token_id`, but this provider ships no frame-sampling path for it, and quietly dropping the
 /// frames would answer a question about a video from its text alone.
+fn uses_gemma4_placeholder_substitution(
+    gemma4_loaded: bool,
+    arch: Architecture,
+    messages: &[Message],
+) -> bool {
+    gemma4_loaded
+        && arch != Architecture::Gemma4
+        && (!collect_images(messages).is_empty() || !collect_audio(messages).is_empty())
+}
+
 fn substitute_gemma4_placeholders(messages: &[Message]) -> CoreResult<Vec<Message>> {
     messages
         .iter()
@@ -1175,6 +1466,7 @@ pub struct LlamaProvider {
     tokenizer: Tokenizer,
     template: Box<dyn ChatTemplate>,
     tool_call_format: Option<ToolCallFormat>,
+    thinking_markers: (&'static str, &'static str),
     stop_tokens: Vec<i32>,
     /// Cached per-vocab decode table for constrained decoding — built once (it decodes the whole
     /// vocabulary) on the first JSON-constrained request, then reused.
@@ -1183,9 +1475,13 @@ pub struct LlamaProvider {
     /// `model.visual.*`. Drives the image path in [`LlamaProvider::generate`].
     vision: Option<Qwen35Vision>,
     /// Gemma 4's encoder-free vision embedder and/or audio projector, present iff this is a Gemma 4
-    /// checkpoint that actually ships them (sc-18772). Independent of [`vision`](Self::vision):
-    /// Gemma 4 does not use the Qwen-VL ViT/M-RoPE/DeepStack machinery at all.
+    /// (`Gemma4Unified`) checkpoint that actually ships them (sc-18772). Independent of
+    /// [`vision`](Self::vision): Gemma 4 does not use the Qwen-VL ViT/M-RoPE/DeepStack machinery at all.
     gemma4: Option<Gemma4Runtime>,
+    /// Canonical Gemma 4 ViT vision tower + projector (`model.vision_tower.*` +
+    /// `model.embed_vision.*`), present iff this is a [`Architecture::Gemma4`] checkpoint that
+    /// ships them (SW-7406).
+    gemma4_vision: Option<crate::models::Gemma4VisionTower>,
     /// Campaign-only prefix cache; ordinary serving never consults this state.
     #[cfg_attr(not(feature = "campaign"), allow(dead_code))]
     campaign_prefix_cache: RefCell<Option<crate::decode::PrefixCache>>,
@@ -1214,6 +1510,8 @@ pub struct LlamaProvider {
     /// named a compatible one ([`LoadSpec::draft_source`]); `draft_model` is advertised exactly
     /// then. A second decoder with its own cache per request, driven as a proposer by the engine.
     draft: Option<ResidentDraft>,
+    /// The resident Google Gemma 4 assistant draft (SW-7411), sharing the target's KV cache.
+    assistant_draft: Option<ResidentGemma4Assistant>,
     /// The resident block draft for `block_draft` speculation (SW-F360), present iff the load's
     /// [`LoadSpec::draft_source`] names a block-draft checkpoint (its `architectures`) that fits
     /// this target; `block_draft` is advertised exactly then.
@@ -1232,29 +1530,15 @@ pub struct LlamaProvider {
     /// Validated external PEFT LoRA adapter identity bound to this provider, or `None` for
     /// unadapted base execution (SW-F382).
     adapter_identity: Option<core_llm::adapter::AdapterIdentity>,
+    /// Component residency policy bound at load time (`SW-7429` / `OPT-2`).
+    offload_policy: core_llm::OffloadPolicy,
 }
 
-// A failing load unwinds partial arrays before this earlier-declared guard.
-// Fence both retained streams on that failure, without replacing its primary error.
-struct LoadFailureFence<F: FnOnce() -> CoreResult<()>> {
-    fence: Option<F>,
-}
-impl<F: FnOnce() -> CoreResult<()>> LoadFailureFence<F> {
-    fn new(fence: F) -> Self {
-        Self { fence: Some(fence) }
-    }
-    fn disarm(&mut self) {
-        self.fence = None;
-    }
-}
-impl<F: FnOnce() -> CoreResult<()>> Drop for LoadFailureFence<F> {
-    fn drop(&mut self) {
-        if let Some(fence) = self.fence.take() {
-            if let Err(error) = fence() {
-                eprintln!("mlx-llama partial-load synchronization failed; original load error preserved, no reclamation claimed: {error}");
-            }
-        }
-    }
+/// A resident Gemma 4 assistant draft (`Gemma4AssistantForCausalLM`, SW-7411).
+struct ResidentGemma4Assistant {
+    draft: Gemma4AssistantDraft,
+    report: core_llm::DecodeDraft,
+    context: usize,
 }
 
 /// A draft model resident beside its target (sc-24436).
@@ -1280,13 +1564,19 @@ struct ResidentBlockDraft {
     report: core_llm::DecodeDraft,
 }
 
-/// A named draft's load bytes: a block draft (its `architectures`, SW-F360) priced by the shared
+/// A named draft's load bytes: a Gemma 4 assistant (`gemma4_assistant`, SW-7411), a block draft
+/// (its `architectures`, SW-F360) priced by the shared
 /// [`core_llm::BlockDraftConfig::load_bytes_with_shadow_head`] at its requested precision (plus
 /// any dense-target quantized shadow `lm_head`) — its group-by-group load
 /// ([`crate::models::BlockDraft::load`]) plus that load's pacing slack — any other draft by the
 /// ordinary load estimate.
 fn draft_required_bytes(spec: &LoadSpec) -> CoreResult<u64> {
     let dir = spec.source_path();
+    if is_gemma4_assistant_dir(dir) {
+        let bytes = Gemma4AssistantConfig::required_bytes_for_dir(dir)
+            .map_err(|e| CoreError::Load(e.to_string()))?;
+        return Ok(bytes.saturating_add(MATERIALIZE_PACE_SLACK_BYTES));
+    }
     if core_llm::BlockDraftFormat::of_dir(dir).is_none() {
         return crate::load_memory::required_bytes(spec);
     }
@@ -1327,7 +1617,21 @@ impl DraftPlan {
     /// the target's. `Err` only when the target alone does not fit — a draft never fails the load
     /// (E2); a draft that cannot be priced or does not fit beside the target is refused by name.
     fn admit(spec: &LoadSpec, target_required: u64, available: u64) -> CoreResult<Self> {
-        let Some(source) = spec.draft_source.as_deref() else {
+        Self::admit_source(
+            spec,
+            spec.draft_source.as_deref(),
+            target_required,
+            available,
+        )
+    }
+
+    fn admit_source(
+        spec: &LoadSpec,
+        source: Option<&str>,
+        target_required: u64,
+        available: u64,
+    ) -> CoreResult<Self> {
+        let Some(source) = source else {
             core_llm::admit_load_memory(target_required, available)?;
             return Ok(DraftPlan::None);
         };
@@ -2043,6 +2347,20 @@ impl LlamaProvider {
     fn load_inner(spec: &LoadSpec, materialize_campaign_weights: bool) -> CoreResult<Self> {
         let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
         spec.verify_source_pins()?;
+        if spec.layer_residency.is_sequential() {
+            if spec.adapter.is_some() {
+                return Err(CoreError::Unsupported(
+                    "layer_residency=Sequential does not support external LoRA adapters (`LoadSpec::adapter`)"
+                        .into(),
+                ));
+            }
+            if spec.source_path().extension().and_then(|v| v.to_str()) == Some("gguf") {
+                return Err(CoreError::Unsupported(
+                    "layer_residency=Sequential requires a safetensors snapshot; GGUF files are unsupported"
+                        .into(),
+                ));
+            }
+        }
         if spec.projector_source.is_some()
             && spec.source_path().extension().and_then(|v| v.to_str()) != Some("gguf")
         {
@@ -2103,13 +2421,16 @@ impl LlamaProvider {
         // A Qwen4 snapshot loads without its own MTP head where it fits only then, or where the head
         // would leave too little to work with.
         let mut native_head = true;
-        let working_room = working_room(spec.source_path())?;
+        let working_room = working_room(spec.source_path(), validated_adapter.as_ref())?;
         let fits = core_llm::admit_load_memory(required, available);
         let fits_alone = fits.is_ok();
         if let Err(refusal) =
             fits.and_then(|()| core_llm::admit_working_room(available - required, working_room))
         {
-            match crate::load_memory::required_bytes_without_qwen4_head(spec)? {
+            match crate::load_memory::without_qwen4_head_with_adapter(
+                spec,
+                validated_adapter.as_ref(),
+            )? {
                 Some(without) if without <= available => {
                     required = without;
                     native_head = false;
@@ -2119,7 +2440,7 @@ impl LlamaProvider {
                 _ => return Err(refusal),
             }
         }
-        // A draft and a companion head are optional too.
+        // A draft (and optional dedicated block draft) and a companion head are optional too.
         let for_optional = available - working_room.min(available - required);
         let draft = DraftPlan::admit(spec, required, for_optional)?;
         let mut admitted = match &draft {
@@ -2128,6 +2449,15 @@ impl LlamaProvider {
             }
             DraftPlan::None | DraftPlan::Refused(_) => required,
         };
+        let block_draft_plan = DraftPlan::admit_source(
+            spec,
+            spec.block_draft_source.as_deref(),
+            admitted,
+            for_optional,
+        )?;
+        if let DraftPlan::Load(block_spec) = &block_draft_plan {
+            admitted = admitted.saturating_add(draft_required_bytes(block_spec)?);
+        }
         // E7: a companion head is resident weights; it is admitted on top of the target and any
         // admitted draft, and a head that does not fit is refused by name while the target still
         // loads (E2).
@@ -2150,37 +2480,58 @@ impl LlamaProvider {
         );
 
         let load_streams = Self::new_execution_fence();
-        let mut failed_load_fence = LoadFailureFence::new(move || {
-            load_streams
-                .synchronize(crate::primitives::synchronize_stream)
-                .map_err(to_core)
-        });
-        let mut provider = Self::load_admitted(
-            spec,
-            quant,
-            materialize_campaign_weights,
-            validated_adapter.as_ref(),
-            native_head,
-        )?
-        .with_prefix_budget(prefix_budget);
-        provider.load_report.requested = spec.quantize;
-        // The load's own fallbacks (a refused companion head) join what the decoder's load named
-        // (a configured native MTP head the snapshot does not carry).
-        provider.load_report.fallbacks.splice(0..0, fallbacks);
-        provider.attach_mtp_head(mtp_head.map(|(head, _)| head));
-        provider.load_report.record_prefix_budget(
-            core_llm::DecodeBackend::Mlx,
-            spec.prefix_cache_bytes,
-            prefix_budget,
-        );
-        match draft {
-            DraftPlan::None => {}
-            DraftPlan::Refused(report) => provider.load_report.record_draft(report),
-            DraftPlan::Load(draft_spec) => provider.attach_draft(&draft_spec),
-        }
-        spec.verify_source_pins()?;
-        failed_load_fence.disarm();
-        Ok(provider)
+        core_llm::error::with_load_failure_fence(
+            || {
+                load_streams
+                    .synchronize(crate::primitives::synchronize_stream)
+                    .map_err(to_core)
+            },
+            || {
+                let mut provider = Self::load_admitted(
+                    spec,
+                    quant,
+                    materialize_campaign_weights,
+                    validated_adapter.as_ref(),
+                    native_head,
+                )?
+                .with_prefix_budget(prefix_budget);
+                provider.load_report.requested = spec.quantize;
+                // The load's own fallbacks (a refused companion head) join what the decoder's load named
+                // (a configured native MTP head the snapshot does not carry).
+                provider.load_report.fallbacks.splice(0..0, fallbacks);
+                provider.attach_mtp_head(mtp_head.map(|(head, _)| head));
+                provider.load_report.record_prefix_budget(
+                    core_llm::DecodeBackend::Mlx,
+                    spec.prefix_cache_bytes,
+                    prefix_budget,
+                );
+                match draft {
+                    DraftPlan::None => {}
+                    DraftPlan::Refused(report) => provider.load_report.record_draft(report),
+                    DraftPlan::Load(draft_spec) => provider.attach_draft(&draft_spec),
+                }
+                match block_draft_plan {
+                    DraftPlan::None => {}
+                    DraftPlan::Refused(report) => provider.load_report.record_block_draft(report),
+                    DraftPlan::Load(block_spec) => {
+                        let path = block_spec.source_path();
+                        match core_llm::BlockDraftFormat::of_dir(path) {
+                            Some(format) => provider.attach_block_draft_recorded(&block_spec, format, true),
+                            None => provider.load_report.record_block_draft(DraftReport::refused(
+                                path.to_string_lossy().into_owned(),
+                                core_llm::BlockDraftRefusal::Format(
+                                    "block_draft_source does not declare a supported block-draft architecture"
+                                        .into(),
+                                )
+                                .to_string(),
+                            )),
+                        }
+                    }
+                }
+                spec.verify_source_pins()?;
+                Ok(provider)
+            },
+        )
     }
 
     /// Load the draft `spec` names beside this target and keep it only if it can propose for it
@@ -2188,6 +2539,9 @@ impl LlamaProvider {
     /// with the reason in the load report, the target unaffected either way (sc-24436, E2).
     fn attach_draft(&mut self, spec: &LoadSpec) {
         let source_path = spec.source_path();
+        if is_gemma4_assistant_dir(source_path) {
+            return self.attach_gemma4_assistant(spec);
+        }
         if let Some(format) = core_llm::BlockDraftFormat::of_dir(source_path) {
             return self.attach_block_draft(spec, format);
         }
@@ -2233,31 +2587,138 @@ impl LlamaProvider {
         self.load_report.draft = Some(report);
     }
 
-    /// Load the block draft `spec` names (SW-F360) and keep it only if it fits this target: its
-    /// config is checked against the target (hidden size, vocabulary, mask token, target layers,
-    /// attention geometry — the shared [`core_llm::BlockDraftConfig::mismatches`]) and its stored
-    /// tensors before any weight is built, then it is loaded at the requested precision (E8).
-    /// Resident — `block_draft` advertised — or refused with every typed reason named in the load
-    /// report, the target unaffected either way (E1, AC2).
+    fn has_gemma4_assistant(&self) -> bool {
+        self.assistant_draft.is_some()
+    }
+
+    fn gemma4_assistant_draft(&self) -> Option<(&Gemma4AssistantDraft, &core_llm::DecodeDraft)> {
+        self.assistant_draft.as_ref().map(|a| (&a.draft, &a.report))
+    }
+
+    /// Load a `Gemma4AssistantForCausalLM` draft beside a Gemma 4 `CausalLm` target (SW-7411),
+    /// validating backbone hidden size, vocabulary, and shared KV head/dim compatibility
+    /// independently of vendor/org build (E9).
+    fn attach_gemma4_assistant(&mut self, spec: &LoadSpec) {
+        let source_path = spec.source_path();
+        let source = source_path.to_string_lossy().into_owned();
+        let mut assistant_depth =
+            read_num_assistant_tokens(source_path).unwrap_or(DEFAULT_NUM_ASSISTANT_TOKENS);
+        let outcome = (|| -> std::result::Result<ResidentGemma4Assistant, String> {
+            let Decoder::Causal(target) = &self.model else {
+                return Err(core_llm::draft_refusal(
+                    "gemma4_assistant requires a Gemma 4 causal decoder target",
+                ));
+            };
+            if target.gemma4_shared_kv_layers().is_none() {
+                return Err(core_llm::draft_refusal(
+                    "gemma4_assistant requires a Gemma 4 target model",
+                ));
+            }
+            let cfg =
+                Gemma4AssistantConfig::from_dir(source_path).map_err(core_llm::draft_refusal)?;
+            if let Some(mismatch) =
+                cfg.target_mismatches(target.config(), Some(self.tokenizer.vocab_size()))
+            {
+                return Err(core_llm::draft_refusal(mismatch));
+            }
+            let draft = Gemma4AssistantDraft::from_dir(source_path)
+                .map_err(core_llm::draft_load_refusal)?;
+            let context = draft.config().text_config.max_position_embeddings;
+            Ok(ResidentGemma4Assistant {
+                draft,
+                report: core_llm::DecodeDraft {
+                    source: source.clone(),
+                    format: "gemma4_assistant".into(),
+                    precision: "bf16".into(),
+                },
+                context,
+            })
+        })();
+        let max_depth = core_llm::verify_depth_bound(&self.descriptor.capabilities).max(1) as usize;
+        assistant_depth = assistant_depth.clamp(1, max_depth);
+        let depths = core_llm::RecommendedDepths {
+            draft_model: assistant_depth as u32,
+            ..*recommended_depths()
+        };
+        let (assistant, report) = core_llm::settle_draft(
+            source,
+            outcome,
+            &mut self.descriptor.capabilities,
+            &mut self.load_report.fallbacks,
+            &depths,
+        );
+        self.assistant_draft = assistant;
+        self.load_report.draft = Some(report);
+    }
+
+    /// Load the block draft `spec` names (SW-F360, SW-7413) and keep it only if it fits this
+    /// target: its config is checked against the target (hidden size, vocabulary, mask token,
+    /// target layers, attention geometry — the shared [`core_llm::BlockDraftConfig::mismatches`])
+    /// and its stored tensors before any weight is built, then it is loaded at the requested
+    /// precision (E8). Resident — `block_draft` advertised — or refused with every typed reason
+    /// named in the load report, the target unaffected either way (E1, AC2).
     fn attach_block_draft(&mut self, spec: &LoadSpec, format: core_llm::BlockDraftFormat) {
+        self.attach_block_draft_recorded(spec, format, false);
+    }
+
+    fn attach_block_draft_recorded(
+        &mut self,
+        spec: &LoadSpec,
+        format: core_llm::BlockDraftFormat,
+        dedicated_block_draft: bool,
+    ) {
         let source_path = spec.source_path();
         let source = source_path.to_string_lossy().into_owned();
         let outcome = (|| -> std::result::Result<ResidentBlockDraft, String> {
             let refused = |e: core_llm::BlockDraftRefusal| e.to_string();
-            let Decoder::Qwen35(target) = &self.model else {
-                return Err(core_llm::BlockDraftRefusal::TargetFamily(
-                    "block drafts read Qwen3.5/3.8 hybrid (qwen3_5) and Qwen4 targets only".into(),
-                )
-                .to_string());
-            };
-            // DSpine's refinement scores candidates against the LM head's dense rows; DFlash2's
-            // selector reads only the head's logits, which a Prism head computes as any other.
-            if target.is_prism() && format == core_llm::BlockDraftFormat::DSpine {
-                return Err(core_llm::BlockDraftRefusal::TargetFamily(
-                    "a Prism target's packed LM head has no dense rows for the refinement".into(),
-                )
-                .to_string());
-            }
+            let (target_spec, shadow_builder): (core_llm::BlockDraftTarget, bool) =
+                match &self.model {
+                    Decoder::Qwen35(target) => {
+                        // DSpine's refinement scores candidates against the LM head's dense rows;
+                        // DFlash2's selector reads only the head's logits, which a Prism head
+                        // computes as any other.
+                        if target.is_prism() && format == core_llm::BlockDraftFormat::DSpine {
+                            return Err(core_llm::BlockDraftRefusal::TargetFamily(
+                                "a Prism target's packed LM head has no dense rows for the \
+                                 refinement"
+                                    .into(),
+                            )
+                            .to_string());
+                        }
+                        let tcfg = target.config();
+                        (
+                            core_llm::BlockDraftTarget {
+                                family: self.model.block_draft_family(),
+                                hidden_size: tcfg.hidden_size as usize,
+                                num_layers: target.num_layers(),
+                                vocab_size: tcfg.vocab_size as usize,
+                                tokenizer_vocab: self.tokenizer.vocab_size(),
+                            },
+                            false,
+                        )
+                    }
+                    Decoder::Causal(target) if target.config().is_gemma4() => {
+                        let tcfg = target.config();
+                        (
+                            core_llm::BlockDraftTarget {
+                                family: core_llm::BlockDraftFamily::Gemma4,
+                                hidden_size: tcfg.hidden_size as usize,
+                                num_layers: tcfg.num_layers,
+                                vocab_size: tcfg.vocab_size as usize,
+                                tokenizer_vocab: self.tokenizer.vocab_size(),
+                            },
+                            true,
+                        )
+                    }
+                    Decoder::Causal(_) => {
+                        return Err(core_llm::BlockDraftRefusal::TargetFamily(
+                            "block drafts read Qwen3.5/3.8 hybrid (qwen3_5), Qwen4, and Gemma 4 \
+                             targets only"
+                                .into(),
+                        )
+                        .to_string());
+                    }
+                };
             let cfg = core_llm::BlockDraftConfig::read(source_path).map_err(refused)?;
             let precision = core_llm::BlockDraftPrecision::from_request(spec.draft_quantize)
                 .map_err(refused)?;
@@ -2265,23 +2726,24 @@ impl LlamaProvider {
                 spec.draft_lm_head_quantize,
             )
             .map_err(refused)?;
-            let tcfg = target.config();
-            let mismatches = cfg.mismatches(&core_llm::BlockDraftTarget {
-                family: self.model.block_draft_family(),
-                hidden_size: tcfg.hidden_size as usize,
-                num_layers: target.num_layers(),
-                vocab_size: tcfg.vocab_size as usize,
-                tokenizer_vocab: self.tokenizer.vocab_size(),
-            });
+            let mismatches = cfg.mismatches(&target_spec);
             if !mismatches.is_empty() {
                 return Err(core_llm::block_draft_refusal_reason(&mismatches));
             }
-            let shadow_head = match shadow_precision {
-                Some(sp) => target.build_draft_shadow_lm_head(sp).map_err(|e| {
-                    core_llm::BlockDraftRefusal::TargetFamily(format!("shadow lm_head: {e}"))
-                        .to_string()
-                })?,
-                None => None,
+            let shadow_head = match (shadow_precision, shadow_builder, &self.model) {
+                (Some(sp), false, Decoder::Qwen35(target)) => {
+                    target.build_draft_shadow_lm_head(sp).map_err(|e| {
+                        core_llm::BlockDraftRefusal::TargetFamily(format!("shadow lm_head: {e}"))
+                            .to_string()
+                    })?
+                }
+                (Some(sp), true, Decoder::Causal(target)) => {
+                    target.build_draft_shadow_lm_head(sp).map_err(|e| {
+                        core_llm::BlockDraftRefusal::TargetFamily(format!("shadow lm_head: {e}"))
+                            .to_string()
+                    })?
+                }
+                _ => None,
             };
             let label = cfg.format.label();
             let model =
@@ -2300,21 +2762,36 @@ impl LlamaProvider {
             Ok(draft) => {
                 let config = draft.model.config();
                 let capabilities = self.block_draft_capabilities(config.format, config.max_depth());
+                self.descriptor
+                    .capabilities
+                    .speculative
+                    .retain(|c| c.proposer != SpeculativeProposer::BlockDraft);
                 self.descriptor.capabilities.speculative.push(capabilities);
                 self.block_draft = Some(draft);
                 DraftReport::resident(source)
             }
             Err(why) => DraftReport::refused(source, why).named_in(&mut self.load_report.fallbacks),
         };
-        self.load_report.draft = Some(report);
+        if dedicated_block_draft {
+            self.load_report.block_draft = Some(report);
+        } else {
+            self.load_report.draft = Some(report);
+        }
     }
 
     /// What [`load`](Self::load) admits the snapshot `spec` names against, read from its headers.
     pub fn load_memory_estimate(spec: &LoadSpec) -> CoreResult<LoadMemoryEstimate> {
+        let adapter = core_llm::adapter::validate_qwen_adapter_load(spec)?;
         Ok(LoadMemoryEstimate {
-            required_bytes: crate::load_memory::required_bytes(spec)?,
-            without_mtp_head_bytes: crate::load_memory::required_bytes_without_qwen4_head(spec)?,
-            working_room_bytes: working_room(spec.source_path())?,
+            required_bytes: crate::load_memory::required_bytes_with_adapter(
+                spec,
+                adapter.as_ref(),
+            )?,
+            without_mtp_head_bytes: crate::load_memory::without_qwen4_head_with_adapter(
+                spec,
+                adapter.as_ref(),
+            )?,
+            working_room_bytes: working_room(spec.source_path(), adapter.as_ref())?,
         })
     }
 
@@ -2330,7 +2807,19 @@ impl LlamaProvider {
         native_head: bool,
     ) -> CoreResult<Self> {
         let dir = spec.source_path();
+        if spec.layer_residency.is_sequential() && validated_adapter.is_some() {
+            return Err(CoreError::Unsupported(
+                "layer_residency=Sequential does not support external LoRA adapters (`LoadSpec::adapter`)"
+                    .into(),
+            ));
+        }
         if dir.extension().and_then(|v| v.to_str()) == Some("gguf") {
+            if spec.layer_residency.is_sequential() {
+                return Err(CoreError::Unsupported(
+                    "layer_residency=Sequential requires a safetensors snapshot; GGUF files are unsupported"
+                        .into(),
+                ));
+            }
             if validated_adapter.is_some() {
                 return Err(CoreError::Unsupported(
                     "LoRA adapter requires a dense safetensors base snapshot directory with `config.json`; single-file GGUF bases are unsupported"
@@ -2366,7 +2855,6 @@ impl LlamaProvider {
         let campaign_family =
             core_llm::kv_model_family(arch.family(), &architecture_name, &model_type)
                 .map(crate::kv_policy::campaign_family);
-        let mut weights = Weights::from_configured_dir(dir, &cfg_value).map_err(to_core)?;
         let is_prism =
             cfg_value.get("model_type").and_then(|v| v.as_str()) == Some("prism_hadamard_qwen35");
         if is_prism && quant.is_some() {
@@ -2381,6 +2869,72 @@ impl LlamaProvider {
             ));
         }
 
+        // In sequential residency (`SW-7429` / `OPT-2`), validate the vision tower from headers
+        // only and skip reading vision tensors until a multimodal request actually encodes an image
+        // or video.
+        let staged_layout = if is_prism {
+            VisionTowerLayout::PrismMlx
+        } else if crate::sensenova_snapshot::tier(&cfg_value)
+            .map_err(to_core)?
+            .is_some()
+        {
+            VisionTowerLayout::SenseNovaLoop
+        } else {
+            VisionTowerLayout::Standard
+        };
+        let staged_vision = if spec.offload_policy.is_sequential()
+            && (arch == Architecture::Qwen35 || arch == Architecture::Qwen3Vl)
+            && cfg_value.get("vision_config").is_some()
+        {
+            let vcfg = Qwen35VisionConfig::from_json(&cfg_value).map_err(to_core)?;
+            VisionTower::on_demand_with(dir, &cfg_value, &vcfg, staged_layout)?
+        } else {
+            None
+        };
+        let stream_layers = spec.layer_residency.is_sequential();
+        let is_qwen4 = matches!(Qwen4Moe::from_config(&cfg_value), Ok(Some(_)));
+        let stream_source = if stream_layers {
+            if let Some(shards) =
+                crate::sensenova_snapshot::release_shards(dir, &cfg_value).map_err(to_core)?
+            {
+                Some(crate::residency::StreamedWeightsSource::validated_dir(
+                    dir, shards,
+                ))
+            } else if is_qwen4 {
+                let shards = core_llm::qwen4::weight_shards(dir)?;
+                Some(crate::residency::StreamedWeightsSource::validated_dir(
+                    dir, shards,
+                ))
+            } else {
+                Some(crate::residency::StreamedWeightsSource::Dir(
+                    dir.to_path_buf(),
+                ))
+            }
+        } else {
+            None
+        };
+        let mut weights = if let Some(source) = stream_source.as_ref() {
+            let vision_prefix = staged_layout.prefix();
+            let skip_vision = staged_vision.is_some();
+            let mut w = source
+                .open_non_layer_excluding(|name| {
+                    skip_vision && is_vision_tensor_for(name, vision_prefix)
+                })
+                .map_err(to_core)?;
+            if is_qwen4 {
+                w.lookup_dir = Some(dir.to_path_buf());
+            }
+            w
+        } else if staged_vision.is_some() {
+            let prefix = staged_layout.prefix();
+            Weights::from_configured_dir_without(dir, &cfg_value, |name| {
+                is_vision_tensor_for(name, prefix)
+            })
+            .map_err(to_core)?
+        } else {
+            Weights::from_configured_dir(dir, &cfg_value).map_err(to_core)?
+        };
+
         let mut prism_vision_weights = None;
         // What the decoder's own load could not attach (E2): a configured native MTP head the
         // snapshot does not carry, or a variant this runtime does not run.
@@ -2393,12 +2947,23 @@ impl LlamaProvider {
             }
             let mut descriptor = descriptor_for_qwen35(&qcfg);
             let m = if is_prism {
-                let pack = PrismMlxPack::from_dir(dir, &cfg_value, &weights).map_err(to_core)?;
+                let pack = if stream_layers {
+                    let shards = Weights::dir_shards(dir).map_err(to_core)?;
+                    let header_keys = crate::load_memory::snapshot_header_keys(&shards)?;
+                    PrismMlxPack::from_dir_with_keys(dir, &cfg_value, &header_keys)
+                        .map_err(to_core)?
+                } else {
+                    PrismMlxPack::from_dir(dir, &cfg_value, &weights).map_err(to_core)?
+                };
                 descriptor.family = "prism_hadamard_qwen35".into();
-                let model =
-                    Qwen35Model::build_prism_lazy(&weights, qcfg, &pack).map_err(to_core)?;
+                let model = if let Some(source) = stream_source.clone() {
+                    Qwen35Model::build_prism_sequential_lazy(&weights, source, qcfg, &pack, 1)
+                        .map_err(to_core)?
+                } else {
+                    Qwen35Model::build_prism_lazy(&weights, qcfg, &pack).map_err(to_core)?
+                };
                 materialize_decoder(&mut weights, &model.param_groups())?;
-                if pack.has_vision_tower {
+                if pack.has_vision_tower && staged_vision.is_none() {
                     let keys = weights
                         .keys()
                         .filter(|key| key.starts_with("vision_tower."))
@@ -2414,8 +2979,12 @@ impl LlamaProvider {
             } else {
                 // The text decoder nests under `model.language_model` in the VLM-wrapped checkpoint.
                 let prefix = qwen35_dense_prefix(|key| weights.contains(key))?;
-                let mut model =
-                    Qwen35Model::build_lazy(&weights, prefix, qcfg, quant).map_err(to_core)?;
+                let mut model = if let Some(source) = stream_source.clone() {
+                    Qwen35Model::build_sequential_lazy(&weights, source, prefix, qcfg, quant, 1)
+                        .map_err(to_core)?
+                } else {
+                    Qwen35Model::build_lazy(&weights, prefix, qcfg, quant).map_err(to_core)?
+                };
                 // Group by group: read, verify, convert, release (sc-24446) — the order
                 // `load_memory::required_bytes` prices.
                 materialize_decoder(&mut weights, &model.param_groups())?;
@@ -2432,43 +3001,64 @@ impl LlamaProvider {
                 load_fallbacks.push(why.to_string());
                 descriptor.capabilities = descriptor_for_qwen35(m.config()).capabilities;
             }
-            if is_prism || m.is_quantized() {
+            if is_prism || stream_layers || (m.is_quantized() && !m.supports_qwen4_lora()) {
                 descriptor.capabilities.supports_lora_adapter = false;
             }
             (Decoder::Qwen35(Box::new(m)), descriptor)
         } else {
             let cfg = ModelConfig::from_json(&cfg_value).map_err(to_core)?;
-            let descriptor = descriptor_for(&cfg);
-            let m = CausalLm::build_lazy(&weights, "", cfg, quant).map_err(to_core)?;
+            let mut descriptor = descriptor_for(&cfg);
+            let m = if let Some(source) = stream_source.clone() {
+                CausalLm::build_sequential_lazy(&weights, source, "", cfg, quant, 1)
+                    .map_err(to_core)?
+            } else {
+                CausalLm::build_lazy(&weights, "", cfg, quant).map_err(to_core)?
+            };
             materialize_decoder(&mut weights, &m.param_groups())?;
+            if stream_layers {
+                descriptor.capabilities.supports_lora_adapter = false;
+            }
             let m = m.with_weights_identity(snapshot_weights_identity(dir));
             (Decoder::Causal(Box::new(m)), descriptor)
         };
 
-        // Qwen-VL vision: load the ViT tower when the checkpoint carries `model.visual.*` (a wrapped
-        // VLM) and the config exposes a `vision_config`. Covers Qwen3.6 (`qwen3_5`) and Qwen3-VL
-        // (`qwen3_vl`), which share the identical Qwen3-VL ViT tower. Absent → a text-only checkpoint.
-        let vision_prefix = if weights.contains("model.visual.patch_embed.proj.weight") {
-            Some("model.visual")
-        } else if is_prism && weights.contains("vision_tower.patch_embed.proj.weight") {
-            Some("vision_tower")
+        // Qwen-VL vision: attach the staged on-demand tower (Sequential) or load the resident ViT
+        // tower when the checkpoint carries `model.visual.*` / `vision_tower.*` and exposes a
+        // `vision_config`. Covers Qwen3.6 (`qwen3_5`), Qwen3-VL (`qwen3_vl`), Qwen4, and
+        // SenseNova-Loop. Absent → a text-only checkpoint.
+        let vision_tower = if let Some(staged) = staged_vision {
+            Some(staged)
         } else {
-            None
-        };
-        let mut vision = if let (true, Some(prefix)) = (
-            (arch == Architecture::Qwen35 || arch == Architecture::Qwen3Vl)
-                && cfg_value.get("vision_config").is_some(),
-            vision_prefix,
-        ) {
-            let vcfg = Qwen35VisionConfig::from_json(&cfg_value).map_err(to_core)?;
-            let tower = if is_prism {
-                Qwen35VisionModel::from_mlx_weights(&weights, prefix, vcfg.clone())
-            } else if descriptor.family == "sensenova_loop" {
-                Qwen35VisionModel::from_sensenova_weights(&weights, prefix, vcfg.clone())
+            let vision_prefix = if weights.contains("model.visual.patch_embed.proj.weight") {
+                Some("model.visual")
+            } else if is_prism && weights.contains("vision_tower.patch_embed.proj.weight") {
+                Some("vision_tower")
             } else {
-                Qwen35VisionModel::from_weights(&weights, prefix, vcfg.clone())
+                None
+            };
+            if let (true, Some(prefix)) = (
+                (arch == Architecture::Qwen35 || arch == Architecture::Qwen3Vl)
+                    && cfg_value
+                        .get("vision_config")
+                        .is_some_and(serde_json::Value::is_object),
+                vision_prefix,
+            ) {
+                let vcfg = Qwen35VisionConfig::from_json(&cfg_value).map_err(to_core)?;
+                let tower = if is_prism {
+                    Qwen35VisionModel::from_mlx_weights(&weights, prefix, vcfg.clone())
+                } else if descriptor.family == "sensenova_loop" {
+                    Qwen35VisionModel::from_sensenova_weights(&weights, prefix, vcfg.clone())
+                } else {
+                    Qwen35VisionModel::from_weights(&weights, prefix, vcfg.clone())
+                }
+                .map_err(to_core)?;
+                Some(VisionTower::resident(tower))
+            } else {
+                None
             }
-            .map_err(to_core)?;
+        };
+        let mut vision = if let Some(tower) = vision_tower {
+            let vcfg = tower.config().clone();
             let image_token_id = cfg_value
                 .get("image_token_id")
                 .and_then(|x| x.as_i64())
@@ -2505,11 +3095,13 @@ impl LlamaProvider {
             None
         };
 
-        // Gemma 4 multimodal (sc-18772): load whichever front-ends the checkpoint actually ships.
-        // The capability flags are set from the LOADED tensors, never from the config alone — a
-        // `vision_config` with no `model.vision_embedder.*` yields `None` and stays unadvertised,
-        // which is the difference between declaring a capability and having one.
-        let gemma4 = if arch.is_gemma4() {
+        // Gemma 4 multimodal:
+        // - `Architecture::Gemma4Unified` (`sc-18772`): encoder-free `Gemma4Mm` front-ends (audio
+        //   advertised when present; unvalidated encoder-free vision stays unadvertised).
+        // - `Architecture::Gemma4` (`SW-7406`): ViT `model.vision_tower.*` + `model.embed_vision.*`
+        //   loaded via `Gemma4VisionTower`, advertising both vision & video and supported soft-token
+        //   budgets only when those weights are actually resident.
+        let (gemma4, gemma4_vision) = if arch == Architecture::Gemma4Unified {
             let layout = Gemma4Layout::detect(&weights).map_err(to_core)?;
             let processor = read_json(dir, "processor_config.json");
             let mm_cfg =
@@ -2519,51 +3111,53 @@ impl LlamaProvider {
             descriptor.capabilities.supports_vision =
                 mm.vision.is_some() && gemma4_vision_is_validated();
             descriptor.capabilities.supports_audio = mm.audio.is_some();
-            mm.audio.is_some().then_some(Gemma4Runtime { mm })
+            if let Decoder::Causal(m) = &model {
+                sync_gemma4_vision_budgets(&mut descriptor, m.config());
+            }
+            (mm.audio.is_some().then_some(Gemma4Runtime { mm }), None)
+        } else if arch == Architecture::Gemma4 {
+            let g4_desc = core_llm::Gemma4Descriptor::from_json(&cfg_value)
+                .map_err(|e| CoreError::Load(format!("gemma4: invalid config descriptor: {e}")))?;
+            let vis = if let Some(ref desc) = g4_desc {
+                let compute_dtype = match &model {
+                    Decoder::Causal(m) => m.compute_dtype(),
+                    Decoder::Qwen35(_) => mlx_rs::Dtype::Bfloat16,
+                };
+                crate::models::Gemma4VisionTower::try_from_weights(
+                    &weights,
+                    desc,
+                    compute_dtype,
+                    compute_dtype,
+                )
+                .map_err(to_core)?
+            } else {
+                None
+            };
+            if let Some(ref tower) = vis {
+                descriptor.capabilities.supports_vision = true;
+                descriptor.capabilities.supports_video = tower.tokens.video_token_id.is_some();
+                if let Decoder::Causal(m) = &model {
+                    sync_gemma4_vision_budgets(&mut descriptor, m.config());
+                }
+            }
+            (None, vis)
         } else {
-            None
+            (None, None)
         };
 
         let qwen4 = Qwen4Moe::from_config(&cfg_value).map_err(CoreError::Unsupported)?;
-        let tokenizer = if qwen4.is_some() {
-            core_llm::qwen4::load_tokenizer(dir)?
-        } else {
-            crate::__model_input_reader!(
-                Tokenizer::from_file(dir.join("tokenizer.json")),
-                "crates/llm/mlx-llm/src/provider.rs::load_admitted::Tokenizer::from_file@87862",
-                Tokenizer,
-                dir.join("tokenizer.json"),
-                |__model_input_path| Tokenizer::from_file(__model_input_path)
-            )?
-        };
+        let tokenizer = load_provider_tokenizer(dir, arch, qwen4.as_ref())?;
         if let Some(vis) = vision.as_mut() {
             if vis.vision_start_token_id.is_none() {
                 vis.vision_start_token_id = resolve_vision_start_token_id(None, &tokenizer);
             }
         }
         let stop_tokens = eos_token_ids(dir);
-        let (
-            template,
-            supports_thinking,
-            supports_reasoning_effort,
-            supports_preserve_thinking,
-            supports_tools,
-            tool_call_format,
-        ) = match &qwen4 {
-            // Its snapshot carries no Jinja template.
-            Some(q) => (
-                Box::new(Qwen4ChatTemplate::new(q.temporal_patch_size)) as Box<dyn ChatTemplate>,
-                true,
-                true,
-                true,
-                true,
-                Some(ToolCallFormat::Tagged),
-            ),
-            None => load_chat_template(dir),
-        };
-        descriptor.capabilities.supports_thinking = supports_thinking;
-        descriptor.capabilities.supports_reasoning_effort = supports_reasoning_effort;
-        if supports_reasoning_effort {
+        let resolved_template = resolve_chat_template(dir, arch, qwen4.as_ref());
+        descriptor.capabilities.supports_thinking = resolved_template.supports_thinking;
+        descriptor.capabilities.supports_reasoning_effort =
+            resolved_template.supports_reasoning_effort;
+        if resolved_template.supports_reasoning_effort {
             descriptor.capabilities.reasoning_efforts = if is_prism {
                 vec![ReasoningEffort::XHigh, ReasoningEffort::Medium]
             } else {
@@ -2581,8 +3175,9 @@ impl LlamaProvider {
         if is_prism {
             descriptor.capabilities.model_sampling_defaults = Some(bonsai_sampling_defaults());
         }
-        descriptor.capabilities.supports_preserve_thinking = supports_preserve_thinking;
-        descriptor.capabilities.supports_tools = supports_tools;
+        descriptor.capabilities.supports_preserve_thinking =
+            resolved_template.supports_preserve_thinking;
+        descriptor.capabilities.supports_tools = resolved_template.supports_tools;
         if materialize_campaign_weights {
             weights.materialize_accessed().map_err(to_core)?;
         }
@@ -2596,12 +3191,14 @@ impl LlamaProvider {
             kv_family: core_llm::qualified_kv_model_family(arch.family(), &cfg_value),
             model,
             tokenizer,
-            template,
-            tool_call_format,
+            template: resolved_template.template,
+            tool_call_format: resolved_template.tool_call_format,
+            thinking_markers: resolved_template.thinking_markers,
             stop_tokens,
             constraint_table: OnceCell::new(),
             vision,
             gemma4,
+            gemma4_vision,
             campaign_prefix_cache: RefCell::new(None),
             execution_fence: LlamaProvider::new_execution_fence(),
             campaign_template_date: None,
@@ -2612,6 +3209,7 @@ impl LlamaProvider {
             prefix_checkpoints_default: core_llm::defaults::MLX.prefix_checkpoints,
             speculative_default: core_llm::defaults::MLX.speculative,
             draft: None,
+            assistant_draft: None,
             block_draft: None,
             load_report: core_llm::LoadReport {
                 fallbacks: load_fallbacks,
@@ -2619,6 +3217,7 @@ impl LlamaProvider {
                 ..weights.native_load_report()
             },
             adapter_identity,
+            offload_policy: spec.offload_policy,
         })
     }
 
@@ -2712,7 +3311,7 @@ impl LlamaProvider {
                 descriptor.capabilities.supports_vision = true;
                 descriptor.capabilities.supports_video = true;
                 Some(Qwen35Vision {
-                    tower,
+                    tower: VisionTower::resident(tower),
                     processor: Qwen35ImageProcessor::default(),
                     vision_start_token_id: resolve_vision_start_token_id(None, &loaded.tokenizer),
                     image_token_id: 248056,
@@ -2731,10 +3330,12 @@ impl LlamaProvider {
             tokenizer: loaded.tokenizer,
             template: loaded.template,
             tool_call_format: tools.then_some(ToolCallFormat::Tagged),
+            thinking_markers: DEFAULT_THINKING_MARKERS,
             stop_tokens: loaded.stop_tokens,
             constraint_table: OnceCell::new(),
             vision,
             gemma4: None,
+            gemma4_vision: None,
             campaign_prefix_cache: RefCell::new(None),
             execution_fence: LlamaProvider::new_execution_fence(),
             campaign_template_date: None,
@@ -2747,15 +3348,24 @@ impl LlamaProvider {
             prefix_checkpoints_default: core_llm::defaults::MLX.prefix_checkpoints,
             speculative_default: core_llm::defaults::MLX.speculative,
             draft: None,
+            assistant_draft: None,
             block_draft: None,
             load_report: core_llm::LoadReport::default(),
             adapter_identity: None,
+            offload_policy: spec.offload_policy,
         })
     }
 
     /// Whether the loaded model's projections are quantized.
     pub fn is_quantized(&self) -> bool {
         self.model.is_quantized() || !self.load_report.projections.is_empty()
+    }
+
+    /// The streaming loader's observation record, or `None` when decoder layers are held resident.
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.model.stream_observation()
     }
 
     /// The cross-turn prefix cache's byte budget (sc-24437) — what the load admitted for it.
@@ -2848,6 +3458,12 @@ impl LlamaProvider {
         self._prism_vision_weights.is_some()
     }
 
+    /// Whether a vision-capable provider's vision encoder weights are currently resident in memory.
+    /// `None` when this provider has no Qwen-VL vision tower.
+    pub fn vision_encoder_loaded(&self) -> Option<bool> {
+        self.vision.as_ref().map(|v| v.tower.is_loaded())
+    }
+
     /// Assemble a provider from already-loaded parts with a default Llama-3 template (used by tests
     /// and converters that don't have a `tokenizer_config.json`).
     pub fn from_parts(model: CausalLm, tokenizer: Tokenizer, stop_tokens: Vec<i32>) -> Self {
@@ -2875,10 +3491,12 @@ impl LlamaProvider {
             tokenizer,
             template: Box::new(Llama3Template),
             tool_call_format: None,
+            thinking_markers: DEFAULT_THINKING_MARKERS,
             stop_tokens,
             constraint_table: OnceCell::new(),
             vision: None,
             gemma4: None,
+            gemma4_vision: None,
             campaign_prefix_cache: RefCell::new(None),
             execution_fence: LlamaProvider::new_execution_fence(),
             campaign_template_date: None,
@@ -2891,9 +3509,11 @@ impl LlamaProvider {
             prefix_checkpoints_default: core_llm::defaults::MLX.prefix_checkpoints,
             speculative_default: core_llm::defaults::MLX.speculative,
             draft: None,
+            assistant_draft: None,
             block_draft: None,
             load_report: core_llm::LoadReport::default(),
             adapter_identity: None,
+            offload_policy: core_llm::OffloadPolicy::Resident,
         }
     }
 
@@ -3050,13 +3670,201 @@ impl LlamaProvider {
         })
     }
 
+    /// Format a frame timestamp as Gemma 4's `mm:ss ` prefix (`processing_gemma4.replace_video_token`).
+    fn gemma4_timestamp_tokens(&self, timestamp_secs: f32) -> CoreResult<Vec<i32>> {
+        gemma4_timestamp_tokens_with(&self.tokenizer, timestamp_secs)
+    }
+
+    /// Resolve `(image_budget, video_frame_budget)` for a canonical Gemma 4 vision request.
+    fn gemma4_vision_budgets(
+        req: &TextLlmRequest,
+        vcfg: &core_llm::Gemma4VisionConfig,
+    ) -> (
+        core_llm::ImageSoftTokenBudget,
+        core_llm::ImageSoftTokenBudget,
+    ) {
+        let image_budget = req
+            .image_soft_token_budget
+            .unwrap_or(vcfg.default_output_length);
+        let video_budget = core_llm::ImageSoftTokenBudget::DEFAULT_VIDEO_FRAME;
+        (image_budget, video_budget)
+    }
+
+    /// Pure request-geometry `(admitted_prompt_len, vision_workspace_bytes)` for canonical Gemma 4
+    /// vision + video requests before any MLX forward executes.
+    fn gemma4_vision_admission(
+        &self,
+        req: &TextLlmRequest,
+        prompt_ids: &[i32],
+        images: &[&ImageRef],
+        videos: &[&VideoRef],
+    ) -> CoreResult<(usize, u64)> {
+        let Some(tower) = self.gemma4_vision.as_ref() else {
+            return Ok((prompt_ids.len(), 0));
+        };
+        let text_hidden = match &self.model {
+            Decoder::Causal(m) => m.config().hidden_size,
+            Decoder::Qwen35(m) => m.config().hidden_size,
+        };
+        gemma4_vision_admission_for_config(
+            tower.vision.config(),
+            tower.tokens,
+            text_hidden,
+            &self.tokenizer,
+            req,
+            prompt_ids,
+            images,
+            videos,
+        )
+    }
+
+    /// Encode images and sampled video frames through `model.vision_tower.*` +
+    /// `model.embed_vision.*`, expand `<|image|>` / `<|video|>` placeholders into framed BOI..EOI
+    /// spans (with per-frame `mm:ss` timestamps for video), and splice projected rows into decoder
+    /// `input_embeds`.
+    fn prepare_gemma4_vision(
+        &self,
+        prompt_ids: &[i32],
+        req: &TextLlmRequest,
+    ) -> CoreResult<Gemma4Prefill> {
+        let tower = self.gemma4_vision.as_ref().ok_or_else(|| {
+            CoreError::Load("gemma 4 vision: provider has no ViT vision tower".into())
+        })?;
+        let model = match &self.model {
+            Decoder::Causal(m) => m,
+            Decoder::Qwen35(_) => {
+                return Err(CoreError::Load(
+                    "gemma 4 vision: requires the generic causal decoder".into(),
+                ))
+            }
+        };
+
+        let images = collect_images(&req.messages);
+        let videos = collect_videos(&req.messages);
+        let (img_budget, vid_budget) = Self::gemma4_vision_budgets(req, tower.vision.config());
+
+        let mut img_encoded = Vec::with_capacity(images.len());
+        for img in &images {
+            img_encoded.push(tower.encode_image(img, img_budget).map_err(to_core)?);
+        }
+
+        let mut vid_encoded = Vec::with_capacity(videos.len());
+        for vid in &videos {
+            if tower.tokens.video_token_id.is_none() {
+                return Err(CoreError::Unsupported(
+                    "[mlx-llama] Gemma 4: this checkpoint declares no `video_token_id`".into(),
+                ));
+            }
+            vid.validate().map_err(CoreError::InvalidRequest)?;
+            vid_encoded.push(tower.encode_video(vid, vid_budget).map_err(to_core)?);
+        }
+
+        let space_tokens: Vec<i32> = if !videos.is_empty() {
+            self.tokenizer
+                .encode(" ", false)?
+                .into_iter()
+                .map(|id| id as i32)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut expanded = Vec::with_capacity(prompt_ids.len() + 256);
+        let mut ordered_feats: Vec<&mlx_rs::Array> =
+            Vec::with_capacity(img_encoded.len() + vid_encoded.len());
+        let mut img_cursor = 0usize;
+        let mut vid_cursor = 0usize;
+
+        for &id in prompt_ids {
+            if id == tower.tokens.image_token_id {
+                let (ref feat, n_soft) = img_encoded.get(img_cursor).ok_or_else(|| {
+                    CoreError::InvalidRequest(
+                        "gemma4 vision: prompt has more `<|image|>` placeholders than images"
+                            .into(),
+                    )
+                })?;
+                img_cursor += 1;
+                expanded.push(tower.tokens.boi_token_id);
+                expanded.extend(std::iter::repeat_n(tower.tokens.image_token_id, *n_soft));
+                expanded.push(tower.tokens.eoi_token_id);
+                ordered_feats.push(feat);
+            } else if Some(id) == tower.tokens.video_token_id {
+                let vid_tok = tower.tokens.video_token_id.expect("checked Some above");
+                let vid = videos.get(vid_cursor).ok_or_else(|| {
+                    CoreError::InvalidRequest(
+                        "gemma4 vision: prompt has more `<|video|>` placeholders than videos"
+                            .into(),
+                    )
+                })?;
+                let (ref feat, n_soft_frame) = vid_encoded[vid_cursor];
+                vid_cursor += 1;
+                for (f_idx, &ts) in vid.timestamps.iter().enumerate() {
+                    if f_idx > 0 {
+                        expanded.extend_from_slice(&space_tokens);
+                    }
+                    expanded.extend(self.gemma4_timestamp_tokens(ts)?);
+                    expanded.push(tower.tokens.boi_token_id);
+                    expanded.extend(std::iter::repeat_n(vid_tok, n_soft_frame));
+                    expanded.push(tower.tokens.eoi_token_id);
+                }
+                ordered_feats.push(feat);
+            } else {
+                expanded.push(id);
+            }
+        }
+
+        if img_cursor != img_encoded.len() || vid_cursor != vid_encoded.len() {
+            return Err(CoreError::InvalidRequest(format!(
+                "gemma4 vision: placeholder count mismatch (consumed {img_cursor}/{} images, \
+                 {vid_cursor}/{} videos)",
+                img_encoded.len(),
+                vid_encoded.len()
+            )));
+        }
+
+        let mut embeds = model
+            .embed_input_ids(&input_ids(&expanded))
+            .map_err(to_core)?;
+        if !ordered_feats.is_empty() {
+            let refs: Vec<mlx_rs::Array> = ordered_feats.into_iter().cloned().collect();
+            let all_feats = gemma4_mm::concat_features(&refs).map_err(to_core)?;
+            let mut placeholders = vec![tower.tokens.image_token_id];
+            if let Some(vid_tok) = tower.tokens.video_token_id {
+                placeholders.push(vid_tok);
+            }
+            embeds = model
+                .splice_vision_features(&embeds, &expanded, &all_feats, &placeholders)
+                .map_err(to_core)?;
+        }
+
+        Ok(Gemma4Prefill {
+            expanded_ids: expanded,
+            embeds,
+        })
+    }
+
     /// The prompt with its pictures encoded. With `footprint`, which reads what the process holds, a
     /// Qwen4 prompt also waits until macOS has the encoder's memory back ([`waits_for_the_encoder`]).
     fn prepare_multimodal(
         &self,
         prompt_ids: &[i32],
         messages: &[Message],
+        footprint: Option<&mut dyn FnMut() -> u64>,
+    ) -> CoreResult<MultimodalPrefill> {
+        self.prepare_multimodal_with(
+            prompt_ids,
+            messages,
+            footprint,
+            self.offload_policy.is_sequential(),
+        )
+    }
+
+    fn prepare_multimodal_with(
+        &self,
+        prompt_ids: &[i32],
+        messages: &[Message],
         mut footprint: Option<&mut dyn FnMut() -> u64>,
+        release_tower: bool,
     ) -> CoreResult<MultimodalPrefill> {
         let vision = self.vision.as_ref().ok_or_else(|| {
             CoreError::Load("qwen-vl vision: provider has no vision tower".into())
@@ -3090,6 +3898,9 @@ impl LlamaProvider {
             }
             Ok(())
         };
+
+        let release_now = self.offload_policy.is_sequential() || release_tower;
+        let release_guard = release_now.then(|| vision.tower.release_guard());
 
         let encoding = crate::decode::image_encoding::begin();
         let held_before = footprint.as_mut().map(|read| read());
@@ -3130,18 +3941,24 @@ impl LlamaProvider {
             }
         }
 
-        if self.model.qwen4().is_some() {
-            // Computed with the first piece of the prompt, the encoder's buffers would still be there
-            // when that piece needs its own.
+        if self.model.qwen4().is_some() || release_now {
+            // Materialize the encoded visual outputs BEFORE releasing the vision tower so MLX's
+            // lazy graph no longer retains strong references to vision-tower buffers.
             let rows = || feats.iter().chain(deepstack_by_tap.iter().flatten());
             MlxExecPolicy::new()
                 .materialize_all(rows())
                 .map_err(|e| to_core(e.into()))?;
-            mlx_rs::memory::clear_cache();
+            if release_guard.is_some() {
+                drop(release_guard);
+            } else {
+                mlx_rs::memory::clear_cache();
+            }
             if let Some((read, held_before)) = footprint.zip(held_before) {
                 let rows = rows().map(|a| a.nbytes() as u64).sum();
                 wait_for_encoder_memory(read, held_before, rows).map_err(to_core)?;
             }
+        } else {
+            drop(release_guard);
         }
         drop(encoding);
 
@@ -3215,19 +4032,9 @@ fn campaign_cancellation_probe_request() -> TextLlmRequest {
     }
 }
 
-/// Adapts a `core_llm::JsonConstraint` to the engine's [`ConstraintMask`] decode seam.
+/// Adapts a `core_llm::ReasoningJsonMask` to the engine's [`ConstraintMask`] decode seam.
 struct JsonMask<'a> {
-    inner: JsonConstraint<'a>,
-    table: &'a ConstraintDecodeTable,
-    stop_ids: Vec<u32>,
-    accepted: Vec<i32>,
-    initial_reasoning: bool,
-    reasoning: bool,
-    reasoning_tail: String,
-    /// The token that ends the reasoning, for a model whose text may also spell `</think>`.
-    reasoning_end: Option<i32>,
-    allow: Vec<bool>,
-    allow_packed: Vec<u32>,
+    inner: core_llm::ReasoningJsonMask<'a>,
 }
 
 impl<'a> JsonMask<'a> {
@@ -3247,76 +4054,35 @@ impl<'a> JsonMask<'a> {
         stop_ids: impl IntoIterator<Item = u32>,
         reasoning: bool,
     ) -> Self {
-        let stop_ids = stop_ids.into_iter().collect::<Vec<_>>();
         Self {
-            inner: JsonConstraint::for_constraint(constraint, table, stop_ids.iter().copied()),
-            table,
-            stop_ids,
-            accepted: Vec::new(),
-            initial_reasoning: reasoning,
-            reasoning,
-            reasoning_tail: String::new(),
-            reasoning_end: None,
-            allow: vec![false; table.pieces.len()],
-            allow_packed: vec![0u32; table.pieces.len().div_ceil(32)],
+            inner: core_llm::ReasoningJsonMask::for_constraint(
+                constraint, table, stop_ids, reasoning,
+            ),
         }
     }
 
     /// End the reasoning at `token` only, when there is one, and not at text that spells
     /// `</think>`.
-    fn ending_reasoning_at(mut self, token: Option<i32>) -> Self {
-        self.reasoning_end = token;
-        self
-    }
-
-    fn accept_reasoning_piece(&mut self, piece: &str) {
-        self.reasoning_tail.push_str(piece);
-        if let Some(end) = self.reasoning_tail.find("</think>") {
-            let answer = self.reasoning_tail[end + "</think>".len()..].to_string();
-            self.reasoning = false;
-            self.reasoning_tail.clear();
-            let accepted = self.inner.accept_text(&answer);
-            debug_assert!(accepted);
-            return;
-        }
-        let keep = (1.."</think>".len())
-            .rev()
-            .find(|&n| self.reasoning_tail.ends_with(&"</think>"[..n]))
-            .unwrap_or(0);
-        if self.reasoning_tail.len() > keep {
-            self.reasoning_tail
-                .drain(..self.reasoning_tail.len() - keep);
+    fn ending_reasoning_at(self, token: Option<i32>) -> Self {
+        Self {
+            inner: self
+                .inner
+                .closed_by(token.and_then(|t| u32::try_from(t).ok())),
         }
     }
 
-    fn fill_reasoning_allow(&mut self) {
-        if self.reasoning_end.is_some() {
-            for (id, slot) in self.allow.iter_mut().enumerate() {
-                *slot = !self.stop_ids.contains(&(id as u32));
-            }
-            return;
-        }
-        for (id, slot) in self.allow.iter_mut().enumerate() {
-            if self.stop_ids.contains(&(id as u32)) {
-                *slot = false;
-                continue;
-            }
-            let mut candidate = self.reasoning_tail.clone();
-            candidate.push_str(&self.table.pieces[id]);
-            *slot = candidate
-                .find("</think>")
-                .is_none_or(|end| self.inner.allows_text(&candidate[end + "</think>".len()..]));
+    /// Permit opening a reasoning block at token 0 via `open` + `suffix` (e.g. Gemma 4
+    /// `<|channel>` + `"thought\n"`) before applying the JSON constraint.
+    fn with_optional_open(self, open: Option<u32>, suffix: &'static str) -> Self {
+        Self {
+            inner: self.inner.with_optional_open(open, suffix),
         }
     }
 }
 
 impl ConstraintMask for JsonMask<'_> {
     fn allowed(&mut self) -> &[bool] {
-        if !self.reasoning {
-            return self.inner.allowed();
-        }
-        self.fill_reasoning_allow();
-        &self.allow
+        self.inner.allowed()
     }
 
     fn allowed_packed(&mut self, vocab: usize) -> std::borrow::Cow<'_, [u32]> {
@@ -3327,89 +4093,25 @@ impl ConstraintMask for JsonMask<'_> {
         &mut self,
         vocab: usize,
     ) -> (std::borrow::Cow<'_, [u32]>, Option<u64>, bool) {
-        let need_words = vocab.div_ceil(32);
-        if !self.reasoning {
-            let table_vocab = self.table.pieces.len();
-            let (packed, mask_id, inner_any) = self.inner.allowed_packed_with_id();
-            if vocab == table_vocab {
-                return (std::borrow::Cow::Borrowed(packed), Some(mask_id), inner_any);
-            }
-            self.allow_packed.clear();
-            let copy_words = packed.len().min(need_words);
-            self.allow_packed.extend_from_slice(&packed[..copy_words]);
-            if self.allow_packed.len() < need_words {
-                self.allow_packed.resize(need_words, 0);
-            }
-            let rem = vocab % 32;
-            if rem > 0 {
-                if let Some(last) = self.allow_packed.last_mut() {
-                    *last &= (1u32 << rem) - 1;
-                }
-            }
-            let any = core_llm::mask_has_any_allowed(&self.allow_packed, vocab);
-            return (
-                std::borrow::Cow::Borrowed(&self.allow_packed),
-                Some(mask_id),
-                any,
-            );
-        }
-        self.fill_reasoning_allow();
-        let len = vocab.min(self.allow.len());
-        core_llm::pack_allow_mask_into(&self.allow[..len], &mut self.allow_packed);
-        if self.allow_packed.len() < need_words {
-            self.allow_packed.resize(need_words, 0);
-        }
-        let any = core_llm::mask_has_any_allowed(&self.allow_packed, vocab);
-        (std::borrow::Cow::Borrowed(&self.allow_packed), None, any)
+        self.inner.allowed_packed_cached(vocab)
     }
 
     fn accept(&mut self, token: i32) {
-        if self.reasoning && self.reasoning_end.is_some() {
-            self.reasoning = self.reasoning_end != Some(token);
-        } else if self.reasoning {
-            let piece = self
-                .table
-                .pieces
-                .get(token as usize)
-                .cloned()
-                .unwrap_or_default();
-            self.accept_reasoning_piece(&piece);
-        } else {
-            self.inner.accept(token as u32);
-        }
-        self.accepted.push(token);
+        self.inner.accept(token);
     }
 }
 
 impl RewindableConstraintMask for JsonMask<'_> {
     fn checkpoint(&self) -> usize {
-        self.accepted.len()
+        self.inner.checkpoint()
     }
 
     fn rewind(&mut self, checkpoint: usize) {
-        // Nothing was accepted since the checkpoint: the state is already there, and a rebuild +
-        // replay of every accepted token would make each constrained step O(n).
-        if checkpoint == self.accepted.len() {
-            return;
-        }
-        self.accepted.truncate(checkpoint);
-        // Back to the document start; the inner constraint keeps the masks it has computed.
-        self.inner.restart();
-        self.reasoning_tail.clear();
-        self.reasoning = self.initial_reasoning;
-        let accepted = self.accepted.clone();
-        for token in accepted {
-            self.accept(token);
-        }
-        self.accepted.truncate(checkpoint);
+        self.inner.rewind(checkpoint);
     }
 
     fn forced_tokens(&mut self, max_len: usize) -> Vec<i32> {
-        if self.reasoning {
-            Vec::new()
-        } else {
-            self.inner.forced_tokens(max_len)
-        }
+        self.inner.forced_tokens(max_len)
     }
 }
 
@@ -3419,67 +4121,47 @@ impl RewindableConstraintMask for JsonMask<'_> {
 /// - **thinking** — the template gates an `enable_thinking` kwarg (sc-7585).
 /// - **tools** — the template renders either tagged tool-call blocks or the bare JSON format shipped
 ///   by Llama 3.2.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ToolCallFormat {
-    Tagged,
-    BareJson,
+#[cfg(test)]
+fn tool_call_format(source: &str) -> Option<ToolCallFormat> {
+    ToolCallFormat::from_template_source(source)
 }
 
-fn tool_call_format(source: &str) -> Option<ToolCallFormat> {
-    if source.contains("<tool_call>") {
-        Some(ToolCallFormat::Tagged)
-    } else if source.contains("tool_call")
-        && source.contains("respond with JSON for a function call")
-    {
-        Some(ToolCallFormat::BareJson)
+fn load_provider_tokenizer(
+    dir: &Path,
+    arch: Architecture,
+    qwen4: Option<&Qwen4Moe>,
+) -> CoreResult<Tokenizer> {
+    if qwen4.is_some() {
+        core_llm::qwen4::load_tokenizer(dir)
+    } else if arch == Architecture::Gemma4 {
+        core_llm::gemma4::load_tokenizer(dir)
     } else {
-        None
+        crate::__model_input_reader!(
+            Tokenizer::from_file(dir.join("tokenizer.json")),
+            "crates/llm/mlx-llm/src/provider.rs::load_admitted::Tokenizer::from_file@87862",
+            Tokenizer,
+            dir.join("tokenizer.json"),
+            |__model_input_path| Tokenizer::from_file(__model_input_path)
+        )
     }
 }
 
-fn load_chat_template(
+fn resolve_chat_template(
     dir: &Path,
-) -> (
-    Box<dyn ChatTemplate>,
-    bool,
-    bool,
-    bool,
-    bool,
-    Option<ToolCallFormat>,
-) {
+    arch: Architecture,
+    qwen4: Option<&Qwen4Moe>,
+) -> ResolvedChatTemplate {
+    ResolvedChatTemplate::builtin(arch, qwen4).unwrap_or_else(|| load_chat_template(dir))
+}
+
+fn load_chat_template(dir: &Path) -> ResolvedChatTemplate {
     // The sidecar `chat_template.jinja` wins over the embedded key — see `sidecar_chat_template`.
     if let Some(t) = sidecar_chat_template(dir) {
-        let supports_thinking = t.source().contains("enable_thinking");
-        let supports_reasoning_effort = t.source().contains("reasoning_effort");
-        let supports_preserve_thinking = t.source().contains("preserve_thinking");
-        let supports_tools = t.source().contains("tool_call");
-        let format = tool_call_format(t.source());
-        return (
-            Box::new(t),
-            supports_thinking,
-            supports_reasoning_effort,
-            supports_preserve_thinking,
-            supports_tools,
-            format,
-        );
+        return ResolvedChatTemplate::from_jinja(t);
     }
     match JinjaChatTemplate::from_tokenizer_config_file(dir.join("tokenizer_config.json")) {
-        Ok(t) => {
-            let supports_thinking = t.source().contains("enable_thinking");
-            let supports_reasoning_effort = t.source().contains("reasoning_effort");
-            let supports_preserve_thinking = t.source().contains("preserve_thinking");
-            let supports_tools = t.source().contains("tool_call");
-            let format = tool_call_format(t.source());
-            (
-                Box::new(t),
-                supports_thinking,
-                supports_reasoning_effort,
-                supports_preserve_thinking,
-                supports_tools,
-                format,
-            )
-        }
-        Err(_) => (Box::new(Llama3Template), false, false, false, false, None),
+        Ok(t) => ResolvedChatTemplate::from_jinja(t),
+        Err(_) => ResolvedChatTemplate::llama3_default(),
     }
 }
 
@@ -3490,9 +4172,17 @@ pub(crate) fn campaign_preflight_request_tokens(
     snapshot: &Path,
     request: &TextLlmRequest,
 ) -> CoreResult<u64> {
-    let tokenizer = Tokenizer::from_file(snapshot.join("tokenizer.json"))?;
-    let (template, ..) = load_chat_template(snapshot);
-    let prompt = template.render_with(
+    let cfg_value = read_json(snapshot, "config.json");
+    let arch = cfg_value
+        .as_ref()
+        .and_then(|v| Architecture::from_config(v).ok())
+        .unwrap_or(Architecture::Llama);
+    let qwen4 = cfg_value
+        .as_ref()
+        .and_then(|v| Qwen4Moe::from_config(v).ok().flatten());
+    let tokenizer = load_provider_tokenizer(snapshot, arch, qwen4.as_ref())?;
+    let template = resolve_chat_template(snapshot, arch, qwen4.as_ref()).template;
+    let segments = template.render_segments(
         &request.messages,
         &RenderOptions {
             add_generation_prompt: true,
@@ -3503,7 +4193,7 @@ pub(crate) fn campaign_preflight_request_tokens(
             date_string: Some(crate::campaign::CAMPAIGN_CHAT_TEMPLATE_DATE_STRING),
         },
     )?;
-    u64::try_from(tokenizer.encode(&prompt, false)?.len())
+    u64::try_from(tokenizer.encode_segments(&segments)?.len())
         .ok()
         .and_then(|tokens| tokens.checked_add(u64::from(request.max_new_tokens)))
         .ok_or_else(|| {
@@ -3896,6 +4586,24 @@ impl TextLlm for LlamaProvider {
         self.generate_inner(req, on_event, None, None, None)
     }
 
+    fn generate_with_strict_tool_completion(
+        &self,
+        req: &TextLlmRequest,
+        on_event: &mut dyn FnMut(CoreEvent),
+    ) -> CoreResult<StrictTextLlmOutput> {
+        self.generate_single(
+            req,
+            on_event,
+            None,
+            None,
+            None,
+            AutoResolveFlags {
+                strict_tool_completion: true,
+                ..AutoResolveFlags::default()
+            },
+        )
+    }
+
     /// Continuous batching of eligible requests across both [`CausalLm`] and hybrid [`Qwen35Model`]
     /// decoders:
     /// - On [`CausalLm`], plain non-speculative text generations run through
@@ -3996,6 +4704,7 @@ struct BatchExecutionMeta {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Qwen35BatchGeometry {
+    pub adapter_workspace_per_token: u64,
     pub recurrent_bytes_per_slot: u64,
     pub full_attn_layers: u64,
     pub kv_heads: u64,
@@ -4044,7 +4753,8 @@ pub(crate) fn qwen35_batch_step_workspace_bytes(
         .checked_mul(3)?
         .checked_add(geom.hidden_size.checked_mul(8)?)?
         .checked_add(geom.kv_heads.checked_mul(geom.head_dim)?.checked_mul(2)?)?
-        .checked_mul(geom.kv_element_bytes)?;
+        .checked_mul(geom.kv_element_bytes)?
+        .checked_add(geom.adapter_workspace_per_token)?;
     let logits = k.checked_mul(geom.vocab_size)?.checked_mul(4)?;
     k.checked_mul(per_token_act)?.checked_add(logits)
 }
@@ -4089,6 +4799,115 @@ pub(crate) fn select_qwen35_batch_concurrency(
     1
 }
 
+/// Speculative-verification memory parameters for continuous `Qwen35` batch admission (SW-7432).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Qwen35BatchSpeculativeConfig {
+    /// Tokens verified per slot per batched forward (`1 + max_draft_depth`; `1` = plain).
+    pub verify_width: usize,
+    /// Per-slot MTP KV cache bytes per sequence token (`0` when MTP is inactive).
+    pub mtp_kv_per_token_bytes: u64,
+    /// Per-slot block-draft context + step bytes (`0` when block-draft is inactive).
+    pub block_draft_bytes_per_slot: u64,
+}
+
+impl Qwen35BatchSpeculativeConfig {
+    fn is_plain(self) -> bool {
+        self.verify_width <= 1
+            && self.mtp_kv_per_token_bytes == 0
+            && self.block_draft_bytes_per_slot == 0
+    }
+}
+
+/// Peak memory bound for `k` concurrent `Qwen35` slots running batched speculative verification
+/// with `spec.verify_width = 1 + draft_depth` (SW-7432).
+///
+/// Strictly monotonic in both `k` and `spec.verify_width` (so `B >= 2` + speculative always
+/// prices strictly above plain `B >= 2` and above `B = 1`).
+pub(crate) fn qwen35_batch_speculative_peak_bytes(
+    geom: Qwen35BatchGeometry,
+    slots: &[Qwen35BatchSlotGeom],
+    k: usize,
+    spec: Qwen35BatchSpeculativeConfig,
+) -> Option<u64> {
+    if spec.is_plain() {
+        return qwen35_batch_peak_bytes(geom, slots, k);
+    }
+    if k == 0 || k > slots.len() {
+        return None;
+    }
+    let width = spec.verify_width.max(1);
+    let width_u64 = u64::try_from(width).ok()?;
+    let draft_tokens = width_u64.saturating_sub(1);
+    let kv_shape = core_llm::KvCacheShape {
+        layers: geom.full_attn_layers,
+        kv_heads: geom.kv_heads,
+        head_dim: geom.head_dim,
+        element_bytes: geom.kv_element_bytes,
+    };
+    let checkpoint_per_slot = geom.recurrent_bytes_per_slot.checked_mul(width_u64)?;
+
+    let mut persistent = Vec::with_capacity(slots.len());
+    for &s in slots {
+        let total = u64::try_from(s.admitted_prompt)
+            .ok()?
+            .checked_add(u64::from(s.max_new_tokens))?
+            .checked_add(draft_tokens)?;
+        let full_kv = crate::kv_policy::dense_final_kv_bytes(kv_shape, total)?;
+        // MTP keeps live KV plus its `after_cur` rollback snapshot (2x upper bound).
+        let mtp_bytes = spec
+            .mtp_kv_per_token_bytes
+            .checked_mul(total)?
+            .checked_mul(2)?;
+        let slot_bytes = geom
+            .recurrent_bytes_per_slot
+            .checked_add(checkpoint_per_slot)?
+            .checked_add(full_kv)?
+            .checked_add(s.qwen4_state)?
+            .checked_add(mtp_bytes)?
+            .checked_add(spec.block_draft_bytes_per_slot)?;
+        persistent.push(slot_bytes);
+    }
+    persistent.sort_unstable_by(|a, b| b.cmp(a));
+    let sum_persistent = checked_sum(persistent.into_iter().take(k))?;
+    let max_prefill_ws = slots
+        .iter()
+        .map(|s| s.single_prefill_workspace)
+        .max()
+        .unwrap_or(0);
+    let verify_tokens = k.checked_mul(width)?;
+    let step_ws = qwen35_batch_step_workspace_bytes(geom, verify_tokens)?;
+    sum_persistent.checked_add(max_prefill_ws.max(step_ws))
+}
+
+/// Select `(max_batch, speculative_enabled)` for a continuous `Qwen35` batch under `available`
+/// bytes (`equiv-speed-droppable`, SW-7432):
+/// - First tries the highest `k` in `2..=slots.len()` with batched speculation enabled.
+/// - If that does not fit and `allow_drop_speculation` is true (`Speculative::Auto`), drops
+///   speculation cleanly to plain continuous batching (`select_qwen35_batch_concurrency`).
+/// - Otherwise clamps cleanly down to `B = 1` (`(1, false)`).
+pub(crate) fn select_qwen35_batch_speculative_plan(
+    geom: Qwen35BatchGeometry,
+    slots: &[Qwen35BatchSlotGeom],
+    available: u64,
+    spec: Qwen35BatchSpeculativeConfig,
+    allow_drop_speculation: bool,
+) -> (usize, bool) {
+    if !spec.is_plain() {
+        for k in (2..=slots.len()).rev() {
+            if let Some(peak) = qwen35_batch_speculative_peak_bytes(geom, slots, k, spec) {
+                if peak <= available {
+                    return (k, true);
+                }
+            }
+        }
+        if !allow_drop_speculation {
+            return (1, false);
+        }
+    }
+    let plain_k = select_qwen35_batch_concurrency(geom, slots, available);
+    (plain_k, false)
+}
+
 fn clone_core_error(error: &CoreError) -> CoreError {
     match error {
         CoreError::Backend(e) => CoreError::Msg(format!("backend error: {e}")),
@@ -4098,17 +4917,21 @@ fn clone_core_error(error: &CoreError) -> CoreError {
         CoreError::Unsupported(s) => CoreError::Unsupported(s.clone()),
         CoreError::Canceled => CoreError::Canceled,
         CoreError::Io(e) => CoreError::Io(std::io::Error::new(e.kind(), e.to_string())),
+        CoreError::FileUnreadable(e) => CoreError::FileUnreadable(e.clone()),
         CoreError::Msg(s) => CoreError::Msg(s.clone()),
     }
 }
 
 struct PreparedQwen35Slot {
     orig_index: usize,
-    prompt: String,
+    opens_thinking: bool,
     prompt_ids: Vec<i32>,
     multimodal: bool,
     vision_workspace: u64,
     geom: Qwen35BatchSlotGeom,
+    requested_speculative: core_llm::Speculative,
+    resolved_plan: SpeculativePlan,
+    resolution_fallback: Option<String>,
 }
 
 struct ContinuousReportSpec {
@@ -4119,6 +4942,14 @@ struct ContinuousReportSpec {
     prefill_forwards: u64,
     multimodal: bool,
     fused_path: core_llm::PathReport,
+    proposer: ProposerKind,
+    draft_tokens: Option<u32>,
+    proposed_tokens: u64,
+    accepted_tokens: u64,
+    verify_steps: u64,
+    draft_time: Option<core_llm::DraftTime>,
+    extra_fallbacks: Vec<String>,
+    dropped_for_memory: bool,
 }
 
 impl LlamaProvider {
@@ -4129,14 +4960,24 @@ impl LlamaProvider {
         }
         match &self.model {
             Decoder::Causal(_) => {
-                collect_images(&req.messages).is_empty()
-                    && collect_videos(&req.messages).is_empty()
+                let spec = req.speculative_or(self.speculative_default);
+                let spec_ok = spec == core_llm::Speculative::Off
+                    || (self.has_gemma4_assistant()
+                        && matches!(
+                            spec,
+                            core_llm::Speculative::Auto
+                                | core_llm::Speculative::Proposer {
+                                    proposer: SpeculativeProposer::DraftModel,
+                                    ..
+                                }
+                        ));
+                (self.gemma4_vision.is_some()
+                    || (collect_images(&req.messages).is_empty()
+                        && collect_videos(&req.messages).is_empty()))
                     && req.constraint.is_none()
                     && req.tools.is_empty()
                     && req.stop.is_empty()
-                    // The batched decode has no proposer: a request that resolves to speculation runs on
-                    // its own through the engine, never a silent plain decode (epic sc-24432 E2).
-                    && req.speculative_or(self.speculative_default) == core_llm::Speculative::Off
+                    && spec_ok
             }
             Decoder::Qwen35(model) => {
                 model.is_continuous_capable()
@@ -4144,9 +4985,13 @@ impl LlamaProvider {
                     && (self.vision.is_some()
                         || (collect_images(&req.messages).is_empty()
                             && collect_videos(&req.messages).is_empty()))
+                    && req.speculative_verify == core_llm::SpeculativeVerify::Linear
                     && !matches!(
                         req.speculative_or(self.speculative_default),
-                        core_llm::Speculative::Proposer { .. }
+                        core_llm::Speculative::Proposer {
+                            proposer: core_llm::SpeculativeProposer::DraftModel,
+                            ..
+                        }
                     )
             }
         }
@@ -4169,20 +5014,61 @@ impl LlamaProvider {
             spec.multimodal,
             false,
         );
-        let mut fallbacks = Vec::new();
+        let mut fallbacks = spec.extra_fallbacks;
         let adaptive_speculative = if requested_speculative == core_llm::Speculative::Auto {
-            let reason =
-                "batched continuous decode executes without per-step speculative proposers";
-            fallbacks.push(reason.to_string());
-            Some(core_llm::AdaptiveSpeculativeReport::auto_stayed_plain(
-                reason,
-                vec![ProposerKind::None],
-            ))
+            if spec.proposer != ProposerKind::None {
+                let depth = spec.draft_tokens.unwrap_or(0);
+                Some(core_llm::AdaptiveSpeculativeReport {
+                    adaptive: true,
+                    candidates: vec![spec.proposer],
+                    initial_proposer: spec.proposer,
+                    initial_depth: depth,
+                    final_proposer: spec.proposer,
+                    final_depth: depth,
+                    depth_changes: 0,
+                    proposer_switches: 0,
+                    events: vec![core_llm::AdaptiveSpeculativeEvent {
+                        token_offset: 0,
+                        verify_step: 0,
+                        kind: core_llm::AdaptiveEventKind::Selected,
+                        from_proposer: spec.proposer,
+                        from_depth: depth,
+                        to_proposer: spec.proposer,
+                        to_depth: depth,
+                        reason: format!(
+                            "batched continuous decode selected `{}` at depth {depth}",
+                            spec.proposer.label()
+                        ),
+                    }],
+                    plain_reason: None,
+                    cost: None,
+                })
+            } else {
+                let reason = if spec.dropped_for_memory {
+                    core_llm::BATCH_SPECULATIVE_NOT_ADMITTED.to_string()
+                } else if let Some(first) = fallbacks.first() {
+                    first.clone()
+                } else {
+                    let msg =
+                        "batched continuous decode executes without per-step speculative proposers"
+                            .to_string();
+                    fallbacks.push(msg.clone());
+                    msg
+                };
+                if spec.dropped_for_memory && !fallbacks.iter().any(|f| f == &reason) {
+                    fallbacks.push(reason.clone());
+                }
+                Some(core_llm::AdaptiveSpeculativeReport::auto_stayed_plain(
+                    reason,
+                    vec![ProposerKind::None],
+                ))
+            }
         } else {
+            let depth = spec.draft_tokens.unwrap_or(0);
             Some(core_llm::AdaptiveSpeculativeReport::explicit(
-                ProposerKind::None,
-                0,
-                None,
+                spec.proposer,
+                depth,
+                fallbacks.first().cloned(),
                 None,
             ))
         };
@@ -4190,11 +5076,14 @@ impl LlamaProvider {
             Decoder::Causal(_) => "paged",
             Decoder::Qwen35(_) => "growing",
         };
+        let draft = (spec.proposer == ProposerKind::BlockDraft)
+            .then(|| self.block_draft.as_ref().map(|d| d.report.clone()))
+            .flatten();
         core_llm::DecodeReport {
             path: "continuous".into(),
-            proposer: ProposerKind::None,
-            draft_tokens: None,
-            draft: None,
+            proposer: spec.proposer,
+            draft_tokens: spec.draft_tokens,
+            draft,
             sampler: sampler_path,
             kv_cache: kv_label.into(),
             attention: "gqa".into(),
@@ -4211,9 +5100,9 @@ impl LlamaProvider {
             fused_primitives: spec.fused_path,
             target_forwards: spec.target_forwards,
             prefill_forwards: spec.prefill_forwards,
-            proposed_tokens: 0,
-            accepted_tokens: 0,
-            verify_steps: 0,
+            proposed_tokens: spec.proposed_tokens,
+            accepted_tokens: spec.accepted_tokens,
+            verify_steps: spec.verify_steps,
             replay_forwards: 0,
             discarded_forwards: 0,
             speculative_demoted_at: None,
@@ -4227,7 +5116,7 @@ impl LlamaProvider {
             adaptive_speculative,
             fallbacks,
             tree_verify: None,
-            draft_time: Default::default(),
+            draft_time: spec.draft_time,
             phase_timings: Default::default(),
         }
     }
@@ -4240,7 +5129,40 @@ impl LlamaProvider {
         on_event: &mut dyn FnMut(usize, CoreEvent),
     ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
         match &self.model {
-            Decoder::Causal(model) => self.generate_causal_batch(model, reqs, indices, on_event),
+            Decoder::Causal(model) => {
+                if !self.has_gemma4_assistant() {
+                    return self.generate_causal_batch(model, reqs, indices, on_event);
+                }
+                let mut plain_indices = Vec::new();
+                let mut assistant_indices = Vec::new();
+                for &i in indices {
+                    if reqs[i].speculative_or(self.speculative_default)
+                        == core_llm::Speculative::Off
+                    {
+                        plain_indices.push(i);
+                    } else {
+                        assistant_indices.push(i);
+                    }
+                }
+                let mut results = Vec::new();
+                if plain_indices.len() >= 2 {
+                    results.extend(self.generate_causal_batch(
+                        model,
+                        reqs,
+                        &plain_indices,
+                        on_event,
+                    ));
+                }
+                if assistant_indices.len() >= 2 {
+                    results.extend(self.generate_gemma4_assistant_batch_for_provider(
+                        model,
+                        reqs,
+                        &assistant_indices,
+                        on_event,
+                    ));
+                }
+                results
+            }
             Decoder::Qwen35(model) => {
                 let results = self.generate_qwen35_batch(model, reqs, indices, on_event);
                 self.release_qwen4_request();
@@ -4249,61 +5171,320 @@ impl LlamaProvider {
         }
     }
 
-    fn generate_causal_batch(
+    /// Peak native memory required for a left-padded MLX Gemma 4 assistant batch
+    /// (`slots = (admitted_prompt, max_new_tokens, max_verify_width, vision_workspace)`).
+    ///
+    /// Prices:
+    /// - each lane's speculative request at the shared left-padded prompt width `max_prompt` and
+    ///   the conservative accumulated-gap physical generation cap
+    ///   [`core_llm::gemma4_speculative_batch_physical_gen_cap`] (covering left-padded KV columns,
+    ///   permanent per-round acceptance gaps across lanes, and the per-step verify overshoot);
+    /// - both `[B, 1, max_prompt, max_prompt]` additive prefill masks (`full` and `sliding`) that
+    ///   `CausalLm::build_gemma4_batched_prefill_masks` allocates unconditionally (host `Vec<f32>`,
+    ///   MLX `f32` staging array, and cast compute-dtype array);
+    /// - both `[B, 1, 1 + max_width, peak_k]` verify-step masks at peak physical KV width.
+    pub(crate) fn gemma4_assistant_batch_required_bytes(
+        &self,
+        model: &CausalLm,
+        slots: &[(usize, u32, usize, u64)],
+    ) -> Option<u64> {
+        let n = u64::try_from(slots.len()).ok()?;
+        if n == 0 {
+            return Some(0);
+        }
+        let max_prompt = slots.iter().map(|&(p, _, _, _)| p).max()?;
+        let max_width = slots.iter().map(|&(_, _, w, _)| w).max()?;
+        let gens: Vec<u32> = slots.iter().map(|&(_, g, _, _)| g).collect();
+        let max_width_u32 = u32::try_from(max_width).ok()?;
+        let physical_gen_cap =
+            core_llm::gemma4_speculative_batch_physical_gen_cap(&gens, max_width_u32);
+        let physical_gen_u32 = u32::try_from(physical_gen_cap).ok()?;
+
+        let mut slots_bytes = 0u64;
+        for &(_, _, width, vision_workspace) in slots {
+            let route = SpeculativeRoute::DraftModel { width };
+            let lane_bytes = self.speculative_request_bytes(
+                route,
+                None,
+                max_prompt,
+                physical_gen_u32,
+                vision_workspace,
+            )?;
+            slots_bytes = slots_bytes.checked_add(lane_bytes)?;
+        }
+
+        let mp_u64 = u64::try_from(max_prompt).ok()?;
+        let dtype_bytes = crate::primitives::nn::dtype_bytes(model.compute_dtype());
+        // `build_gemma4_batched_prefill_masks` allocates both `full_data` and `sliding_data`
+        // (`Vec<f32>` + MLX F32 `Array::from_slice` + `.as_dtype(compute_dtype)`).
+        let bytes_per_mask_elem = 4u64.checked_add(4)?.checked_add(dtype_bytes)?;
+        let prefill_masks_bytes = 2u64
+            .checked_mul(n)?
+            .checked_mul(mp_u64)?
+            .checked_mul(mp_u64)?
+            .checked_mul(bytes_per_mask_elem)?;
+
+        // Verify-step explicit full + sliding masks `[B, 1, 1 + max_width, peak_k]`.
+        let peak_k = mp_u64
+            .checked_add(physical_gen_cap)?
+            .checked_add(u64::from(max_width_u32))?;
+        let verify_q = 1u64.checked_add(u64::from(max_width_u32))?;
+        let verify_masks_bytes = 2u64
+            .checked_mul(n)?
+            .checked_mul(verify_q)?
+            .checked_mul(peak_k)?
+            .checked_mul(bytes_per_mask_elem)?;
+
+        slots_bytes
+            .checked_add(prefill_masks_bytes)?
+            .checked_add(verify_masks_bytes)
+    }
+
+    /// Resolve whether `requested` speculative mode is eligible for batched MLX Gemma 4 assistant
+    /// decoding, honoring [`Self::auto_prefers_plain_gemma4_moe_mlx`] so batched `Speculative::Auto`
+    /// on Gemma 4 26B-A4B MoE routes straight to plain decoding instead of re-enabling assistant
+    /// proposals.
+    pub(crate) fn resolve_gemma4_assistant_batch_speculative(
+        &self,
+        requested: core_llm::Speculative,
+        default_depth: u32,
+        max_bound: u32,
+    ) -> Option<(usize, usize, Option<core_llm::AutoSpeculativePlan>)> {
+        match requested {
+            core_llm::Speculative::Auto => {
+                if self.auto_prefers_plain_gemma4_moe_mlx() {
+                    return None;
+                }
+                let cap_max = self
+                    .descriptor
+                    .capabilities
+                    .proposer(SpeculativeProposer::DraftModel)
+                    .map_or(max_bound, |c| c.max_depth.clamp(default_depth, max_bound));
+                let rec = default_depth.clamp(1, cap_max);
+                let plan = core_llm::AutoSpeculativePlan {
+                    candidates: vec![
+                        core_llm::AutoCandidate {
+                            proposer: ProposerKind::DraftModel,
+                            recommended_depth: rec,
+                            max_depth: cap_max,
+                        },
+                        core_llm::AutoCandidate::plain(),
+                    ],
+                    fallbacks: Vec::new(),
+                };
+                Some((rec as usize, cap_max as usize, Some(plan)))
+            }
+            core_llm::Speculative::Proposer {
+                proposer: SpeculativeProposer::DraftModel,
+                depth,
+            } => {
+                let resolved = if depth == 0 {
+                    default_depth
+                } else {
+                    depth.clamp(1, max_bound)
+                } as usize;
+                Some((resolved, resolved, None))
+            }
+            _ => None,
+        }
+    }
+
+    /// Decode a batch of Gemma 4 text/multimodal requests together through Google's assistant
+    /// draft (`generate_gemma4_assistant_batch`, SW-7411 AC1/E6).
+    fn generate_gemma4_assistant_batch_for_provider(
         &self,
         model: &CausalLm,
         reqs: &[TextLlmRequest],
         indices: &[usize],
         on_event: &mut dyn FnMut(usize, CoreEvent),
     ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
+        let Some((assistant, draft_report)) = self.gemma4_assistant_draft() else {
+            return Vec::new();
+        };
         let mut results = Vec::new();
-        let mut admitted: Vec<(usize, String, Vec<i32>)> = Vec::new();
+        struct PreparedAssistantBatchSlot {
+            orig_index: usize,
+            opens_thinking: bool,
+            prompt_ids: Vec<i32>,
+            multimodal: Option<(mlx_rs::Array, Vec<i32>, Option<Vec<i32>>)>,
+            depth: usize,
+            max_depth: usize,
+            speculative_mode: core_llm::Speculative,
+            adaptive_plan: Option<core_llm::AutoSpeculativePlan>,
+            seed: u64,
+        }
         let available = core_llm::operational_memory_override().and_then(|operational| {
             core_llm::effective_memory_budget(core_llm::available_host_memory_bytes(), operational)
         });
-        let mut required_total = 0_u64;
+        let available = match available {
+            Ok(avail) => avail,
+            Err(error) => {
+                for &i in indices {
+                    results.push((i, Err(CoreError::InvalidRequest(error.to_string()))));
+                }
+                return results;
+            }
+        };
+        let draft_context = self.draft_context();
+        let default_depth = self
+            .descriptor
+            .capabilities
+            .proposer(SpeculativeProposer::DraftModel)
+            .map_or(DEFAULT_NUM_ASSISTANT_TOKENS as u32, |c| c.recommended_depth);
+        let max_bound = core_llm::verify_depth_bound(&self.descriptor.capabilities).max(1);
+        let uses_bidir = model
+            .config()
+            .gemma4
+            .as_ref()
+            .is_some_and(|g| g.bidirectional == Some(BidirectionalAttention::Vision));
+        let (vis_img, vis_vid) = self.gemma4_vision.as_ref().map_or((None, None), |v| {
+            (Some(v.tokens.image_token_id), v.tokens.video_token_id)
+        });
+
+        type AssistantBatchSlotSpec = (usize, u32, usize, u64);
+        let mut admitted: Vec<PreparedAssistantBatchSlot> = Vec::new();
+        let mut admitted_specs: Vec<AssistantBatchSlotSpec> = Vec::new();
+
         for &i in indices {
             let req = &reqs[i];
-            let prepared = (|| -> CoreResult<Option<(String, Vec<i32>)>> {
-                self.validate(req)?;
-                if req.cancel.is_cancelled() {
-                    return Err(CoreError::Canceled);
+            let prep =
+                (|| -> CoreResult<Option<(PreparedAssistantBatchSlot, AssistantBatchSlotSpec)>> {
+                    self.validate(req)?;
+                    if req.cancel.is_cancelled() {
+                        return Err(CoreError::Canceled);
+                    }
+                    let requested = req.speculative_or(self.speculative_default);
+                    let Some((depth, mut max_depth, mut adaptive_plan)) = self
+                        .resolve_gemma4_assistant_batch_speculative(
+                            requested,
+                            default_depth,
+                            max_bound,
+                        )
+                    else {
+                        return Ok(None);
+                    };
+
+                    let _progress = req.install_progress();
+                    let (images, videos): (Vec<&ImageRef>, Vec<&VideoRef>) =
+                        if self.gemma4_vision.is_some() {
+                            (collect_images(&req.messages), collect_videos(&req.messages))
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+                    let has_media =
+                        self.gemma4_vision.is_some() && (!images.is_empty() || !videos.is_empty());
+                    let msgs = self.vision_messages(&req.messages, &videos, false)?;
+                    let (_prompt, prompt_ids, opens_thinking) =
+                        self.render_prompt_with_segments(req, &msgs)?;
+                    let (admitted_prompt, vision_ws) = if has_media {
+                        self.gemma4_vision_admission(req, &prompt_ids, &images, &videos)?
+                    } else {
+                        (prompt_ids.len(), 0)
+                    };
+                    let vision_workspace = vision_ws
+                        .checked_add(request_media_workspace_bytes(&req.messages)?)
+                        .ok_or_else(|| {
+                            CoreError::InvalidRequest("media workspace overflow".into())
+                        })?;
+                    let max_context = self.descriptor.capabilities.max_context_tokens;
+                    validate_context_window(max_context, admitted_prompt, req.max_new_tokens)?;
+
+                    if draft_context > 0 {
+                        let base_len = admitted_prompt
+                            .saturating_add(req.max_new_tokens as usize)
+                            .saturating_add(1);
+                        if base_len.saturating_add(depth) > draft_context {
+                            return Ok(None);
+                        }
+                        let ctx_cap = draft_context.saturating_sub(base_len);
+                        if max_depth > ctx_cap {
+                            max_depth = ctx_cap.max(depth);
+                            if let Some(plan) = adaptive_plan.as_mut() {
+                                *plan = plan.clone().clamped_to(max_depth as u32);
+                            }
+                        }
+                    }
+                    let check_mem = |width: usize| -> CoreResult<Option<(usize, u32, usize, u64)>> {
+                        let spec = (admitted_prompt, req.max_new_tokens, width, vision_workspace);
+                        let mut candidate_specs = Vec::with_capacity(admitted_specs.len() + 1);
+                        candidate_specs.extend_from_slice(&admitted_specs);
+                        candidate_specs.push(spec);
+                        let total = self
+                            .gemma4_assistant_batch_required_bytes(model, &candidate_specs)
+                            .ok_or_else(|| {
+                                CoreError::InvalidRequest("request memory estimate overflow".into())
+                            })?;
+                        if core_llm::admit_request_memory_with_geometry(
+                            admitted_prompt,
+                            req.max_new_tokens,
+                            max_context,
+                            total,
+                            available,
+                        )
+                        .is_ok()
+                        {
+                            Ok(Some(spec))
+                        } else {
+                            Ok(None)
+                        }
+                    };
+                    let accepted_spec = if let Some(spec) = check_mem(max_depth)? {
+                        spec
+                    } else if max_depth > depth {
+                        max_depth = depth;
+                        if let Some(plan) = adaptive_plan.as_mut() {
+                            *plan = plan.clone().clamped_to(max_depth as u32);
+                        }
+                        match check_mem(depth)? {
+                            Some(spec) => spec,
+                            None => return Ok(None),
+                        }
+                    } else {
+                        return Ok(None);
+                    };
+
+                    let multimodal = if has_media {
+                        let g4 = self.prepare_gemma4_vision(&prompt_ids, req)?;
+                        validate_context_window(
+                            max_context,
+                            g4.expanded_ids.len(),
+                            req.max_new_tokens,
+                        )?;
+                        let blocks = uses_bidir
+                            .then(|| {
+                                crate::models::llama::gemma4_vision_block_ids(
+                                    &g4.expanded_ids,
+                                    vis_img,
+                                    vis_vid,
+                                )
+                            })
+                            .flatten();
+                        Some((g4.embeds, g4.expanded_ids, blocks))
+                    } else {
+                        None
+                    };
+
+                    let seed = req.seed.unwrap_or_else(crate::decode::stream::default_seed);
+                    Ok(Some((
+                        PreparedAssistantBatchSlot {
+                            orig_index: i,
+                            opens_thinking,
+                            prompt_ids,
+                            multimodal,
+                            depth,
+                            max_depth,
+                            speculative_mode: requested,
+                            adaptive_plan,
+                            seed,
+                        },
+                        accepted_spec,
+                    )))
+                })();
+            match prep {
+                Ok(Some((slot, spec))) => {
+                    admitted.push(slot);
+                    admitted_specs.push(spec);
                 }
-                let _progress = req.install_progress();
-                let (prompt, prompt_ids) = self.render_prompt(req, &req.messages)?;
-                let max_context = self.descriptor.capabilities.max_context_tokens;
-                validate_context_window(max_context, prompt_ids.len(), req.max_new_tokens)?;
-                let required = estimate_mlx_request_bytes(
-                    prompt_ids.len(),
-                    req.max_new_tokens,
-                    self.model.memory_geometry(),
-                    0,
-                    0,
-                    self.model.workspace_contract(),
-                )
-                .ok_or_else(|| {
-                    CoreError::InvalidRequest("request memory estimate overflow".into())
-                })?;
-                let available = available
-                    .as_ref()
-                    .map_err(|error| CoreError::InvalidRequest(error.to_string()))?;
-                let total = required_total.saturating_add(required);
-                if core_llm::admit_request_memory_with_geometry(
-                    prompt_ids.len(),
-                    req.max_new_tokens,
-                    max_context,
-                    total,
-                    *available,
-                )
-                .is_err()
-                {
-                    return Ok(None);
-                }
-                required_total = total;
-                Ok(Some((prompt, prompt_ids)))
-            })();
-            match prepared {
-                Ok(Some((prompt, prompt_ids))) => admitted.push((i, prompt, prompt_ids)),
                 Ok(None) => {}
                 Err(error) => results.push((i, Err(error))),
             }
@@ -4312,11 +5493,11 @@ impl LlamaProvider {
             return results;
         }
         if let Err(error) = self.note_execution_stream() {
-            let message = error.to_string();
+            let msg = error.to_string();
             results.extend(
                 admitted
                     .into_iter()
-                    .map(|(index, _, _)| (index, Err(to_core(crate::Error::Msg(message.clone()))))),
+                    .map(|s| (s.orig_index, Err(to_core(crate::Error::Msg(msg.clone()))))),
             );
             return results;
         }
@@ -4329,125 +5510,91 @@ impl LlamaProvider {
             .collect::<Vec<_>>();
         let mut pipelines = admitted
             .iter()
-            .map(|(_, prompt, _)| {
-                let mut segmenter = thinking_active.then(ThinkingSegmenter::default);
-                if let Some(seg) = segmenter.as_mut() {
-                    if prompt_opens_thinking(prompt) {
-                        let _ = seg.push("<think>");
-                    }
-                }
+            .map(|s| {
                 TextPipeline::new(
                     &self.tokenizer,
-                    segmenter,
+                    self.thinking_segmenter(s.opens_thinking),
                     None,
                     StopMatcher::new(Vec::new()),
                 )
             })
             .collect::<Vec<_>>();
-        let resolved_seeds = admitted
+
+        let batch_slots: Vec<AssistantBatchSlot> = admitted
             .iter()
-            .map(|(i, _, _)| {
-                reqs[*i]
-                    .seed
-                    .unwrap_or_else(crate::decode::stream::default_seed)
-            })
-            .collect::<Vec<_>>();
-        let batch = admitted
-            .iter()
-            .zip(&resolved_seeds)
-            .map(|((i, _, prompt_ids), &seed)| {
-                let req = &reqs[*i];
-                crate::decode::BatchRequest {
-                    prompt_ids: prompt_ids.clone(),
-                    sampling: SamplingParams::from(&req.sampling),
-                    seed: Some(seed),
-                    max_new_tokens: req.max_new_tokens as usize,
-                    stop_tokens: self.stop_tokens.clone(),
+            .map(|s| {
+                let req = &reqs[s.orig_index];
+                AssistantBatchSlot {
+                    request: BatchRequest {
+                        prompt_ids: s.prompt_ids.clone(),
+                        sampling: SamplingParams::from(&req.sampling),
+                        seed: Some(s.seed),
+                        max_new_tokens: req.max_new_tokens as usize,
+                        stop_tokens: self.stop_tokens.clone(),
+                    },
+                    draft_depth: s.depth,
+                    max_draft_depth: s.max_depth,
+                    speculative_mode: s.speculative_mode,
+                    adaptive_plan: s.adaptive_plan.clone(),
+                    multimodal: s.multimodal.clone(),
+                    cancel: req.cancel.clone(),
                 }
             })
-            .collect::<Vec<_>>();
-        let cancels = admitted
-            .iter()
-            .map(|(i, _, _)| reqs[*i].cancel.clone())
-            .collect::<Vec<_>>();
-        let policies = admitted
-            .iter()
-            .map(|(i, _, _)| reqs[*i].kv_compression)
-            .collect::<Vec<_>>();
-        let kv = crate::decode::ContinuousKv {
-            policy: core_llm::KvCompressionPolicy::Off,
-            family: self.kv_family,
-            page_tokens: BATCH_PAGE_TOKENS,
-            reader: None,
-            prefix: None,
-            pool: None,
-            model_identity: &self.kv_model_name,
-            cancels: &cancels,
-            policies: &policies,
-            #[cfg(test)]
-            experimental_per_sequence_compression: false,
-        };
-        let config = crate::decode::ContinuousConfig {
-            max_batch: batch.len(),
-            block_size: 16,
-            exactness: crate::decode::BatchExactness::Throughput,
-        };
+            .collect();
+
         let _progress = core_llm::install_generation_batch_progress(
-            admitted.iter().map(|(i, _, _)| reqs[*i].progress.clone()),
+            admitted.iter().map(|s| reqs[s.orig_index].progress.clone()),
         );
-        let outputs = crate::decode::generate_continuous_kv(
+        let cancel_flag = crate::decode::CancelFlag::new();
+        let outcomes = generate_gemma4_assistant_batch(
             model,
-            &batch,
-            &config,
-            kv,
-            &crate::decode::CancelFlag::new(),
+            assistant,
+            &batch_slots,
+            &cancel_flag,
             &mut |b, event| {
                 if let StreamEvent::Token { id, .. } = event {
-                    let index = admitted[b].0;
+                    let index = admitted[b].orig_index;
                     pipelines[b].push(id as u32, &halts[b], &mut |e| on_event(index, e));
                 }
             },
-        );
-        let outputs = match outputs {
+        )
+        .map_err(to_core);
+
+        let outputs = match outcomes {
             Ok(outputs) => outputs,
             Err(error) => {
-                let message = error.to_string();
-                let mut error = Some(to_core(error));
-                for (i, _, _) in &admitted {
-                    let error = error
+                let msg = error.to_string();
+                let mut err_opt = Some(error);
+                for s in &admitted {
+                    let err = err_opt
                         .take()
-                        .unwrap_or_else(|| CoreError::Msg(message.clone()));
-                    results.push((*i, Err(error)));
+                        .unwrap_or_else(|| CoreError::Msg(msg.clone()));
+                    results.push((s.orig_index, Err(err)));
                 }
                 return results;
             }
         };
+
         let fused_path = crate::primitives::fused::fused_tally()
             .since(&fused_start)
             .path_report();
-        for ((((index, _, prompt_ids), (pipeline, halt)), out), &seed) in admitted
+        for ((s, (pipeline, halt)), out) in admitted
             .iter()
             .zip(pipelines.into_iter().zip(&halts))
             .zip(outputs)
-            .zip(&resolved_seeds)
         {
             let (streamed, thinking_buf, _) =
-                pipeline.finish(halt, false, &mut |e| on_event(*index, e));
+                pipeline.finish(halt, false, &mut |e| on_event(s.orig_index, e));
             let text = if thinking_active {
                 Ok(streamed)
             } else {
-                let ids = out
-                    .output
-                    .tokens
-                    .iter()
-                    .map(|&t| t as u32)
-                    .collect::<Vec<_>>();
+                let ids: Vec<u32> = out.output.tokens.iter().map(|&t| t as u32).collect();
                 self.tokenizer.decode(&ids, true)
             };
             let text = match text {
                 Ok(text) => text,
                 Err(error) => {
-                    results.push((*index, Err(error)));
+                    results.push((s.orig_index, Err(error)));
                     continue;
                 }
             };
@@ -4457,30 +5604,67 @@ impl LlamaProvider {
                 map_finish(out.output.finish_reason)
             };
             let usage = Usage {
-                prompt_tokens: prompt_ids.len() as u32,
+                prompt_tokens: out.prompt_len as u32,
                 generated_tokens: out.output.tokens.len() as u32,
             };
-            let decode_report = self.continuous_decode_report(
-                &reqs[*index],
-                ContinuousReportSpec {
-                    constrained: false,
-                    prompt_len: prompt_ids.len(),
-                    generated_tokens: out.output.tokens.len(),
-                    target_forwards: 0,
-                    prefill_forwards: 0,
-                    multimodal: false,
-                    fused_path: fused_path.clone(),
-                },
+            let sampler_label = out
+                .sampler_path
+                .map_or_else(|| "none".to_string(), |p| p.to_string());
+            let (prefix_path, prefix_reason) = prefix_path_for(
+                self.prefix.borrow().budget_bytes() > 0,
+                out.multimodal,
+                false,
             );
+            let initial_proposer = out.adaptive_speculative.initial_proposer;
+            let decode_report = core_llm::DecodeReport {
+                path: "continuous".into(),
+                proposer: initial_proposer,
+                draft_tokens: (initial_proposer != ProposerKind::None).then_some(s.depth as u32),
+                draft: Some(draft_report.clone()),
+                sampler: sampler_label,
+                kv_cache: "growing".into(),
+                attention: "gqa".into(),
+                cuda_graphs: core_llm::CudaGraphsReport {
+                    enabled: false,
+                    path: "none".into(),
+                    ..core_llm::CudaGraphsReport::default()
+                },
+                graph_path: "none".into(),
+                nvfp4_projections: core_llm::PathReport {
+                    path: "none".into(),
+                    reason: None,
+                },
+                fused_primitives: fused_path.clone(),
+                target_forwards: out.target_forwards,
+                prefill_forwards: out.prefill_forwards,
+                proposed_tokens: out.proposed_tokens,
+                accepted_tokens: out.accepted_tokens,
+                verify_steps: out.verify_steps,
+                replay_forwards: 0,
+                discarded_forwards: 0,
+                speculative_demoted_at: out.speculative_demoted_at,
+                speculative_monitor: out.speculative_monitor,
+                prefix_hit_tokens: 0,
+                prefix_cache: core_llm::PathReport {
+                    path: prefix_path.into(),
+                    reason: prefix_reason.map(str::to_string),
+                },
+                prefix_checkpoints: None,
+                adaptive_speculative: Some(out.adaptive_speculative),
+                fallbacks: Vec::new(),
+                tree_verify: None,
+                draft_time: out.draft_time,
+                phase_timings: out.phase_timings,
+            };
             on_event(
-                *index,
+                s.orig_index,
                 CoreEvent::Done {
                     finish_reason: finish,
                     usage,
                 },
             );
             results.push((
-                *index,
+                s.orig_index,
                 Ok((
                     TextLlmOutput {
                         text,
@@ -4490,12 +5674,427 @@ impl LlamaProvider {
                         mtp: None,
                         timings: None,
                         decode: Some(decode_report),
-                        kv_cache: Some(out.kv_cache),
+                        kv_cache: None,
+                        finish_reason: Some(finish),
+                    },
+                    BatchExecutionMeta {
+                        resolved_seed: s.seed,
+                        prompt_len: out.prompt_len,
+                    },
+                )),
+            ));
+        }
+        results
+    }
+
+    fn generate_causal_batch(
+        &self,
+        model: &CausalLm,
+        reqs: &[TextLlmRequest],
+        indices: &[usize],
+        on_event: &mut dyn FnMut(usize, CoreEvent),
+    ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
+        struct AdmittedCausalSlot {
+            orig_index: usize,
+            opens_thinking: bool,
+            prompt_ids: Vec<i32>,
+            admitted_prompt: usize,
+            multimodal: bool,
+        }
+        let mut results = Vec::new();
+        let mut admitted: Vec<AdmittedCausalSlot> = Vec::new();
+        let available = core_llm::operational_memory_override().and_then(|operational| {
+            core_llm::effective_memory_budget(core_llm::available_host_memory_bytes(), operational)
+        });
+        let mut required_total = 0_u64;
+        for &i in indices {
+            let req = &reqs[i];
+            let prepared = (|| -> CoreResult<Option<AdmittedCausalSlot>> {
+                self.validate(req)?;
+                if req.cancel.is_cancelled() {
+                    return Err(CoreError::Canceled);
+                }
+                let _progress = req.install_progress();
+                let (images, videos): (Vec<&ImageRef>, Vec<&VideoRef>) =
+                    if self.gemma4_vision.is_some() {
+                        (collect_images(&req.messages), collect_videos(&req.messages))
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                let multimodal =
+                    self.gemma4_vision.is_some() && (!images.is_empty() || !videos.is_empty());
+                let msgs = self.vision_messages(&req.messages, &videos, false)?;
+                let (_prompt, prompt_ids, opens_thinking) =
+                    self.render_prompt_with_segments(req, &msgs)?;
+                let (admitted_prompt, vision_ws) = if multimodal {
+                    self.gemma4_vision_admission(req, &prompt_ids, &images, &videos)?
+                } else {
+                    (prompt_ids.len(), 0)
+                };
+                let vision_workspace = vision_ws
+                    .checked_add(request_media_workspace_bytes(&req.messages)?)
+                    .ok_or_else(|| CoreError::InvalidRequest("media workspace overflow".into()))?;
+                let max_context = self.descriptor.capabilities.max_context_tokens;
+                validate_context_window(max_context, admitted_prompt, req.max_new_tokens)?;
+                let required = estimate_mlx_request_bytes(
+                    admitted_prompt,
+                    req.max_new_tokens,
+                    self.model.memory_geometry(),
+                    vision_workspace,
+                    0,
+                    self.model.workspace_contract(),
+                )
+                .ok_or_else(|| {
+                    CoreError::InvalidRequest("request memory estimate overflow".into())
+                })?;
+                let available = available
+                    .as_ref()
+                    .map_err(|error| CoreError::InvalidRequest(error.to_string()))?;
+                let total = required_total.saturating_add(required);
+                if core_llm::admit_request_memory_with_geometry(
+                    admitted_prompt,
+                    req.max_new_tokens,
+                    max_context,
+                    total,
+                    *available,
+                )
+                .is_err()
+                {
+                    return Ok(None);
+                }
+                required_total = total;
+                Ok(Some(AdmittedCausalSlot {
+                    orig_index: i,
+                    opens_thinking,
+                    prompt_ids,
+                    admitted_prompt,
+                    multimodal,
+                }))
+            })();
+            match prepared {
+                Ok(Some(slot)) => admitted.push(slot),
+                Ok(None) => {}
+                Err(error) => results.push((i, Err(error))),
+            }
+        }
+        if admitted.len() < 2 {
+            return results;
+        }
+        if let Err(error) = self.note_execution_stream() {
+            let message = error.to_string();
+            results.extend(admitted.into_iter().map(|s| {
+                (
+                    s.orig_index,
+                    Err(to_core(crate::Error::Msg(message.clone()))),
+                )
+            }));
+            return results;
+        }
+
+        let fused_start = crate::primitives::fused::fused_tally();
+        let thinking_active = self.descriptor.capabilities.supports_thinking;
+        let halts = admitted
+            .iter()
+            .map(|_| std::cell::Cell::new(false))
+            .collect::<Vec<_>>();
+        let mut pipelines = admitted
+            .iter()
+            .map(|s| {
+                TextPipeline::new(
+                    &self.tokenizer,
+                    self.thinking_segmenter(s.opens_thinking),
+                    None,
+                    StopMatcher::new(Vec::new()),
+                )
+            })
+            .collect::<Vec<_>>();
+        let resolved_seeds = admitted
+            .iter()
+            .map(|s| {
+                reqs[s.orig_index]
+                    .seed
+                    .unwrap_or_else(crate::decode::stream::default_seed)
+            })
+            .collect::<Vec<_>>();
+        let any_multimodal = admitted.iter().any(|s| s.multimodal);
+        let config = crate::decode::ContinuousConfig {
+            max_batch: admitted.len(),
+            block_size: 16,
+            exactness: crate::decode::BatchExactness::Throughput,
+        };
+        let _progress = core_llm::install_generation_batch_progress(
+            admitted.iter().map(|s| reqs[s.orig_index].progress.clone()),
+        );
+
+        type BatchSlotOutcomes = Vec<
+            CoreResult<(
+                crate::decode::GenerationOutput,
+                usize,
+                Option<core_llm::KvCacheReport>,
+            )>,
+        >;
+        let outcomes: CoreResult<BatchSlotOutcomes> = if any_multimodal {
+            let slots = admitted
+                .iter()
+                .zip(&resolved_seeds)
+                .map(|(s, &seed)| {
+                    let req = &reqs[s.orig_index];
+                    let prompt_ids = s.prompt_ids.clone();
+                    let multimodal = s.multimodal;
+                    let max_context = self.descriptor.capabilities.max_context_tokens;
+                    let max_new_tokens = req.max_new_tokens;
+                    let prefill: crate::decode::continuous::CausalPrefillFn<'_> =
+                        Box::new(move |m, pool| {
+                            let mut cache = crate::primitives::PagedKvCache::with_pool(
+                                pool,
+                                m.config().num_layers,
+                            );
+                            if multimodal {
+                                let g4 = self
+                                    .prepare_gemma4_vision(&prompt_ids, req)
+                                    .map_err(crate::decode::continuous::CausalPrefillError::Core)?;
+                                validate_context_window(
+                                    max_context,
+                                    g4.expanded_ids.len(),
+                                    max_new_tokens,
+                                )
+                                .map_err(crate::decode::continuous::CausalPrefillError::Core)?;
+                                let (vis_img, vis_vid) =
+                                    self.gemma4_vision.as_ref().map_or((None, None), |v| {
+                                        (Some(v.tokens.image_token_id), v.tokens.video_token_id)
+                                    });
+                                let logits = m
+                                    .decode_logits_from_embeds_mm(
+                                        &g4.embeds,
+                                        &g4.expanded_ids,
+                                        vis_img,
+                                        vis_vid,
+                                        &mut cache,
+                                        0,
+                                    )
+                                    .map_err(
+                                        crate::decode::continuous::CausalPrefillError::Backend,
+                                    )?;
+                                Ok(crate::decode::continuous::PrefilledCausalSlot {
+                                    cache,
+                                    logits,
+                                    history: g4.expanded_ids,
+                                })
+                            } else {
+                                let logits = m
+                                    .decode_logits(&input_ids(&prompt_ids), &mut cache, 0)
+                                    .map_err(
+                                        crate::decode::continuous::CausalPrefillError::Backend,
+                                    )?;
+                                Ok(crate::decode::continuous::PrefilledCausalSlot {
+                                    cache,
+                                    logits,
+                                    history: prompt_ids,
+                                })
+                            }
+                        });
+                    crate::decode::continuous::CausalContinuousSlot {
+                        request: crate::decode::BatchRequest {
+                            prompt_ids: s.prompt_ids.clone(),
+                            sampling: SamplingParams::from(&req.sampling),
+                            seed: Some(seed),
+                            max_new_tokens: req.max_new_tokens as usize,
+                            stop_tokens: self.stop_tokens.clone(),
+                        },
+                        prompt_len: s.admitted_prompt,
+                        cancel: req.cancel.clone(),
+                        prefill,
+                    }
+                })
+                .collect();
+            crate::decode::continuous::generate_continuous_causal_slots(
+                model,
+                slots,
+                &config,
+                &crate::decode::CancelFlag::new(),
+                &mut |b, event| {
+                    if let StreamEvent::Token { id, .. } = event {
+                        let index = admitted[b].orig_index;
+                        pipelines[b].push(id as u32, &halts[b], &mut |e| on_event(index, e));
+                    }
+                },
+            )
+            .map_err(to_core)
+            .map(|vec| {
+                vec.into_iter()
+                    .map(|res| match res {
+                        Ok(o) => Ok((o.output, o.prompt_len, None)),
+                        Err(crate::decode::continuous::CausalPrefillError::Core(e)) => Err(e),
+                        Err(crate::decode::continuous::CausalPrefillError::Backend(e)) => {
+                            Err(to_core(e))
+                        }
+                    })
+                    .collect()
+            })
+        } else {
+            let batch = admitted
+                .iter()
+                .zip(&resolved_seeds)
+                .map(|(s, &seed)| {
+                    let req = &reqs[s.orig_index];
+                    crate::decode::BatchRequest {
+                        prompt_ids: s.prompt_ids.clone(),
+                        sampling: SamplingParams::from(&req.sampling),
+                        seed: Some(seed),
+                        max_new_tokens: req.max_new_tokens as usize,
+                        stop_tokens: self.stop_tokens.clone(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let cancels = admitted
+                .iter()
+                .map(|s| reqs[s.orig_index].cancel.clone())
+                .collect::<Vec<_>>();
+            let policies = admitted
+                .iter()
+                .map(|s| reqs[s.orig_index].kv_compression)
+                .collect::<Vec<_>>();
+            let kv = crate::decode::ContinuousKv {
+                policy: core_llm::KvCompressionPolicy::Off,
+                family: self.kv_family,
+                page_tokens: BATCH_PAGE_TOKENS,
+                reader: None,
+                prefix: None,
+                pool: None,
+                model_identity: &self.kv_model_name,
+                cancels: &cancels,
+                policies: &policies,
+                #[cfg(test)]
+                experimental_per_sequence_compression: false,
+            };
+            crate::decode::generate_continuous_kv(
+                model,
+                &batch,
+                &config,
+                kv,
+                &crate::decode::CancelFlag::new(),
+                &mut |b, event| {
+                    if let StreamEvent::Token { id, .. } = event {
+                        let index = admitted[b].orig_index;
+                        pipelines[b].push(id as u32, &halts[b], &mut |e| on_event(index, e));
+                    }
+                },
+            )
+            .map_err(to_core)
+            .map(|vec| {
+                vec.into_iter()
+                    .zip(&admitted)
+                    .map(|(o, s)| Ok((o.output, s.admitted_prompt, Some(o.kv_cache))))
+                    .collect()
+            })
+        };
+
+        let outputs = match outcomes {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                let message = error.to_string();
+                let mut err_opt = Some(error);
+                for s in &admitted {
+                    let err = err_opt
+                        .take()
+                        .unwrap_or_else(|| CoreError::Msg(message.clone()));
+                    results.push((s.orig_index, Err(err)));
+                }
+                return results;
+            }
+        };
+        let fused_path = crate::primitives::fused::fused_tally()
+            .since(&fused_start)
+            .path_report();
+        for (((s, (pipeline, halt)), slot_res), &seed) in admitted
+            .iter()
+            .zip(pipelines.into_iter().zip(&halts))
+            .zip(outputs)
+            .zip(&resolved_seeds)
+        {
+            let (out, prompt_len, kv_cache) = match slot_res {
+                Ok(v) => v,
+                Err(error) => {
+                    results.push((s.orig_index, Err(error)));
+                    continue;
+                }
+            };
+            let (streamed, thinking_buf, _) =
+                pipeline.finish(halt, false, &mut |e| on_event(s.orig_index, e));
+            let text = if thinking_active {
+                Ok(streamed)
+            } else {
+                let ids = out.tokens.iter().map(|&t| t as u32).collect::<Vec<_>>();
+                self.tokenizer.decode(&ids, true)
+            };
+            let text = match text {
+                Ok(text) => text,
+                Err(error) => {
+                    results.push((s.orig_index, Err(error)));
+                    continue;
+                }
+            };
+            let finish = if halt.get() {
+                CoreFinish::Stop
+            } else {
+                map_finish(out.finish_reason)
+            };
+            let usage = Usage {
+                prompt_tokens: prompt_len as u32,
+                generated_tokens: out.tokens.len() as u32,
+            };
+            let decode_report = self.continuous_decode_report(
+                &reqs[s.orig_index],
+                ContinuousReportSpec {
+                    constrained: false,
+                    prompt_len,
+                    generated_tokens: out.tokens.len(),
+                    target_forwards: if s.multimodal {
+                        1 + out.tokens.len() as u64
+                    } else {
+                        0
+                    },
+                    prefill_forwards: u64::from(s.multimodal),
+                    multimodal: s.multimodal,
+                    fused_path: fused_path.clone(),
+                    proposer: ProposerKind::None,
+                    draft_tokens: None,
+                    proposed_tokens: 0,
+                    accepted_tokens: 0,
+                    verify_steps: if s.multimodal {
+                        out.tokens.len() as u64
+                    } else {
+                        0
+                    },
+                    draft_time: None,
+                    extra_fallbacks: Vec::new(),
+                    dropped_for_memory: false,
+                },
+            );
+            on_event(
+                s.orig_index,
+                CoreEvent::Done {
+                    finish_reason: finish,
+                    usage,
+                },
+            );
+            results.push((
+                s.orig_index,
+                Ok((
+                    TextLlmOutput {
+                        text,
+                        thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
+                        tool_calls: Vec::new(),
+                        usage,
+                        mtp: None,
+                        timings: None,
+                        decode: Some(decode_report),
+                        kv_cache,
                         finish_reason: Some(finish),
                     },
                     BatchExecutionMeta {
                         resolved_seed: seed,
-                        prompt_len: prompt_ids.len(),
+                        prompt_len,
                     },
                 )),
             ));
@@ -4507,6 +6106,7 @@ impl LlamaProvider {
         let cfg = model.config();
         let geom = self.model.memory_geometry();
         Some(Qwen35BatchGeometry {
+            adapter_workspace_per_token: model.adapter_workspace_per_token,
             recurrent_bytes_per_slot: model.recurrent_state_bytes(1)?,
             full_attn_layers: u64::try_from(model.full_attention_layers()).ok()?,
             kv_heads: u64::try_from(cfg.num_kv_heads).ok()?,
@@ -4525,6 +6125,10 @@ impl LlamaProvider {
         indices: &[usize],
         on_event: &mut dyn FnMut(usize, CoreEvent),
     ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
+        let _small_pieces = self
+            .offload_policy
+            .is_sequential()
+            .then(crate::models::qwen35::qwen4::SmallPieces::begin);
         let mut results = Vec::new();
         let mut prepared = Vec::new();
         let Some(batch_geom) = self.qwen35_batch_geometry(model) else {
@@ -4548,7 +6152,8 @@ impl LlamaProvider {
                 };
                 let multimodal = !images.is_empty() || !videos.is_empty();
                 let msgs = self.vision_messages(&req.messages, &videos, multimodal)?;
-                let (prompt, prompt_ids) = self.render_prompt(req, &msgs)?;
+                let (_prompt, prompt_ids, opens_thinking) =
+                    self.render_prompt_with_segments(req, &msgs)?;
                 let (visual_tokens, vision_ws) = match &self.vision {
                     Some(vision) if multimodal => vision.estimate_workspace(&images, &videos)?,
                     _ => (0, 0),
@@ -4611,13 +6216,50 @@ impl LlamaProvider {
                 let single_slot =
                     qwen35_batch_persistent_slot_bytes(batch_geom, geom).ok_or_else(overflow)?;
                 geom.single_prefill_workspace = single_total.saturating_sub(single_slot);
+                let requested_speculative = req.speculative_or(self.speculative_default);
+                let resolution = core_llm::resolve_speculative_with(
+                    requested_speculative,
+                    &self.descriptor.capabilities,
+                    self.auto_prefers_block_draft(),
+                );
+                let (resolved_plan, resolution_fallback) = match resolution.plan {
+                    SpeculativePlan::Run {
+                        proposer: SpeculativeProposer::Mtp,
+                        ..
+                    } if !model.has_mtp() => (
+                        SpeculativePlan::Off,
+                        Some(
+                            model
+                                .mtp_fallback()
+                                .unwrap_or("speculative: MTP head is not loaded on this model")
+                                .to_string(),
+                        ),
+                    ),
+                    SpeculativePlan::Run {
+                        proposer: SpeculativeProposer::BlockDraft,
+                        ..
+                    } if self.block_draft.is_none() => {
+                        (SpeculativePlan::Off, Some(BLOCK_DRAFT_NOT_LOADED.into()))
+                    }
+                    SpeculativePlan::Run {
+                        proposer: SpeculativeProposer::DraftModel,
+                        ..
+                    } => (
+                        SpeculativePlan::Off,
+                        Some(core_llm::BATCH_DRAFT_MODEL_UNSUPPORTED.into()),
+                    ),
+                    other => (other, resolution.fallback),
+                };
                 Ok(PreparedQwen35Slot {
                     orig_index: i,
-                    prompt,
+                    opens_thinking,
                     prompt_ids,
                     multimodal,
                     vision_workspace,
                     geom,
+                    requested_speculative,
+                    resolved_plan,
+                    resolution_fallback,
                 })
             })();
             match res {
@@ -4643,26 +6285,96 @@ impl LlamaProvider {
             }
         };
         let slot_geoms: Vec<Qwen35BatchSlotGeom> = prepared.iter().map(|p| p.geom).collect();
+        let max_depth = prepared
+            .iter()
+            .filter_map(|p| p.resolved_plan.depth())
+            .max()
+            .unwrap_or(0) as usize;
+        let any_mtp = prepared.iter().any(|p| {
+            matches!(
+                p.resolved_plan,
+                SpeculativePlan::Run {
+                    proposer: SpeculativeProposer::Mtp,
+                    ..
+                }
+            )
+        });
+        let block_draft_bytes_per_slot = self
+            .block_draft
+            .as_ref()
+            .map(|bd| {
+                prepared
+                    .iter()
+                    .filter_map(|p| match p.resolved_plan {
+                        SpeculativePlan::Run {
+                            proposer: SpeculativeProposer::BlockDraft,
+                            depth,
+                        } => bd.model.config().request_bytes(
+                            p.geom.admitted_prompt,
+                            p.geom.max_new_tokens,
+                            depth as usize,
+                            batch_geom.kv_element_bytes,
+                        ),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let spec_cfg = Qwen35BatchSpeculativeConfig {
+            verify_width: 1 + max_depth,
+            mtp_kv_per_token_bytes: if any_mtp {
+                model.mtp_kv_per_token_bytes().unwrap_or(0)
+            } else {
+                0
+            },
+            block_draft_bytes_per_slot,
+        };
+        let allow_drop_speculation = prepared
+            .iter()
+            .filter(|p| p.resolved_plan != SpeculativePlan::Off)
+            .all(|p| p.requested_speculative == core_llm::Speculative::Auto);
+
         let mut available_to_batch = {
             let prefix = self.prefix.borrow();
             available.saturating_add(prefix.resident_bytes())
         };
-        let mut max_batch =
-            select_qwen35_batch_concurrency(batch_geom, &slot_geoms, available_to_batch);
+        let (mut max_batch, mut spec_enabled) = select_qwen35_batch_speculative_plan(
+            batch_geom,
+            &slot_geoms,
+            available_to_batch,
+            spec_cfg,
+            allow_drop_speculation,
+        );
         if max_batch >= 2 {
-            if let Some(peak) = qwen35_batch_peak_bytes(batch_geom, &slot_geoms, max_batch) {
+            let target_peak = if spec_enabled {
+                qwen35_batch_speculative_peak_bytes(batch_geom, &slot_geoms, max_batch, spec_cfg)
+            } else {
+                qwen35_batch_peak_bytes(batch_geom, &slot_geoms, max_batch)
+            };
+            if let Some(peak) = target_peak {
                 available_to_batch = self.prefix.borrow_mut().reclaim_for(peak, available);
-                max_batch =
-                    select_qwen35_batch_concurrency(batch_geom, &slot_geoms, available_to_batch);
+                (max_batch, spec_enabled) = select_qwen35_batch_speculative_plan(
+                    batch_geom,
+                    &slot_geoms,
+                    available_to_batch,
+                    spec_cfg,
+                    allow_drop_speculation,
+                );
             }
         }
         // Tight memory: clamp cleanly down to B=1 and let `TextLlm::generate` run each slot individually.
         if max_batch < 2 {
             return results;
         }
+        let dropped_for_memory = max_depth > 0 && !spec_enabled;
 
-        let batch_peak =
-            qwen35_batch_peak_bytes(batch_geom, &slot_geoms, max_batch).unwrap_or(u64::MAX);
+        let batch_peak = if spec_enabled {
+            qwen35_batch_speculative_peak_bytes(batch_geom, &slot_geoms, max_batch, spec_cfg)
+        } else {
+            qwen35_batch_peak_bytes(batch_geom, &slot_geoms, max_batch)
+        }
+        .unwrap_or(u64::MAX);
 
         if let Err(error) = self.note_execution_stream() {
             let core = to_core(error);
@@ -4683,10 +6395,9 @@ impl LlamaProvider {
             .iter()
             .map(|p| {
                 let req = &reqs[p.orig_index];
-                req.constraint.as_ref().map(|c| {
-                    let starts_in_reasoning = thinking_active && prompt_opens_thinking(&p.prompt);
-                    self.json_mask(c, starts_in_reasoning)
-                })
+                req.constraint
+                    .as_ref()
+                    .map(|c| self.json_mask_for_request(c, req, p.opens_thinking))
             })
             .collect();
 
@@ -4694,18 +6405,14 @@ impl LlamaProvider {
             .iter()
             .map(|p| {
                 let req = &reqs[p.orig_index];
-                let mut segmenter = thinking_active.then(ThinkingSegmenter::default);
-                if let Some(seg) = segmenter.as_mut() {
-                    if prompt_opens_thinking(&p.prompt) {
-                        let _ = seg.push("<think>");
-                    }
-                }
+                let segmenter = self.thinking_segmenter(p.opens_thinking);
                 let tool_seg = self.tool_segmenter(req);
                 let stop_matcher = StopMatcher::new(req.stop.iter().cloned());
                 TextPipeline::new(&self.tokenizer, segmenter, tool_seg, stop_matcher)
             })
             .collect();
 
+        let resident_block_draft = self.block_draft.as_ref();
         let slots: Vec<crate::decode::continuous::HybridContinuousSlot<'_>> = prepared
             .iter()
             .zip(json_masks.iter_mut())
@@ -4719,6 +6426,11 @@ impl LlamaProvider {
                     waits_for_the_encoder(batch_peak, p.vision_workspace, available_to_batch);
                 let max_new_tokens = req.max_new_tokens;
                 let orig_messages = &req.messages;
+                let active_plan = if spec_enabled {
+                    p.resolved_plan
+                } else {
+                    SpeculativePlan::Off
+                };
                 let prefill: crate::decode::continuous::HybridPrefillFn<'_> = if multimodal {
                     Box::new(move |m| {
                         let mut held = footprint::current;
@@ -4731,35 +6443,309 @@ impl LlamaProvider {
                         let mut cache = m.new_cache();
                         let (t, h, w, delta) = &mm.positions;
                         let pos = [t.as_slice(), h.as_slice(), w.as_slice()];
-                        let logits = m
-                            .prefill_with_deepstack(
-                                &mm.expanded_ids,
-                                &mm.embeds,
-                                pos,
-                                &mut cache,
-                                &mm.visual_pos_mask,
-                                &mm.deepstack,
-                            )
-                            .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
-                        Ok(crate::decode::continuous::PrefilledHybridSlot {
-                            cache,
-                            logits,
-                            history: mm.expanded_ids,
-                            position_delta: *delta,
-                        })
+                        match active_plan {
+                            SpeculativePlan::Run {
+                                proposer: SpeculativeProposer::Mtp,
+                                depth,
+                            } => {
+                                let (prompt_hidden, logits) = m
+                                    .prefill_hidden_and_last_logits_from_embeds_with_deepstack(
+                                        &mm.expanded_ids,
+                                        &mm.embeds,
+                                        pos,
+                                        &mut cache,
+                                        &mm.visual_pos_mask,
+                                        &mm.deepstack,
+                                    )
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let mm_prompt = Qwen35MtpMultimodalPrompt {
+                                    input_ids: &mm.expanded_ids,
+                                    embeddings: &mm.embeds,
+                                    positions: pos,
+                                    visual_pos_mask: &mm.visual_pos_mask,
+                                    deepstack: &mm.deepstack,
+                                    continuation_delta: *delta,
+                                };
+                                let mut proposer = MtpProposer::new();
+                                let seed = proposer
+                                    .warm_multimodal_prompt(m, &mm_prompt, &prompt_hidden)
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let rows = prompt_hidden.shape()[1];
+                                let last_hidden = crate::decode::engine::seq_rows(
+                                    &prompt_hidden,
+                                    rows - 1,
+                                    1,
+                                )
+                                .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let mut pending = vec![&last_hidden];
+                                if let Some(s) = seed.as_ref() {
+                                    pending.push(s);
+                                }
+                                MlxExecPolicy::new()
+                                    .materialize_all(pending)
+                                    .map_err(|e| {
+                                        crate::decode::continuous::HybridPrefillError::Backend(
+                                            e.into(),
+                                        )
+                                    })?;
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: mm.expanded_ids,
+                                    position_delta: *delta,
+                                    last_hidden: Some(last_hidden),
+                                    proposer: crate::decode::continuous::HybridSlotProposer::Mtp {
+                                        proposer,
+                                        depth: depth as usize,
+                                    },
+                                })
+                            }
+                            SpeculativePlan::Run {
+                                proposer: SpeculativeProposer::BlockDraft,
+                                depth,
+                            } => {
+                                let bd = resident_block_draft.ok_or_else(|| {
+                                    crate::decode::continuous::HybridPrefillError::Backend(
+                                        crate::error::Error::Msg(BLOCK_DRAFT_NOT_LOADED.into()),
+                                    )
+                                })?;
+                                let target =
+                                    crate::decode::block_draft::TappedQwen35::for_draft(
+                                        m, &bd.model,
+                                    );
+                                let (tapped, logits) = m
+                                    .prefill_tapped_from_embeds_with_deepstack(
+                                        &mm.expanded_ids,
+                                        &mm.embeds,
+                                        pos,
+                                        &mut cache,
+                                        &mm.visual_pos_mask,
+                                        &mm.deepstack,
+                                        &target.layers,
+                                        target.keep,
+                                    )
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let mut proposer =
+                                    crate::decode::block_draft::BlockDraftProposer::new(&bd.model)
+                                        .with_shadow_head(bd.shadow_head.as_ref());
+                                let seed = crate::decode::Proposer::warm(
+                                    &mut proposer,
+                                    &target,
+                                    &mm.expanded_ids,
+                                    Some(&tapped),
+                                )
+                                .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                if let Some(s) = seed.as_ref() {
+                                    MlxExecPolicy::new().materialize(s).map_err(|e| {
+                                        crate::decode::continuous::HybridPrefillError::Backend(
+                                            e.into(),
+                                        )
+                                    })?;
+                                }
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: mm.expanded_ids,
+                                    position_delta: *delta,
+                                    last_hidden: None,
+                                    proposer:
+                                        crate::decode::continuous::HybridSlotProposer::BlockDraft {
+                                            proposer,
+                                            target,
+                                            depth: depth as usize,
+                                        },
+                                })
+                            }
+                            SpeculativePlan::Run {
+                                proposer: SpeculativeProposer::PromptLookup,
+                                depth,
+                            } => {
+                                let logits = m
+                                    .prefill_with_deepstack(
+                                        &mm.expanded_ids,
+                                        &mm.embeds,
+                                        pos,
+                                        &mut cache,
+                                        &mm.visual_pos_mask,
+                                        &mm.deepstack,
+                                    )
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: mm.expanded_ids,
+                                    position_delta: *delta,
+                                    last_hidden: None,
+                                    proposer:
+                                        crate::decode::continuous::HybridSlotProposer::PromptLookup {
+                                            proposer: NgramProposer::default(),
+                                            depth: depth as usize,
+                                        },
+                                })
+                            }
+                            _ => {
+                                let logits = m
+                                    .prefill_with_deepstack(
+                                        &mm.expanded_ids,
+                                        &mm.embeds,
+                                        pos,
+                                        &mut cache,
+                                        &mm.visual_pos_mask,
+                                        &mm.deepstack,
+                                    )
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: mm.expanded_ids,
+                                    position_delta: *delta,
+                                    last_hidden: None,
+                                    proposer: crate::decode::continuous::HybridSlotProposer::None,
+                                })
+                            }
+                        }
                     })
                 } else {
                     Box::new(move |m| {
                         let mut cache = m.new_cache();
-                        let logits = m
-                            .decode_logits(&input_ids(&prompt_ids), &mut cache, 0)
-                            .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
-                        Ok(crate::decode::continuous::PrefilledHybridSlot {
-                            cache,
-                            logits,
-                            history: prompt_ids,
-                            position_delta: 0,
-                        })
+                        match active_plan {
+                            SpeculativePlan::Run {
+                                proposer: SpeculativeProposer::Mtp,
+                                depth,
+                            } => {
+                                let (prompt_hidden, logits) = m
+                                    .prefill_hidden_and_last_logits(
+                                        &input_ids(&prompt_ids),
+                                        &mut cache,
+                                        0,
+                                    )
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let mut proposer = MtpProposer::new();
+                                let seed = crate::decode::Proposer::warm(
+                                    &mut proposer,
+                                    m,
+                                    &prompt_ids,
+                                    Some(&prompt_hidden),
+                                )
+                                .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let rows = prompt_hidden.shape()[1];
+                                let last_hidden = crate::decode::engine::seq_rows(
+                                    &prompt_hidden,
+                                    rows - 1,
+                                    1,
+                                )
+                                .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let mut pending = vec![&last_hidden];
+                                if let Some(s) = seed.as_ref() {
+                                    pending.push(s);
+                                }
+                                MlxExecPolicy::new()
+                                    .materialize_all(pending)
+                                    .map_err(|e| {
+                                        crate::decode::continuous::HybridPrefillError::Backend(
+                                            e.into(),
+                                        )
+                                    })?;
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: prompt_ids,
+                                    position_delta: 0,
+                                    last_hidden: Some(last_hidden),
+                                    proposer: crate::decode::continuous::HybridSlotProposer::Mtp {
+                                        proposer,
+                                        depth: depth as usize,
+                                    },
+                                })
+                            }
+                            SpeculativePlan::Run {
+                                proposer: SpeculativeProposer::BlockDraft,
+                                depth,
+                            } => {
+                                let bd = resident_block_draft.ok_or_else(|| {
+                                    crate::decode::continuous::HybridPrefillError::Backend(
+                                        crate::error::Error::Msg(BLOCK_DRAFT_NOT_LOADED.into()),
+                                    )
+                                })?;
+                                let target =
+                                    crate::decode::block_draft::TappedQwen35::for_draft(
+                                        m, &bd.model,
+                                    );
+                                let (tapped, logits) = m
+                                    .forward_tapped(
+                                        &input_ids(&prompt_ids),
+                                        &mut cache,
+                                        0,
+                                        &target.layers,
+                                        target.keep,
+                                        false,
+                                    )
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let mut proposer =
+                                    crate::decode::block_draft::BlockDraftProposer::new(&bd.model)
+                                        .with_shadow_head(bd.shadow_head.as_ref());
+                                let seed = crate::decode::Proposer::warm(
+                                    &mut proposer,
+                                    &target,
+                                    &prompt_ids,
+                                    Some(&tapped),
+                                )
+                                .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                if let Some(s) = seed.as_ref() {
+                                    MlxExecPolicy::new().materialize(s).map_err(|e| {
+                                        crate::decode::continuous::HybridPrefillError::Backend(
+                                            e.into(),
+                                        )
+                                    })?;
+                                }
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: prompt_ids,
+                                    position_delta: 0,
+                                    last_hidden: None,
+                                    proposer:
+                                        crate::decode::continuous::HybridSlotProposer::BlockDraft {
+                                            proposer,
+                                            target,
+                                            depth: depth as usize,
+                                        },
+                                })
+                            }
+                            SpeculativePlan::Run {
+                                proposer: SpeculativeProposer::PromptLookup,
+                                depth,
+                            } => {
+                                let logits = m
+                                    .decode_logits(&input_ids(&prompt_ids), &mut cache, 0)
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: prompt_ids,
+                                    position_delta: 0,
+                                    last_hidden: None,
+                                    proposer:
+                                        crate::decode::continuous::HybridSlotProposer::PromptLookup {
+                                            proposer: NgramProposer::default(),
+                                            depth: depth as usize,
+                                        },
+                                })
+                            }
+                            _ => {
+                                let logits = m
+                                    .decode_logits(&input_ids(&prompt_ids), &mut cache, 0)
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: prompt_ids,
+                                    position_delta: 0,
+                                    last_hidden: None,
+                                    proposer: crate::decode::continuous::HybridSlotProposer::None,
+                                })
+                            }
+                        }
                     })
                 };
                 crate::decode::continuous::HybridContinuousSlot {
@@ -4774,7 +6760,7 @@ impl LlamaProvider {
                     cancel: req.cancel.clone(),
                     constraint: mask_opt
                         .as_mut()
-                        .map(|m| m as &mut dyn crate::decode::ConstraintMask),
+                        .map(|m| m as &mut dyn RewindableConstraintMask),
                     should_stop: stop_active
                         .then_some(&should_stop_closures[slot_idx] as &dyn Fn() -> bool),
                     prefill,
@@ -4785,7 +6771,11 @@ impl LlamaProvider {
         let config = crate::decode::ContinuousConfig {
             max_batch,
             block_size: 16,
-            exactness: crate::decode::BatchExactness::Throughput,
+            exactness: if model.supports_qwen4_lora() {
+                crate::decode::BatchExactness::Exact
+            } else {
+                crate::decode::BatchExactness::Throughput
+            },
         };
         let _progress = core_llm::install_generation_batch_progress(
             prepared.iter().map(|p| reqs[p.orig_index].progress.clone()),
@@ -4877,7 +6867,8 @@ impl LlamaProvider {
                 KvPlan::Dense(r) => Some(r),
                 KvPlan::Unreported | KvPlan::Compressed { .. } => None,
             };
-            let mut decode_report = self.continuous_decode_report(
+            let extra_fallbacks: Vec<String> = p.resolution_fallback.iter().cloned().collect();
+            let decode_report = self.continuous_decode_report(
                 req,
                 ContinuousReportSpec {
                     constrained: req.constraint.is_some(),
@@ -4887,9 +6878,22 @@ impl LlamaProvider {
                     prefill_forwards: out.prefill_forwards,
                     multimodal: p.multimodal,
                     fused_path: fused_path.clone(),
+                    proposer: out.proposer,
+                    draft_tokens: out.draft_depth,
+                    proposed_tokens: out.proposed_tokens,
+                    accepted_tokens: out.accepted_tokens,
+                    verify_steps: out.verify_steps,
+                    draft_time: out.draft_time,
+                    extra_fallbacks,
+                    dropped_for_memory: dropped_for_memory
+                        && p.resolved_plan != SpeculativePlan::Off,
                 },
             );
-            decode_report.verify_steps = out.decode_steps;
+            let mtp = (decode_report.proposer == ProposerKind::Mtp).then_some(core_llm::MtpStats {
+                proposed_tokens: decode_report.proposed_tokens as u32,
+                accepted_tokens: decode_report.accepted_tokens as u32,
+                target_forwards: decode_report.target_forwards as u32,
+            });
             let resolved_seed = out
                 .resolved_seed
                 .unwrap_or_else(|| req.seed.unwrap_or_else(crate::decode::stream::default_seed));
@@ -4908,7 +6912,7 @@ impl LlamaProvider {
                         thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
                         tool_calls,
                         usage,
-                        mtp: None,
+                        mtp,
                         timings: None,
                         decode: Some(decode_report),
                         kv_cache: kv_report,
@@ -4938,12 +6942,12 @@ impl LlamaProvider {
         self.generate_inner(req, on_event, Some(observer), packed, None)
     }
 
-    /// The decoded text of every token, for a constrained answer. Qwen4 marks structure with control
-    /// tokens only, so none of them belongs inside an answer.
+    /// The decoded text of every token, for a constrained answer. Qwen4 and Gemma 4 mark structure
+    /// with control tokens only, so none of them belongs inside an answer.
     fn constraint_table(&self) -> &ConstraintDecodeTable {
         self.constraint_table.get_or_init(|| {
             let mut table = self.tokenizer.constraint_decode_table();
-            if self.model.qwen4().is_some() {
+            if self.model.qwen4().is_some() || self.architecture == Architecture::Gemma4 {
                 for (id, piece) in table.pieces.iter_mut().enumerate() {
                     if self.tokenizer.is_structural(id as u32) {
                         piece.clear();
@@ -4955,31 +6959,94 @@ impl LlamaProvider {
         })
     }
 
+    /// Whether a Gemma 4 request with thinking enabled ends at `<|turn>model\n` (not pre-opening
+    /// `<|channel>thought\n`), so a JSON constraint must permit opening `<|channel>thought\n` at
+    /// token 0 before enforcing JSON after `<channel|>`.
+    fn allows_optional_reasoning_open(&self, req: &TextLlmRequest, opens_thinking: bool) -> bool {
+        self.architecture == Architecture::Gemma4
+            && self.descriptor.capabilities.supports_thinking
+            && !opens_thinking
+            && req.enable_thinking_kwarg() == Some(true)
+    }
+
     /// The mask that holds a reply to `constraint`, from the end of its reasoning on when the prompt
     /// left a reasoning block open.
+    #[cfg(test)]
     fn json_mask(&self, constraint: &Constraint, reasoning: bool) -> JsonMask<'_> {
-        let end = self
-            .model
-            .qwen4()
-            .and_then(|_| self.tokenizer.encode("</think>", false).ok())
-            .and_then(|ids| ids.first().map(|&id| id as i32));
-        JsonMask::for_constraint(
+        self.json_mask_with_optional_open(constraint, reasoning, false)
+    }
+
+    /// The mask that holds a reply to `constraint` for `req`, permitting Gemma 4 to open
+    /// `<|channel>thought\n` before JSON when thinking is enabled on a turn that did not pre-open
+    /// reasoning.
+    fn json_mask_for_request(
+        &self,
+        constraint: &Constraint,
+        req: &TextLlmRequest,
+        opens_thinking: bool,
+    ) -> JsonMask<'_> {
+        let allow_open = self.allows_optional_reasoning_open(req, opens_thinking);
+        self.json_mask_with_optional_open(constraint, opens_thinking, allow_open)
+    }
+
+    fn json_mask_with_optional_open(
+        &self,
+        constraint: &Constraint,
+        reasoning: bool,
+        allow_open_reasoning: bool,
+    ) -> JsonMask<'_> {
+        let close_marker = if self.model.qwen4().is_some() {
+            Some("</think>")
+        } else if self.architecture == Architecture::Gemma4 {
+            Some("<channel|>")
+        } else {
+            None
+        };
+        let single_token = |marker: &str| {
+            self.tokenizer
+                .encode(marker, false)
+                .ok()
+                .filter(|ids| ids.len() == 1)
+                .and_then(|ids| ids.first().copied())
+        };
+        let end = close_marker.and_then(single_token).map(|id| id as i32);
+        let mut mask = JsonMask::for_constraint(
             constraint,
             self.constraint_table(),
             self.stop_tokens.iter().map(|&id| id as u32),
             reasoning,
         )
-        .ending_reasoning_at(end)
+        .ending_reasoning_at(end);
+        if allow_open_reasoning && self.architecture == Architecture::Gemma4 {
+            mask = mask.with_optional_open(single_token("<|channel>"), "thought\n");
+        }
+        mask
     }
 
-    /// Lifts tagged tool calls out of a reply to `req`.
+    /// Build the reasoning segmenter for this model's markers, priming it if the prompt opened a
+    /// thinking block in a control segment.
+    fn thinking_segmenter(&self, opens_thinking: bool) -> Option<ThinkingSegmenter> {
+        let mut seg =
+            self.descriptor.capabilities.supports_thinking.then(|| {
+                ThinkingSegmenter::new(self.thinking_markers.0, self.thinking_markers.1)
+            })?;
+        if opens_thinking {
+            let _ = seg.push(self.thinking_markers.0);
+            debug_assert!(seg.in_thinking());
+        }
+        Some(seg)
+    }
+
+    /// Lifts tool calls out of a reply to `req` using the model's wire syntax.
     fn tool_segmenter(&self, req: &TextLlmRequest) -> Option<ToolCallSegmenter> {
-        matches!(self.tool_call_format, Some(ToolCallFormat::Tagged)).then(|| {
-            match self.model.qwen4() {
-                Some(_) => ToolCallSegmenter::qwen4(&req.tools),
-                None => ToolCallSegmenter::new(&req.tools),
-            }
-        })
+        let active = self.descriptor.capabilities.supports_tools && !req.tools.is_empty();
+        if !active {
+            return None;
+        }
+        match self.tool_call_format {
+            Some(fmt) => fmt.segmenter(&req.tools),
+            None => None,
+        }
     }
 
     /// What the chat template renders for a multimodal (Qwen-VL + image/video content) request:
@@ -4988,15 +7055,15 @@ impl LlamaProvider {
     /// Text–Timestamp-Alignment placeholder string
     /// (`<{t} seconds><|vision_start|><|video_pad|><|vision_end|>` ×frames), so the (vision-free)
     /// template renders the framing verbatim. The visuals are encoded + spliced after tokenizing,
-    /// in document order. Text-only requests are unchanged. Qwen4's own template renders image and
-    /// video blocks itself, because it encodes message text apart.
+    /// in document order. Text-only requests are unchanged. Qwen4's and canonical Gemma 4's own
+    /// templates render image and video blocks themselves, because they encode message text apart.
     fn vision_messages<'m>(
         &self,
         messages: &'m [Message],
         videos: &[&VideoRef],
         multimodal: bool,
     ) -> CoreResult<std::borrow::Cow<'m, [Message]>> {
-        if self.model.qwen4().is_some() {
+        if self.model.qwen4().is_some() || self.architecture == Architecture::Gemma4 {
             for video in videos {
                 video.validate().map_err(CoreError::InvalidRequest)?;
             }
@@ -5010,15 +7077,11 @@ impl LlamaProvider {
         Ok(messages.into())
     }
 
-    /// Render `messages` with `req`'s template options and tokenize. The template already includes
-    /// BOS, so encode without auto special tokens. `enable_thinking` (sc-7585) flows into the
-    /// template kwarg so a no-think (Disabled) request injects the model's empty `<think></think>`
-    /// generation prompt; Auto omits the kwarg (template default).
-    fn render_prompt(
+    fn render_prompt_with_segments(
         &self,
         req: &TextLlmRequest,
         messages: &[Message],
-    ) -> CoreResult<(String, Vec<i32>)> {
+    ) -> CoreResult<(String, Vec<i32>, bool)> {
         let segments = self.template.render_segments(
             messages,
             &RenderOptions {
@@ -5033,6 +7096,12 @@ impl LlamaProvider {
                 date_string: self.campaign_template_date,
             },
         )?;
+        let opens_thinking = self.descriptor.capabilities.supports_thinking
+            && prompt_opens_thinking_segments(
+                &segments,
+                self.thinking_markers.0,
+                self.thinking_markers.1,
+            );
         let prompt_ids: Vec<i32> = self
             .tokenizer
             .encode_segments(&segments)?
@@ -5040,6 +7109,19 @@ impl LlamaProvider {
             .map(|id| id as i32)
             .collect();
         let prompt = segments.into_iter().map(|segment| segment.text).collect();
+        Ok((prompt, prompt_ids, opens_thinking))
+    }
+
+    /// Render `messages` with `req`'s template options and tokenize. The template already includes
+    /// BOS, so encode without auto special tokens. `enable_thinking` (sc-7585) flows into the
+    /// template kwarg so a no-think (Disabled) request injects the model's empty `<think></think>`
+    /// generation prompt; Auto omits the kwarg (template default).
+    fn render_prompt(
+        &self,
+        req: &TextLlmRequest,
+        messages: &[Message],
+    ) -> CoreResult<(String, Vec<i32>)> {
+        let (prompt, prompt_ids, _) = self.render_prompt_with_segments(req, messages)?;
         Ok((prompt, prompt_ids))
     }
 
@@ -5376,22 +7458,35 @@ impl LlamaProvider {
         packed: Option<&crate::decode::observe::CompressedKvArm>,
         prefix_cache: Option<&mut crate::decode::PrefixCache>,
     ) -> CoreResult<TextLlmOutput> {
-        let output = self.generate_resolving(
+        self.generate_single(
             req,
             on_event,
             observer,
             packed,
             prefix_cache,
             AutoResolveFlags::default(),
-        );
+        )
+        .map(|completed| completed.output)
+    }
+
+    fn generate_single(
+        &self,
+        req: &TextLlmRequest,
+        on_event: &mut dyn FnMut(CoreEvent),
+        observer: Option<&mut dyn crate::decode::observe::Observer>,
+        packed: Option<&crate::decode::observe::CompressedKvArm>,
+        prefix_cache: Option<&mut crate::decode::PrefixCache>,
+        flags: AutoResolveFlags,
+    ) -> CoreResult<StrictTextLlmOutput> {
+        let output = self.generate_resolving(req, on_event, observer, packed, prefix_cache, flags);
         self.release_qwen4_request();
         output
     }
 
-    /// Return what a finished Qwen4 request left in MLX's buffer cache, its K/V of the whole context
-    /// among it: the process would hold that until the next request.
+    /// Return what a finished Qwen4 or sequential-residency request left in MLX's buffer cache,
+    /// its K/V of the whole context among it: the process would hold that until the next request.
     fn release_qwen4_request(&self) {
-        if self.model.qwen4().is_some() {
+        if self.model.qwen4().is_some() || self.offload_policy.is_sequential() {
             mlx_rs::memory::clear_cache();
         }
     }
@@ -5448,13 +7543,46 @@ impl LlamaProvider {
         ))
     }
 
+    /// Whether `speculative: auto` resolves directly to plain decoding (`ProposerKind::None`),
+    /// skipping both `DraftModel` and `PromptLookup` on MLX Gemma 4 26B-A4B MoE.
+    ///
+    /// SW-7416 AT3 MLX calibration (Apple M3 Ultra, `describe` at budget 560): plain decode
+    /// beats `assistant-26b-a4b` across every tier:
+    /// - `q4` (run `47739202653`): plain `92.6 tok/s`, assistant `51.8` (`0.56x`), old auto `70.5` (`0.76x`)
+    /// - `q8` (run `47739209335`): plain `71.7 tok/s`, assistant `54.7` (`0.76x`), old auto `62.1` (`0.87x`)
+    /// - `bf16` (run `47739215865`): plain `50.6 tok/s`, assistant `38.6` (`0.76x`), old auto `42.8` (`0.85x`)
+    ///
+    /// Explicit `Speculative::Proposer { .. }` requests still run the requested proposer.
+    pub(crate) fn auto_prefers_plain_gemma4_moe_mlx(&self) -> bool {
+        matches!(
+            &self.model,
+            Decoder::Causal(model)
+                if model.config().is_gemma4() && model.config().gemma4_moe().is_some()
+        )
+    }
+
+    /// Whether `auto` prefers this provider's resident Gemma 4 assistant (`DraftModel`) over a
+    /// co-resident block draft on MLX at the target's resident tier (SW-7413 AC2).
+    pub(crate) fn auto_prefers_draft_model(&self) -> bool {
+        if self.assistant_draft.is_none()
+            || self.model.block_draft_family() != core_llm::BlockDraftFamily::Gemma4
+            || self.auto_prefers_plain_gemma4_moe_mlx()
+        {
+            return false;
+        }
+        core_llm::gemma4_31b_preferred_proposer(
+            core_llm::DecodeBackend::Mlx,
+            self.model.resident_quantization(),
+        ) == SpeculativeProposer::DraftModel
+    }
+
     /// Filter an [`core_llm::AutoSpeculativePlan`] to candidates runnable on this loaded provider
-    /// and prompt shape (e.g. excluding `mtp`/`block_draft` on Gemma 4 multimodal prompts or when
-    /// the corresponding weights are absent).
+    /// and prompt shape (e.g. excluding `mtp`/`block_draft` on legacy `Gemma4Unified` multimodal
+    /// prompts or when the corresponding weights are absent).
     fn filter_auto_plan(
         &self,
         mut plan: core_llm::AutoSpeculativePlan,
-        gemma4_mm_request: bool,
+        gemma4_unified_mm_request: bool,
         flags: AutoResolveFlags,
     ) -> core_llm::AutoSpeculativePlan {
         if flags.mtp_withheld {
@@ -5464,15 +7592,19 @@ impl LlamaProvider {
             plan.fallbacks
                 .push(core_llm::PROMPT_LOOKUP_NOT_ADMITTED.to_string());
         }
-        let has_mtp =
-            !flags.mtp_withheld && matches!(&self.model, Decoder::Qwen35(m) if m.has_mtp());
-        let has_block = self.block_draft.is_some() && matches!(&self.model, Decoder::Qwen35(_));
-        let has_draft = self.draft.is_some();
+        let plain_only = self.auto_prefers_plain_gemma4_moe_mlx();
+        let has_mtp = !plain_only
+            && !flags.mtp_withheld
+            && matches!(&self.model, Decoder::Qwen35(m) if m.has_mtp());
+        let has_block = !plain_only
+            && self.block_draft.is_some()
+            && matches!(&self.model, Decoder::Qwen35(_) | Decoder::Causal(_));
+        let has_draft = !plain_only && (self.draft.is_some() || self.assistant_draft.is_some());
         plan.candidates.retain(|c| match c.proposer {
-            ProposerKind::Mtp => has_mtp && !gemma4_mm_request,
-            ProposerKind::BlockDraft => has_block && !gemma4_mm_request,
+            ProposerKind::Mtp => has_mtp && !gemma4_unified_mm_request,
+            ProposerKind::BlockDraft => has_block && !gemma4_unified_mm_request,
             ProposerKind::DraftModel => has_draft,
-            ProposerKind::PromptLookup => !flags.prompt_lookup_withheld,
+            ProposerKind::PromptLookup => !plain_only && !flags.prompt_lookup_withheld,
             ProposerKind::None => true,
         });
         if !plan
@@ -5508,36 +7640,67 @@ impl LlamaProvider {
         packed: Option<&crate::decode::observe::CompressedKvArm>,
         prefix_cache: Option<&mut crate::decode::PrefixCache>,
         flags: AutoResolveFlags,
-    ) -> CoreResult<TextLlmOutput> {
+    ) -> CoreResult<StrictTextLlmOutput> {
         let _progress = req.install_progress();
         self.validate(req)?;
         if req.cancel.is_cancelled() {
             return Err(CoreError::Canceled); // typed pre-inference cancel
         }
+        let tool_seg = self.tool_segmenter(req);
+        let tool_seg = if !flags.strict_tool_completion {
+            tool_seg
+        } else if req.tools.is_empty() {
+            None
+        } else {
+            let segmenter = tool_seg
+                .filter(|_| self.template.supports_strict_tool_completion())
+                .ok_or_else(|| {
+                    CoreError::Unsupported(
+                        "strict tool-call completion requires a tagged tool format".into(),
+                    )
+                })?;
+            Some(segmenter.require_close(self.tokenizer.has_dedicated_markers()))
+        };
+        #[cfg(test)]
+        if let Some(ids) = tests::take_scripted_tool_reply() {
+            return Ok(tests::finish_scripted_tool_reply(
+                self, tool_seg, ids, on_event,
+            ));
+        }
         let _cancel = crate::decode::cancel::watch_prefill(&req.cancel);
+        let _small_pieces = (flags.small_pieces || self.offload_policy.is_sequential())
+            .then(crate::models::qwen35::qwen4::SmallPieces::begin);
         // The fused-primitive routes the whole request builds — the vision tower and a prefill
         // run outside the engine included — are what its report names (E3).
         let fused_start = crate::primitives::fused::fused_tally();
 
-        let (images, videos): (Vec<&ImageRef>, Vec<&VideoRef>) = match &self.vision {
-            Some(_) => (collect_images(&req.messages), collect_videos(&req.messages)),
-            None => (Vec::new(), Vec::new()),
-        };
-        let multimodal = !images.is_empty() || !videos.is_empty();
+        let (images, videos): (Vec<&ImageRef>, Vec<&VideoRef>) =
+            if self.vision.is_some() || self.gemma4_vision.is_some() {
+                (collect_images(&req.messages), collect_videos(&req.messages))
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        let multimodal = self.vision.is_some() && (!images.is_empty() || !videos.is_empty());
+        let gemma4_vision_request =
+            self.gemma4_vision.is_some() && (!images.is_empty() || !videos.is_empty());
         // Gemma 4 multimodal (sc-18772): its own marker substitution and prefill, taken whenever
-        // this is a Gemma 4 checkpoint with front-ends AND the request actually carries a visual or
-        // a clip. `validate` has already rejected a modality this checkpoint does not ship.
-        let gemma4_mm_request = self.gemma4.is_some()
-            && (!collect_images(&req.messages).is_empty()
-                || !collect_audio(&req.messages).is_empty());
+        // this is a `Gemma4Unified` checkpoint with front-ends AND the request carries a visual
+        // or clip. Canonical `Architecture::Gemma4` skips placeholder substitution and uses
+        // `gemma4_vision_request` instead.
+        let gemma4_mm_request = uses_gemma4_placeholder_substitution(
+            self.gemma4.is_some(),
+            self.architecture,
+            &req.messages,
+        );
+        let any_gemma4_mm = gemma4_mm_request || gemma4_vision_request;
         // The compressed arm is wired only through the observed text decode; any other route would
         // silently run dense under a compressed label.
-        if packed.is_some() && (observer.is_none() || multimodal || gemma4_mm_request) {
+        if packed.is_some() && (observer.is_none() || multimodal || any_gemma4_mm) {
             return Err(CoreError::Unsupported(
                 "compressed campaign decode supports only observed text generation".into(),
             ));
         }
-        if prefix_cache.is_some() && (observer.is_none() || multimodal || gemma4_mm_request) {
+        if prefix_cache.is_some() && (observer.is_none() || multimodal || any_gemma4_mm) {
             return Err(CoreError::Unsupported(
                 "campaign prompt-cache decode supports only observed text generation".into(),
             ));
@@ -5551,32 +7714,44 @@ impl LlamaProvider {
             &vision_messages
         };
 
-        let (prompt, prompt_ids) = self.render_prompt(req, messages)?;
+        let (_prompt, prompt_ids, opens_thinking) =
+            self.render_prompt_with_segments(req, messages)?;
 
         // MLX uses unified memory. Admit from a fresh host availability snapshot before visual
         // preprocessing or model execution, using pure request geometry for visual expansion.
-        let (visual_tokens, vision_workspace) = match &self.vision {
-            Some(vision) if multimodal => vision.estimate_workspace(&images, &videos)?,
-            _ => (0, 0),
+        let (admitted_prompt, visual_tokens, vision_workspace) = if gemma4_vision_request {
+            let (admitted_prompt, vision_workspace) =
+                self.gemma4_vision_admission(req, &prompt_ids, &images, &videos)?;
+            (admitted_prompt, 0, vision_workspace)
+        } else {
+            let (visual_tokens, vision_workspace) = match &self.vision {
+                Some(vision) if multimodal => vision.estimate_workspace(&images, &videos)?,
+                _ => (0, 0),
+            };
+            let replaced_visual_placeholders =
+                self.vision
+                    .as_ref()
+                    .filter(|_| multimodal)
+                    .map_or(0, |vision| {
+                        prompt_ids
+                            .iter()
+                            .filter(|&&id| {
+                                id == vision.image_token_id || id == vision.video_token_id
+                            })
+                            .count()
+                    });
+            let admitted_prompt = prompt_ids
+                .len()
+                .checked_sub(replaced_visual_placeholders)
+                .and_then(|n| n.checked_add(visual_tokens))
+                .ok_or_else(|| {
+                    CoreError::InvalidRequest("expanded prompt geometry overflow".into())
+                })?;
+            (admitted_prompt, visual_tokens, vision_workspace)
         };
         let vision_workspace = vision_workspace
             .checked_add(request_media_workspace_bytes(&req.messages)?)
             .ok_or_else(|| CoreError::InvalidRequest("media workspace overflow".into()))?;
-        let replaced_visual_placeholders =
-            self.vision
-                .as_ref()
-                .filter(|_| multimodal)
-                .map_or(0, |vision| {
-                    prompt_ids
-                        .iter()
-                        .filter(|&&id| id == vision.image_token_id || id == vision.video_token_id)
-                        .count()
-                });
-        let admitted_prompt = prompt_ids
-            .len()
-            .checked_sub(replaced_visual_placeholders)
-            .and_then(|n| n.checked_add(visual_tokens))
-            .ok_or_else(|| CoreError::InvalidRequest("expanded prompt geometry overflow".into()))?;
         // The tokenized prompt plus pure visual expansion geometry is known before any native
         // preprocessing. Reject architectural overflow before consulting transient capacity so a
         // valid context error cannot be masked by the machine's current memory pressure.
@@ -5603,41 +7778,47 @@ impl LlamaProvider {
         let speculative_mode = req.speculative_or(self.speculative_default);
         let (plan, mut fallbacks, mut adaptive_plan) =
             if speculative_mode == core_llm::Speculative::Auto {
-                let raw_plan = core_llm::resolve_auto_candidates(
-                    &self.descriptor.capabilities,
-                    core_llm::AutoCandidateContext {
-                        auto_prefers_block_draft: !flags.block_draft_withheld
-                            && self.auto_prefers_block_draft(),
-                        block_draft_withheld: flags.block_draft_withheld,
-                        draft_model_withheld: flags.draft_model_withheld,
-                        draft_context: self.draft_context(),
-                        prompt_tokens: admitted_prompt,
-                        max_new_tokens: req.max_new_tokens,
-                    },
-                );
-                let filtered = self.filter_auto_plan(raw_plan, gemma4_mm_request, flags);
-                let primary = filtered.primary();
-                let plan = match primary.proposer {
-                    ProposerKind::None => core_llm::SpeculativePlan::Off,
-                    ProposerKind::Mtp => core_llm::SpeculativePlan::Run {
-                        proposer: SpeculativeProposer::Mtp,
-                        depth: primary.recommended_depth,
-                    },
-                    ProposerKind::PromptLookup => core_llm::SpeculativePlan::Run {
-                        proposer: SpeculativeProposer::PromptLookup,
-                        depth: primary.recommended_depth,
-                    },
-                    ProposerKind::DraftModel => core_llm::SpeculativePlan::Run {
-                        proposer: SpeculativeProposer::DraftModel,
-                        depth: primary.recommended_depth,
-                    },
-                    ProposerKind::BlockDraft => core_llm::SpeculativePlan::Run {
-                        proposer: SpeculativeProposer::BlockDraft,
-                        depth: primary.recommended_depth,
-                    },
-                };
-                let fb = filtered.fallbacks.clone();
-                (plan, fb, Some(filtered))
+                if self.auto_prefers_plain_gemma4_moe_mlx() {
+                    (core_llm::SpeculativePlan::Off, Vec::new(), None)
+                } else {
+                    let raw_plan = core_llm::resolve_auto_candidates(
+                        &self.descriptor.capabilities,
+                        core_llm::AutoCandidateContext {
+                            auto_prefers_block_draft: !flags.block_draft_withheld
+                                && self.auto_prefers_block_draft(),
+                            auto_prefers_draft_model: !flags.draft_model_withheld
+                                && self.auto_prefers_draft_model(),
+                            block_draft_withheld: flags.block_draft_withheld,
+                            draft_model_withheld: flags.draft_model_withheld,
+                            draft_context: self.draft_context(),
+                            prompt_tokens: admitted_prompt,
+                            max_new_tokens: req.max_new_tokens,
+                        },
+                    );
+                    let filtered = self.filter_auto_plan(raw_plan, gemma4_mm_request, flags);
+                    let primary = filtered.primary();
+                    let plan = match primary.proposer {
+                        ProposerKind::None => core_llm::SpeculativePlan::Off,
+                        ProposerKind::Mtp => core_llm::SpeculativePlan::Run {
+                            proposer: SpeculativeProposer::Mtp,
+                            depth: primary.recommended_depth,
+                        },
+                        ProposerKind::PromptLookup => core_llm::SpeculativePlan::Run {
+                            proposer: SpeculativeProposer::PromptLookup,
+                            depth: primary.recommended_depth,
+                        },
+                        ProposerKind::DraftModel => core_llm::SpeculativePlan::Run {
+                            proposer: SpeculativeProposer::DraftModel,
+                            depth: primary.recommended_depth,
+                        },
+                        ProposerKind::BlockDraft => core_llm::SpeculativePlan::Run {
+                            proposer: SpeculativeProposer::BlockDraft,
+                            depth: primary.recommended_depth,
+                        },
+                    };
+                    let fb = filtered.fallbacks.clone();
+                    (plan, fb, Some(filtered))
+                }
             } else {
                 let resolution = core_llm::resolve_speculative_with(
                     speculative_mode,
@@ -5722,7 +7903,7 @@ impl LlamaProvider {
                 admitted_prompt,
                 req.max_new_tokens,
                 1,
-                multimodal || gemma4_mm_request,
+                multimodal || any_gemma4_mm,
             )
         };
         let compressed_format = match &kv_plan {
@@ -5739,7 +7920,7 @@ impl LlamaProvider {
         // The cross-turn prefix cache (sc-24437 / SW-F356 / SW-7357) keys on pure-text token ids:
         // Gemma 4 multimodal prompts bypass it, and Qwen-VL multimodal prompts participate only up
         // to `raw_pre_vision_len` strictly before the first vision token (zero pre-vision bypasses).
-        let raw_pre_vision_len = if multimodal && !gemma4_mm_request {
+        let raw_pre_vision_len = if multimodal && !any_gemma4_mm {
             self.vision.as_ref().map_or(0, |v| {
                 let split = core_llm::pre_vision_split_point(
                     &prompt_ids,
@@ -5756,13 +7937,13 @@ impl LlamaProvider {
         } else {
             0
         };
-        let mm_prefix_candidate = multimodal && !gemma4_mm_request && raw_pre_vision_len > 0;
+        let mm_prefix_candidate = multimodal && !any_gemma4_mm && raw_pre_vision_len > 0;
         let checkpoint_policy = req.prefix_checkpoints_or(self.prefix_checkpoints_default);
         let mut checkpoint_fallbacks: Vec<String> = Vec::new();
         let (mut prefix_path, mut prefix_reason) = prefix_path_for(
             self.prefix.borrow().budget_bytes() > 0,
             multimodal && raw_pre_vision_len == 0,
-            gemma4_mm_request,
+            any_gemma4_mm,
         );
         if let Some(reason) = prefix_reason {
             checkpoint_fallbacks.push(reason.to_string());
@@ -5913,16 +8094,6 @@ impl LlamaProvider {
         // The request's native-memory estimate: the K/V term at the compressed format's bytes
         // when the plan runs compressed (sc-20682), dense otherwise — plus what its speculative
         // route holds beside it (verify overshoot, a draft model's own request, sc-24436/E7).
-        let estimate = |format| {
-            self.speculative_request_bytes(
-                admission_route,
-                format,
-                admitted_prompt,
-                req.max_new_tokens,
-                vision_workspace,
-            )
-            .ok_or_else(|| CoreError::InvalidRequest("request memory estimate overflow".into()))
-        };
         let tree_bytes = self
             .tree_request_bytes(
                 admission_route,
@@ -5931,11 +8102,18 @@ impl LlamaProvider {
                 req.max_new_tokens,
             )
             .ok_or_else(|| CoreError::InvalidRequest("request memory estimate overflow".into()))?;
-        let estimate = |format| {
-            estimate(format)?
-                .checked_add(tree_bytes)
-                .ok_or_else(|| CoreError::InvalidRequest("request memory estimate overflow".into()))
+        let estimate_with_vision = |format, vision_ws| {
+            self.speculative_request_bytes(
+                admission_route,
+                format,
+                admitted_prompt,
+                req.max_new_tokens,
+                vision_ws,
+            )
+            .and_then(|bytes| bytes.checked_add(tree_bytes))
+            .ok_or_else(|| CoreError::InvalidRequest("request memory estimate overflow".into()))
         };
+        let estimate = |format| estimate_with_vision(format, vision_workspace);
         let required = estimate(compressed_format)?;
         // What a compressed generation that turns dense part-way grows to (its transition is
         // admitted against this, sc-20682).
@@ -5976,6 +8154,27 @@ impl LlamaProvider {
             core_llm::available_host_memory_bytes(),
             core_llm::operational_memory_override()?,
         )?;
+        // An on-demand vision encoder is freed right after visual encoding whenever sequential
+        // residency is active (`SW-7429`) or a short request cannot keep it beside the decode.
+        let sequential_release = self.offload_policy.is_sequential();
+        let required_for_freeing = if self.model.qwen4().is_some() {
+            estimate_with_vision(compressed_format, 0)?.saturating_add(vision_workspace)
+        } else {
+            required
+        };
+        let without_tower = self
+            .vision
+            .as_ref()
+            .filter(|_| sequential_release || required > available)
+            .and_then(|vision| {
+                let freed = vision.required_freeing_tower(
+                    required_for_freeing,
+                    vision_workspace,
+                    visual_tokens,
+                )?;
+                (sequential_release || freed < required).then_some((vision, freed))
+            });
+        let required = without_tower.map_or(required, |(_, freed)| freed);
         // Held prefix-cache entries are reclaimable memory (sc-24437, E7): a request that would
         // not fit evicts them least-recently-used first, and the planned snapshots are admitted
         // with it (trimmed lowest-priority first if tight, never forcing request refusal).
@@ -6107,6 +8306,27 @@ impl LlamaProvider {
             required.saturating_add(snapshot_bytes),
             planned_admission.admission.available,
         ) {
+            // Before clamping speculation depth or refusing, retry with `SmallPieces` chunked
+            // prefill and tiled vision attention (`SW-7429` / `OPT-2`).
+            if matches!(error, CoreError::RequestResourceExhausted(_))
+                && !flags.small_pieces
+                && !self.offload_policy.is_sequential()
+            {
+                drop(compressed_outcome);
+                drop(_progress);
+                drop(_small_pieces);
+                return self.generate_resolving(
+                    req,
+                    on_event,
+                    observer,
+                    packed,
+                    prefix_cache,
+                    AutoResolveFlags {
+                        small_pieces: true,
+                        ..flags
+                    },
+                );
+            }
             // Under `auto`, first drop adaptive depth growth headroom back to `recommended_depth`
             // so a tight request that previously fit is never refused for adaptive ceiling sizing,
             // and on Qwen4 further down to one draft; then withdraw an un-admitted proposer and
@@ -6186,7 +8406,7 @@ impl LlamaProvider {
                     },
                 );
             }
-            if qwen4 && auto_exhausted && route.proposer_kind() == ProposerKind::PromptLookup {
+            if auto_exhausted && route.proposer_kind() == ProposerKind::PromptLookup {
                 drop(compressed_outcome);
                 drop(_progress);
                 return self.generate_resolving(
@@ -6208,7 +8428,19 @@ impl LlamaProvider {
         // admitted at the compressed price, so it is admitted again at the dense price before any
         // K/V exists (sc-20682), held prefix entries reclaimable as above.
         let admit_dense = || -> CoreResult<()> {
-            let required = estimate(None)?;
+            let dense_required = estimate(None)?;
+            let required = if let Some((vision, _)) = without_tower {
+                let for_freeing = if self.model.qwen4().is_some() {
+                    estimate_with_vision(None, 0)?.saturating_add(vision_workspace)
+                } else {
+                    dense_required
+                };
+                vision
+                    .required_freeing_tower(for_freeing, vision_workspace, visual_tokens)
+                    .unwrap_or(dense_required)
+            } else {
+                dense_required
+            };
             let available = core_llm::effective_memory_budget(
                 core_llm::available_host_memory_bytes(),
                 core_llm::operational_memory_override()?,
@@ -6225,8 +8457,8 @@ impl LlamaProvider {
 
         // Encode + splice the visuals and compute M-RoPE positions (the placeholder-expanded prompt
         // becomes the effective sequence). `None` on the text-only path.
-        let qwen_prefill_started = (multimodal && !gemma4_mm_request).then(Instant::now);
-        let mm = if multimodal && !gemma4_mm_request {
+        let qwen_prefill_started = (multimodal && !any_gemma4_mm).then(Instant::now);
+        let mm = if multimodal && !any_gemma4_mm {
             core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
             let waits = waits_for_the_encoder(
                 required.saturating_add(snapshot_bytes),
@@ -6234,17 +8466,24 @@ impl LlamaProvider {
                 planned_admission.admission.available,
             );
             let mut held = footprint::current;
-            Some(self.prepare_multimodal(
+            Some(self.prepare_multimodal_with(
                 &prompt_ids,
                 &req.messages,
                 waits.then_some(&mut held as &mut dyn FnMut() -> u64),
+                without_tower.is_some(),
             )?)
         } else {
+            if let Some((vision, _)) = without_tower {
+                vision.tower.release();
+            }
             None
         };
         let g4 = if gemma4_mm_request {
             core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
             Some(self.prepare_gemma4(&prompt_ids, &req.messages)?)
+        } else if gemma4_vision_request {
+            core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
+            Some(self.prepare_gemma4_vision(&prompt_ids, req)?)
         } else {
             None
         };
@@ -6305,12 +8544,10 @@ impl LlamaProvider {
         };
 
         // Structured-output constraint (story 7166): build a JSON mask over the cached decode table.
-        let constraint_starts_in_reasoning =
-            self.descriptor.capabilities.supports_thinking && prompt_opens_thinking(&prompt);
         let mut json_mask = req
             .constraint
             .as_ref()
-            .map(|constraint| self.json_mask(constraint, constraint_starts_in_reasoning));
+            .map(|constraint| self.json_mask_for_request(constraint, req, opens_thinking));
 
         // Request `stop` strings (story 7349): a backend-neutral matcher over the decoded text.
         // Matching is in the detokenization seam below (not the token-id loop) because a stop string
@@ -6323,29 +8560,16 @@ impl LlamaProvider {
         let halt = std::cell::Cell::new(false);
 
         // A reasoning segmenter when the model advertises a thinking mode: it splits the decoded
-        // stream into `<think>…</think>` reasoning vs answer (markers stripped). `None` otherwise, so
-        // a non-thinking provider stays on the original single-channel path.
+        // stream into reasoning vs answer (markers stripped). `None` otherwise, so a non-thinking
+        // provider stays on the original single-channel path.
         let thinking_active = self.descriptor.capabilities.supports_thinking;
-        let mut segmenter = thinking_active.then(ThinkingSegmenter::default);
-        // Some chat templates open the reasoning block *in the prompt* — e.g. Qwen3.6 ends the
-        // generation prompt with `<|im_start|>assistant\n<think>\n`, so the model generates inside
-        // the block and only emits the closing `</think>`. Prime the segmenter into the Thinking
-        // channel by feeding it that already-rendered opening marker (stripped, so it emits nothing);
-        // otherwise the reasoning would be misclassified as answer. Disabled mode renders a *closed*
-        // `<think>\n\n</think>`, so this correctly does not prime.
-        if let Some(seg) = segmenter.as_mut() {
-            if constraint_starts_in_reasoning {
-                let _ = seg.push("<think>");
-                debug_assert!(seg.in_thinking());
-            }
-        }
+        let segmenter = self.thinking_segmenter(opens_thinking);
 
         // A tool-call segmenter when the request offers tools and the model's template renders them:
         // it lifts `<tool_call>` blocks out of the answer channel (markup excluded from the streamed
         // text) and parses them into structured calls (sc-7636). `None` otherwise, so a no-tools
         // request flows straight through `tool_pieces` unchanged.
         let tools_active = self.tool_call_format.is_some() && !req.tools.is_empty();
-        let tool_seg = self.tool_segmenter(req);
 
         // Whether the stream has delivered a token yet. The segmenter, the tool segmenter and the
         // stop matcher can hold the first engine tokens back (a thinking model's opening marker
@@ -6712,40 +8936,125 @@ impl LlamaProvider {
                             )),
                         };
                     let mut cache = model.new_cache();
-                    let logits = model
-                        .decode_logits_from_embeds(&m.embeds, &mut cache, 0)
-                        .map_err(to_core)?;
-                    generate_speculative(
-                        model,
-                        &mut *route
-                            .with_width(provisioned_width)
-                            .plain_proposer(self.draft.as_ref()),
-                        SpeculativePrompt::Prefilled {
-                            cache: &mut cache,
-                            logits,
-                            hidden: None,
-                            history: &m.expanded_ids,
-                            position_delta: 0,
-                        },
-                        &config,
-                        width,
-                        &req.cancel,
-                        &mut sink,
-                        EngineOptions {
-                            constraint: json_mask
-                                .as_mut()
-                                .map(|m| m as &mut dyn RewindableConstraintMask),
-                            should_stop: should_stop_opt,
-                            delivered: Some(&delivered),
-                            prefill_clock: None,
-                            speculative_mode,
-                            tree_rows,
-                            adaptive_plan: engine_adaptive_plan.clone(),
-                            provisioned_max_depth: Some(provisioned_width),
-                            plain_reason: plain_reason.clone(),
-                            ..EngineOptions::default()
-                        },
-                    )
+                    let (vis_img, vis_vid) =
+                        self.gemma4_vision.as_ref().map_or((None, None), |v| {
+                            (Some(v.tokens.image_token_id), v.tokens.video_token_id)
+                        });
+                    let options = EngineOptions {
+                        constraint: json_mask
+                            .as_mut()
+                            .map(|m| m as &mut dyn RewindableConstraintMask),
+                        should_stop: should_stop_opt,
+                        delivered: Some(&delivered),
+                        prefill_clock: None,
+                        speculative_mode,
+                        tree_rows,
+                        adaptive_plan: engine_adaptive_plan.clone(),
+                        provisioned_max_depth: Some(provisioned_width),
+                        plain_reason: plain_reason.clone(),
+                        ..EngineOptions::default()
+                    };
+                    if let (ProposerKind::BlockDraft, Some(block)) =
+                        (route.proposer_kind(), self.block_draft.as_ref())
+                    {
+                        let target = TappedCausalLm::for_draft(model, &block.model);
+                        let (hidden, logits) = model
+                            .prefill_tapped_from_embeds_mm(
+                                &m.embeds,
+                                &m.expanded_ids,
+                                vis_img,
+                                vis_vid,
+                                &mut cache,
+                                0,
+                                &target.layers,
+                                target.keep,
+                            )
+                            .map_err(to_core)?;
+                        let mut proposer = BlockDraftProposer::new(&block.model)
+                            .with_shadow_head(block.shadow_head.as_ref());
+                        generate_speculative(
+                            &target,
+                            &mut proposer,
+                            SpeculativePrompt::Prefilled {
+                                cache: &mut cache,
+                                logits,
+                                hidden: Some(hidden),
+                                history: &m.expanded_ids,
+                                position_delta: 0,
+                            },
+                            &config,
+                            width,
+                            &req.cancel,
+                            &mut sink,
+                            options,
+                        )
+                        .map(|mut run| {
+                            run.report.draft = Some(block.report.clone());
+                            run
+                        })
+                    } else if let (ProposerKind::DraftModel, Some((assistant, _))) =
+                        (route.proposer_kind(), self.gemma4_assistant_draft())
+                    {
+                        let (hidden, logits) = model
+                            .decode_hidden_and_last_logits_from_embeds_mm(
+                                &m.embeds,
+                                &m.expanded_ids,
+                                vis_img,
+                                vis_vid,
+                                &mut cache,
+                                0,
+                            )
+                            .map_err(to_core)?;
+                        let target = Gemma4AssistantTarget::new(model).map_err(to_core)?;
+                        target.capture_shared_kv(&cache).map_err(to_core)?;
+                        let mut proposer =
+                            Gemma4AssistantProposer::new(assistant, provisioned_width);
+                        generate_speculative(
+                            &target,
+                            &mut proposer,
+                            SpeculativePrompt::Prefilled {
+                                cache: &mut cache,
+                                logits,
+                                hidden: Some(hidden),
+                                history: &m.expanded_ids,
+                                position_delta: 0,
+                            },
+                            &config,
+                            width,
+                            &req.cancel,
+                            &mut sink,
+                            options,
+                        )
+                    } else {
+                        let logits = model
+                            .decode_logits_from_embeds_mm(
+                                &m.embeds,
+                                &m.expanded_ids,
+                                vis_img,
+                                vis_vid,
+                                &mut cache,
+                                0,
+                            )
+                            .map_err(to_core)?;
+                        generate_speculative(
+                            model,
+                            &mut *route
+                                .with_width(provisioned_width)
+                                .plain_proposer(self.draft.as_ref()),
+                            SpeculativePrompt::Prefilled {
+                                cache: &mut cache,
+                                logits,
+                                hidden: None,
+                                history: &m.expanded_ids,
+                                position_delta: 0,
+                            },
+                            &config,
+                            width,
+                            &req.cancel,
+                            &mut sink,
+                            options,
+                        )
+                    }
                 }
                 // The campaign receipt producer (epic sc-20669): the observed plain decode — the
                 // measurement's own loop, on a dense or compressed (`packed`) cache, through the
@@ -6954,104 +9263,190 @@ impl LlamaProvider {
                         }
                         Decoder::Causal(model) => {
                             let model: &CausalLm = model;
-                            let restore_outcome = if prefix_route {
-                                self.prefix
-                                    .borrow_mut()
-                                    .restore_with_diagnostic::<ContiguousKvCache>(
-                                        &prompt_ids,
-                                        false,
-                                    )
-                                    .map_err(to_core)?
+                            if let (SpeculativeRoute::BlockDraft { .. }, Some(block)) =
+                                (route, self.block_draft.as_ref())
+                            {
+                                self.run_causal_block_draft(
+                                    model,
+                                    block,
+                                    &prompt_ids,
+                                    prefix_route,
+                                    &kept_boundaries,
+                                    boundary_plan.promote_reused,
+                                    keep_prefix,
+                                    &config,
+                                    width,
+                                    &req.cancel,
+                                    &mut sink,
+                                    options,
+                                    &mut prefix_hit,
+                                    &mut prefix_path,
+                                    &mut checkpoint_telemetry,
+                                )
                             } else {
-                                PrefixRestoreOutcome {
-                                    restored: None,
-                                    proposer_skipped_longer: false,
-                                    restore_time: Duration::ZERO,
-                                }
-                            };
-                            let PrefixPrefill {
-                                mut cache,
-                                logits,
-                                fed_tokens,
-                                matched_kind,
-                                proposer_skipped_longer,
-                                restore_time,
-                                capture_time,
-                                ..
-                            } = prefill_restored_with_plan(
-                                model,
-                                restore_outcome,
-                                &prompt_ids,
-                                &kept_boundaries,
-                                false,
-                                &req.cancel,
-                            )
-                            .map_err(to_core)?;
-                            checkpoint_telemetry.restore_time = restore_time;
-                            checkpoint_telemetry.capture_time = capture_time;
-                            checkpoint_telemetry.matched_kind =
-                                matched_kind.map(|k| k.label().to_string());
-                            if proposer_skipped_longer {
-                                checkpoint_telemetry
-                                    .fallbacks
-                                    .push(PREFIX_PROPOSER_INCOMPATIBLE.to_string());
-                            }
-                            // Measured, not looked up: the positions the prefill did not feed.
-                            prefix_hit = prompt_ids.len() - fed_tokens;
-                            if prefix_hit > 0 {
-                                prefix_path = "hit";
-                            }
-                            let run = generate_speculative(
-                                model,
-                                &mut *route
-                                    .with_width(provisioned_width)
-                                    .plain_proposer(self.draft.as_ref()),
-                                SpeculativePrompt::Prefilled {
-                                    cache: &mut cache,
+                                let use_assistant = route.proposer_kind()
+                                    == ProposerKind::DraftModel
+                                    && self.gemma4_assistant_draft().is_some();
+                                let restore_outcome = if prefix_route {
+                                    self.prefix
+                                        .borrow_mut()
+                                        .restore_with_diagnostic::<ContiguousKvCache>(
+                                            &prompt_ids,
+                                            false,
+                                        )
+                                        .map_err(to_core)?
+                                } else {
+                                    PrefixRestoreOutcome {
+                                        restored: None,
+                                        proposer_skipped_longer: false,
+                                        restore_time: Duration::ZERO,
+                                    }
+                                };
+                                let (
+                                    mut cache,
                                     logits,
-                                    hidden: None,
-                                    history: &prompt_ids,
-                                    position_delta: 0,
-                                },
-                                &config,
-                                width,
-                                &req.cancel,
-                                &mut sink,
-                                options,
-                            );
-                            if let (Ok(run), true) = (&run, keep_prefix) {
-                                let store_out = self
-                                    .prefix
-                                    .borrow_mut()
-                                    .store_run_with_checkpoints(
+                                    hidden,
+                                    fed_tokens,
+                                    matched_kind,
+                                    proposer_skipped_longer,
+                                    restore_time,
+                                    capture_time,
+                                ) = if use_assistant {
+                                    let target =
+                                        Gemma4AssistantTarget::new(model).map_err(to_core)?;
+                                    let prefill = prefill_restored_with_plan(
+                                        &target,
+                                        restore_outcome,
                                         &prompt_ids,
-                                        run,
-                                        cache,
                                         &kept_boundaries,
-                                        Vec::new(),
-                                        &[],
-                                        boundary_plan.promote_reused,
+                                        true,
+                                        &req.cancel,
                                     )
                                     .map_err(to_core)?;
-                                checkpoint_telemetry.record_store(store_out);
-                            } else if let (Ok(run), Some(pb)) = (&run, boundary_plan.promote_reused)
-                            {
-                                if prefix_store
-                                    && run.output.finish_reason
-                                        != crate::decode::FinishReason::Cancelled
-                                    && pb.position <= prompt_ids.len()
+                                    (
+                                        prefill.cache,
+                                        prefill.logits,
+                                        prefill.hidden,
+                                        prefill.fed_tokens,
+                                        prefill.matched_kind,
+                                        prefill.proposer_skipped_longer,
+                                        prefill.restore_time,
+                                        prefill.capture_time,
+                                    )
+                                } else {
+                                    let prefill = prefill_restored_with_plan(
+                                        model,
+                                        restore_outcome,
+                                        &prompt_ids,
+                                        &kept_boundaries,
+                                        false,
+                                        &req.cancel,
+                                    )
+                                    .map_err(to_core)?;
+                                    (
+                                        prefill.cache,
+                                        prefill.logits,
+                                        prefill.hidden,
+                                        prefill.fed_tokens,
+                                        prefill.matched_kind,
+                                        prefill.proposer_skipped_longer,
+                                        prefill.restore_time,
+                                        prefill.capture_time,
+                                    )
+                                };
+                                checkpoint_telemetry.restore_time = restore_time;
+                                checkpoint_telemetry.capture_time = capture_time;
+                                checkpoint_telemetry.matched_kind =
+                                    matched_kind.map(|k| k.label().to_string());
+                                if proposer_skipped_longer {
+                                    checkpoint_telemetry
+                                        .fallbacks
+                                        .push(PREFIX_PROPOSER_INCOMPATIBLE.to_string());
+                                }
+                                // Measured, not looked up: the positions the prefill did not feed.
+                                prefix_hit = prompt_ids.len() - fed_tokens;
+                                if prefix_hit > 0 {
+                                    prefix_path = "hit";
+                                }
+                                let run = if let (true, Some((assistant, _))) =
+                                    (use_assistant, self.gemma4_assistant_draft())
                                 {
-                                    let _ = self
+                                    let target =
+                                        Gemma4AssistantTarget::new(model).map_err(to_core)?;
+                                    target.capture_shared_kv(&cache).map_err(to_core)?;
+                                    let mut proposer =
+                                        Gemma4AssistantProposer::new(assistant, provisioned_width);
+                                    generate_speculative(
+                                        &target,
+                                        &mut proposer,
+                                        SpeculativePrompt::Prefilled {
+                                            cache: &mut cache,
+                                            logits,
+                                            hidden,
+                                            history: &prompt_ids,
+                                            position_delta: 0,
+                                        },
+                                        &config,
+                                        width,
+                                        &req.cancel,
+                                        &mut sink,
+                                        options,
+                                    )
+                                } else {
+                                    generate_speculative(
+                                        model,
+                                        &mut *route
+                                            .with_width(provisioned_width)
+                                            .plain_proposer(self.draft.as_ref()),
+                                        SpeculativePrompt::Prefilled {
+                                            cache: &mut cache,
+                                            logits,
+                                            hidden: None,
+                                            history: &prompt_ids,
+                                            position_delta: 0,
+                                        },
+                                        &config,
+                                        width,
+                                        &req.cancel,
+                                        &mut sink,
+                                        options,
+                                    )
+                                };
+                                if let (Ok(run), true) = (&run, keep_prefix) {
+                                    let store_out = self
                                         .prefix
                                         .borrow_mut()
-                                        .promote_protected_counting_evictions(
-                                            &prompt_ids[..pb.position],
-                                            pb.kind,
-                                            &mut checkpoint_telemetry.evicted_entries,
-                                        );
+                                        .store_run_with_checkpoints(
+                                            &prompt_ids,
+                                            run,
+                                            cache,
+                                            &kept_boundaries,
+                                            Vec::new(),
+                                            &[],
+                                            boundary_plan.promote_reused,
+                                        )
+                                        .map_err(to_core)?;
+                                    checkpoint_telemetry.record_store(store_out);
+                                } else if let (Ok(run), Some(pb)) =
+                                    (&run, boundary_plan.promote_reused)
+                                {
+                                    if prefix_store
+                                        && run.output.finish_reason
+                                            != crate::decode::FinishReason::Cancelled
+                                        && pb.position <= prompt_ids.len()
+                                    {
+                                        let _ = self
+                                            .prefix
+                                            .borrow_mut()
+                                            .promote_protected_counting_evictions(
+                                                &prompt_ids[..pb.position],
+                                                pb.kind,
+                                                &mut checkpoint_telemetry.evicted_entries,
+                                            );
+                                    }
                                 }
+                                run
                             }
-                            run
                         }
                         Decoder::Qwen35(model) => {
                             let model: &Qwen35Model = model;
@@ -7202,6 +9597,11 @@ impl LlamaProvider {
         let out = run.output;
         let stats = run.stats;
         let mut report = run.report;
+        if report.proposer == ProposerKind::DraftModel {
+            if let Some((_, draft_meta)) = self.gemma4_assistant_draft() {
+                report.draft = Some(draft_meta.clone());
+            }
+        }
         // The request's resolution fallbacks join the engine's measured report (E2/E3), and so
         // does what the prefix cache restored. The engine counts a caller's prefill as its one
         // prefill forward: the boundary snapshot is taken inside it (sc-24446).
@@ -7244,6 +9644,10 @@ impl LlamaProvider {
             tokenizer.decode(&gen_u32, true)?
         };
         let thinking = (!thinking_buf.is_empty()).then_some(thinking_buf);
+        let tool_completion = tool_seg
+            .as_ref()
+            .map(ToolCallSegmenter::completion)
+            .unwrap_or_default();
         let mut tool_calls = tool_seg.map(|mut ts| ts.take_calls()).unwrap_or_default();
         if matches!(self.tool_call_format, Some(ToolCallFormat::BareJson)) && tools_active {
             let parsed = bare_json_tool_calls(&text, &req.tools);
@@ -7262,7 +9666,7 @@ impl LlamaProvider {
             usage,
         });
         let timings = timing.map(|timer| timer.finish());
-        Ok(TextLlmOutput {
+        let output = TextLlmOutput {
             timings,
             text,
             thinking,
@@ -7276,6 +9680,10 @@ impl LlamaProvider {
             decode: (!observed).then_some(report),
             finish_reason: Some(finish),
             kv_cache: kv_report,
+        };
+        Ok(StrictTextLlmOutput {
+            output,
+            tool_completion,
         })
     }
 }
@@ -7451,12 +9859,15 @@ fn tree_verify_capabilities(supported: bool) -> Option<core_llm::TreeVerifyCapab
 /// `mtp_withheld` withdraws the head for an explicit `mtp` request too.
 #[derive(Clone, Copy, Debug, Default)]
 struct AutoResolveFlags {
+    strict_tool_completion: bool,
     block_draft_withheld: bool,
     draft_model_withheld: bool,
     mtp_withheld: bool,
     prompt_lookup_withheld: bool,
     /// The deepest `auto` may draft, its adaptive growth included.
     depth_limit: Option<u32>,
+    /// Run prefill and vision attention in smaller bounded pieces (`SW-7429` / `OPT-2`).
+    small_pieces: bool,
 }
 
 /// The proposer a request runs on the engine, after its resolved plan meets the request's shape
@@ -7663,12 +10074,17 @@ impl LlamaProvider {
             | SpeculativeRoute::DraftModel { width }
             | SpeculativeRoute::BlockDraft { width } => {
                 let width = u64::try_from(width).ok()?;
-                let kv_position = geometry
-                    .layers
-                    .checked_mul(geometry.kv_heads)?
-                    .checked_mul(geometry.head_dim)?
-                    .checked_mul(geometry.element_bytes)?
-                    .checked_mul(2)?;
+                let kv_position = match self.model.workspace_contract() {
+                    MlxWorkspaceContract::Gemma4(config) => {
+                        gemma4_kv_layer_stats(config, geometry.element_bytes)?.0
+                    }
+                    _ => geometry
+                        .layers
+                        .checked_mul(geometry.kv_heads)?
+                        .checked_mul(geometry.head_dim)?
+                        .checked_mul(geometry.element_bytes)?
+                        .checked_mul(2)?,
+                };
                 let rows = geometry
                     .hidden_size
                     .checked_add(geometry.vocab_size)?
@@ -7729,8 +10145,15 @@ impl LlamaProvider {
         // cache that grows over the whole run plus the provisional drafts a step writes past the
         // committed tokens — and, when the draft is the hybrid, the checkpoint ring its proposal
         // window holds (sc-24435), armed for the same `width`: no snapshot, no replay.
-        let draft = match (route, self.draft.as_ref().map(|d| &d.model)) {
-            (SpeculativeRoute::DraftModel { width }, Some(draft)) => {
+        let draft = match (
+            route,
+            self.assistant_draft.as_ref(),
+            self.draft.as_ref().map(|d| &d.model),
+        ) {
+            (SpeculativeRoute::DraftModel { width }, Some(assistant), _) => {
+                assistant.draft.request_bytes(width)?
+            }
+            (SpeculativeRoute::DraftModel { width }, None, Some(draft)) => {
                 let mut geometry = draft.memory_geometry();
                 if let Decoder::Qwen35(m) = draft {
                     geometry.recurrent_bytes = geometry
@@ -7750,7 +10173,7 @@ impl LlamaProvider {
             // A block draft's request (SW-F360 E8): the tapped target rows it reads, its
             // window-bounded context and a step's transients — the shared pricing, its
             // activations at the target's priced compute element.
-            (SpeculativeRoute::BlockDraft { width }, _) => {
+            (SpeculativeRoute::BlockDraft { width }, _, _) => {
                 let cfg = self.block_draft.as_ref()?.model.config();
                 let element = self.model.memory_geometry().element_bytes;
                 // Qwen4 joins the rows of a long prompt's pieces, which copies them.
@@ -7829,7 +10252,11 @@ impl LlamaProvider {
 
     /// The resident draft's context window (`0`: no draft, or an unbounded one).
     fn draft_context(&self) -> usize {
-        self.draft.as_ref().map_or(0, |draft| draft.context)
+        self.assistant_draft
+            .as_ref()
+            .map(|assistant| assistant.context)
+            .or_else(|| self.draft.as_ref().map(|draft| draft.context))
+            .unwrap_or(0)
     }
 
     /// A `draft_model` route whose request — `prompt_tokens` + `max_new_tokens` and a step's
@@ -7912,9 +10339,11 @@ impl LlamaProvider {
             SpeculativePlan::Run {
                 proposer: SpeculativeProposer::DraftModel,
                 depth,
-            } if self.draft.is_some() => SpeculativeRoute::DraftModel {
-                width: depth as usize,
-            },
+            } if self.draft.is_some() || self.assistant_draft.is_some() => {
+                SpeculativeRoute::DraftModel {
+                    width: depth as usize,
+                }
+            }
             SpeculativePlan::Run {
                 proposer: SpeculativeProposer::DraftModel,
                 ..
@@ -8080,6 +10509,146 @@ impl LlamaProvider {
                     );
             }
         }
+    }
+
+    /// Run a text prompt with the resident block draft (SW-7413) on a Gemma 4 `CausalLm` target:
+    /// the target tapped at the draft's 0-based layers ([`TappedCausalLm`]), prefilled through the
+    /// cross-turn prefix cache (co-caching the draft KV snapshot), the proposer warmed on the
+    /// tapped prompt rows, and the report naming the draft.
+    #[allow(clippy::too_many_arguments)]
+    fn run_causal_block_draft(
+        &self,
+        model: &CausalLm,
+        block: &ResidentBlockDraft,
+        prompt_ids: &[i32],
+        prefix_route: bool,
+        kept_boundaries: &[PlannedBoundary],
+        promote_reused: Option<PlannedBoundary>,
+        keep_prefix: bool,
+        config: &GenerationConfig,
+        width: usize,
+        cancel: &crate::decode::CancelFlag,
+        sink: &mut dyn FnMut(StreamEvent),
+        options: EngineOptions<'_, '_>,
+        prefix_hit: &mut usize,
+        prefix_path: &mut &'static str,
+        checkpoint_telemetry: &mut CheckpointTelemetry,
+    ) -> crate::error::Result<SpeculativeRun> {
+        let target = TappedCausalLm::for_draft(model, &block.model);
+        let restore_outcome = if prefix_route {
+            self.prefix
+                .borrow_mut()
+                .restore_with_diagnostic_with_draft::<ContiguousKvCache>(
+                    prompt_ids,
+                    false,
+                    Some(block.model.identity()),
+                )?
+        } else {
+            PrefixRestoreOutcome {
+                restored: None,
+                proposer_skipped_longer: false,
+                restore_time: Duration::ZERO,
+            }
+        };
+        let PrefixPrefill {
+            mut cache,
+            logits,
+            hidden,
+            fed_tokens,
+            block_draft,
+            boundaries,
+            matched_kind,
+            proposer_skipped_longer,
+            restore_time,
+            capture_time,
+            ..
+        } = prefill_restored_with_plan(
+            &target,
+            restore_outcome,
+            prompt_ids,
+            kept_boundaries,
+            true,
+            cancel,
+        )?;
+        checkpoint_telemetry.restore_time = restore_time;
+        checkpoint_telemetry.capture_time = capture_time;
+        checkpoint_telemetry.matched_kind = matched_kind.map(|k| k.label().to_string());
+        if proposer_skipped_longer {
+            checkpoint_telemetry
+                .fallbacks
+                .push(PREFIX_PROPOSER_INCOMPATIBLE.to_string());
+        }
+        *prefix_hit = prompt_ids.len() - fed_tokens;
+        if *prefix_hit > 0 {
+            *prefix_path = "hit";
+        }
+        let resumed_draft = block_draft
+            .as_ref()
+            .map(|snap| block.model.restore_context(snap))
+            .transpose()?;
+        let capture_lens: Vec<usize> = kept_boundaries.iter().map(|b| b.position).collect();
+        let mut proposer = BlockDraftProposer::new(&block.model)
+            .with_shadow_head(block.shadow_head.as_ref())
+            .resume_from(resumed_draft)
+            .capture_at_many(&capture_lens);
+        let mut run = generate_speculative(
+            &target,
+            &mut proposer,
+            SpeculativePrompt::Prefilled {
+                cache: &mut cache,
+                logits,
+                hidden,
+                history: prompt_ids,
+                position_delta: 0,
+            },
+            config,
+            width,
+            cancel,
+            sink,
+            options,
+        )?;
+        if keep_prefix {
+            let mut captured_draft = proposer.take_captured_all();
+            if let Ok(Some(cur)) = proposer.snapshot_current() {
+                if !captured_draft
+                    .iter()
+                    .any(|s| s.next_position() == cur.next_position())
+                {
+                    captured_draft.push(cur);
+                }
+            }
+            let active = self.prefix.borrow().active_adapter().map(str::to_owned);
+            let store_out = self
+                .prefix
+                .borrow_mut()
+                .store_run_with_checkpoints_for_adapter_with_draft(
+                    active.as_deref(),
+                    prompt_ids,
+                    &run,
+                    cache,
+                    kept_boundaries,
+                    boundaries,
+                    &[],
+                    &captured_draft,
+                    promote_reused,
+                )?;
+            checkpoint_telemetry.record_store(store_out);
+        } else if let Some(pb) = promote_reused {
+            if run.output.finish_reason != crate::decode::FinishReason::Cancelled
+                && pb.position <= prompt_ids.len()
+            {
+                let _ = self
+                    .prefix
+                    .borrow_mut()
+                    .promote_protected_counting_evictions(
+                        &prompt_ids[..pb.position],
+                        pb.kind,
+                        &mut checkpoint_telemetry.evicted_entries,
+                    );
+            }
+        }
+        run.report.draft = Some(block.report.clone());
+        Ok(run)
     }
 
     /// Run a text prompt with the resident block draft (SW-F360) on the Qwen35 target: the
@@ -8416,8 +10985,20 @@ pub fn provider_descriptor() -> TextLlmDescriptor {
                 supports_hybrid_boundaries: true,
             }),
             supports_lora_adapter: true,
+            image_soft_token_budgets: Vec::new(),
         },
     }
+}
+
+/// Populate or clear `image_soft_token_budgets` to agree with `d.capabilities.supports_vision`.
+fn sync_gemma4_vision_budgets(d: &mut TextLlmDescriptor, cfg: &ModelConfig) {
+    d.capabilities.image_soft_token_budgets = if d.capabilities.supports_vision {
+        cfg.gemma4_vision()
+            .map(|v| v.supported_budgets())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 }
 
 /// A descriptor reflecting a *loaded* model: family from the dispatched architecture and the context
@@ -8427,6 +11008,7 @@ fn descriptor_for(cfg: &ModelConfig) -> TextLlmDescriptor {
     d.family = cfg.architecture.family().to_string();
     d.capabilities.supports_lora_adapter = false;
     d.capabilities.max_context_tokens = cfg.max_position_embeddings.max(0) as usize;
+    sync_gemma4_vision_budgets(&mut d, cfg);
     d.capabilities.speculative = vec![prompt_lookup_capabilities(speculative_max_depth(
         causal_attention_geometries(cfg),
     ))];
@@ -8444,7 +11026,8 @@ fn descriptor_for_qwen35(cfg: &Qwen35Config) -> TextLlmDescriptor {
         Architecture::Qwen35.family()
     }
     .to_string();
-    d.capabilities.supports_lora_adapter = cfg.sensenova_loop.is_none() && cfg.moe.is_none();
+    d.capabilities.supports_lora_adapter =
+        cfg.sensenova_loop.is_none() && (cfg.moe.is_none() || cfg.qwen4.is_some());
     d.capabilities.max_context_tokens = cfg.max_position_embeddings.max(0) as usize;
     // Both proposers at the full-attention layers' backend-true depth (sc-24438); a configured
     // head — dense or sparse-MoE predictor layer — on both the legacy and the per-proposer field.
@@ -8549,11 +11132,9 @@ pub fn eos_token_ids(dir: &Path) -> Vec<i32> {
 /// Whether a rendered prompt ends with an **unclosed** `<think>` block — i.e. the chat template
 /// opened reasoning in the prompt (Qwen3.6's thinking/auto generation prompt) so the model generates
 /// inside it. True iff the last `<think>` occurs after the last `</think>` (or there is no close).
+#[cfg(test)]
 fn prompt_opens_thinking(prompt: &str) -> bool {
-    match prompt.rfind("<think>") {
-        None => false,
-        Some(open) => prompt.rfind("</think>").is_none_or(|close| open > close),
-    }
+    core_llm::prompt_opens_thinking_str(prompt, "<think>", "</think>")
 }
 
 /// Read and parse a JSON file from a snapshot dir, or `None` if missing/invalid.
@@ -8586,11 +11167,12 @@ fn parse_token_ids(v: Option<&serde_json::Value>) -> Option<Vec<i32>> {
 enum MlxWorkspaceContract<'a> {
     Eager,
     Chunked,
+    Gemma4(&'a ModelConfig),
     Qwen35 {
         config: &'a Qwen35Config,
         prism: bool,
     },
-    Qwen4(&'a Qwen35Config),
+    Qwen4(&'a Qwen35Config, u64),
 }
 
 /// MLX permits ten completed command buffers to remain in flight and can be building the next
@@ -8683,7 +11265,7 @@ fn estimate_qwen4_decoder_bytes(
     mtp_width: u32,
     config: &Qwen35Config,
 ) -> Option<u64> {
-    use crate::models::qwen35::qwen4::{PREFILL_TOKENS, SPARSE_EVAL_QUERIES, SPARSE_TILE};
+    use crate::models::qwen35::qwen4::{prefill_tokens, SPARSE_EVAL_QUERIES, SPARSE_TILE};
     const F32: u64 = 4;
     let nonnegative = |value: i32| u64::try_from(value).ok();
     let (qwen4, moe) = (config.qwen4.as_ref()?, config.moe.as_ref()?);
@@ -8693,7 +11275,7 @@ fn estimate_qwen4_decoder_bytes(
     let hidden = geometry.hidden_size;
     let prompt = u64::try_from(prompt_tokens).ok()?;
     let total = prompt.checked_add(u64::from(max_new_tokens))?;
-    let piece = prompt.min(nonnegative(PREFILL_TOKENS)?);
+    let piece = prompt.min(nonnegative(prefill_tokens())?);
 
     // The prompt's input rows, as embedded and with the images in place, and its rotary tables.
     let rotary = nonnegative(config.rotary_dim())?;
@@ -8821,7 +11403,9 @@ fn estimate_qwen35_workspace_extra_bytes(
     config: &Qwen35Config,
     prism: bool,
 ) -> Option<u64> {
-    let prompt = u64::try_from(prompt_tokens).ok()?;
+    let raw_prompt = u64::try_from(prompt_tokens).ok()?;
+    let prompt = crate::models::qwen35::qwen4::small_prefill_tokens()
+        .map_or(raw_prompt, |chunk| raw_prompt.min(chunk as u64));
     let nonnegative = |value: i32| u64::try_from(value).ok();
     let hidden = nonnegative(config.hidden_size)?;
     let intermediate = nonnegative(config.intermediate_size)?;
@@ -8945,13 +11529,28 @@ fn estimate_routed_request_bytes(
     vision_workspace_bytes: u64,
     mtp_width: u32,
 ) -> Option<u64> {
+    let prompt = u64::try_from(prompt_tokens).ok()?;
     let attention = prefill_attention_tile_bytes(
-        u64::try_from(prompt_tokens).ok()?,
+        prompt,
         geometry.query_heads,
         geometry.kv_heads,
         geometry.head_dim,
         geometry.score_element_bytes,
     )?;
+    if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_tokens() {
+        let total = prompt.checked_add(u64::from(max_new_tokens))?;
+        let kv = geometry.kv_shape().dense_bytes(total)?;
+        let active_rows = prompt_tokens.min(usize::try_from(chunk).ok()?);
+        return core_llm::estimate_tiled_request_bytes_with_kv_bytes(
+            active_rows,
+            geometry,
+            vision_workspace_bytes,
+            mtp_width,
+            attention,
+            1,
+            kv,
+        );
+    }
     core_llm::estimate_tiled_request_bytes_with_recurrent_copies(
         prompt_tokens,
         max_new_tokens,
@@ -8981,15 +11580,19 @@ fn estimate_mlx_compressed_request_bytes(
 ) -> Option<u64> {
     match contract {
         MlxWorkspaceContract::Chunked => {
+            let prompt = u64::try_from(prompt_tokens).ok()?;
+            let active_rows = crate::models::qwen35::qwen4::small_prefill_tokens()
+                .and_then(|chunk| usize::try_from(chunk).ok())
+                .map_or(prompt_tokens, |chunk| prompt_tokens.min(chunk));
             let attention = prefill_attention_tile_bytes(
-                u64::try_from(prompt_tokens).ok()?,
+                prompt,
                 geometry.query_heads,
                 geometry.kv_heads,
                 geometry.head_dim,
                 geometry.score_element_bytes,
             )?;
             core_llm::estimate_tiled_request_bytes_with_kv_bytes(
-                prompt_tokens,
+                active_rows,
                 geometry,
                 vision_workspace_bytes,
                 mtp_width,
@@ -8998,12 +11601,10 @@ fn estimate_mlx_compressed_request_bytes(
                 compressed_kv_bytes,
             )?
             .checked_add(mlx_runtime_request_bytes(
-                prompt_tokens,
-                u64::try_from(prompt_tokens)
-                    .ok()?
-                    .checked_add(u64::from(max_new_tokens))?,
+                active_rows,
+                prompt.checked_add(u64::from(max_new_tokens))?,
                 u64::from(mtp_width),
-                u64::try_from(prompt_tokens)
+                u64::try_from(active_rows)
                     .ok()?
                     .min(SDPA_MAX_FUSED_QLEN as u64),
                 geometry,
@@ -9012,8 +11613,9 @@ fn estimate_mlx_compressed_request_bytes(
             )?)
         }
         MlxWorkspaceContract::Eager
+        | MlxWorkspaceContract::Gemma4(..)
         | MlxWorkspaceContract::Qwen35 { .. }
-        | MlxWorkspaceContract::Qwen4(_) => estimate_mlx_request_bytes(
+        | MlxWorkspaceContract::Qwen4(..) => estimate_mlx_request_bytes(
             prompt_tokens,
             max_new_tokens,
             geometry,
@@ -9022,6 +11624,106 @@ fn estimate_mlx_compressed_request_bytes(
             contract,
         ),
     }
+}
+
+/// Exact per-position K/V cache statistics for a Gemma 4 [`ModelConfig`] at `element_bytes`,
+/// summing only non-KV-shared layers (`sliding_attention` + `full_attention`):
+/// `(kv_bytes_per_position, widest_layer_bytes_per_position, kv_layer_count)`.
+fn gemma4_kv_layer_stats(config: &ModelConfig, element_bytes: u64) -> Option<(u64, u64, u64)> {
+    let mut kv_per_pos = 0u64;
+    let mut widest_layer_per_pos = 0u64;
+    let mut kv_layers = 0u64;
+    for i in 0..config.num_layers {
+        if config.gemma4.as_deref().is_some_and(|g| g.is_kv_shared(i)) {
+            continue;
+        }
+        let la = config.layer_attention(i);
+        let layer_bytes = checked_product([
+            u64::try_from(la.num_kv_heads.max(0)).ok()?,
+            u64::try_from(la.head_dim.max(0)).ok()?,
+            element_bytes,
+            2,
+        ])?;
+        kv_per_pos = kv_per_pos.checked_add(layer_bytes)?;
+        widest_layer_per_pos = widest_layer_per_pos.max(layer_bytes);
+        kv_layers = kv_layers.checked_add(1)?;
+    }
+    Some((kv_per_pos, widest_layer_per_pos, kv_layers))
+}
+
+/// Peak single-tile attention transient across all Gemma 4 layer geometries (sliding + full).
+fn gemma4_attention_tile_bytes(
+    config: &ModelConfig,
+    prompt: u64,
+    query_heads: u64,
+    score_element_bytes: u64,
+) -> Option<u64> {
+    let mut peak = 0u64;
+    for i in 0..config.num_layers {
+        let la = config.layer_attention(i);
+        let tile = prefill_attention_tile_bytes(
+            prompt,
+            query_heads,
+            u64::try_from(la.num_kv_heads.max(0)).ok()?,
+            u64::try_from(la.head_dim.max(0)).ok()?,
+            score_element_bytes,
+        )?;
+        peak = peak.max(tile);
+    }
+    Some(peak)
+}
+
+/// Decoder workspace bytes for a Gemma 4 [`CausalLm`] on MLX:
+/// - Exact per-layer K/V bytes over non-KV-shared layers (sliding + full).
+/// - Routed/tiled SDPA attention transient (never quadratic eager `prompt^2 * heads * 12`).
+/// - Single-row `take_last` logits + one layer's live MLP/hidden activations.
+/// - One `[1, 1, prompt, prompt]` sliding-vision mask (host `f32` + device `dtype`) plus retained
+///   spliced embeddings when multimodal (`vision_workspace_bytes > 0`); ViT encoder workspace is
+///   freed before decoder prefill begins, so peak is `answering.max(vision_workspace_bytes)`.
+fn estimate_gemma4_decoder_bytes(
+    prompt_tokens: usize,
+    max_new_tokens: u32,
+    geometry: LlmMemoryGeometry,
+    vision_workspace_bytes: u64,
+    mtp_width: u32,
+    config: &ModelConfig,
+) -> Option<u64> {
+    let prompt = u64::try_from(prompt_tokens).ok()?;
+    let total = prompt.checked_add(u64::from(max_new_tokens))?;
+    let (kv_per_pos, _, _) = gemma4_kv_layer_stats(config, geometry.element_bytes)?;
+    let kv_bytes = kv_per_pos.checked_mul(total)?;
+    let attention = gemma4_attention_tile_bytes(
+        config,
+        prompt,
+        geometry.query_heads,
+        geometry.score_element_bytes,
+    )?;
+    let (sliding_mask, retained_embeds) = if vision_workspace_bytes > 0 {
+        let mask =
+            if config.gemma4.as_deref().is_some_and(|g| {
+                g.bidirectional == Some(crate::config::BidirectionalAttention::Vision)
+            }) {
+                prompt
+                    .checked_mul(prompt)?
+                    .checked_mul(4u64.checked_add(geometry.element_bytes)?)?
+            } else {
+                0
+            };
+        let embeds = checked_product([prompt, geometry.hidden_size, geometry.element_bytes])?;
+        (mask, embeds)
+    } else {
+        (0, 0)
+    };
+    let answering = core_llm::estimate_tiled_request_bytes_with_kv_bytes(
+        prompt_tokens,
+        geometry,
+        sliding_mask.checked_add(retained_embeds)?,
+        mtp_width,
+        attention,
+        1,
+        kv_bytes,
+    )?;
+    Some(answering.max(vision_workspace_bytes))
 }
 
 /// Select the estimate matching the complete decoder execution graph. Generic fused attention uses
@@ -9048,7 +11750,7 @@ fn estimate_mlx_request_bytes(
     let runtime = match contract {
         // The hybrid's contract already prices MLX's evaluation window and allocator rounding from
         // its own frozen probes, and Qwen4's from its own geometry; only the driver's wake is added.
-        MlxWorkspaceContract::Qwen35 { .. } | MlxWorkspaceContract::Qwen4(_) => {
+        MlxWorkspaceContract::Qwen35 { .. } | MlxWorkspaceContract::Qwen4(..) => {
             MLX_REQUEST_WAKE_BYTES
         }
         MlxWorkspaceContract::Eager => mlx_runtime_request_bytes(
@@ -9059,32 +11761,65 @@ fn estimate_mlx_request_bytes(
             geometry,
             true,
         )?,
-        MlxWorkspaceContract::Chunked => mlx_runtime_request_bytes(
-            prompt_tokens,
-            total,
-            u64::from(mtp_width),
-            prompt.min(SDPA_MAX_FUSED_QLEN as u64),
-            geometry,
-            true,
-        )?,
+        MlxWorkspaceContract::Chunked => {
+            let active_prompt = crate::models::qwen35::qwen4::small_prefill_tokens()
+                .map_or(prompt, |chunk| prompt.min(chunk as u64));
+            mlx_runtime_request_bytes(
+                prompt_tokens,
+                total,
+                u64::from(mtp_width),
+                active_prompt.min(SDPA_MAX_FUSED_QLEN as u64),
+                geometry,
+                true,
+            )?
+        }
+        MlxWorkspaceContract::Gemma4(config) => {
+            let active_prompt = crate::models::qwen35::qwen4::small_prefill_tokens()
+                .map_or(prompt, |chunk| prompt.min(chunk as u64));
+            let (kv_per_pos, _, _) = gemma4_kv_layer_stats(config, geometry.element_bytes)?;
+            mlx_runtime_request_bytes_with_kv_position(
+                prompt_tokens,
+                total,
+                u64::from(mtp_width),
+                active_prompt.min(SDPA_MAX_FUSED_QLEN as u64),
+                geometry,
+                kv_per_pos,
+                true,
+            )?
+        }
     };
     // Block growth (sc-20682 review): at each block growth the MLX dense cache holds every layer's
     // pre-growth buffer beside its successor until the evaluator releases it (a dense decode across
     // growth blocks peaked 1.30x the shared estimate). The generic runtime term already prices the
     // block padding itself, so it adds only those retired buffers; the hybrid's frozen probes price
     // neither, so it is charged the whole growth (padding and retired buffers).
-    let shape = geometry.kv_shape();
-    let final_kv = crate::kv_policy::dense_final_kv_bytes(shape, total)?;
-    let priced_kv = match contract {
-        MlxWorkspaceContract::Qwen35 { .. } | MlxWorkspaceContract::Qwen4(_) => {
-            shape.dense_bytes(total)?
-        }
-        MlxWorkspaceContract::Eager | MlxWorkspaceContract::Chunked => {
+    let growth_extra = match contract {
+        MlxWorkspaceContract::Gemma4(config) => {
+            let (_, widest_layer_per_pos, kv_layers) =
+                gemma4_kv_layer_stats(config, geometry.element_bytes)?;
             let block = u64::try_from(crate::primitives::kv_cache::KV_BLOCK_TOKENS).ok()?;
-            shape.dense_bytes(round_up(total, block)?.max(block))?
+            let capacity = round_up(total, block)?.max(block);
+            widest_layer_per_pos
+                .checked_mul(capacity)?
+                .checked_mul(kv_layers.min(MLX_EVAL_BUFFER_WINDOW))?
+        }
+        _ => {
+            let shape = geometry.kv_shape();
+            let final_kv = crate::kv_policy::dense_final_kv_bytes(shape, total)?;
+            let priced_kv = match contract {
+                MlxWorkspaceContract::Qwen35 { .. } | MlxWorkspaceContract::Qwen4(..) => {
+                    shape.dense_bytes(total)?
+                }
+                MlxWorkspaceContract::Eager | MlxWorkspaceContract::Chunked => {
+                    let block = u64::try_from(crate::primitives::kv_cache::KV_BLOCK_TOKENS).ok()?;
+                    shape.dense_bytes(round_up(total, block)?.max(block))?
+                }
+                MlxWorkspaceContract::Gemma4(..) => unreachable!("handled above"),
+            };
+            final_kv.checked_sub(priced_kv)?
         }
     };
-    checked_sum([decoder, runtime, final_kv.checked_sub(priced_kv)?])
+    checked_sum([decoder, runtime, growth_extra])
 }
 
 /// The `phys_footprint` a request re-acquires from the Metal driver after the process has idled
@@ -9131,7 +11866,6 @@ fn mlx_runtime_request_bytes(
     geometry: LlmMemoryGeometry,
     dense_block_padding: bool,
 ) -> Option<u64> {
-    let prompt = u64::try_from(prompt_tokens).ok()?;
     let kv_position = checked_product([
         geometry.layers,
         geometry.kv_heads,
@@ -9139,6 +11873,29 @@ fn mlx_runtime_request_bytes(
         geometry.element_bytes,
         2,
     ])?;
+    mlx_runtime_request_bytes_with_kv_position(
+        prompt_tokens,
+        committed,
+        verify_width,
+        attention_rows,
+        geometry,
+        kv_position,
+        dense_block_padding,
+    )
+}
+
+fn mlx_runtime_request_bytes_with_kv_position(
+    prompt_tokens: usize,
+    committed: u64,
+    verify_width: u64,
+    attention_rows: u64,
+    geometry: LlmMemoryGeometry,
+    kv_position: u64,
+    dense_block_padding: bool,
+) -> Option<u64> {
+    let raw_prompt = u64::try_from(prompt_tokens).ok()?;
+    let prompt = crate::models::qwen35::qwen4::small_prefill_tokens()
+        .map_or(raw_prompt, |chunk| raw_prompt.min(chunk as u64));
     // Every allocated position past the committed ones: the verify width the step writes beyond
     // them and — on a dense block-allocated cache — the rest of their last block.
     let block_padding = if dense_block_padding {
@@ -9211,6 +11968,14 @@ fn estimate_mlx_decoder_bytes(
             vision_workspace_bytes,
             mtp_width,
         ),
+        MlxWorkspaceContract::Gemma4(config) => estimate_gemma4_decoder_bytes(
+            prompt_tokens,
+            max_new_tokens,
+            geometry,
+            vision_workspace_bytes,
+            mtp_width,
+            config,
+        ),
         MlxWorkspaceContract::Qwen35 { config, prism } => {
             let base = estimate_routed_request_bytes(
                 prompt_tokens,
@@ -9225,13 +11990,20 @@ fn estimate_mlx_decoder_bytes(
                 prism,
             )?)
         }
-        MlxWorkspaceContract::Qwen4(config) => estimate_qwen4_decoder_bytes(
+        MlxWorkspaceContract::Qwen4(config, per_token) => estimate_qwen4_decoder_bytes(
             prompt_tokens,
             max_new_tokens,
             geometry,
             vision_workspace_bytes,
             mtp_width,
             config,
+        )?
+        .checked_add(
+            per_token.checked_mul(
+                (prompt_tokens as u64)
+                    .min(crate::models::qwen35::qwen4::PREFILL_TOKENS as u64)
+                    .max(u64::from(mtp_width) + 1),
+            )?,
         ),
     }
 }
@@ -9390,22 +12162,33 @@ pub fn weightless_vision(spec: &LoadSpec) -> bool {
 }
 
 /// Pure per-snapshot vision decision over a parsed `config.json` (split out for unit testing). True
-/// iff this provider both *claims* the snapshot ([`can_load_value`]) AND the snapshot is a Qwen-VL
-/// wrapper that loads its vision tower: a `vision_config` is present and the architecture dispatches
-/// to a Qwen-VL decoder (`qwen3_vl` or the Qwen3.6 `qwen3_5` hybrid) — exactly the post-load
-/// condition that flips `supports_vision` on in [`LlamaProvider::load`]. A plain text checkpoint (no
-/// `vision_config`) or a ceded LLaVA snapshot returns false.
+/// iff this provider both *claims* the snapshot ([`can_load_value`]) AND the snapshot has a
+/// supported vision front-end (`qwen3_vl`, `qwen3_5`, or canonical `gemma4` with `vision_config`
+/// and vision token ids) — exactly the post-load condition that flips `supports_vision` on in
+/// [`LlamaProvider::load`]. Plain text checkpoints, ceded LLaVA snapshots, and unvalidated
+/// `gemma4_unified` checkpoints return `false`.
 fn weightless_vision_value(v: &serde_json::Value) -> bool {
-    if !can_load_value(v) || v.get("vision_config").is_none() {
+    if !can_load_value(v)
+        || !v
+            .get("vision_config")
+            .is_some_and(serde_json::Value::is_object)
+    {
         return false;
     }
-    matches!(
-        Architecture::from_config(v),
-        Ok(Architecture::Qwen3Vl) | Ok(Architecture::Qwen35)
-    )
-    // Gemma 4 is deliberately absent: its vision path is loaded but unvalidated and therefore
-    // unadvertised (see `gemma4_vision_is_validated`). The probe must agree with the loaded
-    // descriptor, or a model-first vision-required load would resolve here and then be rejected.
+    match Architecture::from_config(v) {
+        Ok(Architecture::Qwen3Vl) | Ok(Architecture::Qwen35) => true,
+        Ok(Architecture::Gemma4) => core_llm::Gemma4Descriptor::from_json(v)
+            .ok()
+            .flatten()
+            .is_some_and(|d| {
+                d.vision.is_some()
+                    && d.tokens.boi_token_id.is_some()
+                    && d.tokens.image_token_id.is_some()
+                    && d.tokens.eoi_token_id.is_some()
+            }),
+        // `Gemma4Unified` stays `false`: its encoder-free vision path is unvalidated (`sc-18772`).
+        _ => false,
+    }
 }
 
 /// **Weightless** per-snapshot audio probe (sc-18772): does `mlx-llama` serve the snapshot at
@@ -9437,23 +12220,30 @@ fn weightless_audio_value(v: &serde_json::Value) -> bool {
     gemma4_multimodal(v, "audio_config", "audio_token_id")
 }
 
-/// Whether this provider claims `v` AND it is a Gemma 4 checkpoint declaring the named front-end
-/// block (`vision_config` / `audio_config`) plus the token id that front-end splices at.
+/// Whether this provider claims `v` AND it is a `Gemma4Unified` checkpoint declaring the named
+/// front-end object (`audio_config` / `vision_config`) plus the token id that front-end splices at.
+/// Canonical `Architecture::Gemma4` never loads audio in `LlamaProvider::load_admitted`.
 ///
-/// The token-id check is not redundant with the block: a config carrying a `vision_config` but no
-/// `image_token_id` cannot be conditioned on an image at all (there is no row to splice into), so
-/// advertising vision for it would be exactly the advertised-but-absent case. The load path refuses
-/// such a config for the same reason, which keeps probe and loader agreeing.
+/// The token-id check is not redundant with the block: a config carrying a front-end object without
+/// its token id cannot condition on that modality at all (there is no row to splice into), so probe
+/// and loader refuse it identically.
 fn gemma4_multimodal(v: &serde_json::Value, block: &str, token_key: &str) -> bool {
-    if !can_load_value(v) || v.get(block).is_none() {
+    if !can_load_value(v) || !v.get(block).is_some_and(serde_json::Value::is_object) {
         return false;
     }
-    if !matches!(Architecture::from_config(v), Ok(a) if a.is_gemma4()) {
+    if !matches!(
+        Architecture::from_config(v),
+        Ok(Architecture::Gemma4Unified)
+    ) {
         return false;
     }
     v.get(token_key).and_then(|x| x.as_i64()).is_some()
 }
 
+#[cfg(test)]
+pub(crate) mod opt1_sequential_layers_tests;
+#[cfg(test)]
+pub(crate) mod opt2_staged_vlm_tests;
 #[cfg(test)]
 pub(crate) mod qwen4_tests;
 #[cfg(test)]

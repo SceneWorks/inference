@@ -25,6 +25,7 @@ use mlx_gen::exec_policy::materialize;
 use mlx_rs::ops::{add, concatenate_axis, divide, multiply, split_sections, subtract};
 use mlx_rs::{random, Array, Dtype};
 
+use mlx_gen::attention::AttentionPlan;
 use mlx_gen::driver::{
     run_mlx_driver_slices, DriverEvaluationKind, DriverRefusalReasons, DriverRunState,
     DriverStepInfo, DriverSupport, FamilyDriver, SliceInput, SliceSpec, StepHooks,
@@ -34,6 +35,7 @@ use mlx_gen::gen_core::sampling::init_time_step;
 use mlx_gen::image::{resize_lanczos_u8, resize_nearest_u8};
 use mlx_gen::media::Image;
 use mlx_gen::runtime::AdapterSpec;
+use mlx_gen::tiling::TilingConfig;
 use mlx_gen::tokenizer::TextTokenizer;
 use mlx_gen::{flow_capture_plan, CancelFlag, Error, LatentDecoder, PreviewSink, Progress, Result};
 use mlx_gen_flux2::{patchify_latents, Flux2Vae};
@@ -41,7 +43,8 @@ use mlx_gen_flux2::{patchify_latents, Flux2Vae};
 use crate::adapters::apply_ideogram_adapters;
 use crate::config::{Ideogram4DitConfig, MAX_TEXT_TOKENS};
 use crate::loader::{
-    load_text_encoder, load_tokenizer, load_transformer, load_unconditional_transformer, load_vae,
+    load_text_encoder, load_tokenizer, load_transformer_with, load_unconditional_transformer_with,
+    load_vae,
 };
 use crate::scheduler::{make_step_intervals, preset_mu_std, LogitNormalSchedule};
 use crate::text_encoder::Ideogram4TextEncoder;
@@ -174,6 +177,9 @@ impl<F: IdeogramVelocityForward> FamilyDriver<Array> for IdeogramEulerDriver<F> 
     ) -> gen_core::Result<gen_core::BoundaryState<Array>> {
         self.support.validate_slice(&input, state)?;
         state.enter_slice(&input)?;
+        if input.span.start == 0 {
+            mlx_gen::step_cache::reset_cache();
+        }
         let total_run = self.total_steps();
         if input.span.end > total_run {
             return Err(gen_core::Error::Unsupported(format!(
@@ -192,6 +198,7 @@ impl<F: IdeogramVelocityForward> FamilyDriver<Array> for IdeogramEulerDriver<F> 
             if input.cancel.is_cancelled() {
                 return Err(gen_core::Error::Canceled);
             }
+            mlx_gen::step_cache::begin_step(outer_step, input.total_steps);
             // Ideogram walks `i = num_run - 1` down to `run_from` (inverted clean-fraction).
             let i = self.num_run - 1 - outer_step;
             let t_val = self.schedule.eval(self.step_intervals[i + 1]);
@@ -252,6 +259,24 @@ impl<F: IdeogramVelocityForward> FamilyDriver<Array> for IdeogramEulerDriver<F> 
     }
 }
 
+/// Per-request bounded-memory execution options for Ideogram 4 denoise and decode (OPT-10).
+#[derive(Clone, Copy)]
+pub struct IdeogramRunOptions<'a> {
+    pub attention_plan: AttentionPlan<'a>,
+    pub decode_tiling: Option<&'a TilingConfig>,
+    pub block_window: Option<usize>,
+}
+
+impl Default for IdeogramRunOptions<'_> {
+    fn default() -> Self {
+        Self {
+            attention_plan: AttentionPlan::UNBOUNDED,
+            decode_tiling: None,
+            block_window: None,
+        }
+    }
+}
+
 struct ProductionIdeogramForward<'a> {
     cond: &'a Ideogram4Transformer,
     cond_prep: &'a crate::transformer::model::PreparedConditioning,
@@ -261,15 +286,22 @@ struct ProductionIdeogramForward<'a> {
     )>,
     text_z_padding: &'a Array,
     num_text: i32,
+    attention_plan: AttentionPlan<'a>,
+    block_window: Option<(usize, &'a CancelFlag)>,
 }
 
 impl IdeogramVelocityForward for ProductionIdeogramForward<'_> {
     fn predict_cond(&self, z: &Array, t_val: f32, _schedule_step: usize) -> Result<Array> {
         let t = Array::from_slice(&[t_val], &[1]);
         let pos_z = concatenate_axis(&[self.text_z_padding, z], 1)?;
-        let pos_out = self
-            .cond
-            .forward_prepared(&pos_z, &t, self.cond_prep, None)?;
+        let pos_out = self.cond.forward_prepared_with_options(
+            &pos_z,
+            &t,
+            self.cond_prep,
+            None,
+            self.attention_plan,
+            self.block_window,
+        )?;
         // Image-token velocities = the `[num_text..seq)` suffix — a zero-copy strided split at the
         // fixed text/image boundary, vs. an arange `take_axis` gather rebuilt every step (F-152).
         Ok(split_sections(&pos_out, &[self.num_text], 1)?.swap_remove(1))
@@ -284,7 +316,14 @@ impl IdeogramVelocityForward for ProductionIdeogramForward<'_> {
         match self.neg {
             Some((uncond, neg_prep)) => {
                 let t = Array::from_slice(&[t_val], &[1]);
-                Ok(Some(uncond.forward_prepared(z, &t, neg_prep, None)?))
+                Ok(Some(uncond.forward_prepared_with_options(
+                    z,
+                    &t,
+                    neg_prep,
+                    None,
+                    self.attention_plan,
+                    self.block_window,
+                )?))
             }
             None => Ok(None),
         }
@@ -477,9 +516,15 @@ impl Ideogram4Heavy {
     /// Load the heavy render phase (2 DiTs + VAE) from a converted snapshot dir — the quality
     /// (asymmetric-CFG) mode.
     pub fn load(root: &Path) -> Result<Self> {
+        Self::load_with(root, false)
+    }
+
+    /// Load the quality heavy render phase, optionally deferring both DiT layer stacks to
+    /// window-by-window streaming through [`mlx_gen::block_stack::MlxBlockStack`] (OPT-10).
+    pub(crate) fn load_with(root: &Path, streamed: bool) -> Result<Self> {
         Ok(Self {
-            cond: load_transformer(root)?,
-            uncond: Some(load_unconditional_transformer(root)?),
+            cond: load_transformer_with(root, streamed)?,
+            uncond: Some(load_unconditional_transformer_with(root, streamed)?),
             vae: load_vae(root)?,
             dit: Ideogram4DitConfig::v4(),
         })
@@ -490,8 +535,14 @@ impl Ideogram4Heavy {
     /// [`apply_adapters`](Self::apply_adapters) and runs the CFG-free path (single forward per step,
     /// guidance off). Skips loading the ~half-of-weights uncond DiT.
     pub fn load_turbo(root: &Path) -> Result<Self> {
+        Self::load_turbo_with(root, false)
+    }
+
+    /// Load the turbo heavy render phase, optionally deferring the conditional DiT layer stack to
+    /// window-by-window streaming (OPT-10).
+    pub(crate) fn load_turbo_with(root: &Path, streamed: bool) -> Result<Self> {
         Ok(Self {
-            cond: load_transformer(root)?,
+            cond: load_transformer_with(root, streamed)?,
             uncond: None,
             vae: load_vae(root)?,
             dit: Ideogram4DitConfig::v4(),
@@ -509,7 +560,9 @@ impl Ideogram4Heavy {
     /// quantized base, fork-faithfully). No-op for an empty spec list.
     pub fn apply_adapters(&mut self, specs: &[AdapterSpec]) -> Result<()> {
         if !specs.is_empty() {
-            apply_ideogram_adapters(&mut self.cond, specs)?;
+            let result = apply_ideogram_adapters(&mut self.cond, specs);
+            self.cond.compact_streamed_adapters();
+            result?;
         }
         Ok(())
     }
@@ -674,6 +727,43 @@ impl Ideogram4Heavy {
         on_progress: &mut dyn FnMut(Progress),
         preview: &PreviewSink,
     ) -> Result<Array> {
+        self.run_denoise_from_embeds_with_options(
+            te_out,
+            height,
+            width,
+            num_steps,
+            guidance,
+            seed,
+            edit,
+            run_from,
+            pid,
+            cancel,
+            on_progress,
+            preview,
+            IdeogramRunOptions::default(),
+        )
+    }
+
+    /// Bounded-memory sibling of [`Self::run_denoise_from_embeds_with_preview`], threading
+    /// bounded attention, block-window streaming, and tiled VAE decode (OPT-10).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_denoise_from_embeds_with_options(
+        &self,
+        te_out: &Array,
+        height: u32,
+        width: u32,
+        num_steps: usize,
+        guidance: f32,
+        seed: u64,
+        edit: Option<&EditInit>,
+        run_from: usize,
+        pid: Option<&dyn LatentDecoder>,
+        cancel: &CancelFlag,
+        on_progress: &mut dyn FnMut(Progress),
+        preview: &PreviewSink,
+        options: IdeogramRunOptions<'_>,
+    ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         let patch = PATCH * AE_SCALE;
         // Request-derived: reject as a typed error rather than abort the worker (F-020/L-A). The
         // RES_MIN/RES_MAX (256–2048) range is a Generator-layer guarantee (enforced by the shared
@@ -782,6 +872,8 @@ impl Ideogram4Heavy {
                 neg: neg.as_ref().map(|(u, p)| (*u, p)),
                 text_z_padding: &text_z_padding,
                 num_text,
+                attention_plan: options.attention_plan,
+                block_window: options.block_window.map(|size| (size, cancel)),
             },
         )?;
         let mut driver_state = DriverRunState::new();
@@ -882,19 +974,24 @@ impl Ideogram4Heavy {
             "ideogram.mask_blend",
             &edit.is_some_and(|edit| edit.mask.is_some()),
         );
+        materialize(&z)?;
+        mlx_gen::memory_probe::clear_cache();
         on_progress(Progress::Decoding);
-        self.decode(&z, grid_h, grid_w, pid)
+        self.decode_with_tiling(&z, grid_h, grid_w, pid, options.decode_tiling, cancel)
     }
 
-    /// De-normalize → unpatchify → VAE decode → RGB u8 `[H, W, 3]`. With a PiD overlay (`pid = Some`,
-    /// epic 7840 sc-7847) the order-canonical raw 32-ch latent is re-packed into the FLUX-canonical
-    /// space and 4×-super-resolved instead (returning a `4H × 4W` image).
-    fn decode(
+    /// De-normalize → unpatchify → VAE decode (dense or spatially tiled) → RGB u8 `[H, W, 3]`.
+    /// With a PiD overlay (`pid = Some`, epic 7840 sc-7847) the order-canonical raw 32-ch latent is
+    /// re-packed into the FLUX-canonical space and 4×-super-resolved instead (returning a `4H × 4W`
+    /// image).
+    fn decode_with_tiling(
         &self,
         z: &Array,
         grid_h: i32,
         grid_w: i32,
         pid: Option<&dyn LatentDecoder>,
+        decode_tiling: Option<&TilingConfig>,
+        cancel: &CancelFlag,
     ) -> Result<Array> {
         // The shared VAE owns both the BatchNorm de-normalization and Ideogram's distinct
         // `(ph,pw,c)` unpatch order. The result is the order-canonical raw 32-channel VAE latent.
@@ -916,7 +1013,10 @@ impl Ideogram4Heavy {
                 let normed = self.vae.bn_normalize_nchw(&patched)?; // BN-normalize (FLUX order)
                 d.decode(&normed)?.transpose_axes(&[0, 2, 3, 1])? // [1,3,4H,4W] → [1,4H,4W,3]
             }
-            None => self.vae.decode(&latent)?, // [1, H, W, 3] f32, ~[-1,1]
+            None => match decode_tiling {
+                Some(tiling) => self.vae.decode_tiled_nhwc(&latent, tiling, Some(cancel))?,
+                None => self.vae.decode(&latent)?, // [1, H, W, 3] f32, ~[-1,1]
+            },
         };
         let sh = decoded.shape();
         let (h, w) = (sh[1], sh[2]);
@@ -1605,6 +1705,162 @@ mod tests {
                     total: 4
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn ideogram_euler_driver_step_cache_zero_equivalence_skip_and_image_boundary_reset() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct StepCacheMockForward {
+            tail_calls: AtomicUsize,
+            second_image_step0_eval: AtomicBool,
+            in_second_image: AtomicBool,
+            second_image_calls: AtomicUsize,
+        }
+
+        impl IdeogramVelocityForward for StepCacheMockForward {
+            fn predict_cond(&self, z: &Array, _t_val: f32, _step_idx: usize) -> Result<Array> {
+                let before = self.tail_calls.load(Ordering::Relaxed);
+                let out = mlx_gen::step_cache::run_single_stream(
+                    4,
+                    z.clone(),
+                    |x| Ok(add(&x, Array::from_f32(1.0))?),
+                    |x| {
+                        self.tail_calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(add(&x, Array::from_f32(0.25))?)
+                    },
+                )?;
+                if self.in_second_image.load(Ordering::Relaxed)
+                    && self.second_image_calls.fetch_add(1, Ordering::Relaxed) == 0
+                {
+                    self.second_image_step0_eval.store(
+                        self.tail_calls.load(Ordering::Relaxed) > before,
+                        Ordering::Relaxed,
+                    );
+                }
+                Ok(out)
+            }
+
+            fn predict_uncond(
+                &self,
+                z: &Array,
+                _t_val: f32,
+                _step_idx: usize,
+            ) -> Result<Option<Array>> {
+                let out = mlx_gen::step_cache::run_single_stream(
+                    4,
+                    z.clone(),
+                    |x| Ok(add(&x, Array::from_f32(0.5))?),
+                    |x| {
+                        self.tail_calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(add(&x, Array::from_f32(0.1))?)
+                    },
+                )?;
+                Ok(Some(out))
+            }
+        }
+
+        let num_steps = 5usize;
+        let run_from = 0usize;
+        let (mu, std) = preset_mu_std(num_steps);
+        let schedule = LogitNormalSchedule::for_resolution(512, 512, mu, std);
+        let si = make_step_intervals(num_steps);
+        let cancel = CancelFlag::new();
+        let z0 = Array::from_slice(&[1.0f32, -0.5, 0.25, 2.0], &[1, 1, 2, 2]);
+
+        let run_two_images = |cfg: Option<gen_core::StepCacheConfig>| {
+            let driver = IdeogramEulerDriver::new(
+                "mlx_ideogram_step_cache_test",
+                schedule,
+                si.clone(),
+                num_steps,
+                run_from,
+                4.0,
+                StepCacheMockForward {
+                    tail_calls: AtomicUsize::new(0),
+                    second_image_step0_eval: AtomicBool::new(false),
+                    in_second_image: AtomicBool::new(false),
+                    second_image_calls: AtomicUsize::new(0),
+                },
+            )
+            .unwrap();
+            let (out, tel) = mlx_gen::step_cache::with_step_cache(cfg, || {
+                let mut s1 = DriverRunState::new();
+                let mut p1 = |_: Progress| {};
+                let mut h1 = StepHooks::new(&mut p1);
+                let out1 = run_mlx_driver_slices(
+                    &driver,
+                    [SliceSpec::full(num_steps)],
+                    gen_core::BoundaryState::XSigma(z0.clone()),
+                    num_steps,
+                    1,
+                    &cancel,
+                    None,
+                    &mut s1,
+                    &mut h1,
+                    |_, out, _| Ok(out),
+                )
+                .unwrap();
+                let z1 = match out1 {
+                    gen_core::BoundaryState::XSigma(x) => x,
+                    _ => panic!("expected XSigma"),
+                };
+                driver
+                    .forward
+                    .in_second_image
+                    .store(true, Ordering::Relaxed);
+                let mut s2 = DriverRunState::new();
+                let mut p2 = |_: Progress| {};
+                let mut h2 = StepHooks::new(&mut p2);
+                let out2 = run_mlx_driver_slices(
+                    &driver,
+                    [SliceSpec::full(num_steps)],
+                    gen_core::BoundaryState::XSigma(z1),
+                    num_steps,
+                    2,
+                    &cancel,
+                    None,
+                    &mut s2,
+                    &mut h2,
+                    |_, out, _| Ok(out),
+                )
+                .unwrap();
+                match out2 {
+                    gen_core::BoundaryState::XSigma(x) => x,
+                    _ => panic!("expected XSigma"),
+                }
+            });
+            (
+                out,
+                tel,
+                driver.forward.tail_calls.load(Ordering::Relaxed),
+                driver
+                    .forward
+                    .second_image_step0_eval
+                    .load(Ordering::Relaxed),
+            )
+        };
+
+        let (base, base_tel, base_tails, _) = run_two_images(None);
+        let (zero, zero_tel, zero_tails, _) =
+            run_two_images(Some(gen_core::StepCacheConfig::first_block_cache(0.0)));
+        let (_pos, pos_tel, pos_tails, second_img_reset) =
+            run_two_images(Some(gen_core::StepCacheConfig::first_block_cache(0.25)));
+
+        assert!(base_tel.is_none());
+        assert_eq!(base_tails, num_steps * 4);
+        assert!(mlx_arrays_bit_equal(&base, &zero));
+        let zero_tel = zero_tel.unwrap();
+        assert_eq!(zero_tel.skipped_steps, 0);
+        assert_eq!(zero_tel.evaluated_steps, (num_steps * 4) as u32);
+        assert_eq!(zero_tails, num_steps * 4);
+        let pos_tel = pos_tel.unwrap();
+        assert!(pos_tel.skipped_steps > 0);
+        assert_eq!(pos_tails, pos_tel.evaluated_steps as usize);
+        assert!(
+            second_img_reset,
+            "second image run (span.start == 0) must reset step cache"
         );
     }
 }

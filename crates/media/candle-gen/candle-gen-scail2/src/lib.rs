@@ -100,14 +100,16 @@ pub fn register_providers(
     registry.register_route(pipeline::route())
 }
 
-/// Add SCAIL-2's Resident-only memory registration without constructing weights.
+/// Add SCAIL-2's S+D+A+T memory registration and execution behavior without constructing weights.
 ///
-/// CUDA builds receive it through [`register_providers`]; CPU catalog conformance composes this
-/// same declaration explicitly so it can exercise the provider's public contract without CUDA.
+/// CUDA builds receive them through [`register_providers`]; CPU catalog conformance composes the
+/// same declarations explicitly so it can exercise the provider's public contract without CUDA.
 pub fn register_memory_contract_surfaces(
     registry: candle_gen::gen_core::ProviderRegistryBuilder,
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
-    registry.register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
+    registry
+        .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
+        .register_memory_execution(memory_strategy::MEMORY_EXECUTION)
 }
 
 /// Build the complete explicit Candle Scail2 provider catalog.

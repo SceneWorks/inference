@@ -803,6 +803,7 @@ impl KolorsHeavy {
         // they stay byte-identical.
         cfg_batching: CfgBatching,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         // PiD from_ldm early-stop (sc-8049): `run_steps = Some(keep-1)` truncates the schedule so the
         // solver stops at the VP-capture σ; `None` runs the full schedule byte-identically.
         let sampler = KolorsEulerSampler::kolors(num_steps, self.dtype)?;
@@ -856,6 +857,7 @@ impl KolorsHeavy {
         // they stay byte-identical.
         cfg_batching: CfgBatching,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         // PiD from_ldm early-stop (sc-8049): truncate the (already strength-sliced) schedule to `keep-1`
         // steps when `run_steps = Some`; `None` runs the full sliced schedule byte-identically. The
         // init seed uses `start_sigma` (schedule slice start), unaffected by the trailing truncation.
@@ -928,6 +930,7 @@ impl KolorsHeavy {
         // they stay byte-identical.
         cfg_batching: CfgBatching,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         use mlx_rs::ops::{add, multiply};
         // Kolors DDPM schedule: `scaled_linear` betas (β₀=0.00085, β₁=0.014) over 1100 train timesteps
         // — the same `EulerDiscreteScheduler` config the native sampler interpolates, here as the
@@ -1046,6 +1049,7 @@ impl KolorsHeavy {
         plan: SdxlForwardPlan<'_>,
         cfg_batching: CfgBatching,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         let Some(run) = run else {
             return self.denoise_curated_latents_with_preview(
                 sampler_name,
@@ -1158,6 +1162,7 @@ impl KolorsHeavy {
         // they stay byte-identical.
         cfg_batching: CfgBatching,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         // PiD from_ldm early-stop (sc-8049): truncate to `keep-1` steps when `run_steps = Some`; `None`
         // runs the full schedule byte-identically.
         let sampler = KolorsEulerSampler::kolors(num_steps, self.dtype)?;
@@ -1224,6 +1229,7 @@ impl KolorsHeavy {
         // they stay byte-identical.
         cfg_batching: CfgBatching,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         // PiD from_ldm early-stop (sc-8049): truncate to `keep-1` steps when `run_steps = Some`; `None`
         // runs the full schedule byte-identically.
         let sampler = KolorsEulerSampler::kolors(num_steps, self.dtype)?;
@@ -1302,6 +1308,7 @@ impl KolorsHeavy {
         // they stay byte-identical.
         cfg_batching: CfgBatching,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         // PiD from_ldm early-stop (sc-8049): truncate the (strength-sliced) schedule to `keep-1` steps
         // when `run_steps = Some`; `None` runs the full sliced schedule byte-identically.
         let sampler = KolorsEulerSampler::kolors_img2img(num_steps, strength, self.dtype)?;
@@ -1375,6 +1382,7 @@ impl KolorsHeavy {
         plan: SdxlForwardPlan<'_>,
         cfg_batching: CfgBatching,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         let sampler = match (init_latents, strength) {
             (Some(_), Some(s)) => KolorsEulerSampler::kolors_img2img(num_steps, s, self.dtype)?,
             _ => KolorsEulerSampler::kolors(num_steps, self.dtype)?,
@@ -2335,5 +2343,148 @@ mod tests {
                 cfg_batch_ip_tokens(&synthetic_ip_tokens(1.0), cfg, CfgBatching::Batched).unwrap();
             assert_eq!(tokens.shape(), &[b, 4, 8], "curated tokens B at cfg={cfg}");
         }
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_tiled_vae_decode_parity() {
+        use mlx_gen::tiling::TilingConfig;
+        use mlx_gen_sdxl::config::VaeConfig;
+        use mlx_gen_sdxl::vae::Autoencoder;
+        use std::collections::HashMap;
+
+        const CH: i32 = 32;
+        fn synth(shape: &[i32], phase: f32, amp: f32) -> Array {
+            let n: usize = shape.iter().map(|&d| d as usize).product();
+            let vals: Vec<f32> = (0..n)
+                .map(|i| (((i as f32 + phase) * 0.37).sin()) * amp)
+                .collect();
+            Array::from_slice(&vals, shape)
+        }
+        fn put_conv(t: &mut HashMap<String, Array>, p: &str, cin: i32, cout: i32, k: i32, ph: f32) {
+            t.insert(format!("{p}.weight"), synth(&[cout, cin, k, k], ph, 0.03));
+            t.insert(format!("{p}.bias"), synth(&[cout], ph + 0.5, 0.01));
+        }
+        fn put_res(t: &mut HashMap<String, Array>, p: &str, ph: f32) {
+            for (nm, off) in [("norm1", 0.0f32), ("norm2", 1.0)] {
+                t.insert(
+                    format!("{p}.{nm}.weight"),
+                    Array::ones::<f32>(&[CH]).unwrap(),
+                );
+                t.insert(format!("{p}.{nm}.bias"), synth(&[CH], ph + off, 0.02));
+            }
+            put_conv(t, &format!("{p}.conv1"), CH, CH, 3, ph + 2.0);
+            put_conv(t, &format!("{p}.conv2"), CH, CH, 3, ph + 3.0);
+        }
+        fn put_mid(t: &mut HashMap<String, Array>, p: &str, ph: f32) {
+            put_res(t, &format!("{p}.resnets.0"), ph);
+            let a = format!("{p}.attentions.0");
+            t.insert(
+                format!("{a}.group_norm.weight"),
+                Array::ones::<f32>(&[CH]).unwrap(),
+            );
+            t.insert(format!("{a}.group_norm.bias"), synth(&[CH], ph + 5.0, 0.02));
+            for (idx, nm) in ["to_q", "to_k", "to_v", "to_out.0"].iter().enumerate() {
+                t.insert(
+                    format!("{a}.{nm}.weight"),
+                    synth(&[CH, CH], ph + 6.0 + idx as f32, 0.02),
+                );
+                t.insert(
+                    format!("{a}.{nm}.bias"),
+                    synth(&[CH], ph + 10.0 + idx as f32, 0.005),
+                );
+            }
+            put_res(t, &format!("{p}.resnets.1"), ph + 20.0);
+        }
+
+        let cfg = VaeConfig {
+            in_channels: 3,
+            out_channels: 3,
+            latent_channels_out: 8,
+            latent_channels_in: 4,
+            block_out_channels: vec![CH, CH],
+            layers_per_block: 1,
+            norm_num_groups: 32,
+            scaling_factor: 0.13025,
+        };
+        let mut t = HashMap::new();
+        put_conv(&mut t, "decoder.conv_in", 4, CH, 3, 1.0);
+        put_mid(&mut t, "decoder.mid_block", 10.0);
+        for b in 0..2 {
+            for r in 0..2 {
+                put_res(
+                    &mut t,
+                    &format!("decoder.up_blocks.{b}.resnets.{r}"),
+                    40.0 + (b * 10 + r) as f32,
+                );
+            }
+        }
+        put_conv(
+            &mut t,
+            "decoder.up_blocks.0.upsamplers.0.conv",
+            CH,
+            CH,
+            3,
+            70.0,
+        );
+        t.insert(
+            "decoder.conv_norm_out.weight".into(),
+            Array::ones::<f32>(&[CH]).unwrap(),
+        );
+        t.insert(
+            "decoder.conv_norm_out.bias".into(),
+            synth(&[CH], 72.0, 0.02),
+        );
+        put_conv(&mut t, "decoder.conv_out", CH, 3, 3, 74.0);
+        put_conv(&mut t, "encoder.conv_in", 3, CH, 3, 80.0);
+        for b in 0..2 {
+            put_res(
+                &mut t,
+                &format!("encoder.down_blocks.{b}.resnets.0"),
+                90.0 + b as f32 * 10.0,
+            );
+        }
+        put_conv(
+            &mut t,
+            "encoder.down_blocks.0.downsamplers.0.conv",
+            CH,
+            CH,
+            3,
+            112.0,
+        );
+        put_mid(&mut t, "encoder.mid_block", 120.0);
+        t.insert(
+            "encoder.conv_norm_out.weight".into(),
+            Array::ones::<f32>(&[CH]).unwrap(),
+        );
+        t.insert(
+            "encoder.conv_norm_out.bias".into(),
+            synth(&[CH], 145.0, 0.02),
+        );
+        put_conv(&mut t, "encoder.conv_out", CH, 8, 3, 150.0);
+        put_conv(&mut t, "quant_conv", 8, 8, 1, 160.0);
+        put_conv(&mut t, "post_quant_conv", 4, 4, 1, 170.0);
+
+        let vae = Autoencoder::from_weights(&mlx_gen::weights::Weights::from_map(t), &cfg).unwrap();
+        let z = synth(&[1, 8, 8, 4], 3.0, 0.5);
+        let full = vae.decode(&z).unwrap();
+        let tiling = TilingConfig::spatial_only(8, 0);
+        let tiled = vae.decode_tiled(&z, &tiling, None).unwrap();
+        let max_diff = full
+            .subtract(&tiled)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max(None)
+            .unwrap()
+            .item::<f32>();
+        assert!(
+            max_diff < 1e-4,
+            "mlx kolors full vs tiled VAE decode max_diff={max_diff}"
+        );
+
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::resident_vs_optimized_tiled_vae_decode_parity");
     }
 }

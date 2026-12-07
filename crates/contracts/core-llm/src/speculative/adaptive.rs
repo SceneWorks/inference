@@ -237,8 +237,13 @@ impl AutoCandidate {
 /// Request-scoped inputs to [`resolve_auto_candidates`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AutoCandidateContext {
-    /// Whether recorded evidence prefers a resident block draft ahead of MTP (SW-7200).
+    /// Whether recorded evidence prefers a resident block draft ahead of MTP / draft model
+    /// (SW-7200, SW-7413).
     pub auto_prefers_block_draft: bool,
+    /// Whether recorded evidence prefers a resident draft model (e.g. Gemma 4 KV-shared
+    /// assistant) ahead of a resident block draft when both are loaded (SW-7413 AC2). Ignored
+    /// when `auto_prefers_block_draft` is also true.
+    pub auto_prefers_draft_model: bool,
     /// Whether a resident block draft was withheld because request memory admission refused it.
     pub block_draft_withheld: bool,
     /// Whether a resident draft model was withheld because request memory admission refused it.
@@ -369,17 +374,10 @@ pub fn resolve_auto_candidates(
         }
     };
 
-    if ctx.auto_prefers_block_draft && !ctx.block_draft_withheld {
-        push_advertised(&mut candidates, SpeculativeProposer::BlockDraft);
-    }
-    push_advertised(&mut candidates, SpeculativeProposer::Mtp);
-    if !ctx.auto_prefers_block_draft && !ctx.block_draft_withheld {
-        push_advertised(&mut candidates, SpeculativeProposer::BlockDraft);
-    }
-
-    // Compatible resident draft model: eligible only when advertised, admitted, and within its
-    // own context window.
-    if !ctx.draft_model_withheld {
+    let push_draft_model = |candidates: &mut Vec<AutoCandidate>, fallbacks: &mut Vec<String>| {
+        if ctx.draft_model_withheld {
+            return;
+        }
         if let Some(cap) = capabilities.proposer(SpeculativeProposer::DraftModel) {
             let base = ctx
                 .prompt_tokens
@@ -407,11 +405,26 @@ pub fn resolve_auto_candidates(
             } else {
                 fallbacks.push(format!(
                     "speculative: `draft_model` excluded from `auto`: prompt ({} tokens) + \
-                     requested generation ({}) + verify step exceeds draft context window {}",
+                         requested generation ({}) + verify step exceeds draft context window {}",
                     ctx.prompt_tokens, ctx.max_new_tokens, ctx.draft_context
                 ));
             }
         }
+    };
+
+    let prefer_block_early = ctx.auto_prefers_block_draft && !ctx.block_draft_withheld;
+    let prefer_draft_early = !prefer_block_early && ctx.auto_prefers_draft_model;
+    if prefer_block_early {
+        push_advertised(&mut candidates, SpeculativeProposer::BlockDraft);
+    } else if prefer_draft_early {
+        push_draft_model(&mut candidates, &mut fallbacks);
+    }
+    push_advertised(&mut candidates, SpeculativeProposer::Mtp);
+    if !prefer_block_early && !ctx.block_draft_withheld {
+        push_advertised(&mut candidates, SpeculativeProposer::BlockDraft);
+    }
+    if !prefer_draft_early {
+        push_draft_model(&mut candidates, &mut fallbacks);
     }
 
     push_advertised(&mut candidates, SpeculativeProposer::PromptLookup);

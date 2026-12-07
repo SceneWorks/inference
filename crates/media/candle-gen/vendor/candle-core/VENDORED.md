@@ -1,5 +1,19 @@
 # Vendored `candle-core` — CUDA-graph parameter cache (sc-24441)
 
+SW-7442 (`OPT-15`, 2026-12-06): `src/cuda_backend/device.rs` and `src/cuda_backend/mod.rs` add
+the scoped thread-local `CudaDevice::with_async_h2d_staging` / `CudaH2dStagingSink` seam used by
+`candle-layers::pinned_prefetch::PinnedBlockPrefetcher` and `CandleBlockStack` for E11 droppable
+double-buffered pinned H2D block prefetch when `window_size >= 2`. With no active staging scope
+(including 1-block optimized composition, resident passes, and off-CUDA), `alloc_zeros`, `clone_htod`,
+and `memcpy_htod` take the unchanged single-stream path with zero overhead. In addition,
+`slice_ptr` in `src/cuda_backend/mod.rs` now takes the launching `&cudarc::driver::CudaStream`
+(`dev.cuda_stream()`) via `CudaView::view_ptr(stream)` — and write destinations in `const_set` and
+`copy2d` use `slice_ptr_mut` via `CudaViewMut::view_ptr_mut(stream)` — instead of querying
+`v.stream()`. This ensures cross-stream ops (e.g. `.to_dtype()` casts inside `load_block` reading
+a tensor allocated on the transfer stream) wait on the slice's write event on the launching stream
+and record the read/write `SyncOnDrop` event after the kernel launch, preventing cross-stream RAW
+and UAF data races when cudarc event tracking is active.
+
 SW-6925 adds `src/cuda_backend/proof_pool.rs` and two constructor calls. The explicit
 `SCENEWORKS_CUDA_PROOF_POOL_BYTES` byte count installs a private CUDA stream-ordered
 pool with driver-enforced `CUmemPoolProps.maxSize` before streams/library handles
@@ -351,3 +365,10 @@ outstanding until synchronization, and live backing cannot be released.
 5. Move every pin (`Cargo.toml`, `scripts/check-workspace.py` `PINNED_WORKSPACE_DEPENDENCIES` and
    `VENDORED_PACKAGES`), re-vendor `candle-kernels` and `candle-metal-kernels` (their own
    `VENDORED.md`), regenerate the lock, and run the CUDA lane (`gh workflow run ci.yml -f lanes=windows-cuda`).
+
+## Shared host checkpoint buffers
+
+`src/safetensors.rs` supports `MmapedSafetensors::from_shared_buffers` over immutable
+`Arc<Vec<u8>>` buffers. The existing owned-buffer constructor delegates to this path;
+no tensor conversion, stored precision, or checkpoint-source identity changes. This
+allows generator-owned RAM caching without copying whole shards on cache hits.

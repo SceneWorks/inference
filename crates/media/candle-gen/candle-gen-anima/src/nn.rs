@@ -89,6 +89,18 @@ pub fn sdpa(
     scale: f64,
     mask: Option<&Tensor>,
 ) -> Result<Tensor> {
+    sdpa_with_budget(q, k, v, scale, mask, candle_gen::ATTN_SCORES_BUDGET)
+}
+
+/// Budgeted scaled-dot-product attention with an explicit scores-tensor element cap.
+pub fn sdpa_with_budget(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f64,
+    mask: Option<&Tensor>,
+    scores_budget: usize,
+) -> Result<Tensor> {
     Ok(candle_gen::fused_attention::training_sdpa_budgeted_bhsd(
         q,
         k,
@@ -102,7 +114,7 @@ pub fn sdpa(
                 candle_gen::candle_nn::ops::softmax_last_dim(scores)
             }
         },
-        candle_gen::ATTN_SCORES_BUDGET,
+        scores_budget,
     )?)
 }
 

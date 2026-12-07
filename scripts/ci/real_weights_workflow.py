@@ -38,6 +38,7 @@ CALLED_WORKFLOWS = (
     ROOT / ".github" / "workflows" / "real-weights-decode-speedups-bench.yml",
     ROOT / ".github" / "workflows" / "real-weights-minimax-h3-refmod.yml",
     ROOT / ".github" / "workflows" / "real-weights-qwen4.yml",
+    ROOT / ".github" / "workflows" / "real-weights-gemma4.yml",
 )
 
 _REFERENCE = re.compile(

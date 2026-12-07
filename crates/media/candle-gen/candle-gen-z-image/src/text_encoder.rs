@@ -113,6 +113,7 @@ fn z_image_model_config(cfg: &TextEncoderConfig) -> ModelConfig {
         yarn: None,
         mrope_section: None,
         gemma4: None,
+        stored_overrides: Default::default(),
     }
 }
 

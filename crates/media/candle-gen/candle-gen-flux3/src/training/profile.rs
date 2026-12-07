@@ -30,6 +30,7 @@ fn for_native_mode(
         || !req.config.aspect_ratio_buckets.is_empty()
         || req.config.full_finetune
         || req.config.network_type != candle_gen::gen_core::NetworkType::Lora
+        || req.config.gradient_checkpointing
     {
         job.for_unmeasured_mode()
     } else {
@@ -291,6 +292,14 @@ mod native_profile_metadata_tests {
                 .profile(),
             TrainingProfile::Current
         );
+        req.config.network_type = candle_gen::gen_core::NetworkType::Lora;
+        req.config.gradient_checkpointing = true;
+        assert_eq!(
+            job_policy(true, Workflow::PairedEdit, &req)
+                .unwrap()
+                .profile(),
+            TrainingProfile::Current
+        );
     }
 
     #[test]
@@ -322,6 +331,13 @@ mod native_profile_metadata_tests {
         let parsed = TrainingOptions::parse(&req).unwrap();
         assert_eq!(parsed.workflow, Workflow::PairedEdit);
         assert_eq!(parsed.precision, TrainingPrecision::Bf16);
+        assert!(!parsed.gradient_checkpointing);
+        req.config.gradient_checkpointing = true;
+        let parsed_ckpt = TrainingOptions::parse(&req).unwrap();
+        assert_eq!(parsed_ckpt.workflow, Workflow::PairedEdit);
+        assert_eq!(parsed_ckpt.precision, TrainingPrecision::Bf16);
+        assert!(parsed_ckpt.gradient_checkpointing);
+        req.config.gradient_checkpointing = false;
         for unsupported in [0, 63, 65, 4097] {
             req.config.resolution = unsupported;
             assert!(TrainingOptions::parse(&req).is_err());

@@ -57,6 +57,7 @@ mod prism_checkpoint;
 mod prism_gguf;
 mod prism_vision_gguf;
 pub mod provider;
+pub mod residency;
 mod sensenova_loop;
 pub mod starvector;
 pub mod starvector_8b;
@@ -91,6 +92,7 @@ pub use models::{
     Qwen35VisionModel, Qwen35VisionOutput, Qwen35VisionWeights, TapOutput, TapPositions,
 };
 pub use provider::{LlamaProvider, LoadMemoryEstimate, LoadRecord, SequenceInputs};
+pub use residency::{EncoderResidency, StreamObservation};
 
 /// Add only providers admitted to shipped Candle runtime catalogs.
 pub fn register_text_providers(

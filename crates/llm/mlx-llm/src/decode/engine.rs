@@ -316,6 +316,49 @@ pub trait SpeculativeTarget {
         scope: LogitsScope,
         want_hidden: bool,
     ) -> Result<TargetOutput>;
+    /// Score each linear verification row with ordinary one-token decode kernels.
+    fn linear_verify_per_row(&self) -> bool {
+        false
+    }
+
+    /// Verify the anchor and all linear drafts, returning their rows and the number of target
+    /// passes. Most targets score the block together.
+    fn forward_linear_verify(
+        &self,
+        cache: &mut Self::Cache,
+        ids: &Array,
+        rope_offset: i32,
+        want_hidden: bool,
+    ) -> Result<(TargetOutput, usize)> {
+        use mlx_rs::ops::indexing::TryIndexOp;
+        if !self.linear_verify_per_row() {
+            return Ok((
+                self.forward(cache, ids, rope_offset, LogitsScope::All, want_hidden)?,
+                1,
+            ));
+        }
+        let mut logits = Vec::new();
+        let mut hidden = Vec::new();
+        for i in 0..ids.shape()[1] {
+            let id = ids.try_index((.., i..i + 1))?;
+            let row = self.forward(cache, &id, rope_offset + i, LogitsScope::Last, want_hidden)?;
+            logits.push(row.logits);
+            hidden.extend(row.hidden);
+        }
+        let passes = logits.len();
+        Ok((
+            TargetOutput {
+                logits: mlx_rs::ops::stack_axis(&logits, 1)?,
+                hidden: if want_hidden {
+                    Some(mlx_rs::ops::concatenate_axis(&hidden, 1)?)
+                } else {
+                    None
+                },
+            },
+            passes,
+        ))
+    }
+
     /// The KV cache label for the report (`growing`).
     fn kv_cache_label(&self) -> &'static str {
         "growing"
@@ -577,6 +620,12 @@ impl SpeculativeTarget for Qwen35Model {
             cache.clear_boundary_capture();
         }
         out
+    }
+
+    fn linear_verify_per_row(&self) -> bool {
+        // Multirow reductions can round differently and carry that change into retained KV
+        // and DeltaNet states even when all drafts were rejected.
+        self.supports_qwen4_lora()
     }
 
     fn attention_label(&self) -> &'static str {
@@ -1311,6 +1360,27 @@ pub struct DraftSampler<'a, 'c> {
     advanced: bool,
 }
 
+impl<'a, 'c> DraftSampler<'a, 'c> {
+    /// Construct a draft sampler for continuous batched speculative decoding (`continuous.rs`).
+    pub(crate) fn new(
+        config: &'a GenerationConfig,
+        sampler: &'a mut dyn TokenSampler,
+        constraint: Option<&'a mut (dyn RewindableConstraintMask + 'c)>,
+    ) -> Self {
+        Self {
+            config,
+            sampler,
+            constraint,
+            advanced: false,
+        }
+    }
+
+    /// Whether any draft advanced the constraint state and therefore requires a rewind.
+    pub(crate) fn did_advance(&self) -> bool {
+        self.advanced
+    }
+}
+
 impl DraftSampler<'_, '_> {
     /// Whether drafts may be taken as the on-device argmax and stay there (`[1, K]` `Int32`):
     /// plain greedy (no temperature, no penalties) with no constraint (SW-7353 AC1).
@@ -1596,12 +1666,7 @@ impl<'a, 'c> DraftSampler<'a, 'c> {
         sampler: &'a mut dyn TokenSampler,
         constraint: Option<&'a mut (dyn RewindableConstraintMask + 'c)>,
     ) -> Self {
-        Self {
-            config,
-            sampler,
-            constraint,
-            advanced: false,
-        }
+        Self::new(config, sampler, constraint)
     }
 }
 
@@ -2655,7 +2720,7 @@ where
                 break;
             }
 
-            // 2. Verify `[cur, drafts…]` in one target forward. A step without drafts feeds `cur` as
+            // 2. Verify `[cur, drafts…]` against the target. A step without drafts feeds `cur` as
             // it was drawn, and a device-resident greedy proposal stays on-device across verify so
             // no host sync splits proposal from verify (SW-7353 AC1).
             let (scope, input) = if num_drafts == 0 {
@@ -2681,15 +2746,22 @@ where
                 (LogitsScope::All, verify_input)
             };
             let ver_clock = clock.as_ref().map(|c| c.now());
-            let out = target.forward(cache, &input, position, scope, step_want_hidden)?;
+            let (out, passes) = if scope == LogitsScope::All {
+                target.forward_linear_verify(cache, &input, position, step_want_hidden)?
+            } else {
+                (
+                    target.forward(cache, &input, position, scope, step_want_hidden)?,
+                    1,
+                )
+            };
             drop(input);
             if let Some(hidden) = out.hidden.as_ref() {
                 let _part = step_profile::part("run the verify step");
                 MlxExecPolicy::new().materialize_all([hidden, &out.logits])?;
             }
             verify_ns = elapsed_ns(ver_clock);
-            stats.forwards += 1;
-            stats.verify_steps += 1;
+            stats.forwards += passes;
+            stats.verify_steps += passes;
 
             // 3. Decide. Only a decision over drafts advances the constraint provisionally.
             let sync_clock = clock.as_ref().map(|c| c.now());
@@ -3632,10 +3704,10 @@ fn report<T: SpeculativeTarget + ?Sized>(
 /// A verify decision: the committed run, the accepted draft count and, when the run's last token
 /// came from [`TokenSampler::sample`], that draw as drawn (possibly device-resident) so the next
 /// forward can consume it without a read-back.
-struct Decision {
-    committed: Vec<i32>,
-    accepted: usize,
-    last: Option<SampledToken>,
+pub(crate) struct Decision {
+    pub(crate) committed: Vec<i32>,
+    pub(crate) accepted: usize,
+    pub(crate) last: Option<SampledToken>,
 }
 
 /// The verify decision. Returns the committed run (accepted drafts + the bonus / correction token)
@@ -3647,7 +3719,7 @@ struct Decision {
 /// row on the host with the running history; a stochastic run applies the distribution-preserving
 /// [`accept_token`] test per draft and draws the bonus from the row past the last accepted draft.
 #[allow(clippy::too_many_arguments)]
-fn decide_with_drafts(
+pub(crate) fn decide_with_drafts(
     logits: &Array,
     drafts: &Drafts,
     dists: &[Vec<(i32, f32)>],

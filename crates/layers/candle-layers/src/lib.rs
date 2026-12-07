@@ -30,6 +30,7 @@ pub mod nvfp4_kitchen;
 pub mod nvfp4_path;
 pub mod op_mode;
 pub mod patchify;
+pub mod pinned_prefetch;
 pub mod prism;
 pub mod qkv;
 pub mod quant;

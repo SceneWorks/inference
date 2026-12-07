@@ -275,7 +275,7 @@ fn moss_delta_output_norm_matches_frozen_hf_cpu_and_preserves_native() {
         )
         .unwrap();
         let delta = model
-            .layers
+            .resident_layers_mut()
             .iter_mut()
             .find_map(|layer| {
                 if let Mixer::Delta(delta) = &mut layer.mixer {
@@ -458,7 +458,7 @@ fn moss_frozen_hf_headless_profile_is_scoped_and_accounts_all_norm_arrays() {
         };
         assert_eq!(norm.dtype(), Dtype::Float32);
         let mut norm_elements = cfg.hidden_size as usize;
-        for layer in &hf.layers {
+        for layer in hf.resident_layers() {
             assert_eq!(layer.precision, PrecisionProfile::MossFrozenHf);
             let Residual::Normed {
                 input_ln, post_ln, ..
@@ -3456,6 +3456,66 @@ fn sensenova_refuses_foreign_cache_with_same_virtual_depth() {
         .unwrap_err()
         .to_string()
         .contains("cache execution plan"));
+}
+
+#[test]
+fn push_layer_boundary_arrays_includes_open_delta_checkpoint_window() {
+    use crate::primitives::gated_delta::ConvTrace;
+
+    let mut delta = DeltaNetCache::new();
+    let live_conv = Array::zeros::<f32>(&[1, 3, 4]).unwrap();
+    let live_ssm = Array::zeros::<f32>(&[1, 2, 4, 4]).unwrap();
+    delta.update(live_conv, live_ssm, 1);
+
+    let mut cache = Qwen35Cache {
+        layers: vec![Qwen35LayerCache::Delta(delta)],
+        loop_plan: None,
+        streams: None,
+    };
+
+    // Without an open checkpoint window, only the live `(conv_state, ssm_state)` pair is pushed.
+    let mut boundary = Vec::new();
+    cache.push_layer_boundary_arrays(0, &mut boundary);
+    let shapes: Vec<Vec<i32>> = boundary.iter().map(|a| a.shape().to_vec()).collect();
+    assert_eq!(shapes, vec![vec![1, 3, 4], vec![1, 2, 4, 4]]);
+
+    // Arm checkpoints and record a 3-token batched verify step; boundary arrays must include the
+    // open window's `conv.cat` (`[1, 6, 4]`) and `ssm_states` (`[1, 3, 2, 4, 4]`) alongside live
+    // state so sequential layer streaming evaluates and detaches them per layer.
+    let Qwen35LayerCache::Delta(delta) = &mut cache.layers[0] else {
+        unreachable!()
+    };
+    delta.arm_checkpoints(4);
+    let conv_trace = ConvTrace::from_raw(Array::zeros::<f32>(&[1, 6, 4]).unwrap(), 3, 3);
+    let ssm_states = Array::zeros::<f32>(&[1, 3, 2, 4, 4]).unwrap();
+    let next_conv = Array::zeros::<f32>(&[1, 3, 4]).unwrap();
+    let next_ssm = Array::zeros::<f32>(&[1, 2, 4, 4]).unwrap();
+    delta
+        .record_batched_step(conv_trace, ssm_states, next_conv, next_ssm, 3)
+        .unwrap();
+
+    boundary.clear();
+    cache.push_layer_boundary_arrays(0, &mut boundary);
+    let shapes: Vec<Vec<i32>> = boundary.iter().map(|a| a.shape().to_vec()).collect();
+    assert_eq!(
+        shapes,
+        vec![
+            vec![1, 3, 4],
+            vec![1, 2, 4, 4],
+            vec![1, 6, 4],
+            vec![1, 3, 2, 4, 4],
+        ]
+    );
+
+    // Closing the window stops reporting checkpoint arrays at subsequent layer boundaries.
+    let Qwen35LayerCache::Delta(delta) = &mut cache.layers[0] else {
+        unreachable!()
+    };
+    delta.close_checkpoints();
+    boundary.clear();
+    cache.push_layer_boundary_arrays(0, &mut boundary);
+    let shapes: Vec<Vec<i32>> = boundary.iter().map(|a| a.shape().to_vec()).collect();
+    assert_eq!(shapes, vec![vec![1, 3, 4], vec![1, 2, 4, 4]]);
 }
 
 fn test_lora_fixture(

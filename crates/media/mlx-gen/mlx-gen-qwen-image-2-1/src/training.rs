@@ -79,6 +79,10 @@ use mlx_gen::gen_core::{self, BucketSchedule};
 use mlx_gen::img2img::preprocess_init_image;
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::tokenizer::TextTokenizer;
+use mlx_gen::train::block_swap::{
+    mlx_exception, plan_block_residency, streamed_checkpointed_vjp, BlockParamSlice,
+    BlockSwapDiagnostics, LazyBlockWeights,
+};
 use mlx_gen::train::checkpoint::{self, checkpoint_filename};
 use mlx_gen::train::dataset::{bucket_edges, canvas_source, decode_image};
 use mlx_gen::train::lora::{
@@ -840,6 +844,8 @@ pub struct QwenImage21Trainer {
     /// base shapes for `validate` and the preflight; the train loop loads the real DiT itself.
     probe: QwenImage21Transformer,
     facts: FootprintFacts,
+    /// Whether the loaded snapshot is a packed Q4/Q8 tier (requires explicit QLoRA opt-in).
+    base_is_packed: bool,
     /// Test seam: replaces [`device_budget_bytes`] so the preflight refusal is exercisable on any
     /// machine.
     memory_budget_override: Option<u64>,
@@ -862,9 +868,12 @@ impl QwenImage21Trainer {
     pub fn load(spec: &LoadSpec) -> Result<Self> {
         gen_core::reject_unknown_components(spec, &[], TRAINER_ID)?;
         if let Some(quant) = spec.quantize {
-            return Err(quantized_base_refusal(&format!(
-                "a {quant:?} load was requested"
-            )));
+            if !spec.allow_quantized_base {
+                return Err(quantized_base_refusal(&format!(
+                    "a {quant:?} load was requested"
+                )));
+            }
+            gen_core_train::validate_qlora_load_quant(TRAINER_ID, spec)?;
         }
         if spec.precision != Precision::Bf16 {
             return Err(Error::Unsupported(format!(
@@ -893,7 +902,7 @@ impl QwenImage21Trainer {
         // config reader, which a Turbo-shaped tree without `scheduler/` would get past.
         loader::refuse_saved_sigma_snapshot(&root)?;
         let tier = installed_tier(&root)?;
-        if tier != Tier::Bf16 {
+        if tier != Tier::Bf16 && !spec.allow_quantized_base {
             return Err(quantized_base_refusal(&format!(
                 "{} is the pre-quantized {} tier",
                 root.display(),
@@ -901,7 +910,8 @@ impl QwenImage21Trainer {
             )));
         }
         let probe = loader::load_transformer_lazy(&root)?;
-        if probe.is_quantized() {
+        let base_is_packed = tier != Tier::Bf16 || probe.is_quantized();
+        if probe.is_quantized() && !spec.allow_quantized_base {
             return Err(quantized_base_refusal(&format!(
                 "{}/transformer holds packed weights",
                 root.display()
@@ -921,6 +931,7 @@ impl QwenImage21Trainer {
             vision,
             probe,
             facts,
+            base_is_packed,
             memory_budget_override: None,
         })
     }
@@ -1672,6 +1683,114 @@ fn compute_step_loss_grads(
     Ok((losses, grads))
 }
 
+/// 1-block-window streamed checkpointed step (`SW-7433` / OPT-6) for Qwen-Image 2.1 on MLX via the
+/// shared [`streamed_checkpointed_vjp`] driver.
+fn compute_step_loss_grads_streamed(
+    transformer: &QwenImage21Transformer,
+    source: Option<&LazyBlockWeights>,
+    params: &LoraParams,
+    spec: &LossSpec<'_>,
+    blocks: &[BlockTrainables],
+    step: &StepInputs<'_>,
+    aux: Option<AuxStep<'_>>,
+) -> Result<(StepLosses, LoraParams, BlockSwapDiagnostics)> {
+    let (x_t_f32, target) = flow_velocity_batch(step.x0, step.noise, step.t)?;
+    let x_t = x_t_f32.as_dtype(spec.dtype)?;
+    let (diffusion_on, aux_on) = match &aux {
+        Some(a) => (a.plan.diffusion, !a.plan.aux.is_empty()),
+        None => (true, false),
+    };
+    let images = joint_images(step.references, &x_t);
+    let j = transformer.train_embed_joint(step.text, &images, step.t, step.layout)?;
+    mlx_gen::exec_policy::materialize_all(
+        [
+            &j.x,
+            &j.m.scale1,
+            &j.m.gate1,
+            &j.m.scale2,
+            &j.m.gate2,
+            &j.out_scale,
+            &j.cos,
+            &j.sin,
+            &target,
+            &x_t_f32,
+        ]
+        .into_iter()
+        .chain(step.mask_weight),
+    )?;
+
+    let num_blocks = transformer.num_blocks();
+    let block_slices: Vec<BlockParamSlice> = blocks
+        .iter()
+        .map(|b| BlockParamSlice {
+            keys: b.keys.clone(),
+        })
+        .collect();
+    let empty_tail = BlockParamSlice::default();
+
+    let step_out = streamed_checkpointed_vjp(
+        num_blocks,
+        vec![
+            j.x.clone(),
+            j.m.scale1.clone(),
+            j.m.gate1.clone(),
+            j.m.scale2.clone(),
+            j.m.gate2.clone(),
+        ],
+        params,
+        &block_slices,
+        &empty_tail,
+        true,
+        |layer| transformer.load_train_block(source, layer),
+        |layer, blk, state, blk_params| {
+            QwenImage21Transformer::forward_train_block(
+                layer,
+                blk,
+                state,
+                &j,
+                &blocks[layer],
+                blk_params,
+                spec.alpha,
+                spec.rank,
+                spec.lora_dtype,
+                LOKR_DTYPE,
+            )
+        },
+        |state, _tail_params| {
+            let v = transformer
+                .train_head_joint(&state[0], &j)
+                .map_err(mlx_exception)?;
+            let diffusion = if diffusion_on {
+                let diff = subtract(&v, &target)?;
+                Some(reduce_loss(&diff, step.mask_weight, spec.mae)?)
+            } else {
+                None
+            };
+            let aux_term = match &aux {
+                Some(a) if aux_on => {
+                    let x0_hat = Parameterization::FlowNoiseMinusX0 { sigma: step.t }
+                        .recover_x0(&x_t_f32, &v.as_dtype(Dtype::Float32)?)
+                        .and_then(|x| unpack_to_decoder_layout(&x, step.layout))
+                        .map_err(mlx_exception)?;
+                    a.path
+                        .aux_loss(a.plan, a.entry, &x0_hat)
+                        .map_err(mlx_exception)?
+                        .map(|t| t.weighted)
+                }
+                _ => None,
+            };
+            combine_step_loss(diffusion, aux_term).map_err(mlx_exception)
+        },
+    )?;
+
+    let losses = StepLosses {
+        total: step_out.loss,
+        diffusion: diffusion_on.then_some(step_out.loss),
+        aux: None,
+    };
+    Ok((losses, step_out.grads, step_out.diagnostics))
+}
+
 /// Qwen-Image 2.1's x0 decoder for the shared aux-loss builder (epic 2123 E8): TAEQI2.1
 /// (`madebyollin/taeqi2_1`, the 64-channel, 16× RGBA latent API — `F16Decoder`).
 fn taeqi2_1_decoder() -> mlx_gen_perceptual::DecoderSpec {
@@ -1744,6 +1863,7 @@ fn aux_driver(
 #[allow(clippy::too_many_arguments)]
 fn run_train_step(
     transformer: &mut QwenImage21Transformer,
+    stream_source: Option<&LazyBlockWeights>,
     params: &LoraParams,
     spec: &LossSpec<'_>,
     cfg: &TrainingConfig,
@@ -1761,21 +1881,28 @@ fn run_train_step(
         plan: &p.plan,
         entry: p.entry,
     });
-    compute_step_loss_grads(
-        transformer,
-        params,
-        spec,
-        &StepInputs {
-            x0: &item.x0,
-            text: &item.text,
-            layout: &item.layout,
-            references: &item.references,
-            noise: &draw.noise,
-            t: draw.t,
-            mask_weight: item.mask_weight.as_ref(),
-        },
-        aux,
-    )
+    let step_inputs = StepInputs {
+        x0: &item.x0,
+        text: &item.text,
+        layout: &item.layout,
+        references: &item.references,
+        noise: &draw.noise,
+        t: draw.t,
+        mask_weight: item.mask_weight.as_ref(),
+    };
+    if let (Some(blocks), Some(src)) = (spec.checkpoint, stream_source) {
+        let (losses, grads, _) = compute_step_loss_grads_streamed(
+            transformer,
+            Some(src),
+            params,
+            spec,
+            blocks,
+            &step_inputs,
+            aux,
+        )?;
+        return Ok((losses, grads));
+    }
+    compute_step_loss_grads(transformer, params, spec, &step_inputs, aux)
 }
 
 /// A resume must continue the same **training mode** (sc-24161): the checkpoint written at the
@@ -1890,6 +2017,7 @@ impl Trainer for QwenImage21Trainer {
         // trainer is a typed `Unsupported`, never a silently trained plain adapter.
         gen_core_train::validate_control_request(self.descriptor(), req)?;
         gen_core_train::validate_full_finetune_request(self.descriptor(), req)?;
+        gen_core_train::validate_qlora_request(TRAINER_ID, self.base_is_packed, &req.config)?;
         // Shared training-technique floor (epic 2123 E3): a technique this trainer does not
         // declare (e.g. `weight_noise_sigma > 0`) is a typed refusal, never silently ignored.
         gen_core_train::validate_training_techniques(self.descriptor(), req)?;
@@ -2023,10 +2151,12 @@ impl QwenImage21Trainer {
 
         // --- 3. the dense DiT, at the training compute dtype ---
         let mut transformer = loader::load_transformer(&self.root)?;
-        if transformer.is_quantized() {
+        let packed = transformer.is_quantized();
+        let qlora = gen_core_train::validate_qlora_request(TRAINER_ID, packed, cfg)?;
+        if packed && !qlora {
             return Err(quantized_base_refusal("the loaded DiT is packed"));
         }
-        if transformer.compute_dtype() != plan.compute_dtype {
+        if packed || transformer.compute_dtype() != plan.compute_dtype {
             transformer.cast_weights(plan.compute_dtype)?;
         }
         training_memory_trace("dit_loaded", None, Some(pool));
@@ -2089,8 +2219,41 @@ impl QwenImage21Trainer {
             )?),
             None => None,
         };
+        // SW-7433 (OPT-6): plan resident vs 1-block-window streamed residency against the
+        // physical device working-set budget intersected with any explicit `memory_limit_bytes`,
+        // releasing resident blocks and attaching `LazyBlockWeights` when streaming is selected.
+        let stream_source = if let Some(blocks_slice) = blocks.as_deref() {
+            let mib = 1u64 << 20;
+            let effective_budget = match (
+                self.memory_budget_override
+                    .or_else(mlx_gen::memory::recommended_working_set_bytes),
+                cfg.memory_limit_bytes,
+            ) {
+                (Some(hw), Some(limit)) => Some(hw.min(limit)),
+                (hw, limit) => hw.or(limit),
+            };
+            let residency_plan = plan_block_residency(
+                cfg,
+                512 * mib,
+                vec![650 * mib; transformer.num_blocks()],
+                0,
+                effective_budget,
+            )?;
+            let only_block_targets =
+                blocks_slice.iter().map(|b| b.keys.len()).sum::<usize>() == start.params.len();
+            if residency_plan.is_streamed() && only_block_targets {
+                let src = LazyBlockWeights::from_dir(&self.root.join("transformer"))?;
+                transformer.release_resident_blocks();
+                Some(src)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut family = QwenLoop {
             transformer: &mut transformer,
+            stream_source,
             req,
             saver: AdapterSaver {
                 adapter: &adapter,
@@ -2525,6 +2688,7 @@ fn resume_admitted(
 /// (edit-conditioned) previews.
 struct QwenLoop<'a> {
     transformer: &'a mut QwenImage21Transformer,
+    stream_source: Option<LazyBlockWeights>,
     req: &'a TrainingRequest,
     saver: AdapterSaver<'a>,
     spec: &'a LossSpec<'a>,
@@ -2547,6 +2711,7 @@ impl TrainLoopFamily for QwenLoop<'_> {
     fn micro_step(&mut self, step: u32, params: &LoraParams) -> Result<(f32, LoraParams)> {
         let (losses, grads) = run_train_step(
             self.transformer,
+            self.stream_source.as_ref(),
             params,
             self.spec,
             &self.req.config,
@@ -2614,6 +2779,9 @@ impl TrainLoopFamily for QwenLoop<'_> {
     ) -> Result<()> {
         let cfg = &self.req.config;
         let vae = self.vae.expect("previews render only with a resident VAE");
+        if let Some(ref src) = self.stream_source {
+            self.transformer.restore_blocks_from_source(src)?;
+        }
         self.saver.adapter.install_as(
             self.transformer,
             params,
@@ -2659,6 +2827,9 @@ impl TrainLoopFamily for QwenLoop<'_> {
                 )
             },
         );
+        if self.stream_source.is_some() {
+            self.transformer.release_resident_blocks();
+        }
         mlx_rs::memory::clear_cache();
         Ok(())
     }
@@ -3625,6 +3796,98 @@ mod tests {
         }
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED training::tests::checkpointed_grads_match_dense_for_lora_and_lokr");
+    }
+
+    #[test]
+    fn block_residency_planner_accounts_for_mlx_qwen_image_1_block_plus_trunk() {
+        let mib = 1u64 << 20;
+        let trunk = 512 * mib;
+        let per_block = 650 * mib;
+        let cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            ..Default::default()
+        };
+        let plan = plan_block_residency(
+            &cfg,
+            trunk,
+            vec![per_block; 60],
+            4096 * mib,
+            Some(16 * 1024 * mib),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.residency,
+            gen_core_train::ResolvedBlockResidency::Streamed1Block
+        );
+        assert_eq!(plan.window_blocks, 1);
+        assert_eq!(plan.peak_device_weight_bytes, trunk + per_block);
+        assert!(plan.fits_budget);
+    }
+
+    /// SW-7433 (AC1): tiny synthetic MLX Qwen-Image 2.1 DiT 1-step parity between resident
+    /// checkpointed training and 1-block-window streaming for LoRA & LoKr.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_matches_resident_checkpointed_grads() {
+        for network in [NetworkType::Lora, NetworkType::Lokr] {
+            let mut dit = tiny_dit();
+            let Built {
+                adapter,
+                params,
+                cfg,
+                paths,
+            } = build(&mut dit, network);
+            let params: LoraParams = params
+                .into_iter()
+                .enumerate()
+                .map(|(i, (k, v))| {
+                    let p =
+                        multiply(randn(v.shape(), 100 + i as u64), Array::from_f32(0.05)).unwrap();
+                    (k, p)
+                })
+                .collect();
+            mlx_gen::exec_policy::materialize_all(params.values()).unwrap();
+            let blocks = block_trainables(&mut dit, &paths, &params, &cfg).unwrap();
+            let (x0, ctx, noise) = fixed_batch(&dit);
+            let layout = t2i_layout();
+            let step = StepInputs {
+                x0: &x0,
+                text: &ctx,
+                layout: &layout,
+                references: &[],
+                noise: &noise,
+                t: 0.4,
+                mask_weight: None,
+            };
+            let ckpt_spec = LossSpec {
+                adapter: &adapter,
+                alpha: 4.0,
+                rank: 4.0,
+                mae: false,
+                dtype: Dtype::Float32,
+                lora_dtype: None,
+                checkpoint: Some(blocks.as_slice()),
+            };
+            let (l_res, g_res) = compute_loss_grads(&mut dit, &params, &ckpt_spec, &step).unwrap();
+            let (l_str, g_str, diag) = compute_step_loss_grads_streamed(
+                &dit, None, &params, &ckpt_spec, &blocks, &step, None,
+            )
+            .unwrap();
+            mlx_gen::exec_policy::materialize_all(g_res.values().chain(g_str.values())).unwrap();
+            assert_eq!(diag.peak_live_blocks, 1);
+            assert_eq!(diag.forward_stages, dit.num_blocks());
+            assert_eq!(diag.backward_stages, dit.num_blocks());
+            assert_eq!(diag.cache_clears, 2 * dit.num_blocks());
+            assert!(
+                (l_res - l_str.total).abs() <= 1e-4 * l_res.abs().max(1.0),
+                "mlx qwen {network:?} loss parity: resident {l_res} vs streamed {}",
+                l_str.total
+            );
+            let rel = max_rel_diff(&g_res, &g_str);
+            assert!(rel < 1e-3, "mlx qwen {network:?} grad max rel {rel:.2e}");
+        }
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED training::tests::streamed_1_block_matches_resident_checkpointed_grads");
     }
 
     #[test]
@@ -5663,8 +5926,10 @@ mod depth_anchoring_tests {
             lora_dtype: None,
             checkpoint: ckpt.then_some(f.blocks.as_slice()),
         };
-        let (l, g) =
-            run_train_step(&mut f.dit, &f.params, &spec, cfg, cache, schedule, path, n).unwrap();
+        let (l, g) = run_train_step(
+            &mut f.dit, None, &f.params, &spec, cfg, cache, schedule, path, n,
+        )
+        .unwrap();
         eval(g.values()).unwrap();
         (l, g)
     }
@@ -6104,5 +6369,22 @@ mod depth_anchoring_tests {
             .expect("must fail")
             .to_string();
         assert!(err.contains("TAEQI2.1"), "{err}");
+    }
+
+    #[test]
+    fn opt9_mlx_qwen_load_refuses_quant_by_default_and_rejects_non_q4_q8() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_spec = LoadSpec::new(mlx_gen::gen_core::WeightsSource::Dir(
+            dir.path().to_path_buf(),
+        ))
+        .with_quant(mlx_gen::gen_core::Quant::Q4);
+        let err = load_trainer(&default_spec).err().unwrap().to_string();
+        assert!(err.contains("dense"), "{err}");
+        let fp8_spec = LoadSpec::new(mlx_gen::gen_core::WeightsSource::Dir(
+            dir.path().to_path_buf(),
+        ))
+        .with_quant(mlx_gen::gen_core::Quant::Fp8Rowwise)
+        .with_allow_quantized_base(true);
+        assert!(load_trainer(&fp8_spec).is_err());
     }
 }

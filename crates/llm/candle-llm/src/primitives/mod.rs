@@ -25,6 +25,7 @@ pub mod gated_delta;
 pub mod head_rows;
 pub mod host_sync;
 pub mod kv_cache;
+pub(crate) mod lora;
 pub mod moe;
 pub mod nn;
 pub mod nvfp4_path;
@@ -91,7 +92,7 @@ pub use sampler::{
     with_reference_sampler, DeviceDraftDist, HostSampleReason, PackedMaskSlice, SamplerPath,
     SamplingParams, SplitMix64, TokenRng,
 };
-pub use step_kv_cache::{KvLayout, LayerKvShape, StepKvCache};
+pub use step_kv_cache::{KvLayout, LayerKvShape, SendStaticStepKvCache, StepKvCache};
 pub use switch::{ProcessSwitch, SwitchGuard};
 pub use weights::Weights;
 

@@ -128,6 +128,7 @@ impl AnimaQwen3 {
             yarn: None,
             mrope_section: None,
             gemma4: None,
+            quantization_overrides: Default::default(),
             activation_role: ActivationRole::LlmDecode,
         };
         let policy = anima_tap_policy();
