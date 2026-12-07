@@ -339,6 +339,25 @@ fn priced_request_bytes_full(
         DecodeRoute::Engine { drafts, .. } => drafts as usize + 1,
         DecodeRoute::Reference => crate::models::qwen35::REFERENCE_MAX_CHECKPOINTS,
     };
+    // Gemma 4 interleaves wide-head full-attention layers, narrow-head sliding layers, and
+    // optional KV-shared tail layers, and stores both KV and activations in its compute dtype
+    // (BF16 on CUDA). Price its exact per-layer `KvLayout` allocation in `m.kv_layout().dtype`
+    // rather than charging `widest_layer()` across every layer in FP32.
+    if let Decoder::Causal(m) = model {
+        if m.config().is_gemma4() {
+            let layout = m.kv_layout();
+            return gemma4_priced_request_bytes(
+                m.config(),
+                &layout,
+                m.moe_forward_bytes(admitted_prompt.max(retained)),
+                route,
+                admitted_prompt,
+                max_new_tokens,
+                vision_workspace,
+                graph_workspace,
+            );
+        }
+    }
     let geometry = model.prompt_memory_geometry(admitted_prompt, retained);
     core_llm::estimate_chunked_request_bytes_with_recurrent_copies(
         admitted_prompt,
@@ -348,6 +367,92 @@ fn priced_request_bytes_full(
         route.drafts(),
         EAGER_ATTN_QUERY_CHUNK_SIZE,
         1,
+    )
+}
+
+/// Request workspace bytes for a Gemma 4 [`CausalLm`] decoder using its exact per-layer
+/// [`KvLayout`](crate::primitives::KvLayout) and compute dtype (`layout.dtype`).
+///
+/// [`StepKvCache::preallocated`] allocates `admitted_prompt + max_new_tokens + route.drafts()`
+/// positions for every non-shared layer (it does not cap sliding layers to `sliding_window`) in
+/// `layout.dtype`, and rolls back rejected draft tokens in place without cloning the cache.
+#[allow(clippy::too_many_arguments)]
+fn gemma4_priced_request_bytes(
+    cfg: &ModelConfig,
+    layout: &crate::primitives::KvLayout,
+    moe_forward_bytes: u64,
+    route: DecodeRoute,
+    admitted_prompt: usize,
+    max_new_tokens: u32,
+    vision_workspace: u64,
+    graph_workspace: u64,
+) -> Option<u64> {
+    let prompt = u64::try_from(admitted_prompt).ok()?;
+    let drafts = u64::from(route.drafts());
+    let positions = prompt
+        .checked_add(u64::from(max_new_tokens))?
+        .checked_add(drafts)?;
+    let element_bytes = u64::try_from(layout.dtype.size_in_bytes()).ok()?;
+    if element_bytes == 0 {
+        return None;
+    }
+    let mut kv_per_pos = 0u64;
+    for layer in layout.layers.iter().flatten() {
+        let width = u64::try_from(layer.key_dim)
+            .ok()?
+            .checked_add(u64::try_from(layer.value_dim).ok()?)?;
+        let layer_bytes = u64::try_from(layer.kv_heads)
+            .ok()?
+            .checked_mul(width)?
+            .checked_mul(element_bytes)?;
+        kv_per_pos = kv_per_pos.checked_add(layer_bytes)?;
+    }
+    let kv_cache_bytes = kv_per_pos.checked_mul(positions)?;
+
+    let (widest_kv_heads, widest_head_dim) = layout.widest_layer();
+    let dense_inter = cfg.intermediate_size.max(0) as u64;
+    let expert_denom = 3u64
+        .checked_mul(element_bytes)?
+        .checked_mul(prompt.max(1))?;
+    let geometry = LlmMemoryGeometry {
+        query_heads: cfg.num_heads.max(0) as u64,
+        kv_heads: widest_kv_heads as u64,
+        head_dim: widest_head_dim as u64,
+        layers: cfg.num_layers as u64,
+        element_bytes,
+        // Attention scores / softmax upcast to FP32 even when compute dtype is BF16.
+        score_element_bytes: 4,
+        hidden_size: cfg.hidden_size.max(0) as u64,
+        intermediate_size: dense_inter.max(moe_forward_bytes.div_ceil(expert_denom)),
+        vocab_size: cfg.vocab_size.max(0) as u64,
+        recurrent_bytes: 0,
+    };
+
+    let attention_rows = prompt.min(EAGER_ATTN_QUERY_CHUNK_SIZE as u64);
+    let attention = prompt
+        .checked_mul(attention_rows)?
+        .checked_mul(geometry.query_heads)?
+        .checked_mul(geometry.score_element_bytes)?
+        .checked_mul(3)?;
+
+    // Static KV rollback rewinds the offset in place (zero cache clones), so speculative routes
+    // pay for the `drafts` overshoot positions already included in `kv_cache_bytes` plus the
+    // verify step's extra hidden/logits rows — never the legacy 2x KV-clone multiplier.
+    let verify_rows = drafts
+        .checked_mul(geometry.hidden_size.checked_add(geometry.vocab_size)?)?
+        .checked_mul(element_bytes)?;
+    let extra_workspace = vision_workspace
+        .checked_add(graph_workspace)?
+        .checked_add(verify_rows)?;
+
+    core_llm::estimate_tiled_request_bytes_with_kv_bytes(
+        admitted_prompt,
+        geometry,
+        extra_workspace,
+        0,
+        attention,
+        1,
+        kv_cache_bytes,
     )
 }
 

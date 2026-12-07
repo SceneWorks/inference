@@ -2366,38 +2366,11 @@ impl CausalLm {
     /// `v_head_dim` values), on the layer's own device; `None` for a Gemma 4 KV-shared tail layer,
     /// which caches nothing.
     pub fn kv_layout(&self) -> KvLayout {
-        let layers = (0..self.loaded_layers())
-            .map(|i| {
-                let device = self.layer_devices[i].clone();
-                if let Some(mla) = self.cfg.mla.filter(|_| self.cfg.is_mla()) {
-                    return Some(LayerKvShape {
-                        kv_heads: self.cfg.num_heads.max(0) as usize,
-                        key_dim: mla.q_head_dim().max(0) as usize,
-                        value_dim: mla.v_head_dim.max(0) as usize,
-                        device,
-                    });
-                }
-                if self
-                    .cfg
-                    .gemma4
-                    .as_deref()
-                    .is_some_and(|g| g.is_kv_shared(i))
-                {
-                    return None;
-                }
-                let la = self.cfg.layer_attention(i);
-                Some(LayerKvShape {
-                    kv_heads: la.num_kv_heads.max(0) as usize,
-                    key_dim: la.head_dim.max(0) as usize,
-                    value_dim: la.head_dim.max(0) as usize,
-                    device,
-                })
-            })
-            .collect();
-        KvLayout {
-            layers,
-            dtype: self.dtype,
-        }
+        kv_layout_for_config(
+            &self.cfg,
+            self.dtype,
+            &self.layer_devices[..self.loaded_layers()],
+        )
     }
 
     /// The most bytes the routed experts of any layer allocate for a forward of up to `rows` token
@@ -4617,6 +4590,41 @@ fn is_bidirectional_all_config(cfg: &ModelConfig) -> bool {
     cfg.gemma4
         .as_deref()
         .is_some_and(|g| g.bidirectional == Some(BidirectionalAttention::All))
+}
+
+/// Build a decoder's per-layer [`KvLayout`] directly from its [`ModelConfig`], compute [`DType`],
+/// and per-layer devices. Shared by [`CausalLm::kv_layout`] and weightless admission-pricing tests.
+pub(crate) fn kv_layout_for_config(
+    cfg: &ModelConfig,
+    dtype: DType,
+    layer_devices: &[Device],
+) -> KvLayout {
+    let layers = layer_devices
+        .iter()
+        .enumerate()
+        .map(|(i, dev)| {
+            let device = dev.clone();
+            if let Some(mla) = cfg.mla.filter(|_| cfg.is_mla()) {
+                return Some(LayerKvShape {
+                    kv_heads: cfg.num_heads.max(0) as usize,
+                    key_dim: mla.q_head_dim().max(0) as usize,
+                    value_dim: mla.v_head_dim.max(0) as usize,
+                    device,
+                });
+            }
+            if cfg.gemma4.as_deref().is_some_and(|g| g.is_kv_shared(i)) {
+                return None;
+            }
+            let la = cfg.layer_attention(i);
+            Some(LayerKvShape {
+                kv_heads: la.num_kv_heads.max(0) as usize,
+                key_dim: la.head_dim.max(0) as usize,
+                value_dim: la.head_dim.max(0) as usize,
+                device,
+            })
+        })
+        .collect();
+    KvLayout { layers, dtype }
 }
 
 fn check_causal_entrypoint_for_config(cfg: &ModelConfig, entrypoint: &str) -> Result<()> {

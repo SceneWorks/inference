@@ -1323,7 +1323,10 @@ impl LlamaProvider {
                     },
                 );
             }
-            if qwen4 && auto_exhausted && route.proposer() == ProposerKind::PromptLookup {
+            if (qwen4 || matches!(&self.model, Decoder::Causal(m) if m.config().is_gemma4()))
+                && auto_exhausted
+                && route.proposer() == ProposerKind::PromptLookup
+            {
                 drop(_cuda_graphs_scope);
                 drop(_progress);
                 return self.generate_resolving(
