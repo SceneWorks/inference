@@ -327,6 +327,11 @@ impl Tokenizer {
         self.structural.as_ref().is_none_or(|ids| ids.contains(&id))
     }
 
+    /// Whether the loaded chat format reserves dedicated tokens for reply markers.
+    pub fn has_dedicated_markers(&self) -> bool {
+        self.structural.is_some()
+    }
+
     /// Decode token ids back to text.
     pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String> {
         self.inner

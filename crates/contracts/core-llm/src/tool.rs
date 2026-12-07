@@ -280,6 +280,7 @@ pub struct ToolCallSegmenter {
     /// Parsed calls, in order.
     calls: Vec<ToolCall>,
     require_close: bool,
+    dedicated_markers: bool,
     /// First body byte after the last ordinary token. A structural delimiter cannot start earlier.
     non_structural_end: usize,
     completion: ToolCallCompletion,
@@ -330,15 +331,19 @@ impl ToolCallSegmenter {
             body: String::new(),
             calls: Vec::new(),
             require_close: false,
+            dedicated_markers: false,
             non_structural_end: 0,
             completion: ToolCallCompletion::Complete,
         }
     }
 
-    /// Require every tool call to end with its structural close marker. Configure before pushing
-    /// text. After [`Self::flush`], check [`Self::completion`] before taking calls.
-    pub fn require_close(mut self) -> Self {
+    /// Require every tool call to end with its structural close marker. Supply
+    /// [`Tokenizer::has_dedicated_markers`](crate::Tokenizer::has_dedicated_markers) for the
+    /// token source. Dedicated closing markers end the current block even when it is malformed.
+    /// Configure before pushing text. After [`Self::flush`], check [`Self::completion`].
+    pub fn require_close(mut self, dedicated_markers: bool) -> Self {
         self.require_close = true;
+        self.dedicated_markers = dedicated_markers;
         self
     }
 
@@ -417,16 +422,20 @@ impl ToolCallSegmenter {
                 let pos = searched + pos;
                 let call = self.parse_block(&self.body[..pos]);
                 if self.require_close && call.is_none() {
-                    // Tokenizers without dedicated markers can spell the close marker inside an
-                    // argument. Only a marker after a complete body can close a strict block.
-                    searched = pos + close.len();
-                    continue;
+                    if !self.dedicated_markers {
+                        // The same spelling may be part of a legacy tokenizer's argument text.
+                        searched = pos + close.len();
+                        continue;
+                    }
+                    self.calls.clear();
+                    self.completion = ToolCallCompletion::Incomplete;
                 }
                 searched = 0;
                 let rest = self.body[pos + close.len()..].to_string();
                 self.body.clear();
                 self.non_structural_end = 0;
-                if let Some(call) = call {
+                if let Some(call) = call.filter(|_| self.completion == ToolCallCompletion::Complete)
+                {
                     self.calls.push(call);
                 }
                 // Text after the close belongs to content; re-scan it for a following block.
@@ -1104,7 +1113,10 @@ mod tests {
                 ("call>", ToolCallCompletion::Complete, 2),
                 ("", ToolCallCompletion::Incomplete, 0),
             ] {
-                let mut seg = format.segmenter(&[weather_tool()]).unwrap().require_close();
+                let mut seg = format
+                    .segmenter(&[weather_tool()])
+                    .unwrap()
+                    .require_close(false);
                 let mut text = seg.push_token("answer <tool_call>", true);
                 for (piece, structural) in [
                     (body, false),
@@ -1129,7 +1141,7 @@ mod tests {
             "<function=get_weather><parameter=location>a</tool_call>b</parameter></function>",
             r#"{"name":"get_weather","arguments":{"location":"a</tool_call>b"}}"#,
         ] {
-            let mut seg = ToolCallSegmenter::new(&[weather_tool()]).require_close();
+            let mut seg = ToolCallSegmenter::new(&[weather_tool()]).require_close(false);
             let reply = format!("<tool_call>{body}</tool_call>");
             for ch in reply.chars() {
                 assert!(seg.push_token(ch.encode_utf8(&mut [0; 4]), true).is_empty());
@@ -1143,8 +1155,36 @@ mod tests {
     }
 
     #[test]
+    fn malformed_dedicated_block_invalidates_all_calls_at_its_close() {
+        let tools = [weather_tool()];
+        let body = "<function=get_weather><parameter=location>Paris</parameter></function>";
+        for parser in [
+            ToolCallSegmenter::new(&tools),
+            ToolCallSegmenter::qwen4(&tools),
+        ] {
+            let mut parser = parser.require_close(true);
+            let open = parser.syntax.open();
+            let close = parser.syntax.close();
+            for (body, expected_count) in [(body, 1), ("unfinished function", 0), (body, 0)] {
+                assert!(parser.push_token(open, true).is_empty());
+                assert!(parser.push_token(body, false).is_empty());
+                assert!(parser.push_token(close, true).is_empty());
+                assert!(!parser.in_call());
+                assert_eq!(parser.calls().len(), expected_count);
+            }
+            assert_eq!(parser.completion(), ToolCallCompletion::Incomplete);
+            assert_eq!(
+                parser.push_token("ordinary answer", false),
+                ["ordinary answer"]
+            );
+            assert!(parser.flush().is_empty());
+            assert!(parser.take_calls().is_empty());
+        }
+    }
+
+    #[test]
     fn strict_tool_completion_requires_marker_token_provenance() {
-        let mut seg = ToolCallSegmenter::qwen4(&[weather_tool()]).require_close();
+        let mut seg = ToolCallSegmenter::qwen4(&[weather_tool()]).require_close(true);
         seg.push_token("<tool_call>", true);
         seg.push_token(
             "<function=get_weather><parameter=location>a</tool_call>b</parameter></function>",
@@ -1156,7 +1196,7 @@ mod tests {
         assert_eq!(seg.completion(), ToolCallCompletion::Incomplete);
         assert!(seg.take_calls().is_empty());
 
-        let mut seg = ToolCallSegmenter::qwen4(&[weather_tool()]).require_close();
+        let mut seg = ToolCallSegmenter::qwen4(&[weather_tool()]).require_close(true);
         seg.push_token("<tool_call>", true);
         seg.push_token(
             "<function=get_weather><parameter=location>a</tool_call>b</parameter></function>",
@@ -1189,7 +1229,7 @@ mod tests {
             (r#","parameters":false"#, None),
         ] {
             let reply = format!(r#"<tool_call>{{"name":"lookup"{arguments}}}</tool_call>"#);
-            let mut seg = ToolCallSegmenter::new(&[]).require_close();
+            let mut seg = ToolCallSegmenter::new(&[]).require_close(false);
             assert!(seg.push(&reply).is_empty());
             assert!(seg.flush().is_empty());
             if let Some(expected) = expected {
