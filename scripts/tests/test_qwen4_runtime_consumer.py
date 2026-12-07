@@ -34,6 +34,24 @@ def metadata() -> dict:
     return {"packages": packages, "resolve": {"root": "consumer", "nodes": nodes}}
 
 
+def bundle_provenance(output: Path, tag: str) -> dict:
+    files = {name: name.encode() for name in ("runtime-manifest.json", f"{tag}.tar.gz",
+                                              f"{tag}.spdx.json", f"{tag}.model-licenses.json")}
+    checksums = "".join(f"{consumer.sha256(body)}  {name}\n" for name, body in files.items())
+    bundle = output / "bundle.zip"
+    with ZipFile(bundle, "w") as zipped:
+        for name, body in files.items():
+            zipped.writestr(name, body)
+        zipped.writestr("SHA256SUMS", checksums)
+    return {
+        "candidate_tag": CANDIDATE,
+        "run": {"head_sha": RUNTIME_SHA, "head_branch": tag, "path": ".github/workflows/ci.yml",
+                "event": "push", "conclusion": "success"},
+        "artifact": {"name": f"{tag}-source", "id": 42, "size_in_bytes": bundle.stat().st_size,
+                     "digest": f"sha256:{consumer.sha256(bundle.read_bytes())}"},
+    }
+
+
 class Qwen4ReleaseConsumerTest(unittest.TestCase):
     def test_resolver_preserves_exact_graph_and_only_drops_unused_declarations(self):
         bundle, target = consumer.TARGETS["candle"]
@@ -157,24 +175,15 @@ class Qwen4ReleaseConsumerTest(unittest.TestCase):
     def test_candidate_requires_passing_artifact_from_the_exact_tag(self):
         with TemporaryDirectory() as folder:
             output = Path(folder)
-            files = {name: name.encode() for name in ("runtime-manifest.json", f"{CANDIDATE}.tar.gz",
-                                                      f"{CANDIDATE}.spdx.json", f"{CANDIDATE}.model-licenses.json")}
-            checksums = "".join(f"{consumer.sha256(body)}  {name}\n" for name, body in files.items())
-            bundle = output / "bundle.zip"
-            with ZipFile(bundle, "w") as zipped:
-                for name, body in files.items():
-                    zipped.writestr(name, body)
-                zipped.writestr("SHA256SUMS", checksums)
-            provenance = {
-                "candidate_tag": CANDIDATE, "proof_mode": "candidate",
-                "run": {"head_sha": RUNTIME_SHA, "head_branch": CANDIDATE, "path": ".github/workflows/ci.yml",
-                        "event": "push", "conclusion": "success"},
-                "artifact": {"name": f"{CANDIDATE}-source", "id": 42, "size_in_bytes": bundle.stat().st_size,
-                             "digest": f"sha256:{consumer.sha256(bundle.read_bytes())}"},
-            }
             receipt = output / "bundle-provenance.json"
+            provenance = bundle_provenance(output, CANDIDATE)
+            receipt.write_text(json.dumps(provenance), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "bind this release candidate and proof mode"):
+                consumer.unpack_ci_bundle(output, CANDIDATE, RUNTIME_SHA, CANDIDATE, "candidate")
+            provenance["proof_mode"] = "candidate"
             for changes, error in (
                 ({"proof_mode": "final"}, "bind this release candidate and proof mode"),
+                ({"proof_mode": None}, "bind this release candidate and proof mode"),
                 ({"candidate_tag": f"{TAG}-rc.1"}, "bind this release candidate and proof mode"),
                 ({"run": {**provenance["run"], "head_branch": TAG}}, "passing tag CI run"),
                 ({"run": {**provenance["run"], "head_sha": PROOF_SHA}}, "passing tag CI run"),
@@ -188,6 +197,23 @@ class Qwen4ReleaseConsumerTest(unittest.TestCase):
                         consumer.unpack_ci_bundle(output, CANDIDATE, RUNTIME_SHA, CANDIDATE, "candidate")
             receipt.write_text(json.dumps(provenance), encoding="utf-8")
             self.assertEqual(consumer.unpack_ci_bundle(output, CANDIDATE, RUNTIME_SHA, CANDIDATE, "candidate"),
+                             provenance)
+
+    def test_legacy_provenance_requires_the_exact_final_binding(self):
+        with TemporaryDirectory() as folder:
+            output = Path(folder)
+            provenance = bundle_provenance(output, TAG)
+            receipt = output / "bundle-provenance.json"
+            receipt.write_text(json.dumps(provenance), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "expected the final tag"):
+                consumer.unpack_ci_bundle(output, CANDIDATE, RUNTIME_SHA, CANDIDATE, "final")
+            with self.assertRaisesRegex(ValueError, "passing tag CI run"):
+                consumer.unpack_ci_bundle(output, TAG, PROOF_SHA, CANDIDATE, "final")
+            receipt.write_text(json.dumps({**provenance, "proof_mode": None}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "bind this release candidate and proof mode"):
+                consumer.unpack_ci_bundle(output, TAG, RUNTIME_SHA, CANDIDATE, "final")
+            receipt.write_text(json.dumps(provenance), encoding="utf-8")
+            self.assertEqual(consumer.unpack_ci_bundle(output, TAG, RUNTIME_SHA, CANDIDATE, "final"),
                              provenance)
 
     def test_candidate_requires_complete_strict_q4_turns(self):
