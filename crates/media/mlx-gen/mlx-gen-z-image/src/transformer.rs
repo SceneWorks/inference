@@ -1434,12 +1434,14 @@ impl ZImageTransformer {
     }
 
     /// Number of main transformer layers in the config (`SW-7433`).
+    #[cfg(feature = "training")]
     pub(crate) fn num_main_layers(&self) -> usize {
         self.cfg.n_layers
     }
 
     /// Release all resident main `layers` once 1-block-window training streaming is armed
     /// (`SW-7433`).
+    #[cfg(feature = "training")]
     pub(crate) fn release_resident_layers(&mut self) -> usize {
         let count = self.layers.len();
         self.layers.clear();
@@ -1450,6 +1452,7 @@ impl ZImageTransformer {
 
     /// Re-materialize resident main `layers` from `source` (used around periodic preview rendering
     /// while 1-block-window streaming is enabled, `SW-7433`).
+    #[cfg(feature = "training")]
     pub(crate) fn restore_layers_from_source(
         &mut self,
         source: &mlx_gen::train::block_swap::LazyBlockWeights,
@@ -1469,6 +1472,7 @@ impl ZImageTransformer {
 
     /// Run pre-main embedders + `noise_refiner` + `context_refiner`, returning
     /// `(unified, t_emb, x_len)` (`SW-7433`).
+    #[cfg(feature = "training")]
     pub(crate) fn train_pre_main(
         &self,
         prep: &Prepared,
@@ -1535,6 +1539,7 @@ impl ZImageTransformer {
     }
 
     /// Run post-main `final_layer` + unpatchify + negate (`SW-7433`).
+    #[cfg(feature = "training")]
     pub(crate) fn train_post_main(
         &self,
         unified: &Array,
@@ -1552,6 +1557,7 @@ impl ZImageTransformer {
     }
 
     /// Load a single Z-Image main layer on demand for 1-block-window streaming (`SW-7433`).
+    #[cfg(feature = "training")]
     pub(crate) fn load_train_layer(
         &self,
         source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
@@ -1584,6 +1590,7 @@ impl ZImageTransformer {
     }
 
     /// Run one Z-Image main layer with explicit trainable LoRA factors (`SW-7433`).
+    #[cfg(feature = "training")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_train_layer(
         index: usize,

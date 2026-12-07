@@ -684,6 +684,7 @@ pub struct CosmosDiT {
     /// a rung-4 request on an eagerly materialized generator is a typed rejection rather than a
     /// silent resident execution. See [`crate::residency`].
     block_stream: Option<crate::residency::AnimaBlockStream>,
+    #[allow(dead_code)]
     dit_prefix: String,
     norm_out: AdaLayerNorm,
     proj_out: AdaptableLinear, // final_layer.linear

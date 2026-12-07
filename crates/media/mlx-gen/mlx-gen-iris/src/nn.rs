@@ -451,6 +451,7 @@ pub struct Linear {
 }
 
 impl Linear {
+    #[cfg(feature = "training")]
     pub(crate) fn from_adapted(inner: AdaptableLinear, compute: Dtype) -> Self {
         Self {
             inner,

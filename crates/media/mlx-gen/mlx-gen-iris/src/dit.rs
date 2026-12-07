@@ -943,6 +943,7 @@ impl IrisDiT {
     /// Trunk-only skeleton for 1-block-window streamed adapter training (`SW-7433`): keeps
     /// `y_embedder` (layer + refiner blocks), embedders, modulation cores, and final layer
     /// resident while leaving `blocks` and `pixel_blocks` empty to be streamed 1 block at a time.
+    #[cfg(feature = "training")]
     pub(crate) fn from_weights_deferred_trunk(
         w: &Weights,
         cfg: &ModelConfig,
