@@ -75,8 +75,10 @@ def proof_tag(candidate: str, tag: str | None, proof_mode: str) -> str:
 
 def unpack_ci_bundle(output: Path, tag: str, commit: str, candidate: str, proof_mode: str) -> dict:
     provenance = json.loads((output / "bundle-provenance.json").read_bytes())
-    if (provenance["candidate_tag"], provenance["proof_mode"]) != (candidate, proof_mode):
+    legacy_mode = "final" if proof_mode == "final" else None
+    if (provenance["candidate_tag"], provenance.get("proof_mode", legacy_mode)) != (candidate, proof_mode):
         raise ValueError("hosted precheck did not bind this release candidate and proof mode")
+    proof_tag(candidate, tag, proof_mode)
     run, artifact = provenance["run"], provenance["artifact"]
     if (run["head_sha"], run["head_branch"], run["path"], run["event"], run["conclusion"]) != (
             commit, tag, ".github/workflows/ci.yml", "push", "success"):
