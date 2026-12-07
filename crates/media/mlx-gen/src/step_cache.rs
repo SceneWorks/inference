@@ -15,7 +15,9 @@
 //! - **MLX lazy-graph discipline**: captured residuals (`prev_r0` and `cached_tail`) are explicitly
 //!   materialized via [`crate::exec_policy::materialize`] so cached arrays never hold references
 //!   to streamed block weights and never defeat memory-ladder rung 4.
-//! - **R4 block-streaming compatibility**: [`StepCacheBlockHooks`] returns
+//! - **R4 block-streaming compatibility**: the [`BlockStackHooks`] adapters
+//!   ([`StepCacheSingleBlockHooks`], [`StepCachePairFirstBlockHooks`],
+//!   [`StepCachePairBothBlockHooks`], and [`StepCacheDeferredTailPairSecondHooks`]) return
 //!   [`BlockPreResult::SkipBlock`] for `blocks[1..]` on cache hits, skipping both weight loading
 //!   and block execution.
 

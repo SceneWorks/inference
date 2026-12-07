@@ -967,10 +967,10 @@ fn validate_weights_free_contract_identity(
             spec.offload_policy,
             OffloadPolicy::Resident | OffloadPolicy::Sequential
         )
-        || !spec
+        || spec
             .resolved_route
             .as_deref()
-            .is_none_or(|id| id == crate::MODEL_ID)
+            .is_some_and(|id| id != crate::MODEL_ID)
     {
         return Err(gen_core::Error::Unsupported(format!(
             "{}: weights-free SVD witness requires the dense bf16 directory route",
