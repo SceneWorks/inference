@@ -462,18 +462,18 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         family: crate::BlockDraftFamily::Gemma4,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "bf16",
-        prefer: true,
-        reason: "SW-7413 default: parallel DFlash2 block draft preferred on dense BF16 MLX \
-                 (SW-7416 real-weight sweep pending)",
+        prefer: false,
+        reason: "SW-7416 AT3 MLX (run 47739196379, Apple M3 Ultra): assistant-31b 11.4 tok/s \
+                 (1.51x vs plain 7.6) beats DFlash2 9.2 tok/s (1.22x)",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
         family: crate::BlockDraftFamily::Gemma4,
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q8",
-        prefer: false,
-        reason: "SW-7413 default: compact KV-shared assistant preferred on Q8 MLX \
-                 (SW-7416 real-weight sweep pending)",
+        prefer: true,
+        reason: "SW-7416 AT3 MLX (run 47739189445, Apple M3 Ultra): DFlash2 22.0 tok/s \
+                 (1.53x vs plain 14.4) beats assistant-31b 20.2 tok/s (1.41x)",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::Mlx,
@@ -481,8 +481,8 @@ pub const AUTO_BLOCK_DRAFT_DECISIONS: &[AutoBlockDraftDecision] = &[
         format: crate::BlockDraftFormat::DFlash2,
         tier: "q4",
         prefer: false,
-        reason: "SW-7413 default: compact KV-shared assistant preferred on Q4 MLX \
-                 (SW-7416 real-weight sweep pending)",
+        reason: "SW-7416 AT3 MLX (run 47739182817, Apple M3 Ultra): assistant-31b 29.1 tok/s \
+                 (1.21x vs plain 24.0) beats DFlash2 28.2 tok/s (1.17x)",
     },
     AutoBlockDraftDecision {
         backend: crate::DecodeBackend::CandleCpu,
@@ -548,23 +548,23 @@ pub const GEMMA4_31B_DRAFT_PREFERENCES: &[Gemma4DraftPreference] = &[
     Gemma4DraftPreference {
         backend: crate::DecodeBackend::Mlx,
         tier: "bf16",
-        preferred: crate::SpeculativeProposer::BlockDraft,
-        reason: "SW-7413 default: parallel DFlash2 block draft preferred on dense BF16 MLX \
-                 (SW-7416 real-weight sweep pending)",
+        preferred: crate::SpeculativeProposer::DraftModel,
+        reason: "SW-7416 AT3 MLX (run 47739196379, Apple M3 Ultra): assistant-31b 11.4 tok/s \
+                 (1.51x vs plain 7.6) beats DFlash2 9.2 tok/s (1.22x)",
     },
     Gemma4DraftPreference {
         backend: crate::DecodeBackend::Mlx,
         tier: "q8",
-        preferred: crate::SpeculativeProposer::DraftModel,
-        reason: "SW-7413 default: compact KV-shared assistant preferred on Q8 MLX \
-                 (SW-7416 real-weight sweep pending)",
+        preferred: crate::SpeculativeProposer::BlockDraft,
+        reason: "SW-7416 AT3 MLX (run 47739189445, Apple M3 Ultra): DFlash2 22.0 tok/s \
+                 (1.53x vs plain 14.4) beats assistant-31b 20.2 tok/s (1.41x)",
     },
     Gemma4DraftPreference {
         backend: crate::DecodeBackend::Mlx,
         tier: "q4",
         preferred: crate::SpeculativeProposer::DraftModel,
-        reason: "SW-7413 default: compact KV-shared assistant preferred on Q4 MLX \
-                 (SW-7416 real-weight sweep pending)",
+        reason: "SW-7416 AT3 MLX (run 47739182817, Apple M3 Ultra): assistant-31b 29.1 tok/s \
+                 (1.21x vs plain 24.0) beats DFlash2 28.2 tok/s (1.17x)",
     },
     Gemma4DraftPreference {
         backend: crate::DecodeBackend::CandleCpu,

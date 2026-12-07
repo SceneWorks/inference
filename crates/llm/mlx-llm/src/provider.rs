@@ -6684,11 +6684,30 @@ impl LlamaProvider {
         ))
     }
 
+    /// Whether `speculative: auto` resolves directly to plain decoding (`ProposerKind::None`),
+    /// skipping both `DraftModel` and `PromptLookup` on MLX Gemma 4 26B-A4B MoE.
+    ///
+    /// SW-7416 AT3 MLX calibration (Apple M3 Ultra, `describe` at budget 560): plain decode
+    /// beats `assistant-26b-a4b` across every tier:
+    /// - `q4` (run `47739202653`): plain `92.6 tok/s`, assistant `51.8` (`0.56x`), old auto `70.5` (`0.76x`)
+    /// - `q8` (run `47739209335`): plain `71.7 tok/s`, assistant `54.7` (`0.76x`), old auto `62.1` (`0.87x`)
+    /// - `bf16` (run `47739215865`): plain `50.6 tok/s`, assistant `38.6` (`0.76x`), old auto `42.8` (`0.85x`)
+    ///
+    /// Explicit `Speculative::Proposer { .. }` requests still run the requested proposer.
+    pub(crate) fn auto_prefers_plain_gemma4_moe_mlx(&self) -> bool {
+        matches!(
+            &self.model,
+            Decoder::Causal(model)
+                if model.config().is_gemma4() && model.config().gemma4_moe().is_some()
+        )
+    }
+
     /// Whether `auto` prefers this provider's resident Gemma 4 assistant (`DraftModel`) over a
     /// co-resident block draft on MLX at the target's resident tier (SW-7413 AC2).
     pub(crate) fn auto_prefers_draft_model(&self) -> bool {
         if self.assistant_draft.is_none()
             || self.model.block_draft_family() != core_llm::BlockDraftFamily::Gemma4
+            || self.auto_prefers_plain_gemma4_moe_mlx()
         {
             return false;
         }
@@ -6714,16 +6733,19 @@ impl LlamaProvider {
             plan.fallbacks
                 .push(core_llm::PROMPT_LOOKUP_NOT_ADMITTED.to_string());
         }
-        let has_mtp =
-            !flags.mtp_withheld && matches!(&self.model, Decoder::Qwen35(m) if m.has_mtp());
-        let has_block = self.block_draft.is_some()
+        let plain_only = self.auto_prefers_plain_gemma4_moe_mlx();
+        let has_mtp = !plain_only
+            && !flags.mtp_withheld
+            && matches!(&self.model, Decoder::Qwen35(m) if m.has_mtp());
+        let has_block = !plain_only
+            && self.block_draft.is_some()
             && matches!(&self.model, Decoder::Qwen35(_) | Decoder::Causal(_));
-        let has_draft = self.draft.is_some() || self.assistant_draft.is_some();
+        let has_draft = !plain_only && (self.draft.is_some() || self.assistant_draft.is_some());
         plan.candidates.retain(|c| match c.proposer {
             ProposerKind::Mtp => has_mtp && !gemma4_unified_mm_request,
             ProposerKind::BlockDraft => has_block && !gemma4_unified_mm_request,
             ProposerKind::DraftModel => has_draft,
-            ProposerKind::PromptLookup => !flags.prompt_lookup_withheld,
+            ProposerKind::PromptLookup => !plain_only && !flags.prompt_lookup_withheld,
             ProposerKind::None => true,
         });
         if !plan
@@ -6872,43 +6894,47 @@ impl LlamaProvider {
         let speculative_mode = req.speculative_or(self.speculative_default);
         let (plan, mut fallbacks, mut adaptive_plan) =
             if speculative_mode == core_llm::Speculative::Auto {
-                let raw_plan = core_llm::resolve_auto_candidates(
-                    &self.descriptor.capabilities,
-                    core_llm::AutoCandidateContext {
-                        auto_prefers_block_draft: !flags.block_draft_withheld
-                            && self.auto_prefers_block_draft(),
-                        auto_prefers_draft_model: !flags.draft_model_withheld
-                            && self.auto_prefers_draft_model(),
-                        block_draft_withheld: flags.block_draft_withheld,
-                        draft_model_withheld: flags.draft_model_withheld,
-                        draft_context: self.draft_context(),
-                        prompt_tokens: admitted_prompt,
-                        max_new_tokens: req.max_new_tokens,
-                    },
-                );
-                let filtered = self.filter_auto_plan(raw_plan, gemma4_mm_request, flags);
-                let primary = filtered.primary();
-                let plan = match primary.proposer {
-                    ProposerKind::None => core_llm::SpeculativePlan::Off,
-                    ProposerKind::Mtp => core_llm::SpeculativePlan::Run {
-                        proposer: SpeculativeProposer::Mtp,
-                        depth: primary.recommended_depth,
-                    },
-                    ProposerKind::PromptLookup => core_llm::SpeculativePlan::Run {
-                        proposer: SpeculativeProposer::PromptLookup,
-                        depth: primary.recommended_depth,
-                    },
-                    ProposerKind::DraftModel => core_llm::SpeculativePlan::Run {
-                        proposer: SpeculativeProposer::DraftModel,
-                        depth: primary.recommended_depth,
-                    },
-                    ProposerKind::BlockDraft => core_llm::SpeculativePlan::Run {
-                        proposer: SpeculativeProposer::BlockDraft,
-                        depth: primary.recommended_depth,
-                    },
-                };
-                let fb = filtered.fallbacks.clone();
-                (plan, fb, Some(filtered))
+                if self.auto_prefers_plain_gemma4_moe_mlx() {
+                    (core_llm::SpeculativePlan::Off, Vec::new(), None)
+                } else {
+                    let raw_plan = core_llm::resolve_auto_candidates(
+                        &self.descriptor.capabilities,
+                        core_llm::AutoCandidateContext {
+                            auto_prefers_block_draft: !flags.block_draft_withheld
+                                && self.auto_prefers_block_draft(),
+                            auto_prefers_draft_model: !flags.draft_model_withheld
+                                && self.auto_prefers_draft_model(),
+                            block_draft_withheld: flags.block_draft_withheld,
+                            draft_model_withheld: flags.draft_model_withheld,
+                            draft_context: self.draft_context(),
+                            prompt_tokens: admitted_prompt,
+                            max_new_tokens: req.max_new_tokens,
+                        },
+                    );
+                    let filtered = self.filter_auto_plan(raw_plan, gemma4_mm_request, flags);
+                    let primary = filtered.primary();
+                    let plan = match primary.proposer {
+                        ProposerKind::None => core_llm::SpeculativePlan::Off,
+                        ProposerKind::Mtp => core_llm::SpeculativePlan::Run {
+                            proposer: SpeculativeProposer::Mtp,
+                            depth: primary.recommended_depth,
+                        },
+                        ProposerKind::PromptLookup => core_llm::SpeculativePlan::Run {
+                            proposer: SpeculativeProposer::PromptLookup,
+                            depth: primary.recommended_depth,
+                        },
+                        ProposerKind::DraftModel => core_llm::SpeculativePlan::Run {
+                            proposer: SpeculativeProposer::DraftModel,
+                            depth: primary.recommended_depth,
+                        },
+                        ProposerKind::BlockDraft => core_llm::SpeculativePlan::Run {
+                            proposer: SpeculativeProposer::BlockDraft,
+                            depth: primary.recommended_depth,
+                        },
+                    };
+                    let fb = filtered.fallbacks.clone();
+                    (plan, fb, Some(filtered))
+                }
             } else {
                 let resolution = core_llm::resolve_speculative_with(
                     speculative_mode,

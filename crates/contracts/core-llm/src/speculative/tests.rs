@@ -1927,11 +1927,11 @@ fn gemma4_31b_dual_draft_preference_table_and_auto_fallback() {
     }
     assert_eq!(
         gemma4_31b_preferred_proposer(DecodeBackend::Mlx, R::Dense),
-        SpeculativeProposer::BlockDraft
+        SpeculativeProposer::DraftModel
     );
     assert_eq!(
         gemma4_31b_preferred_proposer(DecodeBackend::Mlx, R::Bits(8)),
-        SpeculativeProposer::DraftModel
+        SpeculativeProposer::BlockDraft
     );
     assert_eq!(
         gemma4_31b_preferred_proposer(DecodeBackend::Mlx, R::Bits(4)),

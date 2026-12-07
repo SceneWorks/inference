@@ -9919,8 +9919,9 @@ fn gemma4_31b_dflash2_load_pricing_and_dual_draft_auto_policy() {
     assert_eq!(dual.draft_source.as_deref(), Some("assistant"));
     assert_eq!(dual.block_draft_source.as_deref(), Some("dflash2"));
 
-    // MLX per-tier preference: BF16 prefers BlockDraft, Q8/Q4 prefer DraftModel; either
-    // falls back to the other installed draft if withheld.
+    // MLX per-tier preference (SW-7416 AT3 calibrated): Q8 prefers BlockDraft (DFlash2 22.0 vs
+    // assistant 20.2 tok/s), BF16 and Q4 prefer DraftModel (assistant 11.4 vs 9.2, 29.1 vs 28.2);
+    // each falls back to the other installed draft if withheld.
     let mut caps = provider_descriptor().capabilities;
     caps.speculative = vec![
         ProposerCapabilities {
@@ -9935,24 +9936,24 @@ fn gemma4_31b_dflash2_load_pricing_and_dual_draft_auto_policy() {
         },
         prompt_lookup_capabilities(8),
     ];
-    let bf16_pref = core_llm::gemma4_31b_preferred_proposer(
+    let q8_pref = core_llm::gemma4_31b_preferred_proposer(
         core_llm::DecodeBackend::Mlx,
-        core_llm::ResidentQuantization::Dense,
+        core_llm::ResidentQuantization::Bits(8),
     );
-    assert_eq!(bf16_pref, SpeculativeProposer::BlockDraft);
-    let bf16_plan = core_llm::resolve_auto_candidates(
+    assert_eq!(q8_pref, SpeculativeProposer::BlockDraft);
+    let q8_plan = core_llm::resolve_auto_candidates(
         &caps,
         core_llm::AutoCandidateContext {
-            auto_prefers_block_draft: bf16_pref == SpeculativeProposer::BlockDraft,
-            auto_prefers_draft_model: bf16_pref == SpeculativeProposer::DraftModel,
+            auto_prefers_block_draft: q8_pref == SpeculativeProposer::BlockDraft,
+            auto_prefers_draft_model: q8_pref == SpeculativeProposer::DraftModel,
             draft_context: 262_144,
             prompt_tokens: 64,
             max_new_tokens: 64,
             ..Default::default()
         },
     );
-    assert_eq!(bf16_plan.primary().proposer, ProposerKind::BlockDraft);
-    let bf16_fallback = core_llm::resolve_auto_candidates(
+    assert_eq!(q8_plan.primary().proposer, ProposerKind::BlockDraft);
+    let q8_fallback = core_llm::resolve_auto_candidates(
         &caps,
         core_llm::AutoCandidateContext {
             auto_prefers_block_draft: true,
@@ -9963,27 +9964,28 @@ fn gemma4_31b_dflash2_load_pricing_and_dual_draft_auto_policy() {
             ..Default::default()
         },
     );
-    assert_eq!(bf16_fallback.primary().proposer, ProposerKind::DraftModel);
+    assert_eq!(q8_fallback.primary().proposer, ProposerKind::DraftModel);
 
-    for bits in [4u32, 8] {
-        let q_pref = core_llm::gemma4_31b_preferred_proposer(
-            core_llm::DecodeBackend::Mlx,
-            core_llm::ResidentQuantization::Bits(bits),
-        );
-        assert_eq!(q_pref, SpeculativeProposer::DraftModel);
-        let q_plan = core_llm::resolve_auto_candidates(
+    for resident in [
+        core_llm::ResidentQuantization::Dense,
+        core_llm::ResidentQuantization::Bits(4),
+    ] {
+        let d_pref =
+            core_llm::gemma4_31b_preferred_proposer(core_llm::DecodeBackend::Mlx, resident);
+        assert_eq!(d_pref, SpeculativeProposer::DraftModel);
+        let d_plan = core_llm::resolve_auto_candidates(
             &caps,
             core_llm::AutoCandidateContext {
-                auto_prefers_block_draft: q_pref == SpeculativeProposer::BlockDraft,
-                auto_prefers_draft_model: q_pref == SpeculativeProposer::DraftModel,
+                auto_prefers_block_draft: d_pref == SpeculativeProposer::BlockDraft,
+                auto_prefers_draft_model: d_pref == SpeculativeProposer::DraftModel,
                 draft_context: 262_144,
                 prompt_tokens: 64,
                 max_new_tokens: 64,
                 ..Default::default()
             },
         );
-        assert_eq!(q_plan.primary().proposer, ProposerKind::DraftModel);
-        let q_fallback = core_llm::resolve_auto_candidates(
+        assert_eq!(d_plan.primary().proposer, ProposerKind::DraftModel);
+        let d_fallback = core_llm::resolve_auto_candidates(
             &caps,
             core_llm::AutoCandidateContext {
                 auto_prefers_draft_model: true,
@@ -9994,6 +9996,6 @@ fn gemma4_31b_dflash2_load_pricing_and_dual_draft_auto_policy() {
                 ..Default::default()
             },
         );
-        assert_eq!(q_fallback.primary().proposer, ProposerKind::BlockDraft);
+        assert_eq!(d_fallback.primary().proposer, ProposerKind::BlockDraft);
     }
 }
