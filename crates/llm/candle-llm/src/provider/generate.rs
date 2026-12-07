@@ -632,7 +632,7 @@ impl LlamaProvider {
                         "strict tool-call completion requires a tagged tool format".into(),
                     )
                 })?;
-            Some(segmenter.require_close())
+            Some(segmenter.require_close(self.tokenizer.has_dedicated_markers()))
         };
         #[cfg(test)]
         if let Some(ids) = super::tests::take_scripted_tool_reply() {
