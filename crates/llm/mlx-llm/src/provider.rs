@@ -1534,29 +1534,6 @@ pub struct LlamaProvider {
     offload_policy: core_llm::OffloadPolicy,
 }
 
-// A failing load unwinds partial arrays before this earlier-declared guard.
-// Fence both retained streams on that failure, without replacing its primary error.
-struct LoadFailureFence<F: FnOnce() -> CoreResult<()>> {
-    fence: Option<F>,
-}
-impl<F: FnOnce() -> CoreResult<()>> LoadFailureFence<F> {
-    fn new(fence: F) -> Self {
-        Self { fence: Some(fence) }
-    }
-    fn disarm(&mut self) {
-        self.fence = None;
-    }
-}
-impl<F: FnOnce() -> CoreResult<()>> Drop for LoadFailureFence<F> {
-    fn drop(&mut self) {
-        if let Some(fence) = self.fence.take() {
-            if let Err(error) = fence() {
-                eprintln!("mlx-llama partial-load synchronization failed; original load error preserved, no reclamation claimed: {error}");
-            }
-        }
-    }
-}
-
 /// A resident Gemma 4 assistant draft (`Gemma4AssistantForCausalLM`, SW-7411).
 struct ResidentGemma4Assistant {
     draft: Gemma4AssistantDraft,
@@ -2503,55 +2480,58 @@ impl LlamaProvider {
         );
 
         let load_streams = Self::new_execution_fence();
-        let mut failed_load_fence = LoadFailureFence::new(move || {
-            load_streams
-                .synchronize(crate::primitives::synchronize_stream)
-                .map_err(to_core)
-        });
-        let mut provider = Self::load_admitted(
-            spec,
-            quant,
-            materialize_campaign_weights,
-            validated_adapter.as_ref(),
-            native_head,
-        )?
-        .with_prefix_budget(prefix_budget);
-        provider.load_report.requested = spec.quantize;
-        // The load's own fallbacks (a refused companion head) join what the decoder's load named
-        // (a configured native MTP head the snapshot does not carry).
-        provider.load_report.fallbacks.splice(0..0, fallbacks);
-        provider.attach_mtp_head(mtp_head.map(|(head, _)| head));
-        provider.load_report.record_prefix_budget(
-            core_llm::DecodeBackend::Mlx,
-            spec.prefix_cache_bytes,
-            prefix_budget,
-        );
-        match draft {
-            DraftPlan::None => {}
-            DraftPlan::Refused(report) => provider.load_report.record_draft(report),
-            DraftPlan::Load(draft_spec) => provider.attach_draft(&draft_spec),
-        }
-        match block_draft_plan {
-            DraftPlan::None => {}
-            DraftPlan::Refused(report) => provider.load_report.record_block_draft(report),
-            DraftPlan::Load(block_spec) => {
-                let path = block_spec.source_path();
-                match core_llm::BlockDraftFormat::of_dir(path) {
-                    Some(format) => provider.attach_block_draft_recorded(&block_spec, format, true),
-                    None => provider.load_report.record_block_draft(DraftReport::refused(
-                        path.to_string_lossy().into_owned(),
-                        core_llm::BlockDraftRefusal::Format(
-                            "block_draft_source does not declare a supported block-draft architecture"
-                                .into(),
-                        )
-                        .to_string(),
-                    )),
+        core_llm::error::with_load_failure_fence(
+            || {
+                load_streams
+                    .synchronize(crate::primitives::synchronize_stream)
+                    .map_err(to_core)
+            },
+            || {
+                let mut provider = Self::load_admitted(
+                    spec,
+                    quant,
+                    materialize_campaign_weights,
+                    validated_adapter.as_ref(),
+                    native_head,
+                )?
+                .with_prefix_budget(prefix_budget);
+                provider.load_report.requested = spec.quantize;
+                // The load's own fallbacks (a refused companion head) join what the decoder's load named
+                // (a configured native MTP head the snapshot does not carry).
+                provider.load_report.fallbacks.splice(0..0, fallbacks);
+                provider.attach_mtp_head(mtp_head.map(|(head, _)| head));
+                provider.load_report.record_prefix_budget(
+                    core_llm::DecodeBackend::Mlx,
+                    spec.prefix_cache_bytes,
+                    prefix_budget,
+                );
+                match draft {
+                    DraftPlan::None => {}
+                    DraftPlan::Refused(report) => provider.load_report.record_draft(report),
+                    DraftPlan::Load(draft_spec) => provider.attach_draft(&draft_spec),
                 }
-            }
-        }
-        spec.verify_source_pins()?;
-        failed_load_fence.disarm();
-        Ok(provider)
+                match block_draft_plan {
+                    DraftPlan::None => {}
+                    DraftPlan::Refused(report) => provider.load_report.record_block_draft(report),
+                    DraftPlan::Load(block_spec) => {
+                        let path = block_spec.source_path();
+                        match core_llm::BlockDraftFormat::of_dir(path) {
+                            Some(format) => provider.attach_block_draft_recorded(&block_spec, format, true),
+                            None => provider.load_report.record_block_draft(DraftReport::refused(
+                                path.to_string_lossy().into_owned(),
+                                core_llm::BlockDraftRefusal::Format(
+                                    "block_draft_source does not declare a supported block-draft architecture"
+                                        .into(),
+                                )
+                                .to_string(),
+                            )),
+                        }
+                    }
+                }
+                spec.verify_source_pins()?;
+                Ok(provider)
+            },
+        )
     }
 
     /// Load the draft `spec` names beside this target and keep it only if it can propose for it

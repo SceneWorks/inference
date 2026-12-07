@@ -141,7 +141,7 @@ pub use constraint::{
 };
 pub use defaults::{speculative_default, DecodeBackend, DecodeDefaults, RecommendedDepths};
 pub use detok::IncrementalDetok;
-pub use error::{Error, FileUnreadable, RequestResourceExhausted, Result};
+pub use error::{Error, FileUnreadable, LoadRetirementFailed, RequestResourceExhausted, Result};
 pub use execution_identity::{
     ExecutionDraw, ExecutionFact, ExecutionIdentity, ExecutionRandomness, ExecutionReplaySupport,
     ExecutionUnavailable, NumericScheduleDigest, ResolvedExecutionIdentity,
