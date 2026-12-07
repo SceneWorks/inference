@@ -359,6 +359,25 @@ jobs:
           "%REVIEWED_PYTHON%" -I "scripts\ci\%MODEL_PROOF_SCRIPT%" --plan --backend candle-cuda --request-env MODEL_PROOF_REQUEST --expected-sha "%GITHUB_SHA%" > "%RUNNER_TEMP%\model-proof-plan.json"
           if errorlevel 1 exit /b %ERRORLEVEL%
           "%REVIEWED_PYTHON%" -I scripts\ci\stage_pinned_hub_snapshots.py --plan "%RUNNER_TEMP%\model-proof-plan.json"
+      - name: Install pinned uv for the Qwen4 PEFT oracle on macOS
+        if: matrix.asset_setup == 'qwen4-lora-fixture' && runner.os == 'macOS'
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: '0.12.3'
+          enable-cache: false
+      - name: Generate independent Transformers and PEFT fixture on CPU
+        if: matrix.asset_setup == 'qwen4-lora-fixture'
+        working-directory: ${{ env.MODEL_PROOF_CWD }}
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          proof_root="$RUNNER_TEMP"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            proof_root="$(cygpath -m "${DEV_HOST_JOB_ROOT:?}")"
+          fi
+          fixture="$proof_root/qwen4-lora-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          uv run --python 3.12 --script crates/llm/testdata/qwen4/generate_lora_fixture.py "$fixture"
+          printf 'SCENEWORKS_QWEN4_LORA_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"
       - name: Run exact registered model tests under external guards (Linux/macOS)
         working-directory: ${{ env.MODEL_PROOF_CWD }}
         if: runner.os != 'Windows'

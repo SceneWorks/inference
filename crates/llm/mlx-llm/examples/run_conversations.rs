@@ -6,12 +6,16 @@
 //! run_conversations estimate <snapshot>
 //! scripts/ci/mlx_tree_guard.py <cap GiB> <seconds> -- run_conversations run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>]
 //! scripts/ci/mlx_tree_guard.py <cap GiB> <seconds> -- run_conversations profile <snapshot> <profile.json>
+//! scripts/ci/mlx_tree_guard.py <cap GiB> <seconds> -- run_conversations table-failure <snapshot> <second snapshot> <record.json>
 //! ```
 //!
 //! `estimate` prints what a load is admitted against, read from the headers alone. With a reference
 //! directory, `run` also writes the files that compare the model with it
 //! ([`core_llm_testkit::run_reference_sequence`]). `profile` plays no scenario: it times the parts of
 //! a decode step ([`mlx_llm::decode::step_profile`]) and counts the kernels they run.
+//! `table-failure` truncates the Qwen4 lookup table of a snapshot the run owns in the middle of a
+//! reply, and then loads and serves the second snapshot ([`core_llm_testkit::run_table_failure`],
+//! SW-7389).
 //! `RUN_CONVERSATIONS_DRAFT=<directory>` loads that block draft beside the model.
 
 #[cfg(target_os = "macos")]
@@ -24,12 +28,14 @@ use core_llm::{
     GenerationPhase, GenerationProgressObserver, LoadSpec, StreamEvent, TextLlm, TextLlmDescriptor,
     TextLlmOutput, TextLlmRequest,
 };
+use core_llm_testkit::qwen4_lora;
 use core_llm_testkit::{run_reference_sequence, BenchMemory, SequenceTrace};
 use mlx_llm::LlamaProvider;
 use mlx_memory::Reading;
 use mlx_rs::memory;
 use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 use std::time::Instant;
 
 /// With [`core_llm::AVAILABLE_MEMORY_OVERRIDE`] this makes a run one of a smaller Mac. That variable is
@@ -54,28 +60,94 @@ fn main() -> Result<(), String> {
             ["run", snapshot, scenario, record, reference, output] => {
                 (snapshot, scenario, record, Some((reference, output)))
             }
+            ["lora-estimate", snapshot, adapter, digest] => {
+                println!("{}", estimate(&qwen4_lora::adapted_spec(snapshot, adapter, digest))?);
+                return Ok(());
+            }
+            ["lora-qualify", snapshot, adapter, digest, scenario, record] => {
+                return qualify(snapshot, adapter, digest, scenario.as_ref(), record.as_ref());
+            }
+            ["lora-anchor", snapshot, adapter, digest, scenario, record] => {
+                return measure_optimized(snapshot, adapter, digest, scenario.as_ref(), record.as_ref());
+            }
             #[cfg(target_os = "macos")]
             ["profile", snapshot, output] => {
                 return profile::run(snapshot, output.as_ref())
             }
-            _ => return Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | profile <snapshot> <profile.json>".into()),
+            ["table-failure", snapshot, second, output] => {
+                return core_llm_testkit::run_table_failure(
+                    &|path| {
+                        LlamaProvider::load(&LoadSpec::dense(path.to_string_lossy()))
+                            .map(|provider| Box::new(provider) as Box<dyn TextLlm>)
+                            .map_err(|e| e.to_string())
+                    },
+                    &|| memory::clear_cache(),
+                    snapshot.as_ref(),
+                    second.as_ref(),
+                    output.as_ref(),
+                )
+            }
+            _ => return Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | lora-estimate <snapshot> <adapter> <digest> | lora-anchor <snapshot> <adapter> <digest> <scenario> <record> | lora-qualify <snapshot> <adapter> <digest> <scenario> <record> | profile <snapshot> <profile.json> | table-failure <snapshot> <second snapshot> <record.json>".into()),
         };
-    let free = core_llm::operational_memory_override().map_err(|e| e.to_string())?;
+    let mut spec = LoadSpec::dense(snapshot);
+    spec.draft_source = std::env::var(DRAFT).ok().filter(|draft| !draft.is_empty());
+    let provider = run(&spec, scenario.as_ref(), record.as_ref(), false)?;
+    let Some((reference, output)) = compare else {
+        return Ok(());
+    };
+    run_reference_sequence(
+        &|request, continuation, on_row| sequence(&provider, request, continuation, on_row),
+        scenario.as_ref(),
+        reference.as_ref(),
+        output.as_ref(),
+    )
+}
+
+fn apply_memory_limit() -> Result<(), String> {
     if let Ok(limit) = std::env::var(MLX_LIMIT) {
         let limit = limit.parse().map_err(|e| format!("{MLX_LIMIT}: {e}"))?;
         memory::set_memory_limit(limit);
     }
-    let mut spec = LoadSpec::dense(snapshot);
-    spec.draft_source = std::env::var(DRAFT).ok().filter(|draft| !draft.is_empty());
+    Ok(())
+}
 
+fn run(
+    spec: &LoadSpec,
+    scenario: &Path,
+    record: &Path,
+    optimized: bool,
+) -> Result<LlamaProvider, String> {
+    let free = core_llm::operational_memory_override().map_err(|e| e.to_string())?;
+    apply_memory_limit()?;
     let mut header = Map::new();
     header.insert("backend".into(), json!("mlx"));
     header.insert("metal_device".into(), mlx_memory::metal_device()?);
     header.insert(
+        "mlx_switches".into(),
+        json!({
+            "gdn": mlx_llm::switches::GDN_KERNEL.enabled(),
+            "pipelining": mlx_llm::switches::PIPELINING.enabled(),
+            "device_sampler": mlx_llm::switches::DEVICE_SAMPLER.enabled(),
+            "fused_rotation": mlx_llm::switches::FUSED_ROTATION.enabled(),
+        }),
+    );
+    header.insert(
         "host_available_bytes_before_load".into(),
         json!(core_llm::available_host_memory_bytes()),
     );
-    header.insert("load_estimate".into(), estimate(&spec)?);
+    let estimate = estimate(spec)?;
+    let physical = free;
+    let budget = if optimized {
+        let full = estimate["required_bytes"]
+            .as_u64()
+            .ok_or("missing estimated native load bytes")?;
+        Some(qwen4_lora::optimized_load_budget(full, physical)?)
+    } else {
+        physical
+    };
+    header.insert("load_estimate".into(), estimate);
+    header.insert("load_admission_cap_bytes".into(), json!(budget));
+    header.insert("physical_admission_cap_bytes".into(), json!(physical));
     let before = Reading::now();
     header.insert("memory_before_load".into(), before.to_json());
     header.insert(
@@ -84,7 +156,8 @@ fn main() -> Result<(), String> {
     );
     mlx_memory::begin("load");
     let started = Instant::now();
-    let provider = LlamaProvider::load(&spec).map_err(|e| format!("load: {e}"))?;
+    let provider = qwen4_lora::load_with_budget(budget, || LlamaProvider::load(spec))
+        .map_err(|e| format!("load: {e}"))?;
     header.insert(
         "load_seconds".into(),
         json!(started.elapsed().as_secs_f64()),
@@ -115,37 +188,99 @@ fn main() -> Result<(), String> {
         used: &used,
         peak: Some((&settle, &peak)),
     };
-    let mut document = core_llm_testkit::run_conversations(
-        &measured,
-        scenario.as_ref(),
-        record.as_ref(),
-        header,
-        Some(&memory),
-    )?;
+    let mut document =
+        core_llm_testkit::run_conversations(&measured, scenario, record, header, Some(&memory))?;
     measured.settle();
+    let current = mlx_rs::Stream::task_local_or_default()
+        .get_device()
+        .and_then(|device| device.get_type())
+        .map_err(|error| error.to_string())?;
+    document["metal_device"]["active_stream"] =
+        json!(if matches!(current, mlx_rs::DeviceType::Gpu) {
+            "mlx-metal"
+        } else {
+            "mlx-cpu"
+        });
     document["memory_requests"] = json!(measured.requests.take());
     let text = serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?;
-    std::fs::write(record, text + "\n").map_err(|e| format!("write {record}: {e}"))?;
-    println!("wrote {record}");
-    let Some((reference, output)) = compare else {
-        return Ok(());
-    };
-    run_reference_sequence(
-        &|request, continuation, on_row| {
-            let inputs = provider
-                .sequence_logits(request, continuation, on_row)
-                .map_err(|e| format!("sequence_logits: {e}"))?;
-            Ok(SequenceTrace {
-                ids: inputs.ids,
-                positions: inputs.positions,
-                pixels: inputs.pixels,
-                image_features: inputs.image_features,
-            })
+    std::fs::write(record, text + "\n").map_err(|e| format!("write {}: {e}", record.display()))?;
+    println!("wrote {}", record.display());
+    Ok(provider)
+}
+
+fn qualify(
+    snapshot: &str,
+    adapter: &str,
+    digest: &str,
+    scenario: &Path,
+    record: &Path,
+) -> Result<(), String> {
+    apply_memory_limit()?;
+    let receipt = qwen4_lora::qualify(
+        qwen4_lora::Qualification {
+            plain_spec: &LoadSpec::dense(snapshot),
+            adapted_spec: &qwen4_lora::adapted_spec(snapshot, adapter, digest),
+            digest,
+            scenario,
         },
-        scenario.as_ref(),
-        reference.as_ref(),
-        output.as_ref(),
+        |spec| {
+            run(
+                spec,
+                scenario,
+                &record.with_file_name("lora-base-record.json"),
+                false,
+            )
+        },
+        |spec| run(spec, scenario, record, false),
+        |spec| LlamaProvider::load(spec).map_err(|e| format!("load: {e}")),
+        sequence,
+        memory::clear_cache,
+    )?;
+    std::fs::write(
+        record.with_file_name("lora-probe.json"),
+        receipt.to_string(),
     )
+    .map_err(|e| format!("write LoRA probes: {e}"))
+}
+
+fn measure_optimized(
+    snapshot: &str,
+    adapter: &str,
+    digest: &str,
+    scenario: &Path,
+    record: &Path,
+) -> Result<(), String> {
+    let base_record = record.with_file_name("lora-base-record.json");
+    qwen4_lora::measure_optimized(
+        LoadSpec::dense(snapshot),
+        qwen4_lora::adapted_spec(snapshot, adapter, digest),
+        |spec, adapted| {
+            run(
+                spec,
+                scenario,
+                if adapted { record } else { &base_record },
+                true,
+            )
+        },
+        memory::clear_cache,
+    )
+}
+
+fn sequence(
+    provider: &LlamaProvider,
+    request: &TextLlmRequest,
+    continuation: &[u32],
+    on_row: &mut dyn FnMut(&[f32]),
+) -> Result<SequenceTrace, String> {
+    let inputs = provider
+        .sequence_logits(request, continuation, on_row)
+        .map_err(|e| format!("sequence_logits: {e}"))?;
+    Ok(SequenceTrace {
+        ids: inputs.ids,
+        positions: inputs.positions,
+        pixels: inputs.pixels,
+        image_features: inputs.image_features,
+    })
 }
 
 fn estimate(spec: &LoadSpec) -> Result<Value, String> {
@@ -190,6 +325,10 @@ impl TextLlm for Measured<'_> {
 
     fn load_report(&self) -> Option<core_llm::LoadReport> {
         self.provider.load_report()
+    }
+
+    fn adapter_identity(&self) -> Option<&core_llm::adapter::AdapterIdentity> {
+        self.provider.adapter_identity()
     }
 
     fn validate(&self, request: &TextLlmRequest) -> core_llm::Result<()> {

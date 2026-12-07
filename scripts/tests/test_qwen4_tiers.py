@@ -21,6 +21,7 @@ from scripts.release import qwen4_tiers as tiers  # noqa: E402
 
 SOURCE = "aimeri/Qwen4-35B-A3B-heretic"
 TARGET = "SceneWorks/qwen4-35b-a3b-heretic-candle"
+OFFICIAL_TARGET = "SceneWorks/qwen4-35b-a3b-candle"
 LAYER = "model.language_model.layers.0."
 TABLE = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
 SIZES = {"BF16": 2, "I64": 8, "U8": 1, "U32": 4}
@@ -170,10 +171,12 @@ class PlanTests(unittest.TestCase):
             "repository": SOURCE, "revision": "589cbbc5b9ca330aaed92a76742048c4614c4059", "subfolder": ""})
         self.assertEqual(plan(tiers=["q8", "q4"], publish=True, mac_runner="cv-validation")["tiers"], ["q4", "q8"])
 
-    def test_the_official_checkpoint_is_built_and_never_published(self):
-        self.assertEqual(plan(source="official")["hub_snapshots"]["QWEN4_SNAPSHOT"]["repository"],
-                         "Qwen/Qwen4-35B-A3B")
-        for request in ({"source": "official", "publish": True}, {"source": "other"}, {"tiers": []},
+    def test_the_official_checkpoint_is_built_and_published_to_its_own_repositories(self):
+        document = plan(source="official", publish=True, tiers=["q4", "q8"])
+        self.assertEqual(document["hub_snapshots"]["QWEN4_SNAPSHOT"]["repository"], "Qwen/Qwen4-35B-A3B")
+        self.assertEqual((document["tiers"], document["publish"]), (["q4", "q8"], True))
+        for request in ({"source": "official", "publish": True}, {"source": "official", "publish": True, "tiers": ["bf16"]},
+                        {"source": "other"}, {"tiers": []},
                         {"tiers": ["q5"]}, {"publish": "yes"}, {"repository": "a/b"}, {"differences_run": "1; x"},
                         {"source": "official", "differences_run": 1}):
             with self.subTest(request=request), self.assertRaises(acceptance.RequestError):
@@ -312,6 +315,23 @@ class BuildTests(unittest.TestCase):
         self.assertLessEqual({"LICENSE", "README.md", tiers.DIFFERENCES}, files.keys())
         for row in report["tiers"]["bf16"]["files"]:
             self.assertEqual(hashlib.sha256(files[row["path"]]).hexdigest(), row["sha256"])
+
+    def test_the_official_tiers_name_qwens_release_and_carry_no_differences(self):
+        self.differences = None
+        self.hub.repositories["Qwen/Qwen4-35B-A3B"] = self.source
+        self.build(source="official", publish=True, tiers=["q4", "q8"])
+        files = self.hub.repositories[OFFICIAL_TARGET]
+        self.assertEqual([message.split(":")[0] for message, _ in self.hub.commits], ["SW-7388", "SW-7388"])
+        for tier in ("q4", "q8"):
+            record = json.loads(files[f"{tier}/SOURCE_REVISION.json"])
+            self.assertEqual((record["source_repo"], record["source_revision"], record["license"]),
+                             ("Qwen/Qwen4-35B-A3B", "849378c8db0d4537b7c6731738147378729d8920", "Apache-2.0"))
+            self.assertIn(f"{tier}/LICENSE", files)
+        self.assertNotIn(tiers.DIFFERENCES, files)
+        self.assertFalse(any(name.startswith("bf16/") for name in files))
+        card = files["README.md"].decode()
+        self.assertIn("\nbase_model: Qwen/Qwen4-35B-A3B", card)
+        self.assertIn("not copied here", card)
 
     def test_the_record_of_an_earlier_run_serves_if_it_is_of_the_same_revisions(self):
         good = self.differences

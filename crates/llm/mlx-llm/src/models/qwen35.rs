@@ -409,6 +409,35 @@ pub struct Qwen35Config {
 }
 
 impl Qwen35Config {
+    /// Peak additional activation bytes per prompt row from the installed Qwen4 factors.
+    /// Charge each projection of the busiest layer for the cast input, rank projection,
+    /// scaled residual and cast/add. Expert rows run for each selected slot.
+    pub(crate) fn adapter_workspace_per_token(
+        &self,
+        adapter: &core_llm::adapter::ValidatedLlmAdapter,
+    ) -> Option<u64> {
+        use core_llm::adapter::QwenLoraProjection::{MlpExpertsDownProj, MlpExpertsGateUpProj};
+        let Some(moe) = self.moe.filter(|_| self.qwen4.is_some()) else {
+            return Some(0);
+        };
+        let mut layers = vec![0u64; self.num_layers];
+        for target in &adapter.projections {
+            let slots = if matches!(target.projection, MlpExpertsGateUpProj | MlpExpertsDownProj) {
+                moe.experts_per_tok
+            } else {
+                1
+            };
+            let row = target
+                .in_features
+                .checked_add(target.rank as usize)?
+                .checked_add(target.out_features.checked_mul(3)?)?;
+            let bytes = u64::try_from(row.checked_mul(4)?.checked_mul(slots)?).ok()?;
+            let total = layers.get_mut(target.layer)?;
+            *total = total.checked_add(bytes)?;
+        }
+        layers.into_iter().max()
+    }
+
     /// Parse from a `config.json` value, descending into `text_config` for the VLM wrapper.
     pub fn from_json(v: &serde_json::Value) -> Result<Self> {
         let qwen4 = Qwen4Moe::from_config(v).map_err(Error::Unsupported)?;
@@ -819,6 +848,27 @@ fn proj_out_shape(p: &Projection) -> Result<[i32; 2]> {
     }
 }
 
+/// Take a view of output rows, retaining packed codes and their original affine grid.
+fn projection_rows(proj: &Projection, start: i32, end: i32) -> Result<Projection> {
+    use mlx_rs::ops::indexing::TryIndexOp;
+    let rows = |array: &Array| array.try_index(start..end);
+    Ok(match proj {
+        Projection::Dense { weight, bias } => Projection::Dense {
+            weight: rows(weight)?,
+            bias: bias.as_ref().map(rows).transpose()?,
+        },
+        Projection::Quantized(q) => Projection::Quantized(QuantizedLinear {
+            weight: rows(&q.weight)?,
+            scales: rows(&q.scales)?,
+            biases: rows(&q.biases)?,
+            bias: q.bias.as_ref().map(rows).transpose()?,
+            group_size: q.group_size,
+            bits: q.bits,
+        }),
+        _ => return Err(Error::Config("unsupported fused projection base".into())),
+    })
+}
+
 fn can_fuse_projections(parts: &[&Projection]) -> bool {
     let Some(first) = parts.first().copied() else {
         return false;
@@ -1038,11 +1088,6 @@ impl<const N: usize> HorizGroup<N> {
             Self::Separate(parts) => proj_out_shape(&parts[idx]),
             Self::Fused { proj, widths } => {
                 let [_, in_features] = proj_out_shape(proj)?;
-                if !matches!(proj, Projection::Dense { .. }) {
-                    return Err(Error::Unsupported(
-                        "PEFT LoRA adapter requires a dense unquantized base projection".into(),
-                    ));
-                }
                 Ok([widths[idx], in_features])
             }
         }
@@ -1058,49 +1103,14 @@ impl<const N: usize> HorizGroup<N> {
     }
 
     fn ensure_separate(&mut self) -> Result<&mut [Projection; N]> {
-        if matches!(self, Self::Fused { .. }) {
-            let owned = std::mem::replace(
-                self,
-                Self::Separate(std::array::from_fn(|_| Projection::Dense {
-                    weight: Array::zeros::<f32>(&[0, 0]).expect("placeholder"),
-                    bias: None,
-                })),
-            );
-            let Self::Fused { proj, widths } = owned else {
-                unreachable!();
-            };
-            let Projection::Dense { weight, bias } = proj else {
-                *self = Self::Fused { proj, widths };
-                return Err(Error::Unsupported(
-                    "PEFT LoRA adapter requires a dense unquantized base projection".into(),
-                ));
-            };
-            let mut ends = Vec::with_capacity(N.saturating_sub(1));
-            let mut acc = 0i32;
-            for &w in &widths[..N.saturating_sub(1)] {
-                acc += w;
-                ends.push(acc);
+        if let Self::Fused { proj, widths } = self {
+            let mut parts = Vec::with_capacity(N);
+            let mut start = 0;
+            for width in widths {
+                parts.push(projection_rows(proj, start, start + *width)?);
+                start += *width;
             }
-            let ws = if N <= 1 {
-                vec![weight]
-            } else {
-                split_sections(&weight, &ends, 0)?
-            };
-            let bs = match bias {
-                Some(b) => Some(if N <= 1 {
-                    vec![b]
-                } else {
-                    split_sections(&b, &ends, 0)?
-                }),
-                None => None,
-            };
-            let mut bs_iter = bs.map(|v| v.into_iter());
-            let mut ws_iter = ws.into_iter();
-            let sep: [Projection; N] = std::array::from_fn(|_| Projection::Dense {
-                weight: ws_iter.next().expect("split weight"),
-                bias: bs_iter.as_mut().map(|it| it.next().expect("split bias")),
-            });
-            *self = Self::Separate(sep);
+            *self = Self::Separate(parts.try_into().unwrap_or_else(|_| unreachable!()));
         }
         match self {
             Self::Separate(parts) => Ok(parts),
@@ -1224,51 +1234,17 @@ impl DeltaInProj {
     fn unfuse_target(&mut self, member: DeltaInMember) -> Result<&mut Projection> {
         if let Self::FusedAll(group) = self {
             match group {
-                HorizGroup::Fused { .. } => {
-                    let placeholder =
-                        HorizGroup::Separate(std::array::from_fn(|_| Projection::Dense {
-                            weight: Array::zeros::<f32>(&[0, 0]).expect("placeholder"),
-                            bias: None,
-                        }));
-                    let Self::FusedAll(HorizGroup::Fused { proj, widths }) =
-                        std::mem::replace(self, Self::FusedAll(placeholder))
-                    else {
-                        unreachable!();
-                    };
-                    let Projection::Dense { weight, bias } = proj else {
-                        *self = Self::FusedAll(HorizGroup::Fused { proj, widths });
-                        return Err(Error::Unsupported(
-                            "PEFT LoRA adapter requires a dense unquantized base projection".into(),
-                        ));
-                    };
+                HorizGroup::Fused { proj, widths } => {
                     let cut = widths[0] + widths[1];
-                    let ws = split_sections(&weight, &[cut], 0)?;
-                    let bs = bias
-                        .as_ref()
-                        .map(|b| split_sections(b, &[cut], 0))
-                        .transpose()?;
-                    let (b0, b1) = match bs {
-                        Some(mut bs) => {
-                            let b1 = bs.pop().expect("two bias halves");
-                            let b0 = bs.pop().expect("two bias halves");
-                            (Some(b0), Some(b1))
-                        }
-                        None => (None, None),
-                    };
-                    let mut ws = ws.into_iter();
+                    let qkvz = projection_rows(proj, 0, cut)?;
+                    let ab = projection_rows(proj, cut, cut + widths[2] + widths[3])?;
                     *self = Self::Paired {
                         qkvz: HorizGroup::Fused {
-                            proj: Projection::Dense {
-                                weight: ws.next().expect("qkvz half"),
-                                bias: b0,
-                            },
+                            proj: qkvz,
                             widths: [widths[0], widths[1]],
                         },
                         ab: HorizGroup::Fused {
-                            proj: Projection::Dense {
-                                weight: ws.next().expect("ab half"),
-                                bias: b1,
-                            },
+                            proj: ab,
                             widths: [widths[2], widths[3]],
                         },
                     };
@@ -1932,6 +1908,18 @@ impl DecoderLayer {
                     _ => unreachable!(),
                 }
             }
+            P::MlpSharedExpertGateProj | P::MlpSharedExpertUpProj | P::MlpSharedExpertDownProj => {
+                proj_out_shape(self.projection(proj)?)
+            }
+            P::MlpExpertsGateUpProj | P::MlpExpertsDownProj => {
+                let Ffn::Moe(m) = &self.ffn else {
+                    return Err(Error::Config(format!(
+                        "{} requires MoE experts",
+                        proj.peft_suffix()
+                    )));
+                };
+                m.expert_projection_shape(proj == P::MlpExpertsGateUpProj)
+            }
             P::MlpGateProj | P::MlpUpProj | P::MlpDownProj => {
                 let Ffn::Dense(mlp) = &self.ffn else {
                     return Err(Error::Config(format!(
@@ -1988,6 +1976,23 @@ impl DecoderLayer {
                     P::LinearAttnOutProj => Ok(&delta.out_proj),
                     _ => unreachable!(),
                 }
+            }
+            P::MlpSharedExpertGateProj | P::MlpSharedExpertUpProj | P::MlpSharedExpertDownProj => {
+                let Ffn::Moe(m) = &self.ffn else {
+                    return Err(Error::Config(format!(
+                        "{} requires MoE experts",
+                        proj.peft_suffix()
+                    )));
+                };
+                Ok(match proj {
+                    P::MlpSharedExpertGateProj => &m.shared.gate,
+                    P::MlpSharedExpertUpProj => &m.shared.up,
+                    P::MlpSharedExpertDownProj => &m.shared.down,
+                    _ => unreachable!(),
+                })
+            }
+            P::MlpExpertsGateUpProj | P::MlpExpertsDownProj => {
+                Err(Error::Config("routed LoRA targets an expert bank".into()))
             }
             P::MlpGateProj | P::MlpUpProj | P::MlpDownProj => {
                 let Ffn::Dense(mlp) = &self.ffn else {
@@ -2047,6 +2052,23 @@ impl DecoderLayer {
                     _ => unreachable!(),
                 }
             }
+            P::MlpSharedExpertGateProj | P::MlpSharedExpertUpProj | P::MlpSharedExpertDownProj => {
+                let Ffn::Moe(m) = &mut self.ffn else {
+                    return Err(Error::Config(format!(
+                        "{} requires MoE experts",
+                        proj.peft_suffix()
+                    )));
+                };
+                Ok(match proj {
+                    P::MlpSharedExpertGateProj => &mut m.shared.gate,
+                    P::MlpSharedExpertUpProj => &mut m.shared.up,
+                    P::MlpSharedExpertDownProj => &mut m.shared.down,
+                    _ => unreachable!(),
+                })
+            }
+            P::MlpExpertsGateUpProj | P::MlpExpertsDownProj => {
+                Err(Error::Config("routed LoRA targets an expert bank".into()))
+            }
             P::MlpGateProj | P::MlpUpProj | P::MlpDownProj => {
                 let Ffn::Dense(mlp) = &mut self.ffn else {
                     return Err(Error::Config(format!(
@@ -2078,6 +2100,12 @@ impl DecoderLayer {
         if let Ffn::Dense(m) = &mut self.ffn {
             m.gate_up.clear_adapters_and_refuse(eval_out)?;
             clear_projection_adapter(&mut m.down)?;
+        } else if let Ffn::Moe(m) = &mut self.ffn {
+            clear_projection_adapter(&mut m.shared.gate)?;
+            clear_projection_adapter(&mut m.shared.up)?;
+            clear_projection_adapter(&mut m.shared.down)?;
+            m.gate_up_lora = None;
+            m.down_lora = None;
         }
         Ok(())
     }
@@ -2096,6 +2124,8 @@ impl DecoderLayer {
         if let Ffn::Dense(m) = &self.ffn {
             m.gate_up.push_adapter_arrays(out);
             m.down.push_adapter_arrays(out);
+        } else if let Ffn::Moe(m) = &self.ffn {
+            m.push_adapter_arrays(out);
         }
     }
 
@@ -2989,6 +3019,7 @@ pub struct Qwen35Model {
     eps: f32,
     quantized: bool,
     pub(crate) native_projections: bool,
+    pub(crate) adapter_workspace_per_token: u64,
     /// The affine spec the quantized projections hold: the snapshot's stored spec when its
     /// quantized triples were loaded, else the load-time spec; `None` for dense or Prism.
     resident_quant: Option<QuantSpec>,
@@ -3142,7 +3173,18 @@ impl Qwen35Model {
         validated: &core_llm::adapter::ValidatedLlmAdapter,
         weights: &Weights,
     ) -> Result<Vec<Vec<Array>>> {
-        if self.is_quantized() || self.resident_quant.is_some() {
+        let qwen4 = self.cfg.qwen4.is_some();
+        if qwen4 && self.adapter_workspace_per_token != 0 {
+            return Err(Error::Config(
+                "clear the installed Qwen4 adapter before applying another".into(),
+            ));
+        }
+        if qwen4 && !self.supports_qwen4_lora() {
+            return Err(Error::Unsupported(
+                "Qwen4 adapters require a bf16, q4 or q8 base".into(),
+            ));
+        }
+        if !qwen4 && (self.is_quantized() || self.resident_quant.is_some()) {
             return Err(Error::Unsupported(
                 "LoRA adapter requires a dense unquantized Qwen3.5/Qwen3.8 decoder".into(),
             ));
@@ -3152,7 +3194,7 @@ impl Qwen35Model {
                 "LoRA adapter cannot be applied to a Prism 2-bit Qwen3.5 decoder".into(),
             ));
         }
-        if self.cfg.moe.is_some() {
+        if self.cfg.moe.is_some() && !qwen4 {
             return Err(Error::Unsupported(
                 "LoRA adapter targets dense Qwen3.5/Qwen3.8 layers, not sparse MoE layers".into(),
             ));
@@ -3165,7 +3207,15 @@ impl Qwen35Model {
         let geom = &validated.geometry;
         if geom.num_hidden_layers != self.layers.len()
             || geom.hidden_size != self.cfg.hidden_size as usize
-            || geom.intermediate_size != self.cfg.intermediate_size as usize
+            || qwen4 != (geom.model_type == "qwen4_moe_text")
+            || match self.cfg.moe {
+                Some(moe) => {
+                    geom.num_experts != moe.num_experts as usize
+                        || geom.moe_intermediate_size != moe.moe_intermediate_size as usize
+                        || geom.intermediate_size != moe.shared_expert_intermediate_size as usize
+                }
+                None => geom.intermediate_size != self.cfg.intermediate_size as usize,
+            }
             || geom.num_attention_heads != self.cfg.num_heads as usize
             || geom.num_key_value_heads != self.cfg.num_kv_heads as usize
             || geom.head_dim != self.cfg.head_dim as usize
@@ -3232,7 +3282,20 @@ impl Qwen35Model {
                     lora_b.dtype()
                 )));
             }
-            if lora_a.shape() != [rank, in_features] || lora_b.shape() != [out_features, rank] {
+            use core_llm::adapter::QwenLoraProjection::{MlpExpertsDownProj, MlpExpertsGateUpProj};
+            let routed = matches!(item.projection, MlpExpertsGateUpProj | MlpExpertsDownProj);
+            let experts = if routed {
+                i32::try_from(geom.num_experts)
+                    .map_err(|_| Error::Config("expert count overflow".into()))?
+            } else {
+                1
+            };
+            let packed_rank = rank
+                .checked_mul(experts)
+                .ok_or_else(|| Error::Config("packed LoRA rank overflow".into()))?;
+            if lora_a.shape() != [packed_rank, in_features]
+                || lora_b.shape() != [out_features, packed_rank]
+            {
                 return Err(Error::Config(format!(
                     "adapter tensor shapes disagree with contract on layer {} `{}`: A={:?} B={:?}",
                     item.layer,
@@ -3255,6 +3318,17 @@ impl Qwen35Model {
                 lora_a.clone(),
                 lora_b.clone(),
                 item.scale as f32,
+                if routed {
+                    Some(crate::primitives::moe::ExpertLora::new(
+                        lora_a,
+                        lora_b,
+                        experts,
+                        rank,
+                        item.scale as f32,
+                    )?)
+                } else {
+                    None
+                },
             ));
         }
 
@@ -3274,11 +3348,27 @@ impl Qwen35Model {
             )));
         }
 
-        for (layer, proj, lora_a, lora_b, scale) in prepared {
-            let target = self.layers[layer].projection_mut(proj)?;
-            target.apply_peft_lora(lora_a, lora_b, scale)?;
+        let workspace = self
+            .cfg
+            .adapter_workspace_per_token(validated)
+            .ok_or_else(|| Error::Config("adapter workspace geometry overflow".into()))?;
+        for (layer, proj, lora_a, lora_b, scale, routed) in prepared {
+            if let Some(factors) = routed {
+                let Ffn::Moe(moe) = &mut self.layers[layer].ffn else {
+                    unreachable!("validated MoE layer")
+                };
+                if proj == core_llm::adapter::QwenLoraProjection::MlpExpertsGateUpProj {
+                    moe.gate_up_lora = Some(factors);
+                } else {
+                    moe.down_lora = Some(factors);
+                }
+            } else {
+                let target = self.layers[layer].projection_mut(proj)?;
+                target.apply_peft_lora_affine(lora_a, lora_b, scale)?;
+            }
         }
 
+        self.adapter_workspace_per_token = workspace;
         Ok(self.adapter_param_groups())
     }
 
@@ -3292,6 +3382,7 @@ impl Qwen35Model {
         if !to_eval.is_empty() {
             MlxExecPolicy::new().materialize_all(&to_eval)?;
         }
+        self.adapter_workspace_per_token = 0;
         Ok(())
     }
 
@@ -3322,6 +3413,35 @@ impl Qwen35Model {
         proj: core_llm::adapter::QwenLoraProjection,
     ) -> Option<&Projection> {
         self.layers.get(layer)?.projection(proj).ok()
+    }
+
+    /// Run an installed projection with and without its residual on identical input.
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    pub(crate) fn probe_qwen4_lora(
+        &self,
+        layer: usize,
+        proj: core_llm::adapter::QwenLoraProjection,
+        x: &Array,
+        ids: &Array,
+    ) -> Result<(Array, Array)> {
+        use core_llm::adapter::QwenLoraProjection::{MlpExpertsDownProj, MlpExpertsGateUpProj};
+        if matches!(proj, MlpExpertsDownProj | MlpExpertsGateUpProj) {
+            let Ffn::Moe(moe) = &self.layers[layer].ffn else {
+                unreachable!()
+            };
+            return moe.probe_routed_lora(proj == MlpExpertsGateUpProj, x, ids);
+        }
+        let adapted = self
+            .lora_projection(layer, proj)
+            .ok_or_else(|| Error::Config("missing proof target".into()))?;
+        let Projection::Adapted(factors) = adapted else {
+            return Err(Error::Config("missing adapter".into()));
+        };
+        let mut plain = (**factors).clone();
+        plain.clear_adapters();
+        let base = Projection::from_adaptable_linear(&plain)?;
+        let precision = self.layers[layer].precision;
+        Ok((precision.project(&base, x)?, precision.project(adapted, x)?))
     }
 
     pub(crate) fn adapter_param_groups(&self) -> Vec<Vec<Array>> {
@@ -3380,6 +3500,13 @@ impl Qwen35Model {
     /// Whether the decoder holds native, affine or Prism quantized projections.
     pub fn is_quantized(&self) -> bool {
         self.native_projections || self.quantized
+    }
+
+    pub(crate) fn supports_qwen4_lora(&self) -> bool {
+        self.cfg.qwen4.is_some()
+            && !self.native_projections
+            && !self.prism
+            && self.resident_quant.is_none_or(|q| matches!(q.bits, 4 | 8))
     }
 
     /// The affine spec the quantized projections hold (stored in the snapshot or applied at
@@ -3546,9 +3673,18 @@ impl Qwen35Model {
         cache.push_tokens(&host_ids(input_ids)?)
     }
 
-    /// [`Self::hidden_from_embeds`] over a prompt. Qwen4 runs a long one in pieces of
-    /// [`qwen4::PREFILL_TOKENS`], between which a cancelled request stops, and unless `all` returns
-    /// the last piece's states only.
+    /// A prefix may end at any token. An installed Qwen4 adapter needs identical projection,
+    /// attention and recurrence shapes across that cut. Base prefills use native matrix kernels.
+    fn prefill_width(&self) -> i32 {
+        if self.compute_dtype() == Dtype::Bfloat16 && self.adapter_workspace_per_token != 0 {
+            1
+        } else {
+            qwen4::PREFILL_TOKENS
+        }
+    }
+
+    /// [`Self::hidden_from_embeds`] over a prompt. Qwen4 runs pieces of [`Self::prefill_width`]
+    /// tokens, checks cancellation between them, and keeps earlier rows only if `all` requests them.
     fn prefill_from_embeds(
         &self,
         embeds: &Array,
@@ -3563,7 +3699,7 @@ impl Qwen35Model {
         let s = embeds.shape()[1];
         cache.capture_across(cache.offset() + s);
         let mut kept = Vec::new();
-        for piece in qwen4::prefill_pieces(s) {
+        for piece in qwen4::prefill_pieces(s, self.prefill_width()) {
             let end = piece.end;
             let part = |a: &Array| qwen4::prefill_piece(a, &piece);
             let h = self.hidden_from_embeds(&part(embeds)?, &part(cos)?, &part(sin)?, cache)?;
@@ -3576,7 +3712,7 @@ impl Qwen35Model {
                 drop(h);
             }
             if end < s {
-                qwen4::between_pieces()?;
+                qwen4::between_prefill_rows(end)?;
             }
         }
         qwen4::join(kept, 1)
@@ -3789,12 +3925,12 @@ impl Qwen35Model {
         positions: [&[i32]; 3],
     ) -> Result<Array> {
         let s = embeds.shape()[1];
-        if self.streams.is_none() || s <= qwen4::PREFILL_TOKENS {
+        if self.streams.is_none() || s <= self.prefill_width() {
             let warmed = self.mtp_hidden_from_embeds(embeds, hidden_states, cache, positions)?;
             return Ok(warmed.0);
         }
         let mut last = None;
-        for piece in qwen4::prefill_pieces(s) {
+        for piece in qwen4::prefill_pieces(s, self.prefill_width()) {
             let at = piece.start as usize..piece.end as usize;
             let (rows, _) = self.mtp_hidden_from_embeds(
                 &qwen4::prefill_piece(embeds, &piece)?,
@@ -3807,7 +3943,7 @@ impl Qwen35Model {
                 cache.push_kv_arrays(&mut pending);
                 MlxExecPolicy::new().materialize_all(pending)?;
                 drop(rows);
-                qwen4::between_pieces()?;
+                qwen4::between_prefill_rows(piece.end)?;
             } else {
                 last = Some(rows);
             }
@@ -4026,14 +4162,14 @@ impl Qwen35Model {
         cache.check_plan(&self.cfg)?;
         let s = h0.shape()[1];
         let rows = keep.map_or(s, |k| i32::try_from(k).unwrap_or(i32::MAX).min(s));
-        let pieces: Vec<_> = if self.streams.is_some() && s > qwen4::PREFILL_TOKENS {
+        let width = if self.streams.is_some() {
             cache.capture_across(cache.offset() + s);
-            qwen4::prefill_pieces(s).collect()
+            self.prefill_width()
         } else {
-            std::iter::once(0..s).collect()
+            s.max(1)
         };
         let (mut tapped, mut out) = (Vec::new(), Vec::new());
-        for piece in pieces {
+        for piece in qwen4::prefill_pieces(s, width) {
             let part = |a: &Array| qwen4::prefill_piece(a, &piece);
             let (cos, sin, mut h) = (part(cos)?, part(sin)?, part(&h0)?);
             // The first of this piece's rows to keep.
@@ -4081,7 +4217,7 @@ impl Qwen35Model {
                 drop(h);
             }
             if piece.end < s {
-                qwen4::between_pieces()?;
+                qwen4::between_prefill_rows(piece.end)?;
             }
         }
         Ok((qwen4::join(tapped, 1)?, qwen4::join(out, 1)?))
@@ -5076,6 +5212,7 @@ impl Qwen35Model {
             eps,
             cfg,
             quantized: prism.is_some() || quant.is_some() || saw_stored.get(),
+            adapter_workspace_per_token: 0,
             native_projections: w.native_bindings() != bindings_before,
             resident_quant: match prism {
                 Some(_) => None,

@@ -1455,9 +1455,9 @@ version = "0.0.0"
 dependencies = [
  "half",
  "libc",
- "memmap2",
  "minijinja",
  "minijinja-contrib",
+ "regex",
  "sceneworks-load-progress",
  "serde",
  "serde_json",

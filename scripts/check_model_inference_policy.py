@@ -544,10 +544,10 @@ def automatic_jobs(workflow: dict, event: str, extra_context: dict | None = None
 # the pure test uses fake storage/process/API inputs. Bind the complete local action/test closure
 # rather than treating arbitrary Node programs or JavaScript actions as ordinary CI commands.
 REVIEWED_STORAGE_CLEANUP = {
-    '.github/actions/cleanup-runner-storage/action.yml': '38d80621d810fb9ec426f585045182316bf44a801069310da97eca06e87d8eb3',
-    '.github/actions/cleanup-runner-storage/index.mjs': 'd8200f580bf41c4faf67e04c91c92ab27846b39d96869bbe7e0d134a4d3ace57',
+    '.github/actions/cleanup-runner-storage/action.yml': '73e986d79f742e89a0502281514d06af1e90c8b265118d865b8d83d1376df410',
+    '.github/actions/cleanup-runner-storage/index.mjs': 'd598ea3f27e8a98e8aaeeb248f24b400043964f54317e6cc4c86f3a820a733bc',
     '.github/actions/cleanup-runner-storage/storage.ps1': '39c6aaa0a6371caa45c6e2b22ae66e5caadfb28cc1d61ea9dd5492652da626c4',
-    'scripts/runner-storage-cleanup.test.mjs': '4b9b1488bc348ac251f6f261ae635a4fab0be4fbacde066cf23fb352ab922275',
+    'scripts/runner-storage-cleanup.test.mjs': '03a00409b9e6b017893e9927045f2adee53a8a9d6e4a827455db84b7567c5b99',
 }
 
 # These exact sources package and fetch a static CUDA archive. The fetcher's CLI can
