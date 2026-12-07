@@ -53,7 +53,7 @@ fn reply(
     request: &TextLlmRequest,
 ) -> Result<(TextLlmOutput, Value), Box<dyn std::error::Error>> {
     let start = Instant::now();
-    let output = model.generate(request, &mut |_| {})?;
+    let (output, tool_completion) = generate_reply(model, request)?;
     #[cfg(target_os = "macos")]
     let device = {
         let device = observed_device()?;
@@ -70,6 +70,7 @@ fn reply(
     let observation = json!({
         "text": output.text,
         "tool_calls": output.tool_calls.iter().map(tool_call_json).collect::<Vec<_>>(),
+        "tool_completion": tool_completion,
         "prompt_tokens": output.usage.prompt_tokens,
         "generated_tokens": output.usage.generated_tokens,
         "finish_reason": output.finish_reason.map(|reason| format!("{reason:?}")),
@@ -79,12 +80,40 @@ fn reply(
     });
     eprintln!("{observation}");
     require(
+        tool_completion != Some("incomplete"),
+        "strict generation ended with an unfinished tool call",
+    )?;
+    require(
         output.usage.prompt_tokens > 0
             && output.usage.generated_tokens > 0
             && output.finish_reason == Some(FinishReason::Stop),
         "generation did not complete with nonzero token counts",
     )?;
     Ok((output, observation))
+}
+
+fn generate_reply(
+    model: &dyn TextLlm,
+    request: &TextLlmRequest,
+) -> Result<(TextLlmOutput, Option<&'static str>), Box<dyn std::error::Error>> {
+    #[cfg(feature = "strict-tool-completion")]
+    if !request.tools.is_empty() {
+        use runtime::core_llm::ToolCallCompletion;
+
+        let strict = model.generate_with_strict_tool_completion(request, &mut |_| {})?;
+        let completion = match strict.tool_completion {
+            ToolCallCompletion::Complete => "complete",
+            ToolCallCompletion::Incomplete => {
+                require(
+                    strict.output.tool_calls.is_empty(),
+                    "strict generation exposed calls from an unfinished reply",
+                )?;
+                "incomplete"
+            }
+        };
+        return Ok((strict.output, Some(completion)));
+    }
+    Ok((model.generate(request, &mut |_| {})?, None))
 }
 
 fn tool_call_json(call: &runtime::core_llm::ToolCall) -> Value {
