@@ -894,6 +894,10 @@ fn run_continuous<'a, D: ContinuousDriver<'a>>(
         lanes = driver.run_step(std::mem::take(&mut lanes), &mut sched, on_event)?;
         release.advance(1);
 
+        if cancel.is_cancelled() {
+            break;
+        }
+
         let mut admitted_retired = false;
         while lanes.len() < max_batch && next_req < requests.len() {
             match admit_driver_lane(driver, &seq_ids, next_req, &mut sched, on_event)? {
@@ -1329,6 +1333,7 @@ pub(crate) fn generate_continuous_qwen35_slots<'a>(
         model,
         slots: slots.into_iter().map(Some).collect(),
         cancels,
+        batch_cancel: cancel.clone(),
         resolved_seeds: vec![None; n],
         prompt_lens,
         prefill_forwards: vec![0; n],
@@ -1434,6 +1439,7 @@ struct Qwen35Driver<'a> {
     model: &'a Qwen35Model,
     slots: Vec<Option<HybridContinuousSlot<'a>>>,
     cancels: Vec<CancelFlag>,
+    batch_cancel: CancelFlag,
     resolved_seeds: Vec<Option<u64>>,
     prompt_lens: Vec<usize>,
     prefill_forwards: Vec<u64>,
@@ -1457,6 +1463,130 @@ struct SlotDraftProposal {
     drafts: Vec<i32>,
     dists: Vec<Vec<(i32, f32)>>,
     proposed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpeculativeLaneStatus {
+    Continue,
+    Finished,
+    Cancelled,
+}
+
+struct SpeculativeLaneCommit {
+    accepted_tokens: Vec<i32>,
+    status: SpeculativeLaneStatus,
+}
+
+/// Verify and emit a lane's proposed draft tokens plus optional bonus token, rechecking
+/// cancellation before starting and after every non-terminal emission so a streaming callback
+/// that cancels on an accepted draft stops immediately rather than emitting remaining drafts
+/// or the bonus token (which could otherwise retire the lane with `MaxTokens` or `StopToken`).
+#[allow(clippy::too_many_arguments)]
+fn commit_speculative_lane_tokens<C>(
+    lane: &mut Lane<'_, C>,
+    drafts: &[i32],
+    sched: &mut Scheduler,
+    is_cancelled: &dyn Fn() -> bool,
+    mut verify_draft: impl FnMut(usize, &mut Lane<'_, C>) -> Result<(i32, bool)>,
+    mut sample_bonus: impl FnMut(&mut Lane<'_, C>) -> Result<i32>,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+) -> Result<SpeculativeLaneCommit> {
+    let ri = lane.req_index;
+    let mut accepted_tokens = Vec::with_capacity(drafts.len());
+    if is_cancelled() {
+        on_event(
+            ri,
+            StreamEvent::Done {
+                reason: FinishReason::Cancelled,
+                generated: sched.generated(lane.seq).len(),
+            },
+        );
+        return Ok(SpeculativeLaneCommit {
+            accepted_tokens,
+            status: SpeculativeLaneStatus::Cancelled,
+        });
+    }
+
+    let mut rejected = false;
+    let mut finished = false;
+    for (j, &draft) in drafts.iter().enumerate() {
+        let (emitted, accepted) = verify_draft(j, lane)?;
+        if accepted {
+            accepted_tokens.push(draft);
+        } else {
+            rejected = true;
+        }
+        core_llm::report_generation_phase_for(ri, Some(core_llm::GenerationPhase::Generating));
+        if let LaneStep::Done = record_lane_token_with_stop(
+            sched,
+            lane.seq,
+            ri,
+            emitted,
+            &mut lane.history,
+            &mut lane.next_token,
+            lane.constraint.as_deref_mut(),
+            lane.should_stop,
+            on_event,
+        ) {
+            finished = true;
+            break;
+        }
+        if is_cancelled() {
+            on_event(
+                ri,
+                StreamEvent::Done {
+                    reason: FinishReason::Cancelled,
+                    generated: sched.generated(lane.seq).len(),
+                },
+            );
+            return Ok(SpeculativeLaneCommit {
+                accepted_tokens,
+                status: SpeculativeLaneStatus::Cancelled,
+            });
+        }
+        if rejected {
+            break;
+        }
+    }
+
+    if !finished && !rejected {
+        let bonus = sample_bonus(lane)?;
+        core_llm::report_generation_phase_for(ri, Some(core_llm::GenerationPhase::Generating));
+        if let LaneStep::Done = record_lane_token_with_stop(
+            sched,
+            lane.seq,
+            ri,
+            bonus,
+            &mut lane.history,
+            &mut lane.next_token,
+            lane.constraint.as_deref_mut(),
+            lane.should_stop,
+            on_event,
+        ) {
+            finished = true;
+        } else if is_cancelled() {
+            on_event(
+                ri,
+                StreamEvent::Done {
+                    reason: FinishReason::Cancelled,
+                    generated: sched.generated(lane.seq).len(),
+                },
+            );
+            return Ok(SpeculativeLaneCommit {
+                accepted_tokens,
+                status: SpeculativeLaneStatus::Cancelled,
+            });
+        }
+    }
+
+    Ok(SpeculativeLaneCommit {
+        accepted_tokens,
+        status: if finished {
+            SpeculativeLaneStatus::Finished
+        } else {
+            SpeculativeLaneStatus::Continue
+        },
+    })
 }
 
 impl<'a> Qwen35Driver<'a> {
@@ -1686,101 +1816,63 @@ impl<'a> Qwen35Driver<'a> {
             let prop = &proposals[bi];
             let k = prop.drafts.len();
             let greedy = lane.params.temperature <= 0.0;
+            let batch_cancel = self.batch_cancel.clone();
+            let lane_cancel = self.cancels.get(ri).cloned();
+            let is_cancelled = || {
+                batch_cancel.is_cancelled()
+                    || lane_cancel.as_ref().is_some_and(CancelFlag::is_cancelled)
+            };
 
-            let mut accepted_tokens: Vec<i32> = Vec::with_capacity(k);
-            let mut rejected = false;
-            let mut finished = false;
-
-            for j in 0..k {
-                let lg_j = row_logits
-                    .try_index((0, j as i32, ..))?
-                    .reshape(&[1, vocab])?;
-                let emitted = if greedy {
-                    let mask = lane.constraint.as_mut().map(|c| c.allowed());
-                    let target_tok =
-                        draw_token(&lg_j, &lane.history, &lane.params, &mut lane.rng, mask)?;
-                    if target_tok == prop.drafts[j] {
-                        accepted_tokens.push(prop.drafts[j]);
-                        prop.drafts[j]
+            let commit = commit_speculative_lane_tokens(
+                &mut lane,
+                &prop.drafts,
+                sched,
+                &is_cancelled,
+                |j, lane| {
+                    let lg_j = row_logits
+                        .try_index((0, j as i32, ..))?
+                        .reshape(&[1, vocab])?;
+                    if greedy {
+                        let mask = lane.constraint.as_mut().map(|c| c.allowed());
+                        let target_tok =
+                            draw_token(&lg_j, &lane.history, &lane.params, &mut lane.rng, mask)?;
+                        if target_tok == prop.drafts[j] {
+                            Ok((prop.drafts[j], true))
+                        } else {
+                            Ok((target_tok, false))
+                        }
                     } else {
-                        rejected = true;
-                        target_tok
+                        let mask = lane.constraint.as_mut().map(|c| c.allowed());
+                        let p = acceptance_target(&lg_j, &lane.history, &lane.params, mask)?;
+                        let point_mass = [(prop.drafts[j], 1.0f32)];
+                        let q = prop
+                            .dists
+                            .get(j)
+                            .filter(|d| !d.is_empty())
+                            .map_or(point_mass.as_slice(), Vec::as_slice);
+                        let u1 = lane.rng.next_f32();
+                        let u2 = lane.rng.next_f32();
+                        match accept_token(&p, q, prop.drafts[j], u1, u2) {
+                            Acceptance::Accepted(_) => Ok((prop.drafts[j], true)),
+                            Acceptance::Rejected(corrected) => Ok((corrected, false)),
+                        }
                     }
-                } else {
+                },
+                |lane| {
+                    let lg_bonus = row_logits
+                        .try_index((0, k as i32, ..))?
+                        .reshape(&[1, vocab])?;
                     let mask = lane.constraint.as_mut().map(|c| c.allowed());
-                    let p = acceptance_target(&lg_j, &lane.history, &lane.params, mask)?;
-                    let point_mass = [(prop.drafts[j], 1.0f32)];
-                    let q = prop
-                        .dists
-                        .get(j)
-                        .filter(|d| !d.is_empty())
-                        .map_or(point_mass.as_slice(), Vec::as_slice);
-                    let u1 = lane.rng.next_f32();
-                    let u2 = lane.rng.next_f32();
-                    match accept_token(&p, q, prop.drafts[j], u1, u2) {
-                        Acceptance::Accepted(_) => {
-                            accepted_tokens.push(prop.drafts[j]);
-                            prop.drafts[j]
-                        }
-                        Acceptance::Rejected(corrected) => {
-                            rejected = true;
-                            corrected
-                        }
-                    }
-                };
-                core_llm::report_generation_phase_for(
-                    ri,
-                    Some(core_llm::GenerationPhase::Generating),
-                );
-                if let LaneStep::Done = record_lane_token_with_stop(
-                    sched,
-                    lane.seq,
-                    ri,
-                    emitted,
-                    &mut lane.history,
-                    &mut lane.next_token,
-                    lane.constraint.as_deref_mut(),
-                    lane.should_stop,
-                    on_event,
-                ) {
-                    finished = true;
-                    break;
-                }
-                if rejected {
-                    break;
-                }
-            }
+                    draw_token(&lg_bonus, &lane.history, &lane.params, &mut lane.rng, mask)
+                },
+                on_event,
+            )?;
 
-            if !finished && !rejected {
-                let lg_bonus = row_logits
-                    .try_index((0, k as i32, ..))?
-                    .reshape(&[1, vocab])?;
-                let mask = lane.constraint.as_mut().map(|c| c.allowed());
-                let bonus =
-                    draw_token(&lg_bonus, &lane.history, &lane.params, &mut lane.rng, mask)?;
-                core_llm::report_generation_phase_for(
-                    ri,
-                    Some(core_llm::GenerationPhase::Generating),
-                );
-                if let LaneStep::Done = record_lane_token_with_stop(
-                    sched,
-                    lane.seq,
-                    ri,
-                    bonus,
-                    &mut lane.history,
-                    &mut lane.next_token,
-                    lane.constraint.as_deref_mut(),
-                    lane.should_stop,
-                    on_event,
-                ) {
-                    finished = true;
-                }
-            }
-
+            let accepted_tokens = commit.accepted_tokens;
             let accepted_count = accepted_tokens.len();
             self.accepted_tokens[ri] += accepted_count as u64;
 
-            if finished {
+            if commit.status != SpeculativeLaneStatus::Continue {
                 self.retire_lane(lane)?;
                 continue;
             }
@@ -2719,6 +2811,381 @@ mod hybrid_batch_cpu_tests {
             vec![1, 2, 3, 4],
             "constraint state must match committed tokens only (rewound rejected draft 6)"
         );
+    }
+
+    #[test]
+    fn speculative_commit_rechecks_per_slot_cancel_after_first_accepted_draft() {
+        struct CancelSpecMockDriver<'a> {
+            inner: MockDriver<'a>,
+            batch_cancel: CancelFlag,
+            drafts_by_slot: Vec<Vec<i32>>,
+            bonus_sampled: Vec<usize>,
+            accepted: Vec<u64>,
+            retired: Vec<usize>,
+        }
+
+        impl<'a> ContinuousDriver<'a> for CancelSpecMockDriver<'a> {
+            type Cache = FakeCache;
+            type Logits = Vec<f32>;
+
+            fn cancelled(&self, ri: usize) -> bool {
+                self.inner.cancelled(ri)
+            }
+
+            fn prepare_lane(
+                &mut self,
+                ri: usize,
+                seq: SeqId,
+                sched: &mut Scheduler,
+            ) -> PreparedLane<'a, FakeCache, Vec<f32>> {
+                self.inner.prepare_lane(ri, seq, sched)
+            }
+
+            fn step_logits(&mut self, lanes: &mut [Lane<'a, FakeCache>]) -> Result<Vec<Vec<f32>>> {
+                self.inner.step_logits(lanes)
+            }
+
+            fn sample_logits(
+                &self,
+                logits: Vec<f32>,
+                history: &[i32],
+                params: &SamplingParams,
+                rng: &mut SplitMix64,
+                mask: Option<&[bool]>,
+            ) -> Result<i32> {
+                self.inner.sample_logits(logits, history, params, rng, mask)
+            }
+
+            fn retire_lane(&mut self, lane: Lane<'a, FakeCache>) -> Result<()> {
+                self.retired.push(lane.req_index);
+                Ok(())
+            }
+
+            fn run_step(
+                &mut self,
+                lanes: Vec<Lane<'a, FakeCache>>,
+                sched: &mut Scheduler,
+                on_event: &mut dyn FnMut(usize, StreamEvent),
+            ) -> Result<Vec<Lane<'a, FakeCache>>> {
+                let mut survivors = Vec::new();
+                for mut lane in lanes {
+                    let ri = lane.req_index;
+                    let drafts: Vec<i32> = self.drafts_by_slot[ri].drain(..).collect();
+                    let batch_cancel = self.batch_cancel.clone();
+                    let lane_cancel = self.inner.cancels.get(ri).cloned();
+                    let is_cancelled = || {
+                        batch_cancel.is_cancelled()
+                            || lane_cancel.as_ref().is_some_and(CancelFlag::is_cancelled)
+                    };
+                    let targets = std::cell::RefCell::new(std::mem::take(
+                        &mut self.inner.next_emit_by_slot[ri],
+                    ));
+                    let bonus_hits = &mut self.bonus_sampled[ri];
+                    let commit = commit_speculative_lane_tokens(
+                        &mut lane,
+                        &drafts,
+                        sched,
+                        &is_cancelled,
+                        |j, _lane| {
+                            let target = targets.borrow_mut().remove(0);
+                            if target == drafts[j] {
+                                Ok((drafts[j], true))
+                            } else {
+                                Ok((target, false))
+                            }
+                        },
+                        |_lane| {
+                            *bonus_hits += 1;
+                            Ok(targets.borrow_mut().remove(0))
+                        },
+                        on_event,
+                    )?;
+                    self.inner.next_emit_by_slot[ri] = targets.into_inner();
+                    self.accepted[ri] += commit.accepted_tokens.len() as u64;
+                    if commit.status == SpeculativeLaneStatus::Continue {
+                        survivors.push(lane);
+                    } else {
+                        self.retire_lane(lane)?;
+                    }
+                }
+                Ok(survivors)
+            }
+        }
+
+        let requests = vec![
+            req(vec![10, 11], 4, vec![7]),
+            req(vec![20, 21], 5, vec![7]),
+            req(vec![30, 31], 2, vec![7]),
+        ];
+        let cancels = vec![CancelFlag::new(), CancelFlag::new(), CancelFlag::new()];
+        let cancel0 = cancels[0].clone();
+        let cancel1 = cancels[1].clone();
+        let batch_cancel = CancelFlag::new();
+        let mut driver = CancelSpecMockDriver {
+            inner: MockDriver {
+                cancels,
+                slots: requests
+                    .iter()
+                    .map(|r| {
+                        Some(MockSlot {
+                            req: r.clone(),
+                            delta: 0,
+                            constraint: None,
+                            should_stop: None,
+                        })
+                    })
+                    .collect(),
+                step_log: Vec::new(),
+                next_emit_by_slot: vec![vec![1, 2, 3, 4], vec![4, 5, 7, 6], vec![1, 2]],
+                vocab: 8,
+            },
+            batch_cancel: batch_cancel.clone(),
+            drafts_by_slot: vec![vec![2, 3], vec![5, 7], vec![2]],
+            bonus_sampled: vec![0; 3],
+            accepted: vec![0; 3],
+            retired: Vec::new(),
+        };
+
+        let mut emitted_tokens: Vec<(usize, i32)> = Vec::new();
+        let mut done_events: Vec<(usize, FinishReason, usize)> = Vec::new();
+        let (sched, seq_ids) = run_continuous(
+            &requests,
+            2,
+            &batch_cancel,
+            &mut driver,
+            &mut |ri, ev| match ev {
+                StreamEvent::Token { id, step } => {
+                    emitted_tokens.push((ri, id));
+                    if ri == 0 && step == 1 {
+                        cancel0.cancel();
+                    }
+                    if ri == 1 && step == 1 {
+                        cancel1.cancel();
+                    }
+                }
+                StreamEvent::Done { reason, generated } => {
+                    done_events.push((ri, reason, generated));
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(sched.generated(seq_ids[0]), &[1, 2]);
+        assert_eq!(
+            generation_output(&sched, seq_ids[0]).finish_reason,
+            FinishReason::Cancelled,
+            "cancelling after draft 0 must not continue into budget-exhausting draft 1 / bonus"
+        );
+        assert_eq!(sched.generated(seq_ids[1]), &[4, 5]);
+        assert_eq!(
+            generation_output(&sched, seq_ids[1]).finish_reason,
+            FinishReason::Cancelled,
+            "cancelling after draft 0 must not continue into stop-token draft 1"
+        );
+        assert_eq!(sched.generated(seq_ids[2]), &[1, 2]);
+        assert_eq!(
+            generation_output(&sched, seq_ids[2]).finish_reason,
+            FinishReason::MaxTokens
+        );
+
+        assert_eq!(
+            driver.bonus_sampled[0], 0,
+            "bonus must not be sampled after cancel"
+        );
+        assert_eq!(
+            driver.bonus_sampled[1], 0,
+            "bonus must not be sampled after cancel"
+        );
+        assert_eq!(driver.accepted[0], 1);
+        assert_eq!(driver.accepted[1], 1);
+        assert_eq!(
+            done_events.len(),
+            3,
+            "each request must emit exactly one Done event"
+        );
+        assert!(done_events.contains(&(0, FinishReason::Cancelled, 2)));
+        assert!(done_events.contains(&(1, FinishReason::Cancelled, 2)));
+        assert!(done_events.contains(&(2, FinishReason::MaxTokens, 2)));
+        assert_eq!(driver.retired, vec![0, 1, 2]);
+        assert!(!emitted_tokens.contains(&(0, 3)));
+        assert!(!emitted_tokens.contains(&(0, 4)));
+        assert!(!emitted_tokens.contains(&(1, 7)));
+    }
+
+    #[test]
+    fn speculative_commit_rechecks_batch_cancel_after_first_accepted_draft() {
+        struct BatchCancelSpecMockDriver<'a> {
+            inner: MockDriver<'a>,
+            batch_cancel: CancelFlag,
+            drafts_by_slot: Vec<Vec<i32>>,
+            bonus_sampled: Vec<usize>,
+            retired: Vec<usize>,
+        }
+
+        impl<'a> ContinuousDriver<'a> for BatchCancelSpecMockDriver<'a> {
+            type Cache = FakeCache;
+            type Logits = Vec<f32>;
+
+            fn cancelled(&self, ri: usize) -> bool {
+                self.inner.cancelled(ri)
+            }
+
+            fn prepare_lane(
+                &mut self,
+                ri: usize,
+                seq: SeqId,
+                sched: &mut Scheduler,
+            ) -> PreparedLane<'a, FakeCache, Vec<f32>> {
+                self.inner.prepare_lane(ri, seq, sched)
+            }
+
+            fn step_logits(&mut self, lanes: &mut [Lane<'a, FakeCache>]) -> Result<Vec<Vec<f32>>> {
+                self.inner.step_logits(lanes)
+            }
+
+            fn sample_logits(
+                &self,
+                logits: Vec<f32>,
+                history: &[i32],
+                params: &SamplingParams,
+                rng: &mut SplitMix64,
+                mask: Option<&[bool]>,
+            ) -> Result<i32> {
+                self.inner.sample_logits(logits, history, params, rng, mask)
+            }
+
+            fn retire_lane(&mut self, lane: Lane<'a, FakeCache>) -> Result<()> {
+                self.retired.push(lane.req_index);
+                Ok(())
+            }
+
+            fn run_step(
+                &mut self,
+                lanes: Vec<Lane<'a, FakeCache>>,
+                sched: &mut Scheduler,
+                on_event: &mut dyn FnMut(usize, StreamEvent),
+            ) -> Result<Vec<Lane<'a, FakeCache>>> {
+                let mut survivors = Vec::new();
+                for mut lane in lanes {
+                    let ri = lane.req_index;
+                    let drafts: Vec<i32> = self.drafts_by_slot[ri].drain(..).collect();
+                    let batch_cancel = self.batch_cancel.clone();
+                    let lane_cancel = self.inner.cancels.get(ri).cloned();
+                    let is_cancelled = || {
+                        batch_cancel.is_cancelled()
+                            || lane_cancel.as_ref().is_some_and(CancelFlag::is_cancelled)
+                    };
+                    let targets = std::cell::RefCell::new(std::mem::take(
+                        &mut self.inner.next_emit_by_slot[ri],
+                    ));
+                    let bonus_hits = &mut self.bonus_sampled[ri];
+                    let commit = commit_speculative_lane_tokens(
+                        &mut lane,
+                        &drafts,
+                        sched,
+                        &is_cancelled,
+                        |j, _lane| {
+                            let target = targets.borrow_mut().remove(0);
+                            if target == drafts[j] {
+                                Ok((drafts[j], true))
+                            } else {
+                                Ok((target, false))
+                            }
+                        },
+                        |_lane| {
+                            *bonus_hits += 1;
+                            Ok(targets.borrow_mut().remove(0))
+                        },
+                        on_event,
+                    )?;
+                    self.inner.next_emit_by_slot[ri] = targets.into_inner();
+                    if commit.status == SpeculativeLaneStatus::Continue {
+                        survivors.push(lane);
+                    } else {
+                        self.retire_lane(lane)?;
+                    }
+                }
+                Ok(survivors)
+            }
+        }
+
+        let requests = vec![
+            req(vec![10, 11], 4, vec![7]),
+            req(vec![20, 21], 4, vec![7]),
+            req(vec![30, 31], 3, vec![7]),
+        ];
+        let batch_cancel = CancelFlag::new();
+        let cancel_trigger = batch_cancel.clone();
+        let mut driver = BatchCancelSpecMockDriver {
+            inner: MockDriver {
+                cancels: vec![CancelFlag::new(); 3],
+                slots: requests
+                    .iter()
+                    .map(|r| {
+                        Some(MockSlot {
+                            req: r.clone(),
+                            delta: 0,
+                            constraint: None,
+                            should_stop: None,
+                        })
+                    })
+                    .collect(),
+                step_log: Vec::new(),
+                next_emit_by_slot: vec![vec![1, 2, 3, 4], vec![4, 5, 6, 1], vec![1, 2, 3]],
+                vocab: 8,
+            },
+            batch_cancel: batch_cancel.clone(),
+            drafts_by_slot: vec![vec![2, 3], vec![5, 6], vec![2, 3]],
+            bonus_sampled: vec![0; 3],
+            retired: Vec::new(),
+        };
+
+        let mut done_events: Vec<(usize, FinishReason, usize)> = Vec::new();
+        let (sched, seq_ids) = run_continuous(
+            &requests,
+            2,
+            &batch_cancel,
+            &mut driver,
+            &mut |ri, ev| match ev {
+                StreamEvent::Token { step: 1, .. } if ri == 0 => {
+                    cancel_trigger.cancel();
+                }
+                StreamEvent::Done { reason, generated } => {
+                    done_events.push((ri, reason, generated));
+                }
+                _ => {}
+            },
+        )
+        .unwrap();
+
+        assert_eq!(sched.generated(seq_ids[0]), &[1, 2]);
+        assert_eq!(
+            generation_output(&sched, seq_ids[0]).finish_reason,
+            FinishReason::Cancelled
+        );
+        assert_eq!(sched.generated(seq_ids[1]), &[4]);
+        assert_eq!(
+            generation_output(&sched, seq_ids[1]).finish_reason,
+            FinishReason::Cancelled
+        );
+        assert!(
+            sched.generated(seq_ids[2]).is_empty(),
+            "queued request must not be prefilled after batch cancel"
+        );
+        assert_eq!(
+            generation_output(&sched, seq_ids[2]).finish_reason,
+            FinishReason::Cancelled
+        );
+        assert_eq!(driver.bonus_sampled, vec![0, 0, 0]);
+        assert_eq!(
+            done_events.len(),
+            3,
+            "no double Done emission on batch cancel"
+        );
+        assert!(done_events.contains(&(0, FinishReason::Cancelled, 2)));
+        assert!(done_events.contains(&(1, FinishReason::Cancelled, 1)));
+        assert!(done_events.contains(&(2, FinishReason::Cancelled, 0)));
+        assert_eq!(driver.retired, vec![0, 1]);
     }
 }
 

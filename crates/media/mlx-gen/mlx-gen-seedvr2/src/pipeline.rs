@@ -356,6 +356,7 @@ pub struct Seedvr2StageStatsSnapshot {
     pub dit_blocks_materialized: usize,
     pub dit_blocks_executed: usize,
     pub vae_tiled_decodes: usize,
+    pub peak_device_intermediate_bytes: usize,
 }
 
 #[derive(Default)]
@@ -370,6 +371,8 @@ struct Seedvr2StageStats {
     dit_blocks_materialized: AtomicUsize,
     dit_blocks_executed: AtomicUsize,
     vae_tiled_decodes: AtomicUsize,
+    live_device_intermediate_bytes: AtomicUsize,
+    peak_device_intermediate_bytes: AtomicUsize,
 }
 
 impl Seedvr2StageStats {
@@ -401,6 +404,19 @@ impl Seedvr2StageStats {
         self.vae_tiled_decodes.fetch_add(1, Ordering::SeqCst);
     }
 
+    fn track_device_intermediate<T>(&self, value: T, bytes: usize) -> TrackedIntermediate<'_, T> {
+        let live = self
+            .live_device_intermediate_bytes
+            .fetch_add(bytes, Ordering::SeqCst)
+            + bytes;
+        self.peak_device_intermediate_bytes
+            .fetch_max(live, Ordering::SeqCst);
+        TrackedIntermediate {
+            value,
+            _guard: DeviceIntermediateGuard { stats: self, bytes },
+        }
+    }
+
     fn snapshot(&self) -> Seedvr2StageStatsSnapshot {
         Seedvr2StageStatsSnapshot {
             vae_loads: self.vae_loads.load(Ordering::SeqCst),
@@ -412,8 +428,53 @@ impl Seedvr2StageStats {
             dit_blocks_materialized: self.dit_blocks_materialized.load(Ordering::SeqCst),
             dit_blocks_executed: self.dit_blocks_executed.load(Ordering::SeqCst),
             vae_tiled_decodes: self.vae_tiled_decodes.load(Ordering::SeqCst),
+            peak_device_intermediate_bytes: self
+                .peak_device_intermediate_bytes
+                .load(Ordering::SeqCst),
         }
     }
+}
+
+struct DeviceIntermediateGuard<'a> {
+    stats: &'a Seedvr2StageStats,
+    bytes: usize,
+}
+
+impl Drop for DeviceIntermediateGuard<'_> {
+    fn drop(&mut self) {
+        self.stats
+            .live_device_intermediate_bytes
+            .fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+struct TrackedIntermediate<'a, T> {
+    value: T,
+    _guard: DeviceIntermediateGuard<'a>,
+}
+
+impl<T> std::ops::Deref for TrackedIntermediate<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+/// Complete each staged video unit's Encode -> Denoise -> Decode lifecycle before advancing to the
+/// next unit so unified-memory inter-phase intermediates (`noise`, `cond`, `denoised`) stay
+/// bounded to O(1 unit) instead of growing with total clip length.
+fn run_staged_video_units<U, Enc, Den>(
+    units: &[U],
+    mut encode_unit: impl FnMut(usize, &U) -> Result<Enc>,
+    mut denoise_unit: impl FnMut(usize, &U, Enc) -> Result<Den>,
+    mut decode_unit: impl FnMut(usize, &U, Den) -> Result<()>,
+) -> Result<()> {
+    for (idx, unit) in units.iter().enumerate() {
+        let encoded = encode_unit(idx, unit)?;
+        let denoised = denoise_unit(idx, unit, encoded)?;
+        decode_unit(idx, unit, denoised)?;
+    }
+    Ok(())
 }
 
 struct ComponentSlotGuard<'a> {
@@ -2487,31 +2548,38 @@ impl Seedvr2StagedPipeline {
             },
         )?;
 
+        let tile_geoms: Vec<(video::SpatialTile, i32, i32)> = encoded_tiles
+            .into_iter()
+            .map(|(t, th, tw, _, _)| (t, th, tw))
+            .collect();
+        mlx_rs::memory::clear_cache();
+
         // Phase 3: VAE decode + x-then-y fold all tiles, materialize, then drop VAE + clear_cache.
         self.with_vae(
             Some(cancel),
             |vae| {
                 let mut fold = TileFoldAccumulator::new(plan, height, width);
-                for (tile_idx, ((t, th, tw, _, _), latents)) in
-                    encoded_tiles.iter().zip(denoised_tiles.iter()).enumerate()
+                for (tile_idx, ((t, th, tw), latents)) in
+                    tile_geoms.into_iter().zip(denoised_tiles).enumerate()
                 {
                     if cancel.is_cancelled() {
                         return Err(Error::Canceled);
                     }
                     let effective =
-                        resolve_effective_vae_tiling(self.residency.vae_tiling.as_ref(), *tw, *th);
+                        resolve_effective_vae_tiling(self.residency.vae_tiling.as_ref(), tw, th);
                     let decoded = decode_crop_5d_with_tiling(
                         vae,
-                        latents,
-                        *th,
-                        *tw,
+                        &latents,
+                        th,
+                        tw,
                         effective.as_ref(),
                         Some(cancel),
                         Some(&self.stats),
                     )?;
+                    drop(latents);
                     let wvec = video::feather_weight(
-                        *th,
-                        *tw,
+                        th,
+                        tw,
                         t.y0 > 0,
                         t.y1 < height,
                         t.x0 > 0,
@@ -2519,9 +2587,9 @@ impl Seedvr2StagedPipeline {
                         overlap,
                     );
                     let weight =
-                        Array::from_slice(&wvec, &[1, 1, 1, *th, *tw]).as_dtype(self.dtype)?;
+                        Array::from_slice(&wvec, &[1, 1, 1, th, tw]).as_dtype(self.dtype)?;
                     let weighted = multiply(&decoded, &weight)?;
-                    fold.push_tile(tile_idx, t, weighted, weight)?;
+                    fold.push_tile(tile_idx, &t, weighted, weight)?;
                 }
                 fold.finish()
             },
@@ -2747,254 +2815,303 @@ impl Seedvr2StagedPipeline {
                     }),
                 );
                 let total_chunks = chunks.len();
-                let encoded: Vec<(Chunk, Array, Array)> = self.with_vae(
-                    Some(cancel),
-                    |vae| {
-                        let mut items = Vec::with_capacity(total_chunks);
-                        for &c in chunks {
-                            if cancel.is_cancelled() {
-                                return Err(Error::Canceled);
-                            }
-                            let clip = preprocess_video_chunk(
-                                frames, c.start, c.len, width, height, softness, self.dtype,
-                            )?;
-                            let latent = vae.encode(&clip)?;
-                            let sh = latent.shape();
-                            let key = random::key(seed)?;
-                            mlx_gen::video_execution::draw_current(
-                                "seedvr2_same_seed_per_chunk_or_tile",
-                                seed,
-                            );
-                            mlx_gen::video_execution::sampling(
-                                "seedvr2",
-                                "one_step_euler",
-                                "flow_velocity",
-                                serde_json::json!({"timestep_bits":TIMESTEP.to_bits()}),
-                            );
-                            mlx_gen::video_execution::schedule("seedvr2", &[1.0, 0.0]);
-                            let noise = random::normal::<f32>(
-                                &[1, 16, sh[2], sh[3], sh[4]],
-                                None,
-                                None,
-                                Some(&key),
-                            )?
-                            .as_dtype(self.dtype)?;
-                            let cond = Seedvr2Pipeline::condition(&latent)?;
-                            items.push((c, noise, cond));
-                        }
-                        Ok(items)
-                    },
-                    |items| {
-                        let refs: Vec<&Array> = items.iter().flat_map(|(_, n, c)| [n, c]).collect();
-                        MlxExecPolicy::new().materialize_all(refs)?;
-                        Ok(())
-                    },
-                )?;
-
-                let denoised: Vec<Array> = self.with_dit(
-                    Some(cancel),
-                    |dit| {
-                        let out: RefCell<Vec<Array>> =
-                            RefCell::new(Vec::with_capacity(total_chunks));
-                        let mut post_step =
-                            |_info: &DriverStepInfo, latents: Array| -> gen_core::Result<Array> {
-                                out.borrow_mut().push(latents.clone());
-                                Ok(latents)
-                            };
-                        Seedvr2Pipeline::run_driver_units(
-                            total_chunks,
-                            width,
-                            height,
-                            seed,
-                            cancel,
-                            |idx, _cur| Ok(encoded[idx].1.clone()),
-                            |idx, noise| {
-                                self.dit_forward_recorded(
-                                    dit,
-                                    noise,
-                                    &encoded[idx].2,
-                                    &self.neg_embed,
-                                    &ts,
-                                    cancel,
-                                )
-                            },
-                            &mut post_step,
-                            on_progress,
-                        )?;
-                        Ok(out.into_inner())
-                    },
-                    |latents| {
-                        MlxExecPolicy::new().materialize_all(latents.iter())?;
-                        Ok(())
-                    },
-                )?;
-
                 let effective =
                     resolve_effective_vae_tiling(self.residency.vae_tiling.as_ref(), width, height);
                 let mut out: Vec<Image> = Vec::with_capacity(frames.len());
-                self.with_vae(
-                    Some(cancel),
-                    |vae| {
-                        for ((c, _, _), latents) in encoded.iter().zip(denoised.iter()) {
-                            if cancel.is_cancelled() {
-                                return Err(Error::Canceled);
-                            }
-                            let decoded = decode_crop_5d_with_tiling(
-                                vae,
-                                latents,
-                                height,
-                                width,
-                                effective.as_ref(),
-                                Some(cancel),
-                                Some(&self.stats),
-                            )?;
-                            let real_count = video::real_frame_count(c.start, c.len, n);
-                            let style = preprocess_video_chunk(
-                                frames, c.start, real_count, width, height, softness, self.dtype,
-                            )?;
-                            let chunk_imgs = frames_from_decoded_with_cancel(
-                                &decoded, &style, real_count, cancel,
-                            )?;
-                            video::assemble_overlap_chunk(
-                                &mut out,
-                                c.start,
-                                chunk_imgs,
-                                n,
-                                *overlap_frames,
-                            );
-                        }
+                // Complete each temporal chunk's staged Encode -> Denoise -> Decode lifecycle
+                // before advancing so unified-memory intermediates remain bounded to O(1 chunk).
+                run_staged_video_units(
+                    chunks,
+                    |_idx, &c| {
+                        let (noise, cond) = self.with_vae(
+                            Some(cancel),
+                            |vae| {
+                                if cancel.is_cancelled() {
+                                    return Err(Error::Canceled);
+                                }
+                                let clip = preprocess_video_chunk(
+                                    frames, c.start, c.len, width, height, softness, self.dtype,
+                                )?;
+                                let latent = vae.encode(&clip)?;
+                                let sh = latent.shape();
+                                let key = random::key(seed)?;
+                                mlx_gen::video_execution::draw_current(
+                                    "seedvr2_same_seed_per_chunk_or_tile",
+                                    seed,
+                                );
+                                mlx_gen::video_execution::sampling(
+                                    "seedvr2",
+                                    "one_step_euler",
+                                    "flow_velocity",
+                                    serde_json::json!({"timestep_bits":TIMESTEP.to_bits()}),
+                                );
+                                mlx_gen::video_execution::schedule("seedvr2", &[1.0, 0.0]);
+                                let noise = random::normal::<f32>(
+                                    &[1, 16, sh[2], sh[3], sh[4]],
+                                    None,
+                                    None,
+                                    Some(&key),
+                                )?
+                                .as_dtype(self.dtype)?;
+                                let cond = Seedvr2Pipeline::condition(&latent)?;
+                                Ok((noise, cond))
+                            },
+                            |(n, c)| {
+                                MlxExecPolicy::new().materialize_all([n, c])?;
+                                Ok(())
+                            },
+                        )?;
+                        let bytes = noise.nbytes() + cond.nbytes();
+                        Ok(self.stats.track_device_intermediate((noise, cond), bytes))
+                    },
+                    |idx, _c, encoded| {
+                        let denoised = self.with_dit(
+                            Some(cancel),
+                            |dit| {
+                                let out_cell: RefCell<Option<Array>> = RefCell::new(None);
+                                let mut chunk_progress = |p: Progress| match p {
+                                    Progress::Step { .. } => on_progress(Progress::Step {
+                                        current: (idx + 1) as u32,
+                                        total: total_chunks as u32,
+                                    }),
+                                    other => on_progress(other),
+                                };
+                                let mut post_step =
+                                    |_info: &DriverStepInfo,
+                                     latents: Array|
+                                     -> gen_core::Result<Array> {
+                                        *out_cell.borrow_mut() = Some(latents.clone());
+                                        Ok(latents)
+                                    };
+                                Seedvr2Pipeline::run_driver_units(
+                                    1,
+                                    width,
+                                    height,
+                                    seed,
+                                    cancel,
+                                    |_u, _cur| Ok(encoded.0.clone()),
+                                    |_u, noise| {
+                                        self.dit_forward_recorded(
+                                            dit,
+                                            noise,
+                                            &encoded.1,
+                                            &self.neg_embed,
+                                            &ts,
+                                            cancel,
+                                        )
+                                    },
+                                    &mut post_step,
+                                    &mut chunk_progress,
+                                )?;
+                                out_cell.into_inner().ok_or_else(|| {
+                                    Error::Msg("seedvr2 staged chunk: produced no latent".into())
+                                })
+                            },
+                            |l| {
+                                MlxExecPolicy::new().materialize_all([l])?;
+                                Ok(())
+                            },
+                        )?;
+                        let bytes = denoised.nbytes();
+                        let tracked = self.stats.track_device_intermediate(denoised, bytes);
+                        drop(encoded);
+                        mlx_rs::memory::clear_cache();
+                        Ok(tracked)
+                    },
+                    |_idx, &c, denoised| {
+                        self.with_vae(
+                            Some(cancel),
+                            |vae| {
+                                if cancel.is_cancelled() {
+                                    return Err(Error::Canceled);
+                                }
+                                let decoded = decode_crop_5d_with_tiling(
+                                    vae,
+                                    &denoised,
+                                    height,
+                                    width,
+                                    effective.as_ref(),
+                                    Some(cancel),
+                                    Some(&self.stats),
+                                )?;
+                                let real_count = video::real_frame_count(c.start, c.len, n);
+                                let style = preprocess_video_chunk(
+                                    frames, c.start, real_count, width, height, softness,
+                                    self.dtype,
+                                )?;
+                                let chunk_imgs = frames_from_decoded_with_cancel(
+                                    &decoded, &style, real_count, cancel,
+                                )?;
+                                video::assemble_overlap_chunk(
+                                    &mut out,
+                                    c.start,
+                                    chunk_imgs,
+                                    n,
+                                    *overlap_frames,
+                                );
+                                Ok(())
+                            },
+                            |_| Ok(()),
+                        )?;
+                        drop(denoised);
+                        mlx_rs::memory::clear_cache();
                         Ok(())
                     },
-                    |_| Ok(()),
                 )?;
                 Ok(out)
             }
             Seedvr2Route::VideoPerFrame { .. } => {
                 let total = frames.len();
-                let encoded: Vec<(Array, Array)> = self.with_vae(
-                    Some(cancel),
-                    |vae| {
-                        let mut items = Vec::with_capacity(total);
-                        for frame in frames {
-                            if cancel.is_cancelled() {
-                                return Err(Error::Canceled);
-                            }
-                            let processed =
-                                preprocess_image(frame, width, height, softness, self.dtype)?;
-                            let latent = vae.encode(&processed)?;
-                            let sh = latent.shape();
-                            let key = random::key(seed)?;
-                            mlx_gen::video_execution::draw_current(
-                                "seedvr2_same_seed_per_chunk_or_tile",
-                                seed,
-                            );
-                            mlx_gen::video_execution::sampling(
-                                "seedvr2",
-                                "one_step_euler",
-                                "flow_velocity",
-                                serde_json::json!({"timestep_bits":TIMESTEP.to_bits()}),
-                            );
-                            mlx_gen::video_execution::schedule("seedvr2", &[1.0, 0.0]);
-                            let noise = random::normal::<f32>(
-                                &[1, 16, sh[2], sh[3], sh[4]],
-                                None,
-                                None,
-                                Some(&key),
-                            )?
-                            .as_dtype(self.dtype)?;
-                            let cond = Seedvr2Pipeline::condition(&latent)?;
-                            items.push((noise, cond));
-                        }
-                        Ok(items)
-                    },
-                    |items| {
-                        let refs: Vec<&Array> = items.iter().flat_map(|(n, c)| [n, c]).collect();
-                        MlxExecPolicy::new().materialize_all(refs)?;
-                        Ok(())
-                    },
-                )?;
-
-                let denoised: Vec<Array> = self.with_dit(
-                    Some(cancel),
-                    |dit| {
-                        let out: RefCell<Vec<Array>> = RefCell::new(Vec::with_capacity(total));
-                        let mut post_step =
-                            |_info: &DriverStepInfo, latents: Array| -> gen_core::Result<Array> {
-                                out.borrow_mut().push(latents.clone());
-                                Ok(latents)
-                            };
-                        Seedvr2Pipeline::run_driver_units(
-                            total,
-                            width,
-                            height,
-                            seed,
-                            cancel,
-                            |idx, _cur| Ok(encoded[idx].0.clone()),
-                            |idx, noise| {
-                                self.dit_forward_recorded(
-                                    dit,
-                                    noise,
-                                    &encoded[idx].1,
-                                    &self.neg_embed,
-                                    &ts,
-                                    cancel,
-                                )
-                            },
-                            &mut post_step,
-                            on_progress,
-                        )?;
-                        Ok(out.into_inner())
-                    },
-                    |latents| {
-                        MlxExecPolicy::new().materialize_all(latents.iter())?;
-                        Ok(())
-                    },
-                )?;
-
                 let effective =
                     resolve_effective_vae_tiling(self.residency.vae_tiling.as_ref(), width, height);
                 let mut out = Vec::with_capacity(total);
-                self.with_vae(
-                    Some(cancel),
-                    |vae| {
-                        for (frame, latents) in frames.iter().zip(denoised.iter()) {
-                            if cancel.is_cancelled() {
-                                return Err(Error::Canceled);
-                            }
-                            let processed =
-                                preprocess_image(frame, width, height, softness, self.dtype)?;
-                            let decoded = decode_crop_5d_with_tiling(
-                                vae,
-                                latents,
-                                height,
-                                width,
-                                effective.as_ref(),
-                                Some(cancel),
-                                Some(&self.stats),
-                            )?
-                            .take_axis(Array::from_int(0), 2)?;
-                            let style = processed
-                                .take_axis(
-                                    Array::from_slice(
-                                        &(0..height).collect::<Vec<i32>>(),
-                                        &[height],
-                                    ),
-                                    2,
+                // Complete each frame's staged Encode -> Denoise -> Decode lifecycle before
+                // advancing so unified-memory intermediates remain bounded to O(1 frame).
+                run_staged_video_units(
+                    frames,
+                    |_idx, frame| {
+                        let (noise, cond) = self.with_vae(
+                            Some(cancel),
+                            |vae| {
+                                if cancel.is_cancelled() {
+                                    return Err(Error::Canceled);
+                                }
+                                let processed =
+                                    preprocess_image(frame, width, height, softness, self.dtype)?;
+                                let latent = vae.encode(&processed)?;
+                                let sh = latent.shape();
+                                let key = random::key(seed)?;
+                                mlx_gen::video_execution::draw_current(
+                                    "seedvr2_same_seed_per_chunk_or_tile",
+                                    seed,
+                                );
+                                mlx_gen::video_execution::sampling(
+                                    "seedvr2",
+                                    "one_step_euler",
+                                    "flow_velocity",
+                                    serde_json::json!({"timestep_bits":TIMESTEP.to_bits()}),
+                                );
+                                mlx_gen::video_execution::schedule("seedvr2", &[1.0, 0.0]);
+                                let noise = random::normal::<f32>(
+                                    &[1, 16, sh[2], sh[3], sh[4]],
+                                    None,
+                                    None,
+                                    Some(&key),
                                 )?
-                                .take_axis(
-                                    Array::from_slice(&(0..width).collect::<Vec<i32>>(), &[width]),
-                                    3,
+                                .as_dtype(self.dtype)?;
+                                let cond = Seedvr2Pipeline::condition(&latent)?;
+                                Ok((noise, cond))
+                            },
+                            |(n, c)| {
+                                MlxExecPolicy::new().materialize_all([n, c])?;
+                                Ok(())
+                            },
+                        )?;
+                        let bytes = noise.nbytes() + cond.nbytes();
+                        Ok(self.stats.track_device_intermediate((noise, cond), bytes))
+                    },
+                    |idx, _frame, encoded| {
+                        let denoised = self.with_dit(
+                            Some(cancel),
+                            |dit| {
+                                let out_cell: RefCell<Option<Array>> = RefCell::new(None);
+                                let mut frame_progress = |p: Progress| match p {
+                                    Progress::Step { .. } => on_progress(Progress::Step {
+                                        current: (idx + 1) as u32,
+                                        total: total as u32,
+                                    }),
+                                    other => on_progress(other),
+                                };
+                                let mut post_step =
+                                    |_info: &DriverStepInfo,
+                                     latents: Array|
+                                     -> gen_core::Result<Array> {
+                                        *out_cell.borrow_mut() = Some(latents.clone());
+                                        Ok(latents)
+                                    };
+                                Seedvr2Pipeline::run_driver_units(
+                                    1,
+                                    width,
+                                    height,
+                                    seed,
+                                    cancel,
+                                    |_u, _cur| Ok(encoded.0.clone()),
+                                    |_u, noise| {
+                                        self.dit_forward_recorded(
+                                            dit,
+                                            noise,
+                                            &encoded.1,
+                                            &self.neg_embed,
+                                            &ts,
+                                            cancel,
+                                        )
+                                    },
+                                    &mut post_step,
+                                    &mut frame_progress,
                                 )?;
-                            let corrected = color::apply_color_correction(
-                                &decoded.as_dtype(Dtype::Float32)?,
-                                &style.as_dtype(Dtype::Float32)?,
-                                LUMINANCE_WEIGHT,
-                            )?;
-                            out.push(decoded_to_image(&corrected)?);
-                        }
+                                out_cell.into_inner().ok_or_else(|| {
+                                    Error::Msg("seedvr2 staged frame: produced no latent".into())
+                                })
+                            },
+                            |l| {
+                                MlxExecPolicy::new().materialize_all([l])?;
+                                Ok(())
+                            },
+                        )?;
+                        let bytes = denoised.nbytes();
+                        let tracked = self.stats.track_device_intermediate(denoised, bytes);
+                        drop(encoded);
+                        mlx_rs::memory::clear_cache();
+                        Ok(tracked)
+                    },
+                    |_idx, frame, denoised| {
+                        let img = self.with_vae(
+                            Some(cancel),
+                            |vae| {
+                                if cancel.is_cancelled() {
+                                    return Err(Error::Canceled);
+                                }
+                                let processed =
+                                    preprocess_image(frame, width, height, softness, self.dtype)?;
+                                let decoded = decode_crop_5d_with_tiling(
+                                    vae,
+                                    &denoised,
+                                    height,
+                                    width,
+                                    effective.as_ref(),
+                                    Some(cancel),
+                                    Some(&self.stats),
+                                )?
+                                .take_axis(Array::from_int(0), 2)?;
+                                let style = processed
+                                    .take_axis(
+                                        Array::from_slice(
+                                            &(0..height).collect::<Vec<i32>>(),
+                                            &[height],
+                                        ),
+                                        2,
+                                    )?
+                                    .take_axis(
+                                        Array::from_slice(
+                                            &(0..width).collect::<Vec<i32>>(),
+                                            &[width],
+                                        ),
+                                        3,
+                                    )?;
+                                let corrected = color::apply_color_correction(
+                                    &decoded.as_dtype(Dtype::Float32)?,
+                                    &style.as_dtype(Dtype::Float32)?,
+                                    LUMINANCE_WEIGHT,
+                                )?;
+                                decoded_to_image(&corrected)
+                            },
+                            |_| Ok(()),
+                        )?;
+                        drop(denoised);
+                        mlx_rs::memory::clear_cache();
+                        out.push(img);
                         Ok(())
                     },
-                    |_| Ok(()),
                 )?;
                 Ok(out)
             }
@@ -3963,6 +4080,213 @@ mod driver_conformance_tests {
         let stats = staged.stats();
         assert_eq!(stats.vae_loads, 0);
         assert_eq!(stats.dit_loads, 0);
+    }
+
+    #[test]
+    fn staged_video_units_bound_peak_device_intermediates_across_chunks_and_frames() {
+        // Weights-free verification that `run_staged_video_units` keeps peak unified-memory
+        // intermediates O(1 unit) as chunk count (1 vs 3 chunks) and per-frame count (1 vs 4
+        // frames) increase, while preserving bit-for-bit assembled output equivalence and zero
+        // leaks on cancel.
+        let make_frame = |idx: u8| -> Image {
+            let mut pixels = vec![0u8; 4 * 4 * 3];
+            for (p, b) in pixels.iter_mut().enumerate() {
+                *b = idx.wrapping_mul(37).wrapping_add(p as u8);
+            }
+            Image {
+                pixels,
+                width: 4,
+                height: 4,
+            }
+        };
+        let encode_chunk_synth = |chunk_start: i32, chunk_len: i32| -> Result<(Array, Array)> {
+            let lt = ((chunk_len - 1) / 4) + 1;
+            let noise_len = (16 * lt * 4 * 4) as usize;
+            let noise_data: Vec<f32> = (0..noise_len)
+                .map(|i| ((i as i32 + chunk_start * 13) % 29) as f32 * 0.05)
+                .collect();
+            let noise = Array::from_slice(&noise_data, &[1, 16, lt, 4, 4]);
+            let cond_len = (17 * lt * 4 * 4) as usize;
+            let cond = Array::from_slice(
+                &vec![(chunk_start as f32 + 1.0) * 0.1; cond_len],
+                &[1, 17, lt, 4, 4],
+            );
+            MlxExecPolicy::new().materialize_all([&noise, &cond])?;
+            Ok((noise, cond))
+        };
+        let denoise_synth = |noise: &Array, cond: &Array| -> Result<Array> {
+            let c_idx = Array::from_slice(&(0..16i32).collect::<Vec<_>>(), &[16]);
+            let cond_slice = cond.take_axis(c_idx, 1)?;
+            let out = subtract(noise, &cond_slice)?;
+            MlxExecPolicy::new().materialize_all([&out])?;
+            Ok(out)
+        };
+        let render_chunk_imgs = |latents: &Array, real_count: usize| -> Result<Vec<Image>> {
+            let vals: &[f32] = latents.as_slice();
+            let mean = vals.iter().copied().sum::<f32>() / vals.len().max(1) as f32;
+            let base = ((mean * 100.0).rem_euclid(200.0)) as u8;
+            Ok((0..real_count)
+                .map(|t| Image {
+                    pixels: vec![base.wrapping_add(t as u8 * 7); 4 * 4 * 3],
+                    width: 4,
+                    height: 4,
+                })
+                .collect())
+        };
+
+        let run_bounded_chunks =
+            |num_frames: i32| -> (Vec<Image>, Seedvr2StageStatsSnapshot, usize) {
+                let chunks = video::plan_chunks(num_frames, 8, 2);
+                let stats = Seedvr2StageStats::default();
+                let mut out: Vec<Image> = Vec::with_capacity(num_frames as usize);
+                run_staged_video_units(
+                    &chunks,
+                    |_idx, &c| {
+                        let _vae = stats.enter_component(true);
+                        let (noise, cond) = encode_chunk_synth(c.start, c.len)?;
+                        let bytes = noise.nbytes() + cond.nbytes();
+                        Ok(stats.track_device_intermediate((noise, cond), bytes))
+                    },
+                    |_idx, _c, encoded| {
+                        let _dit = stats.enter_component(false);
+                        let denoised = denoise_synth(&encoded.0, &encoded.1)?;
+                        let bytes = denoised.nbytes();
+                        let tracked = stats.track_device_intermediate(denoised, bytes);
+                        drop(encoded);
+                        mlx_rs::memory::clear_cache();
+                        Ok(tracked)
+                    },
+                    |_idx, &c, denoised| {
+                        let _vae = stats.enter_component(true);
+                        let real_count =
+                            video::real_frame_count(c.start, c.len, num_frames) as usize;
+                        let chunk_imgs = render_chunk_imgs(&denoised, real_count)?;
+                        video::assemble_overlap_chunk(&mut out, c.start, chunk_imgs, num_frames, 2);
+                        drop(denoised);
+                        mlx_rs::memory::clear_cache();
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                let live = stats.live_device_intermediate_bytes.load(Ordering::SeqCst);
+                (out, stats.snapshot(), live)
+            };
+
+        // 1 chunk (8 frames) vs 3 chunks (15 frames, chunk=8, overlap=2 -> 3 chunks).
+        assert_eq!(video::plan_chunks(8, 8, 2).len(), 1);
+        assert_eq!(video::plan_chunks(15, 8, 2).len(), 3);
+        let (_out1, stats1, live1) = run_bounded_chunks(8);
+        let (out3, stats3, live3) = run_bounded_chunks(15);
+
+        assert_eq!(live1, 0);
+        assert_eq!(live3, 0);
+        assert!(stats1.peak_device_intermediate_bytes > 0);
+        assert_eq!(
+            stats3.peak_device_intermediate_bytes, stats1.peak_device_intermediate_bytes,
+            "peak unified-memory intermediates for 3 chunks must equal 1 chunk (O(1 chunk) bound)"
+        );
+        assert_eq!(stats3.max_co_resident_components, 1);
+        assert_eq!(stats3.vae_loads, stats3.vae_drops);
+        assert_eq!(stats3.dit_loads, stats3.dit_drops);
+
+        // Reference all-at-once 3-phase execution produces bit-for-bit identical assembled frames.
+        let ref_chunks = video::plan_chunks(15, 8, 2);
+        let ref_encoded: Vec<_> = ref_chunks
+            .iter()
+            .map(|&c| (c, encode_chunk_synth(c.start, c.len).unwrap()))
+            .collect();
+        let ref_denoised: Vec<_> = ref_encoded
+            .iter()
+            .map(|(_, (n, cond))| denoise_synth(n, cond).unwrap())
+            .collect();
+        let mut ref_out: Vec<Image> = Vec::with_capacity(15);
+        for (&c, lat) in ref_chunks.iter().zip(ref_denoised.iter()) {
+            let real_count = video::real_frame_count(c.start, c.len, 15) as usize;
+            let imgs = render_chunk_imgs(lat, real_count).unwrap();
+            video::assemble_overlap_chunk(&mut ref_out, c.start, imgs, 15, 2);
+        }
+        assert_eq!(out3.len(), ref_out.len());
+        for (a, b) in out3.iter().zip(ref_out.iter()) {
+            assert_eq!(a.pixels, b.pixels);
+        }
+
+        // Per-frame staged path: 1 frame vs 4 frames must have identical O(1 frame) peak.
+        let run_bounded_frames = |count: usize| -> (Seedvr2StageStatsSnapshot, usize) {
+            let frames: Vec<Image> = (0..count).map(|i| make_frame(i as u8)).collect();
+            let stats = Seedvr2StageStats::default();
+            run_staged_video_units(
+                &frames,
+                |idx, _f| {
+                    let _vae = stats.enter_component(true);
+                    let (noise, cond) = encode_chunk_synth(idx as i32, 1)?;
+                    let bytes = noise.nbytes() + cond.nbytes();
+                    Ok::<_, Error>(stats.track_device_intermediate((noise, cond), bytes))
+                },
+                |_idx, _f, encoded| {
+                    let _dit = stats.enter_component(false);
+                    let denoised = denoise_synth(&encoded.0, &encoded.1)?;
+                    let bytes = denoised.nbytes();
+                    let tracked = stats.track_device_intermediate(denoised, bytes);
+                    drop(encoded);
+                    mlx_rs::memory::clear_cache();
+                    Ok::<_, Error>(tracked)
+                },
+                |_idx, _f, denoised| {
+                    let _vae = stats.enter_component(true);
+                    let _imgs = render_chunk_imgs(&denoised, 1)?;
+                    drop(denoised);
+                    mlx_rs::memory::clear_cache();
+                    Ok::<_, Error>(())
+                },
+            )
+            .unwrap();
+            let live = stats.live_device_intermediate_bytes.load(Ordering::SeqCst);
+            (stats.snapshot(), live)
+        };
+        let (fstats1, flive1) = run_bounded_frames(1);
+        let (fstats4, flive4) = run_bounded_frames(4);
+        assert_eq!(flive1, 0);
+        assert_eq!(flive4, 0);
+        assert_eq!(
+            fstats4.peak_device_intermediate_bytes, fstats1.peak_device_intermediate_bytes,
+            "per-frame peak unified-memory intermediates for 4 frames must equal 1 frame"
+        );
+
+        // Mid-clip cancellation releases all tracked intermediates cleanly.
+        let cancel_stats = Seedvr2StageStats::default();
+        let cancel_chunks = video::plan_chunks(15, 8, 2);
+        let cancel_res = run_staged_video_units(
+            &cancel_chunks,
+            |_idx, &c| {
+                let _vae = cancel_stats.enter_component(true);
+                let (noise, cond) = encode_chunk_synth(c.start, c.len)?;
+                let bytes = noise.nbytes() + cond.nbytes();
+                Ok::<_, Error>(cancel_stats.track_device_intermediate((noise, cond), bytes))
+            },
+            |idx, _c, encoded| {
+                if idx == 1 {
+                    return Err(Error::Canceled);
+                }
+                let _dit = cancel_stats.enter_component(false);
+                let denoised = denoise_synth(&encoded.0, &encoded.1)?;
+                let bytes = denoised.nbytes();
+                let tracked = cancel_stats.track_device_intermediate(denoised, bytes);
+                drop(encoded);
+                Ok::<_, Error>(tracked)
+            },
+            |_idx, _c, denoised| {
+                drop(denoised);
+                Ok::<_, Error>(())
+            },
+        );
+        assert!(matches!(cancel_res, Err(Error::Canceled)));
+        assert_eq!(
+            cancel_stats
+                .live_device_intermediate_bytes
+                .load(Ordering::SeqCst),
+            0,
+            "mid-clip cancellation must drop all tracked intermediates"
+        );
     }
 }
 

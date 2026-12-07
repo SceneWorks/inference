@@ -747,7 +747,7 @@ pub fn decode_tokens_with_graph_policy(
                 }
             }
             let delta = graph_tally().since(&tally_before);
-            let report = DecodeCudaGraphReport {
+            DecodeCudaGraphReport {
                 engaged: true,
                 workspace_bytes: (runner.workspace().total_bytes() as u64)
                     .max(graph_plan.workspace_bytes()),
@@ -756,8 +756,7 @@ pub fn decode_tokens_with_graph_policy(
                 eager_steps: delta.eager,
                 fallback_reason: runner.refusal().or(delta.fallback_reason),
                 skip_reason: None,
-            };
-            report
+            }
         } else {
             let graph_model = Yue2B1GraphModel::new(lm).map_err(backend("cuda graph model"))?;
             let mut graph_cache = Yue2B1GraphCache::new(positive, lm.device())
@@ -793,7 +792,7 @@ pub fn decode_tokens_with_graph_policy(
                 }
             }
             let delta = graph_tally().since(&tally_before);
-            let report = DecodeCudaGraphReport {
+            DecodeCudaGraphReport {
                 engaged: true,
                 workspace_bytes: (runner.workspace().total_bytes() as u64)
                     .max(graph_plan.workspace_bytes()),
@@ -802,8 +801,7 @@ pub fn decode_tokens_with_graph_policy(
                 eager_steps: delta.eager,
                 fallback_reason: runner.refusal().or(delta.fallback_reason),
                 skip_reason: None,
-            };
-            report
+            }
         }
     } else {
         let mut positive = positive;

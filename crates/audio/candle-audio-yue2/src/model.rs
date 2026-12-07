@@ -1998,7 +1998,8 @@ fn effective_cuda_graph_budget(device: &Device, explicit: Option<u64>) -> Option
     #[cfg(feature = "cuda")]
     let live_free = if device.is_cuda() {
         device.as_cuda_device().ok().and_then(|d| {
-            let context = d.cuda_stream().context();
+            let stream = d.cuda_stream();
+            let context = stream.context();
             context.bind_to_thread().ok()?;
             let (free, _total) = context.mem_get_info().ok()?;
             Some((free as u64).saturating_sub(256 * 1024 * 1024))
