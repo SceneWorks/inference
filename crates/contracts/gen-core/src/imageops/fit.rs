@@ -62,7 +62,7 @@ impl FitGeometry {
     }
 
     /// Map continuous yxyx edges in the original oriented image to the fitted frame. Values
-    /// outside the crop remain outside [0,1]; layout validation can reject a fully removed box.
+    /// outside the crop remain outside `[0,1]`; layout validation can reject a fully removed box.
     pub fn normalized_box(&self, mut v: [f64; 4]) -> [f64; 4] {
         let dx = f64::from(self.canvas_region[0]) - f64::from(self.source_region[0]);
         let dy = f64::from(self.canvas_region[1]) - f64::from(self.source_region[1]);
