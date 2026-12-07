@@ -268,21 +268,26 @@ impl SnapshotFacts {
     pub(crate) fn required(&self, quant: Option<QuantSpec>) -> Result<u64> {
         let cell = LoadCell::of(&self.config, &self.headers, quant);
         let main = self.main_verified_arrays(&cell)?;
-        // The published Qwen4 checkpoint is 68 GiB beside its lookup table, so the two-copy floor
-        // refuses it on the Macs that hold it. It loads in the Qwen3.5 decoder's materialize-at-load
-        // order, whose bound counts every array of every tier. A source with a codec of its own is
-        // outside that bound here as it is for the other families.
+        // The published Qwen4 checkpoint is 68 GiB beside its lookup table, and Gemma 4 31B BF16
+        // is 58.3 GiB, so the two-copy floor refuses both on the 128 GiB Macs that hold them. Both
+        // load in materialize-at-load order, whose bound counts every array of every tier. A source
+        // with a codec of its own is outside that bound here as it is for the other families.
         let qwen4 =
             cell.conversion.is_some() && matches!(Qwen4Moe::from_config(&self.config), Ok(Some(_)));
-        let arrays = if qwen4 || cell.is_in(MATERIALIZED_VERIFIED) {
+        let gemma4 = cell.conversion.is_some()
+            && matches!(
+                core_llm::model_config::Architecture::from_config(&self.config),
+                Ok(core_llm::model_config::Architecture::Gemma4)
+            );
+        let arrays = if qwen4 || gemma4 || cell.is_in(MATERIALIZED_VERIFIED) {
             let is_qwen35 = qwen4
                 || matches!(
                     cell.model_type.as_str(),
                     "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe"
                 );
-            // A Qwen4 load that quantizes stores the embedding and the LM head at 8 bits.
+            // Qwen4 and Gemma 4 loads that quantize store the embedding and the LM head at 8 bits.
             let vocabulary = quant
-                .filter(|_| qwen4)
+                .filter(|_| qwen4 || gemma4)
                 .map(|spec| QuantSpec { bits: 8, ..spec });
             let materialized = materialized_bound_for(&self.headers, quant, vocabulary, is_qwen35)?;
             main.map_or(materialized, |main| main.min(materialized))
@@ -1634,11 +1639,10 @@ mod tests {
     /// architectures with no measured peak.
     #[test]
     fn unverified_loads_keep_the_two_copy_bound() {
-        let cases: [(Value, Tensors, Option<core_llm::Quantize>); 9] = [
+        let cases: [(Value, Tensors, Option<core_llm::Quantize>); 8] = [
             (json!({"model_type": "phi3"}), dense("model"), None),
             (json!({"model_type": "glm4"}), dense("model"), None),
             (json!({"model_type": "deepseek_v2"}), dense("model"), None),
-            (json!({"model_type": "gemma4"}), dense("model"), None),
             (json!({"model_type": "other"}), dense("model"), None),
             (
                 json!({"model_type": "qwen3_vl"}),
@@ -3043,7 +3047,14 @@ mod tests {
                     g_req, h_req,
                     "Google and huihui configs must price identically"
                 );
-                assert!(g_req >= payload * 2 && derived_dense < payload * 2);
+                // Gemma 4 loads in materialize-at-load order (like Qwen4), so its charge matches
+                // `materialized_bound_for` + host and stays well below the unprobed 2x payload
+                // floor (allowing 31B BF16 58.3 GiB to load on 128 GiB Macs).
+                let expected_materialized =
+                    materialized_bound_for(std::slice::from_ref(&hdr), None, None, false).unwrap()
+                        + make_facts(g_cfg.clone()).host().unwrap();
+                assert_eq!(g_req, expected_materialized);
+                assert!(g_req >= payload && derived_dense < payload * 2);
                 if bits.is_none() {
                     // Check vision q_proj is not charged load-time quantization in tensor_derived.
                     let tensors = header_tensors(&hdr).unwrap();
