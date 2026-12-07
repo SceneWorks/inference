@@ -1,4 +1,4 @@
-//! LTX-2.3 **audio VAE decoder** (sc-5495) — candle (NCHW) port of `mlx-gen-ltx` `audio_vae.rs`.
+//! Native Candle LTX audio VAE, with the LTX-2.5 training encoder in [`encoder`].
 //!
 //! A 2-D conv autoencoder *decoder*, **causal on the height (time) axis**, PixelNorm, `ch 128`,
 //! `ch_mult (1,2,4)`, `z_channels 8`, `out_ch 2` (stereo), `num_res_blocks 2`, nearest-2× causal
@@ -17,6 +17,8 @@ use candle_gen::candle_nn::VarBuilder;
 
 use crate::config::AudioVaeConfig;
 
+pub mod encoder;
+
 /// PixelNorm epsilon (`build_normalization_layer(..., NormType.PIXEL)` → `PixelNorm(eps=1e-6)`).
 const PIXEL_EPS: f64 = 1e-6;
 
@@ -28,53 +30,71 @@ fn pixel_norm(x: &Tensor) -> Result<Tensor> {
     x.broadcast_div(&denom)
 }
 
-/// A 2-D convolution with asymmetric (causal-on-height) or symmetric padding applied manually, then
-/// `conv2d(padding=0)`. NCHW; weight `[O, I, kH, kW]`.
+/// The audio VAE uses stride one for ordinary convolutions and stride two at encoder downsampling
+/// boundaries. The downsampling convolution has its own asymmetric frequency padding.
+enum ConvGeometry {
+    Causal,
+    Downsample,
+}
+
+impl ConvGeometry {
+    fn parameters(self, kh: usize, kw: usize) -> Result<(usize, usize, usize, usize)> {
+        if kh == 0 || kw == 0 {
+            candle_gen::candle_core::bail!("LTX audio VAE convolution has an empty kernel");
+        }
+        match self {
+            // (stride, top, left, right). The time axis never receives trailing padding.
+            Self::Causal => Ok((1, kh - 1, (kw - 1) / 2, kw / 2)),
+            Self::Downsample if (kh, kw) == (3, 3) => Ok((2, 2, 0, 1)),
+            Self::Downsample => candle_gen::candle_core::bail!(
+                "LTX audio VAE downsampling requires a 3×3 kernel, got {kh}×{kw}"
+            ),
+        }
+    }
+}
+
+/// A causal-on-time 2-D convolution with manual padding. NCHW, weight `[O, I, kH, kW]`.
 struct CausalConv2d {
-    w: Tensor, // [O, I, kH, kW]
-    b: Tensor, // [1, O, 1, 1]
+    w: Tensor,
+    b: Tensor,
+    stride: usize,
     pad_top: usize,
-    pad_bottom: usize,
     pad_left: usize,
     pad_right: usize,
 }
 
 impl CausalConv2d {
-    /// `causal_height = true` → pad the full `kH−1` on top (time is causal); width is symmetric.
-    fn load(vb: &VarBuilder, prefix: &str, causal_height: bool) -> Result<Self> {
-        // Audio-VAE convs are never MLX-affine-packed; guard against an unexpected `.scales` sibling
-        // (sc-9417).
-        let w = crate::quant::guard_no_scales(vb, prefix, vb.dtype())?.contiguous()?; // (O, I, kH, kW)
-        let dims = w.dims();
-        let (out_c, kh, kw) = (dims[0], dims[2], dims[3]);
+    fn load(vb: &VarBuilder, prefix: &str) -> Result<Self> {
+        Self::load_with_geometry(vb, prefix, ConvGeometry::Causal)
+    }
+
+    fn load_with_geometry(vb: &VarBuilder, prefix: &str, geometry: ConvGeometry) -> Result<Self> {
+        // Audio-VAE convs are dense. Refuse packed weights instead of interpreting them as samples.
+        let w = crate::quant::guard_no_scales(vb, prefix, vb.dtype())?.contiguous()?;
+        let (out_c, _, kh, kw) = w.dims4()?;
         let b = vb
             .get_unchecked(&format!("{prefix}.bias"))?
             .reshape((1, out_c, 1, 1))?;
-        let (ph, pw) = (kh - 1, kw - 1);
-        let (pad_top, pad_bottom) = if causal_height {
-            (ph, 0)
-        } else {
-            (ph / 2, ph - ph / 2)
-        };
+        let (stride, pad_top, pad_left, pad_right) = geometry.parameters(kh, kw)?;
         Ok(Self {
             w,
             b,
+            stride,
             pad_top,
-            pad_bottom,
-            pad_left: pw / 2,
-            pad_right: pw - pw / 2,
+            pad_left,
+            pad_right,
         })
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let mut x = x.clone();
-        if self.pad_top + self.pad_bottom > 0 {
-            x = x.pad_with_zeros(2, self.pad_top, self.pad_bottom)?;
+        if self.pad_top > 0 {
+            x = x.pad_with_zeros(2, self.pad_top, 0)?;
         }
         if self.pad_left + self.pad_right > 0 {
             x = x.pad_with_zeros(3, self.pad_left, self.pad_right)?;
         }
-        let y = __model_proof_output!(x.conv2d(&self.w, 0, 1, 1, 1))?;
+        let y = __model_proof_output!(x.conv2d(&self.w, 0, self.stride, 1, 1))?;
         __model_proof_output!(y.broadcast_add(&self.b))
     }
 }
@@ -94,14 +114,13 @@ impl ResnetBlock {
             Some(CausalConv2d::load(
                 vb,
                 &format!("{prefix}.nin_shortcut.conv"),
-                true,
             )?)
         } else {
             None
         };
         Ok(Self {
-            conv1: CausalConv2d::load(vb, &format!("{prefix}.conv1.conv"), true)?,
-            conv2: CausalConv2d::load(vb, &format!("{prefix}.conv2.conv"), true)?,
+            conv1: CausalConv2d::load(vb, &format!("{prefix}.conv1.conv"))?,
+            conv2: CausalConv2d::load(vb, &format!("{prefix}.conv2.conv"))?,
             nin_shortcut,
         })
     }
@@ -126,7 +145,7 @@ struct Upsample {
 impl Upsample {
     fn load(vb: &VarBuilder, prefix: &str) -> Result<Self> {
         Ok(Self {
-            conv: CausalConv2d::load(vb, &format!("{prefix}.conv.conv"), true)?,
+            conv: CausalConv2d::load(vb, &format!("{prefix}.conv.conv"))?,
         })
     }
 
@@ -184,11 +203,11 @@ impl AudioDecoder {
         }
 
         Ok(Self {
-            conv_in: CausalConv2d::load(vb, "decoder.conv_in.conv", true)?,
+            conv_in: CausalConv2d::load(vb, "decoder.conv_in.conv")?,
             mid_block_1: ResnetBlock::load(vb, "decoder.mid.block_1")?,
             mid_block_2: ResnetBlock::load(vb, "decoder.mid.block_2")?,
             up,
-            conv_out: CausalConv2d::load(vb, "decoder.conv_out.conv", true)?,
+            conv_out: CausalConv2d::load(vb, "decoder.conv_out.conv")?,
             mean_of_means: vb
                 .get_unchecked("per_channel_statistics.mean-of-means")?
                 .contiguous()?,

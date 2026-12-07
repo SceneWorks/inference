@@ -686,6 +686,24 @@ impl SourceSeal {
         })
     }
 
+    /// Return a seal with a content digest, including when a producer previously
+    /// attested only the file identity. A digest-required reader shares the normal
+    /// single-flight, drift checks, cancellation and persisted digest cache.
+    pub(crate) fn pin_content(path: &Path, cancel: Option<&CancelFlag>) -> Result<Self> {
+        let seal = Self::pin_with_cancel(path, cancel)?;
+        if seal.content_sha256().is_some() {
+            return Ok(seal);
+        }
+        Self::pin_matching_content(
+            path,
+            PROVEN_DIGEST_STORE.get().map(PathBuf::as_path),
+            true,
+            &mut || cancel.map_or(Ok(()), CancelFlag::check),
+            &mut |_| {},
+            &is_core_canceled,
+        )
+    }
+
     /// Pin the same immutable source identity with cooperative cancellation/progress checks.
     pub fn pin_with_check(
         path: impl AsRef<Path>,
@@ -1006,6 +1024,20 @@ impl SourceSeal {
     where
         E: From<Error> + From<std::io::Error>,
     {
+        Self::pin_matching_content(path, store, false, check, observe, is_canceled)
+    }
+
+    fn pin_matching_content<E>(
+        path: &Path,
+        store: Option<&Path>,
+        require_sha256: bool,
+        check: &mut impl FnMut() -> std::result::Result<(), E>,
+        observe: &mut impl FnMut(&ArtifactSealProgress),
+        is_canceled: &impl Fn(&E) -> bool,
+    ) -> std::result::Result<Self, E>
+    where
+        E: From<Error> + From<std::io::Error>,
+    {
         let (pinned, identity, _flight) = loop {
             check()?;
             let pinned = Self::capture_identity(path).map_err(E::from)?;
@@ -1025,7 +1057,8 @@ impl SourceSeal {
                 break (pinned, identity, flight);
             }
         };
-        if let Some(proven) = proven_digest(&identity) {
+        let sufficient = |proven: &ProvenContent| !require_sha256 || proven.digest().is_some();
+        if let Some(proven) = proven_digest(&identity).filter(sufficient) {
             check()?;
             observe(&seal_progress(
                 &pinned.0.loader_path,
@@ -1041,7 +1074,11 @@ impl SourceSeal {
             Some(proven_digest_store_entry(store, &identity, &volume))
         });
         check()?;
-        if let Some(proven) = persisted.as_deref().and_then(stored_proven_digest) {
+        if let Some(proven) = persisted
+            .as_deref()
+            .and_then(stored_proven_digest)
+            .filter(sufficient)
+        {
             check()?;
             remember_proven_digest(identity, proven);
             observe(&seal_progress(

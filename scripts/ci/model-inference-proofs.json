@@ -53398,6 +53398,95 @@
     "package": "candle-gen-ltx",
     "target": "integration",
     "target_kind": "test",
+    "fqn": "ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v",
+    "source": "crates/media/candle-gen/candle-gen-ltx/tests/ltx_2_5_vae_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-generated deterministic changing 768x512x25 RGB at 24fps and non-silent stereo PCM; actual Dev/Q4 video encoder and canonical full LTX-2.5 audio encoder",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/tests/ltx_2_5_vae_real_weights.rs::ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v",
+    "required_environment": [
+      "SW_LTX25_CLIP_VIDEO_ENCODER",
+      "SW_LTX25_CLIP_VIDEO_CONFIG",
+      "SW_LTX25_CLIP_SPLIT_MANIFEST",
+      "SW_LTX25_CLIP_AUDIO_ENCODER"
+    ],
+    "output_contract": "Both native prepare invocations complete on the selected device; finite F32 video and audio; changing audio leaves video identical, changes audio, and both native trainer workflows admit the prepared bundle",
+    "hub_snapshots": [
+      {
+        "environment": "SW_LTX25_CLIP_VIDEO_ENCODER",
+        "pin": "SceneWorks/ltx-2.5-candle@7ff1e7230bb555f37c55cd55a343e51289e3897e/dev/q4/vae_encoder.safetensors"
+      },
+      {
+        "environment": "SW_LTX25_CLIP_VIDEO_CONFIG",
+        "pin": "SceneWorks/ltx-2.5-candle@7ff1e7230bb555f37c55cd55a343e51289e3897e/dev/q4/vae_decoder.safetensors"
+      },
+      {
+        "environment": "SW_LTX25_CLIP_SPLIT_MANIFEST",
+        "pin": "SceneWorks/ltx-2.5-candle@7ff1e7230bb555f37c55cd55a343e51289e3897e/dev/q4/split_model.json"
+      },
+      {
+        "environment": "SW_LTX25_CLIP_AUDIO_ENCODER",
+        "pin": "SceneWorks/ltx-2.5-mlx@081658ce6886cacba20817ce0359bbefef706ff2/bundles/dev/int8-convrot/vae/ltx-2.5-audio-vae-bf16.safetensors"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-ltx/tests/ltx_2_5_vae_real_weights.rs::ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v",
+      "requirements": [
+        {
+          "slot": "ltx25-clip-video-encoder",
+          "role": "model-weights",
+          "readers": [
+            "gen-core-ltx::Ltx25ClipAssets::read_video"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "validated-content",
+          "scope": "case",
+          "expected_sha256": [
+            "0124009dd40370a08672c71ab7918cbafeb3eb4a99fab1bfdfa65bce476a1f1a"
+          ]
+        },
+        {
+          "slot": "ltx25-clip-audio-encoder",
+          "role": "model-weights",
+          "readers": [
+            "gen-core-ltx::Ltx25ClipAssets::read_audio"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "validated-content",
+          "scope": "case",
+          "expected_sha256": [
+            "c52733d37f6a7fb7949c3dc0fb468c6cb2169e4d836983a73babb9f0d54837a5"
+          ]
+        }
+      ]
+    },
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "required_cuda_physical_index": 1,
+    "required_cuda_device_uuid": "GPU-e4b79931-7be6-f216-460a-f5405cfafffe",
+    "device_witness": "Successful production video/audio output tensors observed before copying to the host"
+  },
+  {
+    "package": "candle-gen-ltx",
+    "target": "integration",
+    "target_kind": "test",
     "fqn": "ltx_2_5_vae_real_weights::conv_vae_round_trips_on_the_unconverted_2_5_component_file",
     "source": "crates/media/candle-gen/candle-gen-ltx/tests/ltx_2_5_vae_real_weights.rs",
     "cargo_target_metadata": {
@@ -176677,6 +176766,89 @@
       ],
       "source_identity": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx_2_5_vae_real_weights.rs::ltx_2_5_vae_real_weights::audio_vae_and_vocoder_produce_correct_length_stereo_audio@84226ed048bc81de5ea15cca01c1b0e54e2990d83bf9f5bf442244a564635174"
     }
+  },
+  {
+    "package": "mlx-gen-ltx",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v",
+    "source": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx_2_5_vae_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-generated deterministic changing 768x512x25 RGB at 24fps and non-silent stereo PCM; actual Dev/Q4 video encoder and canonical full LTX-2.5 audio encoder",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx_2_5_vae_real_weights.rs::ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v",
+    "required_environment": [
+      "SW_LTX25_CLIP_VIDEO_ENCODER",
+      "SW_LTX25_CLIP_VIDEO_CONFIG",
+      "SW_LTX25_CLIP_SPLIT_MANIFEST",
+      "SW_LTX25_CLIP_AUDIO_ENCODER"
+    ],
+    "output_contract": "Both native prepare invocations complete on the selected device; finite F32 video and audio; changing audio leaves video identical, changes audio, and both native trainer workflows admit the prepared bundle",
+    "hub_snapshots": [
+      {
+        "environment": "SW_LTX25_CLIP_VIDEO_ENCODER",
+        "pin": "SceneWorks/ltx-2.5-mlx@081658ce6886cacba20817ce0359bbefef706ff2/dev/q4/vae_encoder.safetensors"
+      },
+      {
+        "environment": "SW_LTX25_CLIP_VIDEO_CONFIG",
+        "pin": "SceneWorks/ltx-2.5-mlx@081658ce6886cacba20817ce0359bbefef706ff2/dev/q4/vae_decoder.safetensors"
+      },
+      {
+        "environment": "SW_LTX25_CLIP_SPLIT_MANIFEST",
+        "pin": "SceneWorks/ltx-2.5-mlx@081658ce6886cacba20817ce0359bbefef706ff2/dev/q4/split_model.json"
+      },
+      {
+        "environment": "SW_LTX25_CLIP_AUDIO_ENCODER",
+        "pin": "SceneWorks/ltx-2.5-mlx@081658ce6886cacba20817ce0359bbefef706ff2/bundles/dev/int8-convrot/vae/ltx-2.5-audio-vae-bf16.safetensors"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx_2_5_vae_real_weights.rs::ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v",
+      "requirements": [
+        {
+          "slot": "ltx25-clip-video-encoder",
+          "role": "model-weights",
+          "readers": [
+            "gen-core-ltx::Ltx25ClipAssets::read_video"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "validated-content",
+          "scope": "case",
+          "expected_sha256": [
+            "0124009dd40370a08672c71ab7918cbafeb3eb4a99fab1bfdfa65bce476a1f1a"
+          ]
+        },
+        {
+          "slot": "ltx25-clip-audio-encoder",
+          "role": "model-weights",
+          "readers": [
+            "gen-core-ltx::Ltx25ClipAssets::read_audio"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "validated-content",
+          "scope": "case",
+          "expected_sha256": [
+            "c52733d37f6a7fb7949c3dc0fb468c6cb2169e4d836983a73babb9f0d54837a5"
+          ]
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
   },
   {
     "package": "mlx-gen-ltx",
@@ -312789,6 +312961,86 @@
           "scope": "case"
         }
       ]
+    }
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "fqn": "provider::qwen4_tests::lora::qwen4_peft_tiny_parity_and_isolation",
+    "source": "crates/llm/mlx-llm/src/provider/qwen4_tests/lora.rs",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-cpu",
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "required_environment": [
+      "SCENEWORKS_QWEN4_LORA_FIXTURE"
+    ],
+    "fixture_identity": "Exact source-generated BF16 Qwen4 snapshot and both complete adapter layouts. Transformers and PEFT oracle, checkpoint identity, and tolerance from crates/llm/testdata/qwen4/generate_lora_fixture.py.",
+    "configuration_source": "crates/llm/mlx-llm/src/provider/qwen4_tests/lora.rs::provider::qwen4_tests::lora::qwen4_peft_tiny_parity_and_isolation",
+    "output_contract": "Independent PEFT parity below and above the sparse threshold, per-target q4/q8 residuals, isolated base and two adapters across batching/prefix/MTP, device witness, and fixture receipt.",
+    "output_artifacts": [
+      "qwen4-mlx-peft-fixture.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/provider/qwen4_tests/lora.rs::provider::qwen4_tests::lora::qwen4_peft_tiny_parity_and_isolation",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "fqn": "models::qwen35::lora::tests::qwen4_lora_peft_and_runtime_candle_cuda",
+    "source": "crates/llm/candle-llm/src/models/qwen35/lora/tests.rs",
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "required_environment": [
+      "SCENEWORKS_QWEN4_LORA_FIXTURE"
+    ],
+    "fixture_identity": "Exact source-generated BF16 Qwen4 snapshot and both complete adapter layouts. Transformers and PEFT oracle, checkpoint identity, and tolerance from crates/llm/testdata/qwen4/generate_lora_fixture.py.",
+    "configuration_source": "crates/llm/candle-llm/src/models/qwen35/lora/tests.rs::models::qwen35::lora::tests::qwen4_lora_peft_and_runtime_candle_cuda",
+    "output_contract": "Independent PEFT parity below and above the sparse threshold, per-target q4/q8 residuals, isolated base and two adapters across batching/prefix/MTP, device witness, and fixture receipt. Actual CUDA graph capture and replay.",
+    "output_artifacts": [
+      "qwen4-candle-peft-fixture.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/qwen35/lora/tests.rs::models::qwen35::lora::tests::qwen4_lora_peft_and_runtime_candle_cuda",
+      "requirements": []
     }
   },
   {

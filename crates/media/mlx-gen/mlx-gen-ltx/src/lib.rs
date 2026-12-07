@@ -64,6 +64,7 @@ pub mod text_encoder;
 pub mod tiers;
 pub mod tokenizer;
 pub mod training;
+mod training_clip;
 pub mod transformer;
 pub mod upsampler;
 pub mod vae;

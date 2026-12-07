@@ -4,6 +4,9 @@ name: Real-weight validation (Qwen4-35B-A3B)
 # job after its `validate-selection` barrier. Dispatch-only, on its own profile, never `all`: it
 # reads a 114 GB checkpoint and needs about 86 GiB of one card for the official bf16 weights.
 # `scripts/release/qwen4_acceptance.py` documents the request, the conversations and the checks.
+# With `"table_read_failure": true` (and `prepare` or `local_copy`) a run plays no conversation: it removes,
+# then truncates, the n-gram table in the middle of a reply and checks that each reply ends with the error
+# that names the file and that the same process then loads and serves another model (SW-7389).
 #
 # The `qwen4-tiers-*` profiles build the q4, q8 and bf16 tiers of a checkpoint and, when the request says
 # `"publish": true`, publish them (SW-7383). `scripts/release/qwen4_tiers.py` documents that request. One
@@ -42,6 +45,7 @@ jobs:
       actions: read # the reference artifact of an earlier run
       contents: read
     env:
+      QWEN4_PROFILE: ${{ inputs.profile }}
       QWEN4_REQUEST: ${{ inputs.qwen4_request }}
       MODEL_PROOF_HUB_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
       CUDA_DEVICE_ORDER: PCI_BUS_ID
@@ -134,12 +138,13 @@ jobs:
         shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 900 -- /bin/bash -e {0}
     name: Qwen4-35B-A3B acceptance (MLX)
     if: github.event_name == 'workflow_dispatch' && inputs.profile == 'qwen4-mlx'
-    runs-on: [self-hosted, macOS, ARM64, "${{ fromJSON(inputs.qwen4_request || '{}').mac_runner == 'cv-validation' && 'cv-validation' || 'rw-llm' }}"]
+    runs-on: [self-hosted, macOS, ARM64, "${{ (fromJSON(inputs.qwen4_request || '{}').lora || fromJSON(inputs.qwen4_request || '{}').mac_runner == 'cv-validation') && 'cv-validation' || 'rw-llm' }}"]
     timeout-minutes: 360
     permissions:
       actions: read # the reference artifact of an earlier run
       contents: read
     env:
+      QWEN4_PROFILE: ${{ inputs.profile }}
       QWEN4_REQUEST: ${{ inputs.qwen4_request }}
       MODEL_PROOF_HUB_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
     steps:

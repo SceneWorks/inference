@@ -201,10 +201,101 @@ pub struct StepOutput {
     pub hidden: Option<Tensor>,
 }
 
+/// All rows belong to one provisional verify: validate the complete span before
+/// writing any of it and recover the caller's original position on every error.
+fn with_provisional_rows<C: DecodeCache, T>(
+    cache: &mut C,
+    n: usize,
+    run: impl FnOnce(&mut C) -> Result<T>,
+) -> Result<T> {
+    let base = cache.len();
+    cache.check_step_capacity(n)?;
+    if !cache.can_take_back(n) {
+        cache.retain_checkpoints(n)?;
+        if !cache.can_take_back(n) {
+            return Err(Error::RollbackUnavailable {
+                n: base,
+                have: Vec::new(),
+            });
+        }
+    }
+    let result = run(cache);
+    if result.is_err() {
+        cache.rollback_to(base)?;
+    }
+    result
+}
+
 /// A model the fast-decode machinery can drive.
 pub trait StepModel {
     /// The model's per-request state.
     type Cache: DecodeCache;
+
+    /// Whether a verify pass must use the ordinary one-token reduction for every candidate.
+    fn single_row_target(&self) -> bool {
+        false
+    }
+
+    /// Advance the live target cache and report actual forwards. A model with shape-dependent
+    /// target arithmetic verifies and replays candidates one token at a time through its usual
+    /// forward (including graph staging and replay). The acceptance policy consumes the same
+    /// concatenated rows, and each provisional position has its own rollback state.
+    fn verify_tokens(
+        &self,
+        cache: &mut Self::Cache,
+        request: StepRequest<'_>,
+    ) -> Result<(StepOutput, usize)> {
+        let n = request.len()?;
+        if request.prefill || !self.single_row_target() || n <= 1 {
+            return Ok((self.forward_step(cache, request)?, 1));
+        }
+        with_provisional_rows(cache, n, |cache| {
+            // Qwen4's n-gram lookup stages host IDs even for a captured row. Bring all
+            // device-produced candidates across together before advancing the cache.
+            let copied;
+            let ids = match request.tokens {
+                StepTokens::Host(ids) => ids,
+                StepTokens::Device(ids) => {
+                    copied = crate::primitives::sampler::read_token_ids(
+                        &ids.squeeze(0)?.to_dtype(DType::U32)?,
+                    )?
+                    .into_iter()
+                    .map(|id| id as i32)
+                    .collect::<Vec<_>>();
+                    &copied
+                }
+            };
+            let mut logits = Vec::with_capacity(n);
+            let mut hidden = Vec::new();
+            for (i, id) in ids.iter().enumerate() {
+                crate::decode::cancel::check_canceled()?;
+                let tokens = StepTokens::Host(std::slice::from_ref(id));
+                let row = self.forward_step(
+                    cache,
+                    StepRequest {
+                        tokens,
+                        scope: LogitsScope::All,
+                        ..request.clone()
+                    },
+                )?;
+                if request.scope == LogitsScope::All || i + 1 == n {
+                    logits.push(row.logits);
+                }
+                if let Some(h) = row.hidden {
+                    hidden.push(h);
+                }
+            }
+            crate::decode::cancel::check_canceled()?;
+            let logits = match request.scope {
+                LogitsScope::All => Tensor::cat(&logits, 1)?,
+                LogitsScope::Last => logits[0].squeeze(1)?,
+            };
+            let hidden = (!hidden.is_empty())
+                .then(|| Tensor::cat(&hidden, 1))
+                .transpose()?;
+            Ok((StepOutput { logits, hidden }, n))
+        })
+    }
 
     /// A fresh, empty cache.
     fn new_cache(&self) -> Self::Cache;
@@ -710,6 +801,60 @@ mod tests {
             steps: Cell::new(0),
             vocab: 4,
         }
+    }
+
+    #[test]
+    fn a_split_verify_preserves_a_borrowed_prefilled_cache_on_capacity_or_cancellation() {
+        struct Bounded {
+            pos: i32,
+            capacity: usize,
+        }
+        impl DecodeCache for Bounded {
+            fn len(&self) -> i32 {
+                self.pos
+            }
+            fn rollback_to(&mut self, n: i32) -> Result<()> {
+                self.pos = n;
+                Ok(())
+            }
+            fn reset(&mut self) {
+                self.pos = 0;
+            }
+            fn memory(&self) -> CacheMemory {
+                CacheMemory::default()
+            }
+            fn check_step_capacity(&self, tokens: usize) -> Result<()> {
+                let requested = self.pos as usize + tokens;
+                if requested > self.capacity {
+                    return Err(Error::KvCapacityExceeded {
+                        requested,
+                        capacity: self.capacity,
+                    });
+                }
+                Ok(())
+            }
+        }
+        let mut cache = Bounded {
+            pos: 7,
+            capacity: 9,
+        };
+        let refused = with_provisional_rows(&mut cache, 3, |_| -> Result<()> {
+            panic!("must refuse before the first write")
+        });
+        assert!(matches!(
+            refused,
+            Err(Error::KvCapacityExceeded {
+                requested: 10,
+                capacity: 9
+            })
+        ));
+        assert_eq!(cache.len(), 7);
+        let canceled: Result<()> = with_provisional_rows(&mut cache, 2, |c| {
+            c.pos += 1;
+            Err(Error::Canceled)
+        });
+        assert!(matches!(canceled, Err(Error::Canceled)));
+        assert_eq!(cache.len(), 7);
     }
 
     /// SW-F328: a tree verify's ids, RoPE positions and ancestor-only mask over `[cache ‖ rows]`.

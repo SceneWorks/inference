@@ -36,6 +36,12 @@ use candle_gen_ltx::config::{AudioVaeConfig, VocoderConfig, LATENT_CHANNELS};
 use candle_gen_ltx::vae::LtxVideoVae;
 use candle_gen_ltx::vocoder::LtxVocoder;
 
+#[cfg(feature = "model-inference-proof")]
+use candle_gen::gen_core;
+#[cfg(feature = "model-inference-proof")]
+#[path = "../../../ltx25_clip_proof.rs"]
+mod clip_proof;
+
 const CONV_VAE: &str = "ltx-2.5-video-vae-conv-bf16.safetensors";
 const AUDIO_VAE: &str = "ltx-2.5-audio-vae-bf16.safetensors";
 
@@ -260,4 +266,28 @@ fn audio_vae_and_vocoder_produce_stereo_audio_off_the_unconverted_2_5_component_
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED ltx_2_5_vae_real_weights::audio_vae_and_vocoder_produce_stereo_audio_off_the_unconverted_2_5_component_file");
+}
+
+/// Actual production checkpoint encoders on a deterministic changing RGB fixture and stereo PCM.
+/// Each workflow must admit its bundle. Changing the right channel must leave the video latent equal.
+#[test]
+#[cfg(feature = "model-inference-proof")]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn catalog_clip_preparation_is_admitted_by_t2v_and_i2v() {
+    use candle_gen_ltx::training::{validate_ltx25_training_request, Ltx25ClipEncoder};
+
+    let (_discovery, spec, audio_encoder) = clip_proof::staged_assets();
+    let cancel = gen_core::CancelFlag::new();
+    let mut encoder = Ltx25ClipEncoder::load_with_cancel(&spec, &audio_encoder, &cancel)
+        .expect("construct the production clip encoder");
+    clip_proof::prove_clip_preparation(
+        &cancel,
+        |clip, output, cancel| encoder.prepare(clip, output, cancel),
+        |request| {
+            validate_ltx25_training_request(request)
+                .expect("existing trainer admits the prepared bundle")
+        },
+        || None,
+    );
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v");
 }

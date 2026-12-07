@@ -93,6 +93,12 @@ pub enum Error {
     #[error("{0}")]
     ResourceExhausted(core_llm::RequestResourceExhausted),
 
+    /// A file of the loaded model became unreadable while a request ran (SW-7389): its drive went
+    /// away, or it was truncated or replaced. Kept typed so the provider surfaces core-llm's
+    /// `FileUnreadable`, naming the file, rather than a backend failure.
+    #[error("model file unreadable: {0}")]
+    FileUnreadable(#[from] core_llm::FileUnreadable),
+
     /// Anything else, with a human-readable message.
     #[error("{0}")]
     Msg(String),
@@ -782,6 +788,13 @@ impl Projection {
     ) -> Result<Array> {
         match self {
             Self::Dense { weight, bias } => dense(x, weight, bias.as_ref()),
+            Self::Adapted(adapter) => match adapter.dense_weight() {
+                Some((weight, bias)) => {
+                    let base = dense(x, weight, bias)?;
+                    Ok(adapter.apply_adapters_with_scales(x, base, None)?)
+                }
+                None => self.forward(x),
+            },
             _ => self.forward(x),
         }
     }
@@ -986,6 +999,21 @@ impl Projection {
     /// Install a PEFT LoRA adapter pair (`lora_a`: `[rank, in]`, `lora_b`: `[out, rank]`, `scale`)
     /// onto a dense projection, matching HuggingFace PEFT forward arithmetic.
     pub fn apply_peft_lora(&mut self, lora_a: Array, lora_b: Array, scale: f32) -> Result<()> {
+        if self.is_quantized() {
+            return Err(Error::Unsupported(
+                "PEFT LoRA adapter requires a dense unquantized base projection".into(),
+            ));
+        }
+        self.apply_peft_lora_affine(lora_a, lora_b, scale)
+    }
+
+    /// Install independent residual factors over a dense or MLX affine packed base.
+    pub fn apply_peft_lora_affine(
+        &mut self,
+        lora_a: Array,
+        lora_b: Array,
+        scale: f32,
+    ) -> Result<()> {
         if !scale.is_finite() {
             return Err(Error::Config(format!(
                 "PEFT LoRA scale must be finite, got {scale}"
@@ -1020,11 +1048,15 @@ impl Projection {
         }
         let base_shape = match self {
             Projection::Dense { weight, .. } => weight.shape().to_vec(),
-            Projection::Adapted(a) if !a.is_quantized() => a.base_shape(),
-            Projection::Quantized(_)
-            | Projection::Prism(_)
-            | Projection::Native(_)
-            | Projection::Adapted(_) => {
+            Projection::Adapted(a)
+                if a.dense_weight().is_some() || a.quantized_params().is_some() =>
+            {
+                a.base_shape()
+            }
+            Projection::Quantized(q) => {
+                vec![q.scales.shape()[0], q.scales.shape()[1] * q.group_size]
+            }
+            Projection::Prism(_) | Projection::Native(_) | Projection::Adapted(_) => {
                 return Err(Error::Unsupported(
                     "PEFT LoRA adapter requires a dense unquantized base projection".into(),
                 ))
@@ -1039,7 +1071,7 @@ impl Projection {
         let a_t = lora_a.t();
         let b_t = lora_b.t();
         match self {
-            Projection::Dense { .. } => {
+            Projection::Dense { .. } | Projection::Quantized(_) => {
                 let mut adapted = self.to_adaptable_linear()?;
                 adapted.push_peft_lora(a_t, b_t, scale);
                 *self = Projection::Adapted(Box::new(adapted));

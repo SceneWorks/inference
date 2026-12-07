@@ -6,13 +6,16 @@
 //! cargo run --release --features cuda --example run_conversations -- estimate <snapshot>
 //! cargo run --release --features cuda --example run_conversations -- run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>]
 //! cargo run --release --features cuda --example run_conversations -- profile <snapshot> <profile.json>
+//! cargo run --release --features cuda --example run_conversations -- table-failure <snapshot> <second snapshot> <record.json>
 //! ```
 //!
 //! `estimate` prints what a load would have to find free, read from the headers alone. With a
 //! reference directory, `run` also writes the files that compare the model with it
 //! ([`core_llm_testkit::run_reference_sequence`]). `profile` plays no scenario: it times the parts of
 //! a decode step ([`candle_llm::decode::step_profile`]), what short replies spend their time on, and how
-//! long a conversation's next turns take to their first token.
+//! long a conversation's next turns take to their first token. `table-failure` truncates the Qwen4
+//! lookup table of a snapshot the run owns in the middle of a reply, and then loads and serves the
+//! second snapshot ([`core_llm_testkit::run_table_failure`], SW-7389).
 //! `RUN_CONVERSATIONS_DRAFT=<directory>` sets `LoadSpec::draft_source` (assistant or single block
 //! draft) and `RUN_CONVERSATIONS_BLOCK_DRAFT=<directory>` sets `LoadSpec::block_draft_source`
 //! (dedicated block draft such as DFlash2 alongside an assistant draft).
@@ -25,6 +28,8 @@ use core_llm::{
     Error, LoadSpec, Message, Role, Sampling, Speculative, SpeculativeProposer, StreamEvent,
     TextLlm, TextLlmRequest, ThinkingMode,
 };
+use core_llm_testkit::conversations::ConversationRequestGuard;
+use core_llm_testkit::qwen4_lora;
 use core_llm_testkit::{run_reference_sequence, SequenceTrace};
 use serde_json::{json, Map};
 use std::collections::BTreeMap;
@@ -47,6 +52,7 @@ mod cuda_memory;
 mod high_water {
     use super::cuda_memory::{cuda_used_and_live_bytes, tensor_bytes};
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::Once;
 
     static PEAK: AtomicU64 = AtomicU64::new(0);
     static USED_PEAK: AtomicU64 = AtomicU64::new(0);
@@ -62,12 +68,17 @@ mod high_water {
     }
 
     pub fn start() {
-        std::thread::spawn(|| {
-            while let Some(live) = live() {
-                PEAK.fetch_max(live, Relaxed);
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
+        static START: Once = Once::new();
+        START.call_once(|| {
+            std::thread::spawn(|| {
+                while let Some(live) = live() {
+                    PEAK.fetch_max(live, Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            });
         });
+        USED_PEAK.store(0, Relaxed);
+        reset();
     }
 
     pub fn reset() {
@@ -83,24 +94,26 @@ mod high_water {
 /// free memory of the card the run is to be one of, for a process that holds nothing yet. Every admission
 /// reads the override anew and takes it as it is, so before a request it is lowered by what the process
 /// holds by then. Prefixes that a refused attempt of a request gives up are not added back for its next.
-#[cfg(feature = "cuda")]
 struct SmallCard {
+    settled: fn() -> Option<u64>,
     free: u64,
     told: std::cell::RefCell<Vec<u64>>,
 }
 
-#[cfg(feature = "cuda")]
 impl SmallCard {
+    #[cfg(feature = "cuda")]
     fn from_environment() -> Result<Option<Self>, String> {
         let free = core_llm::operational_memory_override().map_err(|e| e.to_string())?;
         Ok(free.map(|free| Self {
+            settled: cuda_memory::settled_tensor_bytes,
             free,
             told: vec![free].into(),
         }))
     }
 
+    #[cfg(feature = "cuda")]
     fn before_request(&self) {
-        let held = cuda_memory::settled_tensor_bytes().unwrap_or(u64::MAX);
+        let held = (self.settled)().unwrap_or(u64::MAX);
         let free = self.free.saturating_sub(held);
         std::env::set_var(core_llm::AVAILABLE_MEMORY_OVERRIDE, free.to_string());
         self.told.borrow_mut().push(free);
@@ -120,6 +133,87 @@ fn load_spec(snapshot: &str) -> LoadSpec {
     spec
 }
 
+/// Run a guarded optimized chat's actual image requests at the workspace its own provider
+/// requires after freeing the encoder. The external CUDA holder stays active across the run.
+struct VisionAdmission<'a> {
+    provider: &'a dyn TextLlm,
+    vision_loaded: &'a dyn Fn() -> Option<bool>,
+    card: &'a SmallCard,
+    probes: Vec<serde_json::Value>,
+}
+
+impl ConversationRequestGuard for VisionAdmission<'_> {
+    fn run<T>(
+        &mut self,
+        request: &TextLlmRequest,
+        observe: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        if !request
+            .messages
+            .iter()
+            .any(|m| m.has_image() || m.has_video())
+        {
+            let settled = (self.card.settled)().ok_or("missing settled CUDA allocation")?;
+            let residual = self.card.free.saturating_sub(settled);
+            self.card.told.borrow_mut().push(residual);
+            return qwen4_lora::load_with_budget(Some(residual), observe);
+        }
+        let index = self.card.told.borrow().len() - 1;
+        let loaded = || (self.vision_loaded)().ok_or("missing vision tower");
+        let before = loaded()?;
+        let mut events = 0;
+        let probe = qwen4_lora::load_with_budget(Some(1), || {
+            self.provider.generate(request, &mut |_| events += 1)
+        });
+        let refused = match probe {
+            Err(Error::RequestResourceExhausted(refused)) => refused,
+            Err(error) => {
+                return Err(format!(
+                    "request {index} returned the wrong probe error: {error}"
+                ))
+            }
+            Ok(_) => return Err(format!("request {index} ran under the one-byte probe")),
+        };
+        let after = loaded()?;
+        if events != 0
+            || after != before
+            || refused.available_bytes != 1
+            || refused.required_bytes <= 1
+        {
+            return Err(format!("request {index} changed state or produced invalid one-byte refusal: {refused}, events={events}, tower={before}->{after}"));
+        }
+        let settled = (self.card.settled)().ok_or("missing settled CUDA allocation")?;
+        let residual = self.card.free.saturating_sub(settled);
+        if refused.required_bytes > residual {
+            return Err(format!(
+                "request {index} requires {} bytes with only {residual} guarded bytes free",
+                refused.required_bytes
+            ));
+        }
+        self.card.told.borrow_mut().push(refused.required_bytes);
+        let reply = qwen4_lora::load_with_budget(Some(refused.required_bytes), observe)?;
+        let retained = loaded()?;
+        self.probes.push(json!({
+            "request_index": index,
+            "probe_available_bytes": refused.available_bytes,
+            "probe_error": "request_resource_exhausted",
+            "probe_stream_events": events,
+            "required_bytes": refused.required_bytes,
+            "settled_tensor_bytes": settled,
+            "physical_residual_bytes": residual,
+            "vision_loaded_before_probe": before,
+            "vision_loaded_after_probe": after,
+            "vision_loaded_after_request": retained
+        }));
+        if retained {
+            return Err(format!(
+                "native media request {index} retained its vision encoder"
+            ));
+        }
+        Ok(reply)
+    }
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -128,30 +222,131 @@ fn main() -> Result<(), String> {
             Ok(())
         }
         ["run", snapshot, scenario, record] => {
-            run(&load_spec(snapshot), scenario.as_ref(), record.as_ref()).map(|_| ())
+            run(
+                &load_spec(snapshot),
+                scenario.as_ref(),
+                record.as_ref(),
+                false,
+            )
+            .map(|_| ())
         }
         ["run", snapshot, scenario, record, reference, output] => {
-            let provider = run(&load_spec(snapshot), scenario.as_ref(), record.as_ref())?;
+            let provider = run(
+                &load_spec(snapshot),
+                scenario.as_ref(),
+                record.as_ref(),
+                false,
+            )?;
             run_reference_sequence(
                 &|request, continuation, on_row| {
-                    let inputs = provider
-                        .sequence_logits(request, continuation, on_row)
-                        .map_err(|e| format!("sequence_logits: {e}"))?;
-                    Ok(SequenceTrace {
-                        ids: inputs.ids,
-                        positions: inputs.positions,
-                        pixels: inputs.pixels,
-                        image_features: inputs.image_features,
-                    })
+                    sequence(&provider, request, continuation, on_row)
                 },
                 scenario.as_ref(),
                 reference.as_ref(),
                 output.as_ref(),
             )
         }
+        ["lora-estimate", snapshot, adapter, digest] => {
+            println!(
+                "{}",
+                estimate(&qwen4_lora::adapted_spec(snapshot, adapter, digest))?
+            );
+            Ok(())
+        }
+        ["lora-qualify", snapshot, adapter, digest, scenario, record] => {
+            qualify(snapshot, adapter, digest, scenario.as_ref(), record.as_ref())
+        }
+        ["lora-anchor", snapshot, adapter, digest, scenario, record] => {
+            measure_optimized(snapshot, adapter, digest, scenario.as_ref(), record.as_ref())
+        }
         ["profile", snapshot, output] => profile(&load_spec(snapshot), output.as_ref()),
-        _ => Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | profile <snapshot> <profile.json>".into()),
+        ["table-failure", snapshot, second, output] => core_llm_testkit::run_table_failure(
+            &|path| {
+                LlamaProvider::load(&LoadSpec::dense(path.to_string_lossy()))
+                    .map(|provider| Box::new(provider) as Box<dyn TextLlm>)
+                    .map_err(|e| e.to_string())
+            },
+            &|| (),
+            snapshot.as_ref(),
+            second.as_ref(),
+            output.as_ref(),
+        ),
+        _ => Err("usage: run_conversations estimate <snapshot> | run <snapshot> <scenario.json> <record.json> [<reference dir> <output dir>] | lora-estimate <snapshot> <adapter> <digest> | lora-anchor <snapshot> <adapter> <digest> <scenario> <record> | lora-qualify <snapshot> <adapter> <digest> <scenario> <record> | profile <snapshot> <profile.json> | table-failure <snapshot> <second snapshot> <record.json>".into()),
     }
+}
+
+fn qualify(
+    snapshot: &str,
+    adapter: &str,
+    digest: &str,
+    scenario: &Path,
+    record: &Path,
+) -> Result<(), String> {
+    let receipt = qwen4_lora::qualify(
+        qwen4_lora::Qualification {
+            plain_spec: &LoadSpec::dense(snapshot),
+            adapted_spec: &qwen4_lora::adapted_spec(snapshot, adapter, digest),
+            digest,
+            scenario,
+        },
+        |spec| {
+            run(
+                spec,
+                scenario,
+                &record.with_file_name("lora-base-record.json"),
+                false,
+            )
+        },
+        |spec| run(spec, scenario, record, false),
+        |spec| LlamaProvider::load(spec).map_err(|e| format!("load: {e}")),
+        sequence,
+        || (),
+    )?;
+    std::fs::write(
+        record.with_file_name("lora-probe.json"),
+        receipt.to_string(),
+    )
+    .map_err(|e| format!("write LoRA probes: {e}"))
+}
+
+fn measure_optimized(
+    snapshot: &str,
+    adapter: &str,
+    digest: &str,
+    scenario: &Path,
+    record: &Path,
+) -> Result<(), String> {
+    let base_record = record.with_file_name("lora-base-record.json");
+    qwen4_lora::measure_optimized(
+        LoadSpec::dense(snapshot),
+        qwen4_lora::adapted_spec(snapshot, adapter, digest),
+        |spec, adapted| {
+            run(
+                spec,
+                scenario,
+                if adapted { record } else { &base_record },
+                true,
+            )
+        },
+        || (),
+    )
+}
+
+fn sequence(
+    provider: &LlamaProvider,
+    request: &TextLlmRequest,
+    continuation: &[u32],
+    on_row: &mut dyn FnMut(&[f32]),
+) -> Result<SequenceTrace, String> {
+    let inputs = provider
+        .sequence_logits(request, continuation, on_row)
+        .map_err(|e| format!("sequence_logits: {e}"))?;
+    Ok(SequenceTrace {
+        ids: inputs.ids,
+        positions: inputs.positions,
+        pixels: inputs.pixels,
+        image_features: inputs.image_features,
+    })
 }
 
 fn estimate(spec: &LoadSpec) -> Result<serde_json::Value, String> {
@@ -165,13 +360,20 @@ fn estimate(spec: &LoadSpec) -> Result<serde_json::Value, String> {
     }))
 }
 
-fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider, String> {
+fn run(
+    spec: &LoadSpec,
+    scenario: &Path,
+    record: &Path,
+    optimized: bool,
+) -> Result<LlamaProvider, String> {
     #[cfg(feature = "cuda")]
     let small_card = SmallCard::from_environment()?;
+    #[cfg(not(feature = "cuda"))]
+    let small_card: Option<SmallCard> = None;
     // Called right before each request.
     #[cfg(feature = "cuda")]
     let reset = || {
-        if let Some(card) = &small_card {
+        if let Some(card) = small_card.as_ref().filter(|_| !optimized) {
             card.before_request();
         }
         high_water::reset();
@@ -192,7 +394,19 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
 
     let mut header = Map::new();
     header.insert("backend".into(), json!("candle"));
-    header.insert("load_estimate".into(), estimate(spec)?);
+    let estimate = estimate(spec)?;
+    let physical = core_llm::operational_memory_override().map_err(|error| error.to_string())?;
+    let budget = if optimized {
+        let full = estimate["device_required_bytes"]
+            .as_u64()
+            .ok_or("missing estimated native load bytes")?;
+        Some(qwen4_lora::optimized_load_budget(full, physical)?)
+    } else {
+        physical
+    };
+    header.insert("load_estimate".into(), estimate);
+    header.insert("load_admission_cap_bytes".into(), json!(budget));
+    header.insert("physical_admission_cap_bytes".into(), json!(physical));
     header.insert("device_bytes_before_load".into(), json!(used()));
     #[cfg(feature = "cuda")]
     header.insert(
@@ -200,7 +414,8 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
         json!(cuda_memory::cuda_used_and_live_bytes().map(|(used, _)| used)),
     );
     let started = Instant::now();
-    let provider = LlamaProvider::load(spec).map_err(|e| format!("load: {e}"))?;
+    let provider = qwen4_lora::load_with_budget(budget, || LlamaProvider::load(spec))
+        .map_err(|e| format!("load: {e}"))?;
     header.insert(
         "load_seconds".into(),
         json!(started.elapsed().as_secs_f64()),
@@ -214,8 +429,26 @@ fn run(spec: &LoadSpec, scenario: &Path, record: &Path) -> Result<LlamaProvider,
         "driver_used_bytes_after_load".into(),
         json!(cuda_memory::cuda_used_and_live_bytes().map(|(used, _)| used)),
     );
-    let mut document =
-        core_llm_testkit::run_conversations(&provider, scenario, record, header, memory.as_ref())?;
+    let mut document = if let Some(card) = small_card.as_ref().filter(|_| optimized) {
+        let mut guard = VisionAdmission {
+            provider: &provider,
+            vision_loaded: &|| provider.vision_encoder_loaded(),
+            card,
+            probes: Vec::new(),
+        };
+        let mut document = core_llm_testkit::conversations::run_conversations_with_guard(
+            &provider,
+            scenario,
+            record,
+            header,
+            memory.as_ref(),
+            &mut guard,
+        )?;
+        document["vision_admission_probes"] = json!(guard.probes);
+        document
+    } else {
+        core_llm_testkit::run_conversations(&provider, scenario, record, header, memory.as_ref())?
+    };
     document["token_embedding_on_host"] = json!(provider
         .qwen35_model()
         .map(|model| model.token_embedding_device().is_cpu()));
@@ -302,7 +535,8 @@ fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
                 true => (context - short_tokens - MAX_DEVICE_STEP_TOKENS) as u32,
                 false => PROFILED_TOKENS,
             };
-            let (reply, steps) = loop {
+            // The lookup table's reads in the request: their time and number (SW-7389).
+            let (reply, steps, table_reads) = loop {
                 let request = TextLlmRequest {
                     sampling: Sampling::greedy(),
                     seed: Some(0),
@@ -317,12 +551,18 @@ fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
                     step_profile::start(timing);
                 }
                 let mut read = 0;
+                let table_before = core_llm::qwen4::table_read_totals();
                 let reply = provider.generate(&request, &mut |event| {
                     read += u32::from(matches!(event, StreamEvent::Token { .. }));
                     if large && read == PROFILED_TOKENS {
                         request.cancel.cancel();
                     }
                 });
+                let table_after = core_llm::qwen4::table_read_totals();
+                let table_reads = (
+                    table_after.0 - table_before.0,
+                    table_after.1 - table_before.1,
+                );
                 let steps = step_profile::finish();
                 // Not admitted, or only without the head.
                 let refused = match &reply {
@@ -335,7 +575,7 @@ fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
                 };
                 if !(large && refused && max_new_tokens > PROFILED_TOKENS) {
                     let reply = reply.map_err(|e| format!("{speculative:?} {pass}: {e}"))?;
-                    break (reply, steps);
+                    break (reply, steps, table_reads);
                 }
                 max_new_tokens = (max_new_tokens / 8 * 7).max(PROFILED_TOKENS);
             };
@@ -348,8 +588,9 @@ fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
             let mut parts: Vec<_> = steps.parts.iter().collect();
             parts.sort_by_key(|(_, (time, _))| std::cmp::Reverse(*time));
             println!(
-                "{speculative:?}, {pass}: {} prompt tokens, {} generated of at most {max_new_tokens}, decode {decode_seconds:?} s",
-                reply.usage.prompt_tokens, reply.usage.generated_tokens
+                "{speculative:?}, {pass}: {} prompt tokens, {} generated of at most {max_new_tokens}, decode {decode_seconds:?} s, {} table reads in {:.1} ms",
+                reply.usage.prompt_tokens, reply.usage.generated_tokens, table_reads.1,
+                table_reads.0.as_secs_f64() * 1e3
             );
             if timing.is_some() {
                 println!(
@@ -374,6 +615,8 @@ fn profile(spec: &LoadSpec, output: &Path) -> Result<(), String> {
                 "generated_tokens": reply.usage.generated_tokens,
                 "max_new_tokens": max_new_tokens,
                 "decode_seconds": decode_seconds,
+                "table_read_ms": table_reads.0.as_secs_f64() * 1e3,
+                "table_reads": table_reads.1,
                 "decode": provider.last_decode_record().map(|r| format!("{r:?}")),
                 "steps": steps.steps,
                 "step_ms": per_step(steps.in_steps),
@@ -601,4 +844,79 @@ fn small_kernel() -> candle_llm::Result<serde_json::Value> {
     device.synchronize()?;
     let us = |time: std::time::Duration| time.as_secs_f64() * 1e6 / RUNS as f64;
     Ok(json!({"issue": us(issued), "finished": us(started.elapsed())}))
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn vision_pressure_prices_inherited_images_without_exceeding_the_card() {
+        struct Refusal;
+        impl TextLlm for Refusal {
+            fn descriptor(&self) -> &core_llm::TextLlmDescriptor {
+                unreachable!()
+            }
+            fn validate(&self, _: &TextLlmRequest) -> core_llm::Result<()> {
+                Ok(())
+            }
+            fn generate(
+                &self,
+                request: &TextLlmRequest,
+                _: &mut dyn FnMut(StreamEvent),
+            ) -> core_llm::Result<core_llm::TextLlmOutput> {
+                assert_eq!(core_llm::operational_memory_override()?, Some(1));
+                Err(Error::RequestResourceExhausted(
+                    core_llm::RequestResourceExhausted {
+                        available_bytes: 1,
+                        required_bytes: 50,
+                        prompt_tokens: 4,
+                        max_new_tokens: request.max_new_tokens,
+                        max_context_tokens: 128,
+                    },
+                ))
+            }
+        }
+        let image = Message {
+            content: vec![core_llm::Content::Image(
+                core_llm::ImageRef::new(1, 1, vec![0; 3]).unwrap(),
+            )],
+            ..Message::text(Role::User, "")
+        };
+        let request = TextLlmRequest::new(vec![image, Message::text(Role::User, "as JSON")], 12);
+        let text = TextLlmRequest::new(vec![Message::text(Role::User, "tool")], 12);
+        // The outer guard restores the process-wide test override even on an unwinding assertion.
+        qwen4_lora::load_with_budget(Some(100), || -> Result<(), String> {
+            for (physical, fits) in [(100, true), (89, false)] {
+                let card = SmallCard { free: physical, settled: || Some(40), told: vec![physical].into() };
+                let loaded = std::cell::Cell::new(false);
+                let mut guard = VisionAdmission {
+                    provider: &Refusal, vision_loaded: &|| Some(loaded.get()), card: &card, probes: Vec::new()
+                };
+                guard.run(&text, || Ok(()))?;
+                assert!(guard.probes.is_empty());
+                let admission = guard.run(&request, || {
+                    assert_eq!(core_llm::operational_memory_override().unwrap(), Some(50));
+                    Ok(())
+                });
+                assert_eq!(core_llm::operational_memory_override().unwrap(), Some(100));
+                if fits {
+                    admission?;
+                    assert_eq!(guard.probes[0], json!({
+                        "request_index": 1, "probe_available_bytes": 1, "probe_error": "request_resource_exhausted",
+                        "probe_stream_events": 0, "required_bytes": 50, "settled_tensor_bytes": 40, "physical_residual_bytes": 60,
+                        "vision_loaded_before_probe": false, "vision_loaded_after_probe": false, "vision_loaded_after_request": false
+                    }));
+                    assert_eq!(*card.told.borrow(), [100, 60, 50]);
+                    assert!(guard.run(&request, || { loaded.set(true); Ok(()) }).is_err());
+                    assert_eq!(guard.probes[1]["vision_loaded_after_request"], true);
+                } else {
+                    assert!(admission.is_err());
+                    assert!(guard.probes.is_empty());
+                    assert_eq!(*card.told.borrow(), [89, 49]);
+                }
+            }
+            Ok(())
+        }).unwrap();
+    }
 }

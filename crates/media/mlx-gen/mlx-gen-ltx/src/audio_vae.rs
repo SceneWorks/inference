@@ -1,4 +1,4 @@
-//! S3 — the LTX-2.3 **audio VAE decoder** (sc-2684). Port of the `mlx_video` reference
+//! The LTX-2.x audio VAE. The decoder (sc-2684) follows the `mlx_video` reference
 //! `models/ltx/audio_vae/*` as configured for the shipped `audio_vae.safetensors`: a 2-D conv
 //! autoencoder decoder, **causal on the height (time) axis**, PIXEL norm, `ch 128`, `ch_mult
 //! (1,2,4)`, `z_channels 8`, `out_ch 2` (stereo), `num_res_blocks 2`, nearest-2× causal upsample.
@@ -23,6 +23,9 @@ use mlx_gen::weights::{to_dtype, Weights};
 use mlx_gen::{Error, Result};
 
 use crate::config::AudioVaeConfig;
+
+mod encoder;
+pub use encoder::AudioEncoder;
 
 /// PixelNorm epsilon (`build_normalization_layer(..., NormType.PIXEL)` → `PixelNorm(eps=1e-6)`).
 const PIXEL_EPS: f32 = 1e-6;
@@ -59,6 +62,7 @@ struct CausalConv2d {
     pad_bottom: i32,
     pad_left: i32,
     pad_right: i32,
+    stride: i32,
 }
 
 impl CausalConv2d {
@@ -66,8 +70,19 @@ impl CausalConv2d {
     fn load(w: &Weights, prefix: &str, causal_height: bool) -> Result<Self> {
         let weight = f32(w, &format!("{prefix}.weight"))?; // (O, kH, kW, I)
         let bias = f32(w, &format!("{prefix}.bias"))?;
-        let sh = weight.shape();
-        let (kh, kw) = (sh[1], sh[2]);
+        let &[out, kh, kw, input] = weight.shape() else {
+            return Err(Error::Msg(format!(
+                "ltx audio_vae: {prefix}.weight must be rank 4, got {:?}",
+                weight.shape()
+            )));
+        };
+        if out <= 0 || kh <= 0 || kw <= 0 || input <= 0 || bias.shape() != [out] {
+            return Err(Error::Msg(format!(
+                "ltx audio_vae: {prefix} has invalid kernel and bias shapes {:?}, {:?}",
+                weight.shape(),
+                bias.shape()
+            )));
+        }
         let (ph, pw) = (kh - 1, kw - 1);
         let (pad_top, pad_bottom) = if causal_height {
             (ph, 0)
@@ -81,6 +96,7 @@ impl CausalConv2d {
             pad_bottom,
             pad_left: pw / 2,
             pad_right: pw - pw / 2,
+            stride: 1,
         })
     }
 
@@ -100,7 +116,7 @@ impl CausalConv2d {
         } else {
             x.clone()
         };
-        conv2d(&x, &self.w, Some(&self.b), 1, 0)
+        conv2d(&x, &self.w, Some(&self.b), self.stride, 0)
     }
 }
 

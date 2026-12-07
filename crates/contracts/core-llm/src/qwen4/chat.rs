@@ -131,6 +131,10 @@ impl ChatTemplate for Qwen4ChatTemplate {
     }
 }
 
+/// The reasoning effort a Qwen4 prompt names when the request sets none. The release manifest
+/// (`scripts/release/qwen4_official_manifest.py`) reads it as each build's default effort.
+pub const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
+
 /// The effort the prompt names. `off` is how the format spells thinking turned off.
 fn effort(opts: &RenderOptions<'_>) -> Result<&'static str> {
     match (opts.enable_thinking, opts.reasoning_effort) {
@@ -142,7 +146,7 @@ fn effort(opts: &RenderOptions<'_>) -> Result<&'static str> {
             effort.as_str()
         ))),
         (Some(false), None) => Ok("off"),
-        (_, None) => Ok(ReasoningEffort::High.as_str()),
+        (_, None) => Ok(DEFAULT_REASONING_EFFORT.as_str()),
         (_, Some(effort)) => Ok(effort.as_str()),
     }
 }

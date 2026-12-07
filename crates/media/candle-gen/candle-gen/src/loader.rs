@@ -29,6 +29,8 @@
 pub use candle_checkpoint::{MappedWeights, ProjectionSource, SourceView};
 
 pub(crate) mod adapter_projection;
+/// Generator-owned, bounded RAM buffers for staged checkpoint loads.
+pub mod host_cache;
 use adapter_projection::{AdapterProjection, DeltaView};
 
 /// Map checkpoint names and structural row/reshape views before tensor I/O.
@@ -601,6 +603,9 @@ pub fn load_one_tensor_sharded_cancelable(
 /// This and [`mmap_safetensors_multi`] are the raw-mapping halves of the audited mmap surface; see
 /// [`mmap_var_builder`] for the safety invariant they share.
 pub fn mmap_safetensors(file: &Path) -> candle_core::Result<MmapedSafetensors> {
+    if let Some(source) = host_cache::load_active(&[file])? {
+        return Ok(source);
+    }
     // SAFETY: see `mmap_var_builder` — the mapped weight file must not be truncated or modified by
     // any process while the mapping is live; that residual risk is accepted, not prevented.
     unsafe { MmapedSafetensors::new(file) }
@@ -611,6 +616,9 @@ pub fn mmap_safetensors(file: &Path) -> candle_core::Result<MmapedSafetensors> {
 pub fn mmap_safetensors_multi<P: AsRef<Path>>(
     files: &[P],
 ) -> candle_core::Result<MmapedSafetensors> {
+    if let Some(source) = host_cache::load_active(files)? {
+        return Ok(source);
+    }
     // SAFETY: see `mmap_var_builder` — the mapped weight files must not be truncated or modified by
     // any process while the mapping is live; that residual risk is accepted, not prevented.
     unsafe { MmapedSafetensors::multi(files) }

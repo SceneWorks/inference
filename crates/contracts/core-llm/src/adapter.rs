@@ -1,10 +1,14 @@
-//! Tensor-free PEFT LoRA adapter load contract and header-only safetensors validation for
-//! dense Qwen3.5 / Qwen3.8 hybrid decoders (SW-F382 / SW-7290).
+//! Tensor-free PEFT LoRA adapter validation for dense Qwen3.5 / Qwen3.8 and the
+//! official Qwen4 MoE bf16 and prepared q4/q8 snapshots.
 //!
 //! Both backends (`mlx-llm` and `candle-llm`) call this module before any native allocation so
-//! invalid PEFT configurations, unsupported tuning flags, quantized base checkpoints, geometry
+//! invalid PEFT configurations, unsupported tuning flags, base provenance, geometry
 //! mismatches, partial layer mappings, unmapped weights, and digest mismatches are rejected
 //! identically on host metadata and safetensors headers alone.
+
+mod qwen4;
+#[cfg(feature = "model-inference-proof")]
+pub use qwen4::write_qwen4_proof_base;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -159,7 +163,7 @@ pub struct SafetensorsHeader {
     pub tensors: BTreeMap<String, SafetensorsTensorMeta>,
 }
 
-/// Layer mixer family in a dense Qwen3.5 / Qwen3.8 hybrid text decoder.
+/// Layer mixer family in a Qwen hybrid text decoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QwenLayerKind {
@@ -167,7 +171,7 @@ pub enum QwenLayerKind {
     FullAttention,
 }
 
-/// Every linear projection in a dense Qwen3.5 / Qwen3.8 hybrid decoder layer eligible for LoRA.
+/// Linear projections and fused expert parameters eligible for decoder LoRA.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QwenLoraProjection {
@@ -183,10 +187,15 @@ pub enum QwenLoraProjection {
     MlpGateProj,
     MlpUpProj,
     MlpDownProj,
+    MlpSharedExpertGateProj,
+    MlpSharedExpertUpProj,
+    MlpSharedExpertDownProj,
+    MlpExpertsGateUpProj,
+    MlpExpertsDownProj,
 }
 
 impl QwenLoraProjection {
-    /// Canonical list of all supported decoder linear projections.
+    /// Canonical list of dense Qwen3.5 / Qwen3.8 projections.
     pub const ALL: [Self; 12] = [
         Self::SelfAttnQProj,
         Self::SelfAttnKProj,
@@ -214,7 +223,14 @@ impl QwenLoraProjection {
             | Self::LinearAttnInProjA
             | Self::LinearAttnInProjB
             | Self::LinearAttnOutProj => Some(QwenLayerKind::LinearAttention),
-            Self::MlpGateProj | Self::MlpUpProj | Self::MlpDownProj => None,
+            Self::MlpGateProj
+            | Self::MlpUpProj
+            | Self::MlpDownProj
+            | Self::MlpSharedExpertGateProj
+            | Self::MlpSharedExpertUpProj
+            | Self::MlpSharedExpertDownProj
+            | Self::MlpExpertsGateUpProj
+            | Self::MlpExpertsDownProj => None,
         }
     }
 
@@ -242,6 +258,11 @@ impl QwenLoraProjection {
             Self::MlpGateProj => "mlp.gate_proj",
             Self::MlpUpProj => "mlp.up_proj",
             Self::MlpDownProj => "mlp.down_proj",
+            Self::MlpSharedExpertGateProj => "mlp.shared_expert.gate_proj",
+            Self::MlpSharedExpertUpProj => "mlp.shared_expert.up_proj",
+            Self::MlpSharedExpertDownProj => "mlp.shared_expert.down_proj",
+            Self::MlpExpertsGateUpProj => "mlp.experts.gate_up_proj",
+            Self::MlpExpertsDownProj => "mlp.experts.down_proj",
         }
     }
 
@@ -257,9 +278,12 @@ impl QwenLoraProjection {
             Self::LinearAttnInProjA => "in_proj_a",
             Self::LinearAttnInProjB => "in_proj_b",
             Self::LinearAttnOutProj => "out_proj",
-            Self::MlpGateProj => "gate_proj",
-            Self::MlpUpProj => "up_proj",
-            Self::MlpDownProj => "down_proj",
+            Self::MlpGateProj | Self::MlpSharedExpertGateProj => "gate_proj",
+            Self::MlpUpProj | Self::MlpSharedExpertUpProj => "up_proj",
+            Self::MlpDownProj | Self::MlpSharedExpertDownProj | Self::MlpExpertsDownProj => {
+                "down_proj"
+            }
+            Self::MlpExpertsGateUpProj => "gate_up_proj",
         }
     }
 
@@ -322,13 +346,24 @@ impl QwenLoraProjection {
                 (geometry.linear_num_value_heads, hidden)
             }
             Self::LinearAttnOutProj => (hidden, value_dim),
-            Self::MlpGateProj | Self::MlpUpProj => (inter, hidden),
-            Self::MlpDownProj => (hidden, inter),
+            Self::MlpGateProj
+            | Self::MlpUpProj
+            | Self::MlpSharedExpertGateProj
+            | Self::MlpSharedExpertUpProj => (inter, hidden),
+            Self::MlpDownProj | Self::MlpSharedExpertDownProj => (hidden, inter),
+            Self::MlpExpertsDownProj => (hidden, geometry.moe_intermediate_size),
+            Self::MlpExpertsGateUpProj => (
+                geometry
+                    .moe_intermediate_size
+                    .checked_mul(2)
+                    .ok_or_else(|| Error::Load("Qwen4 gate_up_proj width overflow".into()))?,
+                hidden,
+            ),
         })
     }
 }
 
-/// Dense Qwen3.5 / Qwen3.8 text-decoder geometry parsed from a base snapshot `config.json`.
+/// Decoder adapter geometry parsed from a Qwen base snapshot `config.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QwenAdapterGeometry {
     pub model_type: String,
@@ -336,7 +371,12 @@ pub struct QwenAdapterGeometry {
     pub base_name_or_path: Option<String>,
     pub num_hidden_layers: usize,
     pub hidden_size: usize,
+    /// Dense MLP or shared expert intermediate width.
     pub intermediate_size: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub num_experts: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub moe_intermediate_size: usize,
     pub num_attention_heads: usize,
     pub num_key_value_heads: usize,
     pub head_dim: usize,
@@ -353,15 +393,19 @@ pub struct QwenAdapterGeometry {
     pub layer_types: Vec<QwenLayerKind>,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 impl QwenAdapterGeometry {
-    /// Parse and validate a dense Qwen3.5/Qwen3.8 `config.json` string.
+    /// Parse and validate a Qwen decoder `config.json` string.
     pub fn from_json_str(raw: &str) -> Result<Self> {
         let value: Value = serde_json::from_str(raw)
             .map_err(|e| Error::Load(format!("base config.json is not valid JSON: {e}")))?;
         Self::from_json_value(&value)
     }
 
-    /// Stream-hash and parse a dense Qwen3.5/Qwen3.8 base `config.json`, returning `(geometry, sha256_hex)`.
+    /// Stream-hash and parse a supported Qwen base `config.json`, returning `(geometry, sha256_hex)`.
     pub fn from_config_path(path: &Path) -> Result<(Self, String)> {
         if !path.is_file() {
             return Err(Error::Load(format!(
@@ -406,6 +450,11 @@ impl QwenAdapterGeometry {
             }
         };
 
+        let is_qwen4 = root_model_type == Some("qwen4_moe")
+            && text.get("model_type").and_then(Value::as_str) == Some("qwen4_moe_text");
+        if is_qwen4 {
+            crate::qwen4::Qwen4Moe::from_config(root).map_err(Error::Load)?;
+        }
         for (scope, obj) in [("config.json", root_obj), ("text_config", text)] {
             for quant_key in [
                 "quantization_config",
@@ -413,7 +462,7 @@ impl QwenAdapterGeometry {
                 "compression_config",
                 "quant_method",
             ] {
-                if obj.get(quant_key).is_some_and(|v| !v.is_null()) {
+                if !is_qwen4 && obj.get(quant_key).is_some_and(|v| !v.is_null()) {
                     return Err(Error::Unsupported(format!(
                         "LoRA adapter requires a dense unquantized base checkpoint, but `{scope}.{quant_key}` is set"
                     )));
@@ -427,8 +476,9 @@ impl QwenAdapterGeometry {
             .or(root_model_type)
             .map(str::trim)
             .unwrap_or("");
-        if effective_model_type == "qwen3_5_moe"
-            || text.get("num_experts").is_some_and(|v| !v.is_null())
+        if !is_qwen4
+            && (effective_model_type == "qwen3_5_moe"
+                || text.get("num_experts").is_some_and(|v| !v.is_null()))
         {
             return Err(Error::Unsupported(
                 "LoRA adapter contract supports dense Qwen3.5/Qwen3.8 decoders only; sparse MoE bases are unsupported".into(),
@@ -447,7 +497,9 @@ impl QwenAdapterGeometry {
                 })
             });
         let model_type_matches = matches!(effective_model_type, "qwen3_5_text" | "qwen3_5");
-        if !model_type_matches || (root_obj.get("architectures").is_some() && !arch_matches) {
+        if !is_qwen4
+            && (!model_type_matches || (root_obj.get("architectures").is_some() && !arch_matches))
+        {
             return Err(Error::Load(format!(
                 "base config.json is not a dense Qwen3.5/Qwen3.8 checkpoint (model_type=`{effective_model_type}`)"
             )));
@@ -490,7 +542,15 @@ impl QwenAdapterGeometry {
 
         let num_hidden_layers = req_usize("num_hidden_layers")?;
         let hidden_size = req_usize("hidden_size")?;
-        let intermediate_size = req_usize("intermediate_size")?;
+        let (intermediate_size, num_experts, moe_intermediate_size) = if is_qwen4 {
+            (
+                req_usize("shared_expert_intermediate_size")?,
+                req_usize("num_experts")?,
+                req_usize("moe_intermediate_size")?,
+            )
+        } else {
+            (req_usize("intermediate_size")?, 0, 0)
+        };
         let num_attention_heads = req_usize("num_attention_heads")?;
         let num_key_value_heads = opt_usize("num_key_value_heads")?.unwrap_or(num_attention_heads);
         if !num_attention_heads.is_multiple_of(num_key_value_heads) {
@@ -617,6 +677,8 @@ impl QwenAdapterGeometry {
             num_hidden_layers,
             hidden_size,
             intermediate_size,
+            num_experts,
+            moe_intermediate_size,
             num_attention_heads,
             num_key_value_heads,
             head_dim,
@@ -653,10 +715,19 @@ pub struct PeftLoraConfig {
     pub use_rslora: bool,
     pub bias: String,
     pub target_modules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_parameters: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_module_regex: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rank_pattern: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub alpha_pattern: BTreeMap<String, f64>,
+    // Preserve PEFT first-match order for Qwen4 without changing the dense wire representation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rank_pattern_order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    alpha_pattern_order: Vec<String>,
 }
 
 impl PeftLoraConfig {
@@ -669,6 +740,10 @@ impl PeftLoraConfig {
 
     /// Stream-hash and validate an `adapter_config.json` file, returning `(config, sha256_hex)`.
     pub fn from_config_path(path: &Path) -> Result<(Self, String)> {
+        Self::read_config(path, None)
+    }
+
+    fn read_config(path: &Path, qwen4: Option<bool>) -> Result<(Self, String)> {
         if !path.is_file() {
             return Err(Error::Load(format!(
                 "adapter_config.json does not exist at `{}`",
@@ -682,7 +757,9 @@ impl PeftLoraConfig {
                 path.display()
             ))
         })?;
-        let cfg = Self::from_json_str(&raw)?;
+        let value: Value = serde_json::from_str(&raw)
+            .map_err(|e| Error::Load(format!("adapter_config.json is not valid JSON: {e}")))?;
+        let cfg = Self::parse(&value, qwen4)?;
         Ok((cfg, sha256))
     }
 
@@ -694,6 +771,10 @@ impl PeftLoraConfig {
 
     /// Parse and fail-closed validate all supported vs unsupported PEFT fields.
     pub fn from_json_value(root: &Value) -> Result<Self> {
+        Self::parse(root, None)
+    }
+
+    fn parse(root: &Value, qwen4: Option<bool>) -> Result<Self> {
         let obj = root
             .as_object()
             .ok_or_else(|| Error::Load("adapter_config.json must be a JSON object".into()))?;
@@ -819,7 +900,23 @@ impl PeftLoraConfig {
 
         reject_non_empty_list_or_value("modules_to_save", true)?;
         reject_non_empty_list_or_value("exclude_modules", true)?;
-        reject_non_empty_list_or_value("target_parameters", true)?;
+        let is_qwen4 = qwen4.unwrap_or(base_model_name_or_path == qwen4::BASE_MODEL);
+        let target_parameters = if is_qwen4 {
+            qwen4::target_names(obj.get("target_parameters"), "target_parameters")?
+        } else {
+            reject_non_empty_list_or_value("target_parameters", true)?;
+            Vec::new()
+        };
+        if is_qwen4 && base_model_name_or_path == qwen4::BASE_MODEL {
+            if let Some(revision) = obj.get("revision").filter(|v| !v.is_null()) {
+                if revision.as_str() != Some(qwen4::BASE_REVISION) {
+                    return Err(Error::Load(format!(
+                        "adapter base revision {revision} differs from {}",
+                        qwen4::BASE_REVISION
+                    )));
+                }
+            }
+        }
         reject_non_empty_list_or_value("trainable_token_indices", true)?;
         reject_non_empty_list_or_value("layers_to_transform", false)?;
         reject_non_empty_list_or_value("layers_pattern", false)?;
@@ -892,7 +989,19 @@ impl PeftLoraConfig {
             }
         }
 
+        let mut target_module_regex = None;
         let target_modules = match obj.get("target_modules") {
+            Some(Value::String(pattern)) if is_qwen4 => {
+                target_module_regex = Some(pattern.clone());
+                Vec::new()
+            }
+            value if is_qwen4 => {
+                let names = qwen4::target_names(value, "target_modules")?;
+                if names.is_empty() && target_parameters.is_empty() {
+                    return Err(Error::Load("adapter_config.json declares no target_modules or target_parameters".into()));
+                }
+                names
+            }
             Some(Value::Array(items)) if !items.is_empty() => {
                 let mut seen = BTreeSet::new();
                 let mut out = Vec::with_capacity(items.len());
@@ -1000,7 +1109,20 @@ impl PeftLoraConfig {
             }
         };
 
+        let pattern_order = |field: &str| -> Vec<String> {
+            if is_qwen4 {
+                obj.get(field)
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flat_map(|m| m.keys().cloned())
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
         Ok(Self {
+            rank_pattern_order: pattern_order("rank_pattern"),
+            alpha_pattern_order: pattern_order("alpha_pattern"),
             peft_type: peft_type.to_string(),
             task_type,
             base_model_name_or_path,
@@ -1009,6 +1131,8 @@ impl PeftLoraConfig {
             use_rslora,
             bias,
             target_modules,
+            target_parameters,
+            target_module_regex,
             rank_pattern,
             alpha_pattern,
         })
@@ -1160,7 +1284,7 @@ impl PartialEq for AdapterIdentity {
 
 impl Eq for AdapterIdentity {}
 
-/// Complete validated Qwen3.5/Qwen3.8 LoRA adapter contract produced prior to native allocation.
+/// Complete validated decoder LoRA adapter contract produced prior to native allocation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ValidatedLlmAdapter {
     pub identity: AdapterIdentity,
@@ -1480,9 +1604,12 @@ pub fn validate_qwen_adapter_load(load_spec: &LoadSpec) -> Result<Option<Validat
     let Some(adapter_spec) = load_spec.adapter.as_ref() else {
         return Ok(None);
     };
+    if let Some(flag) = &load_spec.cancel {
+        flag.check()?;
+    }
     reject_quantized_adapter_load(load_spec.quantize)?;
     let base_config_path = resolve_base_config_path_for(load_spec.source_path())?;
-    validate_qwen_peft_adapter(&base_config_path, adapter_spec, load_spec.quantize).map(Some)
+    validate_adapter(&base_config_path, adapter_spec, Some(load_spec)).map(Some)
 }
 
 /// Refuse any load-time quantization when a LoRA adapter is attached.
@@ -1495,7 +1622,7 @@ pub fn reject_quantized_adapter_load(quantize: Option<Quantize>) -> Result<()> {
     Ok(())
 }
 
-/// Validate a PEFT LoRA adapter against a dense Qwen3.5/Qwen3.8 base `config.json` using only
+/// Validate a PEFT LoRA adapter against its supported base snapshot using only
 /// streamed SHA-256 hashes and the safetensors header (zero tensor payload allocations).
 pub fn validate_qwen_peft_adapter(
     base_config_path: &Path,
@@ -1503,6 +1630,14 @@ pub fn validate_qwen_peft_adapter(
     load_quantize: Option<Quantize>,
 ) -> Result<ValidatedLlmAdapter> {
     reject_quantized_adapter_load(load_quantize)?;
+    validate_adapter(base_config_path, adapter_spec, None)
+}
+
+fn validate_adapter(
+    base_config_path: &Path,
+    adapter_spec: &LlmAdapterSpec,
+    load: Option<&LoadSpec>,
+) -> Result<ValidatedLlmAdapter> {
     let (geometry, base_config_sha256) = QwenAdapterGeometry::from_config_path(base_config_path)?;
     if let Some(expected_base_sha) = adapter_spec.expected_base_config_sha256.as_deref() {
         let normalized_expected =
@@ -1515,7 +1650,8 @@ pub fn validate_qwen_peft_adapter(
     }
 
     let (config_path, weights_path) = resolve_adapter_paths(adapter_spec)?;
-    let (peft_cfg, config_sha256) = PeftLoraConfig::from_config_path(&config_path)?;
+    let (peft_cfg, config_sha256) =
+        PeftLoraConfig::read_config(&config_path, Some(geometry.num_experts != 0))?;
 
     if let Some(expected_model) = adapter_spec.expected_base_model.as_deref() {
         let expected_trimmed = expected_model.trim();
@@ -1524,9 +1660,13 @@ pub fn validate_qwen_peft_adapter(
                 "adapter `expected_base_model` must not be empty when specified".into(),
             ));
         }
-        if normalize_model_id(&peft_cfg.base_model_name_or_path)
-            != normalize_model_id(expected_trimmed)
-        {
+        let matches = normalize_model_id(&peft_cfg.base_model_name_or_path)
+            == normalize_model_id(expected_trimmed);
+        #[cfg(feature = "model-inference-proof")]
+        let matches = matches
+            || (geometry.num_experts != 0
+                && qwen4::same_local_base(&peft_cfg.base_model_name_or_path, expected_trimmed));
+        if !matches {
             return Err(Error::Load(format!(
                 "adapter `base_model_name_or_path` mismatch: expected `{}`, got `{}`",
                 expected_trimmed, peft_cfg.base_model_name_or_path
@@ -1545,7 +1685,23 @@ pub fn validate_qwen_peft_adapter(
     }
 
     let header = inspect_safetensors_header(&weights_path)?;
-    let weights_sha256 = stream_sha256_hex(&weights_path)?;
+    let (projections, total_weight_bytes) = resolve_projections(&geometry, &peft_cfg, &header)?;
+    if geometry.num_experts != 0 {
+        qwen4::verify_base(
+            base_config_path,
+            &base_config_sha256,
+            adapter_spec,
+            &peft_cfg,
+            load,
+        )?;
+    } else if peft_cfg.base_model_name_or_path == qwen4::BASE_MODEL {
+        return Err(Error::Load(format!(
+            "adapter names {} but base config model_type is {}",
+            qwen4::BASE_MODEL,
+            geometry.model_type
+        )));
+    }
+    let weights_sha256 = verified_digest(&weights_path, load)?;
     let adapter_digest = canonical_adapter_digest(&config_sha256, &weights_sha256)?;
 
     if let Some(expected_digest) = adapter_spec.expected_digest.as_deref() {
@@ -1557,24 +1713,73 @@ pub fn validate_qwen_peft_adapter(
         }
     }
 
-    let declared_targets: BTreeSet<QwenLoraProjection> = peft_cfg
-        .target_modules
-        .iter()
-        .filter_map(|name| QwenLoraProjection::from_target_name(name))
-        .collect();
+    let identity = AdapterIdentity {
+        adapter_digest,
+        config_sha256,
+        weights_sha256,
+        base_config_sha256,
+        base_model_name_or_path: peft_cfg.base_model_name_or_path,
+        peft_type: peft_cfg.peft_type,
+        default_rank: peft_cfg.r,
+        default_lora_alpha: peft_cfg.lora_alpha,
+        use_rslora: peft_cfg.use_rslora,
+        default_scale: lora_scale(peft_cfg.lora_alpha, peft_cfg.r, peft_cfg.use_rslora),
+        target_modules: peft_cfg
+            .target_modules
+            .into_iter()
+            .chain(peft_cfg.target_module_regex)
+            .chain(peft_cfg.target_parameters)
+            .collect(),
+        mapped_projection_count: projections.len(),
+        tensor_count: header.tensors.len(),
+        adapter_weight_bytes: total_weight_bytes,
+    };
 
+    Ok(ValidatedLlmAdapter {
+        identity,
+        weights_path,
+        config_path,
+        geometry,
+        projections,
+    })
+}
+
+/// Use a caller-proven content pin if it still resolves to the same file, otherwise
+/// acquire a cancellable, memoized content digest (upgrading identity-only seals).
+fn verified_digest(path: &Path, load: Option<&LoadSpec>) -> Result<String> {
+    let cancel = load.and_then(|s| s.cancel.as_ref());
+    if let Some(flag) = cancel {
+        flag.check()?;
+    }
+    let pinned = load
+        .and_then(|s| s.prepared_pins.as_ref())
+        .and_then(|pins| pins.get(&std::path::absolute(path).ok()?));
+    if let Some(seal) = pinned {
+        seal.ensure_unchanged()?;
+        if let Some(digest) = seal.content_sha256_hex() {
+            return Ok(digest);
+        }
+    }
+    crate::seal::SourceSeal::pin_content(path, cancel)?.require_content_sha256_hex()
+}
+
+fn resolve_projections(
+    geometry: &QwenAdapterGeometry,
+    peft_cfg: &PeftLoraConfig,
+    header: &SafetensorsHeader,
+) -> Result<(Vec<ResolvedLoraProjection>, u64)> {
+    let declared_targets = qwen4::declared_targets(geometry, peft_cfg)?;
     if header.tensors.is_empty() {
-        return Err(Error::Load(format!(
-            "adapter safetensors `{}` contains no tensors",
-            weights_path.display()
-        )));
+        return Err(Error::Load(
+            "adapter safetensors contains no tensors".into(),
+        ));
     }
 
     let mut pairs: BTreeMap<(usize, QwenLoraProjection), PartialPair> = BTreeMap::new();
     let mut total_weight_bytes = 0u64;
 
     for (key, meta) in &header.tensors {
-        let parsed = parse_peft_tensor_key(key)?;
+        let parsed = parse_peft_tensor_key(key, geometry.num_experts != 0, &declared_targets)?;
         if parsed.layer >= geometry.num_hidden_layers {
             return Err(Error::Load(format!(
                 "adapter tensor `{key}` references layer {}, outside base `num_hidden_layers` {}",
@@ -1589,7 +1794,7 @@ pub fn validate_qwen_peft_adapter(
                 parsed.layer
             )));
         }
-        if !declared_targets.contains(&parsed.projection) {
+        if !declared_targets.contains(&(parsed.layer, parsed.projection)) {
             return Err(Error::Load(format!(
                 "adapter tensor `{key}` targets `{}` which is absent from `adapter_config.json` target_modules ({:?})",
                 parsed.projection.short_name(),
@@ -1651,54 +1856,57 @@ pub fn validate_qwen_peft_adapter(
         }
     }
 
-    let mut matched_targets = BTreeSet::new();
+    let rank_rules = qwen4::patterns(&peft_cfg.rank_pattern_order)?;
+    let alpha_rules = qwen4::patterns(&peft_cfg.alpha_pattern_order)?;
     let mut matched_rank_patterns = BTreeSet::new();
     let mut matched_alpha_patterns = BTreeSet::new();
     let mut projections = Vec::with_capacity(pairs.len());
 
     // Enforce complete mapping: every declared target projection on every applicable layer must
     // carry a complete, geometry-valid `(lora_A, lora_B)` pair.
-    for layer in 0..geometry.num_hidden_layers {
-        let layer_kind = geometry.layer_types[layer];
-        for &proj in &declared_targets {
-            if !proj.applies_to(layer_kind) {
-                continue;
-            }
-            matched_targets.insert(proj);
-            let partial = pairs.get(&(layer, proj)).ok_or_else(|| {
+    for &(layer, proj) in &declared_targets {
+        let partial = pairs.get(&(layer, proj)).ok_or_else(|| {
                 Error::Load(format!(
                     "incomplete LoRA adapter mapping: missing `(lora_A, lora_B)` tensors for layer {} `{}`",
                     layer,
                     proj.peft_suffix()
                 ))
             })?;
-            let (lora_a_key, a_meta) = partial.a.as_ref().ok_or_else(|| {
-                Error::Load(format!(
-                    "orphan lora_B without lora_A for layer {} `{}`",
-                    layer,
-                    proj.peft_suffix()
-                ))
-            })?;
-            let (lora_b_key, b_meta) = partial.b.as_ref().ok_or_else(|| {
-                Error::Load(format!(
-                    "orphan lora_A without lora_B for layer {} `{}`",
-                    layer,
-                    proj.peft_suffix()
-                ))
-            })?;
-            if a_meta.dtype != b_meta.dtype {
-                return Err(Error::Load(format!(
-                    "dtype mismatch between `{lora_a_key}` ({}) and `{lora_b_key}` ({})",
-                    a_meta.dtype.as_str(),
-                    b_meta.dtype.as_str()
-                )));
-            }
+        let (lora_a_key, a_meta) = partial.a.as_ref().ok_or_else(|| {
+            Error::Load(format!(
+                "orphan lora_B without lora_A for layer {} `{}`",
+                layer,
+                proj.peft_suffix()
+            ))
+        })?;
+        let (lora_b_key, b_meta) = partial.b.as_ref().ok_or_else(|| {
+            Error::Load(format!(
+                "orphan lora_A without lora_B for layer {} `{}`",
+                layer,
+                proj.peft_suffix()
+            ))
+        })?;
+        if a_meta.dtype != b_meta.dtype {
+            return Err(Error::Load(format!(
+                "dtype mismatch between `{lora_a_key}` ({}) and `{lora_b_key}` ({})",
+                a_meta.dtype.as_str(),
+                b_meta.dtype.as_str()
+            )));
+        }
 
-            let full_module = partial
-                .module_path
-                .as_deref()
-                .unwrap_or_else(|| proj.peft_suffix());
-            let rank = PeftLoraConfig::resolve_pattern_override(
+        let full_module = partial
+            .module_path
+            .as_deref()
+            .unwrap_or_else(|| proj.peft_suffix());
+        let rank = if geometry.num_experts != 0 {
+            qwen4::pattern_override(
+                &rank_rules,
+                &peft_cfg.rank_pattern,
+                full_module,
+                &mut matched_rank_patterns,
+            )
+        } else {
+            PeftLoraConfig::resolve_pattern_override(
                 &peft_cfg.rank_pattern,
                 "rank_pattern",
                 full_module,
@@ -1706,8 +1914,17 @@ pub fn validate_qwen_peft_adapter(
                 proj,
                 &mut matched_rank_patterns,
             )?
-            .unwrap_or(peft_cfg.r);
-            let lora_alpha = PeftLoraConfig::resolve_pattern_override(
+        }
+        .unwrap_or(peft_cfg.r);
+        let lora_alpha = if geometry.num_experts != 0 {
+            qwen4::pattern_override(
+                &alpha_rules,
+                &peft_cfg.alpha_pattern,
+                full_module,
+                &mut matched_alpha_patterns,
+            )
+        } else {
+            PeftLoraConfig::resolve_pattern_override(
                 &peft_cfg.alpha_pattern,
                 "alpha_pattern",
                 full_module,
@@ -1715,37 +1932,44 @@ pub fn validate_qwen_peft_adapter(
                 proj,
                 &mut matched_alpha_patterns,
             )?
-            .unwrap_or(peft_cfg.lora_alpha);
-
-            let (out_features, in_features) = proj.projection_shape(&geometry)?;
-            let expected_a = [rank as usize, in_features];
-            let expected_b = [out_features, rank as usize];
-            if a_meta.shape.as_slice() != expected_a {
-                return Err(Error::Load(format!(
-                    "shape mismatch on `{lora_a_key}`: expected `{expected_a:?}`, got `{:?}`",
-                    a_meta.shape
-                )));
-            }
-            if b_meta.shape.as_slice() != expected_b {
-                return Err(Error::Load(format!(
-                    "shape mismatch on `{lora_b_key}`: expected `{expected_b:?}`, got `{:?}`",
-                    b_meta.shape
-                )));
-            }
-
-            projections.push(ResolvedLoraProjection {
-                layer,
-                projection: proj,
-                lora_a_key: lora_a_key.clone(),
-                lora_b_key: lora_b_key.clone(),
-                dtype: a_meta.dtype,
-                rank,
-                lora_alpha,
-                scale: lora_scale(lora_alpha, rank, peft_cfg.use_rslora),
-                in_features,
-                out_features,
-            });
         }
+        .unwrap_or(peft_cfg.lora_alpha);
+
+        let (out_features, in_features) = proj.projection_shape(geometry)?;
+        let packed_rank = (rank as usize)
+            .checked_mul(if proj.is_expert_parameter() {
+                geometry.num_experts
+            } else {
+                1
+            })
+            .ok_or_else(|| Error::Load(format!("adapter rank overflow on `{lora_a_key}`")))?;
+        let expected_a = [packed_rank, in_features];
+        let expected_b = [out_features, packed_rank];
+        if a_meta.shape.as_slice() != expected_a {
+            return Err(Error::Load(format!(
+                "shape mismatch on `{lora_a_key}`: expected `{expected_a:?}`, got `{:?}`",
+                a_meta.shape
+            )));
+        }
+        if b_meta.shape.as_slice() != expected_b {
+            return Err(Error::Load(format!(
+                "shape mismatch on `{lora_b_key}`: expected `{expected_b:?}`, got `{:?}`",
+                b_meta.shape
+            )));
+        }
+
+        projections.push(ResolvedLoraProjection {
+            layer,
+            projection: proj,
+            lora_a_key: lora_a_key.clone(),
+            lora_b_key: lora_b_key.clone(),
+            dtype: a_meta.dtype,
+            rank,
+            lora_alpha,
+            scale: lora_scale(lora_alpha, rank, peft_cfg.use_rslora),
+            in_features,
+            out_features,
+        });
     }
 
     if projections.is_empty() {
@@ -1753,15 +1977,6 @@ pub fn validate_qwen_peft_adapter(
             "adapter resolved zero target projections across base decoder layers".into(),
         ));
     }
-    for &proj in &declared_targets {
-        if !matched_targets.contains(&proj) {
-            return Err(Error::Load(format!(
-                "adapter_config.json `target_modules` entry `{}` applies to zero layers in base decoder",
-                proj.short_name()
-            )));
-        }
-    }
-
     for key in peft_cfg.rank_pattern.keys() {
         if !matched_rank_patterns.contains(key) {
             return Err(Error::Load(format!(
@@ -1779,30 +1994,7 @@ pub fn validate_qwen_peft_adapter(
 
     projections.sort_by_key(|p| (p.layer, p.projection));
 
-    let identity = AdapterIdentity {
-        adapter_digest,
-        config_sha256,
-        weights_sha256,
-        base_config_sha256,
-        base_model_name_or_path: peft_cfg.base_model_name_or_path,
-        peft_type: peft_cfg.peft_type,
-        default_rank: peft_cfg.r,
-        default_lora_alpha: peft_cfg.lora_alpha,
-        use_rslora: peft_cfg.use_rslora,
-        default_scale: lora_scale(peft_cfg.lora_alpha, peft_cfg.r, peft_cfg.use_rslora),
-        target_modules: peft_cfg.target_modules,
-        mapped_projection_count: projections.len(),
-        tensor_count: header.tensors.len(),
-        adapter_weight_bytes: total_weight_bytes,
-    };
-
-    Ok(ValidatedLlmAdapter {
-        identity,
-        weights_path,
-        config_path,
-        geometry,
-        projections,
-    })
+    Ok((projections, total_weight_bytes))
 }
 
 #[derive(Default)]
@@ -1842,7 +2034,11 @@ struct ParsedPeftKey {
     full_module_path: String,
 }
 
-fn parse_peft_tensor_key(key: &str) -> Result<ParsedPeftKey> {
+fn parse_peft_tensor_key(
+    key: &str,
+    is_qwen4: bool,
+    targets: &BTreeSet<(usize, QwenLoraProjection)>,
+) -> Result<ParsedPeftKey> {
     const PREFIXES: &[&str] = &[
         "base_model.model.model.language_model.layers.",
         "base_model.model.model.layers.",
@@ -1901,13 +2097,29 @@ fn parse_peft_tensor_key(key: &str) -> Result<ParsedPeftKey> {
             )));
     };
 
-    let projection = QwenLoraProjection::from_peft_suffix(stem).ok_or_else(|| {
+    let projection = if is_qwen4 {
+        qwen4::tensor_projection(stem, layer, targets)
+    } else {
+        QwenLoraProjection::from_peft_suffix(stem)
+    }
+    .ok_or_else(|| {
         Error::Load(format!(
             "unmapped adapter target `{stem}` in tensor key `{key}`"
         ))
     })?;
 
-    let full_module_path = key.strip_suffix(full_suffix).unwrap_or(key).to_string();
+    let module = key.strip_suffix(full_suffix).unwrap_or(key);
+    // PEFT resolves rank/alpha patterns against the parameter name before wrapping
+    // the expert module. Its saved weight key omits that parameter name.
+    let full_module_path = if projection.is_expert_parameter() {
+        format!(
+            "{}.{}",
+            module.strip_suffix(".base_layer").unwrap_or(module),
+            projection.short_name()
+        )
+    } else {
+        module.to_string()
+    };
 
     Ok(ParsedPeftKey {
         layer,

@@ -82,6 +82,11 @@ pub trait DecodeCache {
     /// error rather than approximate (see the module docs).
     fn rollback_to(&mut self, n: i32) -> Result<()>;
 
+    /// Refuse a provisional step before its first row is written if its fixed cache is too small.
+    fn check_step_capacity(&self, _tokens: usize) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether [`rollback_to`](Self::rollback_to) can undo a step of `n` tokens taken from here.
     fn can_take_back(&self, n: usize) -> bool {
         let _ = n;

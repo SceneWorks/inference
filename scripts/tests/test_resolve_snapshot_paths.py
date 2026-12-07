@@ -400,10 +400,13 @@ def weight_set_label_errors(workflow: dict) -> list[str]:
                 errors.append(f"{name} changed its bounded weight-set dispatch route")
             continue
         if name in ("mlx-qwen4", "mlx-qwen4-tiers"):
-            # SW-7383: `rw-llm` by default; the dispatched request can pick `cv-validation`.
+            # LoRA qualification uses cv-validation. Other requests choose it explicitly.
+            request = "fromJSON(inputs.qwen4_request || '{}')"
+            cv_validation = f"{request}.mac_runner == 'cv-validation'"
+            if name == "mlx-qwen4":
+                cv_validation = f"({request}.lora || {cv_validation})"
             expected = ["self-hosted", "macOS", "ARM64",
-                        "${{ fromJSON(inputs.qwen4_request || '{}').mac_runner == 'cv-validation' "
-                        "&& 'cv-validation' || 'rw-llm' }}"]
+                        "${{ " + cv_validation + " && 'cv-validation' || 'rw-llm' }}"]
             profile = {"mlx-qwen4": "qwen4-mlx", "mlx-qwen4-tiers": "qwen4-tiers-mlx"}[name]
             if runs_on != expected or job.get("if") != (
                 f"github.event_name == 'workflow_dispatch' && inputs.profile == '{profile}'"

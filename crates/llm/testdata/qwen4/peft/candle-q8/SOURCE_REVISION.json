@@ -1,0 +1,17 @@
+{
+  "source_repo": "Qwen/Qwen4-35B-A3B",
+  "source_revision": "849378c8db0d4537b7c6731738147378729d8920",
+  "license": "Apache-2.0",
+  "tier": "q8",
+  "content": "8-bit projections, experts, MTP head, lookup table, token embedding and output head; bf16 for the rest, vision encoder included",
+  "recipe": "candle-llm's `prepare_snapshot <source> <folder> q8`",
+  "storage": "GGML Q8_0 blocks: projections, experts, MTP head, lookup table, token embedding and output head; bf16 for the rest",
+  "producer": "SceneWorks/inference",
+  "producer_revision": "f736d67daf376d5e95c156d0ddb36f8c5247d6ee",
+  "workflow_run": "https://github.com/SceneWorks/inference/actions/runs/47657576113",
+  "tensor_formats": {
+    "BF16": 992,
+    "I64": 3,
+    "Q8_0": 471
+  }
+}

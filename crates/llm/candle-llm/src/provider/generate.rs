@@ -3036,6 +3036,7 @@ pub(super) struct BatchExecutionMeta {
 pub(crate) struct Qwen35BatchGeometry {
     pub recurrent_bytes_per_slot: u64,
     pub gdn_scratch_per_slot: u64,
+    pub moe: crate::primitives::moe::MoeWorkspace,
     /// What a Qwen4 slot keeps beside its KV and recurrent states: a fixed part, and its index
     /// keys per token of context.
     pub index_bytes_per_slot: u64,
@@ -3113,10 +3114,14 @@ pub(crate) fn qwen35_batch_step_workspace_bytes(
     top_k_tokens: u64,
 ) -> Option<u64> {
     let k_u64 = u64::try_from(k.max(1)).ok()?;
-    let per_token_act = geom
-        .intermediate_size
+    let mlp = k_u64
+        .checked_mul(geom.intermediate_size)?
         .checked_mul(3)?
-        .checked_add(geom.hidden_size.checked_mul(8)?)?
+        .checked_mul(geom.kv_element_bytes)?
+        .max(geom.moe.for_rows(k));
+    let per_token_act = geom
+        .hidden_size
+        .checked_mul(8)?
         .checked_add(geom.kv_heads.checked_mul(geom.head_dim)?.checked_mul(2)?)?
         .checked_mul(geom.kv_element_bytes)?;
     let logits = k_u64.checked_mul(geom.vocab_size)?.checked_mul(4)?;
@@ -3128,6 +3133,7 @@ pub(crate) fn qwen35_batch_step_workspace_bytes(
         .checked_mul(geom.kv_element_bytes)?;
     k_u64
         .checked_mul(per_token_act)?
+        .checked_add(mlp)?
         .checked_add(logits)?
         .checked_add(gdn_scratch)?
         .checked_add(gathered_kv)
@@ -3195,6 +3201,7 @@ fn clone_core_error(error: &CoreError) -> CoreError {
         CoreError::Unsupported(s) => CoreError::Unsupported(s.clone()),
         CoreError::Canceled => CoreError::Canceled,
         CoreError::Io(e) => CoreError::Io(std::io::Error::new(e.kind(), e.to_string())),
+        CoreError::FileUnreadable(e) => CoreError::FileUnreadable(e.clone()),
         CoreError::Msg(s) => CoreError::Msg(s.clone()),
     }
 }
@@ -3465,7 +3472,16 @@ impl LlamaProvider {
     ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
         match &self.model {
             Decoder::Causal(model) => self.generate_causal_batch(model, reqs, indices, on_event),
-            Decoder::Qwen35(model) => self.generate_qwen35_batch(model, reqs, indices, on_event),
+            Decoder::Qwen35(model) => {
+                // Qwen4 promises the same token stream alone and under continuous admission.
+                // CUDA throughput mode changes the reduction order with the active row count.
+                let exactness = if model.config().qwen4.is_some() && model.device().is_cuda() {
+                    crate::decode::BatchExactness::Exact
+                } else {
+                    crate::decode::BatchExactness::Throughput
+                };
+                self.generate_qwen35_batch(model, reqs, indices, on_event, exactness)
+            }
         }
     }
 
@@ -4225,17 +4241,25 @@ impl LlamaProvider {
             .qwen4_state_bytes(1 << 20, 0)
             .checked_sub(index_bytes_per_slot)?
             .div_ceil(1 << 20);
+        // Qwen4 prices the actual routed and bounded gathered workspace for the chosen
+        // batch size. Its intermediate width covers only the dense/shared FFN.
+        let (moe, intermediate_size) = if cfg.qwen4.is_some() {
+            (model.moe_workspace(), cfg.intermediate_size.max(0) as u64)
+        } else {
+            (Default::default(), geom.intermediate_size)
+        };
         Some(Qwen35BatchGeometry {
             recurrent_bytes_per_slot: u64::try_from(model.recurrent_state_bytes(1)).ok()?,
             index_bytes_per_slot,
             index_bytes_per_token,
             gdn_scratch_per_slot,
+            moe,
             full_attn_layers: u64::try_from(model.full_attention_layers()).ok()?,
             kv_heads: u64::try_from(cfg.num_kv_heads.max(0)).ok()?,
             head_dim: u64::try_from(cfg.head_dim.max(0)).ok()?,
             kv_element_bytes: model.compute_dtype().size_in_bytes() as u64,
             hidden_size: geom.hidden_size.checked_mul(streams)?,
-            intermediate_size: geom.intermediate_size,
+            intermediate_size,
             vocab_size: geom.vocab_size,
             block_size: BATCH_BLOCK_SIZE as u64,
             encoder_bytes: 0,
@@ -4376,12 +4400,29 @@ impl LlamaProvider {
         Some((batch_geom, prepared, results))
     }
 
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    pub(crate) fn proof_qwen4_throughput(&self, reqs: &[TextLlmRequest]) {
+        let idx: Vec<_> = (0..reqs.len()).collect();
+        let results = self.generate_qwen35_batch(
+            self.qwen35_model().unwrap(),
+            reqs,
+            &idx,
+            &mut |_, _| {},
+            crate::decode::BatchExactness::Throughput,
+        );
+        assert_eq!(results.len(), reqs.len());
+        for (_, result) in results {
+            assert_eq!(result.unwrap().0.decode.unwrap().path, "continuous");
+        }
+    }
+
     fn generate_qwen35_batch(
         &self,
         model: &Qwen35Model,
         reqs: &[TextLlmRequest],
         indices: &[usize],
         on_event: &mut dyn FnMut(usize, CoreEvent),
+        exactness: crate::decode::BatchExactness,
     ) -> Qwen35BatchResults {
         let Some((batch_geom, prepared, mut results)) =
             self.prepare_qwen35_batch(model, reqs, indices)
@@ -4526,7 +4567,7 @@ impl LlamaProvider {
         let config = crate::decode::ContinuousConfig {
             max_batch,
             block_size: BATCH_BLOCK_SIZE,
-            exactness: crate::decode::BatchExactness::Throughput,
+            exactness,
         };
         let _progress = core_llm::install_generation_batch_progress(
             prepared.iter().map(|p| reqs[p.orig_index].progress.clone()),

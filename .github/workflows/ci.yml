@@ -357,6 +357,10 @@ jobs:
       # package set. This lane is here only for the assertions that need a real NTFS volume.
       - name: Test contracts testkit on NTFS
         run: python3 -I scripts/ci/check_compiled_model_ignores.py -- cargo test --locked -p sceneworks-gen-core-testkit
+      # The Qwen4 lookup table's Windows reads: overlapped reads on one handle, and the check that
+      # a removed or replaced table file fails a read by name (SW-7389).
+      - name: Test Qwen4 lookup table reads on NTFS
+        run: python3 -I scripts/ci/check_compiled_model_ignores.py -- cargo test --locked -p core-llm --lib qwen4
 
   # THE LINUX CPU LANE, SPLIT ACROSS FOUR RUNNERS. This was one `candle-cpu` job running every step
   # in sequence at a ~40-minute median. Nothing was dropped: the four jobs below carry the same

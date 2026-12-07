@@ -110,6 +110,38 @@ class InputReceipts(unittest.TestCase):
         with self.assertRaises(ValueError):
             inputs.assess_inputs(case, ''.join(events))
 
+    def test_ltx25_catalog_clip_requires_both_sealed_encoder_reads(self):
+        registry = json.loads((ROOT / 'scripts/ci/model-inference-proofs.json').read_text(encoding='utf-8'))
+        cases = [case for case in registry if case['fqn'] ==
+                 'ltx_2_5_vae_real_weights::catalog_clip_preparation_is_admitted_by_t2v_and_i2v']
+        self.assertEqual({case['backend'] for case in cases}, {'candle-cuda', 'mlx'})
+        for case in cases:
+            with self.subTest(backend=case['backend']):
+                requirements = case['input_contract']['requirements']
+                self.assertEqual({req['slot'] for req in requirements},
+                                 {'ltx25-clip-video-encoder', 'ltx25-clip-audio-encoder'})
+                authentic = [event(item('/MOCK-ONLY/' + req['slot'], 'validated-content',
+                                       req['expected_sha256'][0]),
+                                   scope=case['fqn'], reader=req['readers'][0], role=req['role'])
+                             for req in requirements]
+                # These are the successful generic reads the MLX trainer produces while validating
+                # the output. They are admissible observations, but cannot cover either encoder.
+                generated = ''.join(event(item('/MOCK-ONLY/' + name), scope=case['fqn'],
+                                          reader='mlx-gen::Weights::from_file')
+                                    for name in ('clip.safetensors', 'altered-audio.safetensors'))
+                receipt = inputs.assess_inputs(case, generated + ''.join(authentic))
+                self.assertTrue(receipt['required_input_content_attested'])
+                self.assertEqual({slot['required_grade'] for slot in receipt['required_input_slots']},
+                                 {'validated-content'})
+                for missing in (generated, generated + authentic[0], generated + authentic[1]):
+                    with self.assertRaises(ValueError):
+                        inputs.assess_inputs(case, missing)
+                audio = next(req for req in requirements if req['slot'] == 'ltx25-clip-audio-encoder')
+                wrong = event(item('/MOCK-ONLY/wrong-audio.safetensors', 'validated-content', 'e' * 64),
+                              scope=case['fqn'], reader=audio['readers'][0], role=audio['role'])
+                with self.assertRaises(ValueError):
+                    inputs.assess_inputs(case, authentic[0] + wrong)
+
     def test_flux3_bounded_requires_base_tensors_text_config_and_tokenizer(self):
         registry = json.loads((ROOT / 'scripts/ci/model-inference-proofs.json').read_text(encoding='utf-8'))
         case = next(row for row in registry if row['fqn'] == 'real_weights::flux3_bounded_acceleration_acceptance')
