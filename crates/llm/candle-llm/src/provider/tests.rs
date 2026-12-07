@@ -269,44 +269,54 @@ fn a_loaded_decoder_advertises_tree_verification_and_a_tree_is_priced() {
 
 #[test]
 fn partial_load_failure_fences_after_drop_and_preserves_primary_error() {
-    use std::{cell::RefCell, rc::Rc};
-    struct Partial(Rc<RefCell<Vec<&'static str>>>);
-    impl Drop for Partial {
+    use core_llm::error::with_load_failure_fence;
+    use std::cell::RefCell;
+
+    struct Partial<'a>(&'a RefCell<Vec<&'static str>>);
+    impl Drop for Partial<'_> {
         fn drop(&mut self) {
             self.0.borrow_mut().push("partial-drop");
         }
     }
+
     for cancelled in [false, true] {
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let result: core_llm::Result<()> = {
-            let trace = events.clone();
-            let _fence = super::LoadFailureFence::new(move || {
-                trace.borrow_mut().push("owned-fence");
-                Err(core_llm::Error::Unsupported(
-                    "injected cleanup failure".into(),
-                ))
-            });
-            let _partial = Partial(events.clone());
-            if cancelled {
-                Err(core_llm::Error::Canceled)
-            } else {
-                Err(core_llm::Error::Load("primary load error".into()))
-            }
-        };
+        let events = RefCell::new(Vec::new());
+        let result = with_load_failure_fence(
+            || {
+                events.borrow_mut().push("owned-fence");
+                Err(CoreError::Unsupported("injected cleanup failure".into()))
+            },
+            || {
+                // A real CPU tensor, with no model forward, is scoped inside the load.
+                let _partial = Partial(&events);
+                let _tensor =
+                    Tensor::zeros(1, candle_core::DType::F32, &candle_core::Device::Cpu).unwrap();
+                if cancelled {
+                    Err::<(), _>(CoreError::Canceled)
+                } else {
+                    Err(CoreError::Load("primary load error".into()))
+                }
+            },
+        );
+        let error = result.unwrap_err();
+        let failure = error.load_retirement_failure().unwrap();
         if cancelled {
-            assert!(matches!(result, Err(core_llm::Error::Canceled)));
+            assert!(matches!(&failure.load, CoreError::Canceled));
         } else {
             assert!(
-                matches!(result,Err(core_llm::Error::Load(message)) if message=="primary load error")
+                matches!(&failure.load, CoreError::Load(message) if message == "primary load error")
             );
         }
+        assert!(
+            matches!(&failure.synchronization, CoreError::Unsupported(message) if message == "injected cleanup failure")
+        );
         assert_eq!(*events.borrow(), vec!["partial-drop", "owned-fence"]);
     }
-    let mut fence = super::LoadFailureFence::new(|| -> core_llm::Result<()> {
-        panic!("successful load must not add a synchronization")
-    });
-    fence.disarm();
-    drop(fence);
+    with_load_failure_fence(
+        || panic!("successful load must not add a synchronization"),
+        || Ok(()),
+    )
+    .unwrap();
 }
 
 /// A device's row of the decode-defaults table, read directly (not through the provider's own
