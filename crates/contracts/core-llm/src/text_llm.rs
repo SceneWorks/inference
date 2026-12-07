@@ -5,6 +5,7 @@ use crate::error::{Error, Result};
 use crate::execution_identity::ExecutionIdentity;
 use crate::output::{FinishReason, StreamEvent, TextLlmOutput};
 use crate::request::TextLlmRequest;
+use crate::tool::ToolCallCompletion;
 
 /// Bounded execution-ordering state for a provider with a load stream and one
 /// current execution stream. This owns at most TWO handles, not model tensors.
@@ -24,6 +25,14 @@ pub struct OwnedExecutionFence<S: PartialEq> {
 pub struct CompletedTextLlm {
     pub output: TextLlmOutput,
     pub execution: ExecutionIdentity,
+}
+
+/// The output and tool-call completion status from one strict generation attempt.
+#[derive(Clone, Debug)]
+pub struct StrictTextLlmOutput {
+    pub output: TextLlmOutput,
+    /// An incomplete reply retains its text, finish reason and usage, with no tool calls.
+    pub tool_completion: ToolCallCompletion,
 }
 
 impl CompletedTextLlm {
@@ -160,6 +169,22 @@ pub trait TextLlm {
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> Result<TextLlmOutput>;
 
+    /// Generate a reply whose tool calls require observed structural closure. If any tool-call
+    /// block is incomplete or malformed, the output has no tool calls and its `tool_completion` is
+    /// [`ToolCallCompletion::Incomplete`]. Token and terminal events, finish reason, and usage
+    /// describe that same attempt. Callers still decide which finish reasons permit execution.
+    /// Providers without strict support refuse the operation before generating.
+    fn generate_with_strict_tool_completion(
+        &self,
+        _req: &TextLlmRequest,
+        _on_event: &mut dyn FnMut(StreamEvent),
+    ) -> Result<StrictTextLlmOutput> {
+        Err(Error::Unsupported(format!(
+            "text provider '{}' does not support strict tool-call completion",
+            self.descriptor().id
+        )))
+    }
+
     /// Return the output and attempt-local resolved execution facts together. Existing providers
     /// inherit an explicit unavailable result until they override this method at their actual
     /// sampler/decode seam. A provider must not publish a resolved identity for partial output.
@@ -237,6 +262,23 @@ mod release_tests {
         ) -> Result<TextLlmOutput> {
             Err(crate::Error::Unsupported("not an inference fixture".into()))
         }
+    }
+
+    #[test]
+    fn strict_tool_completion_refuses_legacy_provider_trait_objects() {
+        let provider = Unfenced(TextLlmDescriptor {
+            id: "legacy-fixture".into(),
+            family: "fixture".into(),
+            backend: "fixture".into(),
+            capabilities: Default::default(),
+        });
+        let engine: &dyn TextLlm = &provider;
+        assert!(matches!(
+            engine.generate_with_strict_tool_completion(&TextLlmRequest::default(), &mut |_| {
+                panic!("unsupported generation emitted an event")
+            }),
+            Err(Error::Unsupported(message)) if message.contains("strict tool-call completion")
+        ));
     }
 
     #[test]

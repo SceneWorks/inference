@@ -118,6 +118,11 @@ impl PromptSegment {
 
 /// Renders a conversation into a prompt the tokenizer then encodes.
 pub trait ChatTemplate {
+    /// Whether the template specifies a supported pair of structural reply markers for tool calls.
+    fn supports_strict_tool_completion(&self) -> bool {
+        false
+    }
+
     /// Render `messages`. When `add_generation_prompt` is set, append the opening of an assistant
     /// turn so the model continues as the assistant.
     fn render(&self, messages: &[Message], add_generation_prompt: bool) -> Result<String>;
@@ -272,6 +277,13 @@ impl JinjaChatTemplate {
 }
 
 impl ChatTemplate for JinjaChatTemplate {
+    fn supports_strict_tool_completion(&self) -> bool {
+        let source = self.source();
+        let tagged = source.contains("<tool_call>") && source.contains("</tool_call>");
+        let bare_json = source.contains("respond with JSON for a function call");
+        tagged && !bare_json
+    }
+
     fn render(&self, messages: &[Message], add_generation_prompt: bool) -> Result<String> {
         self.render_with(
             messages,
@@ -560,6 +572,27 @@ fn format_date(fmt: &str, y: i64, m: u32, d: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_tool_completion_admits_known_qwen_template_markers() {
+        let qwen38 = JinjaChatTemplate::new(include_str!(
+            "../../../../docs/reference/qwen38/chat_template.jinja"
+        ));
+        let qwen4 = crate::qwen4::Qwen4ChatTemplate::new(2);
+        for template in [&qwen38 as &dyn ChatTemplate, &qwen4] {
+            assert!(template.supports_strict_tool_completion());
+        }
+
+        for source in [
+            "{{ message.tool_calls }}",
+            "<tool_call>",
+            "respond with JSON for a function call",
+            "<tool_call></tool_call> or respond with JSON for a function call",
+        ] {
+            assert!(!JinjaChatTemplate::new(source).supports_strict_tool_completion());
+        }
+        assert!(!Llama3Template.supports_strict_tool_completion());
+    }
     use crate::message::{Message, Role};
 
     #[test]

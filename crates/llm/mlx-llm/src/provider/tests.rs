@@ -1,6 +1,159 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+fn strict_tool_completion_mlx_entrypoint_respects_control_tokens() {
+    use core_llm::ToolCallCompletion;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{
+            "added_tokens":[
+                {"id":1,"content":"<tool_call>","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},
+                {"id":3,"content":"</tool_call>","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},
+                {"id":4,"content":"<think>","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false},
+                {"id":5,"content":"</think>","special":true,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false}
+            ],
+            "model":{"type":"WordLevel","unk_token":"hello","vocab":{
+                "hello":0,"<tool_call>":1,"<function=lookup><parameter=value>a</tool_call>b</parameter></function>":2,
+                "</tool_call>":3,"<think>":4,"</think>":5
+            }}
+        }"#,
+    )
+    .unwrap();
+    let tokenizer = core_llm::qwen4::load_tokenizer(dir.path()).unwrap();
+
+    mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+        let mut provider = causal_provider();
+        provider.tokenizer = tokenizer;
+        provider.template = Box::new(ScriptedToolTemplate(Box::new(
+            core_llm::qwen4::Qwen4ChatTemplate::new(2),
+        )));
+        provider.descriptor.capabilities.supports_tools = true;
+        provider.tool_call_format = Some(ToolCallFormat::Tagged);
+
+        let mut request =
+            core_llm::TextLlmRequest::new(vec![core_llm::Message::user("Look it up")], 8);
+        request.tools.push(core_llm::ToolSpec::new(
+            "lookup",
+            "Look up a value",
+            serde_json::json!({"type": "object"}),
+        ));
+        let engine: &dyn core_llm::TextLlm = &provider;
+        for (ids, expected, call_count) in [
+            (&[0, 1, 2, 3][..], Some(ToolCallCompletion::Complete), 1),
+            (&[0, 1, 2][..], Some(ToolCallCompletion::Incomplete), 0),
+            (&[0, 1, 2][..], None, 1),
+        ] {
+            SCRIPTED_TOOL_REPLY.set(Some(ids));
+            let mut terminal = None;
+            let mut events = |event| {
+                if let core_llm::StreamEvent::Done {
+                    finish_reason,
+                    usage,
+                } = event
+                {
+                    terminal = Some((finish_reason, usage));
+                }
+            };
+            let output = if let Some(expected) = expected {
+                let completed = engine
+                    .generate_with_strict_tool_completion(&request, &mut events)
+                    .unwrap();
+                assert_eq!(completed.tool_completion, expected);
+                completed.output
+            } else {
+                engine.generate(&request, &mut events).unwrap()
+            };
+            assert_eq!(output.text.trim(), "hello");
+            assert_eq!(output.finish_reason, Some(core_llm::FinishReason::Stop));
+            assert_eq!(output.usage.generated_tokens as usize, ids.len());
+            assert_eq!(terminal, Some((core_llm::FinishReason::Stop, output.usage)));
+            assert_eq!(output.tool_calls.len(), call_count);
+            if let Some(call) = output.tool_calls.first() {
+                assert_eq!(call.arguments["value"], "a</tool_call>b");
+            }
+        }
+
+        provider.template = Box::new(ScriptedToolTemplate(Box::new(
+            core_llm::JinjaChatTemplate::new("{{ message.tool_calls }}"),
+        )));
+        SCRIPTED_TOOL_REPLY.set(Some(&[0, 1, 2]));
+        let engine: &dyn core_llm::TextLlm = &provider;
+        let result = engine.generate_with_strict_tool_completion(&request, &mut |_| {
+            panic!("unsupported format emitted a stream event");
+        });
+        assert!(matches!(result, Err(core_llm::Error::Unsupported(_))));
+        assert_eq!(take_scripted_tool_reply(), Some(&[0, 1, 2][..]));
+    });
+}
+
+thread_local! {
+    static SCRIPTED_TOOL_REPLY: std::cell::Cell<Option<&'static [u32]>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn take_scripted_tool_reply() -> Option<&'static [u32]> {
+    SCRIPTED_TOOL_REPLY.with(std::cell::Cell::take)
+}
+
+/// Keep this fixture from reaching a learned decode if the scripted seam is bypassed.
+struct ScriptedToolTemplate(Box<dyn core_llm::ChatTemplate>);
+
+impl core_llm::ChatTemplate for ScriptedToolTemplate {
+    fn supports_strict_tool_completion(&self) -> bool {
+        self.0.supports_strict_tool_completion()
+    }
+
+    fn render(&self, _: &[core_llm::Message], _: bool) -> core_llm::Result<String> {
+        panic!("scripted tool completion reached prompt rendering")
+    }
+}
+
+pub(super) fn finish_scripted_tool_reply(
+    provider: &super::LlamaProvider,
+    tool_seg: Option<core_llm::ToolCallSegmenter>,
+    ids: &[u32],
+    on_event: &mut dyn FnMut(core_llm::StreamEvent),
+) -> core_llm::StrictTextLlmOutput {
+    let halt = std::cell::Cell::new(false);
+    let mut pipeline = TextPipeline::new(
+        &provider.tokenizer,
+        provider
+            .descriptor
+            .capabilities
+            .supports_thinking
+            .then(core_llm::ThinkingSegmenter::default),
+        tool_seg,
+        core_llm::StopMatcher::new(Vec::new()),
+    );
+    for &id in ids {
+        pipeline.push(id, &halt, on_event);
+    }
+    let (text, thinking, tools) = pipeline.finish(&halt, false, on_event);
+    let mut tools = tools.expect("scripted provider should have selected a tool parser");
+    let usage = core_llm::Usage {
+        prompt_tokens: 1,
+        generated_tokens: ids.len() as u32,
+    };
+    let finish_reason = core_llm::FinishReason::Stop;
+    on_event(core_llm::StreamEvent::Done {
+        finish_reason,
+        usage,
+    });
+    core_llm::StrictTextLlmOutput {
+        output: core_llm::TextLlmOutput {
+            text,
+            thinking: (!thinking.is_empty()).then_some(thinking),
+            tool_calls: tools.take_calls(),
+            finish_reason: Some(finish_reason),
+            usage,
+            ..Default::default()
+        },
+        tool_completion: tools.completion(),
+    }
+}
+
 /// The MLX row of the decode-defaults table, read directly (not through the provider's own
 /// reader) so a provider that stops following the table is caught.
 const MLX_ROW: &core_llm::DecodeDefaults = core_llm::DecodeBackend::Mlx.defaults();

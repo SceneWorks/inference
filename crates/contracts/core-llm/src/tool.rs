@@ -219,6 +219,21 @@ pub struct ToolCallSegmenter {
     body: String,
     /// Parsed calls, in order.
     calls: Vec<ToolCall>,
+    require_close: bool,
+    dedicated_markers: bool,
+    /// First body byte after the last ordinary token. A structural delimiter cannot start earlier.
+    non_structural_end: usize,
+    completion: ToolCallCompletion,
+}
+
+/// Whether a strict reply's tool-call blocks all contained complete calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolCallCompletion {
+    /// Every observed tool block closed successfully, including when there were no blocks.
+    #[default]
+    Complete,
+    /// At least one tool block was unfinished or malformed. No calls from this reply may be executed.
+    Incomplete,
 }
 
 impl ToolCallSegmenter {
@@ -238,6 +253,10 @@ impl ToolCallSegmenter {
             pending: String::new(),
             body: String::new(),
             calls: Vec::new(),
+            require_close: false,
+            dedicated_markers: false,
+            non_structural_end: 0,
+            completion: ToolCallCompletion::Complete,
         }
     }
 
@@ -251,6 +270,21 @@ impl ToolCallSegmenter {
         }
     }
 
+    /// Require every tool call to end with its structural close marker. Supply
+    /// [`Tokenizer::has_dedicated_markers`](crate::Tokenizer::has_dedicated_markers) for the
+    /// token source. Dedicated closing markers end the current block even when it is malformed.
+    /// Configure before pushing text. After [`Self::flush`], check [`Self::completion`].
+    pub fn require_close(mut self, dedicated_markers: bool) -> Self {
+        self.require_close = true;
+        self.dedicated_markers = dedicated_markers;
+        self
+    }
+
+    /// The completion status after [`Self::flush`] in strict mode.
+    pub fn completion(&self) -> ToolCallCompletion {
+        self.completion
+    }
+
     /// Whether the segmenter is currently inside a `<tool_call>` block.
     pub fn in_call(&self) -> bool {
         self.in_call
@@ -261,7 +295,11 @@ impl ToolCallSegmenter {
     /// produce several content runs) or only extend a partial marker / a block body (none). Empty
     /// runs are never returned.
     pub fn push(&mut self, delta: &str) -> Vec<String> {
-        self.scan(delta, 0)
+        if self.require_close {
+            self.push_token(delta, true)
+        } else {
+            self.scan(delta, 0)
+        }
     }
 
     /// Feed the text that `token` decoded to, for a tokenizer that has dedicated marker tokens.
@@ -274,6 +312,9 @@ impl ToolCallSegmenter {
             // `</tool_call>` can span several deltas: search from far enough back to see a marker
             // the delta completes. The `<tool_call>` search already covers all held-back text.
             let mut searched = self.body.len().saturating_sub(CLOSE.len() - 1);
+            if self.require_close {
+                searched = searched.max(self.non_structural_end);
+            }
             while !self.body.is_char_boundary(searched) {
                 searched -= 1;
             }
@@ -281,6 +322,9 @@ impl ToolCallSegmenter {
         }
         if self.in_call {
             self.body.push_str(delta);
+            if self.require_close {
+                self.non_structural_end = self.body.len();
+            }
             return Vec::new();
         }
         self.pending.push_str(delta);
@@ -306,11 +350,22 @@ impl ToolCallSegmenter {
                     break; // still accumulating this block's body
                 };
                 let pos = searched + pos;
+                let call = self.parse_block(&self.body[..pos]);
+                if self.require_close && call.is_none() {
+                    if !self.dedicated_markers {
+                        // The same spelling may be part of a legacy tokenizer's argument text.
+                        searched = pos + CLOSE.len();
+                        continue;
+                    }
+                    self.calls.clear();
+                    self.completion = ToolCallCompletion::Incomplete;
+                }
                 searched = 0;
-                let block = self.body[..pos].to_string();
                 let rest = self.body[pos + CLOSE.len()..].to_string();
                 self.body.clear();
-                if let Some(call) = self.parse_block(&block) {
+                self.non_structural_end = 0;
+                if let Some(call) = call.filter(|_| self.completion == ToolCallCompletion::Complete)
+                {
                     self.calls.push(call);
                 }
                 // Text after the close belongs to content; re-scan it for a following block.
@@ -344,18 +399,23 @@ impl ToolCallSegmenter {
 
     /// Release any held-back tail when generation finishes. A held partial-`<tool_call>` prefix that
     /// never completed is content; an unterminated block (the model stopped mid-call) is parsed
-    /// best-effort, and if that fails its raw text is surfaced as content so nothing is silently lost.
+    /// best-effort, and if that fails its raw text is surfaced as content so nothing is silently
+    /// lost. In strict mode, an unterminated block invalidates the reply's calls and is discarded.
     /// Call once, at end of generation. Returns the content runs (possibly empty).
     pub fn flush(&mut self) -> Vec<String> {
         let mut out = Vec::new();
         if self.in_call {
             let body = std::mem::take(&mut self.body);
-            if let Some(call) = self.parse_block(&body) {
+            if self.require_close {
+                self.calls.clear();
+                self.completion = ToolCallCompletion::Incomplete;
+            } else if let Some(call) = self.parse_block(&body) {
                 self.calls.push(call);
             } else if !body.is_empty() {
                 out.push(format!("{OPEN}{body}"));
             }
             self.in_call = false;
+            self.non_structural_end = 0;
         }
         if !self.pending.is_empty() {
             out.push(std::mem::take(&mut self.pending));
@@ -381,9 +441,9 @@ impl ToolCallSegmenter {
             return None;
         }
         let call = if trimmed.starts_with('{') {
-            parse_json_call(trimmed)?
+            parse_json_call(trimmed, self.require_close)?
         } else {
-            parse_xml_call(trimmed)?
+            parse_xml_call(trimmed, self.require_close)?
         };
         Some(self.coerce(call))
     }
@@ -418,10 +478,13 @@ impl ToolCallSegmenter {
 /// Parse the Qwen XML call body: `<function=NAME>` then zero or more
 /// `<parameter=KEY>VALUE</parameter>`, then `</function>`. Returns `None` if there is no
 /// `<function=…>` opening with a non-empty name.
-fn parse_xml_call(body: &str) -> Option<ToolCall> {
+fn parse_xml_call(body: &str, require_close: bool) -> Option<ToolCall> {
     const FN: &str = "<function=";
     const PARAM: &str = "<parameter=";
     let fstart = body.find(FN)? + FN.len();
+    if require_close && fstart != FN.len() {
+        return None;
+    }
     let nend = body[fstart..].find('>')? + fstart;
     let name = body[fstart..nend].trim().to_string();
     if name.is_empty() {
@@ -430,12 +493,18 @@ fn parse_xml_call(body: &str) -> Option<ToolCall> {
     let mut arguments = Map::new();
     let mut rest = &body[nend + 1..];
     while let Some(ps) = rest.find(PARAM) {
+        if require_close && !rest[..ps].trim().is_empty() {
+            return None;
+        }
         let kstart = ps + PARAM.len();
         let kend = rest[kstart..].find('>')? + kstart;
         let key = rest[kstart..kend].trim().to_string();
         let (value, after) = parse_xml_value(&rest[kend + 1..])?;
         arguments.insert(key, Value::String(value.to_string()));
         rest = after;
+    }
+    if require_close && rest.trim() != "</function>" {
+        return None;
     }
     Some(ToolCall { name, arguments })
 }
@@ -468,16 +537,19 @@ fn parse_xml_value(text: &str) -> Option<(&str, &str)> {
 /// JSON-encoded string, or absent). Llama 3.2's shipped template names the same object
 /// `parameters`; accept that exact alias as well. Returns `None` if it isn't a JSON object with a
 /// string `name`.
-fn parse_json_call(body: &str) -> Option<ToolCall> {
+fn parse_json_call(body: &str, require_close: bool) -> Option<ToolCall> {
     let v: Value = serde_json::from_str(body).ok()?;
     let name = v.get("name")?.as_str()?.to_string();
     let arguments = match v.get("arguments").or_else(|| v.get("parameters")) {
-        Some(Value::Object(m)) => m.clone(),
-        Some(Value::String(s)) => serde_json::from_str::<Value>(s)
-            .ok()
-            .and_then(|x| x.as_object().cloned())
-            .unwrap_or_default(),
-        _ => Map::new(),
+        Some(Value::Object(m)) => Some(m.clone()),
+        Some(Value::String(s)) => serde_json::from_str::<Map<String, Value>>(s).ok(),
+        Some(_) => None,
+        None => Some(Map::new()),
+    };
+    let arguments = if require_close {
+        arguments?
+    } else {
+        arguments.unwrap_or_default()
     };
     Some(ToolCall { name, arguments })
 }
@@ -757,6 +829,147 @@ mod tests {
         assert_eq!(content, "");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].arguments.get("location"), Some(&json!("Paris")));
+    }
+
+    #[test]
+    fn strict_tool_completion_discards_the_reply_calls_if_a_later_block_is_unfinished() {
+        let body = "<function=get_weather><parameter=location>Paris</parameter></function>";
+        let tools = [weather_tool()];
+        for seg in [
+            ToolCallSegmenter::new(&tools),
+            ToolCallSegmenter::qwen4(&tools),
+        ] {
+            for (last_piece, expected, count) in [
+                ("call>", ToolCallCompletion::Complete, 2),
+                ("", ToolCallCompletion::Incomplete, 0),
+            ] {
+                let mut seg = seg.clone().require_close(false);
+                let mut text = seg.push_token("answer <tool_call>", true);
+                for (piece, structural) in [
+                    (body, false),
+                    ("</tool_call><tool_call>", true),
+                    (body, false),
+                    ("</tool_", true),
+                    (last_piece, true),
+                ] {
+                    text.extend(seg.push_token(piece, structural));
+                }
+                text.extend(seg.flush());
+                assert_eq!(text.concat(), "answer ");
+                assert_eq!(seg.completion(), expected);
+                assert_eq!(seg.take_calls().len(), count);
+            }
+        }
+    }
+
+    #[test]
+    fn strict_tool_completion_preserves_marker_text_in_legacy_xml_and_json_arguments() {
+        for body in [
+            "<function=get_weather><parameter=location>a</tool_call>b</parameter></function>",
+            r#"{"name":"get_weather","arguments":{"location":"a</tool_call>b"}}"#,
+        ] {
+            let mut seg = ToolCallSegmenter::new(&[weather_tool()]).require_close(false);
+            let reply = format!("<tool_call>{body}</tool_call>");
+            for ch in reply.chars() {
+                assert!(seg.push_token(ch.encode_utf8(&mut [0; 4]), true).is_empty());
+            }
+            assert!(seg.flush().is_empty());
+            assert_eq!(seg.completion(), ToolCallCompletion::Complete);
+            let calls = seg.take_calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].arguments["location"], "a</tool_call>b");
+        }
+    }
+
+    #[test]
+    fn malformed_dedicated_block_invalidates_all_calls_at_its_close() {
+        let tools = [weather_tool()];
+        let body = "<function=get_weather><parameter=location>Paris</parameter></function>";
+        for parser in [
+            ToolCallSegmenter::new(&tools),
+            ToolCallSegmenter::qwen4(&tools),
+        ] {
+            let mut parser = parser.require_close(true);
+            for (body, expected_count) in [(body, 1), ("unfinished function", 0), (body, 0)] {
+                assert!(parser.push_token(OPEN, true).is_empty());
+                assert!(parser.push_token(body, false).is_empty());
+                assert!(parser.push_token(CLOSE, true).is_empty());
+                assert!(!parser.in_call());
+                assert_eq!(parser.calls().len(), expected_count);
+            }
+            assert_eq!(parser.completion(), ToolCallCompletion::Incomplete);
+            assert_eq!(
+                parser.push_token("ordinary answer", false),
+                ["ordinary answer"]
+            );
+            assert!(parser.flush().is_empty());
+            assert!(parser.take_calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn strict_tool_completion_requires_marker_token_provenance() {
+        let mut seg = ToolCallSegmenter::qwen4(&[weather_tool()]).require_close(true);
+        seg.push_token("<tool_call>", true);
+        seg.push_token(
+            "<function=get_weather><parameter=location>a</tool_call>b</parameter></function>",
+            false,
+        );
+        seg.push_token("</tool_call", false);
+        seg.push_token(">", true);
+        assert!(seg.flush().is_empty());
+        assert_eq!(seg.completion(), ToolCallCompletion::Incomplete);
+        assert!(seg.take_calls().is_empty());
+
+        let mut seg = ToolCallSegmenter::qwen4(&[weather_tool()]).require_close(true);
+        seg.push_token("<tool_call>", true);
+        seg.push_token(
+            "<function=get_weather><parameter=location>a</tool_call>b</parameter></function>",
+            false,
+        );
+        seg.push_token("</tool_call>", true);
+        assert!(seg.flush().is_empty());
+        assert_eq!(seg.completion(), ToolCallCompletion::Complete);
+        let calls = seg.take_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments["location"], "a</tool_call>b");
+    }
+
+    #[test]
+    fn strict_tool_completion_requires_explicit_json_arguments_to_be_an_object() {
+        for (arguments, expected) in [
+            ("", Some(json!({}))),
+            (
+                r#","arguments":{"value":true}"#,
+                Some(json!({"value": true})),
+            ),
+            (
+                r#","arguments":"{\"value\":true}""#,
+                Some(json!({"value": true})),
+            ),
+            (r#","arguments":"unfinished""#, None),
+            (r#","arguments":"null""#, None),
+            (r#","arguments":null"#, None),
+            (r#","arguments":[1]"#, None),
+            (r#","parameters":false"#, None),
+        ] {
+            let reply = format!(r#"<tool_call>{{"name":"lookup"{arguments}}}</tool_call>"#);
+            let mut seg = ToolCallSegmenter::new(&[]).require_close(false);
+            assert!(seg.push(&reply).is_empty());
+            assert!(seg.flush().is_empty());
+            if let Some(expected) = expected {
+                assert_eq!(seg.completion(), ToolCallCompletion::Complete);
+                let calls = seg.take_calls();
+                assert_eq!(calls.len(), 1);
+                assert_eq!(Value::Object(calls[0].arguments.clone()), expected);
+            } else {
+                assert_eq!(seg.completion(), ToolCallCompletion::Incomplete);
+                assert!(seg.take_calls().is_empty());
+                let (_, legacy_calls) = run(&[], &[&reply]);
+                assert_eq!(legacy_calls.len(), 1);
+                assert!(legacy_calls[0].arguments.is_empty());
+            }
+        }
     }
 
     #[test]

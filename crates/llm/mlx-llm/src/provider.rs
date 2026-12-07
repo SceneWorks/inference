@@ -25,10 +25,10 @@ use core_llm::{
     PrefixCheckpointCapabilities, PrefixCheckpointMode, PrefixCheckpointPolicy, PrefixKind,
     PrefixPlannedContext, PrefixReuse, ProposerCapabilities, ProposerKind, Quantize,
     ReasoningEffort, RenderOptions, Result as CoreResult, Sampling, SpeculativePlan,
-    SpeculativeProposer, StopMatcher, StreamEvent as CoreEvent, TextLlm, TextLlmCapabilities,
-    TextLlmDescriptor, TextLlmOutput, TextLlmRequest, ThinkingSegmenter, Tokenizer, ToolCall,
-    ToolCallSegmenter, Usage, VideoRef, MAX_CHECKPOINTS_PER_REQUEST, PREFIX_DOCUMENT_UNALIGNED,
-    PREFIX_MULTIMODAL_BYPASS, PREFIX_PROPOSER_INCOMPATIBLE,
+    SpeculativeProposer, StopMatcher, StreamEvent as CoreEvent, StrictTextLlmOutput, TextLlm,
+    TextLlmCapabilities, TextLlmDescriptor, TextLlmOutput, TextLlmRequest, ThinkingSegmenter,
+    Tokenizer, ToolCall, ToolCallSegmenter, Usage, VideoRef, MAX_CHECKPOINTS_PER_REQUEST,
+    PREFIX_DOCUMENT_UNALIGNED, PREFIX_MULTIMODAL_BYPASS, PREFIX_PROPOSER_INCOMPATIBLE,
 };
 
 use core_llm::merged_frame_timestamps;
@@ -1244,29 +1244,6 @@ pub struct LlamaProvider {
     adapter_identity: Option<core_llm::adapter::AdapterIdentity>,
 }
 
-// A failing load unwinds partial arrays before this earlier-declared guard.
-// Fence both retained streams on that failure, without replacing its primary error.
-struct LoadFailureFence<F: FnOnce() -> CoreResult<()>> {
-    fence: Option<F>,
-}
-impl<F: FnOnce() -> CoreResult<()>> LoadFailureFence<F> {
-    fn new(fence: F) -> Self {
-        Self { fence: Some(fence) }
-    }
-    fn disarm(&mut self) {
-        self.fence = None;
-    }
-}
-impl<F: FnOnce() -> CoreResult<()>> Drop for LoadFailureFence<F> {
-    fn drop(&mut self) {
-        if let Some(fence) = self.fence.take() {
-            if let Err(error) = fence() {
-                eprintln!("mlx-llama partial-load synchronization failed; original load error preserved, no reclamation claimed: {error}");
-            }
-        }
-    }
-}
-
 /// A draft model resident beside its target (sc-24436).
 struct ResidentDraft {
     /// The draft decoder.
@@ -2163,37 +2140,40 @@ impl LlamaProvider {
         );
 
         let load_streams = Self::new_execution_fence();
-        let mut failed_load_fence = LoadFailureFence::new(move || {
-            load_streams
-                .synchronize(crate::primitives::synchronize_stream)
-                .map_err(to_core)
-        });
-        let mut provider = Self::load_admitted(
-            spec,
-            quant,
-            materialize_campaign_weights,
-            validated_adapter.as_ref(),
-            native_head,
-        )?
-        .with_prefix_budget(prefix_budget);
-        provider.load_report.requested = spec.quantize;
-        // The load's own fallbacks (a refused companion head) join what the decoder's load named
-        // (a configured native MTP head the snapshot does not carry).
-        provider.load_report.fallbacks.splice(0..0, fallbacks);
-        provider.attach_mtp_head(mtp_head.map(|(head, _)| head));
-        provider.load_report.record_prefix_budget(
-            core_llm::DecodeBackend::Mlx,
-            spec.prefix_cache_bytes,
-            prefix_budget,
-        );
-        match draft {
-            DraftPlan::None => {}
-            DraftPlan::Refused(report) => provider.load_report.record_draft(report),
-            DraftPlan::Load(draft_spec) => provider.attach_draft(&draft_spec),
-        }
-        spec.verify_source_pins()?;
-        failed_load_fence.disarm();
-        Ok(provider)
+        core_llm::error::with_load_failure_fence(
+            || {
+                load_streams
+                    .synchronize(crate::primitives::synchronize_stream)
+                    .map_err(to_core)
+            },
+            || {
+                let mut provider = Self::load_admitted(
+                    spec,
+                    quant,
+                    materialize_campaign_weights,
+                    validated_adapter.as_ref(),
+                    native_head,
+                )?
+                .with_prefix_budget(prefix_budget);
+                provider.load_report.requested = spec.quantize;
+                // The load's own fallbacks (a refused companion head) join what the decoder's load named
+                // (a configured native MTP head the snapshot does not carry).
+                provider.load_report.fallbacks.splice(0..0, fallbacks);
+                provider.attach_mtp_head(mtp_head.map(|(head, _)| head));
+                provider.load_report.record_prefix_budget(
+                    core_llm::DecodeBackend::Mlx,
+                    spec.prefix_cache_bytes,
+                    prefix_budget,
+                );
+                match draft {
+                    DraftPlan::None => {}
+                    DraftPlan::Refused(report) => provider.load_report.record_draft(report),
+                    DraftPlan::Load(draft_spec) => provider.attach_draft(&draft_spec),
+                }
+                spec.verify_source_pins()?;
+                Ok(provider)
+            },
+        )
     }
 
     /// Load the draft `spec` names beside this target and keep it only if it can propose for it
@@ -3916,6 +3896,24 @@ impl TextLlm for LlamaProvider {
         self.generate_inner(req, on_event, None, None, None)
     }
 
+    fn generate_with_strict_tool_completion(
+        &self,
+        req: &TextLlmRequest,
+        on_event: &mut dyn FnMut(CoreEvent),
+    ) -> CoreResult<StrictTextLlmOutput> {
+        self.generate_single(
+            req,
+            on_event,
+            None,
+            None,
+            None,
+            AutoResolveFlags {
+                strict_tool_completion: true,
+                ..AutoResolveFlags::default()
+            },
+        )
+    }
+
     /// Continuous batching of eligible requests across both [`CausalLm`] and hybrid [`Qwen35Model`]
     /// decoders:
     /// - On [`CausalLm`], plain non-speculative text generations run through
@@ -5404,14 +5402,27 @@ impl LlamaProvider {
         packed: Option<&crate::decode::observe::CompressedKvArm>,
         prefix_cache: Option<&mut crate::decode::PrefixCache>,
     ) -> CoreResult<TextLlmOutput> {
-        let output = self.generate_resolving(
+        self.generate_single(
             req,
             on_event,
             observer,
             packed,
             prefix_cache,
             AutoResolveFlags::default(),
-        );
+        )
+        .map(|completed| completed.output)
+    }
+
+    fn generate_single(
+        &self,
+        req: &TextLlmRequest,
+        on_event: &mut dyn FnMut(CoreEvent),
+        observer: Option<&mut dyn crate::decode::observe::Observer>,
+        packed: Option<&crate::decode::observe::CompressedKvArm>,
+        prefix_cache: Option<&mut crate::decode::PrefixCache>,
+        flags: AutoResolveFlags,
+    ) -> CoreResult<StrictTextLlmOutput> {
+        let output = self.generate_resolving(req, on_event, observer, packed, prefix_cache, flags);
         self.release_qwen4_request();
         output
     }
@@ -5536,11 +5547,32 @@ impl LlamaProvider {
         packed: Option<&crate::decode::observe::CompressedKvArm>,
         prefix_cache: Option<&mut crate::decode::PrefixCache>,
         flags: AutoResolveFlags,
-    ) -> CoreResult<TextLlmOutput> {
+    ) -> CoreResult<StrictTextLlmOutput> {
         let _progress = req.install_progress();
         self.validate(req)?;
         if req.cancel.is_cancelled() {
             return Err(CoreError::Canceled); // typed pre-inference cancel
+        }
+        let tool_seg = self.tool_segmenter(req);
+        let tool_seg = if !flags.strict_tool_completion {
+            tool_seg
+        } else if req.tools.is_empty() {
+            None
+        } else {
+            let segmenter = tool_seg
+                .filter(|_| self.template.supports_strict_tool_completion())
+                .ok_or_else(|| {
+                    CoreError::Unsupported(
+                        "strict tool-call completion requires a tagged tool format".into(),
+                    )
+                })?;
+            Some(segmenter.require_close(self.tokenizer.has_dedicated_markers()))
+        };
+        #[cfg(test)]
+        if let Some(ids) = tests::take_scripted_tool_reply() {
+            return Ok(tests::finish_scripted_tool_reply(
+                self, tool_seg, ids, on_event,
+            ));
         }
         let _cancel = crate::decode::cancel::watch_prefill(&req.cancel);
         // The fused-primitive routes the whole request builds — the vision tower and a prefill
@@ -6373,7 +6405,6 @@ impl LlamaProvider {
         // text) and parses them into structured calls (sc-7636). `None` otherwise, so a no-tools
         // request flows straight through `tool_pieces` unchanged.
         let tools_active = self.tool_call_format.is_some() && !req.tools.is_empty();
-        let tool_seg = self.tool_segmenter(req);
 
         // Whether the stream has delivered a token yet. The segmenter, the tool segmenter and the
         // stop matcher can hold the first engine tokens back (a thinking model's opening marker
@@ -7272,6 +7303,10 @@ impl LlamaProvider {
             tokenizer.decode(&gen_u32, true)?
         };
         let thinking = (!thinking_buf.is_empty()).then_some(thinking_buf);
+        let tool_completion = tool_seg
+            .as_ref()
+            .map(ToolCallSegmenter::completion)
+            .unwrap_or_default();
         let mut tool_calls = tool_seg.map(|mut ts| ts.take_calls()).unwrap_or_default();
         if matches!(self.tool_call_format, Some(ToolCallFormat::BareJson)) && tools_active {
             let parsed = bare_json_tool_calls(&text, &req.tools);
@@ -7290,7 +7325,7 @@ impl LlamaProvider {
             usage,
         });
         let timings = timing.map(|timer| timer.finish());
-        Ok(TextLlmOutput {
+        let output = TextLlmOutput {
             timings,
             text,
             thinking,
@@ -7304,6 +7339,10 @@ impl LlamaProvider {
             decode: (!observed).then_some(report),
             finish_reason: Some(finish),
             kv_cache: kv_report,
+        };
+        Ok(StrictTextLlmOutput {
+            output,
+            tool_completion,
         })
     }
 }
@@ -7479,6 +7518,7 @@ fn tree_verify_capabilities(supported: bool) -> Option<core_llm::TreeVerifyCapab
 /// `mtp_withheld` withdraws the head for an explicit `mtp` request too.
 #[derive(Clone, Copy, Debug, Default)]
 struct AutoResolveFlags {
+    strict_tool_completion: bool,
     block_draft_withheld: bool,
     draft_model_withheld: bool,
     mtp_withheld: bool,

@@ -140,7 +140,7 @@ pub use constraint::{
 };
 pub use defaults::{speculative_default, DecodeBackend, DecodeDefaults, RecommendedDepths};
 pub use detok::IncrementalDetok;
-pub use error::{Error, FileUnreadable, RequestResourceExhausted, Result};
+pub use error::{Error, FileUnreadable, LoadRetirementFailed, RequestResourceExhausted, Result};
 pub use execution_identity::{
     ExecutionDraw, ExecutionFact, ExecutionIdentity, ExecutionRandomness, ExecutionReplaySupport,
     ExecutionUnavailable, NumericScheduleDigest, ResolvedExecutionIdentity,
@@ -284,10 +284,10 @@ pub use tap::{
 pub use template::{
     ChatMlTemplate, ChatTemplate, JinjaChatTemplate, Llama3Template, PromptSegment, RenderOptions,
 };
-pub use text_llm::{CompletedTextLlm, TextLlm};
+pub use text_llm::{CompletedTextLlm, StrictTextLlmOutput, TextLlm};
 pub use thinking::{ThinkingSegmenter, ThinkingSpan};
 pub use tokenizer::{Tokenizer, TokenizerDecodeStream};
-pub use tool::{ToolCall, ToolCallSegmenter, ToolSpec};
+pub use tool::{ToolCall, ToolCallCompletion, ToolCallSegmenter, ToolSpec};
 
 /// The crate version, surfaced in conformance / diagnostic messages.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
