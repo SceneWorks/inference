@@ -3,7 +3,7 @@
 //! remain unchanged; a cache hit only substitutes the immutable backing bytes.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -60,86 +60,133 @@ impl HostWeightCache {
         }
     }
 
-    fn buffer(&self, path: &Path, cancel: &CancelFlag) -> candle_core::Result<Option<Buffer>> {
-        self.buffer_with_available(
-            path,
-            cancel,
-            crate::gen_core::core_llm::available_host_memory_bytes,
-        )
-    }
-
+    #[cfg(test)]
     fn buffer_with_available(
         &self,
         path: &Path,
         cancel: &CancelFlag,
-        available: impl FnOnce() -> Option<u64>,
+        available: impl FnMut() -> Option<u64>,
     ) -> candle_core::Result<Option<Buffer>> {
+        self.buffers_with_available(&[path], cancel, available)
+            .map(|buffers| buffers.map(|mut buffers| buffers.remove(0)))
+    }
+
+    fn buffers_with_available<P: AsRef<Path>>(
+        &self,
+        paths: &[P],
+        cancel: &CancelFlag,
+        mut available: impl FnMut() -> Option<u64>,
+    ) -> candle_core::Result<Option<Vec<Buffer>>> {
         cancel.check_or(|| candle_core::Error::Msg("host weight cache load cancelled".into()))?;
-        let identity = ResolvedFileIdentity::capture(path)?;
+        let sources = paths
+            .iter()
+            .map(|path| {
+                let path = path.as_ref().to_owned();
+                ResolvedFileIdentity::capture(&path).map(|identity| (path, identity))
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
         let mut state = crate::lock_recover(&self.state);
-        if let Some(entry) = state.entries.get(path) {
-            if entry.identity == identity {
-                tracing::debug!(event = "host_weight_cache_hit", bytes = entry.bytes.len());
-                return Ok(Some(entry.bytes.clone()));
+        let mut missing = HashSet::new();
+        let mut required = 0u64;
+        for (path, identity) in &sources {
+            if state
+                .entries
+                .get(path)
+                .is_some_and(|entry| entry.identity != *identity)
+            {
+                let old = state.entries.remove(path).expect("the stale entry exists");
+                state.bytes = state.bytes.saturating_sub(old.bytes.len() as u64);
+            }
+            if !state.entries.contains_key(path) && missing.insert(path.clone()) {
+                let Some(total) = required.checked_add(identity.fingerprint.size) else {
+                    return Ok(None);
+                };
+                required = total;
             }
         }
-        if let Some(old) = state.entries.remove(path) {
-            state.bytes = state.bytes.saturating_sub(old.bytes.len() as u64);
-        }
-        let size = identity.fingerprint.size;
-        // An unavailable host probe disables population. Keep operational headroom even if other
-        // processes consumed RAM after the provider selected its cache limit.
-        if size > self.limit.saturating_sub(state.bytes)
-            || available().is_none_or(|free| size.saturating_add(HOST_RESERVE) > free)
+        // Admission covers the complete shard set. A prefix must not consume the budget if the
+        // shared loader will have to mmap the whole component anyway.
+        if required > self.limit.saturating_sub(state.bytes)
+            || (required > 0
+                && available().is_none_or(|free| required.saturating_add(HOST_RESERVE) > free))
         {
             tracing::debug!(
                 event = "host_weight_cache_bypass",
-                bytes = size,
+                bytes = required,
                 cached_bytes = state.bytes
             );
             return Ok(None);
         }
-        let len = usize::try_from(size).map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-        let mut bytes = Vec::new();
-        if bytes.try_reserve_exact(len).is_err() {
-            return Ok(None);
-        }
-        let mut file = std::fs::File::open(path)?;
-        let context = LoadActivityContext::capture();
-        context.register_files([(path.to_owned(), size)]);
-        context.reset_file(path);
-        let progress = context.file_with_bytes(LoadActivityPhase::Loading, path, Some(size), 0);
-        while bytes.len() < len {
+        // Publish new buffers together only after every shard has loaded. If RAM availability
+        // changes, allocation fails, or a read is cancelled, dropping `pending` rolls back the
+        // population while preserving entries already serving other loads.
+        let mut pending: HashMap<PathBuf, Entry> = HashMap::new();
+        let mut buffers = Vec::with_capacity(paths.len());
+        let mut remaining = required;
+        for (path, identity) in sources {
             cancel
                 .check_or(|| candle_core::Error::Msg("host weight cache load cancelled".into()))?;
-            let start = bytes.len();
-            let end = start.saturating_add(READ_CHUNK).min(len);
-            bytes.resize(end, 0);
-            file.read_exact(&mut bytes[start..])?;
-            progress.update(end as u64);
+            if let Some(entry) = state.entries.get(&path).or_else(|| pending.get(&path)) {
+                tracing::debug!(event = "host_weight_cache_hit", bytes = entry.bytes.len());
+                buffers.push(entry.bytes.clone());
+                continue;
+            }
+            if available().is_none_or(|free| remaining.saturating_add(HOST_RESERVE) > free) {
+                return Ok(None);
+            }
+            let Some(bytes) = read_source(&path, &identity, cancel)? else {
+                return Ok(None);
+            };
+            remaining -= identity.fingerprint.size;
+            buffers.push(bytes.clone());
+            pending.insert(path, Entry { identity, bytes });
         }
-        cancel.check_or(|| candle_core::Error::Msg("host weight cache load cancelled".into()))?;
-        if ResolvedFileIdentity::capture(path)? != identity {
-            candle_core::bail!("checkpoint changed while filling the host weight cache")
+        for (path, entry) in pending {
+            let size = entry.bytes.len() as u64;
+            state.bytes += size;
+            state.entries.insert(path, entry);
+            tracing::info!(
+                event = "host_weight_cache_populated",
+                bytes = size,
+                cached_bytes = state.bytes
+            );
         }
-        // Validate before publishing. A corrupt/partial file must never become a warm hit.
-        let bytes = Arc::new(bytes);
-        MmapedSafetensors::from_shared_buffers([Ok(bytes.clone())])?;
-        state.bytes += size;
-        state.entries.insert(
-            path.to_owned(),
-            Entry {
-                identity,
-                bytes: bytes.clone(),
-            },
-        );
-        tracing::info!(
-            event = "host_weight_cache_populated",
-            bytes = size,
-            cached_bytes = state.bytes
-        );
-        Ok(Some(bytes))
+        Ok(Some(buffers))
     }
+}
+
+fn read_source(
+    path: &Path,
+    identity: &ResolvedFileIdentity,
+    cancel: &CancelFlag,
+) -> candle_core::Result<Option<Buffer>> {
+    let size = identity.fingerprint.size;
+    let len = usize::try_from(size).map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(len).is_err() {
+        return Ok(None);
+    }
+    let mut file = std::fs::File::open(path)?;
+    let context = LoadActivityContext::capture();
+    context.register_files([(path.to_owned(), size)]);
+    context.reset_file(path);
+    let progress = context.file_with_bytes(LoadActivityPhase::Loading, path, Some(size), 0);
+    while bytes.len() < len {
+        cancel.check_or(|| candle_core::Error::Msg("host weight cache load cancelled".into()))?;
+        let start = bytes.len();
+        let end = start.saturating_add(READ_CHUNK).min(len);
+        bytes.resize(end, 0);
+        file.read_exact(&mut bytes[start..])?;
+        progress.update(end as u64);
+    }
+    cancel.check_or(|| candle_core::Error::Msg("host weight cache load cancelled".into()))?;
+    if ResolvedFileIdentity::capture(path)? != *identity {
+        candle_core::bail!("checkpoint changed while filling the host weight cache")
+    }
+    // Validate before publishing. A corrupt/partial file must never become a warm hit.
+    let bytes = Arc::new(bytes);
+    MmapedSafetensors::from_shared_buffers([Ok(bytes.clone())])?;
+    Ok(Some(bytes))
 }
 
 thread_local! {
@@ -164,14 +211,15 @@ pub(super) fn load_active<P: AsRef<Path>>(
     let Some((cache, cancel)) = active else {
         return Ok(None);
     };
-    let mut buffers = Vec::with_capacity(files.len());
-    for path in files {
-        let Some(bytes) = cache.buffer(path.as_ref(), &cancel)? else {
-            return Ok(None);
-        };
-        buffers.push(Ok(bytes));
-    }
-    let mut source = MmapedSafetensors::from_shared_buffers(buffers)?;
+    let Some(buffers) = cache.buffers_with_available(
+        files,
+        &cancel,
+        crate::gen_core::core_llm::available_host_memory_bytes,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut source = MmapedSafetensors::from_shared_buffers(buffers.into_iter().map(Ok))?;
     source.bind_source_paths(
         &files
             .iter()
@@ -321,6 +369,71 @@ mod tests {
             read(&cache, &path).is_some(),
             "a cancelled population can retry"
         );
+    }
+
+    #[test]
+    fn a_component_that_only_fits_shard_by_shard_retains_no_unused_prefix() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        let later = temp.path().join("later");
+        for path in [&a, &b, &later] {
+            fixture(path, 1.0);
+        }
+        let one_shard = std::fs::metadata(&a).unwrap().len();
+        let cache = HostWeightCache::new(one_shard);
+        assert!(cache
+            .buffers_with_available(&[&a, &b], &CancelFlag::new(), || Some(u64::MAX))
+            .unwrap()
+            .is_none());
+        assert!(crate::lock_recover(&cache.state).entries.is_empty());
+        assert_eq!(crate::lock_recover(&cache.state).bytes, 0);
+        assert!(
+            read(&cache, &later).is_some(),
+            "the rejected component leaves room for a later one"
+        );
+
+        let cache = HostWeightCache::new(2 * one_shard);
+        assert!(cache
+            .buffers_with_available(&[&a, &b], &CancelFlag::new(), || Some(
+                HOST_RESERVE + one_shard
+            ))
+            .unwrap()
+            .is_none());
+        assert!(crate::lock_recover(&cache.state).entries.is_empty());
+    }
+
+    #[test]
+    fn shrinking_headroom_rolls_back_population_and_preserves_existing_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let existing = temp.path().join("existing");
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        for path in [&existing, &a, &b] {
+            fixture(path, 1.0);
+        }
+        let cache = HostWeightCache::new(1 << 20);
+        let retained = read(&cache, &existing).unwrap();
+        let mut probes = 0;
+        assert!(cache
+            .buffers_with_available(&[&a, &b], &CancelFlag::new(), || {
+                probes += 1;
+                Some(if probes < 3 { u64::MAX } else { HOST_RESERVE })
+            })
+            .unwrap()
+            .is_none());
+        assert_eq!(probes, 3, "headroom shrank after the first shard loaded");
+        let state = crate::lock_recover(&cache.state);
+        assert_eq!(state.entries.len(), 1);
+        assert!(Arc::ptr_eq(&retained, &state.entries[&existing].bytes));
+        assert_eq!(state.bytes, retained.len() as u64);
+        assert!(!state.entries.contains_key(&a));
+        assert!(!state.entries.contains_key(&b));
+        drop(state);
+        assert!(cache
+            .buffers_with_available(&[&a, &b], &CancelFlag::new(), || Some(u64::MAX))
+            .unwrap()
+            .is_some());
     }
 
     #[test]
