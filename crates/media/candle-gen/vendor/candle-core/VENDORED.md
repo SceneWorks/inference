@@ -351,3 +351,10 @@ outstanding until synchronization, and live backing cannot be released.
 5. Move every pin (`Cargo.toml`, `scripts/check-workspace.py` `PINNED_WORKSPACE_DEPENDENCIES` and
    `VENDORED_PACKAGES`), re-vendor `candle-kernels` and `candle-metal-kernels` (their own
    `VENDORED.md`), regenerate the lock, and run the CUDA lane (`gh workflow run ci.yml -f lanes=windows-cuda`).
+
+## Shared host checkpoint buffers
+
+`src/safetensors.rs` supports `MmapedSafetensors::from_shared_buffers` over immutable
+`Arc<Vec<u8>>` buffers. The existing owned-buffer constructor delegates to this path;
+no tensor conversion, stored precision, or checkpoint-source identity changes. This
+allows generator-owned RAM caching without copying whole shards on cache hits.
