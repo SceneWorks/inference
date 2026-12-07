@@ -333,6 +333,9 @@ pub struct MiniMaxH3Image {
     memory_facts: Option<crate::image_memory_strategy::admission::ImageMemoryFacts>,
     /// The components a resident request left on the device for the next one.
     warm: std::sync::Mutex<WarmComponents>,
+    /// Immutable source bytes retained in system RAM while GPU components stage by phase.
+    /// Owned by this generator, so the worker's ordinary idle/model eviction releases them.
+    host_weights: candle_gen::loader::host_cache::HostWeightCache,
 }
 
 impl MiniMaxH3Image {
@@ -397,6 +400,9 @@ impl MiniMaxH3Image {
             load_shape: spec.load_shape,
             memory_facts: crate::image_memory_strategy::facts_for(spec),
             warm: std::sync::Mutex::new(WarmComponents::default()),
+            host_weights: candle_gen::loader::host_cache::HostWeightCache::new(
+                gen_core::core_llm::available_host_memory_bytes().unwrap_or(0) / 2,
+            ),
         })
     }
 
@@ -736,6 +742,14 @@ impl MiniMaxH3Image {
             crate::dit::release_device_memory(&self.device)?;
             tracing::info!("minimax-h3-image: released the warm components for a staged request");
         }
+        // BF16 staging preserves the source bytes on the host, not GPU tensor handles.
+        // All phases still use their shared loaders and release device weights as before.
+        let _host_weights = if !resident && self.spec.quantize.is_none() && self.device.is_cuda() {
+            Some(self.host_weights.enter(&req.cancel))
+        } else {
+            self.host_weights.clear();
+            None
+        };
         if resident {
             tracing::info!(
                 conditioner_warm = warm.conditioner.is_some(),
@@ -1092,11 +1106,18 @@ impl Generator for MiniMaxH3Image {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
-        let result = self.generate_impl(req, on_progress);
+        let result = self.generate_impl(req, on_progress).map_err(|error| {
+            if req.cancel.is_cancelled() {
+                CandleError::Canceled
+            } else {
+                error
+            }
+        });
         if matches!(&result, Err(error) if !matches!(error, CandleError::Canceled)) {
             // A failed render (an out-of-memory load among them) leaves no half-built warm set
             // behind for the next request to inherit; a cancelled one keeps what it loaded.
             *candle_gen::lock_recover(&self.warm) = WarmComponents::default();
+            self.host_weights.clear();
             if let Err(release) = crate::dit::release_device_memory(&self.device) {
                 tracing::warn!(%release, "minimax-h3-image: releasing the warm set after a failed render");
             }
@@ -1729,6 +1750,7 @@ mod tests {
             spec,
             load_shape: LoadShape::DeferredMaterialization,
             warm: Default::default(),
+            host_weights: candle_gen::loader::host_cache::HostWeightCache::new(0),
             memory_facts: None,
         };
         (tmp, model)
@@ -1856,6 +1878,7 @@ mod tests {
             load_shape: LoadShape::EagerMaterialization,
             memory_facts: None,
             warm: Default::default(),
+            host_weights: candle_gen::loader::host_cache::HostWeightCache::new(0),
         };
         assert_eq!(image.dit_config().unwrap().patch_size, [1, 2, 2]);
         // The root has no `transformer_diffusers/`: reading it there is what failed every edit.
