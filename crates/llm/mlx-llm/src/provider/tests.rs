@@ -10308,6 +10308,132 @@ fn gemma4_mlx_workspace_contract_covers_31b_at4_and_26b_workloads() {
 }
 
 #[test]
+fn gemma4_mlx_assistant_batch_admission_prices_prefill_masks_and_accumulated_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        include_str!("../../../testdata/gemma4/tiny_tokenizer.json"),
+    )
+    .unwrap();
+    let provider = gemma4_test_provider(dir.path());
+    let Decoder::Causal(causal) = &provider.model else {
+        panic!("expected causal model in gemma4_test_provider");
+    };
+    let dtype_bytes = crate::primitives::nn::dtype_bytes(causal.compute_dtype());
+
+    // 1. Long text-only assistant batch (two 25,000-token prompts, vision_workspace = 0):
+    //    `build_gemma4_batched_prefill_masks` allocates both full and sliding `[2, 1, 25000, 25000]`
+    //    masks (host Vec<f32> + MLX F32 staging + compute_dtype cast), so batch admission must
+    //    exceed the naive sum of single-request estimates by at least the two prefill masks.
+    let single_25k = provider
+        .speculative_request_bytes(
+            SpeculativeRoute::DraftModel { width: 3 },
+            None,
+            25_000,
+            64,
+            0,
+        )
+        .unwrap();
+    let batch_25k = provider
+        .gemma4_assistant_batch_required_bytes(causal, &[(25_000, 64, 3, 0), (25_000, 64, 3, 0)])
+        .unwrap();
+    let min_two_masks = 2u64 * 2 * 25_000 * 25_000 * (8 + dtype_bytes);
+    assert!(
+        batch_25k >= single_25k.saturating_mul(2).saturating_add(min_two_masks),
+        "text-only 2x25K MLX assistant batch ({batch_25k}) must price both prefill masks (>= {min_two_masks}) on top of single requests ({})",
+        single_25k * 2
+    );
+
+    // 2. Accumulated verification gaps across heterogeneous lanes (8 depth-6 lanes each generating
+    //    112 tokens: rotating 7-vs-1 kept columns reaches 448+ physical columns, bounded by
+    //    `gemma4_speculative_batch_physical_gen_cap` = min(896, 112*7) = 784 > 112).
+    let gens = [112u32; 8];
+    let physical_cap = core_llm::gemma4_speculative_batch_physical_gen_cap(&gens, 6);
+    assert_eq!(physical_cap, 784);
+    let single_112 = provider
+        .speculative_request_bytes(SpeculativeRoute::DraftModel { width: 6 }, None, 64, 112, 0)
+        .unwrap();
+    let single_gap = provider
+        .speculative_request_bytes(
+            SpeculativeRoute::DraftModel { width: 6 },
+            None,
+            64,
+            physical_cap as u32,
+            0,
+        )
+        .unwrap();
+    let batch_8 = provider
+        .gemma4_assistant_batch_required_bytes(causal, &[(64, 112, 6, 0); 8])
+        .unwrap();
+    assert!(
+        batch_8 > single_112.saturating_mul(8),
+        "8x depth-6 MLX assistant batch ({batch_8}) must exceed naive 8*single_112 ({})",
+        single_112 * 8
+    );
+    assert!(
+        batch_8 >= single_gap.saturating_mul(8),
+        "8x depth-6 MLX assistant batch ({batch_8}) must cover gap-bounded physical KV width (>= {})",
+        single_gap * 8
+    );
+}
+
+#[test]
+fn gemma4_mlx_assistant_batch_auto_honors_plain_only_moe_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        include_str!("../../../testdata/gemma4/tiny_tokenizer.json"),
+    )
+    .unwrap();
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/gemma4");
+    let mut provider = gemma4_test_provider(dir.path());
+    // Swap the causal model to the tiny Gemma 4 26B-A4B MoE checkpoint so
+    // `auto_prefers_plain_gemma4_moe_mlx()` is true while an assistant draft is installed.
+    let moe_dir = testdata.join("tiny_26b_moe");
+    let moe_cfg = ModelConfig::from_json(
+        &serde_json::from_str(&std::fs::read_to_string(moe_dir.join("config.json")).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let moe_weights = crate::primitives::Weights::from_dir(&moe_dir).unwrap();
+    let moe_model = CausalLm::from_weights(&moe_weights, "", moe_cfg).unwrap();
+    let asst_dir = testdata.join("tiny_26b_assistant");
+    let asst = crate::models::Gemma4AssistantDraft::from_dir(&asst_dir).unwrap();
+    provider.model = Decoder::Causal(Box::new(moe_model));
+    provider.assistant_draft = Some(ResidentGemma4Assistant {
+        draft: asst,
+        report: core_llm::DecodeDraft {
+            source: asst_dir.to_string_lossy().into_owned(),
+            format: "gemma4_assistant".into(),
+            precision: "bf16".into(),
+        },
+        context: 262_144,
+    });
+    assert!(provider.auto_prefers_plain_gemma4_moe_mlx());
+
+    // Batched `Speculative::Auto` must return `None` (routing to plain execution without assistant
+    // proposals), whereas an explicit `DraftModel` request stays honored.
+    assert!(
+        provider
+            .resolve_gemma4_assistant_batch_speculative(core_llm::Speculative::Auto, 6, 8)
+            .is_none(),
+        "batched Speculative::Auto on Gemma 4 26B-A4B MLX must honor plain-only Auto policy"
+    );
+    let explicit = provider.resolve_gemma4_assistant_batch_speculative(
+        core_llm::Speculative::Proposer {
+            proposer: SpeculativeProposer::DraftModel,
+            depth: 3,
+        },
+        6,
+        8,
+    );
+    assert_eq!(
+        explicit.map(|(d, m, p)| (d, m, p.is_none())),
+        Some((3, 3, true))
+    );
+}
+
+#[test]
 fn qwen35_batch_speculative_pricing_scales_monotonically_and_drops_cleanly() {
     // Qwen3.8-27B hybrid geometry (48 GDN linear + 16 full-attn layers, weightless pricing).
     let geom = Qwen35BatchGeometry {

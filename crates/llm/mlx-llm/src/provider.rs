@@ -5173,6 +5173,124 @@ impl LlamaProvider {
         }
     }
 
+    /// Peak native memory required for a left-padded MLX Gemma 4 assistant batch
+    /// (`slots = (admitted_prompt, max_new_tokens, max_verify_width, vision_workspace)`).
+    ///
+    /// Prices:
+    /// - each lane's speculative request at the shared left-padded prompt width `max_prompt` and
+    ///   the conservative accumulated-gap physical generation cap
+    ///   [`core_llm::gemma4_speculative_batch_physical_gen_cap`] (covering left-padded KV columns,
+    ///   permanent per-round acceptance gaps across lanes, and the per-step verify overshoot);
+    /// - both `[B, 1, max_prompt, max_prompt]` additive prefill masks (`full` and `sliding`) that
+    ///   `CausalLm::build_gemma4_batched_prefill_masks` allocates unconditionally (host `Vec<f32>`,
+    ///   MLX `f32` staging array, and cast compute-dtype array);
+    /// - both `[B, 1, 1 + max_width, peak_k]` verify-step masks at peak physical KV width.
+    pub(crate) fn gemma4_assistant_batch_required_bytes(
+        &self,
+        model: &CausalLm,
+        slots: &[(usize, u32, usize, u64)],
+    ) -> Option<u64> {
+        let n = u64::try_from(slots.len()).ok()?;
+        if n == 0 {
+            return Some(0);
+        }
+        let max_prompt = slots.iter().map(|&(p, _, _, _)| p).max()?;
+        let max_width = slots.iter().map(|&(_, _, w, _)| w).max()?;
+        let gens: Vec<u32> = slots.iter().map(|&(_, g, _, _)| g).collect();
+        let max_width_u32 = u32::try_from(max_width).ok()?;
+        let physical_gen_cap =
+            core_llm::gemma4_speculative_batch_physical_gen_cap(&gens, max_width_u32);
+        let physical_gen_u32 = u32::try_from(physical_gen_cap).ok()?;
+
+        let mut slots_bytes = 0u64;
+        for &(_, _, width, vision_workspace) in slots {
+            let route = SpeculativeRoute::DraftModel { width };
+            let lane_bytes = self.speculative_request_bytes(
+                route,
+                None,
+                max_prompt,
+                physical_gen_u32,
+                vision_workspace,
+            )?;
+            slots_bytes = slots_bytes.checked_add(lane_bytes)?;
+        }
+
+        let mp_u64 = u64::try_from(max_prompt).ok()?;
+        let dtype_bytes = crate::primitives::nn::dtype_bytes(model.compute_dtype());
+        // `build_gemma4_batched_prefill_masks` allocates both `full_data` and `sliding_data`
+        // (`Vec<f32>` + MLX F32 `Array::from_slice` + `.as_dtype(compute_dtype)`).
+        let bytes_per_mask_elem = 4u64.checked_add(4)?.checked_add(dtype_bytes)?;
+        let prefill_masks_bytes = 2u64
+            .checked_mul(n)?
+            .checked_mul(mp_u64)?
+            .checked_mul(mp_u64)?
+            .checked_mul(bytes_per_mask_elem)?;
+
+        // Verify-step explicit full + sliding masks `[B, 1, 1 + max_width, peak_k]`.
+        let peak_k = mp_u64
+            .checked_add(physical_gen_cap)?
+            .checked_add(u64::from(max_width_u32))?;
+        let verify_q = 1u64.checked_add(u64::from(max_width_u32))?;
+        let verify_masks_bytes = 2u64
+            .checked_mul(n)?
+            .checked_mul(verify_q)?
+            .checked_mul(peak_k)?
+            .checked_mul(bytes_per_mask_elem)?;
+
+        slots_bytes
+            .checked_add(prefill_masks_bytes)?
+            .checked_add(verify_masks_bytes)
+    }
+
+    /// Resolve whether `requested` speculative mode is eligible for batched MLX Gemma 4 assistant
+    /// decoding, honoring [`Self::auto_prefers_plain_gemma4_moe_mlx`] so batched `Speculative::Auto`
+    /// on Gemma 4 26B-A4B MoE routes straight to plain decoding instead of re-enabling assistant
+    /// proposals.
+    pub(crate) fn resolve_gemma4_assistant_batch_speculative(
+        &self,
+        requested: core_llm::Speculative,
+        default_depth: u32,
+        max_bound: u32,
+    ) -> Option<(usize, usize, Option<core_llm::AutoSpeculativePlan>)> {
+        match requested {
+            core_llm::Speculative::Auto => {
+                if self.auto_prefers_plain_gemma4_moe_mlx() {
+                    return None;
+                }
+                let cap_max = self
+                    .descriptor
+                    .capabilities
+                    .proposer(SpeculativeProposer::DraftModel)
+                    .map_or(max_bound, |c| c.max_depth.clamp(default_depth, max_bound));
+                let rec = default_depth.clamp(1, cap_max);
+                let plan = core_llm::AutoSpeculativePlan {
+                    candidates: vec![
+                        core_llm::AutoCandidate {
+                            proposer: ProposerKind::DraftModel,
+                            recommended_depth: rec,
+                            max_depth: cap_max,
+                        },
+                        core_llm::AutoCandidate::plain(),
+                    ],
+                    fallbacks: Vec::new(),
+                };
+                Some((rec as usize, cap_max as usize, Some(plan)))
+            }
+            core_llm::Speculative::Proposer {
+                proposer: SpeculativeProposer::DraftModel,
+                depth,
+            } => {
+                let resolved = if depth == 0 {
+                    default_depth
+                } else {
+                    depth.clamp(1, max_bound)
+                } as usize;
+                Some((resolved, resolved, None))
+            }
+            _ => None,
+        }
+    }
+
     /// Decode a batch of Gemma 4 text/multimodal requests together through Google's assistant
     /// draft (`generate_gemma4_assistant_batch`, SW-7411 AC1/E6).
     fn generate_gemma4_assistant_batch_for_provider(
@@ -5225,170 +5343,150 @@ impl LlamaProvider {
             (Some(v.tokens.image_token_id), v.tokens.video_token_id)
         });
 
+        type AssistantBatchSlotSpec = (usize, u32, usize, u64);
         let mut admitted: Vec<PreparedAssistantBatchSlot> = Vec::new();
-        let mut required_total = 0_u64;
+        let mut admitted_specs: Vec<AssistantBatchSlotSpec> = Vec::new();
 
         for &i in indices {
             let req = &reqs[i];
-            let prep = (|| -> CoreResult<Option<PreparedAssistantBatchSlot>> {
-                self.validate(req)?;
-                if req.cancel.is_cancelled() {
-                    return Err(CoreError::Canceled);
-                }
-                let requested = req.speculative_or(self.speculative_default);
-                let (depth, mut max_depth, mut adaptive_plan) = match requested {
-                    core_llm::Speculative::Auto => {
-                        let cap_max = self
-                            .descriptor
-                            .capabilities
-                            .proposer(SpeculativeProposer::DraftModel)
-                            .map_or(max_bound, |c| c.max_depth.clamp(default_depth, max_bound));
-                        let rec = default_depth.clamp(1, cap_max);
-                        let plan = core_llm::AutoSpeculativePlan {
-                            candidates: vec![
-                                core_llm::AutoCandidate {
-                                    proposer: ProposerKind::DraftModel,
-                                    recommended_depth: rec,
-                                    max_depth: cap_max,
-                                },
-                                core_llm::AutoCandidate::plain(),
-                            ],
-                            fallbacks: Vec::new(),
-                        };
-                        (rec as usize, cap_max as usize, Some(plan))
+            let prep =
+                (|| -> CoreResult<Option<(PreparedAssistantBatchSlot, AssistantBatchSlotSpec)>> {
+                    self.validate(req)?;
+                    if req.cancel.is_cancelled() {
+                        return Err(CoreError::Canceled);
                     }
-                    core_llm::Speculative::Proposer {
-                        proposer: SpeculativeProposer::DraftModel,
-                        depth,
-                    } => {
-                        let resolved = if depth == 0 {
-                            default_depth
-                        } else {
-                            depth.clamp(1, max_bound)
-                        } as usize;
-                        (resolved, resolved, None)
-                    }
-                    _ => return Ok(None),
-                };
-
-                let _progress = req.install_progress();
-                let (images, videos): (Vec<&ImageRef>, Vec<&VideoRef>) =
-                    if self.gemma4_vision.is_some() {
-                        (collect_images(&req.messages), collect_videos(&req.messages))
-                    } else {
-                        (Vec::new(), Vec::new())
-                    };
-                let has_media =
-                    self.gemma4_vision.is_some() && (!images.is_empty() || !videos.is_empty());
-                let msgs = self.vision_messages(&req.messages, &videos, false)?;
-                let (_prompt, prompt_ids, opens_thinking) =
-                    self.render_prompt_with_segments(req, &msgs)?;
-                let (admitted_prompt, vision_ws) = if has_media {
-                    self.gemma4_vision_admission(req, &prompt_ids, &images, &videos)?
-                } else {
-                    (prompt_ids.len(), 0)
-                };
-                let vision_workspace = vision_ws
-                    .checked_add(request_media_workspace_bytes(&req.messages)?)
-                    .ok_or_else(|| CoreError::InvalidRequest("media workspace overflow".into()))?;
-                let max_context = self.descriptor.capabilities.max_context_tokens;
-                validate_context_window(max_context, admitted_prompt, req.max_new_tokens)?;
-
-                if draft_context > 0 {
-                    let base_len = admitted_prompt
-                        .saturating_add(req.max_new_tokens as usize)
-                        .saturating_add(1);
-                    if base_len.saturating_add(depth) > draft_context {
+                    let requested = req.speculative_or(self.speculative_default);
+                    let Some((depth, mut max_depth, mut adaptive_plan)) = self
+                        .resolve_gemma4_assistant_batch_speculative(
+                            requested,
+                            default_depth,
+                            max_bound,
+                        )
+                    else {
                         return Ok(None);
+                    };
+
+                    let _progress = req.install_progress();
+                    let (images, videos): (Vec<&ImageRef>, Vec<&VideoRef>) =
+                        if self.gemma4_vision.is_some() {
+                            (collect_images(&req.messages), collect_videos(&req.messages))
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+                    let has_media =
+                        self.gemma4_vision.is_some() && (!images.is_empty() || !videos.is_empty());
+                    let msgs = self.vision_messages(&req.messages, &videos, false)?;
+                    let (_prompt, prompt_ids, opens_thinking) =
+                        self.render_prompt_with_segments(req, &msgs)?;
+                    let (admitted_prompt, vision_ws) = if has_media {
+                        self.gemma4_vision_admission(req, &prompt_ids, &images, &videos)?
+                    } else {
+                        (prompt_ids.len(), 0)
+                    };
+                    let vision_workspace = vision_ws
+                        .checked_add(request_media_workspace_bytes(&req.messages)?)
+                        .ok_or_else(|| {
+                            CoreError::InvalidRequest("media workspace overflow".into())
+                        })?;
+                    let max_context = self.descriptor.capabilities.max_context_tokens;
+                    validate_context_window(max_context, admitted_prompt, req.max_new_tokens)?;
+
+                    if draft_context > 0 {
+                        let base_len = admitted_prompt
+                            .saturating_add(req.max_new_tokens as usize)
+                            .saturating_add(1);
+                        if base_len.saturating_add(depth) > draft_context {
+                            return Ok(None);
+                        }
+                        let ctx_cap = draft_context.saturating_sub(base_len);
+                        if max_depth > ctx_cap {
+                            max_depth = ctx_cap.max(depth);
+                            if let Some(plan) = adaptive_plan.as_mut() {
+                                *plan = plan.clone().clamped_to(max_depth as u32);
+                            }
+                        }
                     }
-                    let ctx_cap = draft_context.saturating_sub(base_len);
-                    if max_depth > ctx_cap {
-                        max_depth = ctx_cap.max(depth);
+                    let check_mem = |width: usize| -> CoreResult<Option<(usize, u32, usize, u64)>> {
+                        let spec = (admitted_prompt, req.max_new_tokens, width, vision_workspace);
+                        let mut candidate_specs = Vec::with_capacity(admitted_specs.len() + 1);
+                        candidate_specs.extend_from_slice(&admitted_specs);
+                        candidate_specs.push(spec);
+                        let total = self
+                            .gemma4_assistant_batch_required_bytes(model, &candidate_specs)
+                            .ok_or_else(|| {
+                                CoreError::InvalidRequest("request memory estimate overflow".into())
+                            })?;
+                        if core_llm::admit_request_memory_with_geometry(
+                            admitted_prompt,
+                            req.max_new_tokens,
+                            max_context,
+                            total,
+                            available,
+                        )
+                        .is_ok()
+                        {
+                            Ok(Some(spec))
+                        } else {
+                            Ok(None)
+                        }
+                    };
+                    let accepted_spec = if let Some(spec) = check_mem(max_depth)? {
+                        spec
+                    } else if max_depth > depth {
+                        max_depth = depth;
                         if let Some(plan) = adaptive_plan.as_mut() {
                             *plan = plan.clone().clamped_to(max_depth as u32);
                         }
-                    }
-                }
-                let check_mem = |width: usize| -> CoreResult<Option<u64>> {
-                    let route = SpeculativeRoute::DraftModel { width };
-                    let req_bytes = self
-                        .speculative_request_bytes(
-                            route,
-                            None,
-                            admitted_prompt,
-                            req.max_new_tokens,
-                            vision_workspace,
-                        )
-                        .ok_or_else(|| {
-                            CoreError::InvalidRequest("request memory estimate overflow".into())
-                        })?;
-                    let total = required_total.saturating_add(req_bytes);
-                    if core_llm::admit_request_memory_with_geometry(
-                        admitted_prompt,
-                        req.max_new_tokens,
-                        max_context,
-                        total,
-                        available,
-                    )
-                    .is_ok()
-                    {
-                        Ok(Some(total))
+                        match check_mem(depth)? {
+                            Some(spec) => spec,
+                            None => return Ok(None),
+                        }
                     } else {
-                        Ok(None)
-                    }
-                };
-                let total = if let Some(total) = check_mem(max_depth)? {
-                    total
-                } else if max_depth > depth {
-                    max_depth = depth;
-                    if let Some(plan) = adaptive_plan.as_mut() {
-                        *plan = plan.clone().clamped_to(max_depth as u32);
-                    }
-                    match check_mem(depth)? {
-                        Some(total) => total,
-                        None => return Ok(None),
-                    }
-                } else {
-                    return Ok(None);
-                };
+                        return Ok(None);
+                    };
 
-                let multimodal = if has_media {
-                    let g4 = self.prepare_gemma4_vision(&prompt_ids, req)?;
-                    validate_context_window(
-                        max_context,
-                        g4.expanded_ids.len(),
-                        req.max_new_tokens,
-                    )?;
-                    let blocks = uses_bidir
-                        .then(|| {
-                            crate::models::llama::gemma4_vision_block_ids(
-                                &g4.expanded_ids,
-                                vis_img,
-                                vis_vid,
-                            )
-                        })
-                        .flatten();
-                    Some((g4.embeds, g4.expanded_ids, blocks))
-                } else {
-                    None
-                };
+                    let multimodal = if has_media {
+                        let g4 = self.prepare_gemma4_vision(&prompt_ids, req)?;
+                        validate_context_window(
+                            max_context,
+                            g4.expanded_ids.len(),
+                            req.max_new_tokens,
+                        )?;
+                        let blocks = uses_bidir
+                            .then(|| {
+                                crate::models::llama::gemma4_vision_block_ids(
+                                    &g4.expanded_ids,
+                                    vis_img,
+                                    vis_vid,
+                                )
+                            })
+                            .flatten();
+                        Some((g4.embeds, g4.expanded_ids, blocks))
+                    } else {
+                        None
+                    };
 
-                required_total = total;
-                let seed = req.seed.unwrap_or_else(crate::decode::stream::default_seed);
-                Ok(Some(PreparedAssistantBatchSlot {
-                    orig_index: i,
-                    opens_thinking,
-                    prompt_ids,
-                    multimodal,
-                    depth,
-                    max_depth,
-                    speculative_mode: requested,
-                    adaptive_plan,
-                    seed,
-                }))
-            })();
+                    let seed = req.seed.unwrap_or_else(crate::decode::stream::default_seed);
+                    Ok(Some((
+                        PreparedAssistantBatchSlot {
+                            orig_index: i,
+                            opens_thinking,
+                            prompt_ids,
+                            multimodal,
+                            depth,
+                            max_depth,
+                            speculative_mode: requested,
+                            adaptive_plan,
+                            seed,
+                        },
+                        accepted_spec,
+                    )))
+                })();
             match prep {
-                Ok(Some(slot)) => admitted.push(slot),
+                Ok(Some((slot, spec))) => {
+                    admitted.push(slot);
+                    admitted_specs.push(spec);
+                }
                 Ok(None) => {}
                 Err(error) => results.push((i, Err(error))),
             }

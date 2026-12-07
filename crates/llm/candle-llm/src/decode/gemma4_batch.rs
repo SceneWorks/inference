@@ -32,25 +32,8 @@ fn is_plain_greedy(s: &SamplingParams) -> bool {
     s.temperature <= 0.0 && s.repetition_penalty == 1.0 && s.presence_penalty == 0.0
 }
 
-/// Provable tight upper bound on physical generation KV columns appended across all verify rounds
-/// of [`generate_gemma4_speculative_batch`] (excluding the transient `draft_depth` overshoot
-/// before the final `cache.truncate`).
-///
-/// In each round `r`, `max_kept_r = max_{active i} k_{i,r} <= sum_{active i} k_{i,r}`, so
-/// `sum_r max_kept_r <= sum_i g_i`. At the same time, every active lane advances by at least
-/// 1 token per round, so there are at most `max_i g_i` rounds of at most `1 + draft_depth`
-/// columns each: `sum_r max_kept_r <= max_gen * (1 + draft_depth)`.
-pub(crate) fn gemma4_speculative_batch_physical_gen_cap(
-    max_new_tokens: &[u32],
-    draft_depth: u32,
-) -> u64 {
-    let sum_g: u64 = max_new_tokens
-        .iter()
-        .fold(0u64, |acc, &g| acc.saturating_add(u64::from(g)));
-    let max_g: u64 = max_new_tokens.iter().copied().max().unwrap_or(0).into();
-    let round_cap = max_g.saturating_mul(1u64.saturating_add(u64::from(draft_depth)));
-    sum_g.min(round_cap)
-}
+/// Re-exported single-owner physical generation KV cap for batched Gemma 4 speculative decode.
+pub(crate) use core_llm::gemma4_speculative_batch_physical_gen_cap;
 
 /// Telemetry and outputs of [`generate_gemma4_speculative_batch`].
 #[derive(Clone, Debug)]
