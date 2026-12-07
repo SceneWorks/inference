@@ -1431,29 +1431,6 @@ pub struct LlamaProvider {
     offload_policy: core_llm::OffloadPolicy,
 }
 
-// The partial model's tensors unwind before this earlier-declared guard. Fence
-// the ACTUAL load device/stream on failure, without replacing the primary error.
-struct LoadFailureFence<F: FnOnce() -> CoreResult<()>> {
-    fence: Option<F>,
-}
-impl<F: FnOnce() -> CoreResult<()>> LoadFailureFence<F> {
-    fn new(fence: F) -> Self {
-        Self { fence: Some(fence) }
-    }
-    fn disarm(&mut self) {
-        self.fence = None;
-    }
-}
-impl<F: FnOnce() -> CoreResult<()>> Drop for LoadFailureFence<F> {
-    fn drop(&mut self) {
-        if let Some(fence) = self.fence.take() {
-            if let Err(error) = fence() {
-                eprintln!("candle-llama partial-load synchronization failed; original load error preserved, no reclamation claimed: {error}");
-            }
-        }
-    }
-}
-
 /// A draft model resident beside its target (sc-24436).
 struct ResidentDraft {
     /// The draft decoder.
@@ -2293,9 +2270,19 @@ impl LlamaProvider {
         let _cuda_graphs_scope = crate::decode::cuda_graphs_scope(Some(cuda_graphs));
         let device = select_device().map_err(to_core)?;
         let fence_device = device.clone();
-        let mut failed_load_fence = LoadFailureFence::new(move || {
-            sync_device(&fence_device).map_err(|error| to_core(error.into()))
-        });
+        core_llm::error::with_load_failure_fence(
+            || sync_device(&fence_device).map_err(|error| to_core(error.into())),
+            || Self::load_on_device(spec, validated_adapter, cuda_graphs, device),
+        )
+    }
+
+    fn load_on_device(
+        spec: &LoadSpec,
+        validated_adapter: Option<core_llm::ValidatedLlmAdapter>,
+        cuda_graphs: bool,
+        device: Device,
+    ) -> CoreResult<Self> {
+        let source_path = spec.source_path();
         // NVFP4 (sc-24135): the capability floor is settled first — before the accelerator gate,
         // admission or any weight read — so a CPU or sub-sm_120 device answers an NVFP4 request with
         // the typed refusal naming the capability, never a fallback to another representation.
@@ -2565,7 +2552,6 @@ impl LlamaProvider {
         }
         provider.note_graph_refusal(cuda_graphs, &device);
         spec.verify_source_pins()?;
-        failed_load_fence.disarm();
         Ok(provider)
     }
 

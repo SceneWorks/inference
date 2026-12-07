@@ -6,9 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       runtime_tag:
-        description: Final runtime-* tag with passing tagged-source CI
+        description: Runtime tag with passing tagged-source CI
         required: true
         type: string
+      proof_mode:
+        description: Final release consumer or strict tool proof on the exact release candidate
+        type: choice
+        options: [final, candidate]
+        default: final
       bundle_run:
         description: Passing tag CI run ID containing the verified tag-source artifact
         required: true
@@ -30,7 +35,7 @@ permissions:
 
 jobs:
   bind-release:
-    name: Bind the published runtime and its CI archive
+    name: Bind the runtime tag and its CI archive
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -43,10 +48,17 @@ jobs:
         shell: bash
         env:
           RUNTIME_TAG: ${{ inputs.runtime_tag }}
+          PROOF_MODE: ${{ inputs.proof_mode }}
           BUNDLE_RUN_ID: ${{ inputs.bundle_run }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          [[ "$RUNTIME_TAG" =~ ^runtime-[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]
+          version='runtime-[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)'
+          rc='-rc\.(0|[1-9][0-9]*)'
+          case "$PROOF_MODE" in
+            final) [[ "$RUNTIME_TAG" =~ ^${version}$ ]] ;;
+            candidate) [[ "$RUNTIME_TAG" =~ ^${version}${rc}$ ]] ;;
+            *) exit 1 ;;
+          esac
           [[ "$BUNDLE_RUN_ID" =~ ^[1-9][0-9]*$ ]]
           peeled_ref="refs/tags/$RUNTIME_TAG^{}"
           remote=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$peeled_ref")
@@ -55,11 +67,15 @@ jobs:
           test "$remote" = "$runtime_sha"$'\t'"$peeled_ref"
           candidate=$(gh api -H 'Accept: application/vnd.github.raw+json' \
             "repos/$GITHUB_REPOSITORY/contents/release/VERSION?ref=$runtime_sha")
-          [[ "$candidate" =~ ^runtime-[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)-rc\.(0|[1-9][0-9]*)$ ]]
-          test "${candidate%-rc.*}" = "$RUNTIME_TAG"
-          candidate_ref="refs/tags/$candidate^{}"
-          candidate_remote=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$candidate_ref")
-          test "$candidate_remote" = "$runtime_sha"$'\t'"$candidate_ref"
+          [[ "$candidate" =~ ^${version}${rc}$ ]]
+          if [[ "$PROOF_MODE" == candidate ]]; then
+            test "$candidate" = "$RUNTIME_TAG"
+          else
+            test "${candidate%-rc.*}" = "$RUNTIME_TAG"
+            candidate_ref="refs/tags/$candidate^{}"
+            candidate_remote=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$candidate_ref")
+            test "$candidate_remote" = "$runtime_sha"$'\t'"$candidate_ref"
+          fi
 
           ci_path='.github/workflows/ci.yml'
           ci_workflow=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml" \
@@ -83,8 +99,9 @@ jobs:
                      .workflow_run.repository_id == $run.repository_id and
                      .workflow_run.head_repository_id == $run.repository_id) |
               {id, name, digest, size_in_bytes}')
-          provenance=$(jq -nc --arg candidate "$candidate" --argjson run "$run" --argjson artifact "$artifact" \
-            '{candidate_tag: $candidate, run: $run, artifact: $artifact}')
+          provenance=$(jq -nc --arg candidate "$candidate" --arg mode "$PROOF_MODE" \
+            --argjson run "$run" --argjson artifact "$artifact" \
+            '{candidate_tag: $candidate, proof_mode: $mode, run: $run, artifact: $artifact}')
           artifact_id=$(jq -er .id <<< "$artifact")
           {
             echo "source_sha=$runtime_sha"
@@ -100,6 +117,8 @@ jobs:
     env:
       QWEN4_AT1_BACKEND: ${{ inputs.backend }}
       QWEN4_AT1_TAG: ${{ inputs.runtime_tag }}
+      QWEN4_AT1_PROOF_MODE: ${{ inputs.proof_mode }}
+      PYTHONUTF8: "1"
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
       CARGO_PROFILE_RELEASE_STRIP: none
       CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: none
@@ -114,7 +133,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Check out the unchanged published runtime source
+      - name: Check out the unchanged tagged runtime source
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           ref: ${{ needs.bind-release.outputs.source_sha }}
@@ -169,6 +188,7 @@ jobs:
         run: |
           uv run --python 3.12.10 --no-project python -I scripts/release/qwen4_runtime_consumer.py prepare \
             --runtime-source tagged-runtime --tag "$QWEN4_AT1_TAG" \
+            --proof-mode "$QWEN4_AT1_PROOF_MODE" \
             --backend "$QWEN4_AT1_BACKEND" --output "$QWEN4_AT1_OUT"
       - name: Build the clean consumer and require a tool chat (MLX)
         if: inputs.backend == 'mlx'
@@ -177,6 +197,7 @@ jobs:
           MODEL_PROOF_HUB_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
         run: |
           uv run --python 3.12.10 --no-project python -I scripts/release/qwen4_runtime_consumer.py run \
+            --tag "$QWEN4_AT1_TAG" --proof-mode "$QWEN4_AT1_PROOF_MODE" \
             --backend mlx --output "$QWEN4_AT1_OUT"
       - name: Build the clean consumer and require a tool chat (CUDA)
         if: inputs.backend == 'candle'
@@ -186,7 +207,7 @@ jobs:
           CANDLE_LLM_DEVICE: auto
         run: |
           call "%VCVARS%" || exit /b 1
-          uv run --python 3.12.10 --no-project python -I scripts/release/qwen4_runtime_consumer.py run --backend candle --output "%QWEN4_AT1_OUT%"
+          uv run --python 3.12.10 --no-project python -I scripts/release/qwen4_runtime_consumer.py run --tag "%QWEN4_AT1_TAG%" --proof-mode "%QWEN4_AT1_PROOF_MODE%" --backend candle --output "%QWEN4_AT1_OUT%"
       - name: Upload release consumer evidence
         id: consumer_artifact
         if: always()

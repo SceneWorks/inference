@@ -92,6 +92,20 @@ impl std::fmt::Display for FileUnreadable {
 
 impl std::error::Error for FileUnreadable {}
 
+/// A failed model load could not synchronize its actual native device or streams.
+/// The embedding host must treat that device as unverified before reuse.
+///
+/// Returned through [`Error::Backend`]. Use [`Error::load_retirement_failure`] to inspect it.
+#[derive(Debug, Error)]
+#[error("model load failed: {load}; load device synchronization also failed: {synchronization}")]
+pub struct LoadRetirementFailed {
+    /// The primary load error, including any typed cancellation or admission refusal.
+    #[source]
+    pub load: Error,
+    /// The first error returned while synchronizing the load device or streams.
+    pub synchronization: Error,
+}
+
 /// Errors surfaced across the contract.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -137,7 +151,46 @@ pub enum Error {
 /// Contract result alias.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Run the native part of a load, synchronizing on failure after its partial tensors have dropped.
+/// Keep the original error if synchronization succeeds. Successful loads need no extra barrier.
+/// The fence also runs during a panic, when there is no result to carry its error.
+pub fn with_load_failure_fence<T>(
+    synchronize: impl FnOnce() -> Result<()>,
+    load: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    struct Fence<F: FnOnce() -> Result<()>>(Option<F>);
+
+    impl<F: FnOnce() -> Result<()>> Drop for Fence<F> {
+        fn drop(&mut self) {
+            if let Some(synchronize) = self.0.take() {
+                if let Err(error) = synchronize() {
+                    eprintln!("native load panicked and synchronization failed: {error}");
+                }
+            }
+        }
+    }
+
+    let mut fence = Fence(Some(synchronize));
+    let result = load();
+    let synchronize = fence.0.take().expect("the load still owns its fence");
+    result.map_err(|load| match synchronize() {
+        Ok(()) => load,
+        Err(synchronization) => Error::backend(LoadRetirementFailed {
+            load,
+            synchronization,
+        }),
+    })
+}
+
 impl Error {
+    /// Return the two typed causes when synchronizing a failed native load also failed.
+    pub fn load_retirement_failure(&self) -> Option<&LoadRetirementFailed> {
+        match self {
+            Self::Backend(error) => error.downcast_ref(),
+            _ => None,
+        }
+    }
+
     /// Box a concrete backend error into [`Error::Backend`].
     pub fn backend<E: std::error::Error + Send + Sync + 'static>(e: E) -> Self {
         Error::Backend(Box::new(e))
@@ -153,5 +206,104 @@ impl From<String> for Error {
 impl From<&str> for Error {
     fn from(s: &str) -> Self {
         Error::Msg(s.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{with_load_failure_fence, Error};
+    use std::cell::Cell;
+
+    struct PartialTensors<'a>(&'a Cell<bool>);
+    impl Drop for PartialTensors<'_> {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    #[test]
+    fn successful_load_does_not_run_the_failure_fence() {
+        let result = with_load_failure_fence(|| panic!("successful load synchronized"), || Ok(42));
+        assert!(matches!(result, Ok(42)));
+    }
+
+    #[test]
+    fn healthy_load_failure_fence_preserves_original_typed_errors() {
+        for load in [
+            Error::Load("bad checkpoint".into()),
+            Error::Canceled,
+            crate::admit_load_memory(2, 1).unwrap_err(),
+        ] {
+            let original = std::mem::discriminant(&load);
+            let message = load.to_string();
+            let called = Cell::new(false);
+            let error = with_load_failure_fence(
+                || {
+                    assert!(!called.replace(true), "device synchronized again");
+                    Ok(())
+                },
+                || Err::<(), _>(load),
+            )
+            .unwrap_err();
+            assert!(called.get());
+            assert!(error.load_retirement_failure().is_none());
+            assert_eq!(std::mem::discriminant(&error), original);
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
+    #[test]
+    fn failed_load_fence_retains_both_errors_after_partial_tensors_drop() {
+        for load in [Error::Load("bad checkpoint".into()), Error::Canceled] {
+            let original = std::mem::discriminant(&load);
+            let message = load.to_string();
+            let dropped = Cell::new(false);
+            let called = Cell::new(false);
+            let error = with_load_failure_fence(
+                || {
+                    assert!(dropped.get(), "partial tensors still held");
+                    assert!(!called.replace(true), "device synchronized again");
+                    Err(Error::Io(std::io::Error::other("device lost")))
+                },
+                || {
+                    let _partial = PartialTensors(&dropped);
+                    Err::<(), _>(load)
+                },
+            )
+            .unwrap_err();
+            assert!(called.get());
+            assert!(matches!(error, Error::Backend(_)));
+            let failure = error.load_retirement_failure().unwrap();
+            assert_eq!(
+                std::error::Error::source(failure).unwrap().to_string(),
+                message
+            );
+            assert_eq!(std::mem::discriminant(&failure.load), original);
+            assert!(
+                matches!(&failure.synchronization, Error::Io(e) if e.to_string() == "device lost")
+            );
+        }
+    }
+
+    #[test]
+    fn panicking_load_fences_after_partial_drop_and_preserves_the_panic() {
+        let dropped = Cell::new(false);
+        let called = Cell::new(false);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_load_failure_fence::<()>(
+                || {
+                    assert!(dropped.get(), "partial tensors still held");
+                    assert!(!called.replace(true), "device synchronized again");
+                    Err(Error::Msg("injected synchronization failure".into()))
+                },
+                || {
+                    let _partial = PartialTensors(&dropped);
+                    panic!("original load panic");
+                },
+            )
+        }))
+        .unwrap_err();
+        assert!(called.get());
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"original load panic"));
     }
 }

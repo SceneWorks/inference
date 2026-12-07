@@ -3,6 +3,7 @@
 //! routes, streaming, tool-call and reasoning channels — and the request report it returns.
 
 use super::*;
+use core_llm::StrictTextLlmOutput;
 
 /// How many tokens `auto` decodes plain before it tries a Qwen4 model's MTP head, where steps run as
 /// CUDA graphs. At 26,000 tokens of context on an RTX PRO 6000 a plain step takes 12 ms, a sampled
@@ -410,6 +411,22 @@ impl TextLlm for LlamaProvider {
         on_event: &mut dyn FnMut(CoreEvent),
     ) -> CoreResult<TextLlmOutput> {
         self.generate_resolving(req, on_event, AutoResolveFlags::default())
+            .map(|completed| completed.output)
+    }
+
+    fn generate_with_strict_tool_completion(
+        &self,
+        req: &TextLlmRequest,
+        on_event: &mut dyn FnMut(CoreEvent),
+    ) -> CoreResult<StrictTextLlmOutput> {
+        self.generate_resolving(
+            req,
+            on_event,
+            AutoResolveFlags {
+                strict_tool_completion: true,
+                ..AutoResolveFlags::default()
+            },
+        )
     }
 
     /// Continuous batching across eligible [`CausalLm`] and hybrid [`Qwen35Model`] requests:
@@ -512,6 +529,7 @@ impl TextLlm for LlamaProvider {
 /// and whatever the request asked for, it runs in `small_pieces`, which cost it least.
 #[derive(Clone, Copy, Debug, Default)]
 struct AutoResolveFlags {
+    strict_tool_completion: bool,
     block_draft_withheld: bool,
     draft_model_withheld: bool,
     mtp_withheld: bool,
@@ -626,7 +644,7 @@ impl LlamaProvider {
         req: &TextLlmRequest,
         on_event: &mut dyn FnMut(CoreEvent),
         flags: AutoResolveFlags,
-    ) -> CoreResult<TextLlmOutput> {
+    ) -> CoreResult<StrictTextLlmOutput> {
         let _progress = req.install_progress();
         // Request start: a request that fails or is cancelled (anywhere below, before the record
         // is written on success) must not leave the previous request's record readable.
@@ -637,6 +655,27 @@ impl LlamaProvider {
         self.validate(req)?;
         if req.cancel.is_cancelled() {
             return Err(CoreError::Canceled); // typed pre-inference cancel
+        }
+        let tool_seg = self.tool_segmenter(req);
+        let tool_seg = if !flags.strict_tool_completion {
+            tool_seg
+        } else if req.tools.is_empty() {
+            None
+        } else {
+            let segmenter = tool_seg
+                .filter(|_| self.template.supports_strict_tool_completion())
+                .ok_or_else(|| {
+                    CoreError::Unsupported(
+                        "strict tool-call completion requires a tagged tool format".into(),
+                    )
+                })?;
+            Some(segmenter.require_close(self.tokenizer.has_dedicated_markers()))
+        };
+        #[cfg(test)]
+        if let Some(ids) = super::tests::take_scripted_tool_reply() {
+            return Ok(super::tests::finish_scripted_tool_reply(
+                self, tool_seg, ids, on_event,
+            ));
         }
         let _cancel = crate::decode::cancel::cancel_scope(&req.cancel);
         // The load's CUDA-graph policy (sc-24139) governs everything this request does on this
@@ -1488,7 +1527,6 @@ impl LlamaProvider {
         // it lifts `<tool_call>` blocks out of the answer channel (markup excluded from the streamed
         // text) and parses them into structured calls (story 7636). `None` otherwise, so a no-tools
         // request flows straight through `tool_pieces` unchanged.
-        let tool_seg = self.tool_segmenter(req);
         let tools_active = tool_seg.is_some();
 
         // Drive the internal loop; translate token-id events to contract text-delta events via
@@ -2750,6 +2788,10 @@ impl LlamaProvider {
             tokenizer.decode(&gen_u32, true)?
         };
         let thinking = (!thinking_buf.is_empty()).then_some(thinking_buf);
+        let tool_completion = tool_seg
+            .as_ref()
+            .map(ToolCallSegmenter::completion)
+            .unwrap_or_default();
         let tool_calls = tool_seg.map(|mut ts| ts.take_calls()).unwrap_or_default();
         let finish = if halt.get() {
             core_llm::FinishReason::Stop
@@ -2764,7 +2806,7 @@ impl LlamaProvider {
             finish_reason: finish,
             usage,
         });
-        Ok(TextLlmOutput {
+        let output = TextLlmOutput {
             timings: Some(GenerationTimings {
                 prefill: phase_prefill,
                 decode: phase_decode_started.elapsed(),
@@ -2780,6 +2822,10 @@ impl LlamaProvider {
             }),
             finish_reason: Some(finish),
             kv_cache: Some(kv_cache),
+        };
+        Ok(StrictTextLlmOutput {
+            output,
+            tool_completion,
         })
     }
 }

@@ -24,6 +24,8 @@ TARGETS = {"mlx": ("runtime-macos", "aarch64-apple-darwin"),
 TIERS = ("q4", "q8", "bf16")
 SLOT = "QWEN4_RELEASE_SNAPSHOT"
 WORKFLOW = ".github/workflows/qwen4-runtime-consumer.yml"
+RUNTIME_VERSION = r"runtime-[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)"
+CONSUMER_SOURCE = Path("scripts/release/qwen4_runtime_consumer/main.rs")
 sys.path.insert(0, str(ROOT))
 
 
@@ -56,8 +58,27 @@ def select_build(manifest: dict, backend: str, tier: str) -> dict:
     return build
 
 
-def unpack_ci_bundle(output: Path, tag: str, commit: str) -> dict:
+def proof_tag(candidate: str, tag: str | None, proof_mode: str) -> str:
+    from scripts.release.cut_release import promote_target
+
+    if not re.fullmatch(rf"{RUNTIME_VERSION}-rc\.(0|[1-9][0-9]*)", candidate):
+        raise ValueError("release/VERSION must contain a canonical release candidate tag")
+    if proof_mode == "candidate":
+        if tag != candidate:
+            raise ValueError("candidate proof requires the exact tag declared in release/VERSION")
+        return candidate
+    final = promote_target(candidate)
+    if tag is not None and tag != final:
+        raise ValueError("expected the final tag promoted from the candidate declared in release/VERSION")
+    return final
+
+
+def unpack_ci_bundle(output: Path, tag: str, commit: str, candidate: str, proof_mode: str) -> dict:
     provenance = json.loads((output / "bundle-provenance.json").read_bytes())
+    legacy_mode = "final" if proof_mode == "final" else None
+    if (provenance["candidate_tag"], provenance.get("proof_mode", legacy_mode)) != (candidate, proof_mode):
+        raise ValueError("hosted precheck did not bind this release candidate and proof mode")
+    proof_tag(candidate, tag, proof_mode)
     run, artifact = provenance["run"], provenance["artifact"]
     if (run["head_sha"], run["head_branch"], run["path"], run["event"], run["conclusion"]) != (
             commit, tag, ".github/workflows/ci.yml", "push", "success"):
@@ -105,10 +126,10 @@ def proof_workflow() -> dict:
     return proof
 
 
-def verify_bundle(output: Path, tag: str, commit: str, candidate: str, repo_manifest: bytes) -> dict:
-    provenance = unpack_ci_bundle(output, tag, commit)
-    if provenance["candidate_tag"] != candidate:
-        raise ValueError("hosted precheck did not bind the candidate prepared by this release source")
+def verify_bundle(
+    output: Path, tag: str, commit: str, candidate: str, proof_mode: str, repo_manifest: bytes,
+) -> dict:
+    provenance = unpack_ci_bundle(output, tag, commit, candidate, proof_mode)
     bundle = output / "bundle"
     manifest_bytes = (bundle / "runtime-manifest.json").read_bytes()
     checksums = (bundle / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
@@ -213,13 +234,10 @@ def resolve_consumer(project: Path, manifest: list[str], patches: dict, git_pin:
 
 
 def prepare(args: argparse.Namespace) -> None:
-    from scripts.release.cut_release import promote_target
-
     runtime = args.runtime_source
     candidate = (runtime / "release/VERSION").read_text(encoding="utf-8").strip()
-    tag = args.tag or promote_target(candidate)
-    if tag != promote_target(candidate) or not re.fullmatch(r"runtime-[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)", tag):
-        raise ValueError("expected the final tag promoted from the candidate declared in release/VERSION")
+    tag = proof_tag(candidate, args.tag, args.proof_mode)
+    strict = args.proof_mode == "candidate"
     bundle, target = TARGETS[args.backend]
     repo_manifest = (runtime / "release" / MANIFEST).read_bytes()
     commit = command("git", "rev-parse", "HEAD", cwd=runtime).decode().strip()
@@ -227,20 +245,28 @@ def prepare(args: argparse.Namespace) -> None:
     if not args.preflight:
         proof = proof_workflow()
         if command("git", "status", "--porcelain=v1", "--untracked-files=all", cwd=runtime):
-            raise ValueError("expected a pristine checkout of the published runtime source")
-        release = verify_bundle(args.output, tag, commit, candidate, repo_manifest)
+            raise ValueError("expected a pristine checkout of the tagged runtime source")
+        release = verify_bundle(args.output, tag, commit, candidate, args.proof_mode, repo_manifest)
     models = json.loads(repo_manifest)
     builds = {tier: select_build(models, args.backend, tier) for tier in TIERS}
     project = args.output / "consumer"
     (project / "src").mkdir(parents=True)
-    shutil.copyfile(runtime / "scripts/release/qwen4_runtime_consumer/main.rs", project / "src/main.rs")
+    # The reviewed workflow supplies the candidate probe. Final mode keeps the tagged probe.
+    if strict and proof is not None:
+        source = command("git", "show", f"{proof['sha']}:{CONSUMER_SOURCE.as_posix()}", cwd=ROOT)
+    else:
+        source = ((ROOT if strict else runtime) / CONSUMER_SOURCE).read_bytes()
+    (project / "src/main.rs").write_bytes(source)
     shutil.copyfile(runtime / "rust-toolchain.toml", project / "rust-toolchain.toml")
     # Cargo only honors patches from the top-level consumer. Port the released workspace's
     # patches as Git dependencies on the same tag, including the CUDA graph ABI fix.
     workspace = tomllib.loads((runtime / "Cargo.toml").read_text(encoding="utf-8"))
     git_pin = f'git = "{ORIGIN}", tag = "{tag}"'
     manifest = ["[package]", 'name = "qwen4-release-consumer"', 'version = "0.0.0"',
-                'edition = "2021"', "", "[dependencies]",
+                'edition = "2021"', "", "[features]", "strict-tool-completion = []"]
+    if strict:
+        manifest.append('default = ["strict-tool-completion"]')
+    manifest += ["", "[dependencies]",
                 f'runtime = {{ package = "{bundle}", {git_pin}, default-features = false }}',
                 'serde_json = "1"']
     if args.backend == "mlx":
@@ -270,6 +296,7 @@ def prepare(args: argparse.Namespace) -> None:
     write_json(args.output / "plan.json", {
         "runtime": {"commit": commit, "tag": tag, "bundle": bundle, "target": target,
                     "default_features": False, "source_bundle": release},
+        "proof_mode": args.proof_mode, "consumer_source_sha256": sha256(source),
         "proof_workflow": proof, "cargo_resolution": resolution,
         "official_manifest_sha256": sha256(repo_manifest),
         "snapshots": {tier: {"provider": build["evidence"]["provider"],
@@ -306,7 +333,17 @@ def verified_snapshot(build: dict, receipt: dict, tier: str) -> Path:
     return snapshot
 
 
-def run_tier(backend: str, tier: str, build: dict, binary: Path, output: Path) -> dict:
+def verify_model_receipt(model: dict, tier: str, *, strict: bool) -> None:
+    if model["passed"] is not True or model["tier"] != tier:
+        raise ValueError(f"the {tier} release consumer did not pass")
+    if strict and tier == "q4":
+        turns = model["conversation"]
+        if any(turns[name].get("tool_completion") != "complete"
+               for name in ("call_reply", "tool_reply", "follow_up_reply")):
+            raise ValueError("the q4 candidate receipt did not prove strict tool completion")
+
+
+def run_tier(backend: str, tier: str, build: dict, binary: Path, output: Path, *, strict: bool) -> dict:
     from scripts.ci import stage_pinned_hub_snapshots as staging
     from scripts.release import qwen4_acceptance as acceptance
 
@@ -358,8 +395,7 @@ def run_tier(backend: str, tier: str, build: dict, binary: Path, output: Path) -
             if not hardware["guard"]:
                 raise ValueError(f"MLX released runtime lacked the expected process guard record for {tier}")
         model = json.loads(model_path.read_bytes())
-        if not model["passed"] or model["tier"] != tier:
-            raise ValueError(f"the {tier} release consumer did not pass")
+        verify_model_receipt(model, tier, strict=strict)
     finally:
         if staging.snapshot_versions(base, names) != authenticated:
             raise ValueError(f"the {tier} shared-cache file identity changed during the release proof")
@@ -373,14 +409,19 @@ def run(args: argparse.Namespace) -> None:
         raise ValueError("a metadata-only preflight cannot run acceptance")
     if plan["proof_workflow"] != proof_workflow():
         raise ValueError("consumer plan came from a different proof workflow run")
+    runtime = plan["runtime"]
+    if plan["proof_mode"] != args.proof_mode or (args.tag is not None and runtime["tag"] != args.tag):
+        raise ValueError("consumer plan came from a different runtime tag or proof mode")
     project = output / "consumer"
     resolution = plan["cargo_resolution"]
     if any(sha256((project / name).read_bytes()) != resolution[digest] for name, digest in
            (("Cargo.toml", "manifest_sha256"), ("Cargo.lock", "lock_sha256"))):
         raise ValueError("consumer manifest or lock changed after the verified Cargo resolution")
+    if sha256((project / "src/main.rs").read_bytes()) != plan["consumer_source_sha256"]:
+        raise ValueError("consumer source changed after preparation")
     target = Path(os.environ["DEV_HOST_BUILD_SLOT"]) if args.backend == "candle" else output / "build"
     triple = TARGETS[args.backend][1]
-    if plan["runtime"]["target"] != triple:
+    if runtime["target"] != triple:
         raise ValueError("prepared runtime platform does not match this proof")
     # dev-host: allow-path the Windows target is the existing managed slot for this runner checkout; MLX owns its proof directory.
     subprocess.run(["cargo", "build", "--locked", "--release", "--target", triple, "--target-dir", str(target)],
@@ -389,9 +430,13 @@ def run(args: argparse.Namespace) -> None:
     shutil.copyfile(project / "Cargo.lock", output / "consumer-Cargo.lock")
     shutil.copyfile(project / "Cargo.toml", output / "consumer-Cargo.toml")
     # Each process unloads before the next tier can claim a GPU or stage a model.
-    proofs = {tier: run_tier(args.backend, tier, plan["snapshots"][tier], binary, output / tier) for tier in TIERS}
-    write_json(output / "acceptance.json", {"schema_version": 1, "item": "SW-7390", "passed": True,
-               "runtime": plan["runtime"], "official_manifest_sha256": plan["official_manifest_sha256"],
+    strict = args.proof_mode == "candidate"
+    proofs = {tier: run_tier(args.backend, tier, plan["snapshots"][tier], binary, output / tier,
+                            strict=strict) for tier in TIERS}
+    write_json(output / "acceptance.json", {"schema_version": 1, "item": "SW-7462" if strict else "SW-7390",
+               "passed": True, "proof_mode": args.proof_mode, "runtime": runtime,
+               "consumer_source_sha256": plan["consumer_source_sha256"],
+               "official_manifest_sha256": plan["official_manifest_sha256"],
                "proof_workflow": plan["proof_workflow"], "cargo_resolution": resolution,
                "github_run_id": os.environ["GITHUB_RUN_ID"], "github_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
                "runner": os.environ["RUNNER_NAME"], "proofs": proofs})
@@ -403,6 +448,7 @@ def main() -> int:
     parser.add_argument("--backend", required=True, choices=TARGETS)
     parser.add_argument("--output", required=True, type=lambda path: Path(path).resolve())
     parser.add_argument("--tag")
+    parser.add_argument("--proof-mode", choices=("final", "candidate"), default="final")
     parser.add_argument("--runtime-source", type=lambda path: Path(path).resolve(), default=ROOT)
     parser.add_argument("--preflight", action="store_true", help="generate and validate Cargo metadata without fetching or executing the runtime")
     args = parser.parse_args()
