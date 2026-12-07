@@ -17,21 +17,21 @@ use std::collections::HashMap;
 use std::f32::consts::{LOG2_E, PI};
 use std::sync::Mutex;
 
-use candle_gen::candle_core::{Device, Tensor, D};
+use candle_gen::candle_core::{DType, Device, Tensor, D};
 use candle_gen::candle_nn::ops::sigmoid;
 use candle_gen::gen_core::Quant;
 use candle_gen::{CandleError, Result};
 
-use crate::common::{join, layer_norm, sdpa_masked, Linear, Weights};
+use crate::common::{join, layer_norm, sdpa_masked, tensor_bytes, Linear, Weights};
 use crate::config::Sam3DetrConfig;
 
 const SCALE_2PI: f64 = 2.0 * PI as f64;
-const NUM_POS: usize = 128; // sine position features per axis (hidden_size / 2)
 
-/// `dim_t[i] = temperature^(2·(i/2)/NUM_POS)` (host constant).
-fn dim_t() -> Vec<f32> {
-    (0..NUM_POS)
-        .map(|i| 10000f32.powf(2.0 * ((i / 2) as f32) / NUM_POS as f32))
+/// `dim_t[i] = temperature^(2·(i/2)/num_pos)` (host constant; `num_pos = hidden_size / 2`, 128 for
+/// shipped SAM3).
+fn dim_t(num_pos: usize) -> Vec<f32> {
+    (0..num_pos)
+        .map(|i| 10000f32.powf(2.0 * ((i / 2) as f32) / num_pos as f32))
         .collect()
 }
 
@@ -153,6 +153,21 @@ impl Attn {
         self.v.quantize(quant)?;
         self.o.quantize(quant)
     }
+
+    pub(crate) fn resident_weight_bytes(&self) -> usize {
+        self.q.resident_weight_bytes()
+            + self.k.resident_weight_bytes()
+            + self.v.resident_weight_bytes()
+            + self.o.resident_weight_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_quantized(&self) -> bool {
+        self.q.is_quantized()
+            && self.k.is_quantized()
+            && self.v.is_quantized()
+            && self.o.is_quantized()
+    }
 }
 
 /// `Sam3MLP` (DETR enc/dec FFN): `fc1` → **ReLU** → `fc2` (`hidden_act = "relu"`). Shared with the
@@ -178,6 +193,10 @@ impl Ffn {
         self.fc1.quantize(quant)?;
         self.fc2.quantize(quant)
     }
+
+    pub(crate) fn resident_weight_bytes(&self) -> usize {
+        self.fc1.resident_weight_bytes() + self.fc2.resident_weight_bytes()
+    }
 }
 
 /// `Sam3DecoderMLP`: a 2- or 3-layer ReLU MLP (relu between layers, no final activation). Layers are
@@ -190,6 +209,12 @@ impl DecoderMlp {
     fn from_weights(w: &Weights, prefix: &str, num_layers: usize) -> Result<Self> {
         let layers = (1..=num_layers)
             .map(|i| Linear::load(w, &join(prefix, &format!("layer{i}"))))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { layers })
+    }
+    fn from_weights_f32(w: &Weights, prefix: &str, num_layers: usize) -> Result<Self> {
+        let layers = (1..=num_layers)
+            .map(|i| Linear::load_f32(w, &join(prefix, &format!("layer{i}"))))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self { layers })
     }
@@ -211,6 +236,10 @@ impl DecoderMlp {
         }
         Ok(())
     }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.layers.iter().map(Linear::resident_weight_bytes).sum()
+    }
 }
 
 /// `Sam3DotProductScoring`: open-vocab logit = `scale · ⟨query_proj(q), text_proj(meanpool(text))⟩`.
@@ -229,8 +258,8 @@ impl DotScoring {
     fn from_weights(w: &Weights, prefix: &str, cfg: &Sam3DetrConfig) -> Result<Self> {
         Ok(Self {
             text_mlp: DecoderMlp::from_weights(w, &join(prefix, "text_mlp"), 2)?,
-            text_mlp_out_w: w.require(&join(prefix, "text_mlp_out_norm.weight"))?,
-            text_mlp_out_b: w.require(&join(prefix, "text_mlp_out_norm.bias"))?,
+            text_mlp_out_w: w.require_f32(&join(prefix, "text_mlp_out_norm.weight"))?,
+            text_mlp_out_b: w.require_f32(&join(prefix, "text_mlp_out_norm.bias"))?,
             text_proj: Linear::load(w, &join(prefix, "text_proj"))?,
             query_proj: Linear::load(w, &join(prefix, "query_proj"))?,
             scale: 1.0 / (cfg.hidden_size as f64).sqrt(),
@@ -240,9 +269,10 @@ impl DotScoring {
     }
 
     /// `queries`: `[1, Q, D]`; `text`: `[1, L, D]`; `text_mask`: per-token validity.
-    /// Returns `pred_logits` `[1, Q]`.
+    /// Returns `pred_logits` `[1, Q]` in F32.
     fn forward(&self, queries: &Tensor, text: &Tensor, text_mask: &[i32]) -> Result<Tensor> {
         // text_mlp residual + out-norm
+        let compute_dtype = text.dtype();
         let t = self.text_mlp.forward(text)?;
         let t = t.add(text)?;
         let t = __model_proof_output!(layer_norm(
@@ -251,9 +281,9 @@ impl DotScoring {
             &self.text_mlp_out_b,
             self.eps
         ))?;
-        // masked mean over valid tokens. Valid positions need not be contiguous — the PVS path
-        // (sc-6244) concatenates valid geometry-prompt tokens *after* the text padding, so weight by
-        // the mask rather than assuming a leading valid run.
+        // masked mean over valid tokens in F32. Valid positions need not be contiguous — the PVS
+        // path (sc-6244) concatenates valid geometry-prompt tokens *after* the text padding, so
+        // weight by the mask rather than assuming a leading valid run.
         let l = text_mask.len();
         let device = t.device();
         let isv: Vec<f32> = text_mask
@@ -263,13 +293,15 @@ impl DotScoring {
         let n_valid = isv.iter().sum::<f32>().max(1.0) as f64;
         let is_valid = Tensor::from_vec(isv, (1, l, 1), device)?;
         let pooled = t
+            .to_dtype(DType::F32)?
             .broadcast_mul(&is_valid)?
             .sum(1)?
-            .affine(1.0 / n_valid, 0.0)?; // [1, D]
-        let proj_text = self.text_proj.forward(&pooled)?; // [1, D]
+            .affine(1.0 / n_valid, 0.0)?
+            .to_dtype(compute_dtype)?; // [1, D]
+        let proj_text = self.text_proj.forward(&pooled)?.to_dtype(DType::F32)?; // [1, D]
         let d = proj_text.dim(1)?;
-        let proj_q = self.query_proj.forward(queries)?; // [1, Q, D]
-                                                        // ⟨q, text⟩ over D → [1, Q]
+        let proj_q = self.query_proj.forward(queries)?.to_dtype(DType::F32)?; // [1, Q, D]
+                                                                              // ⟨q, text⟩ over D → [1, Q] in F32
         let scores = proj_q
             .broadcast_mul(&proj_text.reshape((1, 1, d))?)?
             .sum(D::Minus1)?;
@@ -280,6 +312,14 @@ impl DotScoring {
         self.text_mlp.quantize(quant)?;
         self.text_proj.quantize(quant)?;
         self.query_proj.quantize(quant)
+    }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.text_mlp.resident_weight_bytes()
+            + tensor_bytes(&self.text_mlp_out_w)
+            + tensor_bytes(&self.text_mlp_out_b)
+            + self.text_proj.resident_weight_bytes()
+            + self.query_proj.resident_weight_bytes()
     }
 }
 
@@ -300,12 +340,12 @@ struct EncoderLayer {
 impl EncoderLayer {
     fn from_weights(w: &Weights, prefix: &str, cfg: &Sam3DetrConfig) -> Result<Self> {
         Ok(Self {
-            ln1_w: w.require(&join(prefix, "layer_norm1.weight"))?,
-            ln1_b: w.require(&join(prefix, "layer_norm1.bias"))?,
-            ln2_w: w.require(&join(prefix, "layer_norm2.weight"))?,
-            ln2_b: w.require(&join(prefix, "layer_norm2.bias"))?,
-            ln3_w: w.require(&join(prefix, "layer_norm3.weight"))?,
-            ln3_b: w.require(&join(prefix, "layer_norm3.bias"))?,
+            ln1_w: w.require_f32(&join(prefix, "layer_norm1.weight"))?,
+            ln1_b: w.require_f32(&join(prefix, "layer_norm1.bias"))?,
+            ln2_w: w.require_f32(&join(prefix, "layer_norm2.weight"))?,
+            ln2_b: w.require_f32(&join(prefix, "layer_norm2.bias"))?,
+            ln3_w: w.require_f32(&join(prefix, "layer_norm3.weight"))?,
+            ln3_b: w.require_f32(&join(prefix, "layer_norm3.bias"))?,
             self_attn: Attn::from_weights(w, &join(prefix, "self_attn"), cfg)?,
             cross_attn: Attn::from_weights(w, &join(prefix, "cross_attn"), cfg)?,
             ffn: Ffn::from_weights(w, &join(prefix, "mlp"))?,
@@ -340,6 +380,23 @@ impl EncoderLayer {
         self.cross_attn.quantize(quant)?;
         self.ffn.quantize(quant)
     }
+
+    fn resident_weight_bytes(&self) -> usize {
+        tensor_bytes(&self.ln1_w)
+            + tensor_bytes(&self.ln1_b)
+            + tensor_bytes(&self.ln2_w)
+            + tensor_bytes(&self.ln2_b)
+            + tensor_bytes(&self.ln3_w)
+            + tensor_bytes(&self.ln3_b)
+            + self.self_attn.resident_weight_bytes()
+            + self.cross_attn.resident_weight_bytes()
+            + self.ffn.resident_weight_bytes()
+    }
+
+    #[cfg(test)]
+    fn any_quantized(&self) -> bool {
+        self.self_attn.all_quantized() || self.cross_attn.all_quantized()
+    }
 }
 
 /// One post-norm DETR decoder layer: query self-attn + text cross-attn + vision cross-attn (BoxRPB)
@@ -364,17 +421,17 @@ impl DecoderLayer {
     fn from_weights(w: &Weights, prefix: &str, cfg: &Sam3DetrConfig) -> Result<Self> {
         Ok(Self {
             self_attn: Attn::from_weights(w, &join(prefix, "self_attn"), cfg)?,
-            self_ln_w: w.require(&join(prefix, "self_attn_layer_norm.weight"))?,
-            self_ln_b: w.require(&join(prefix, "self_attn_layer_norm.bias"))?,
+            self_ln_w: w.require_f32(&join(prefix, "self_attn_layer_norm.weight"))?,
+            self_ln_b: w.require_f32(&join(prefix, "self_attn_layer_norm.bias"))?,
             text_attn: Attn::from_weights(w, &join(prefix, "text_cross_attn"), cfg)?,
-            text_ln_w: w.require(&join(prefix, "text_cross_attn_layer_norm.weight"))?,
-            text_ln_b: w.require(&join(prefix, "text_cross_attn_layer_norm.bias"))?,
+            text_ln_w: w.require_f32(&join(prefix, "text_cross_attn_layer_norm.weight"))?,
+            text_ln_b: w.require_f32(&join(prefix, "text_cross_attn_layer_norm.bias"))?,
             vis_attn: Attn::from_weights(w, &join(prefix, "vision_cross_attn"), cfg)?,
-            vis_ln_w: w.require(&join(prefix, "vision_cross_attn_layer_norm.weight"))?,
-            vis_ln_b: w.require(&join(prefix, "vision_cross_attn_layer_norm.bias"))?,
+            vis_ln_w: w.require_f32(&join(prefix, "vision_cross_attn_layer_norm.weight"))?,
+            vis_ln_b: w.require_f32(&join(prefix, "vision_cross_attn_layer_norm.bias"))?,
             ffn: Ffn::from_weights(w, &join(prefix, "mlp"))?,
-            mlp_ln_w: w.require(&join(prefix, "mlp_layer_norm.weight"))?,
-            mlp_ln_b: w.require(&join(prefix, "mlp_layer_norm.bias"))?,
+            mlp_ln_w: w.require_f32(&join(prefix, "mlp_layer_norm.weight"))?,
+            mlp_ln_b: w.require_f32(&join(prefix, "mlp_layer_norm.bias"))?,
             eps: cfg.layer_norm_eps,
         })
     }
@@ -418,6 +475,21 @@ impl DecoderLayer {
         self.vis_attn.quantize(quant)?;
         self.ffn.quantize(quant)
     }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.self_attn.resident_weight_bytes()
+            + tensor_bytes(&self.self_ln_w)
+            + tensor_bytes(&self.self_ln_b)
+            + self.text_attn.resident_weight_bytes()
+            + tensor_bytes(&self.text_ln_w)
+            + tensor_bytes(&self.text_ln_b)
+            + self.vis_attn.resident_weight_bytes()
+            + tensor_bytes(&self.vis_ln_w)
+            + tensor_bytes(&self.vis_ln_b)
+            + self.ffn.resident_weight_bytes()
+            + tensor_bytes(&self.mlp_ln_w)
+            + tensor_bytes(&self.mlp_ln_b)
+    }
 }
 
 /// The detector outputs needed downstream (the mask head, sc-6243, adds masks).
@@ -457,6 +529,7 @@ pub struct Sam3Detector {
     /// encoder's `vis_pos` is a pure function of the grid (a host coordinate loop + upload), so it is
     /// built once and reused across every frame of a video instead of per frame (F-016).
     vis_pos_cache: Mutex<HashMap<(usize, usize), Tensor>>,
+    compute_dtype: DType,
     cfg: Sam3DetrConfig,
 }
 
@@ -472,24 +545,28 @@ impl Sam3Detector {
             .map(|i| DecoderLayer::from_weights(w, &join(&dec_prefix, &format!("layers.{i}")), cfg))
             .collect::<Result<Vec<_>>>()?;
         let d = |n: &str| w.require(&join(&dec_prefix, n));
+        let d_f32 = |n: &str| w.require_f32(&join(&dec_prefix, n));
         Ok(Self {
             enc_layers,
             dec_layers,
-            output_ln_w: d("output_layer_norm.weight")?,
-            output_ln_b: d("output_layer_norm.bias")?,
-            box_head: DecoderMlp::from_weights(w, &join(&dec_prefix, "box_head"), 3)?,
+            output_ln_w: d_f32("output_layer_norm.weight")?,
+            output_ln_b: d_f32("output_layer_norm.bias")?,
+            // Keep tiny coordinate/presence/BoxRPB regression heads in F32 (~1.1 MB total,
+            // <0.1% of model VRAM) so iterative box refinement preserves box IoU >= 0.998.
+            box_head: DecoderMlp::from_weights_f32(w, &join(&dec_prefix, "box_head"), 3)?,
             query_embed: d("query_embed.weight")?,
-            reference_points: d("reference_points.weight")?,
+            reference_points: d_f32("reference_points.weight")?,
             presence_token: d("presence_token.weight")?,
-            presence_head: DecoderMlp::from_weights(w, &join(&dec_prefix, "presence_head"), 3)?,
-            presence_ln_w: d("presence_layer_norm.weight")?,
-            presence_ln_b: d("presence_layer_norm.bias")?,
+            presence_head: DecoderMlp::from_weights_f32(w, &join(&dec_prefix, "presence_head"), 3)?,
+            presence_ln_w: d_f32("presence_layer_norm.weight")?,
+            presence_ln_b: d_f32("presence_layer_norm.bias")?,
             presence_clamp: cfg.presence_clamp as f64,
             ref_point_head: DecoderMlp::from_weights(w, &join(&dec_prefix, "ref_point_head"), 2)?,
-            box_rpb_x: DecoderMlp::from_weights(w, &join(&dec_prefix, "box_rpb_embed_x"), 2)?,
-            box_rpb_y: DecoderMlp::from_weights(w, &join(&dec_prefix, "box_rpb_embed_y"), 2)?,
+            box_rpb_x: DecoderMlp::from_weights_f32(w, &join(&dec_prefix, "box_rpb_embed_x"), 2)?,
+            box_rpb_y: DecoderMlp::from_weights_f32(w, &join(&dec_prefix, "box_rpb_embed_y"), 2)?,
             scoring: DotScoring::from_weights(w, &join(prefix, "dot_product_scoring"), cfg)?,
             vis_pos_cache: Mutex::new(HashMap::new()),
+            compute_dtype: w.dtype(),
             cfg: cfg.clone(),
         })
     }
@@ -512,8 +589,54 @@ impl Sam3Detector {
         self.scoring.quantize(quant)
     }
 
+    /// Selective quantization for OPT-24: quantizes encoder/decoder attentions + FFNs,
+    /// `ref_point_head`, and `scoring` while keeping the tiny F32 `box_head`, `presence_head`, and
+    /// `box_rpb_{x,y}` regression heads dense F32 so iterative box refinement preserves IoU >= 0.998.
+    pub(crate) fn quantize_selective(&mut self, quant: Quant) -> Result<()> {
+        for l in &mut self.enc_layers {
+            l.quantize(quant)?;
+        }
+        for l in &mut self.dec_layers {
+            l.quantize(quant)?;
+        }
+        self.ref_point_head.quantize(quant)?;
+        self.scoring.quantize(quant)
+    }
+
+    /// Resident weight bytes for this DETR detector.
+    pub fn resident_weight_bytes(&self) -> usize {
+        self.enc_layers
+            .iter()
+            .map(EncoderLayer::resident_weight_bytes)
+            .sum::<usize>()
+            + self
+                .dec_layers
+                .iter()
+                .map(DecoderLayer::resident_weight_bytes)
+                .sum::<usize>()
+            + tensor_bytes(&self.output_ln_w)
+            + tensor_bytes(&self.output_ln_b)
+            + self.box_head.resident_weight_bytes()
+            + tensor_bytes(&self.query_embed)
+            + tensor_bytes(&self.reference_points)
+            + tensor_bytes(&self.presence_token)
+            + self.presence_head.resident_weight_bytes()
+            + tensor_bytes(&self.presence_ln_w)
+            + tensor_bytes(&self.presence_ln_b)
+            + self.ref_point_head.resident_weight_bytes()
+            + self.box_rpb_x.resident_weight_bytes()
+            + self.box_rpb_y.resident_weight_bytes()
+            + self.scoring.resident_weight_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn any_quantized(&self) -> bool {
+        self.enc_layers.iter().any(EncoderLayer::any_quantized)
+    }
+
     /// `vision_feature`: the 72² FPN feature **NHWC** `[1, H, W, 256]`; `text`: `[1, L, 256]`.
-    /// `text_mask`: per-text-token validity (`1`/`0`). Returns concept logits, boxes, presence.
+    /// `text_mask`: per-text-token validity (`1`/`0`). Returns concept logits, boxes, presence
+    /// (always in F32 for box-refinement and post-processing accuracy).
     pub fn forward(
         &self,
         vision_feature: &Tensor,
@@ -524,7 +647,17 @@ impl Sam3Detector {
         let hw = h * w;
         let d = self.cfg.hidden_size;
         let device = vision_feature.device().clone();
-        let vision = vision_feature.reshape((1, hw, d))?;
+        let vision_in = if vision_feature.dtype() == self.compute_dtype {
+            vision_feature.clone()
+        } else {
+            vision_feature.to_dtype(self.compute_dtype)?
+        };
+        let text_in = if text.dtype() == self.compute_dtype {
+            text.clone()
+        } else {
+            text.to_dtype(self.compute_dtype)?
+        };
+        let vision = vision_in.reshape((1, hw, d))?;
         // The sine position embedding is a pure function of (h, w, d); cache it so a video's per-frame
         // detector passes reuse one build instead of rebuilding it every frame (F-016).
         let vis_pos = {
@@ -532,18 +665,19 @@ impl Sam3Detector {
             match cache.get(&(h, w)) {
                 Some(t) => t.clone(),
                 None => {
-                    let t = sine_position_embedding_flat(h, w, d, &device)?; // [1, HW, D]
+                    let t = sine_position_embedding_flat(h, w, d, &device)?
+                        .to_dtype(self.compute_dtype)?; // [1, HW, D]
                     cache.insert((h, w), t.clone());
                     t
                 }
             }
         };
-        let text_key_mask = text_key_mask(text_mask, &device)?;
+        let text_key_mask = text_key_mask(text_mask, &device)?.to_dtype(self.compute_dtype)?;
 
         // --- encoder ---
         let mut enc = vision;
         for layer in &self.enc_layers {
-            enc = layer.forward(&enc, &vis_pos, text, Some(&text_key_mask))?;
+            enc = layer.forward(&enc, &vis_pos, &text_in, Some(&text_key_mask))?;
         }
 
         // --- decoder ---
@@ -551,6 +685,8 @@ impl Sam3Detector {
         let query_embeds = self.query_embed.reshape((1, q, d))?;
         let presence = self.presence_token.reshape((1, 1, d))?;
         let mut hidden = Tensor::cat(&[&presence, &query_embeds], 1)?; // [1, 1+Q, D]
+                                                                       // Keep iterative reference_boxes in F32 across all decoder layers to avoid 7-bit BF16
+                                                                       // mantissa drift in inverse_sigmoid / sigmoid box refinement.
         let mut reference_boxes = sigmoid(&self.reference_points.reshape((1, q, 4))?)?;
 
         // The post-loop output reads `last_*`, only set inside the loop; a zero-decoder-layer config
@@ -566,8 +702,10 @@ impl Sam3Detector {
         let mut last_offsets = None;
 
         for layer in &self.dec_layers {
-            // conditional query positions from the current reference boxes
-            let query_sine = self.encode_boxes(&reference_boxes)?; // [1, Q, 4*128]
+            // conditional query positions from the current reference boxes (sine PE in F32 -> compute_dtype)
+            let query_sine = self
+                .encode_boxes(&reference_boxes)?
+                .to_dtype(self.compute_dtype)?; // [1, Q, 4*(D/2)]
             let query_pos = self.ref_point_head.forward(&query_sine)?; // [1, Q, D]
             let query_pos_padded = query_pos.pad_with_zeros(1, 1, 0)?; // presence row = 0
                                                                        // BoxRPB bias, padded with a zero row for the presence query
@@ -577,7 +715,7 @@ impl Sam3Detector {
             hidden = layer.forward(
                 &hidden,
                 &query_pos_padded,
-                text,
+                &text_in,
                 Some(&text_key_mask),
                 &enc,
                 &vis_pos,
@@ -597,13 +735,13 @@ impl Sam3Detector {
             last_ref_input = Some(reference_boxes.clone());
             last_query_hidden = Some(query_hidden.clone());
 
-            // iterative box refinement. `delta` is box_head(query_hidden) for THIS layer; on the final
-            // layer it equals the post-loop `offsets`, so record + reuse it (F-070).
-            let delta = self.box_head.forward(&query_hidden)?;
+            // iterative box refinement in F32. `delta` is box_head(query_hidden) for THIS layer;
+            // on the final layer it equals the post-loop `offsets`, so record + reuse it (F-070).
+            let delta = self.box_head.forward(&query_hidden.to_dtype(DType::F32)?)?;
             last_offsets = Some(delta.clone());
             reference_boxes = sigmoid(&delta.add(&inverse_sigmoid(&reference_boxes)?)?)?;
 
-            // presence
+            // presence (F32 scalar logit)
             let presence_hidden = hidden.narrow(1, 0, 1)?; // [1, 1, D]
             let p = layer_norm(
                 &presence_hidden,
@@ -611,7 +749,10 @@ impl Sam3Detector {
                 &self.presence_ln_b,
                 self.cfg.layer_norm_eps,
             )?;
-            let p = self.presence_head.forward(&p)?.reshape((1, 1))?;
+            let p = self
+                .presence_head
+                .forward(&p.to_dtype(DType::F32)?)?
+                .reshape((1, 1))?;
             last_presence = Some(clamp(&p, -self.presence_clamp, self.presence_clamp)?);
         }
 
@@ -619,12 +760,12 @@ impl Sam3Detector {
         let ref_input = last_ref_input.unwrap();
         let presence_logits = last_presence.unwrap();
 
-        // final boxes: sigmoid(inv_sigmoid(ref_input) + box_head(query_hidden)) → xyxy. Reuse the
-        // final layer's already-computed box_head output (F-070).
+        // final boxes in F32: sigmoid(inv_sigmoid(ref_input) + box_head(query_hidden)) → xyxy.
+        // Reuse the final layer's already-computed box_head output (F-070).
         let offsets = last_offsets.unwrap();
         let boxes_cxcywh = sigmoid(&inverse_sigmoid(&ref_input)?.add(&offsets)?)?;
         let pred_boxes = cxcywh_to_xyxy(&boxes_cxcywh)?;
-        let pred_logits = self.scoring.forward(&query_hidden, text, text_mask)?;
+        let pred_logits = self.scoring.forward(&query_hidden, &text_in, text_mask)?;
 
         Ok(DetectorOutput {
             pred_logits,
@@ -635,13 +776,14 @@ impl Sam3Detector {
         })
     }
 
-    /// `encode_boxes` (sine box embedding): `[1, Q, 4]` cxcywh → `[1, Q, 4·128]` (pos_y, x, w, h).
+    /// `encode_boxes` (sine box embedding): `[1, Q, 4]` cxcywh (F32) → `[1, Q, 4·(D/2)]` (pos_y, x, w, h).
     fn encode_boxes(&self, boxes: &Tensor) -> Result<Tensor> {
         let device = boxes.device();
-        let dim_t = Tensor::from_vec(dim_t(), (1, 1, NUM_POS), device)?;
+        let num_pos = self.cfg.hidden_size / 2;
+        let dim_t = Tensor::from_vec(dim_t(num_pos), (1, 1, num_pos), device)?;
         let comp = |idx: usize| -> Result<Tensor> {
             let e = boxes.narrow(D::Minus1, idx, 1)?.affine(SCALE_2PI, 0.0)?; // [1, Q, 1]
-            let raw = e.broadcast_div(&dim_t)?; // [1, Q, 128]
+            let raw = e.broadcast_div(&dim_t)?; // [1, Q, D/2]
             sincos_interleave(&raw)
         };
         // reference order: cat(pos_y, pos_x, pos_w, pos_h) → indices (1, 0, 2, 3)
@@ -657,7 +799,7 @@ impl Sam3Detector {
         let device = reference_boxes.device();
         let q = reference_boxes.dim(1)?;
         let nh = self.cfg.num_attention_heads;
-        let boxes_xyxy = cxcywh_to_xyxy(reference_boxes)?; // [1, Q, 4]
+        let boxes_xyxy = cxcywh_to_xyxy(reference_boxes)?; // [1, Q, 4] in F32
         let coords_h = Tensor::from_vec(
             (0..h).map(|i| i as f32 / h as f32).collect::<Vec<f32>>(),
             (1, 1, h, 1),
@@ -673,10 +815,10 @@ impl Sam3Detector {
         let idx_x = Tensor::from_vec(vec![0u32, 2u32], 2, device)?;
         let by = boxes_xyxy.index_select(&idx_y, 2)?.reshape((1, q, 1, 2))?;
         let bx = boxes_xyxy.index_select(&idx_x, 2)?.reshape((1, q, 1, 2))?;
-        let dy = coords_h.broadcast_sub(&by)?; // [1, Q, H, 2]
-        let dx = coords_w.broadcast_sub(&bx)?; // [1, Q, W, 2]
-        let dy = self.box_rpb_y.forward(&log_scale(&dy)?)?; // [1, Q, H, nh]
-        let dx = self.box_rpb_x.forward(&log_scale(&dx)?)?; // [1, Q, W, nh]
+        let dy = coords_h.broadcast_sub(&by)?; // [1, Q, H, 2] in F32
+        let dx = coords_w.broadcast_sub(&bx)?; // [1, Q, W, 2] in F32
+        let dy = self.box_rpb_y.forward(&log_scale(&dy)?)?; // [1, Q, H, nh] in F32
+        let dx = self.box_rpb_x.forward(&log_scale(&dx)?)?; // [1, Q, W, nh] in F32
                                                             // rpb[b,q,h,w,head] = dy[b,q,h,head] + dx[b,q,w,head]
         let rpb = dy
             .reshape(vec![1, q, h, 1, nh])?
@@ -684,7 +826,8 @@ impl Sam3Detector {
         Ok(rpb
             .reshape(vec![1, q, h * w, nh])?
             .permute([0, 3, 1, 2])?
-            .contiguous()?) // [1, nh, Q, HW]
+            .contiguous()?
+            .to_dtype(self.compute_dtype)?) // [1, nh, Q, HW]
     }
 }
 
@@ -707,8 +850,8 @@ pub(crate) fn sine_position_embedding_flat(
     d: usize,
     device: &Device,
 ) -> Result<Tensor> {
-    let np = d / 2; // 128
-    let dt = dim_t();
+    let np = d / 2; // 128 for shipped SAM3
+    let dt = dim_t(np);
     let eps = 1e-6f32;
     let mut out = vec![0f32; h * w * d];
     // sin(even)/cos(odd) interleave of v/dim_t into a 128-slice

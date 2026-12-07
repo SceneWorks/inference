@@ -408,9 +408,12 @@ impl SourceTrainingSession for CandleSession {
                     gen_core_flux3::training::policy::accumulation_loss_scale(self.accumulation)
                         .map_err(Error::from)?
                         / indices.len() as f32;
-                let (scaled_loss, gradients) =
-                    self.graph
-                        .loss_and_grads(&samples, &target, weight * scale)?;
+                let (scaled_loss, gradients) = self.graph.loss_and_grads_with_checkpointing(
+                    &samples,
+                    &target,
+                    weight * scale,
+                    self.options.gradient_checkpointing,
+                )?;
                 raw_loss += scaled_loss / scale / indices.len() as f32;
                 accumulate_grads(&mut self.pending, gradients, &vars)?;
             }
@@ -571,6 +574,7 @@ mod tests {
         TrainingOptions {
             precision: TrainingPrecision::F32,
             workflow: Workflow::PairedEdit,
+            gradient_checkpointing: false,
             caption_dropout: 0.5,
             max_sequence_length: 512,
             center_crop: true,

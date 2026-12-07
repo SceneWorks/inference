@@ -1,5 +1,19 @@
 # Vendored `candle-core` — CUDA-graph parameter cache (sc-24441)
 
+SW-7442 (`OPT-15`, 2026-12-06): `src/cuda_backend/device.rs` and `src/cuda_backend/mod.rs` add
+the scoped thread-local `CudaDevice::with_async_h2d_staging` / `CudaH2dStagingSink` seam used by
+`candle-layers::pinned_prefetch::PinnedBlockPrefetcher` and `CandleBlockStack` for E11 droppable
+double-buffered pinned H2D block prefetch when `window_size >= 2`. With no active staging scope
+(including 1-block optimized composition, resident passes, and off-CUDA), `alloc_zeros`, `clone_htod`,
+and `memcpy_htod` take the unchanged single-stream path with zero overhead. In addition,
+`slice_ptr` in `src/cuda_backend/mod.rs` now takes the launching `&cudarc::driver::CudaStream`
+(`dev.cuda_stream()`) via `CudaView::view_ptr(stream)` — and write destinations in `const_set` and
+`copy2d` use `slice_ptr_mut` via `CudaViewMut::view_ptr_mut(stream)` — instead of querying
+`v.stream()`. This ensures cross-stream ops (e.g. `.to_dtype()` casts inside `load_block` reading
+a tensor allocated on the transfer stream) wait on the slice's write event on the launching stream
+and record the read/write `SyncOnDrop` event after the kernel launch, preventing cross-stream RAW
+and UAF data races when cudarc event tracking is active.
+
 SW-6925 adds `src/cuda_backend/proof_pool.rs` and two constructor calls. The explicit
 `SCENEWORKS_CUDA_PROOF_POOL_BYTES` byte count installs a private CUDA stream-ordered
 pool with driver-enforced `CUmemPoolProps.maxSize` before streams/library handles

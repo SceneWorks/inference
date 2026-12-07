@@ -328,12 +328,11 @@ impl Sd3Generator {
             .and_then(|exec| exec.effective_memory_for(req))
             .or(req.memory)
             .unwrap_or_default();
-        if memory.tile_vae_decode || memory.chunk_attention || memory.stream_transformer_blocks {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{}: bounded decode, attention chunking, and transformer windowing are Missing",
-                self.model_id()
-            )));
-        }
+        let resolved_memory = memory_strategy::resolve_request_memory_options(
+            self.model_id(),
+            &memory,
+            !self.adapters.is_empty(),
+        )?;
         let pipe = Pipeline::load(
             &self.root,
             &self.device,
@@ -357,31 +356,55 @@ impl Sd3Generator {
                 .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
         };
         let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
-        let images = if memory.stage_residency {
-            let warm = (
-                evict_warm_for_staged(&self.components),
-                evict_warm_for_staged(&self.vae_encoder),
-            );
-            release_warm_after_synchronize(&self.device, warm)?;
-            let verify = || {
-                self.load_receipt
-                    .as_ref()
-                    .ok_or_else(|| candle_gen::CandleError::Msg("SD3.5 receipt missing".into()))?
-                    .ensure_unchanged()
-                    .map_err(|error| candle_gen::CandleError::Msg(error.to_string()))
-            };
-            pipe.render_staged_planned(req, &run, start_step, on_progress, &verify)?
-        } else {
-            let components = self.components(&pipe)?;
-            let encoder = if start_step > 0 {
-                Some(self.vae_encoder(&pipe)?)
-            } else {
-                None
-            };
-            pipe.render_planned(req, &run, &components, encoder.as_deref(), on_progress)?
-        };
+        let (images_res, step_cache) =
+            candle_gen::step_cache::with_step_cache(req.step_cache, || -> gen_core::Result<_> {
+                if memory.stage_residency {
+                    let warm = (
+                        evict_warm_for_staged(&self.components),
+                        evict_warm_for_staged(&self.vae_encoder),
+                    );
+                    release_warm_after_synchronize(&self.device, warm)?;
+                    let verify = || {
+                        self.load_receipt
+                            .as_ref()
+                            .ok_or_else(|| {
+                                candle_gen::CandleError::Msg("SD3.5 receipt missing".into())
+                            })?
+                            .ensure_unchanged()
+                            .map_err(|error| candle_gen::CandleError::Msg(error.to_string()))
+                    };
+                    Ok(pipe.render_staged_planned(
+                        req,
+                        &run,
+                        start_step,
+                        resolved_memory.decode_tiling.as_ref(),
+                        resolved_memory.attn_scores_budget,
+                        resolved_memory.stream_window_size,
+                        on_progress,
+                        &verify,
+                    )?)
+                } else {
+                    let components = self.components(&pipe)?;
+                    let encoder = if start_step > 0 {
+                        Some(self.vae_encoder(&pipe)?)
+                    } else {
+                        None
+                    };
+                    Ok(pipe.render_planned(
+                        req,
+                        &run,
+                        &components,
+                        encoder.as_deref(),
+                        resolved_memory.decode_tiling.as_ref(),
+                        resolved_memory.attn_scores_budget,
+                        on_progress,
+                    )?)
+                }
+            });
+        let images = images_res?;
         let mut report = gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
         report.low_res_start = plan.low_res_start_execution_report("bf16", 2, "base_mmdit")?;
+        report.step_cache = step_cache;
         Ok(report)
     }
 }

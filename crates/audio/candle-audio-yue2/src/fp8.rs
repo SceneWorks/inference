@@ -210,6 +210,11 @@ pub fn prepare_fp8_ar(lm: &mut Yue2Lm) -> gen_core::Result<Fp8Status> {
         return Ok(status(lm));
     }
     check_fp8_request(lm.tier(), lm.dtype(), lm.device())?;
+    if lm.layer_residency().is_host_streamed() {
+        return Err(unsupported(
+            "FP8 AR mode cannot be combined with host-streamed layer residency",
+        ));
+    }
     if lm.ar_offloaded() {
         return Err(unsupported(
             "the AR path is offloaded; restore it before preparing FP8",

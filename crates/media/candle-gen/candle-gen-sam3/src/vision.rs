@@ -15,13 +15,14 @@
 
 use std::sync::Arc;
 
-use candle_gen::candle_core::{Device, Tensor};
+use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::gen_core::Quant;
 use candle_gen::rope::{RopeLayout, RopeMath, RopeSpec};
 use candle_gen::{CandleError, Result};
 
 use crate::common::{
-    conv2d_nhwc, conv_transpose2d_nhwc, join, layer_norm, maxpool2d_nhwc, sdpa, Linear, Weights,
+    conv2d_nchw, conv2d_nhwc, conv_transpose2d_nhwc, join, layer_norm, maxpool2d_nhwc, sdpa,
+    tensor_bytes, Linear, Weights,
 };
 use crate::config::Sam3VisionConfig;
 
@@ -170,6 +171,15 @@ impl Mlp {
         self.fc1.quantize(quant)?;
         self.fc2.quantize(quant)
     }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.fc1.resident_weight_bytes() + self.fc2.resident_weight_bytes()
+    }
+
+    #[cfg(test)]
+    fn any_quantized(&self) -> bool {
+        self.fc1.is_quantized() || self.fc2.is_quantized()
+    }
 }
 
 /// RoPE self-attention (separate q/k/v/o projections). Operates on NHWC `[b, H, W, C]`
@@ -223,6 +233,21 @@ impl Attention {
         self.v.quantize(quant)?;
         self.o.quantize(quant)
     }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.q.resident_weight_bytes()
+            + self.k.resident_weight_bytes()
+            + self.v.resident_weight_bytes()
+            + self.o.resident_weight_bytes()
+    }
+
+    #[cfg(test)]
+    fn any_quantized(&self) -> bool {
+        self.q.is_quantized()
+            || self.k.is_quantized()
+            || self.v.is_quantized()
+            || self.o.is_quantized()
+    }
 }
 
 /// One pre-norm ViT layer: (windowed) RoPE attention + GELU MLP.
@@ -257,10 +282,10 @@ impl ViTLayer {
             (cfg.window_size, 1.0)
         };
         Ok(Self {
-            norm1_w: w.require(&join(prefix, "layer_norm1.weight"))?,
-            norm1_b: w.require(&join(prefix, "layer_norm1.bias"))?,
-            norm2_w: w.require(&join(prefix, "layer_norm2.weight"))?,
-            norm2_b: w.require(&join(prefix, "layer_norm2.bias"))?,
+            norm1_w: w.require_f32(&join(prefix, "layer_norm1.weight"))?,
+            norm1_b: w.require_f32(&join(prefix, "layer_norm1.bias"))?,
+            norm2_w: w.require_f32(&join(prefix, "layer_norm2.weight"))?,
+            norm2_b: w.require_f32(&join(prefix, "layer_norm2.bias"))?,
             attn: Attention::load(w, &join(prefix, "attention"), cfg.num_attention_heads, hd)?,
             mlp: Mlp::load(w, &join(prefix, "mlp"))?,
             rope: RopeTable::new(end, scale, cfg.rope_theta, hd, device)?,
@@ -287,6 +312,20 @@ impl ViTLayer {
     fn quantize(&mut self, quant: Quant) -> Result<()> {
         self.attn.quantize(quant)?;
         self.mlp.quantize(quant)
+    }
+
+    fn resident_weight_bytes(&self) -> usize {
+        tensor_bytes(&self.norm1_w)
+            + tensor_bytes(&self.norm1_b)
+            + tensor_bytes(&self.norm2_w)
+            + tensor_bytes(&self.norm2_b)
+            + self.attn.resident_weight_bytes()
+            + self.mlp.resident_weight_bytes()
+    }
+
+    #[cfg(test)]
+    fn any_quantized(&self) -> bool {
+        self.attn.any_quantized() || self.mlp.any_quantized()
     }
 }
 
@@ -329,14 +368,35 @@ impl Backbone {
         Ok(Self {
             patch_w,
             pos_embed: w.require(&join(prefix, "embeddings.position_embeddings"))?,
-            front_norm_w: w.require(&join(prefix, "layer_norm.weight"))?,
-            front_norm_b: w.require(&join(prefix, "layer_norm.bias"))?,
+            front_norm_w: w.require_f32(&join(prefix, "layer_norm.weight"))?,
+            front_norm_b: w.require_f32(&join(prefix, "layer_norm.bias"))?,
             layers,
             patch_size: cfg.patch_size,
             grid: cfg.grid(),
             pretrain_grid: cfg.pretrain_grid(),
             eps: cfg.layer_norm_eps,
         })
+    }
+
+    pub(crate) fn compute_dtype(&self) -> DType {
+        self.patch_w.dtype()
+    }
+
+    pub(crate) fn resident_weight_bytes(&self) -> usize {
+        tensor_bytes(&self.patch_w)
+            + tensor_bytes(&self.pos_embed)
+            + tensor_bytes(&self.front_norm_w)
+            + tensor_bytes(&self.front_norm_b)
+            + self
+                .layers
+                .iter()
+                .map(ViTLayer::resident_weight_bytes)
+                .sum::<usize>()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn any_quantized(&self) -> bool {
+        self.layers.iter().any(ViTLayer::any_quantized)
     }
 
     /// Tile the `[1, pg², C]` position embedding to `[1, grid, grid, C]`. The shipped config has
@@ -360,8 +420,19 @@ impl Backbone {
     /// `[1, grid, grid, C]`. The patch-embed conv runs directly on NCHW (torch-native OIHW kernel);
     /// the rest of the backbone is channels-last.
     pub(crate) fn forward(&self, pixel_values: &Tensor) -> Result<Tensor> {
-        let x =
-            __model_proof_output!(pixel_values.conv2d(&self.patch_w, 0, self.patch_size, 1, 1))?; // [1, C, grid, grid]
+        let pixels = if pixel_values.dtype() == self.patch_w.dtype() {
+            pixel_values.clone()
+        } else {
+            pixel_values.to_dtype(self.patch_w.dtype())?
+        };
+        let x = __model_proof_output!(conv2d_nchw(
+            &pixels,
+            &self.patch_w,
+            0,
+            self.patch_size,
+            1,
+            1
+        ))?; // [1, C, grid, grid]
         let x = x.permute([0, 2, 3, 1])?.contiguous()?; // NHWC
         let mut x = x.broadcast_add(&self.tiled_pos()?)?;
         x = __model_proof_output!(layer_norm(
@@ -431,7 +502,11 @@ impl FpnLayer {
 
     /// `x`: NHWC `[1, 72, 72, 1024]`. Returns NHWC `[1, Hs, Ws, fpn_dim]`.
     pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let mut h = x.clone();
+        let mut h = if x.dtype() == self.proj1_w.dtype() {
+            x.clone()
+        } else {
+            x.to_dtype(self.proj1_w.dtype())?
+        };
         let n = self.up_stages.len();
         for (i, (w, b)) in self.up_stages.iter().enumerate() {
             h = conv_transpose2d_nhwc(&h, w, b, 2)?;
@@ -444,6 +519,17 @@ impl FpnLayer {
         }
         let h = conv2d_nhwc(&h, &self.proj1_w, Some(&self.proj1_b), 1, 0)?; // 1×1
         conv2d_nhwc(&h, &self.proj2_w, Some(&self.proj2_b), 1, 1) // 3×3 pad 1
+    }
+
+    pub(crate) fn resident_weight_bytes(&self) -> usize {
+        self.up_stages
+            .iter()
+            .map(|(w, b)| tensor_bytes(w) + tensor_bytes(b))
+            .sum::<usize>()
+            + tensor_bytes(&self.proj1_w)
+            + tensor_bytes(&self.proj1_b)
+            + tensor_bytes(&self.proj2_w)
+            + tensor_bytes(&self.proj2_b)
     }
 }
 
@@ -533,6 +619,26 @@ impl Sam3VisionEncoder {
     /// segmenter quantizes in place. The FPN neck is all convs and stays dense.
     pub(crate) fn quantize_backbone(&mut self, quant: Quant) -> Result<()> {
         Arc::make_mut(&mut self.backbone).quantize(quant)
+    }
+
+    /// Compute dtype of this vision encoder's backbone (`DType::F32` or `DType::BF16`).
+    pub fn compute_dtype(&self) -> DType {
+        self.backbone.compute_dtype()
+    }
+
+    /// Resident weight bytes for the shared PE backbone plus detector FPN neck.
+    pub fn resident_weight_bytes(&self) -> usize {
+        self.backbone.resident_weight_bytes()
+            + self
+                .fpn_layers
+                .iter()
+                .map(FpnLayer::resident_weight_bytes)
+                .sum::<usize>()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backbone_any_quantized(&self) -> bool {
+        self.backbone.any_quantized()
     }
 }
 

@@ -446,6 +446,22 @@ fn try_fused_gdn_qkv_prep(
     Ok(Some((q, k, v)))
 }
 
+/// Pick the 1D Metal threadgroup width for `total` work items (`1..=256`).
+///
+/// Computed in unsigned `usize` rather than a cascading signed `i32` `if/else if/else .max(1)`
+/// chain, which `rustc 1.96.0` (LLVM 22 AArch64) miscompiles under `-O` by eliding both upper
+/// clamps (`>= 256` and `>= 64`) and returning `total.max(1)` directly — triggering a Metal
+/// `threadgroup > 1024` launch failure on prefill shapes such as `[1, 226, 48] = 10848`.
+#[inline]
+pub(crate) fn gdn_1d_threadgroup(total: usize) -> i32 {
+    match total {
+        256.. => 256,
+        64..=255 => 64,
+        1..=63 => total as i32,
+        0 => 1,
+    }
+}
+
 fn try_fused_gdn_gates_prep(
     a_in: &Array,
     b_in: &Array,
@@ -494,13 +510,7 @@ fn try_fused_gdn_gates_prep(
             })
             .as_ref()
             .map_err(|e| Error::Msg(format!("gdn_gates_prep kernel: {e}")))?;
-        let tg = if total_elems >= 256 {
-            256
-        } else if total_elems >= 64 {
-            64
-        } else {
-            total_elems.max(1)
-        };
+        let tg = gdn_1d_threadgroup(a_in.size());
         let grid_x = ((total_elems + tg - 1) / tg) * tg;
         Ok(kernel
             .apply()
@@ -1590,6 +1600,31 @@ impl ConvTrace {
         }
         slice_seq(&self.cat, ti + 1, ti + 1 + self.tail)
     }
+
+    /// Extract a single batch row `[1, K - 1 + S, C]` from a batched conv trace `[B, K - 1 + S, C]`.
+    pub fn slice_batch(&self, row: i32) -> Result<Self> {
+        let b = self.cat.shape()[0];
+        if row < 0 || row >= b {
+            return Err(Error::Msg(format!(
+                "ConvTrace::slice_batch: row {row} outside batch {b}"
+            )));
+        }
+        let cat = if b == 1 {
+            self.cat.clone()
+        } else {
+            slice_axis(&self.cat, 0, row, row + 1)?
+        };
+        Ok(Self {
+            cat,
+            tokens: self.tokens,
+            tail: self.tail,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_raw(cat: Array, tokens: i32, tail: i32) -> Self {
+        Self { cat, tokens, tail }
+    }
 }
 
 /// [`causal_depthwise_conv`] returning the [`ConvTrace`] (the conv input) instead of only the final
@@ -1612,17 +1647,20 @@ pub fn causal_depthwise_conv_traced_f32_accum(
     causal_depthwise_conv_traced_impl(x, weight, conv_state, true)
 }
 
-/// [`causal_depthwise_conv_traced_f32_accum`] for Qwen4, the tokens of a decode or verify step in one
-/// kernel. Other models keep their operations, as [`decode_kernels`](super::decode_kernels) says.
+/// [`causal_depthwise_conv_traced`] / [`causal_depthwise_conv_traced_f32_accum`] for the profiles
+/// that run [`decode_kernels`](super::decode_kernels), computing the tokens of a decode or verify
+/// step in one kernel. Falls back to the unfused op chain off-GPU, in composable mode, for
+/// `s > CHAIN_CONV_MAX_S`, or with [`GDN_KERNEL`](crate::switches::GDN_KERNEL) off.
 pub(crate) fn causal_depthwise_conv_traced_fused(
     x: &Array,
     weight: &Array,
     conv_state: &Array,
+    accumulate_f32: bool,
 ) -> Result<(Array, ConvTrace)> {
     let s = x.shape()[1];
     if super::decode_kernels::kernel_stream().is_some() && s <= CHAIN_CONV_MAX_S {
         let parents: Vec<i32> = (-1..s - 1).collect();
-        let fused = try_fused_gdn_tree_conv1d(x, weight, conv_state, &parents, true)?;
+        let fused = try_fused_gdn_tree_conv1d(x, weight, conv_state, &parents, accumulate_f32)?;
         if let Some((out, cat)) = fused {
             let trace = ConvTrace {
                 cat,
@@ -1632,7 +1670,7 @@ pub(crate) fn causal_depthwise_conv_traced_fused(
             return Ok((out, trace));
         }
     }
-    causal_depthwise_conv_traced_f32_accum(x, weight, conv_state)
+    causal_depthwise_conv_traced_impl(x, weight, conv_state, accumulate_f32)
 }
 
 fn causal_depthwise_conv_traced_impl(
@@ -1834,13 +1872,7 @@ fn try_fused_gdn_tree_conv1d(
             })
             .as_ref()
             .map_err(|e| Error::Msg(format!("gdn_tree_conv1d kernel: {e}")))?;
-        let tg = if c >= 256 {
-            256
-        } else if c >= 64 {
-            64
-        } else {
-            c
-        };
+        let tg = gdn_1d_threadgroup(c as usize);
         let grid_x = ((c + tg - 1) / tg) * tg;
         Ok(kernel
             .apply()
@@ -2214,6 +2246,61 @@ impl DeltaNetCache {
         if let Some(w) = self.window.as_mut() {
             w.open = false;
         }
+    }
+
+    /// Whether this cache currently has an open checkpoint window recording per-token states.
+    pub fn is_recording(&self) -> bool {
+        self.window.as_ref().is_some_and(|w| w.open)
+    }
+
+    /// Push every recorded `(conv.cat, ssm)` array in an open checkpoint window so sequential layer
+    /// streaming evaluates and detaches them at the layer boundary without pinning streamed weights.
+    pub fn push_checkpoint_arrays(&self, out: &mut Vec<Array>) {
+        if let Some(w) = self.window.as_ref().filter(|w| w.open) {
+            for chunk in &w.chunks {
+                out.push(chunk.conv.cat.clone());
+                out.push(chunk.ssm.clone());
+            }
+        }
+    }
+
+    /// Validate that an open checkpoint window can record `t` additional tokens before running a
+    /// batched recurrence step.
+    pub fn check_recording_capacity(&self, t: i32) -> Result<()> {
+        if let Some(w) = self.window.as_ref().filter(|w| w.open) {
+            let recorded = self.checkpointed_tokens();
+            if recorded + t > w.max_tokens {
+                return Err(Error::CheckpointWindowFull {
+                    recorded,
+                    requested: t,
+                    max_tokens: w.max_tokens,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Store one batched step's per-token checkpoints (`ssm_states`: `[1, T, Hv, Dv, Dk]`, `conv`:
+    /// `[1, K-1+T, C]`) together with its final `(next_conv, next_ssm)` and advance `offset` by
+    /// `step`. When the window is not open, this behaves like [`update`](Self::update).
+    pub fn record_batched_step(
+        &mut self,
+        conv: ConvTrace,
+        ssm_states: Array,
+        next_conv: Array,
+        next_ssm: Array,
+        step: i32,
+    ) -> Result<()> {
+        if !self.is_recording() {
+            self.update(next_conv, next_ssm, step);
+            return Ok(());
+        }
+        self.check_recording_capacity(step)?;
+        self.record(conv, ssm_states);
+        self.conv_state = Some(next_conv);
+        self.ssm_state = Some(next_ssm);
+        self.offset += step;
+        Ok(())
     }
 
     /// Run the recurrence over the `T` tokens of one forward from the live state and advance the
@@ -4514,5 +4601,25 @@ mod tests {
             crate::model_inference_device::record_model_inference_device();
             println!("\nMODEL_INFERENCE_BODY_COMPLETED primitives::gated_delta::tests::single_dispatch_gdn_tree_kernel_matches_sequential_branch_replay");
         });
+    }
+
+    #[test]
+    fn gdn_1d_threadgroup_clamps_under_release_opt() {
+        for &(total, expected_tg) in &[
+            (0usize, 1i32),
+            (1, 1),
+            (48, 48),
+            (63, 63),
+            (64, 64),
+            (128, 64),
+            (255, 64),
+            (256, 256),
+            (4096, 256),
+            (10848, 256),
+        ] {
+            let tg = gdn_1d_threadgroup(std::hint::black_box(total));
+            assert_eq!(tg, expected_tg, "total={total}");
+            assert!((1..=256).contains(&tg), "total={total} tg={tg}");
+        }
     }
 }

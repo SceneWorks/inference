@@ -735,6 +735,7 @@ pub struct GraphRunner<'m, M: StepModel> {
     tree_graphs: bool,
 }
 
+#[derive(Default)]
 struct Inner {
     /// The identity of the cache the linear graphs belong to.
     cache_identity: Option<usize>,
@@ -750,6 +751,79 @@ struct Inner {
     last_census: Option<GraphCensus>,
 }
 
+/// Persistent CUDA-graph state owned across calls to [`GraphRunner::from_state`] /
+/// [`GraphRunner::into_state`] by stateful step-wise drivers (such as audio AR loops) without
+/// self-referential borrows. Dropping a [`GraphState`] destroys its graphs and trims the device's
+/// graph-memory pool.
+#[derive(Default)]
+pub struct GraphState {
+    inner: Inner,
+}
+
+impl std::fmt::Debug for GraphState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GraphState")
+            .field("captured_graphs", &self.captured_graphs())
+            .field("workspace", &self.workspace())
+            .field("refusal", &self.refusal())
+            .finish()
+    }
+}
+
+impl GraphState {
+    /// An empty state holding no graphs and zero workspace bytes.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Device memory held by the captured graphs and staging tensors in this state.
+    pub fn workspace(&self) -> GraphWorkspace {
+        #[cfg(feature = "cuda")]
+        {
+            return self.inner.cuda.workspace();
+        }
+        #[allow(unreachable_code)]
+        GraphWorkspace::default()
+    }
+
+    /// Number of verified graphs currently held in this state.
+    pub fn captured_graphs(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        {
+            return self.inner.cuda.graphs();
+        }
+        #[allow(unreachable_code)]
+        0
+    }
+
+    /// The reason capture stopped on this state, if it did.
+    pub fn refusal(&self) -> Option<&'static str> {
+        self.inner.refused
+    }
+
+    /// The census of the most recent capture attempt, if there was one.
+    pub fn last_census(&self) -> Option<GraphCensus> {
+        self.inner.last_census
+    }
+
+    /// Drop every captured graph and staging tensor, trimming the device graph pool.
+    pub fn reset(&mut self) {
+        self.inner.cache_identity = None;
+        self.inner.tree_cache_identity = None;
+        self.inner.refused = None;
+        self.inner.tree_refused = None;
+        self.inner.last_census = None;
+        #[cfg(feature = "cuda")]
+        self.inner.cuda.clear();
+    }
+}
+
+// Compile-time guarantee: stateful `Send` audio drivers can own `GraphState` on both CPU and CUDA.
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<GraphState>();
+};
+
 impl<'m, M: StepModel> GraphRunner<'m, M> {
     /// The largest step (in tokens) the runner captures: decode (`1`) and verify (`K + 1`)
     /// steps; a prompt prefill is never captured.
@@ -758,18 +832,23 @@ impl<'m, M: StepModel> GraphRunner<'m, M> {
     /// Wrap `model`. Nothing is captured until a step of some shape has run eager once (the
     /// warm-up that compiles every kernel outside any capture) and passed its self-checks.
     pub fn new(model: &'m M) -> Self {
+        Self::from_state(model, GraphState::new())
+    }
+
+    /// Wrap `model`, resuming from a persistent [`GraphState`].
+    pub fn from_state(model: &'m M, state: GraphState) -> Self {
         Self {
             model,
-            inner: RefCell::new(Inner {
-                cache_identity: None,
-                tree_cache_identity: None,
-                #[cfg(feature = "cuda")]
-                cuda: cuda::State::default(),
-                refused: None,
-                tree_refused: None,
-                last_census: None,
-            }),
+            inner: RefCell::new(state.inner),
             tree_graphs: true,
+        }
+    }
+
+    /// Extract the runner's persistent [`GraphState`] so a stateful caller can hold it across
+    /// steps without borrowing the model across calls.
+    pub fn into_state(self) -> GraphState {
+        GraphState {
+            inner: self.inner.into_inner(),
         }
     }
 
@@ -1294,6 +1373,17 @@ pub(crate) mod cuda {
         stream: Arc<CudaStream>,
         device: CudaDevice,
     }
+
+    // SAFETY: `CUgraph` and `CUgraphExec` handles belong to the CUDA context of `self.stream`,
+    // not to a single host thread. Every access (`launch` and `drop`) binds
+    // `self.stream.context().bind_to_thread()` before touching either handle, and `Graph` holds
+    // exclusive ownership of both handles.
+    unsafe impl Send for Graph {}
+    const _: fn() = || {
+        fn assert_send<T: Send>() {}
+        assert_send::<Arc<CudaStream>>();
+        assert_send::<CudaDevice>();
+    };
 
     #[cfg(test)]
     thread_local! {

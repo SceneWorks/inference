@@ -20,6 +20,7 @@ sceneworks-gen-model-supra2 = { workspace = true }
 
 [features]
 default = []
+model-inference-proof = ["candle-gen/model-inference-proof", "candle-gen-sdxl/model-inference-proof"]
 cuda = ["candle-gen/cuda", "candle-gen-sdxl/cuda", "candle-transformers/cuda"]
 metal = ["candle-gen/metal", "candle-gen-sdxl/metal", "candle-transformers/metal"]
 

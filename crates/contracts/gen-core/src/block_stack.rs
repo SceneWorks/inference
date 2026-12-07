@@ -1467,6 +1467,49 @@ where
     },
 }
 
+/// Backend-specific async block transfer / prefetch schedule consumed by
+/// [`BlockStack::run_streamed_pipelined_into`].
+///
+/// Keeps stream and event ordering (for example, CUDA double-buffered H2D transfer streams and
+/// pinned host staging) backend-specific while [`BlockStack`] remains the single owner of window
+/// open/evict, cancellation, skip handling, perturbations, checkpointing, observations, and
+/// diagnostic accounting.
+pub trait BlockPrefetchSchedule {
+    /// Opaque backend synchronization handle paired with a prefetched block.
+    type Token;
+
+    /// Materialize block `local_index` via `load` on the backend transfer path, returning a
+    /// readiness token alongside the loaded block.
+    fn prefetch_block<Block>(
+        &mut self,
+        local_index: usize,
+        load: impl FnOnce() -> Result<Block>,
+    ) -> Result<(Self::Token, Block)>;
+
+    /// Ensure the prefetched block identified by `token` is visible to the compute path.
+    fn wait_ready(&mut self, token: &Self::Token, local_index: usize) -> Result<()>;
+
+    /// Record completion of compute work reading the block identified by `token`.
+    fn record_compute_done(&mut self, token: &Self::Token) -> Result<()>;
+
+    /// Order subsequent deallocation of the block identified by `token` behind its compute work.
+    fn before_release_block(&mut self, token: &Self::Token) -> Result<()>;
+
+    /// Finalize backend transfer resources after the traversal completes, cancels, or errors.
+    /// `poisoned` is `true` on [`Error::ProviderPoisoned`] or [`Error::ProcessPoisoned`]
+    /// (`PIPE-15`).
+    fn finish(&mut self, poisoned: bool) -> Result<()>;
+}
+
+enum PreparedBlockStep<'a, S, BlkRef> {
+    Skipped(S),
+    Ready {
+        state: S,
+        ctx: BlockHookContext<'a>,
+        block: BlkRef,
+    },
+}
+
 /// Shared, tensor-free transformer block-stack execution driver (`SW-7007` / `COMP-3`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockStack {
@@ -1959,6 +2002,259 @@ impl BlockStack {
         }
     }
 
+    /// Run group `group_index` in bounded residency windows using a backend-specific
+    /// [`BlockPrefetchSchedule`] to overlap block `i+1`'s transfer with block `i`'s compute while
+    /// preserving the single shared [`BlockStack`] hook, skip, perturbation, checkpoint,
+    /// observation, window-eviction, cancellation, and diagnostic contracts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_streamed_pipelined_into<B, Block, S, H, P>(
+        &self,
+        group_index: usize,
+        backend: &mut B,
+        config: &BlockStackConfig,
+        cancel: &CancelFlag,
+        init: S,
+        hooks: &mut H,
+        diag: &mut BlockStackDiagnostics,
+        schedule: &mut P,
+        mut load_block: impl FnMut(&mut B::View, usize) -> Result<Block>,
+        mut run_block: impl FnMut(
+            &Block,
+            S,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
+            &BlockHookContext<'_>,
+        ) -> Result<S>,
+    ) -> Result<S>
+    where
+        B: BlockWindowBackend,
+        H: BlockStackHooks<S>,
+        P: BlockPrefetchSchedule,
+    {
+        struct ActiveWindow<V> {
+            range: Range<usize>,
+            view: V,
+        }
+
+        struct PipelinedBlock<'a, Block, Token> {
+            ctx: BlockHookContext<'a>,
+            token: Token,
+            block: Block,
+            is_window_end: bool,
+        }
+
+        type NextPipelined<'a, S, Block, Token> =
+            Result<(S, Option<PipelinedBlock<'a, Block, Token>>)>;
+
+        let (group, group_offset) = self.group_and_offset(group_index)?;
+        let requested_window = match config.residency.mode {
+            BlockStreamMode::Windowed { window_size } => Some(window_size),
+            BlockStreamMode::Resident => Some(group.count),
+        };
+        let plan = self
+            .layout
+            .block_plan_for_group(group_index, requested_window)?;
+        let total_blocks = self.layout.total_blocks();
+        let window_len = plan.window();
+        let evict_after_window = config.residency.evict_after_window;
+
+        let mut recorded = BlockStackDiagnostics::default();
+        let mut active_window: Option<ActiveWindow<B::View>> = None;
+
+        let evict_window = |active: &mut Option<ActiveWindow<B::View>>,
+                            backend: &B,
+                            hooks: &mut H,
+                            recorded: &mut BlockStackDiagnostics| {
+            if let Some(win) = active.take() {
+                drop(win.view);
+                backend.release();
+                if evict_after_window {
+                    recorded.evictions += 1;
+                    hooks.on_window_evict(group_index, win.range);
+                }
+            }
+        };
+
+        let mut prepare_next = |mut state: S,
+                                cursor: &mut usize,
+                                active_window: &mut Option<ActiveWindow<B::View>>,
+                                backend: &mut B,
+                                hooks: &mut H,
+                                recorded: &mut BlockStackDiagnostics,
+                                schedule: &mut P|
+         -> NextPipelined<'_, S, Block, P::Token> {
+            while *cursor < group.count {
+                let local_index = *cursor;
+                let win_start = (local_index / window_len) * window_len;
+                let win_end = (win_start + window_len).min(group.count);
+                let win_range = win_start..win_end;
+
+                if local_index == win_start {
+                    if cancel.is_cancelled() {
+                        return Err(Error::Canceled);
+                    }
+                    let view = backend.open_view()?;
+                    recorded.windows_opened += 1;
+                    *active_window = Some(ActiveWindow {
+                        range: win_range.clone(),
+                        view,
+                    });
+                    hooks.on_window_open(group_index, win_range.clone())?;
+                }
+
+                if config.residency.check_cancel_per_block && cancel.is_cancelled() {
+                    return Err(Error::Canceled);
+                }
+
+                match self.prepare_block_step(
+                    group_index,
+                    group,
+                    group_offset,
+                    total_blocks,
+                    local_index,
+                    Some((win_range.start, win_range.end)),
+                    config,
+                    state,
+                    hooks,
+                    recorded,
+                    |diag| {
+                        let view = &mut active_window
+                            .as_mut()
+                            .expect("active window open before block load")
+                            .view;
+                        let pair = schedule
+                            .prefetch_block(local_index, || load_block(view, local_index))?;
+                        diag.blocks_materialized += 1;
+                        Ok(pair)
+                    },
+                )? {
+                    PreparedBlockStep::Skipped(skipped) => {
+                        *cursor += 1;
+                        if local_index + 1 == win_end {
+                            evict_window(active_window, backend, hooks, recorded);
+                        }
+                        state = skipped;
+                    }
+                    PreparedBlockStep::Ready {
+                        state: ready_state,
+                        ctx,
+                        block: (token, block),
+                    } => {
+                        *cursor += 1;
+                        return Ok((
+                            ready_state,
+                            Some(PipelinedBlock {
+                                ctx,
+                                token,
+                                block,
+                                is_window_end: local_index + 1 == win_end,
+                            }),
+                        ));
+                    }
+                }
+            }
+            Ok((state, None))
+        };
+
+        let is_poisoned_err =
+            |err: &Error| matches!(err, Error::ProviderPoisoned(_) | Error::ProcessPoisoned(_));
+
+        let outcome: Result<S> = (|| {
+            let mut cursor = 0usize;
+            let (mut state, mut current) = prepare_next(
+                init,
+                &mut cursor,
+                &mut active_window,
+                backend,
+                hooks,
+                &mut recorded,
+                schedule,
+            )?;
+
+            while let Some(cur) = current.take() {
+                schedule.wait_ready(&cur.token, cur.ctx.local_index)?;
+
+                let step_outcome = self.execute_prepared_block_step(
+                    config,
+                    cur.ctx,
+                    &cur.block,
+                    state,
+                    hooks,
+                    &mut recorded,
+                    &mut run_block,
+                );
+
+                let (post_state, extra_kv) = match step_outcome {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        if !is_poisoned_err(&err) {
+                            let _ = schedule.record_compute_done(&cur.token);
+                            let _ = schedule.before_release_block(&cur.token);
+                        }
+                        drop(cur);
+                        return Err(err);
+                    }
+                };
+                state = post_state;
+
+                // Record compute completion immediately after step 7 (`observe`) and BEFORE
+                // prefetching block `i+1` so transfer overlaps compute.
+                schedule.record_compute_done(&cur.token)?;
+
+                // Evict the finished window's view BEFORE opening the next window's view while
+                // keeping `cur.block` alive across the upcoming prefetch of block `i+1`.
+                if cur.is_window_end {
+                    evict_window(&mut active_window, backend, hooks, &mut recorded);
+                }
+
+                // Overlap prefetch of the next block with compute of `cur.block`.
+                let next_outcome = prepare_next(
+                    state,
+                    &mut cursor,
+                    &mut active_window,
+                    backend,
+                    hooks,
+                    &mut recorded,
+                    schedule,
+                );
+
+                match next_outcome {
+                    Ok((next_state, next)) => {
+                        state = next_state;
+                        current = next;
+
+                        // Order block release behind compute completion BEFORE dropping `cur.block`
+                        // (including for the final block when `next` is `None`).
+                        let release_res = schedule.before_release_block(&cur.token);
+                        drop(extra_kv);
+                        drop(cur);
+                        release_res?;
+                    }
+                    Err(err) => {
+                        if !is_poisoned_err(&err) {
+                            let _ = schedule.before_release_block(&cur.token);
+                        }
+                        drop(extra_kv);
+                        drop(cur);
+                        return Err(err);
+                    }
+                }
+            }
+
+            Ok(state)
+        })();
+
+        // Ensure any still-open window view is dropped and evicted on error/cancel paths.
+        evict_window(&mut active_window, backend, hooks, &mut recorded);
+        diag.merge(recorded);
+        let poisoned = outcome.as_ref().err().is_some_and(is_poisoned_err);
+        let finished = schedule.finish(poisoned);
+        match (outcome, finished) {
+            (Ok(state), Ok(())) => Ok(state),
+            (Ok(_), Err(finish_err)) => Err(finish_err),
+            (Err(primary), _) => Err(primary),
+        }
+    }
+
     fn group_and_offset(&self, group_index: usize) -> Result<(&BlockGroupLayout, usize)> {
         let group = self.layout.groups.get(group_index).ok_or_else(|| {
             Error::Msg(format!(
@@ -1975,10 +2271,10 @@ impl BlockStack {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn execute_single_block_with_loader<Block, BlkRef, S, H>(
+    fn prepare_block_step<'a, BlkRef, S, H>(
         &self,
         group_index: usize,
-        group: &BlockGroupLayout,
+        group: &'a BlockGroupLayout,
         group_offset: usize,
         total_blocks: usize,
         local_index: usize,
@@ -1988,15 +2284,8 @@ impl BlockStack {
         hooks: &mut H,
         diag: &mut BlockStackDiagnostics,
         load_block: impl FnOnce(&mut BlockStackDiagnostics) -> Result<BlkRef>,
-        run_block: &mut impl FnMut(
-            &Block,
-            S,
-            Option<&ExtraKvPayload<H::ExtraKv>>,
-            &BlockHookContext<'_>,
-        ) -> Result<S>,
-    ) -> Result<S>
+    ) -> Result<PreparedBlockStep<'a, S, BlkRef>>
     where
-        BlkRef: std::borrow::Borrow<Block>,
         H: BlockStackHooks<S>,
     {
         let global_index = group_offset + local_index;
@@ -2030,7 +2319,7 @@ impl BlockStack {
                     })?;
                     diag.observations_emitted += 1;
                 }
-                return Ok(skipped);
+                return Ok(PreparedBlockStep::Skipped(skipped));
             }
         };
 
@@ -2045,13 +2334,34 @@ impl BlockStack {
                 hooks.observe(BlockObservationTap { ctx, state: &state })?;
                 diag.observations_emitted += 1;
             }
-            return Ok(state);
+            return Ok(PreparedBlockStep::Skipped(state));
         }
 
         // 3. materialize/resolve block weights only after pre_block & perturb permit execution
-        let block_ref = load_block(diag)?;
-        let block = block_ref.borrow();
+        let block = load_block(diag)?;
 
+        Ok(PreparedBlockStep::Ready { state, ctx, block })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_prepared_block_step<Block, S, H>(
+        &self,
+        config: &BlockStackConfig,
+        ctx: BlockHookContext<'_>,
+        block: &Block,
+        state: S,
+        hooks: &mut H,
+        diag: &mut BlockStackDiagnostics,
+        run_block: &mut impl FnMut(
+            &Block,
+            S,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
+            &BlockHookContext<'_>,
+        ) -> Result<S>,
+    ) -> Result<(S, Option<ExtraKvPayload<H::ExtraKv>>)>
+    where
+        H: BlockStackHooks<S>,
+    {
         // 4. extra_kv
         let extra_kv = hooks.extra_kv(&state, &ctx)?;
         if extra_kv.is_some() {
@@ -2059,7 +2369,7 @@ impl BlockStack {
         }
 
         // 5. run_block (with optional checkpoint boundary; extra_kv borrowed so FnMut recomputes)
-        let state = if checkpoint {
+        let state = if ctx.checkpoint {
             if hooks.handles_checkpoint() {
                 diag.checkpoints_applied += 1;
             }
@@ -2075,12 +2385,70 @@ impl BlockStack {
         let state = hooks.post_block(state, &ctx)?.into_state();
 
         // 7. observe
-        if config.observation.should_observe(global_index) {
+        if config.observation.should_observe(ctx.global_index) {
             hooks.observe(BlockObservationTap { ctx, state: &state })?;
             diag.observations_emitted += 1;
         }
 
-        Ok(state)
+        Ok((state, extra_kv))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_single_block_with_loader<Block, BlkRef, S, H>(
+        &self,
+        group_index: usize,
+        group: &BlockGroupLayout,
+        group_offset: usize,
+        total_blocks: usize,
+        local_index: usize,
+        window_range: Option<(usize, usize)>,
+        config: &BlockStackConfig,
+        state: S,
+        hooks: &mut H,
+        diag: &mut BlockStackDiagnostics,
+        load_block: impl FnOnce(&mut BlockStackDiagnostics) -> Result<BlkRef>,
+        run_block: &mut impl FnMut(
+            &Block,
+            S,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
+            &BlockHookContext<'_>,
+        ) -> Result<S>,
+    ) -> Result<S>
+    where
+        BlkRef: std::borrow::Borrow<Block>,
+        H: BlockStackHooks<S>,
+    {
+        match self.prepare_block_step(
+            group_index,
+            group,
+            group_offset,
+            total_blocks,
+            local_index,
+            window_range,
+            config,
+            state,
+            hooks,
+            diag,
+            load_block,
+        )? {
+            PreparedBlockStep::Skipped(skipped) => Ok(skipped),
+            PreparedBlockStep::Ready {
+                state,
+                ctx,
+                block: block_ref,
+            } => {
+                let (state, _extra_kv) = self.execute_prepared_block_step(
+                    config,
+                    ctx,
+                    block_ref.borrow(),
+                    state,
+                    hooks,
+                    diag,
+                    run_block,
+                )?;
+                Ok(state)
+            }
+        }
     }
 }
 
@@ -3150,5 +3518,195 @@ mod tests {
         assert_eq!(diag.blocks_materialized, 4);
         assert_eq!(diag.blocks_executed, 4);
         assert_eq!(diag.evictions, 2);
+    }
+
+    #[test]
+    fn run_streamed_pipelined_into_shares_executor_policy_and_matches_sync() {
+        #[derive(Default)]
+        struct MockSchedule {
+            events: Vec<String>,
+            finished_poisoned: Option<bool>,
+        }
+
+        impl BlockPrefetchSchedule for MockSchedule {
+            type Token = usize;
+
+            fn prefetch_block<Block>(
+                &mut self,
+                local_index: usize,
+                load: impl FnOnce() -> Result<Block>,
+            ) -> Result<(Self::Token, Block)> {
+                self.events.push(format!("prefetch:{local_index}"));
+                Ok((local_index, load()?))
+            }
+
+            fn wait_ready(&mut self, token: &Self::Token, local_index: usize) -> Result<()> {
+                assert_eq!(*token, local_index);
+                self.events.push(format!("wait:{local_index}"));
+                Ok(())
+            }
+
+            fn record_compute_done(&mut self, token: &Self::Token) -> Result<()> {
+                self.events.push(format!("done:{token}"));
+                Ok(())
+            }
+
+            fn before_release_block(&mut self, token: &Self::Token) -> Result<()> {
+                self.events.push(format!("release:{token}"));
+                Ok(())
+            }
+
+            fn finish(&mut self, poisoned: bool) -> Result<()> {
+                self.finished_poisoned = Some(poisoned);
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct ParityHooks {
+            trace: Vec<String>,
+        }
+
+        impl BlockStackHooks<i64> for ParityHooks {
+            type ExtraKv = i64;
+
+            fn pre_block(
+                &mut self,
+                state: i64,
+                ctx: &BlockHookContext<'_>,
+            ) -> Result<BlockPreResult<i64>> {
+                self.trace.push(format!("pre:{}", ctx.local_index));
+                if ctx.local_index == 1 {
+                    return Ok(BlockPreResult::SkipBlock(state + 50));
+                }
+                Ok(BlockPreResult::Continue(state + 1))
+            }
+
+            fn perturb(
+                &mut self,
+                ctx: &BlockHookContext<'_>,
+                policy_action: BlockPerturbationAction,
+            ) -> BlockPerturbationAction {
+                self.trace.push(format!("perturb:{}", ctx.local_index));
+                policy_action
+            }
+
+            fn extra_kv(
+                &mut self,
+                _state: &i64,
+                ctx: &BlockHookContext<'_>,
+            ) -> Result<Option<ExtraKvPayload<i64>>> {
+                self.trace.push(format!("kv:{}", ctx.local_index));
+                Ok(Some(ExtraKvPayload::new(
+                    ctx.global_index,
+                    ctx.local_index as i64,
+                )))
+            }
+
+            fn handles_checkpoint(&self) -> bool {
+                true
+            }
+
+            fn checkpoint<F>(
+                &mut self,
+                state: i64,
+                ctx: &BlockHookContext<'_>,
+                mut run_block: F,
+            ) -> Result<i64>
+            where
+                F: FnMut(i64) -> Result<i64>,
+            {
+                self.trace.push(format!("ckpt:{}", ctx.local_index));
+                run_block(state)
+            }
+
+            fn post_block(
+                &mut self,
+                state: i64,
+                ctx: &BlockHookContext<'_>,
+            ) -> Result<BlockPostResult<i64>> {
+                self.trace.push(format!("post:{}", ctx.local_index));
+                Ok(BlockPostResult::Continue(state + 2))
+            }
+
+            fn observe(&mut self, tap: BlockObservationTap<'_, i64>) -> Result<()> {
+                self.trace
+                    .push(format!("obs:{}:{}", tap.ctx.local_index, tap.state));
+                Ok(())
+            }
+
+            fn on_window_open(&mut self, _group_index: usize, range: Range<usize>) -> Result<()> {
+                self.trace
+                    .push(format!("wopen:{}..{}", range.start, range.end));
+                Ok(())
+            }
+
+            fn on_window_evict(&mut self, _group_index: usize, range: Range<usize>) {
+                self.trace
+                    .push(format!("wevict:{}..{}", range.start, range.end));
+            }
+        }
+
+        let layout = BlockStackLayout::single_group(
+            "pipelined_parity",
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::SingleStream, 5)
+                .with_streamable(true)
+                .with_checkpoint(true)
+                .with_perturbation(true),
+        );
+        let stack = BlockStack::new(layout).unwrap();
+        let config = BlockStackConfig::windowed(2)
+            .with_checkpoint(BlockCheckpointPolicy::EveryN(2))
+            .with_perturbation(BlockPerturbationPolicy::SkipBlocks {
+                layers: vec![3],
+                branches: BranchSet::COND,
+            })
+            .with_observation(BlockObservationPolicy::AllBlocks);
+
+        let mut sync_backend = RecordingWindowBackend::default();
+        let mut sync_hooks = ParityHooks::default();
+        let (sync_out, sync_diag) = stack
+            .run_streamed(
+                0,
+                &mut sync_backend,
+                &config,
+                &CancelFlag::default(),
+                0i64,
+                &mut sync_hooks,
+                |_v, idx| Ok((idx as i64 + 1) * 5),
+                |_| Ok(()),
+                |b, s, kv, _ctx| Ok(s + *b + kv.map_or(0, |p| p.payload)),
+            )
+            .unwrap();
+
+        let mut pipe_backend = RecordingWindowBackend::default();
+        let mut pipe_hooks = ParityHooks::default();
+        let mut pipe_diag = BlockStackDiagnostics::default();
+        let mut schedule = MockSchedule::default();
+        let pipe_out = stack
+            .run_streamed_pipelined_into(
+                0,
+                &mut pipe_backend,
+                &config,
+                &CancelFlag::default(),
+                0i64,
+                &mut pipe_hooks,
+                &mut pipe_diag,
+                &mut schedule,
+                |_v, idx| Ok((idx as i64 + 1) * 5),
+                |b, s, kv, _ctx| Ok(s + *b + kv.map_or(0, |p| p.payload)),
+            )
+            .unwrap();
+
+        assert_eq!(pipe_out, sync_out);
+        assert_eq!(pipe_diag, sync_diag);
+        assert_eq!(pipe_hooks.trace, sync_hooks.trace);
+        assert_eq!(
+            pipe_backend.rec.borrow().releases,
+            sync_backend.rec.borrow().releases
+        );
+        assert_eq!(pipe_backend.rec.borrow().peak_views, 1);
+        assert_eq!(pipe_backend.rec.borrow().live_views, 0);
+        assert_eq!(schedule.finished_poisoned, Some(false));
     }
 }

@@ -164,6 +164,23 @@ impl ResnetBlock2D {
         Ok(())
     }
 
+    #[cfg(feature = "training")]
+    pub(crate) fn weight_elems(&self) -> u64 {
+        let mut total = super::array_elems(&self.norm1_w)
+            .saturating_add(super::array_elems(&self.norm1_b))
+            .saturating_add(super::array_elems(&self.norm2_w))
+            .saturating_add(super::array_elems(&self.norm2_b))
+            .saturating_add(super::conv_elems(&self.conv1))
+            .saturating_add(super::conv_elems(&self.conv2));
+        if let Some(t) = &self.time_emb_proj {
+            total = total.saturating_add(super::linear_elems(t));
+        }
+        if let Some(sc) = &self.shortcut {
+            total = total.saturating_add(super::linear_elems(sc));
+        }
+        total
+    }
+
     /// `x`: NHWC `[B, H, W, in]`; `temb`: `Some([B, temb_dim])` for the UNet, `None` for the VAE.
     pub fn forward(&self, x: &Array, temb: Option<&Array>) -> Result<Array> {
         self.forward_planned(x, temb, crate::plan::SdxlForwardPlan::UNBOUNDED)

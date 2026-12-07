@@ -287,9 +287,10 @@ mod explicit_registry_tests {
     }
 
     #[test]
-    fn resident_only_memory_surface_is_explicit_and_weights_free() {
+    fn memory_surface_declares_sdat_and_is_weights_free() {
         let registry = super::provider_registry().unwrap();
-        assert!(registry.memory_contract_surfaces().unwrap().is_empty());
+        let surfaces = registry.memory_contract_surfaces().unwrap();
+        assert_eq!(surfaces.len(), 12);
         let route = registry
             .route_record(super::MODEL_ID)
             .expect("route record registered");
@@ -297,8 +298,8 @@ mod explicit_registry_tests {
             .structure
             .memory_contract
             .as_ref()
-            .is_some_and(|spec| spec.resident_only));
-        assert!(route.derive_memory_contract_surfaces().unwrap().is_empty());
+            .is_some_and(|spec| !spec.resident_only));
+        assert_eq!(route.derive_memory_contract_surfaces().unwrap().len(), 12);
         let surface_specs = route.memory_contract_surface_specs().unwrap();
         assert_eq!(surface_specs.len(), 12);
         for surface in surface_specs {

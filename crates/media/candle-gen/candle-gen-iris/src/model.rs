@@ -249,6 +249,29 @@ pub fn load_backbone_with_adapters(
 /// from the checkpoint's stored values; `None` is the dense tier. Adapters stay forward-time
 /// residuals over the packed base; an adapted load packs the same projections as a plain one
 /// ([`BackboneQuant::for_load`]).
+/// Load the Iris backbone in block-streamed mode via [`candle_gen::block_stack::CandleBlockStack`] (`SW-7439` / OPT-12).
+pub fn load_backbone_streamed(
+    dir: &Path,
+    config: &IrisConfig,
+    compute: DType,
+    device: &Device,
+    quant: Option<Quant>,
+    window_size: usize,
+) -> Result<IrisDiT> {
+    let quant = BackboneQuant::for_load(quant)?;
+    let path = dir.join(BACKBONE_WEIGHTS_FILE);
+    IrisDiT::from_checkpoint_streamed(
+        &path,
+        "",
+        &config.model,
+        compute,
+        device,
+        config.model.in_channels,
+        quant,
+        window_size,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn load_backbone_quantized(
     dir: &Path,
@@ -334,10 +357,23 @@ fn load_inner(spec: &LoadSpec) -> Result<Iris3b> {
     let quant = spec.quantize;
     let adapter_reports = Arc::new(Mutex::new(Vec::new()));
     let reports_sink = Arc::clone(&adapter_reports);
+    let stream_by_default =
+        spec.load_shape == gen_core::LoadShape::DeferredMaterialization && adapters.is_empty();
     let residency = Residency::from_policy(
         spec.offload_policy,
         move || IrisTextEncoder::load_quantized(&te_dir, &te_cfg, &te_device, quant),
         move |_use_pid| {
+            if stream_by_default {
+                let dit = load_backbone_streamed(
+                    &bb_dir,
+                    &bb_cfg,
+                    compute,
+                    &bb_device,
+                    quant,
+                    crate::memory_strategy::DEFAULT_TRANSFORMER_WINDOW,
+                )?;
+                return Ok(Heavy { dit });
+            }
             let (dit, reports) = load_backbone_quantized(
                 &bb_dir,
                 &bb_cfg,
@@ -379,8 +415,11 @@ pub(crate) fn stage_residency_for(spec: &LoadSpec, req: &GenerationRequest) -> b
 pub(crate) fn attention_budget_for(req: &GenerationRequest) -> Option<usize> {
     req.memory
         .filter(|memory| memory.chunk_attention)
-        .and_then(|memory| memory.attention_chunk_size)
-        .map(|size| size as usize)
+        .map(|memory| {
+            memory
+                .attention_chunk_size
+                .unwrap_or(crate::memory_strategy::ATTENTION_CHUNK_SIZE) as usize
+        })
 }
 
 /// Observe the loaded Qwen3-VL tower at the encoding operation. Its compute dtype can differ from
@@ -407,16 +446,60 @@ impl Iris3b {
         let flow = self.config.flow.clone();
         let device = self.device.clone();
         let attention_budget = attention_budget_for(req);
+        if let Some(memory) = req.memory {
+            if !memory.chunk_attention && memory.attention_chunk_size.is_some() {
+                return Err(Error::Unsupported(format!(
+                    "{MODEL_ID}: attention_chunk_size was provided with chunk_attention=false"
+                )));
+            }
+            if !memory.stream_transformer_blocks
+                && (memory.transformer_window_size.is_some()
+                    || memory.transformer_window_component.is_some())
+            {
+                return Err(Error::Unsupported(format!(
+                    "{MODEL_ID}: transformer window parameters were provided with stream_transformer_blocks=false"
+                )));
+            }
+            if memory.stream_transformer_blocks {
+                if !self.spec.adapters.is_empty() {
+                    return Err(Error::Unsupported(format!(
+                        "{MODEL_ID}: bounded transformer residency is unavailable when runtime adapters are attached"
+                    )));
+                }
+                if self.spec.load_shape != gen_core::LoadShape::DeferredMaterialization {
+                    return Err(Error::Unsupported(format!(
+                        "{MODEL_ID}: bounded transformer residency requires LoadShape::DeferredMaterialization"
+                    )));
+                }
+                if let Some(size) = memory.transformer_window_size {
+                    if !crate::memory_strategy::TRANSFORMER_WINDOW_SIZES.contains(&size) {
+                        return Err(Error::Unsupported(format!(
+                            "{MODEL_ID}: transformer_window_size={size} is outside {:?}",
+                            crate::memory_strategy::TRANSFORMER_WINDOW_SIZES
+                        )));
+                    }
+                }
+                if let Some(comp) = memory.transformer_window_component {
+                    if comp != gen_core::TransformerComponent::Dit {
+                        return Err(Error::Unsupported(format!(
+                            "{MODEL_ID}: transformer_window_component={comp:?} is unsupported (expected Dit)"
+                        )));
+                    }
+                }
+            }
+        }
         candle_gen::execution::policy(
             "iris/model/attention_budget",
             format!("{attention_budget:?}").into(),
         );
+        let stage_residency = stage_residency_for(&self.spec, req);
         let driver = self.residency.stage_driver(
             None,
             crate::memory_strategy::iris_component_lifetimes(),
-            stage_residency_for(&self.spec, req),
+            stage_residency,
             false,
         )?;
+        let sync_device = self.device.clone();
         let (images, warnings) = driver.run_two_phase(
             &req.cancel,
             false,
@@ -424,7 +507,11 @@ impl Iris3b {
             |te: &IrisTextEncoder| -> Result<Conditioning> {
                 observe_text_encode(te.device(), te.dtype(), || encode(te, &params))
             },
-            |_| Ok(()),
+            |_| {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(sync_device.clone()),
+                )
+            },
             |heavy: &Heavy, conditioning: Conditioning, on_progress| {
                 let conditioning = to_device(conditioning, heavy.dit.device())?;
                 let channels = heavy.dit.config().in_channels;
@@ -489,6 +576,7 @@ impl Iris3b {
             nag: None,
             low_res_start: None,
             chained_denoise: None,
+            step_cache: None,
             adapter_apply_reports: Vec::new(),
             family_report: None,
         })

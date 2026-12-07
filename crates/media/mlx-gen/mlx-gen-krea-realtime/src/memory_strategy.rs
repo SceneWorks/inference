@@ -10,16 +10,19 @@ use std::path::{Path, PathBuf};
 
 #[allow(unused_imports)]
 use mlx_gen::gen_core::{
-    default_memory_strategy_safety_check, ArtifactSeal, MemoryAssetFacts,
-    MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
-    MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryPhase, MemoryProviderContract,
-    MemoryRegistration, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, MemoryStrategySupport, ResidentRequestMemory, RouteAttentionMemorySpec,
-    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
-    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
-    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
-    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
-    RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
+    default_memory_strategy_safety_check, standard_memory_strategy_safety_check, ArtifactSeal,
+    ComponentLifetimes, MemoryAssetFacts, MemoryCalibrationIdentity, MemoryComponentKind,
+    MemoryComponentResidency, MemoryExecutionRegistration, MemoryFormulaVariable,
+    MemoryLifecycleCapabilities, MemoryNumericTier, MemoryPhase, MemoryProviderContract,
+    MemoryRegistration, MemoryResidentComponent, MemoryRunContext, MemoryRunHandle,
+    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, ResidentRequestMemory,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
+    RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy,
+    RouteWindowSequentialOffload, TransformerComponent,
 };
 use mlx_gen::{Error, LoadSpec, Result, WeightsSource};
 use sha2::{Digest, Sha256};
@@ -495,8 +498,95 @@ fn architecture_facts(spec: &LoadSpec) -> mlx_gen::gen_core::MemoryArchitectureF
 
 const KREA_REALTIME_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
     MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::FrameCount,
+    MemoryFormulaVariable::BatchCount,
     MemoryFormulaVariable::OverlayBytes,
 ];
+
+const KREA_DECODE_TILE_EDGES: &[u32] = &[384, 320, 256, 192];
+const KREA_DECODE_OVERLAPS: &[u32] = &[64];
+const KREA_ATTENTION_CHUNK_SIZES: &[u32] = &[67_108_864, 16_777_216];
+const KREA_TRANSFORMER_WINDOW_SIZES: &[u32] = &[1, 2, 4, 8];
+const KREA_TRANSFORMER_WINDOW_COMPONENTS: &[TransformerComponent] = &[TransformerComponent::Dit];
+
+pub(crate) fn staged_from_memory(memory: Option<mlx_gen::gen_core::GenerationMemory>) -> bool {
+    memory.is_some_and(|m| m.stage_residency || m.chunk_attention || m.stream_transformer_blocks)
+}
+
+pub(crate) fn attention_budget_from_memory(
+    memory: Option<mlx_gen::gen_core::GenerationMemory>,
+) -> Result<mlx_gen::attention::AttentionBudget> {
+    let Some(memory) = memory else {
+        return Ok(mlx_gen::attention::AttentionBudget::UNBOUNDED);
+    };
+    if !memory.chunk_attention {
+        if memory.attention_chunk_size.is_some() {
+            return Err(Error::Unsupported(format!(
+                "{MODEL_ID}: attention_chunk_size requires chunk_attention"
+            )));
+        }
+        return Ok(mlx_gen::attention::AttentionBudget::UNBOUNDED);
+    }
+    let size = memory
+        .attention_chunk_size
+        .unwrap_or(KREA_ATTENTION_CHUNK_SIZES[0]);
+    if size == 0 {
+        return Err(Error::Unsupported(format!(
+            "{MODEL_ID}: attention_chunk_size must be > 0"
+        )));
+    }
+    Ok(mlx_gen::attention::AttentionBudget::from_score_elements(
+        u64::from(size),
+        true,
+    ))
+}
+
+pub(crate) fn transformer_window_from_memory(
+    memory: Option<mlx_gen::gen_core::GenerationMemory>,
+) -> Result<Option<usize>> {
+    let Some(memory) = memory else {
+        return Ok(None);
+    };
+    if !memory.stream_transformer_blocks {
+        if memory.transformer_window_size.is_some() || memory.transformer_window_component.is_some()
+        {
+            return Err(Error::Unsupported(format!(
+                "{MODEL_ID}: transformer window parameters require stream_transformer_blocks"
+            )));
+        }
+        return Ok(None);
+    }
+    if let Some(component) = memory.transformer_window_component {
+        if !KREA_TRANSFORMER_WINDOW_COMPONENTS.contains(&component) {
+            return Err(Error::Unsupported(format!(
+                "{MODEL_ID}: unsupported transformer window component {component:?}"
+            )));
+        }
+    }
+    let window = memory
+        .transformer_window_size
+        .unwrap_or(KREA_TRANSFORMER_WINDOW_SIZES[0]);
+    if window == 0 {
+        return Err(Error::Unsupported(format!(
+            "{MODEL_ID}: transformer_window_size must be > 0"
+        )));
+    }
+    Ok(Some(window as usize))
+}
+
+pub(crate) fn explicit_decode_tiling(
+    memory: Option<mlx_gen::gen_core::GenerationMemory>,
+) -> Result<Option<mlx_gen::tiling::TilingConfig>> {
+    mlx_gen::request_scope::explicit_decode_tiling_with_law(
+        MODEL_ID,
+        &mlx_gen::gen_core::SCAIL2_TILING_LAW,
+        memory,
+        KREA_DECODE_TILE_EDGES,
+        KREA_DECODE_OVERLAPS,
+        |_, _| Ok(()),
+    )
+}
 
 fn static_preset_architecture_facts() -> RouteStaticArchitectureFacts {
     let wan = crate::config::KreaRealtimeConfig::krea_realtime_14b().wan;
@@ -518,30 +608,46 @@ fn static_preset_architecture_facts() -> RouteStaticArchitectureFacts {
 
 pub(crate) fn krea_realtime_memory_contract_spec() -> RouteMemoryContractSpec {
     RouteMemoryContractSpec {
-        resident_only: true,
+        resident_only: false,
         surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
-        backend: RouteMemoryBackendSpec::MlxMetal {
-            bounded_wired_residency: false,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: false,
-            cache_eviction: false,
+        backend: RouteMemoryBackendSpec::MLX_STANDARD,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: KREA_DECODE_TILE_EDGES,
+            overlaps: KREA_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+            decode_geometry_policy_family: None,
+            absent_when_component: None,
         },
-        staged_residency: RouteStagedResidencyMode::Unsupported,
-        synchronized_phase_release: RouteSynchronizedPhaseRelease::Never,
-        codec: RouteCodecMemorySpec::Missing,
         pid_decode: None,
-        attention: RouteAttentionMemorySpec::Missing,
-        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: KREA_ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: KREA_TRANSFORMER_WINDOW_SIZES,
+            components: KREA_TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: true,
+            overlay_policy: RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
         additional_prerequisites: &[],
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
         formula: RouteMemoryFormulaSpec {
-            mode: RouteFormulaEnvelopeMode::AlwaysComponentPhaseEnvelope,
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
             base_variables: KREA_REALTIME_FORMULA_VARIABLES,
-            include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
+            include_attention_chunk_when_implemented: true,
+            include_transformer_window_when_implemented: true,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
-            include_decode_tile_when_implemented: false,
+            include_decode_tile_when_implemented: true,
             formula_phases_override: None,
         },
         calibration: RouteCalibrationSpec {
@@ -569,7 +675,11 @@ pub(crate) fn krea_realtime_memory_contract_spec() -> RouteMemoryContractSpec {
             allow_external_text_encoder: false,
             allow_named_components: false,
         },
-        lifecycle_phases_override: None,
+        lifecycle_phases_override: Some(&[
+            MemoryPhase::Conditioning,
+            MemoryPhase::Denoise,
+            MemoryPhase::Decode,
+        ]),
         default_engagement_exclusions: &[],
         pinned_load_shape: None,
     }
@@ -588,11 +698,83 @@ pub(crate) fn weights_free_resident_contract(spec: &LoadSpec) -> Result<MemoryPr
         .map_err(|error| Error::Msg(error.to_string()))
 }
 
+fn is_weights_free_contract(contract: &MemoryProviderContract) -> bool {
+    contract
+        .calibration
+        .as_ref()
+        .is_some_and(|id| id.fingerprint.starts_with(STATIC_BEHAVIOR_FINGERPRINT))
+}
+
+fn weights_free_tier(spec: &LoadSpec) -> mlx_gen::gen_core::Result<MemoryNumericTier> {
+    if !matches!(
+        spec.quantize,
+        None | Some(mlx_gen::Quant::Q4) | Some(mlx_gen::Quant::Q8)
+    ) {
+        return Err(mlx_gen::gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: unsupported quant tier {:?}",
+            spec.quantize
+        )));
+    }
+    Ok(MemoryNumericTier {
+        precision: spec.precision,
+        quant: spec.quantize,
+        component_precision_floors: &[],
+    })
+}
+
+fn validate_weights_free_route(
+    contract: &MemoryProviderContract,
+    tier: MemoryNumericTier,
+    context: &MemoryRunContext,
+) -> mlx_gen::gen_core::Result<()> {
+    if !matches!(
+        context.mode.as_key(),
+        "image_to_video" | "video_to_video" | "text_to_video"
+    ) || context.geometry.batch != 1
+        || context.use_pid
+        || context.has_phases
+    {
+        return Err(mlx_gen::gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: unsupported route context for Krea Realtime"
+        )));
+    }
+    mlx_gen::request_scope::admit(standard_memory_strategy_safety_check(
+        contract,
+        context,
+        Some(tier),
+        None,
+    ))
+}
+
+pub(crate) fn krea_component_lifetimes() -> mlx_gen::gen_core::Result<ComponentLifetimes> {
+    Ok(ComponentLifetimes::from_residency_surface(
+        &crate::pipeline::route().structure.residency,
+    ))
+}
+
 pub(crate) fn safety_check(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
 ) -> MemorySafetyDecision {
+    if is_weights_free_contract(contract)
+        && mlx_gen::architecture_facts::materialized_root(spec).is_none()
+    {
+        let Ok(expected) = crate::pipeline::route().weights_free_memory_contract(spec) else {
+            return MemorySafetyDecision::Reject {
+                reason: format!("{MODEL_ID}: weights-free contract no longer resolves"),
+            };
+        };
+        if &expected != contract {
+            return MemorySafetyDecision::Reject {
+                reason: format!("{MODEL_ID}: caller contract does not match weights-free route"),
+            };
+        }
+        return MemorySafetyDecision::from_validation(
+            weights_free_tier(spec)
+                .and_then(|tier| validate_weights_free_route(contract, tier, context)),
+        );
+    }
     checked_safety(
         spec,
         contract,
@@ -687,6 +869,112 @@ pub const REGISTRATION: MemoryRegistration = MemoryRegistration {
     provider_id: MODEL_ID,
     contract: registry_contract,
     safety_check,
+};
+
+fn krea_valid_fixtures(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    strategy: MemoryStrategy,
+) -> mlx_gen::gen_core::Result<Vec<mlx_gen::gen_core::MemoryBehaviorFixture>> {
+    if !matches!(
+        contract
+            .capability(strategy)
+            .map(|capability| &capability.support),
+        Some(MemoryStrategySupport::Implemented)
+    ) {
+        return Ok(Vec::new());
+    }
+    let tier = if is_weights_free_contract(contract) {
+        weights_free_tier(spec)?
+    } else {
+        resolved_numeric_tier(spec).map_err(|err| mlx_gen::gen_core::Error::Msg(err.to_string()))?
+    };
+    let mut context = mlx_gen::gen_core::standard_memory_behavior_context(
+        contract,
+        strategy,
+        tier,
+        mlx_gen::gen_core::MemoryBehaviorRoute {
+            mode: mlx_gen::gen_core::MemoryMode::Other("image_to_video".to_owned()),
+            reference_count: 1,
+            use_pid: false,
+            has_phases: false,
+            overlay: None,
+        },
+    )?;
+    context.geometry.width = 832;
+    context.geometry.height = 480;
+    context.geometry.frames = 45;
+    if contract.engages(strategy, MemoryStrategy::BoundedDecode) {
+        context.selection.parameters.decode_tile_edge = KREA_DECODE_TILE_EDGES.first().copied();
+        context.selection.parameters.decode_overlap = KREA_DECODE_OVERLAPS.first().copied();
+    }
+    if contract.engages(strategy, MemoryStrategy::BoundedAttention) {
+        context.selection.parameters.attention_chunk_size =
+            KREA_ATTENTION_CHUNK_SIZES.first().copied();
+    }
+    if contract.engages(strategy, MemoryStrategy::BoundedTransformerResidency) {
+        context.selection.parameters.transformer_window_size =
+            KREA_TRANSFORMER_WINDOW_SIZES.first().copied();
+        context.selection.parameters.transformer_window_component =
+            KREA_TRANSFORMER_WINDOW_COMPONENTS.first().copied();
+    }
+    contract.validate_selection(&context.selection)?;
+    let mut fixture = mlx_gen::gen_core::MemoryBehaviorFixture::new(context);
+    fixture.request.prompt = "weights-free Krea Realtime MLX memory behavior".to_owned();
+    Ok(vec![fixture])
+}
+
+fn krea_prepare_registered_execution(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
+    if is_weights_free_contract(contract)
+        && mlx_gen::architecture_facts::materialized_root(spec).is_none()
+    {
+        let tier = weights_free_tier(spec)?;
+        validate_weights_free_route(contract, tier, context)?;
+    } else {
+        mlx_gen::request_scope::admit(safety_check(spec, contract, context))?;
+    }
+    let lifetimes = krea_component_lifetimes()?;
+    let plan =
+        mlx_gen::request_scope::MlxExecutionPlan::from_contract(MODEL_ID, contract, context)?
+            .with_default_frames(context.geometry.frames)
+            .with_transformer_blocks(40)?
+            .with_component_lifetimes(Some(lifetimes));
+    Ok(Some(plan.into_handle_with_action(|_| {
+        mlx_gen::request_scope::mlx_device_cleanup()
+    })))
+}
+
+pub(crate) fn prepare_loaded_execution<'a>(
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    loaded_artifact_identity: &str,
+    context: &MemoryRunContext,
+) -> mlx_gen::gen_core::Result<Option<MemoryRunHandle<'a>>> {
+    mlx_gen::request_scope::admit(loaded_safety_check(
+        spec,
+        contract,
+        loaded_artifact_identity,
+        context,
+    ))?;
+    let lifetimes = krea_component_lifetimes()?;
+    let plan =
+        mlx_gen::request_scope::MlxExecutionPlan::from_contract(MODEL_ID, contract, context)?
+            .with_default_frames(context.geometry.frames)
+            .with_transformer_blocks(40)?
+            .with_component_lifetimes(Some(lifetimes));
+    Ok(Some(plan.into_handle_with_action(|_| {
+        mlx_gen::request_scope::mlx_device_cleanup()
+    })))
+}
+
+pub const MEMORY_EXECUTION: MemoryExecutionRegistration = MemoryExecutionRegistration {
+    provider_id: MODEL_ID,
+    valid_fixtures: krea_valid_fixtures,
+    prepare_execution: krea_prepare_registered_execution,
 };
 
 /// Is an **authorized** calibration fault armed for `phase` on this request-scoped selection?
@@ -1033,21 +1321,30 @@ mod tests {
                     .contains(&canonical_artifact_identity(&q4_spec).unwrap()),
                 "the structural artifact receipt is not the anchor coordinate"
             );
-            assert!(matches!(
-                contract
-                    .capability(MemoryStrategy::Resident)
-                    .unwrap()
-                    .support,
-                MemoryStrategySupport::Implemented
-            ));
-            for strategy in MemoryStrategy::ALL {
-                if strategy != MemoryStrategy::Resident {
-                    assert!(matches!(
+            for strategy in [
+                MemoryStrategy::Resident,
+                MemoryStrategy::StagedResidency,
+                MemoryStrategy::BoundedDecode,
+                MemoryStrategy::BoundedAttention,
+            ] {
+                assert!(
+                    matches!(
                         contract.capability(strategy).unwrap().support,
-                        MemoryStrategySupport::Missing
-                    ));
-                }
+                        MemoryStrategySupport::Implemented
+                    ),
+                    "{strategy:?} must be implemented on Krea Realtime"
+                );
             }
+            assert!(
+                matches!(
+                    contract
+                        .capability(MemoryStrategy::BoundedTransformerResidency)
+                        .unwrap()
+                        .support,
+                    MemoryStrategySupport::Missing
+                ),
+                "eager load shape withholds BoundedTransformerResidency until DeferredMaterialization"
+            );
         }
         assert_ne!(
             canonical_artifact_identity(&q4_spec).unwrap(),
@@ -1060,7 +1357,7 @@ mod tests {
     }
 
     #[test]
-    fn weights_free_witness_is_resident_only_across_every_shipped_selector() {
+    fn weights_free_witness_declares_staged_decode_attention_and_deferred_streaming() {
         for surface in mlx_gen::gen_core::mlx_memory_contract_surface_specs() {
             let contract = weights_free_resident_contract(&surface.spec).unwrap();
             assert_eq!(contract.provider_id, MODEL_ID);
@@ -1069,13 +1366,84 @@ mod tests {
                 mlx_gen::gen_core::MemoryAssetFacts::default()
             );
             assert!(contract.conformance_errors().is_empty());
-            assert!(contract.strategies.iter().all(|capability| {
-                if capability.strategy == MemoryStrategy::Resident {
-                    capability.support == MemoryStrategySupport::Implemented
-                } else {
-                    capability.support == MemoryStrategySupport::Missing
+            for strategy in [
+                MemoryStrategy::Resident,
+                MemoryStrategy::StagedResidency,
+                MemoryStrategy::BoundedDecode,
+                MemoryStrategy::BoundedAttention,
+            ] {
+                assert_eq!(
+                    contract.capability(strategy).unwrap().support,
+                    MemoryStrategySupport::Implemented,
+                    "{} must implement {strategy:?}",
+                    surface.selector.id()
+                );
+            }
+            let expected_window_support = if surface.spec.load_shape
+                == mlx_gen::gen_core::LoadShape::DeferredMaterialization
+                && surface.spec.adapters.is_empty()
+            {
+                MemoryStrategySupport::Implemented
+            } else {
+                MemoryStrategySupport::Missing
+            };
+            assert_eq!(
+                contract
+                    .capability(MemoryStrategy::BoundedTransformerResidency)
+                    .unwrap()
+                    .support,
+                expected_window_support,
+                "{} BoundedTransformerResidency",
+                surface.selector.id()
+            );
+        }
+    }
+
+    #[test]
+    fn memory_strategy_and_execution_registries_conform_across_surfaces() {
+        let surfaces = crate::pipeline::route()
+            .derive_memory_contract_surfaces()
+            .unwrap();
+        assert!(!surfaces.is_empty());
+        for surface in &surfaces {
+            assert!(
+                surface.contract.conformance_errors().is_empty(),
+                "{}: {:?}",
+                surface.selector.id(),
+                surface.contract.conformance_errors()
+            );
+            for strategy in MemoryStrategy::ALL {
+                let fixtures =
+                    (MEMORY_EXECUTION.valid_fixtures)(&surface.spec, &surface.contract, strategy)
+                        .unwrap();
+                let implemented = matches!(
+                    surface.contract.capability(strategy).map(|c| &c.support),
+                    Some(MemoryStrategySupport::Implemented)
+                );
+                assert_eq!(!fixtures.is_empty(), implemented);
+                for fixture in fixtures {
+                    assert!(matches!(
+                        (REGISTRATION.safety_check)(
+                            &surface.spec,
+                            &surface.contract,
+                            &fixture.context,
+                        ),
+                        MemorySafetyDecision::Accept
+                    ));
+                    let mut handle = (MEMORY_EXECUTION.prepare_execution)(
+                        &surface.spec,
+                        &surface.contract,
+                        &fixture.context,
+                    )
+                    .unwrap()
+                    .expect("valid fixture must return an execution handle");
+                    let mut req = fixture.request.clone();
+                    handle.apply_to_request(&mut req).unwrap();
+                    handle
+                        .finish(mlx_gen::gen_core::MemoryRunOutcome::Complete)
+                        .unwrap();
                 }
-            }));
+            }
         }
     }
 

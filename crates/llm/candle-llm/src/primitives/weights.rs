@@ -263,7 +263,7 @@ impl Weights {
         Self::from_shards_without(shards, device, &|_| false)
     }
 
-    fn from_shards_without(
+    pub(crate) fn from_shards_without(
         shards: Vec<std::path::PathBuf>,
         device: &Device,
         skip: &dyn Fn(&str) -> bool,

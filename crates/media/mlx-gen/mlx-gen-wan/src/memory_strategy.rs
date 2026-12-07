@@ -410,8 +410,14 @@ impl Headers {
 fn supported_load_surface(spec: &LoadSpec) -> bool {
     matches!(&spec.weights, WeightsSource::Dir(_))
         && spec.precision == Precision::Bf16
-        && spec.offload_policy == OffloadPolicy::Resident
-        && spec.load_shape == LoadShape::EagerMaterialization
+        && matches!(
+            spec.offload_policy,
+            OffloadPolicy::Resident | OffloadPolicy::Sequential
+        )
+        && matches!(
+            spec.load_shape,
+            LoadShape::EagerMaterialization | LoadShape::DeferredMaterialization
+        )
         && spec.control.is_none()
         && spec.extra_controls.is_empty()
         && spec.ip_adapter.is_none()
@@ -425,7 +431,7 @@ fn supported_load_surface(spec: &LoadSpec) -> bool {
 fn validate_load_surface(spec: &LoadSpec) -> gen_core::Result<&Path> {
     if !supported_load_surface(spec) {
         return Err(gen_core::Error::Unsupported(format!(
-            "{MODEL_ID}: calibrated memory admission requires a plain directory-backed BF16 Resident/Eager load without controls, external components, PiD, identity, or adapters"
+            "{MODEL_ID}: calibrated memory admission requires a plain directory-backed BF16 load without controls, external components, PiD, identity, or adapters"
         )));
     }
     let WeightsSource::Dir(root) = &spec.weights else {
@@ -777,26 +783,6 @@ pub(crate) const WAN22_DECODE_TILE_EDGES: [u32; 8] = {
 };
 pub(crate) const WAN22_DECODE_OVERLAPS: &[u32] = &[crate::pipeline::VAE22_SELECTED_OVERLAP];
 
-/// Witness selector universe for the three MLX Wan routes that admit Resident + Eager only.
-pub(crate) const WAN_RESIDENT_EAGER_SURFACE_SELECTORS:
-    &[gen_core::MemoryContractSurfaceSelector] = &[
-    gen_core::MemoryContractSurfaceSelector {
-        tier: gen_core::MemoryContractSurfaceTier::Bf16,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    gen_core::MemoryContractSurfaceSelector {
-        tier: gen_core::MemoryContractSurfaceTier::Q4,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    gen_core::MemoryContractSurfaceSelector {
-        tier: gen_core::MemoryContractSurfaceTier::Q8,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-];
-
 const TI2V_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
     MemoryFormulaVariable::AssetBytes,
     MemoryFormulaVariable::PixelCount,
@@ -812,16 +798,9 @@ pub(crate) fn ti2v_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
     let (temporal_stride, spatial_stride, _) = preset.vae_stride;
     gen_core::RouteMemoryContractSpec {
         resident_only: false,
-        surface_universe: gen_core::RouteMemorySurfaceUniverse::Custom(
-            WAN_RESIDENT_EAGER_SURFACE_SELECTORS,
-        ),
-        backend: gen_core::RouteMemoryBackendSpec::MlxMetal {
-            bounded_wired_residency: false,
-            lazy_or_mmap_materialization: true,
-            explicit_evaluation_and_synchronization: true,
-            cache_eviction: false,
-        },
-        staged_residency: gen_core::RouteStagedResidencyMode::Unsupported,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::StandardMlx,
+        backend: gen_core::RouteMemoryBackendSpec::MLX_STANDARD,
+        staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
         synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
         codec: gen_core::RouteCodecMemorySpec::TilingSupported {
             tile_edges: &WAN22_DECODE_TILE_EDGES,
@@ -833,15 +812,28 @@ pub(crate) fn ti2v_memory_contract_spec() -> gen_core::RouteMemoryContractSpec {
             absent_when_component: None,
         },
         pid_decode: None,
-        attention: gen_core::RouteAttentionMemorySpec::Missing,
-        block_stack: gen_core::RouteBlockStackMemorySpec::Unsupported,
+        attention: gen_core::RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: gen_core_memory_wan::ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: gen_core_memory_wan::TRANSFORMER_WINDOW_SIZES,
+            components: gen_core_memory_wan::TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: true,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
         additional_prerequisites: &[],
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
         formula: gen_core::RouteMemoryFormulaSpec {
             mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
             base_variables: TI2V_FORMULA_VARIABLES,
-            include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
+            include_attention_chunk_when_implemented: true,
+            include_transformer_window_when_implemented: true,
             include_overlay_when_resident_overlay_present: false,
             static_resident_components: &[],
             include_decode_tile_when_implemented: false,
@@ -1179,7 +1171,7 @@ pub(crate) fn registered_valid_fixtures(
     contract: &MemoryProviderContract,
     strategy: MemoryStrategy,
 ) -> gen_core::Result<Vec<MemoryBehaviorFixture>> {
-    if strategy != MemoryStrategy::BoundedDecode
+    if strategy == MemoryStrategy::Resident
         || !matches!(
             contract
                 .capability(strategy)
@@ -1205,10 +1197,26 @@ pub(crate) fn registered_valid_fixtures(
     context.geometry.width = 480;
     context.geometry.height = 480;
     context.geometry.frames = calibrated_default_frames()?;
-    // A 448 cap is observable on the minimum production geometry. Keeping this fixture explicit
-    // prevents a behavior check from accidentally exercising a no-op full spatial pass.
-    context.selection.parameters.decode_tile_edge = Some(448);
-    context.selection.parameters.decode_overlap = Some(crate::pipeline::VAE22_SELECTED_OVERLAP);
+    if contract.engages(strategy, MemoryStrategy::BoundedDecode) {
+        // A 448 cap is observable on the minimum production geometry. Keeping this fixture explicit
+        // prevents a behavior check from accidentally exercising a no-op full spatial pass.
+        context.selection.parameters.decode_tile_edge = Some(448);
+        context.selection.parameters.decode_overlap = Some(crate::pipeline::VAE22_SELECTED_OVERLAP);
+    }
+    if contract.engages(strategy, MemoryStrategy::BoundedAttention) {
+        context.selection.parameters.attention_chunk_size =
+            gen_core_memory_wan::ATTENTION_CHUNK_SIZES.first().copied();
+    }
+    if contract.engages(strategy, MemoryStrategy::BoundedTransformerResidency) {
+        context.selection.parameters.transformer_window_size =
+            gen_core_memory_wan::TRANSFORMER_WINDOW_SIZES
+                .first()
+                .copied();
+        context.selection.parameters.transformer_window_component =
+            gen_core_memory_wan::TRANSFORMER_WINDOW_COMPONENTS
+                .first()
+                .copied();
+    }
     contract.validate_selection(&context.selection)?;
     let mut fixture = MemoryBehaviorFixture::new(context);
     fixture.request.prompt = "weights-free MLX Wan memory behavior".to_owned();
@@ -1391,16 +1399,20 @@ pub(crate) fn decode_tiling(
             true,
         );
     }
-    let selected = gen_core::GenerationMemory {
-        tile_vae_decode: true,
-        decode_tile_edge: memory.decode_tile_edge,
-        decode_overlap: memory.decode_overlap,
-        ..Default::default()
-    };
-    if memory != selected {
-        return Err(mlx_gen::Error::Unsupported(format!(
-            "{MODEL_ID}: bounded decode carrier contains an unsupported memory-strategy rung or parameter"
-        )));
+    let _ = crate::i2v_memory_strategy::attention_budget_from_request(request)?;
+    let _ = crate::i2v_memory_strategy::transformer_window_from_request(request)?;
+    if !memory.tile_vae_decode {
+        if memory.decode_tile_edge.is_some() || memory.decode_overlap.is_some() {
+            return Err(mlx_gen::Error::Unsupported(format!(
+                "{MODEL_ID}: bounded decode parameters require tile_vae_decode"
+            )));
+        }
+        return crate::pipeline::auto_tiling_budgeted(
+            height as i32,
+            width as i32,
+            frames as i32,
+            true,
+        );
     }
     validate_decode(memory.decode_tile_edge, memory.decode_overlap)
         .map_err(mlx_gen::Error::from)?;
@@ -1548,32 +1560,35 @@ mod tests {
     /// set must be exactly the set this provider can build. Asserting it here localizes the failure
     /// to this provider instead of surfacing it as eight red `mlx-gen-catalog` tests.
     #[test]
-    fn every_published_contract_surface_builds_and_only_resident_eager_is_published() {
+    fn every_published_contract_surface_builds_and_covers_all_standard_mlx_surfaces() {
         let surfaces = crate::model::route_ti2v()
             .derive_memory_contract_surfaces()
             .unwrap();
         assert_eq!(
             surfaces.len(),
-            gen_core::mlx_memory_contract_surface_specs().len() / 4,
-            "one witness per shared MLX tier, Resident/Eager only"
+            gen_core::mlx_memory_contract_surface_specs().len(),
+            "TI2V-5B publishes all standard MLX tier × offload × load-shape surfaces"
         );
         for surface in &surfaces {
-            assert_eq!(surface.selector.offload_policy, OffloadPolicy::Resident);
-            assert_eq!(surface.selector.load_shape, LoadShape::EagerMaterialization);
-            weights_free_memory_strategy_contract(&surface.spec).unwrap_or_else(|error| {
-                panic!("surface {} must build: {error}", surface.selector.id())
-            });
+            let contract =
+                weights_free_memory_strategy_contract(&surface.spec).unwrap_or_else(|error| {
+                    panic!("surface {} must build: {error}", surface.selector.id())
+                });
+            gen_core_testkit::check_memory_strategy_contract(&contract).unwrap();
+            let expected_t = surface.selector.load_shape == LoadShape::DeferredMaterialization;
+            assert_eq!(
+                matches!(
+                    contract
+                        .capability(MemoryStrategy::BoundedTransformerResidency)
+                        .unwrap()
+                        .support,
+                    MemoryStrategySupport::Implemented
+                ),
+                expected_t,
+                "BoundedTransformerResidency on {}",
+                surface.selector.id()
+            );
         }
-        assert!(
-            gen_core::mlx_memory_contract_surface_specs()
-                .into_iter()
-                .filter(
-                    |surface| surface.selector.offload_policy != OffloadPolicy::Resident
-                        || surface.selector.load_shape != LoadShape::EagerMaterialization
-                )
-                .all(|surface| weights_free_memory_strategy_contract(&surface.spec).is_err()),
-            "a surface that now builds must be published, not filtered out"
-        );
     }
 
     #[derive(Clone, Debug)]
@@ -1878,25 +1893,27 @@ mod tests {
     }
 
     #[test]
-    fn contract_declares_only_resident_and_bounded_decode_with_exact_realization() {
+    fn contract_declares_sdat_with_exact_realization() {
         let contract = weights_free_memory_strategy_contract(&fixture_spec()).unwrap();
         gen_core_testkit::check_memory_strategy_contract(&contract).unwrap();
-        for strategy in [MemoryStrategy::Resident, MemoryStrategy::BoundedDecode] {
+        for strategy in [
+            MemoryStrategy::Resident,
+            MemoryStrategy::StagedResidency,
+            MemoryStrategy::BoundedDecode,
+            MemoryStrategy::BoundedAttention,
+        ] {
             assert!(matches!(
                 contract.capability(strategy).unwrap().support,
                 MemoryStrategySupport::Implemented
             ));
         }
-        for strategy in [
-            MemoryStrategy::StagedResidency,
-            MemoryStrategy::BoundedAttention,
-            MemoryStrategy::BoundedTransformerResidency,
-        ] {
-            assert!(matches!(
-                contract.capability(strategy).unwrap().support,
-                MemoryStrategySupport::Missing
-            ));
-        }
+        assert!(matches!(
+            contract
+                .capability(MemoryStrategy::BoundedTransformerResidency)
+                .unwrap()
+                .support,
+            MemoryStrategySupport::Missing
+        ));
         assert!(contract.additional_prerequisites.is_empty());
         assert_eq!(
             contract.engaged_composition(MemoryStrategy::BoundedDecode),
@@ -1916,15 +1933,15 @@ mod tests {
         );
         assert!(contract.lifecycle.synchronized_phase_release);
         assert!(contract.lifecycle.decode_tiling);
-        assert!(!contract.lifecycle.attention_chunking);
+        assert!(contract.lifecycle.attention_chunking);
         assert!(!contract.lifecycle.transformer_window_materialization);
         assert!(matches!(
             contract.backend,
             MemoryBackendRealization::MlxMetal {
-                bounded_wired_residency: false,
+                bounded_wired_residency: true,
                 lazy_or_mmap_materialization: true,
                 explicit_evaluation_and_synchronization: true,
-                cache_eviction: false,
+                cache_eviction: true,
             }
         ));
         for variable in [
@@ -1934,9 +1951,32 @@ mod tests {
             MemoryFormulaVariable::BatchCount,
             MemoryFormulaVariable::ConditioningTokenCount,
             MemoryFormulaVariable::DecodeTileArea,
+            MemoryFormulaVariable::AttentionChunkSize,
         ] {
             assert!(contract.formula.uses(variable));
         }
+
+        let mut deferred_spec = fixture_spec();
+        deferred_spec.offload_policy = OffloadPolicy::Sequential;
+        deferred_spec.load_shape = LoadShape::DeferredMaterialization;
+        let deferred = weights_free_memory_strategy_contract(&deferred_spec).unwrap();
+        gen_core_testkit::check_memory_strategy_contract(&deferred).unwrap();
+        for strategy in [
+            MemoryStrategy::Resident,
+            MemoryStrategy::StagedResidency,
+            MemoryStrategy::BoundedDecode,
+            MemoryStrategy::BoundedAttention,
+            MemoryStrategy::BoundedTransformerResidency,
+        ] {
+            assert!(matches!(
+                deferred.capability(strategy).unwrap().support,
+                MemoryStrategySupport::Implemented
+            ));
+        }
+        assert!(deferred.lifecycle.transformer_window_materialization);
+        assert!(deferred
+            .formula
+            .uses(MemoryFormulaVariable::TransformerWindowSize));
 
         let tier = fixture_tier(&fixture_spec()).unwrap();
         let resident = contract
@@ -2245,51 +2285,22 @@ mod tests {
 
         let mut sequential = load_spec.clone();
         sequential.offload_policy = OffloadPolicy::Sequential;
+        let sequential_registered = (registration.contract)(&sequential).unwrap();
         let loaded = crate::model::load(&sequential).unwrap();
-        assert!(loaded.memory_strategy_contract().is_none());
+        assert_eq!(
+            loaded.memory_strategy_contract(),
+            Some(&sequential_registered)
+        );
+
+        let mut deferred = sequential.clone();
+        deferred.load_shape = LoadShape::DeferredMaterialization;
+        let deferred_registered = (registration.contract)(&deferred).unwrap();
         assert!(matches!(
-            loaded.memory_strategy_safety_check(&MemoryRunContext {
-                reference_resources: None,
-                low_res_start: None,
-                // This probe asserts the Sequential route declares no contract at all, so the
-                // authority value is inert here; Calibrated matches every other provider's
-                // weights-free safety-check context.
-                optimization_authority: gen_core::MemoryOptimizationAuthority::Calibrated,
-                selection: gen_core::MemorySelection {
-                    strategy: MemoryStrategy::BoundedDecode,
-                    parameters: MemoryStrategyParameters::default(),
-                    tier: MemoryNumericTier {
-                        precision: Precision::Bf16,
-                        quant: Some(Quant::Q8),
-                        component_precision_floors: &[],
-                    },
-                },
-                calibration_abi: 0,
-                calibration_fingerprint: String::new(),
-                load_shape: LoadShape::EagerMaterialization,
-                mode: MemoryMode::Other("text_to_video".into()),
-                has_reference: false,
-                use_pid: false,
-                has_phases: false,
-                geometry: MemoryGeometry {
-                    width: 480,
-                    height: 480,
-                    batch: 1,
-                    frames: 1,
-                    reference_count: 0,
-                },
-                overlay: None,
-                budget: gen_core::MemoryBudget {
-                    total_bytes: 1,
-                    committed_bytes: 0,
-                    reclaimable_bytes: 0,
-                    reserved_headroom_bytes: 0,
-                },
-                predicted_peak_bytes: 0,
-                cache_state: gen_core::MemoryCacheState::Cold,
-                evidence_revision: String::new(),
-            }),
-            MemorySafetyDecision::Reject { .. }
+            deferred_registered
+                .capability(MemoryStrategy::BoundedTransformerResidency)
+                .unwrap()
+                .support,
+            MemoryStrategySupport::Implemented
         ));
 
         let root = temp.path().to_path_buf();
@@ -2299,10 +2310,6 @@ mod tests {
         unsupported_loads.push(mutated);
         let mut mutated = load_spec.clone();
         mutated.precision = Precision::Fp32;
-        unsupported_loads.push(mutated);
-        unsupported_loads.push(sequential);
-        let mut mutated = load_spec.clone();
-        mutated.load_shape = LoadShape::DeferredMaterialization;
         unsupported_loads.push(mutated);
         let mut mutated = load_spec.clone();
         mutated.control = Some(WeightsSource::Dir(root.clone()));
@@ -2636,6 +2643,31 @@ mod tests {
             Some((448, 64))
         );
 
+        let sdat = GenerationRequest {
+            memory: Some(GenerationMemory {
+                stage_residency: true,
+                tile_vae_decode: true,
+                decode_tile_edge: Some(448),
+                decode_overlap: Some(64),
+                chunk_attention: true,
+                attention_chunk_size: Some(16_777_216),
+                stream_transformer_blocks: true,
+                transformer_window_size: Some(2),
+                ..Default::default()
+            }),
+            ..request.clone()
+        };
+        assert!(decode_tiling(&sdat, 480, 480, 1).unwrap().is_some());
+        assert_eq!(
+            crate::i2v_memory_strategy::transformer_window_from_request(&sdat).unwrap(),
+            Some(2)
+        );
+        assert!(
+            !crate::i2v_memory_strategy::attention_budget_from_request(&sdat)
+                .unwrap()
+                .is_unbounded()
+        );
+
         for memory in [
             GenerationMemory {
                 tile_vae_decode: true,
@@ -2644,10 +2676,13 @@ mod tests {
                 ..Default::default()
             },
             GenerationMemory {
-                tile_vae_decode: true,
-                decode_tile_edge: Some(448),
-                decode_overlap: Some(64),
-                stage_residency: true,
+                chunk_attention: true,
+                attention_chunk_size: Some(0),
+                ..Default::default()
+            },
+            GenerationMemory {
+                stream_transformer_blocks: false,
+                transformer_window_size: Some(2),
                 ..Default::default()
             },
         ] {

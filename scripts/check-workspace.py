@@ -397,10 +397,29 @@ CROSS_BACKEND_GEOMETRY_NO_SHARED_CONSTANTS: dict[str, str] = {
 # unequal by spelling whatever the geometry does. `wan.VAE_TILING` itself is now compared directly,
 # which covers the substance; the two re-exports are still text.
 CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
+    ("anima", "ATTENTION_CHUNK_SIZE"): (
+        "same 64 Mi score-element budget (`67_108_864`) spelled as a literal on candle and via "
+        "`mlx_gen::attention::CONSTRAINED_ATTN_SCORES_BUDGET as u32` on mlx; `_const_numbers` "
+        "resolves same-crate names only (SW-7439)."
+    ),
+    ("bernini", "ATTENTION_CHUNK_SIZE"): (
+        "same 64 Mi score-element budget (`67_108_864`) spelled as a literal on candle and via "
+        "`mlx_gen::attention::CONSTRAINED_ATTN_SCORES_BUDGET as u32` on mlx; `_const_numbers` "
+        "resolves same-crate names only (SW-7439)."
+    ),
+    ("bernini", "TRANSFORMER_WINDOW_SIZE"): (
+        "per-backend rung-4 block-stream default window: candle's `CandleBlockStack` defaults to "
+        "window 1 for minimum CUDA/CPU residency; mlx's `MlxBlockStack` defaults to 10 (SW-7439)."
+    ),
     ("catalog", "BESPOKE_UTILITY_CRATES"): (
         "each backend's own inventory of platform-owned crates, not a shared declaration: candle "
         "ships `pulid`, mlx ships it as `pulid_flux` and ships `sam2`, which candle has no port of. "
         "Both doc comments already say so."
+    ),
+    ("chroma", "ATTENTION_CHUNK_SIZE"): (
+        "same 64 Mi score-element budget (`67_108_864`) spelled as a literal on candle and via "
+        "`mlx_gen::attention::CONSTRAINED_ATTN_SCORES_BUDGET as u32` on mlx; `_const_numbers` "
+        "resolves same-crate names only (SW-7439)."
     ),
     ("chroma", "DEFAULT_SAMPLER"): (
         "candle advertises the legacy `flow_match` alias, mlx advertises `euler`. Both resolve to "
@@ -408,6 +427,11 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
         "back to euler — but the advertised strings differ, and which one is right against the "
         "released checkpoint is sc-19495. Exempted so the value question stays on that story "
         "instead of being settled by whichever backend someone copies."
+    ),
+    ("chroma", "TRANSFORMER_WINDOW_SIZES"): (
+        "per-backend published rung-4 window ladder, analogous to `qwen-image` and `z-image`: "
+        "candle publishes `&[TRANSFORMER_WINDOW_SIZE]` (`&[1]`), while mlx publishes the Metal "
+        "sweep ladder `&[1, 2, 5, 10]` (SW-7439)."
     ),
     ("flux", "DECODE_OVERLAP"): (
         "per-backend measured VAE tile overlap: candle 128 on CUDA, mlx 64 on Metal. Measured "
@@ -435,6 +459,42 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
     ("flux2", "DECODE_TILE_EDGES"): (
         "follows DECODE_TILE_EDGE: candle's list is the single full edge, mlx's is three measured "
         "tile edges."
+    ),
+    ("instantid", "DECODE_OVERLAP"): (
+        "per-backend VAE tile overlap: candle publishes 128 on CUDA/CPU, while mlx re-exports "
+        "`mlx_gen_sdxl::memory_strategy::DECODE_OVERLAP` for Metal (SW-7439)."
+    ),
+    ("instantid", "DECODE_TILE_EDGE"): (
+        "same 768 px default tile edge spelled as a literal on candle and re-exported via "
+        "`mlx_gen_sdxl::memory_strategy::DECODE_TILE_EDGE` on mlx; `_const_numbers` resolves "
+        "same-crate names only (SW-7439)."
+    ),
+    ("instantid", "DECODE_TILE_EDGES"): (
+        "per-backend VAE decode tile ladder: candle publishes `&[768, 640, 512]`, while mlx "
+        "re-exports `mlx_gen_sdxl::memory_strategy::DECODE_TILE_EDGES` (SW-7439)."
+    ),
+    ("instantid", "TRANSFORMER_WINDOW_SIZE"): (
+        "per-backend rung-4 block-stream default window: candle publishes 1 for minimum CUDA/CPU "
+        "residency, while mlx re-exports `mlx_gen_sdxl::memory_strategy::TRANSFORMER_WINDOW_SIZE` "
+        "(SW-7439)."
+    ),
+    ("kolors", "ATTENTION_CHUNK_SIZE"): (
+        "same 64 Mi score-element budget (`67_108_864`) spelled as a literal on candle and via "
+        "`mlx_gen::attention::CONSTRAINED_ATTN_SCORES_BUDGET as u32` on mlx; `_const_numbers` "
+        "resolves same-crate names only (SW-7439)."
+    ),
+    ("kolors", "DECODE_OVERLAP"): (
+        "per-backend VAE tile overlap: candle publishes 128 on CUDA/CPU, while mlx publishes its "
+        "measured 256 px Metal overlap (SW-7439)."
+    ),
+    ("kolors", "DECODE_TILE_EDGE"): (
+        "per-backend default VAE decode tile edge: candle publishes 512 px, while mlx publishes "
+        "its measured 768 px Metal operating point (SW-7439)."
+    ),
+    ("kolors", "DECODE_TILE_EDGES"): (
+        "per-backend VAE decode tile ladder: candle publishes `&[768, 640, 512]`, while mlx "
+        "publishes its measured Metal sweep ladder `&[896, 768, 640, 512, 448, 384, 320]` "
+        "(SW-7439)."
     ),
     ("kolors", "SIZE_MULTIPLE"): (
         "candle validates only the SDXL VAE /8 stride; mlx enforces the structural "
@@ -546,6 +606,16 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
         "backend's distinct MODEL_ID; the companion MODEL_ID exemption records the released "
         "checkpoint split, so this aggregate necessarily differs too."
     ),
+    ("moss-image", "BASE_CALIBRATION_FINGERPRINT"): (
+        "a calibration identity, per-backend by construction (`moss-image-base-candle-v1` vs "
+        "`moss-image-base-mlx-v1`): each backend prices components at its own loader width, so a "
+        "record built against one backend must not satisfy the other's handshake (SW-7439)."
+    ),
+    ("moss-image", "SFT_CALIBRATION_FINGERPRINT"): (
+        "a calibration identity, per-backend by construction (`moss-image-sft-candle-v1` vs "
+        "`moss-image-sft-mlx-v1`), for the same reason as `BASE_CALIBRATION_FINGERPRINT` above "
+        "(SW-7439)."
+    ),
     ("qwen-image", "DEFAULT_STEPS"): (
         "candle 30, mlx 4, and both carry a long doc comment arguing its own value. mlx keeps the "
         "fork's verbatim function-signature default rather than silently diverging from it, and "
@@ -565,11 +635,30 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
         "`&[1, 2, 4, 8, 15, 30]`, behind `#[cfg(any(feature = \"cuda\", test))]` and with no doc "
         "comment of its own. A caller picks from whichever backend it is running on."
     ),
+    ("sd3", "ATTENTION_CHUNK_SIZE"): (
+        "same 64 Mi score-element budget (`67_108_864`) spelled as a literal on candle and via "
+        "`mlx_gen::attention::CONSTRAINED_ATTN_SCORES_BUDGET as u32` on mlx; `_const_numbers` "
+        "resolves same-crate names only (SW-7439)."
+    ),
     ("sdxl", "SIZE_MULTIPLE"): (
         "8 vs 32, both documented on purpose: candle validates the VAE /8 stride only; mlx "
         "enforces `8 * 2^2 = 32` because its U-Net mirrors exact skip concatenations and an odd "
         "intermediate extent would break the joins. Same split as kolors, which shares the "
         "SDXL U-Net."
+    ),
+    ("sdxl", "TRANSFORMER_WINDOW_SIZE"): (
+        "per-backend rung-4 block-stream default window: candle's `CandleBlockStack` defaults to "
+        "window 1 for minimum CUDA/CPU residency; mlx's `MlxBlockStack` defaults to 10 (SW-7439)."
+    ),
+    ("sdxl", "TRANSFORMER_WINDOW_SIZES"): (
+        "per-backend published rung-4 window ladder, analogous to `qwen-image` and `z-image`: "
+        "candle publishes `&[TRANSFORMER_WINDOW_SIZE]` (`&[1]`), while mlx publishes the Metal "
+        "sweep ladder `&[1, 2, 5, 10]` (SW-7439)."
+    ),
+    ("supra2", "STATIC_CALIBRATION_FINGERPRINT"): (
+        "a calibration identity, per-backend by construction (`supra2-candle-v1` vs "
+        "`supra2-mlx-v1`): each backend prices components at its own loader width, so a record "
+        "built against one backend must not satisfy the other's handshake (SW-7439)."
     ),
     ("wan", "VAE_TILING"): (
         "the z48 halves agree (`VaeTiling::WAN22` on both); the z16 halves differ in "

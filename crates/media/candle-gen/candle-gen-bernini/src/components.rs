@@ -175,6 +175,97 @@ impl RendererComponents {
             tok,
         })
     }
+
+    /// Streamed counterpart of [`Self::load_cancelable`]: loads both A14B experts with
+    /// [`WanTransformer::new_streamed`] backed by `CandleBlockStack` so only `window_size` blocks
+    /// are materialized on the device at once. Refuses runtime adapters fail-closed.
+    pub(crate) fn load_cancelable_streamed(
+        root: &Path,
+        device: &Device,
+        provider_id: &str,
+        adapters: &[AdapterSpec],
+        window_size: usize,
+        cancel: &CancelFlag,
+    ) -> CResult<Self> {
+        if !adapters.is_empty() {
+            return Err(CandleError::Msg(format!(
+                "{provider_id}: transformer block streaming does not support runtime adapters"
+            )));
+        }
+        let sync_device = device.clone();
+        let guard = candle_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(move || {
+            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(sync_device),
+            );
+        });
+        cancel.check_or(|| CandleError::Canceled)?;
+        let component = |index: usize| -> CResult<VarBuilder<'static>> {
+            cancel.check_or(|| CandleError::Canceled)?;
+            let (subdir, dtype) = COMPONENT_PLAN[index];
+            let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+            crate::weight_plan::compile_component_weight_plan(
+                &crate::weight_plan::component_load_plan(subdir),
+                subdir,
+                &candle_gen::gen_core::WeightsSource::Dir(root.join(subdir)),
+                None,
+                None,
+                cancel,
+                &mut hooks,
+            )?;
+            cancel.check_or(|| CandleError::Canceled)?;
+            let vb = candle_gen::component_vb(root, subdir, dtype, device, provider_id)?;
+            cancel.check_or(|| CandleError::Canceled)?;
+            Ok(vb)
+        };
+        let te = Umt5Encoder::new(&TextEncoderConfig::umt5_xxl(), component(0)?)?;
+        cancel.check_or(|| CandleError::Canceled)?;
+        let dit_cfg = TransformerConfig::t2v_14b();
+        let sync_dev_experts = device.clone();
+        let load_streamed_expert = |subdir: &str| -> CResult<WanTransformer> {
+            cancel.check_or(|| CandleError::Canceled)?;
+            let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+            crate::weight_plan::compile_component_weight_plan(
+                &crate::weight_plan::component_load_plan(subdir),
+                subdir,
+                &candle_gen::gen_core::WeightsSource::Dir(root.join(subdir)),
+                None,
+                None,
+                cancel,
+                &mut hooks,
+            )?;
+            cancel.check_or(|| CandleError::Canceled)?;
+            let files = candle_gen::sorted_safetensors(&root.join(subdir), provider_id)?;
+            let dit =
+                WanTransformer::new_streamed(&dit_cfg, files, DType::BF16, device, window_size)?;
+            cancel.check_or(|| CandleError::Canceled)?;
+            Ok(dit)
+        };
+        let (high, low) = stage_dual_experts_cancelable(
+            cancel,
+            || load_streamed_expert("transformer"),
+            || load_streamed_expert("transformer_2"),
+            move || {
+                let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(sync_dev_experts),
+                );
+            },
+        )?;
+        cancel.check_or(|| CandleError::Canceled)?;
+        let vae = ProviderVae::new_with_encoder(&Vae16Config::wan21(), component(3)?)?;
+        cancel.check_or(|| CandleError::Canceled)?;
+        let tok =
+            TextTokenizer::from_file(root.join("tokenizer/tokenizer.json"), tokenizer_config())
+                .map_err(|e| CandleError::Msg(tokenizer_error(provider_id, &e.to_string())))?;
+        cancel.check_or(|| CandleError::Canceled)?;
+        guard.commit();
+        Ok(Self {
+            te,
+            high,
+            low,
+            vae,
+            tok,
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

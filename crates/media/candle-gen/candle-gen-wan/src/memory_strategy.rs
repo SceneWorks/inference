@@ -12,17 +12,16 @@ use std::path::Path;
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::weightsmeta::Dtype;
 use candle_gen::gen_core::{
-    self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryCalibrationIdentity,
-    MemoryContractSurfaceSelector, MemoryContractSurfaceTier, MemoryFormulaVariable,
-    MemoryNumericTier, MemoryProviderContract, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, MemoryStrategySupport, OffloadPolicy, Precision, Quant, ResidentRequestMemory,
-    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
-    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteCudaCapabilityMode,
-    RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
-    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
-    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
-    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
-    RouteSynchronizedPhaseRelease, WeightsSource,
+    self, GenerationRequest, LoadSpec, MemoryAssetFacts, MemoryCalibrationIdentity,
+    MemoryFormulaVariable, MemoryNumericTier, MemoryProviderContract, MemoryRunContext,
+    MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, OffloadPolicy, Precision, Quant,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
 };
 use candle_gen::gen_core::{MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryMode};
 use candle_gen::{CandleError, Result as CandleResult};
@@ -581,11 +580,6 @@ fn validate_contract_route(spec: &LoadSpec) -> gen_core::Result<&Path> {
             "{MODEL_ID}: calibrated memory admission requires the snapshot directory used by the loader"
         )));
     };
-    if spec.load_shape != LoadShape::EagerMaterialization {
-        return Err(gen_core::Error::Unsupported(format!(
-            "{MODEL_ID}: the provider has no deferred block loader; calibrated admission requires EagerMaterialization"
-        )));
-    }
     if spec.precision != Precision::Bf16 {
         return Err(gen_core::Error::Unsupported(format!(
             "{MODEL_ID}: the calibrated Candle route uses the provider-native bf16 tier"
@@ -781,52 +775,20 @@ const WAN_TI2V_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
     MemoryFormulaVariable::ConditioningTokenCount,
     MemoryFormulaVariable::DecodeTileArea,
 ];
-const WAN_TI2V_SURFACE_SELECTORS: &[MemoryContractSurfaceSelector] = &[
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Bf16,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Bf16,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q4,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q4,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q8,
-        offload_policy: OffloadPolicy::Resident,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-    MemoryContractSurfaceSelector {
-        tier: MemoryContractSurfaceTier::Q8,
-        offload_policy: OffloadPolicy::Sequential,
-        load_shape: LoadShape::EagerMaterialization,
-    },
-];
 const WAN_TI2V_WEIGHTS_FREE_PINS: &[(&str, &str)] = &[
     ("bf16:resident", STATIC_CALIBRATION_FINGERPRINT_RESIDENT),
     ("bf16:sequential", STATIC_CALIBRATION_FINGERPRINT_SEQUENTIAL),
 ];
 
-/// Declarative [`RouteMemoryContractSpec`] for Candle `wan2_2_ti2v_5b` (`SW-7013`).
+/// Declarative [`RouteMemoryContractSpec`] for Candle `wan2_2_ti2v_5b` (`SW-7013`, `SW-7440`).
 pub(crate) fn ti2v_memory_contract_spec() -> RouteMemoryContractSpec {
     RouteMemoryContractSpec {
         resident_only: false,
-        surface_universe: RouteMemorySurfaceUniverse::Custom(WAN_TI2V_SURFACE_SELECTORS),
+        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
         backend: RouteMemoryBackendSpec::CandleCuda {
             device_residency: true,
-            host_backed_weights: RouteCudaCapabilityMode::Disabled,
-            host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
+            host_backed_weights: RouteCudaCapabilityMode::WhenStreamable,
+            host_to_device_block_materialization: RouteCudaCapabilityMode::WhenStreamable,
             window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
         },
         staged_residency: RouteStagedResidencyMode::Unconditional,
@@ -841,16 +803,29 @@ pub(crate) fn ti2v_memory_contract_spec() -> RouteMemoryContractSpec {
             absent_when_component: None,
         },
         pid_decode: None,
-        attention: RouteAttentionMemorySpec::Missing,
-        block_stack: RouteBlockStackMemorySpec::EagerOnly,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: gen_core_memory_wan::ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: gen_core_memory_wan::TRANSFORMER_WINDOW_SIZES,
+            components: gen_core_memory_wan::TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: true,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
+            withheld_reason: None,
+            dense_only: false,
+        },
         additional_prerequisites: &[],
         default_engagement_exclusions: &[],
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
         formula: RouteMemoryFormulaSpec {
             mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
             base_variables: WAN_TI2V_FORMULA_VARIABLES,
-            include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
+            include_attention_chunk_when_implemented: true,
+            include_transformer_window_when_implemented: true,
             include_decode_tile_when_implemented: false,
             include_overlay_when_resident_overlay_present: false,
             formula_phases_override: None,
@@ -1123,6 +1098,20 @@ pub(crate) fn registered_valid_fixtures(
     context.geometry.width = 832;
     context.geometry.height = 480;
     context.geometry.frames = DEFAULT_FRAMES;
+    if contract.engages(strategy, MemoryStrategy::BoundedAttention) {
+        context.selection.parameters.attention_chunk_size =
+            gen_core_memory_wan::ATTENTION_CHUNK_SIZES.first().copied();
+    }
+    if contract.engages(strategy, MemoryStrategy::BoundedTransformerResidency) {
+        context.selection.parameters.transformer_window_size =
+            gen_core_memory_wan::TRANSFORMER_WINDOW_SIZES
+                .first()
+                .copied();
+        context.selection.parameters.transformer_window_component =
+            gen_core_memory_wan::TRANSFORMER_WINDOW_COMPONENTS
+                .first()
+                .copied();
+    }
     let mut fixture = MemoryBehaviorFixture::new(context);
     fixture.request.prompt = "weights-free Wan memory behavior".to_owned();
     Ok(vec![fixture])
@@ -1228,6 +1217,10 @@ fn registered_execution(
 /// Automatic legacy budgeted decode returns `None`; a selected rung returns `Some(cap)` and is
 /// intersected with the live free-VRAM planner by [`crate::vae::WanVae`].
 pub(crate) fn selected_decode_cap(request: &GenerationRequest) -> CandleResult<Option<u32>> {
+    let _ = crate::i2v_memory_strategy::selected_attention_budget(request)
+        .map_err(|error| CandleError::Msg(error.to_string()))?;
+    let _ = crate::i2v_memory_strategy::selected_transformer_window(request)
+        .map_err(|error| CandleError::Msg(error.to_string()))?;
     let Some(memory) = request.memory else {
         return Ok(None);
     };
@@ -1266,8 +1259,8 @@ mod tests {
         safetensors as candle_safetensors, DType as CandleDType, Tensor,
     };
     use candle_gen::gen_core::{
-        AdapterKind, AdapterSpec, GenerationMemory, Generator, MemoryBudget, MemoryGeometry,
-        MemoryMode, MemoryRunOutcome, MemoryStrategyParameters, PhaseObserver,
+        AdapterKind, AdapterSpec, GenerationMemory, Generator, LoadShape, MemoryBudget,
+        MemoryGeometry, MemoryMode, MemoryRunOutcome, MemoryStrategyParameters, PhaseObserver,
     };
 
     use super::*;
@@ -1459,7 +1452,7 @@ mod tests {
     }
 
     #[test]
-    fn contract_declares_only_the_three_real_wan_mechanisms() {
+    fn contract_declares_sdat_mechanisms() {
         let temp = fixture_root(None);
         let spec = spec(temp.path(), None);
         let contract = memory_strategy_contract(&spec).unwrap();
@@ -1468,22 +1461,24 @@ mod tests {
             MemoryStrategy::Resident,
             MemoryStrategy::StagedResidency,
             MemoryStrategy::BoundedDecode,
+            MemoryStrategy::BoundedAttention,
         ] {
             assert_eq!(
                 contract.capability(implemented).unwrap().support,
                 MemoryStrategySupport::Implemented
             );
         }
-        for missing in [
-            MemoryStrategy::BoundedAttention,
-            MemoryStrategy::BoundedTransformerResidency,
-        ] {
-            assert_eq!(
-                contract.capability(missing).unwrap().support,
-                MemoryStrategySupport::Missing
-            );
-        }
+        assert_eq!(
+            contract
+                .capability(MemoryStrategy::BoundedTransformerResidency)
+                .unwrap()
+                .support,
+            MemoryStrategySupport::Missing
+        );
         assert!(contract.formula.uses(MemoryFormulaVariable::FrameCount));
+        assert!(contract
+            .formula
+            .uses(MemoryFormulaVariable::AttentionChunkSize));
         assert_eq!(
             contract
                 .capability(MemoryStrategy::BoundedDecode)
@@ -1492,6 +1487,21 @@ mod tests {
                 .decode_tile_edges,
             DECODE_TILE_EDGES
         );
+
+        let mut deferred_spec = spec.clone();
+        deferred_spec.load_shape = LoadShape::DeferredMaterialization;
+        let deferred = memory_strategy_contract(&deferred_spec).unwrap();
+        gen_core_testkit::check_memory_strategy_contract(&deferred).unwrap();
+        assert_eq!(
+            deferred
+                .capability(MemoryStrategy::BoundedTransformerResidency)
+                .unwrap()
+                .support,
+            MemoryStrategySupport::Implemented
+        );
+        assert!(deferred
+            .formula
+            .uses(MemoryFormulaVariable::TransformerWindowSize));
 
         let tier = resolved_numeric_tier(&spec).unwrap();
         let resident = contract
@@ -1771,23 +1781,14 @@ mod tests {
     fn every_reachable_cell_publishes_its_own_identity() {
         let mut production = BTreeSet::new();
         let mut weights_free = BTreeSet::new();
+        let mut production_pairs = BTreeSet::new();
+        let mut weights_free_pairs = BTreeSet::new();
         let mut admitted = 0_usize;
         for quant in SHIPPED_TIERS {
             let temp = fixture_root(quant);
             for policy in POLICIES {
                 for load_shape in LOAD_SHAPES {
                     let load = cell_spec(temp.path(), quant, policy, load_shape);
-                    if load_shape == LoadShape::DeferredMaterialization {
-                        // No deferred block loader: the contract read itself is refused, so the cell
-                        // does not exist to be named.
-                        assert!(
-                            production_contract_and_tier(&load, &crate::DitSource::Snapshot)
-                                .is_err()
-                        );
-                        assert!(weights_free_memory_strategy_contract(&load).is_err());
-                        continue;
-                    }
-
                     let (contract, tier) =
                         production_contract_and_tier(&load, &crate::DitSource::Snapshot).unwrap();
                     assert_eq!(tier.quant, quant);
@@ -1804,9 +1805,11 @@ mod tests {
                     assert!(!identity
                         .fingerprint
                         .starts_with(WEIGHTS_FREE_FINGERPRINT_PREFIX));
+                    let deferred = load_shape == LoadShape::DeferredMaterialization;
+                    production.insert(identity.fingerprint.clone());
                     assert!(
-                        production.insert(identity.fingerprint.clone()),
-                        "{quant:?} {policy:?} replays another cell's identity: {}",
+                        production_pairs.insert((identity.fingerprint.clone(), deferred)),
+                        "{quant:?} {policy:?} {load_shape:?} replays another cell's identity: {}",
                         identity.fingerprint
                     );
                     assert!(contract.conformance_errors().is_empty());
@@ -1819,18 +1822,22 @@ mod tests {
                     assert!(fixture_contract(&free));
                     assert!(!fixture_contract(&contract));
                     assert_ne!(free_identity.fingerprint, identity.fingerprint);
+                    weights_free.insert(free_identity.fingerprint.clone());
                     assert!(
-                        weights_free.insert(free_identity.fingerprint.clone()),
-                        "{quant:?} {policy:?} replays another weights-free cell"
+                        weights_free_pairs.insert((free_identity.fingerprint.clone(), deferred)),
+                        "{quant:?} {policy:?} {load_shape:?} replays another weights-free cell"
                     );
                     admitted += 1;
                 }
             }
         }
-        let expected = SHIPPED_TIERS.len() * POLICIES.len();
-        assert_eq!(admitted, expected);
-        assert_eq!(production.len(), expected, "{production:?}");
-        assert_eq!(weights_free.len(), expected, "{weights_free:?}");
+        let expected_cells = SHIPPED_TIERS.len() * POLICIES.len() * LOAD_SHAPES.len();
+        let expected_strings = SHIPPED_TIERS.len() * POLICIES.len();
+        assert_eq!(admitted, expected_cells);
+        assert_eq!(production_pairs.len(), expected_cells);
+        assert_eq!(weights_free_pairs.len(), expected_cells);
+        assert_eq!(production.len(), expected_strings, "{production:?}");
+        assert_eq!(weights_free.len(), expected_strings, "{weights_free:?}");
         assert!(
             production.is_disjoint(&weights_free),
             "a registry-conformance surface must never publish a production string"
@@ -2100,31 +2107,31 @@ mod tests {
     /// published witness set is exactly the set this provider can build, and the deferred half the
     /// shared Candle default would add is genuinely absent rather than silently dropped.
     #[test]
-    fn every_published_contract_surface_builds_and_no_deferred_surface_is_published() {
+    fn every_published_contract_surface_builds_and_covers_all_standard_candle_surfaces() {
         let surfaces = crate::route_ti2v().memory_contract_surface_specs().unwrap();
         assert_eq!(
             surfaces.len(),
-            gen_core::candle_memory_contract_surface_specs().len() / 2,
-            "the witness set is the eager half of the shared Candle surface"
+            gen_core::candle_memory_contract_surface_specs().len(),
+            "TI2V-5B publishes the complete shared Candle tier × policy × load-shape surface"
         );
         for surface in &surfaces {
+            let contract =
+                weights_free_memory_strategy_contract(&surface.spec).unwrap_or_else(|error| {
+                    panic!("surface {} must build: {error}", surface.selector.id())
+                });
+            gen_core_testkit::check_memory_strategy_contract(&contract).unwrap();
+            let expected_t = surface.selector.load_shape == LoadShape::DeferredMaterialization;
             assert_eq!(
-                surface.selector.load_shape,
-                LoadShape::EagerMaterialization,
-                "{} has no deferred block loader",
+                contract
+                    .capability(MemoryStrategy::BoundedTransformerResidency)
+                    .unwrap()
+                    .support
+                    == MemoryStrategySupport::Implemented,
+                expected_t,
+                "BoundedTransformerResidency on {}",
                 surface.selector.id()
             );
-            weights_free_memory_strategy_contract(&surface.spec).unwrap_or_else(|error| {
-                panic!("surface {} must build: {error}", surface.selector.id())
-            });
         }
-        assert!(
-            gen_core::candle_memory_contract_surface_specs()
-                .into_iter()
-                .filter(|surface| surface.selector.load_shape == LoadShape::DeferredMaterialization)
-                .all(|surface| weights_free_memory_strategy_contract(&surface.spec).is_err()),
-            "a deferred surface that now builds must be published, not filtered out"
-        );
     }
 
     #[test]
@@ -2132,11 +2139,6 @@ mod tests {
         let temp = fixture_root(None);
         let base = spec(temp.path(), None);
         for unsupported in [
-            {
-                let mut value = base.clone();
-                value.load_shape = LoadShape::DeferredMaterialization;
-                value
-            },
             {
                 let mut value = base.clone();
                 value.precision = Precision::Fp32;

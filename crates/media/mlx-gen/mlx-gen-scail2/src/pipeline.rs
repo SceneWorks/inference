@@ -187,7 +187,8 @@ pub(crate) fn route_scail2() -> gen_core::RouteRecord {
             compile: compile_video_plan,
         })
         .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts),
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
+        .with_memory_execution_registration(crate::memory_strategy::MEMORY_EXECUTION),
     }
 }
 

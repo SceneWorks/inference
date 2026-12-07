@@ -1017,6 +1017,11 @@ impl Capabilities {
         self.approximation
             .resolve(id, req.approximation.as_ref())
             .map(|_plan| ())?;
+        if let Some(step_cache) = req.step_cache {
+            step_cache
+                .validate()
+                .map_err(|err| Error::Msg(format!("{id}: {err}")))?;
+        }
         if req.count == 0 || req.count > self.max_count {
             return Err(Error::Msg(format!(
                 "{id}: count {} out of range 1..={}",

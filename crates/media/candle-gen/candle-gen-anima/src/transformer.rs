@@ -19,7 +19,7 @@ use candle_gen::Result;
 
 use crate::adapt::AdaptLinear;
 use crate::config::DitConfig;
-use crate::nn::{apply_rope_half, rms_norm, sdpa, timestep_sincos};
+use crate::nn::{apply_rope_half, rms_norm, timestep_sincos};
 use crate::rope::cosmos_image_rope;
 use candle_gen::modulate::{adaln_chain, AdaLnChain};
 use candle_gen::train::projection::FrozenProjectionPack;
@@ -166,6 +166,13 @@ impl TimeEmbed {
         f(&format!("{prefix}.linear_2"), &mut self.linear_2)?;
         Ok(())
     }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.linear_1
+            .base_weight_bytes()
+            .saturating_add(self.linear_2.base_weight_bytes())
+            .saturating_add(candle_gen::train::block_swap::tensor_bytes(&self.norm))
+    }
 }
 
 /// The Cosmos adaLN `(1 + scale)·LN(x) + shift` over the affine-free LayerNorm computed in `x`'s
@@ -226,6 +233,25 @@ impl AdaLayerNormZero {
         f(&format!("{prefix}.2"), &mut self.linear_2)?;
         Ok(())
     }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.linear_1
+            .base_weight_bytes()
+            .saturating_add(self.linear_2.base_weight_bytes())
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.linear_1.offload_frozen_base_to_host()?;
+        self.linear_2.offload_frozen_base_to_host()?;
+        Ok(())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            linear_1: self.linear_1.copy_base_to_device(device)?,
+            linear_2: self.linear_2.copy_base_to_device(device)?,
+        })
+    }
 }
 
 /// `CosmosAdaLayerNorm` (final `norm_out`): LayerNorm(no affine) then `(1+scale)·norm + shift`.
@@ -266,6 +292,12 @@ impl AdaLayerNorm {
         f(&format!("{prefix}.1"), &mut self.linear_1)?;
         f(&format!("{prefix}.2"), &mut self.linear_2)?;
         Ok(())
+    }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.linear_1
+            .base_weight_bytes()
+            .saturating_add(self.linear_2.base_weight_bytes())
     }
 }
 
@@ -308,6 +340,7 @@ impl Attention {
         hidden: &Tensor,
         encoder: Option<&Tensor>,
         rope: Option<(&Tensor, &Tensor)>,
+        scores_budget: usize,
     ) -> Result<Tensor> {
         let (b, sq, _) = hidden.dims3()?;
         let kv_src = encoder.unwrap_or(hidden);
@@ -357,7 +390,7 @@ impl Attention {
         let q = q.transpose(1, 2)?.contiguous()?;
         let k = k.transpose(1, 2)?.contiguous()?;
         let v = v.transpose(1, 2)?.contiguous()?;
-        let o = sdpa(&q, &k, &v, self.scale, None)?;
+        let o = crate::nn::sdpa_with_budget(&q, &k, &v, self.scale, None, scores_budget)?;
         let o = o
             .transpose(1, 2)?
             .reshape((b, sq, self.heads * self.head_dim))?;
@@ -395,6 +428,43 @@ impl Attention {
         f(&format!("{prefix}.output_proj"), &mut self.to_out)?;
         Ok(())
     }
+
+    fn base_weight_bytes(&self) -> u64 {
+        use candle_gen::train::block_swap::tensor_bytes;
+        self.to_q
+            .base_weight_bytes()
+            .saturating_add(self.to_k.base_weight_bytes())
+            .saturating_add(self.to_v.base_weight_bytes())
+            .saturating_add(self.to_out.base_weight_bytes())
+            .saturating_add(tensor_bytes(&self.norm_q))
+            .saturating_add(tensor_bytes(&self.norm_k))
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.projection_pack = None;
+        self.to_q.offload_frozen_base_to_host()?;
+        self.to_k.offload_frozen_base_to_host()?;
+        self.to_v.offload_frozen_base_to_host()?;
+        self.to_out.offload_frozen_base_to_host()?;
+        self.norm_q = self.norm_q.to_device(&Device::Cpu)?;
+        self.norm_k = self.norm_k.to_device(&Device::Cpu)?;
+        Ok(())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            to_q: self.to_q.copy_base_to_device(device)?,
+            to_k: self.to_k.copy_base_to_device(device)?,
+            to_v: self.to_v.copy_base_to_device(device)?,
+            to_out: self.to_out.copy_base_to_device(device)?,
+            projection_pack: None,
+            norm_q: self.norm_q.to_device(device)?,
+            norm_k: self.norm_k.to_device(device)?,
+            heads: self.heads,
+            head_dim: self.head_dim,
+            scale: self.scale,
+        })
+    }
 }
 
 /// `FeedForward(mult=4, activation="gelu")` — `net.2(gelu_exact(net.0.proj(x)))`, no bias.
@@ -430,6 +500,29 @@ impl FeedForward {
         f(&format!("{prefix}.layer2"), self.inner.linear2_mut())?;
         Ok(())
     }
+
+    fn base_weight_bytes(&self) -> u64 {
+        self.inner
+            .linear1()
+            .base_weight_bytes()
+            .saturating_add(self.inner.linear2().base_weight_bytes())
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.inner.linear1_mut().offload_frozen_base_to_host()?;
+        self.inner.linear2_mut().offload_frozen_base_to_host()?;
+        Ok(())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            inner: candle_gen::mlp::FeedForward::new(
+                self.inner.linear1().copy_base_to_device(device)?,
+                self.inner.linear2().copy_base_to_device(device)?,
+                self.inner.activation(),
+            ),
+        })
+    }
 }
 
 /// `CosmosTransformerBlock`: gated self-attn → gated cross-attn → gated FF.
@@ -461,17 +554,22 @@ impl Block {
         embedded: &Tensor,
         temb: &Tensor,
         rope: (&Tensor, &Tensor),
+        scores_budget: usize,
     ) -> Result<Tensor> {
         // 1. self attention (RoPE)
         let (normed, gate) = self.norm1.forward(hidden, embedded, temb)?;
-        let attn = self.attn1.forward(&normed, None, Some(rope))?;
+        let attn = self
+            .attn1
+            .forward(&normed, None, Some(rope), scores_budget)?;
         let hidden = (hidden + gate.broadcast_mul(&attn)?)?;
         // 2. cross attention (no RoPE). No attention mask over the conditioner's 512-token output: the
         // diffusers reference leaves the zero-padded positions UNMASKED (condition_embedder_anima.py:346,
         // transformer_cosmos.py:204 SDPA attn_mask=None). Padded keys are zero vectors, not −inf. Do NOT
         // "fix" this into a mask — it would introduce a conditioning divergence.
         let (normed, gate) = self.norm2.forward(&hidden, embedded, temb)?;
-        let attn = self.attn2.forward(&normed, Some(encoder), None)?;
+        let attn = self
+            .attn2
+            .forward(&normed, Some(encoder), None, scores_budget)?;
         let hidden = (hidden + gate.broadcast_mul(&attn)?)?;
         // 3. feed forward
         let (normed, gate) = self.norm3.forward(&hidden, embedded, temb)?;
@@ -501,11 +599,53 @@ impl Block {
     }
 }
 
+struct StreamedCosmosBlocks {
+    stack: candle_gen::block_stack::CandleBlockStack,
+    path: std::path::PathBuf,
+    prefix: String,
+    dtype: DType,
+    window_size: usize,
+}
+
+impl candle_gen::train::block_swap::SwappableBlock for Block {
+    fn base_weight_bytes(&self) -> u64 {
+        self.norm1
+            .base_weight_bytes()
+            .saturating_add(self.attn1.base_weight_bytes())
+            .saturating_add(self.norm2.base_weight_bytes())
+            .saturating_add(self.attn2.base_weight_bytes())
+            .saturating_add(self.norm3.base_weight_bytes())
+            .saturating_add(self.ff.base_weight_bytes())
+    }
+
+    fn offload_base_to_host(&mut self) -> Result<()> {
+        self.norm1.offload_base_to_host()?;
+        self.attn1.offload_base_to_host()?;
+        self.norm2.offload_base_to_host()?;
+        self.attn2.offload_base_to_host()?;
+        self.norm3.offload_base_to_host()?;
+        self.ff.offload_base_to_host()?;
+        Ok(())
+    }
+
+    fn stage_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            norm1: self.norm1.stage_to_device(device)?,
+            attn1: self.attn1.stage_to_device(device)?,
+            norm2: self.norm2.stage_to_device(device)?,
+            attn2: self.attn2.stage_to_device(device)?,
+            norm3: self.norm3.stage_to_device(device)?,
+            ff: self.ff.stage_to_device(device)?,
+        })
+    }
+}
+
 /// The full Cosmos-Predict2 DiT.
 pub struct CosmosDiT {
     patch_embed: AdaptLinear, // x_embedder.proj.1
     time_embed: TimeEmbed,
     blocks: Vec<Block>,
+    streamed_blocks: Option<StreamedCosmosBlocks>,
     norm_out: AdaLayerNorm,
     proj_out: AdaptLinear, // final_layer.linear
     cfg: DitConfig,
@@ -526,10 +666,57 @@ impl CosmosDiT {
             patch_embed: AdaptLinear::detect(vb, "x_embedder.proj.1")?,
             time_embed: TimeEmbed::new(vb, &cfg)?,
             blocks,
+            streamed_blocks: None,
             norm_out: AdaLayerNorm::new(vb, "final_layer.adaln_modulation", &cfg)?,
             proj_out: AdaptLinear::detect(vb, "final_layer.linear")?,
             cfg,
             device: vb.device().clone(),
+            load_id: next_cosmos_dit_load_id(),
+            training_rope: Vec::new(),
+        })
+    }
+
+    /// Build a block-streamed Cosmos DiT backed by [`candle_gen::block_stack::CandleBlockStack`].
+    pub fn new_streamed(
+        path: std::path::PathBuf,
+        prefix: String,
+        cfg: DitConfig,
+        dtype: DType,
+        device: &Device,
+        window_size: usize,
+    ) -> Result<Self> {
+        let layout = candle_gen::block_stack::BlockStackLayout::single_group(
+            "anima_cosmos_dit",
+            candle_gen::block_stack::BlockGroupLayout::new(
+                "blocks",
+                "blocks.",
+                candle_gen::block_stack::BlockGroupKind::SingleStream,
+                cfg.num_layers,
+            )
+            .with_streamable(true),
+        );
+        let stack = candle_gen::block_stack::CandleBlockStack::new(layout)?;
+        let root_vb = candle_gen::mmap_var_builder(std::slice::from_ref(&path), dtype, device)?;
+        let vb = if prefix.is_empty() {
+            root_vb
+        } else {
+            root_vb.pp(&prefix)
+        };
+        Ok(Self {
+            patch_embed: AdaptLinear::detect(&vb, "x_embedder.proj.1")?,
+            time_embed: TimeEmbed::new(&vb, &cfg)?,
+            blocks: Vec::new(),
+            streamed_blocks: Some(StreamedCosmosBlocks {
+                stack,
+                path,
+                prefix,
+                dtype,
+                window_size: window_size.max(1),
+            }),
+            norm_out: AdaLayerNorm::new(&vb, "final_layer.adaln_modulation", &cfg)?,
+            proj_out: AdaptLinear::detect(&vb, "final_layer.linear")?,
+            cfg,
+            device: device.clone(),
             load_id: next_cosmos_dit_load_id(),
             training_rope: Vec::new(),
         })
@@ -693,6 +880,29 @@ impl CosmosDiT {
         dtype: DType,
         prepared: &PreparedRope,
     ) -> Result<Tensor> {
+        self.forward_prepared_with_memory(
+            latents,
+            sigma,
+            encoder,
+            dtype,
+            prepared,
+            None,
+            &candle_gen::gen_core::CancelFlag::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_prepared_with_memory(
+        &self,
+        latents: &Tensor,
+        sigma: &Tensor,
+        encoder: &Tensor,
+        dtype: DType,
+        prepared: &PreparedRope,
+        attn_scores_budget: Option<usize>,
+        cancel: &candle_gen::gen_core::CancelFlag,
+    ) -> Result<Tensor> {
+        let scores_budget = attn_scores_budget.unwrap_or(candle_gen::ATTN_SCORES_BUDGET);
         prepared
             .request
             .validate(self.load_id, latents, self.cfg.patch_size)?;
@@ -716,21 +926,223 @@ impl CosmosDiT {
         let (temb, embedded) = self.time_embed.forward(sigma, dtype)?;
 
         // 4. transformer blocks.
-        let mut hidden = hidden;
-        for block in &self.blocks {
-            hidden = block.forward(
-                &hidden,
-                encoder,
-                &embedded,
-                &temb,
-                (&prepared.rope.cos, &prepared.rope.sin),
+        let hidden = if let Some(streamed) = &self.streamed_blocks {
+            let config = candle_gen::block_stack::BlockStackConfig::windowed(streamed.window_size);
+            let (out, _diag) = candle_gen::block_stack::run_streamed(
+                &streamed.stack,
+                &self.device,
+                0,
+                &config,
+                cancel,
+                hidden,
+                &mut candle_gen::block_stack::NoopBlockHooks,
+                || {
+                    let root_vb = candle_gen::mmap_var_builder(
+                        std::slice::from_ref(&streamed.path),
+                        streamed.dtype,
+                        &self.device,
+                    )?;
+                    Ok(if streamed.prefix.is_empty() {
+                        root_vb
+                    } else {
+                        root_vb.pp(&streamed.prefix)
+                    })
+                },
+                |vb, idx| Block::new(vb, &format!("blocks.{idx}"), &self.cfg),
+                |block, cur_hidden, _kv, _ctx| {
+                    block.forward(
+                        &cur_hidden,
+                        encoder,
+                        &embedded,
+                        &temb,
+                        (&prepared.rope.cos, &prepared.rope.sin),
+                        scores_budget,
+                    )
+                },
             )?;
-        }
+            out
+        } else {
+            let mut hidden = hidden;
+            for block in &self.blocks {
+                hidden = block.forward(
+                    &hidden,
+                    encoder,
+                    &embedded,
+                    &temb,
+                    (&prepared.rope.cos, &prepared.rope.sin),
+                    scores_budget,
+                )?;
+            }
+            hidden
+        };
 
         // 5. output norm + projection + unpatchify.
         let hidden = self.norm_out.forward(&hidden, &embedded, &temb)?;
         let hidden = self.proj_out.forward(&hidden)?;
         self.unpatchify(&hidden, pe_t, pe_h, pe_w)
+    }
+
+    /// Frozen trunk (non-swapped) weight bytes for `SW-7433` block-residency planning.
+    pub fn trunk_weight_bytes(&self) -> u64 {
+        self.patch_embed
+            .base_weight_bytes()
+            .saturating_add(self.time_embed.base_weight_bytes())
+            .saturating_add(self.norm_out.base_weight_bytes())
+            .saturating_add(self.proj_out.base_weight_bytes())
+    }
+
+    /// Plan resident vs 1-block-window streamed training residency (`SW-7433`).
+    pub fn block_residency_plan(
+        &self,
+        cfg: &candle_gen::gen_core::TrainingConfig,
+        non_block_step_bytes: u64,
+        budget_bytes: Option<u64>,
+    ) -> Result<gen_core_train::block_residency::TrainerBlockResidencyPlan> {
+        candle_gen::train::block_swap::plan_swappable_blocks(
+            &self.blocks,
+            cfg,
+            self.trunk_weight_bytes(),
+            non_block_step_bytes,
+            budget_bytes,
+        )
+    }
+
+    /// Offload frozen transformer block base weights to host (`Device::Cpu`), keeping trainable
+    /// adapter `Var`s resident on device (`SW-7433`).
+    pub fn offload_blocks_to_host(&mut self) -> Result<u64> {
+        candle_gen::train::block_swap::offload_blocks_to_host(&mut self.blocks)
+    }
+
+    /// Per-block gradient-checkpointed backward with optional 1-block-window streaming (`SW-7433`).
+    /// Threads `encoder` (conditioner output) explicitly through every block segment so `llm_adapter`
+    /// receives exact cotangents across all blocks (sc-10522).
+    #[allow(clippy::too_many_arguments)]
+    pub fn checkpointed_backward_with_residency(
+        &self,
+        latents: &Tensor,
+        sigma: &Tensor,
+        encoder: &Tensor,
+        dtype: DType,
+        residency: gen_core_train::block_residency::ResolvedBlockResidency,
+        vars: &[candle_gen::candle_core::Var],
+        compute_loss: impl Fn(&Tensor) -> Result<Tensor>,
+    ) -> Result<(
+        f32,
+        candle_gen::candle_core::backprop::GradStore,
+        candle_gen::train::block_swap::BlockSwapDiagnostics,
+    )> {
+        use candle_gen::train::block_swap::{
+            checkpointed_backward_with_block_swap, HostBlockWindow,
+        };
+        use candle_gen::train::gradient_checkpoint::Segment;
+
+        let prepared_owned;
+        let prepared = if let Some(p) = self.training_rope_for(latents) {
+            candle_gen::train::profile::cohort_reuse("anima:geometry-storage-hit");
+            p
+        } else {
+            prepared_owned = self.prepare_rope(latents)?;
+            &prepared_owned
+        };
+        let latents = latents.to_dtype(dtype)?;
+        let (b, _c, t, hl, wl) = latents.dims5()?;
+        let (pt, ph, pw) = self.cfg.patch_size;
+        let (pe_t, pe_h, pe_w) = (t / pt, hl / ph, wl / pw);
+
+        let hidden = if self.cfg.concat_padding_mask {
+            let pad = Tensor::zeros((b, 1, t, hl, wl), dtype, &self.device)?;
+            Tensor::cat(&[&latents, &pad], 1)?
+        } else {
+            latents
+        };
+        let hidden0 = self.patch_embed.forward(&self.patchify(&hidden)?)?;
+        let (temb, embedded) = self.time_embed.forward(sigma, dtype)?;
+
+        let window = HostBlockWindow::new(&self.blocks, self.device.clone(), residency);
+        let rope_cos = &prepared.rope.cos;
+        let rope_sin = &prepared.rope.sin;
+        let mut segments: Vec<Segment<'_>> = Vec::with_capacity(self.blocks.len() + 1);
+        for i in 0..self.blocks.len() {
+            let window = &window;
+            segments.push(Box::new(move |state: &[Tensor]| {
+                let block = window
+                    .stage_block(i)
+                    .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                let next_hidden = block
+                    .forward(
+                        &state[0],
+                        &state[1],
+                        &state[2],
+                        &state[3],
+                        (rope_cos, rope_sin),
+                        candle_gen::ATTN_SCORES_BUDGET,
+                    )
+                    .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                Ok(vec![
+                    next_hidden,
+                    state[1].clone(),
+                    state[2].clone(),
+                    state[3].clone(),
+                ])
+            }));
+        }
+        segments.push(Box::new(|state: &[Tensor]| {
+            let hidden = self
+                .norm_out
+                .forward(&state[0], &state[2], &state[3])
+                .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+            let hidden = self
+                .proj_out
+                .forward(&hidden)
+                .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+            let pred = self
+                .unpatchify(&hidden, pe_t, pe_h, pe_w)
+                .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+            let loss = compute_loss(&pred)
+                .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+            Ok(vec![loss])
+        }));
+
+        let (loss, mut grads, input_cotangents, diag) = checkpointed_backward_with_block_swap(
+            &window,
+            &segments,
+            &[
+                hidden0.clone(),
+                encoder.clone(),
+                embedded.clone(),
+                temb.clone(),
+            ],
+            vars,
+        )?;
+
+        // Stitch cotangents back into upstream conditioner (`llm_adapter`) and trunk embedders.
+        let mut upstream_terms: Vec<Tensor> = Vec::new();
+        for (tensor, cot) in [&hidden0, encoder, &embedded, &temb]
+            .into_iter()
+            .zip(&input_cotangents)
+        {
+            if tensor.track_op() {
+                upstream_terms.push(tensor.mul(&cot.detach())?.sum_all()?);
+            }
+        }
+        if let Some(first) = upstream_terms
+            .into_iter()
+            .reduce(|acc, t| acc.add(&t).unwrap())
+        {
+            let up_grads = first.backward()?;
+            for v in vars {
+                if let Some(g) = up_grads.get(v.as_tensor()) {
+                    if let Some(existing) = grads.get(v.as_tensor()) {
+                        let sum = existing.add(g)?;
+                        grads.insert(v.as_tensor(), sum);
+                    } else {
+                        grads.insert(v.as_tensor(), g.clone());
+                    }
+                }
+            }
+        }
+
+        Ok((loss, grads, diag))
     }
 }
 
@@ -884,6 +1296,133 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::packed_dit_linear_loads_and_forwards_on_cpu");
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_streamed_dit_and_chunked_attention_parity() {
+        let dev = Device::Cpu;
+        let cfg = DitConfig {
+            in_channels: 4,
+            out_channels: 4,
+            num_attention_heads: 2,
+            attention_head_dim: 12,
+            num_layers: 2,
+            mlp_ratio: 2.0,
+            text_embed_dim: 16,
+            adaln_lora_dim: 8,
+            max_size: (4, 8, 8),
+            patch_size: (1, 2, 2),
+            rope_scale: (1.0, 1.0, 1.0),
+            concat_padding_mask: true,
+        };
+        let h = cfg.hidden_size();
+        let hd = cfg.attention_head_dim;
+        let lora = cfg.adaln_lora_dim;
+        let ctx = cfg.text_embed_dim;
+        let ff = (cfg.mlp_ratio * h as f32) as usize;
+        let (pt, ph, pw) = cfg.patch_size;
+        let patch_in = cfg.patch_in_channels() * pt * ph * pw;
+        let proj_out = ph * pw * pt * cfg.out_channels;
+        let mut weights: HashMap<String, Tensor> = HashMap::new();
+        let mut put = |k: &str, shape: &[usize], seed: usize| {
+            let n: usize = shape.iter().product();
+            let vals: Vec<f32> = (0..n)
+                .map(|i| {
+                    let v = (((i * 19 + seed * 37) % 101) as f32 / 101.0) * 2.0 - 1.0;
+                    if k.ends_with("norm.weight") {
+                        1.0 + 0.05 * v
+                    } else {
+                        0.15 * v
+                    }
+                })
+                .collect();
+            weights.insert(
+                k.to_string(),
+                Tensor::from_vec(vals, shape.to_vec(), &dev).unwrap(),
+            );
+        };
+        put("x_embedder.proj.1.weight", &[h, patch_in], 1);
+        put("t_embedder.1.linear_1.weight", &[3 * h, h], 2);
+        put("t_embedder.1.linear_2.weight", &[3 * h, 3 * h], 3);
+        put("t_embedding_norm.weight", &[h], 4);
+        for i in 0..cfg.num_layers {
+            let b = format!("blocks.{i}");
+            let base = 10 + i * 20;
+            for (mi, m) in [
+                "adaln_modulation_self_attn",
+                "adaln_modulation_cross_attn",
+                "adaln_modulation_mlp",
+            ]
+            .iter()
+            .enumerate()
+            {
+                put(&format!("{b}.{m}.1.weight"), &[lora, h], base + mi * 2);
+                put(
+                    &format!("{b}.{m}.2.weight"),
+                    &[3 * h, lora],
+                    base + mi * 2 + 1,
+                );
+            }
+            for (ai, (attn, kv_in)) in [("self_attn", h), ("cross_attn", ctx)].iter().enumerate() {
+                let s = base + 6 + ai * 6;
+                put(&format!("{b}.{attn}.q_proj.weight"), &[h, h], s);
+                put(&format!("{b}.{attn}.k_proj.weight"), &[h, *kv_in], s + 1);
+                put(&format!("{b}.{attn}.v_proj.weight"), &[h, *kv_in], s + 2);
+                put(&format!("{b}.{attn}.output_proj.weight"), &[h, h], s + 3);
+                put(&format!("{b}.{attn}.q_norm.weight"), &[hd], s + 4);
+                put(&format!("{b}.{attn}.k_norm.weight"), &[hd], s + 5);
+            }
+            put(&format!("{b}.mlp.layer1.weight"), &[ff, h], base + 18);
+            put(&format!("{b}.mlp.layer2.weight"), &[h, ff], base + 19);
+        }
+        put("final_layer.adaln_modulation.1.weight", &[lora, h], 90);
+        put("final_layer.adaln_modulation.2.weight", &[2 * h, lora], 91);
+        put("final_layer.linear.weight", &[proj_out, h], 92);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anima_tiny.safetensors");
+        candle_gen::candle_core::safetensors::save(&weights, &path).unwrap();
+        let vb = VarBuilder::from_tensors(weights, DType::F32, &dev);
+        let resident = CosmosDiT::new(&vb, cfg).unwrap();
+
+        let streamed =
+            CosmosDiT::new_streamed(path, String::new(), cfg, DType::F32, &dev, 1).unwrap();
+        let latents = Tensor::randn(0f32, 0.5f32, (1, 4, 1, 4, 4), &dev).unwrap();
+        let sigma = Tensor::full(0.5f32, 1, &dev).unwrap();
+        let encoder = Tensor::randn(0f32, 0.5f32, (1, 6, 16), &dev).unwrap();
+        let prepared_res = resident.prepare_rope(&latents).unwrap();
+        let prepared_str = streamed.prepare_rope(&latents).unwrap();
+
+        let want = resident
+            .forward_prepared(&latents, &sigma, &encoder, DType::F32, &prepared_res)
+            .unwrap();
+        let got = streamed
+            .forward_prepared_with_memory(
+                &latents,
+                &sigma,
+                &encoder,
+                DType::F32,
+                &prepared_str,
+                Some(16),
+                &candle_gen::gen_core::CancelFlag::default(),
+            )
+            .unwrap();
+        let max_diff = (&want - &got)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            max_diff < 1e-5,
+            "anima resident vs streamed+chunked max_diff={max_diff}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity");
     }
 }
 

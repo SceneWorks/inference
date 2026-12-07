@@ -14,12 +14,14 @@ use mlx_rs::{Array, Dtype};
 
 use crate::adapters::AdaptableLinear;
 use crate::exec_policy::{
-    compiled_gelu_exact, compiled_gelu_quick, retained_compilation_requested,
-    with_retained_compile_glue, SITE_GELU_EXACT, SITE_GELU_QUICK,
+    compile_glue, compiled_geglu, compiled_geglu_exact, compiled_gelu_exact, compiled_gelu_quick,
+    compiled_gelu_tanh, compiled_sigmoid_gate, compiled_swiglu, retained_compilation_requested,
+    with_retained_compile_glue, SITE_GEGLU, SITE_GEGLU_EXACT, SITE_GELU_EXACT, SITE_GELU_QUICK,
+    SITE_GELU_TANH, SITE_SIGMOID_GATE, SITE_SWIGLU,
 };
 use crate::{
     exact_epilogues_enabled, record_compile_event, record_exact_epilogue_applied,
-    record_exact_epilogue_fallback, scalar_1d, CompileDisposition, Result,
+    record_exact_epilogue_fallback, record_fallback_event, scalar_1d, CompileDisposition, Result,
 };
 
 const EXACT_SILU: &str = "silu";
@@ -50,6 +52,26 @@ pub(crate) fn gelu_exact_impl(x: &Array) -> std::result::Result<Array, Exception
 pub(crate) fn gelu_quick_impl(x: &Array) -> std::result::Result<Array, Exception> {
     let c = scalar_1d(1.702).as_dtype(x.dtype())?;
     multiply(x, &sigmoid(&multiply(x, &c)?)?)
+}
+
+/// Provider compiled-glue body: SwiGLU elementwise gate `(gate · sigmoid(gate)) · up`.
+pub fn swiglu_impl((gate, up): (&Array, &Array)) -> std::result::Result<Array, Exception> {
+    multiply(&multiply(gate, &sigmoid(gate)?)?, up)
+}
+
+/// Provider compiled-glue body: sigmoid-gated output `x · sigmoid(gate)`.
+pub fn sigmoid_gate_impl((x, gate): (&Array, &Array)) -> std::result::Result<Array, Exception> {
+    multiply(x, &sigmoid(gate)?)
+}
+
+/// Provider compiled-glue body: GeGLU elementwise gate `gelu_tanh(gate) · up`.
+pub fn geglu_impl((gate, up): (&Array, &Array)) -> std::result::Result<Array, Exception> {
+    multiply(&gelu_tanh_ffn_impl(gate)?, up)
+}
+
+/// Provider compiled-glue body: exact erf-GeGLU elementwise gate `gelu_exact(gate) · up`.
+pub fn geglu_exact_impl((gate, up): (&Array, &Array)) -> std::result::Result<Array, Exception> {
+    multiply(&gelu_exact_impl(gate)?, up)
 }
 
 /// SiLU / swish activation: `x · sigmoid(x)` (with P3 exact epilogue when enabled).
@@ -118,19 +140,131 @@ pub fn gelu_quick(x: &Array) -> Result<Array> {
     }
 }
 
-/// SwiGLU elementwise gate: `silu(gate) · up`.
+/// Tanh-GELU FFN activation routed through the shared retained `mx.compile` handle when
+/// [`compile_glue`] is enabled (fusing the ~8 elementwise ops into one Metal kernel), falling back
+/// cleanly to [`gelu_tanh`] in composable mode or when compile glue is disabled.
+pub fn gelu_tanh_compiled(x: &Array) -> Result<Array> {
+    if crate::op_mode::is_composable_mode() {
+        return gelu_tanh(x);
+    }
+    if compile_glue() {
+        if retained_compilation_requested() {
+            Ok(with_retained_compile_glue(|compiled| {
+                compiled.gelu_tanh.call(SITE_GELU_TANH, x)
+            })?)
+        } else {
+            record_compile_event(SITE_GELU_TANH, CompileDisposition::OneShot);
+            Ok(compile(compiled_gelu_tanh, true)(x)?)
+        }
+    } else {
+        record_fallback_event(SITE_GELU_TANH, "compiled_glue_disabled");
+        gelu_tanh(x)
+    }
+}
+
+/// SwiGLU elementwise gate: `silu(gate) · up`. One fused Metal kernel when [`compile_glue`] is on;
+/// falls back cleanly to eager `multiply(silu(gate), up)` when `is_composable_mode()` is active or
+/// compile is disabled.
 pub fn swiglu(gate: &Array, up: &Array) -> Result<Array> {
+    if crate::op_mode::is_composable_mode() {
+        return swiglu_eager(gate, up);
+    }
+    if compile_glue() {
+        if retained_compilation_requested() {
+            Ok(with_retained_compile_glue(|compiled| {
+                compiled.swiglu.call(SITE_SWIGLU, (gate, up))
+            })?)
+        } else {
+            record_compile_event(SITE_SWIGLU, CompileDisposition::OneShot);
+            Ok(compile(compiled_swiglu, true)((gate, up))?)
+        }
+    } else {
+        record_fallback_event(SITE_SWIGLU, "compiled_glue_disabled");
+        swiglu_eager(gate, up)
+    }
+}
+
+/// Eager SwiGLU elementwise gate `silu(gate) · up` (never routed through `mx.compile`).
+pub fn swiglu_eager(gate: &Array, up: &Array) -> Result<Array> {
     Ok(multiply(&silu(gate)?, up)?)
 }
 
-/// GeGLU elementwise gate (tanh-GELU): `gelu_tanh(gate) · up`.
+/// Sigmoid-gated output: `x · sigmoid(gate)`. One fused Metal kernel when [`compile_glue`] is on;
+/// falls back cleanly when `is_composable_mode()` is active or compile is disabled.
+pub fn sigmoid_gate(x: &Array, gate: &Array) -> Result<Array> {
+    if crate::op_mode::is_composable_mode() {
+        return sigmoid_gate_eager(x, gate);
+    }
+    if compile_glue() {
+        if retained_compilation_requested() {
+            Ok(with_retained_compile_glue(|compiled| {
+                compiled.sigmoid_gate.call(SITE_SIGMOID_GATE, (x, gate))
+            })?)
+        } else {
+            record_compile_event(SITE_SIGMOID_GATE, CompileDisposition::OneShot);
+            Ok(compile(compiled_sigmoid_gate, true)((x, gate))?)
+        }
+    } else {
+        record_fallback_event(SITE_SIGMOID_GATE, "compiled_glue_disabled");
+        sigmoid_gate_eager(x, gate)
+    }
+}
+
+/// Eager sigmoid-gated output `x · sigmoid(gate)` (never routed through `mx.compile`).
+pub fn sigmoid_gate_eager(x: &Array, gate: &Array) -> Result<Array> {
+    Ok(sigmoid_gate_impl((x, gate))?)
+}
+
+/// GeGLU elementwise gate (tanh-GELU): `gelu_tanh(gate) · up`. One fused Metal kernel when
+/// [`compile_glue`] is on; falls back cleanly in composable mode or when compile is disabled.
 pub fn geglu(gate: &Array, up: &Array) -> Result<Array> {
+    if crate::op_mode::is_composable_mode() {
+        return geglu_eager(gate, up);
+    }
+    if compile_glue() {
+        if retained_compilation_requested() {
+            Ok(with_retained_compile_glue(|compiled| {
+                compiled.geglu.call(SITE_GEGLU, (gate, up))
+            })?)
+        } else {
+            record_compile_event(SITE_GEGLU, CompileDisposition::OneShot);
+            Ok(compile(compiled_geglu, true)((gate, up))?)
+        }
+    } else {
+        record_fallback_event(SITE_GEGLU, "compiled_glue_disabled");
+        geglu_eager(gate, up)
+    }
+}
+
+/// Eager GeGLU elementwise gate (tanh-GELU): `gelu_tanh(gate) · up`.
+pub fn geglu_eager(gate: &Array, up: &Array) -> Result<Array> {
     Ok(multiply(&gelu_tanh(gate)?, up)?)
 }
 
-/// GeGLU elementwise gate (exact erf-GELU): `gelu_exact(gate) · up`.
+/// GeGLU elementwise gate (exact erf-GELU): `gelu_exact(gate) · up`. One fused Metal kernel when
+/// [`compile_glue`] is on; falls back cleanly in composable mode or when compile is disabled.
 pub fn geglu_exact(gate: &Array, up: &Array) -> Result<Array> {
-    Ok(multiply(&gelu_exact(gate)?, up)?)
+    if crate::op_mode::is_composable_mode() {
+        return geglu_exact_eager(gate, up);
+    }
+    if compile_glue() {
+        if retained_compilation_requested() {
+            Ok(with_retained_compile_glue(|compiled| {
+                compiled.geglu_exact.call(SITE_GEGLU_EXACT, (gate, up))
+            })?)
+        } else {
+            record_compile_event(SITE_GEGLU_EXACT, CompileDisposition::OneShot);
+            Ok(compile(compiled_geglu_exact, true)((gate, up))?)
+        }
+    } else {
+        record_fallback_event(SITE_GEGLU_EXACT, "compiled_glue_disabled");
+        geglu_exact_eager(gate, up)
+    }
+}
+
+/// Eager exact erf-GeGLU elementwise gate: `gelu_exact(gate) · up`.
+pub fn geglu_exact_eager(gate: &Array, up: &Array) -> Result<Array> {
+    Ok(geglu_exact_impl((gate, up))?)
 }
 
 /// Logit soft-cap `cap · tanh(x / cap)` (Gemma-2/Gemma-4), dtype-preserving.
@@ -246,12 +380,20 @@ impl FeedForward {
     }
 
     pub fn forward(&self, x: &Array) -> Result<Array> {
-        let h = apply_activation(&self.linear1.forward(x)?, self.activation)?;
+        let h = self.linear1.forward(x)?;
+        let h = match self.activation {
+            ActivationKind::GeluTanh => gelu_tanh_compiled(&h)?,
+            kind => apply_activation(&h, kind)?,
+        };
         self.linear2.forward(&h)
     }
 
     pub fn forward_upcast(&self, x: &Array) -> Result<Array> {
-        let h = apply_activation(&self.linear1.forward_upcast(x)?, self.activation)?;
+        let h = self.linear1.forward_upcast(x)?;
+        let h = match self.activation {
+            ActivationKind::GeluTanh => gelu_tanh_compiled(&h)?,
+            kind => apply_activation(&h, kind)?,
+        };
         self.linear2.forward_upcast(&h)
     }
 
@@ -313,15 +455,27 @@ impl GatedMlp {
     }
 
     pub fn forward(&self, x: &Array) -> Result<Array> {
-        let g = apply_activation(&self.gate.forward(x)?, self.activation)?;
+        let g = self.gate.forward(x)?;
         let u = self.up.forward(x)?;
-        self.down.forward(&multiply(&g, &u)?)
+        let gated = match self.activation {
+            ActivationKind::Silu => swiglu(&g, &u)?,
+            ActivationKind::GeluTanh => geglu(&g, &u)?,
+            ActivationKind::GeluExact => geglu_exact(&g, &u)?,
+            ActivationKind::GeluQuick => multiply(&gelu_quick(&g)?, &u)?,
+        };
+        self.down.forward(&gated)
     }
 
     pub fn forward_upcast(&self, x: &Array) -> Result<Array> {
-        let g = apply_activation(&self.gate.forward_upcast(x)?, self.activation)?;
+        let g = self.gate.forward_upcast(x)?;
         let u = self.up.forward_upcast(x)?;
-        self.down.forward_upcast(&multiply(&g, &u)?)
+        let gated = match self.activation {
+            ActivationKind::Silu => swiglu(&g, &u)?,
+            ActivationKind::GeluTanh => geglu(&g, &u)?,
+            ActivationKind::GeluExact => geglu_exact(&g, &u)?,
+            ActivationKind::GeluQuick => multiply(&gelu_quick(&g)?, &u)?,
+        };
+        self.down.forward_upcast(&gated)
     }
 
     pub fn quantize(&mut self, bits: i32, group_size: Option<i32>) -> Result<()> {

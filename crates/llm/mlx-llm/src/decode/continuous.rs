@@ -49,26 +49,36 @@ use std::rc::Rc;
 
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+use mlx_rs::ops::indexing::TryIndexOp;
 use mlx_rs::Array;
 
 use core_llm::schedule::{Scheduler, SeqId, SeqSpec};
 use core_llm::{
-    FinishReason as CoreFinish, KvCacheFallbackReason, KvCacheReport, KvCompressionPolicy,
-    KvModelFamily,
+    accept_token, Acceptance, DraftTime, FinishReason as CoreFinish, KvCacheFallbackReason,
+    KvCacheReport, KvCompressionPolicy, KvModelFamily, ProposerKind,
 };
 
 use crate::decode::batch::BatchRequest;
+use crate::decode::block_draft::{BlockDraftProposer, TappedQwen35};
 use crate::decode::cancel::{watch_prefill, CancelFlag};
+use crate::decode::engine::{
+    seq_rows, DraftSampler, Drafts, ProposeContext, Proposer, RewindableConstraintMask,
+    SampledToken, TokenSampler,
+};
 use crate::decode::prefix::{PagedPrefixCache, PagedPrefixLookup};
+use crate::decode::proposers::{MtpProposer, NgramProposer};
 use crate::decode::stream::{
-    default_seed, ConstraintMask, FinishReason, GenerationOutput, StreamEvent,
+    default_seed, FinishReason, GenerationConfig, GenerationOutput, StreamEvent,
 };
 use crate::decode::{record_lane_token_with_stop, BufferRelease, LaneStep};
 use crate::error::{Error, Result};
-use crate::models::{CausalLm, Qwen35Cache, Qwen35Model};
+use crate::models::{BlockDraft, CausalLm, Qwen35Cache, Qwen35Model};
 use crate::primitives::kv_cache::KvCache;
 use crate::primitives::nn::input_ids;
-use crate::primitives::sampler::{draw_token, SamplingParams, SplitMix64};
+use crate::primitives::sampler::{
+    acceptance_target, argmax_rows_array, argmax_rows_device, draw_token, read_i32_array,
+    sample_with_path, SamplingParams, SplitMix64, TokenRng,
+};
 use crate::primitives::{
     BlockPool, CompiledKernelHandle, PackedCodeBits, PackedPagePool, PagedCacheIdentity,
     PagedCacheRequest, PagedCacheSelection, PagedKvCache, PagedModelKey, PagedPackedKvCache,
@@ -196,12 +206,98 @@ pub struct ContinuousOutput {
     pub prefix_refused: Option<String>,
 }
 
+/// Per-slot speculative proposer state held inside the continuous `Qwen35Model` loop (SW-7432).
+pub(crate) enum HybridSlotProposer<'a> {
+    None,
+    PromptLookup {
+        proposer: NgramProposer,
+        depth: usize,
+    },
+    Mtp {
+        proposer: MtpProposer<'a>,
+        depth: usize,
+    },
+    BlockDraft {
+        proposer: BlockDraftProposer<'a>,
+        target: TappedQwen35<'a>,
+        depth: usize,
+    },
+}
+
+impl HybridSlotProposer<'_> {
+    pub(crate) fn kind(&self) -> ProposerKind {
+        match self {
+            Self::None => ProposerKind::None,
+            Self::PromptLookup { .. } => ProposerKind::PromptLookup,
+            Self::Mtp { .. } => ProposerKind::Mtp,
+            Self::BlockDraft { .. } => ProposerKind::BlockDraft,
+        }
+    }
+
+    pub(crate) fn depth(&self) -> Option<u32> {
+        match self {
+            Self::None => None,
+            Self::PromptLookup { depth, .. }
+            | Self::Mtp { depth, .. }
+            | Self::BlockDraft { depth, .. } => Some(*depth as u32),
+        }
+    }
+
+    fn max_drafts(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::PromptLookup { depth, .. }
+            | Self::Mtp { depth, .. }
+            | Self::BlockDraft { depth, .. } => *depth,
+        }
+    }
+
+    fn wants_mtp_hidden(&self) -> bool {
+        matches!(self, Self::Mtp { .. })
+    }
+
+    fn tap_layers(&self) -> Option<&[usize]> {
+        match self {
+            Self::BlockDraft { target, .. } => Some(&target.layers),
+            _ => None,
+        }
+    }
+}
+
+/// Speculative proposer selection for model-level [`generate_continuous_qwen35_speculative`].
+#[derive(Clone, Copy, Debug, Default)]
+pub enum ContinuousSpeculative<'a> {
+    /// Plain continuous batching with no speculation.
+    #[default]
+    Off,
+    /// N-gram prompt-lookup proposer at the given draft depth (`>= 1`).
+    PromptLookup { depth: usize },
+    /// Checkpoint-native Qwen3.8 / Qwen4 MTP proposer at the given draft depth (`>= 1`).
+    Mtp { depth: usize },
+    /// Block-draft (DSpine / DFlash2) proposer at the given draft depth (`>= 1`).
+    BlockDraft { draft: &'a BlockDraft, depth: usize },
+}
+
+/// Per-request result and speculative counters returned by
+/// [`generate_continuous_qwen35_speculative`].
+#[derive(Clone, Debug)]
+pub struct ContinuousSpeculativeOutput {
+    pub output: GenerationOutput,
+    pub proposer: ProposerKind,
+    pub draft_depth: Option<u32>,
+    pub proposed_tokens: u64,
+    pub accepted_tokens: u64,
+    pub verify_steps: u64,
+}
+
 /// Prefill output of one slot admitted into the hybrid `Qwen35Model` continuous loop.
-pub(crate) struct PrefilledHybridSlot {
+pub(crate) struct PrefilledHybridSlot<'a> {
     pub cache: Qwen35Cache,
     pub logits: Array,
     pub history: Vec<i32>,
     pub position_delta: i32,
+    pub last_hidden: Option<Array>,
+    pub proposer: HybridSlotProposer<'a>,
 }
 
 pub(crate) enum HybridPrefillError {
@@ -210,7 +306,8 @@ pub(crate) enum HybridPrefillError {
 }
 
 pub(crate) type HybridPrefillFn<'a> = Box<
-    dyn FnOnce(&Qwen35Model) -> std::result::Result<PrefilledHybridSlot, HybridPrefillError> + 'a,
+    dyn FnOnce(&'a Qwen35Model) -> std::result::Result<PrefilledHybridSlot<'a>, HybridPrefillError>
+        + 'a,
 >;
 
 /// One request slot scheduled into [`generate_continuous_qwen35_slots`]. Prefill is deferred until
@@ -221,7 +318,7 @@ pub(crate) struct HybridContinuousSlot<'a> {
     /// retires before `prefill` executes (`max_new_tokens == 0` or pre-admission cancel).
     pub prompt_len: usize,
     pub cancel: CancelFlag,
-    pub constraint: Option<&'a mut dyn ConstraintMask>,
+    pub constraint: Option<&'a mut dyn RewindableConstraintMask>,
     pub should_stop: Option<&'a dyn Fn() -> bool>,
     pub prefill: HybridPrefillFn<'a>,
 }
@@ -234,7 +331,12 @@ pub(crate) struct HybridContinuousOutput {
     pub prompt_len: usize,
     pub target_forwards: u64,
     pub prefill_forwards: u64,
-    pub decode_steps: u64,
+    pub proposer: ProposerKind,
+    pub draft_depth: Option<u32>,
+    pub proposed_tokens: u64,
+    pub accepted_tokens: u64,
+    pub verify_steps: u64,
+    pub draft_time: Option<DraftTime>,
 }
 
 /// Per-sequence host state for one in-flight slot, alongside its backend cache.
@@ -251,7 +353,7 @@ struct Lane<'a, C> {
     next_token: i32,
     /// M-RoPE delta added to `cache.offset()` for post-vision decode positions (0 for text).
     position_delta: i32,
-    constraint: Option<&'a mut dyn ConstraintMask>,
+    constraint: Option<&'a mut dyn RewindableConstraintMask>,
     should_stop: Option<&'a dyn Fn() -> bool>,
 }
 
@@ -601,6 +703,60 @@ trait ContinuousDriver<'a> {
         rng: &mut SplitMix64,
         mask: Option<&[bool]>,
     ) -> Result<i32>;
+
+    /// Execute one decode iteration over `lanes`, emitting tokens / terminal `Done` events via
+    /// `on_event`, retiring finished lanes (with compaction), and returning the surviving lanes.
+    fn run_step(
+        &mut self,
+        lanes: Vec<Lane<'a, Self::Cache>>,
+        sched: &mut Scheduler,
+        on_event: &mut dyn FnMut(usize, StreamEvent),
+    ) -> Result<Vec<Lane<'a, Self::Cache>>> {
+        run_plain_step(self, lanes, sched, on_event)
+    }
+}
+
+fn run_plain_step<'a, D: ContinuousDriver<'a> + ?Sized>(
+    driver: &mut D,
+    mut lanes: Vec<Lane<'a, D::Cache>>,
+    sched: &mut Scheduler,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+) -> Result<Vec<Lane<'a, D::Cache>>> {
+    let per_lane = driver.step_logits(&mut lanes)?;
+    let mut slots = lanes.into_iter().map(Some).collect::<Vec<_>>();
+    for (i, logits) in per_lane.into_iter().enumerate() {
+        let mut lane = slots[i].take().expect("each lane is sampled once");
+        let tok = {
+            let mask = lane.constraint.as_mut().map(|c| c.allowed());
+            driver.sample_logits(logits, &lane.history, &lane.params, &mut lane.rng, mask)?
+        };
+        core_llm::report_generation_phase_for(
+            lane.req_index,
+            Some(core_llm::GenerationPhase::Generating),
+        );
+        match record_lane_token_with_stop(
+            sched,
+            lane.seq,
+            lane.req_index,
+            tok,
+            &mut lane.history,
+            &mut lane.next_token,
+            lane.constraint.as_deref_mut(),
+            lane.should_stop,
+            on_event,
+        ) {
+            LaneStep::Continue => slots[i] = Some(lane),
+            LaneStep::Done => {
+                driver.retire_lane(lane)?;
+                let mut remaining = Vec::new();
+                for s in slots.iter_mut().flatten() {
+                    remaining.push(s);
+                }
+                driver.compact(&mut remaining)?;
+            }
+        }
+    }
+    Ok(slots.into_iter().flatten().collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -735,45 +891,12 @@ fn run_continuous<'a, D: ContinuousDriver<'a>>(
             continue;
         }
 
-        let per_lane = driver.step_logits(&mut lanes)?;
-        let mut slots = std::mem::take(&mut lanes)
-            .into_iter()
-            .map(Some)
-            .collect::<Vec<_>>();
-        for (i, logits) in per_lane.into_iter().enumerate() {
-            let mut lane = slots[i].take().expect("each lane is sampled once");
-            let tok = {
-                let mask = lane.constraint.as_mut().map(|c| c.allowed());
-                driver.sample_logits(logits, &lane.history, &lane.params, &mut lane.rng, mask)?
-            };
-            core_llm::report_generation_phase_for(
-                lane.req_index,
-                Some(core_llm::GenerationPhase::Generating),
-            );
-            match record_lane_token_with_stop(
-                &mut sched,
-                lane.seq,
-                lane.req_index,
-                tok,
-                &mut lane.history,
-                &mut lane.next_token,
-                lane.constraint.as_deref_mut(),
-                lane.should_stop,
-                on_event,
-            ) {
-                LaneStep::Continue => slots[i] = Some(lane),
-                LaneStep::Done => {
-                    driver.retire_lane(lane)?;
-                    let mut remaining = Vec::new();
-                    for s in slots.iter_mut().flatten() {
-                        remaining.push(s);
-                    }
-                    driver.compact(&mut remaining)?;
-                }
-            }
-        }
-        lanes = slots.into_iter().flatten().collect();
+        lanes = driver.run_step(std::mem::take(&mut lanes), &mut sched, on_event)?;
         release.advance(1);
+
+        if cancel.is_cancelled() {
+            break;
+        }
 
         let mut admitted_retired = false;
         while lanes.len() < max_batch && next_req < requests.len() {
@@ -1160,18 +1283,38 @@ pub fn generate_continuous_qwen35(
     cancel: &CancelFlag,
     on_event: &mut dyn FnMut(usize, StreamEvent),
 ) -> Result<Vec<GenerationOutput>> {
-    let slots = requests
+    Ok(generate_continuous_qwen35_speculative(
+        model,
+        requests,
+        config,
+        ContinuousSpeculative::Off,
+        cancel,
+        on_event,
+    )?
+    .into_iter()
+    .map(|o| o.output)
+    .collect())
+}
+
+/// Generate for many requests on the hybrid [`Qwen35Model`] decoder with **iteration-level
+/// continuous batching** (`B >= 1`) and optional batched speculative decoding (SW-7432):
+/// supports prompt-lookup, native MTP, and block-draft proposers with exact per-slot KV and
+/// Gated DeltaNet recurrent-state rollback on rejected draft tokens.
+pub fn generate_continuous_qwen35_speculative(
+    model: &Qwen35Model,
+    requests: &[BatchRequest],
+    config: &ContinuousConfig,
+    speculative: ContinuousSpeculative<'_>,
+    cancel: &CancelFlag,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+) -> Result<Vec<ContinuousSpeculativeOutput>> {
+    let slots: Vec<HybridContinuousSlot<'_>> = requests
         .iter()
         .map(|r| {
             let prompt_ids = r.prompt_ids.clone();
             let prompt_len = prompt_ids.len();
-            HybridContinuousSlot {
-                request: r.clone(),
-                prompt_len,
-                cancel: CancelFlag::new(),
-                constraint: None,
-                should_stop: None,
-                prefill: Box::new(move |m| {
+            let prefill: HybridPrefillFn<'_> = match speculative {
+                ContinuousSpeculative::Off => Box::new(move |m| {
                     let mut cache = m.new_cache();
                     let logits = m
                         .decode_logits(&input_ids(&prompt_ids), &mut cache, 0)
@@ -1181,15 +1324,127 @@ pub fn generate_continuous_qwen35(
                         logits,
                         history: prompt_ids,
                         position_delta: 0,
+                        last_hidden: None,
+                        proposer: HybridSlotProposer::None,
                     })
                 }),
+                ContinuousSpeculative::PromptLookup { depth } => Box::new(move |m| {
+                    if depth == 0 {
+                        return Err(HybridPrefillError::Backend(Error::Msg(
+                            "generate_continuous_qwen35_speculative: depth must be >= 1".into(),
+                        )));
+                    }
+                    let mut cache = m.new_cache();
+                    let logits = m
+                        .decode_logits(&input_ids(&prompt_ids), &mut cache, 0)
+                        .map_err(HybridPrefillError::Backend)?;
+                    Ok(PrefilledHybridSlot {
+                        cache,
+                        logits,
+                        history: prompt_ids,
+                        position_delta: 0,
+                        last_hidden: None,
+                        proposer: HybridSlotProposer::PromptLookup {
+                            proposer: NgramProposer::default(),
+                            depth,
+                        },
+                    })
+                }),
+                ContinuousSpeculative::Mtp { depth } => Box::new(move |m| {
+                    if depth == 0 {
+                        return Err(HybridPrefillError::Backend(Error::Msg(
+                            "generate_continuous_qwen35_speculative: depth must be >= 1".into(),
+                        )));
+                    }
+                    let mut cache = m.new_cache();
+                    let (prompt_hidden, logits) = m
+                        .prefill_hidden_and_last_logits(&input_ids(&prompt_ids), &mut cache, 0)
+                        .map_err(HybridPrefillError::Backend)?;
+                    let mut proposer = MtpProposer::new();
+                    let seed = proposer
+                        .warm(m, &prompt_ids, Some(&prompt_hidden))
+                        .map_err(HybridPrefillError::Backend)?;
+                    let rows = prompt_hidden.shape()[1];
+                    let last_hidden = seq_rows(&prompt_hidden, rows - 1, 1)
+                        .map_err(HybridPrefillError::Backend)?;
+                    let mut pending = vec![&last_hidden];
+                    if let Some(s) = seed.as_ref() {
+                        pending.push(s);
+                    }
+                    MlxExecPolicy::new()
+                        .materialize_all(pending)
+                        .map_err(|e| HybridPrefillError::Backend(e.into()))?;
+                    Ok(PrefilledHybridSlot {
+                        cache,
+                        logits,
+                        history: prompt_ids,
+                        position_delta: 0,
+                        last_hidden: Some(last_hidden),
+                        proposer: HybridSlotProposer::Mtp { proposer, depth },
+                    })
+                }),
+                ContinuousSpeculative::BlockDraft { draft, depth } => Box::new(move |m| {
+                    if depth == 0 {
+                        return Err(HybridPrefillError::Backend(Error::Msg(
+                            "generate_continuous_qwen35_speculative: depth must be >= 1".into(),
+                        )));
+                    }
+                    let mut cache = m.new_cache();
+                    let target = TappedQwen35::for_draft(m, draft);
+                    let (tapped, logits) = m
+                        .forward_tapped(
+                            &input_ids(&prompt_ids),
+                            &mut cache,
+                            0,
+                            &target.layers,
+                            target.keep,
+                            false,
+                        )
+                        .map_err(HybridPrefillError::Backend)?;
+                    let mut proposer = BlockDraftProposer::new(draft);
+                    let seed = proposer
+                        .warm(&target, &prompt_ids, Some(&tapped))
+                        .map_err(HybridPrefillError::Backend)?;
+                    if let Some(s) = seed.as_ref() {
+                        MlxExecPolicy::new()
+                            .materialize(s)
+                            .map_err(|e| HybridPrefillError::Backend(e.into()))?;
+                    }
+                    Ok(PrefilledHybridSlot {
+                        cache,
+                        logits,
+                        history: prompt_ids,
+                        position_delta: 0,
+                        last_hidden: None,
+                        proposer: HybridSlotProposer::BlockDraft {
+                            proposer,
+                            target,
+                            depth,
+                        },
+                    })
+                }),
+            };
+            HybridContinuousSlot {
+                request: r.clone(),
+                prompt_len,
+                cancel: CancelFlag::new(),
+                constraint: None,
+                should_stop: None,
+                prefill,
             }
         })
         .collect();
     generate_continuous_qwen35_slots(model, slots, config, cancel, on_event)?
         .into_iter()
         .map(|slot_res| match slot_res {
-            Ok(o) => Ok(o.output),
+            Ok(o) => Ok(ContinuousSpeculativeOutput {
+                output: o.output,
+                proposer: o.proposer,
+                draft_depth: o.draft_depth,
+                proposed_tokens: o.proposed_tokens,
+                accepted_tokens: o.accepted_tokens,
+                verify_steps: o.verify_steps,
+            }),
             Err(HybridPrefillError::Backend(err)) => Err(err),
             Err(HybridPrefillError::Core(err)) => Err(Error::Msg(err.to_string())),
         })
@@ -1197,11 +1452,12 @@ pub fn generate_continuous_qwen35(
 }
 
 /// Provider continuous entry point for hybrid [`Qwen35Model`] supporting lazy per-slot multimodal
-/// prefill, independent per-slot constraints, stop-string predicates, and per-slot cancellation.
+/// prefill, independent per-slot constraints, stop-string predicates, per-slot speculative
+/// proposers (SW-7432), and per-slot cancellation.
 /// Per-slot deferred prefill failures are isolated in the returned `Vec` so already-completed and
 /// healthy active slots finish cleanly.
 pub(crate) fn generate_continuous_qwen35_slots<'a>(
-    model: &Qwen35Model,
+    model: &'a Qwen35Model,
     slots: Vec<HybridContinuousSlot<'a>>,
     config: &ContinuousConfig,
     cancel: &CancelFlag,
@@ -1217,15 +1473,32 @@ pub(crate) fn generate_continuous_qwen35_slots<'a>(
 
     let prompt_lens = slots.iter().map(|s| s.prompt_len).collect();
     let cancels = slots.iter().map(|s| s.cancel.clone()).collect();
+    let lane_stop_tokens = slots
+        .iter()
+        .map(|s| s.request.stop_tokens.clone())
+        .collect();
+    let lane_max_new_tokens = slots.iter().map(|s| s.request.max_new_tokens).collect();
     let n = slots.len();
     let mut driver = Qwen35Driver {
         model,
         slots: slots.into_iter().map(Some).collect(),
         cancels,
+        batch_cancel: cancel.clone(),
         resolved_seeds: vec![None; n],
         prompt_lens,
         prefill_forwards: vec![0; n],
         decode_steps: vec![0; n],
+        proposer_kinds: vec![ProposerKind::None; n],
+        draft_depths: vec![None; n],
+        proposed_tokens: vec![0; n],
+        accepted_tokens: vec![0; n],
+        verify_steps: vec![0; n],
+        draft_times: vec![None; n],
+        lane_proposers: (0..n).map(|_| HybridSlotProposer::None).collect(),
+        lane_last_hidden: vec![None; n],
+        lane_draft_rngs: vec![SplitMix64::new(0); n],
+        lane_stop_tokens,
+        lane_max_new_tokens,
         slot_errors: (0..n).map(|_| None).collect(),
         exactness: config.exactness,
     };
@@ -1239,6 +1512,7 @@ pub(crate) fn generate_continuous_qwen35_slots<'a>(
             if let Some(err) = driver.slot_errors[ri].take() {
                 return Err(err);
             }
+            let verify_steps = driver.verify_steps[ri];
             Ok(HybridContinuousOutput {
                 output: generation_output(&sched, seq),
                 resolved_seed: driver.resolved_seeds[ri].or_else(|| {
@@ -1248,25 +1522,561 @@ pub(crate) fn generate_continuous_qwen35_slots<'a>(
                 prompt_len: driver.prompt_lens[ri],
                 target_forwards: driver.prefill_forwards[ri] + driver.decode_steps[ri],
                 prefill_forwards: driver.prefill_forwards[ri],
-                decode_steps: driver.decode_steps[ri],
+                proposer: driver.proposer_kinds[ri],
+                draft_depth: driver.draft_depths[ri],
+                proposed_tokens: driver.proposed_tokens[ri],
+                accepted_tokens: driver.accepted_tokens[ri],
+                verify_steps,
+                draft_time: driver.draft_times[ri],
             })
         })
         .collect())
 }
 
-struct Qwen35Driver<'m, 'a> {
-    model: &'m Qwen35Model,
+/// Host-verify sampler adapter used during batched speculative drafting so stochastic proposals
+/// always return host `(token, weight)` distributions for exact per-lane rejection sampling.
+struct HostVerifyMlxSampler<'r> {
+    params: SamplingParams,
+    rng: &'r mut SplitMix64,
+}
+
+impl TokenSampler for HostVerifyMlxSampler<'_> {
+    fn params(&self) -> &SamplingParams {
+        &self.params
+    }
+
+    fn sample(
+        &mut self,
+        logits: &Array,
+        history: &[i32],
+        allowed: Option<&[bool]>,
+    ) -> Result<SampledToken> {
+        let (token, _) = sample_with_path(logits, history, &self.params, self.rng, allowed)?;
+        Ok(token)
+    }
+
+    fn argmax_rows(&mut self, logits: &Array) -> Result<Vec<i32>> {
+        argmax_rows_device(logits)
+    }
+
+    fn argmax_rows_array(&mut self, logits: &Array) -> Result<Array> {
+        argmax_rows_array(logits)
+    }
+
+    fn distribution(
+        &mut self,
+        logits: &Array,
+        history: &[i32],
+        allowed: Option<&[bool]>,
+    ) -> Result<Vec<(i32, f32)>> {
+        acceptance_target(logits, history, &self.params, allowed)
+    }
+
+    fn uniform(&mut self) -> f32 {
+        self.rng.next_f32()
+    }
+
+    fn path(&self) -> Option<core_llm::SamplerPath> {
+        None
+    }
+
+    fn reads_history(&self) -> bool {
+        self.params.is_penalized()
+    }
+}
+
+struct Qwen35Driver<'a> {
+    model: &'a Qwen35Model,
     slots: Vec<Option<HybridContinuousSlot<'a>>>,
     cancels: Vec<CancelFlag>,
+    batch_cancel: CancelFlag,
     resolved_seeds: Vec<Option<u64>>,
     prompt_lens: Vec<usize>,
     prefill_forwards: Vec<u64>,
     decode_steps: Vec<u64>,
+    proposer_kinds: Vec<ProposerKind>,
+    draft_depths: Vec<Option<u32>>,
+    proposed_tokens: Vec<u64>,
+    accepted_tokens: Vec<u64>,
+    verify_steps: Vec<u64>,
+    draft_times: Vec<Option<DraftTime>>,
+    lane_proposers: Vec<HybridSlotProposer<'a>>,
+    lane_last_hidden: Vec<Option<Array>>,
+    lane_draft_rngs: Vec<SplitMix64>,
+    lane_stop_tokens: Vec<Vec<i32>>,
+    lane_max_new_tokens: Vec<usize>,
     slot_errors: Vec<Option<HybridPrefillError>>,
     exactness: BatchExactness,
 }
 
-impl<'a> ContinuousDriver<'a> for Qwen35Driver<'_, 'a> {
+struct SlotDraftProposal {
+    drafts: Vec<i32>,
+    dists: Vec<Vec<(i32, f32)>>,
+    proposed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpeculativeLaneStatus {
+    Continue,
+    Finished,
+    Cancelled,
+}
+
+struct SpeculativeLaneCommit {
+    accepted_tokens: Vec<i32>,
+    status: SpeculativeLaneStatus,
+}
+
+/// Verify and emit a lane's proposed draft tokens plus optional bonus token, rechecking
+/// cancellation before starting and after every non-terminal emission so a streaming callback
+/// that cancels on an accepted draft stops immediately rather than emitting remaining drafts
+/// or the bonus token (which could otherwise retire the lane with `MaxTokens` or `StopToken`).
+#[allow(clippy::too_many_arguments)]
+fn commit_speculative_lane_tokens<C>(
+    lane: &mut Lane<'_, C>,
+    drafts: &[i32],
+    sched: &mut Scheduler,
+    is_cancelled: &dyn Fn() -> bool,
+    mut verify_draft: impl FnMut(usize, &mut Lane<'_, C>) -> Result<(i32, bool)>,
+    mut sample_bonus: impl FnMut(&mut Lane<'_, C>) -> Result<i32>,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+) -> Result<SpeculativeLaneCommit> {
+    let ri = lane.req_index;
+    let mut accepted_tokens = Vec::with_capacity(drafts.len());
+    if is_cancelled() {
+        on_event(
+            ri,
+            StreamEvent::Done {
+                reason: FinishReason::Cancelled,
+                generated: sched.generated(lane.seq).len(),
+            },
+        );
+        return Ok(SpeculativeLaneCommit {
+            accepted_tokens,
+            status: SpeculativeLaneStatus::Cancelled,
+        });
+    }
+
+    let mut rejected = false;
+    let mut finished = false;
+    for (j, &draft) in drafts.iter().enumerate() {
+        let (emitted, accepted) = verify_draft(j, lane)?;
+        if accepted {
+            accepted_tokens.push(draft);
+        } else {
+            rejected = true;
+        }
+        core_llm::report_generation_phase_for(ri, Some(core_llm::GenerationPhase::Generating));
+        if let LaneStep::Done = record_lane_token_with_stop(
+            sched,
+            lane.seq,
+            ri,
+            emitted,
+            &mut lane.history,
+            &mut lane.next_token,
+            lane.constraint.as_deref_mut(),
+            lane.should_stop,
+            on_event,
+        ) {
+            finished = true;
+            break;
+        }
+        if is_cancelled() {
+            on_event(
+                ri,
+                StreamEvent::Done {
+                    reason: FinishReason::Cancelled,
+                    generated: sched.generated(lane.seq).len(),
+                },
+            );
+            return Ok(SpeculativeLaneCommit {
+                accepted_tokens,
+                status: SpeculativeLaneStatus::Cancelled,
+            });
+        }
+        if rejected {
+            break;
+        }
+    }
+
+    if !finished && !rejected {
+        let bonus = sample_bonus(lane)?;
+        core_llm::report_generation_phase_for(ri, Some(core_llm::GenerationPhase::Generating));
+        if let LaneStep::Done = record_lane_token_with_stop(
+            sched,
+            lane.seq,
+            ri,
+            bonus,
+            &mut lane.history,
+            &mut lane.next_token,
+            lane.constraint.as_deref_mut(),
+            lane.should_stop,
+            on_event,
+        ) {
+            finished = true;
+        } else if is_cancelled() {
+            on_event(
+                ri,
+                StreamEvent::Done {
+                    reason: FinishReason::Cancelled,
+                    generated: sched.generated(lane.seq).len(),
+                },
+            );
+            return Ok(SpeculativeLaneCommit {
+                accepted_tokens,
+                status: SpeculativeLaneStatus::Cancelled,
+            });
+        }
+    }
+
+    Ok(SpeculativeLaneCommit {
+        accepted_tokens,
+        status: if finished {
+            SpeculativeLaneStatus::Finished
+        } else {
+            SpeculativeLaneStatus::Continue
+        },
+    })
+}
+
+impl<'a> Qwen35Driver<'a> {
+    fn run_speculative_step(
+        &mut self,
+        mut lanes: Vec<Lane<'a, Qwen35Cache>>,
+        sched: &mut Scheduler,
+        on_event: &mut dyn FnMut(usize, StreamEvent),
+    ) -> Result<Vec<Lane<'a, Qwen35Cache>>> {
+        let b = lanes.len();
+        let mut proposals: Vec<SlotDraftProposal> = Vec::with_capacity(b);
+        let mut any_mtp = false;
+        let mut tap_layers: Option<Vec<usize>> = None;
+
+        // ---- Phase 1: Per-lane draft proposal (with rewindable constraint protection). ----
+        for lane in lanes.iter_mut() {
+            let ri = lane.req_index;
+            let generated = sched.generated(lane.seq).len();
+            let remaining = self.lane_max_new_tokens[ri].saturating_sub(generated);
+            let budget_drafts = remaining.saturating_sub(1);
+            let proposer = &mut self.lane_proposers[ri];
+            if proposer.wants_mtp_hidden() {
+                any_mtp = true;
+            }
+            if let Some(layers) = proposer.tap_layers() {
+                if let Some(existing) = &tap_layers {
+                    if existing.as_slice() != layers {
+                        return Err(Error::Unsupported(
+                            "batched speculative decode requires matching block-draft tap layers"
+                                .into(),
+                        ));
+                    }
+                } else {
+                    tap_layers = Some(layers.to_vec());
+                }
+            }
+            let max_drafts = proposer.max_drafts().min(budget_drafts);
+            if max_drafts == 0 {
+                proposals.push(SlotDraftProposal {
+                    drafts: Vec::new(),
+                    dists: Vec::new(),
+                    proposed: false,
+                });
+                continue;
+            }
+
+            let pos = lane.cache.offset() + lane.position_delta;
+            let ctx = ProposeContext {
+                cur: lane.next_token,
+                history: &lane.history,
+                previous_hidden: self.lane_last_hidden[ri].as_ref(),
+                position: pos,
+                max_drafts,
+                budget_drafts,
+                max_rows: max_drafts,
+            };
+            let gen_cfg = GenerationConfig {
+                sampling: lane.params,
+                seed: self.resolved_seeds[ri],
+                max_new_tokens: self.lane_max_new_tokens[ri],
+                stop_tokens: self.lane_stop_tokens[ri].clone(),
+            };
+            let ckpt = lane.constraint.as_ref().map(|c| c.checkpoint());
+            let started = std::time::Instant::now();
+            let mut host_sampler = HostVerifyMlxSampler {
+                params: lane.params,
+                rng: &mut self.lane_draft_rngs[ri],
+            };
+            let (proposal, did_advance) = {
+                let mut ds =
+                    DraftSampler::new(&gen_cfg, &mut host_sampler, lane.constraint.as_deref_mut());
+                let proposal = match proposer {
+                    HybridSlotProposer::None => unreachable!("max_drafts > 0"),
+                    HybridSlotProposer::PromptLookup { proposer, .. } => {
+                        proposer.propose(self.model, &ctx, &mut ds)?
+                    }
+                    HybridSlotProposer::Mtp { proposer, .. } => {
+                        proposer.propose(self.model, &ctx, &mut ds)?
+                    }
+                    HybridSlotProposer::BlockDraft {
+                        proposer, target, ..
+                    } => proposer.propose(target, &ctx, &mut ds)?,
+                };
+                (proposal, ds.did_advance())
+            };
+            if did_advance {
+                if let (Some(c), Some(cp)) = (lane.constraint.as_mut(), ckpt) {
+                    c.rewind(cp);
+                }
+            }
+            let elapsed = started.elapsed();
+            let (mut drafts, host_sync) = match proposal.drafts {
+                Drafts::Host(d) => (d, true),
+                Drafts::Device(arr) => (read_i32_array(&arr)?, false),
+            };
+            let mut dists = proposal.dists;
+            drafts.truncate(max_drafts);
+            dists.truncate(drafts.len());
+            self.draft_times[ri]
+                .get_or_insert_with(DraftTime::default)
+                .record(elapsed, host_sync);
+            self.proposed_tokens[ri] += drafts.len() as u64;
+            proposals.push(SlotDraftProposal {
+                drafts,
+                dists,
+                proposed: true,
+            });
+        }
+
+        // ---- Phase 2: Batched target verification forward over [B, s_max]. ----
+        let s_max = proposals
+            .iter()
+            .map(|p| 1 + p.drafts.len())
+            .max()
+            .unwrap_or(1);
+        let base_offsets: Vec<i32> = lanes.iter().map(|l| l.cache.offset()).collect();
+        for lane in lanes.iter() {
+            self.decode_steps[lane.req_index] += 1;
+            self.verify_steps[lane.req_index] += 1;
+        }
+
+        let per_lane_outputs: Vec<(Array, Option<Array>, Option<Array>)> = match self.exactness {
+            BatchExactness::Exact => {
+                let mut outs = Vec::with_capacity(b);
+                for (bi, lane) in lanes.iter_mut().enumerate() {
+                    let ri = lane.req_index;
+                    let len = 1 + proposals[bi].drafts.len();
+                    if len > 1 {
+                        lane.cache.arm_checkpoints(len as i32);
+                    }
+                    let mut row_ids = Vec::with_capacity(len);
+                    row_ids.push(lane.next_token);
+                    row_ids.extend_from_slice(&proposals[bi].drafts);
+                    let pos0 = base_offsets[bi] + lane.position_delta;
+                    let pos: Vec<i32> = (0..len as i32).map(|t| pos0 + t).collect();
+                    let ids = Array::from_slice(&row_ids, &[1, len as i32]);
+                    let want_mtp = self.lane_proposers[ri].wants_mtp_hidden();
+                    let taps = self.lane_proposers[ri].tap_layers();
+                    let out = self.model.verify_per_seq(
+                        &ids,
+                        &mut [&mut lane.cache],
+                        &pos,
+                        want_mtp,
+                        taps,
+                    )?;
+                    outs.push((out.logits, out.mtp_hidden, out.tapped_hidden));
+                }
+                let mut to_eval: Vec<&Array> = Vec::new();
+                for (logits, mtp_h, tap_h) in &outs {
+                    to_eval.push(logits);
+                    if let Some(h) = mtp_h {
+                        to_eval.push(h);
+                    }
+                    if let Some(h) = tap_h {
+                        to_eval.push(h);
+                    }
+                }
+                for lane in lanes.iter() {
+                    lane.cache.push_live_delta_arrays(&mut to_eval);
+                }
+                MlxExecPolicy::new().materialize_all(to_eval)?;
+                outs
+            }
+            BatchExactness::Throughput => {
+                let mut flat_ids = Vec::with_capacity(b * s_max);
+                let mut positions = Vec::with_capacity(b * s_max);
+                for (bi, lane) in lanes.iter_mut().enumerate() {
+                    if s_max > 1 {
+                        lane.cache.arm_checkpoints(s_max as i32);
+                    }
+                    flat_ids.push(lane.next_token);
+                    flat_ids.extend_from_slice(&proposals[bi].drafts);
+                    flat_ids.resize((bi + 1) * s_max, 0);
+                    let pos0 = base_offsets[bi] + lane.position_delta;
+                    for t in 0..s_max as i32 {
+                        positions.push(pos0 + t);
+                    }
+                }
+                let ids = Array::from_slice(&flat_ids, &[b as i32, s_max as i32]);
+                let mut caches: Vec<&mut Qwen35Cache> =
+                    lanes.iter_mut().map(|l| &mut l.cache).collect();
+                let out = self.model.verify_per_seq(
+                    &ids,
+                    &mut caches,
+                    &positions,
+                    any_mtp,
+                    tap_layers.as_deref(),
+                )?;
+                {
+                    let mut to_eval = vec![&out.logits];
+                    if let Some(h) = out.mtp_hidden.as_ref() {
+                        to_eval.push(h);
+                    }
+                    if let Some(h) = out.tapped_hidden.as_ref() {
+                        to_eval.push(h);
+                    }
+                    for c in caches.iter() {
+                        c.push_live_delta_arrays(&mut to_eval);
+                    }
+                    MlxExecPolicy::new().materialize_all(to_eval)?;
+                }
+                let mut outs = Vec::with_capacity(b);
+                for bi in 0..b as i32 {
+                    let lg = out.logits.try_index((bi..bi + 1, .., ..))?;
+                    let mtp_h = match &out.mtp_hidden {
+                        Some(h) => Some(h.try_index((bi..bi + 1, .., ..))?),
+                        None => None,
+                    };
+                    let tap_h = match &out.tapped_hidden {
+                        Some(h) => Some(h.try_index((bi..bi + 1, .., ..))?),
+                        None => None,
+                    };
+                    outs.push((lg, mtp_h, tap_h));
+                }
+                outs
+            }
+        };
+
+        // ---- Phase 3: Per-lane verification, acceptance, rollback, and proposer commit. ----
+        let vocab = self.model.config().vocab_size;
+        let mut survivors = Vec::with_capacity(b);
+        for (bi, (mut lane, (row_logits, mtp_h, tap_h))) in
+            lanes.into_iter().zip(per_lane_outputs).enumerate()
+        {
+            let ri = lane.req_index;
+            let cur = lane.next_token;
+            let prop = &proposals[bi];
+            let k = prop.drafts.len();
+            let greedy = lane.params.temperature <= 0.0;
+            let batch_cancel = self.batch_cancel.clone();
+            let lane_cancel = self.cancels.get(ri).cloned();
+            let is_cancelled = || {
+                batch_cancel.is_cancelled()
+                    || lane_cancel.as_ref().is_some_and(CancelFlag::is_cancelled)
+            };
+
+            let commit = commit_speculative_lane_tokens(
+                &mut lane,
+                &prop.drafts,
+                sched,
+                &is_cancelled,
+                |j, lane| {
+                    let lg_j = row_logits
+                        .try_index((0, j as i32, ..))?
+                        .reshape(&[1, vocab])?;
+                    if greedy {
+                        let mask = lane.constraint.as_mut().map(|c| c.allowed());
+                        let target_tok =
+                            draw_token(&lg_j, &lane.history, &lane.params, &mut lane.rng, mask)?;
+                        if target_tok == prop.drafts[j] {
+                            Ok((prop.drafts[j], true))
+                        } else {
+                            Ok((target_tok, false))
+                        }
+                    } else {
+                        let mask = lane.constraint.as_mut().map(|c| c.allowed());
+                        let p = acceptance_target(&lg_j, &lane.history, &lane.params, mask)?;
+                        let point_mass = [(prop.drafts[j], 1.0f32)];
+                        let q = prop
+                            .dists
+                            .get(j)
+                            .filter(|d| !d.is_empty())
+                            .map_or(point_mass.as_slice(), Vec::as_slice);
+                        let u1 = lane.rng.next_f32();
+                        let u2 = lane.rng.next_f32();
+                        match accept_token(&p, q, prop.drafts[j], u1, u2) {
+                            Acceptance::Accepted(_) => Ok((prop.drafts[j], true)),
+                            Acceptance::Rejected(corrected) => Ok((corrected, false)),
+                        }
+                    }
+                },
+                |lane| {
+                    let lg_bonus = row_logits
+                        .try_index((0, k as i32, ..))?
+                        .reshape(&[1, vocab])?;
+                    let mask = lane.constraint.as_mut().map(|c| c.allowed());
+                    draw_token(&lg_bonus, &lane.history, &lane.params, &mut lane.rng, mask)
+                },
+                on_event,
+            )?;
+
+            let accepted_tokens = commit.accepted_tokens;
+            let accepted_count = accepted_tokens.len();
+            self.accepted_tokens[ri] += accepted_count as u64;
+
+            if commit.status != SpeculativeLaneStatus::Continue {
+                self.retire_lane(lane)?;
+                continue;
+            }
+
+            // Roll back target KV + DeltaNet recurrent state to keep `[..., cur, accepted...]`.
+            let keep_len = base_offsets[bi] + 1 + accepted_count as i32;
+            lane.cache.truncate(keep_len)?;
+
+            // Commit kept target states to the lane's proposer.
+            let pos0 = base_offsets[bi] + lane.position_delta;
+            match &mut self.lane_proposers[ri] {
+                HybridSlotProposer::None | HybridSlotProposer::PromptLookup { .. } => {}
+                HybridSlotProposer::Mtp { proposer, .. } => {
+                    let h = mtp_h.as_ref().ok_or_else(|| {
+                        Error::Msg("batched MTP verify returned no target hidden rows".into())
+                    })?;
+                    if prop.proposed {
+                        let kept_h = seq_rows(h, 0, (1 + accepted_count) as i32)?;
+                        proposer.commit(
+                            self.model,
+                            cur,
+                            &accepted_tokens,
+                            Some(&kept_h),
+                            pos0 + 1,
+                        )?;
+                    } else {
+                        let prev = self.lane_last_hidden[ri].as_ref().ok_or_else(|| {
+                            Error::Msg("batched MTP catch-up missing previous hidden row".into())
+                        })?;
+                        proposer.catch_up(self.model, &[cur], Some(prev), pos0)?;
+                    }
+                    let next_last = seq_rows(h, accepted_count as i32, 1)?;
+                    MlxExecPolicy::new().materialize(&next_last)?;
+                    self.lane_last_hidden[ri] = Some(next_last);
+                }
+                HybridSlotProposer::BlockDraft {
+                    proposer, target, ..
+                } => {
+                    let h = tap_h.as_ref().ok_or_else(|| {
+                        Error::Msg("batched block-draft verify returned no tapped rows".into())
+                    })?;
+                    let kept_taps = seq_rows(h, 0, (1 + accepted_count) as i32)?;
+                    proposer.commit(target, cur, &accepted_tokens, Some(&kept_taps), pos0 + 1)?;
+                }
+            }
+
+            survivors.push(lane);
+        }
+
+        Ok(survivors)
+    }
+}
+
+impl<'a> ContinuousDriver<'a> for Qwen35Driver<'a> {
     type Cache = Qwen35Cache;
     type Logits = Array;
 
@@ -1295,6 +2105,9 @@ impl<'a> ContinuousDriver<'a> for Qwen35Driver<'_, 'a> {
         // released before another slot prefills.
         {
             let mut to_eval = vec![&prefilled.logits];
+            if let Some(h) = prefilled.last_hidden.as_ref() {
+                to_eval.push(h);
+            }
             prefilled.cache.push_live_delta_arrays(&mut to_eval);
             if let Err(err) = MlxExecPolicy::new().materialize_all(to_eval) {
                 core_llm::report_generation_phase_for(ri, None);
@@ -1307,6 +2120,11 @@ impl<'a> ContinuousDriver<'a> for Qwen35Driver<'_, 'a> {
         self.resolved_seeds[ri] = Some(seed);
         self.prompt_lens[ri] = prompt_len;
         self.prefill_forwards[ri] = 1;
+        self.proposer_kinds[ri] = prefilled.proposer.kind();
+        self.draft_depths[ri] = prefilled.proposer.depth();
+        self.lane_proposers[ri] = prefilled.proposer;
+        self.lane_last_hidden[ri] = prefilled.last_hidden;
+        self.lane_draft_rngs[ri] = SplitMix64::new(seed ^ 0x9E37_79B9_7F4A_7C15);
         Ok(Some((
             Lane {
                 seq,
@@ -1324,9 +2142,21 @@ impl<'a> ContinuousDriver<'a> for Qwen35Driver<'_, 'a> {
         )))
     }
 
+    fn retire_lane(&mut self, lane: Lane<'a, Qwen35Cache>) -> Result<()> {
+        let ri = lane.req_index;
+        self.lane_proposers[ri] = HybridSlotProposer::None;
+        self.lane_last_hidden[ri] = None;
+        Ok(())
+    }
+
+    fn on_cancel_drain(&mut self, lane: Lane<'a, Qwen35Cache>) -> Result<()> {
+        self.retire_lane(lane)
+    }
+
     fn step_logits(&mut self, lanes: &mut [Lane<'a, Qwen35Cache>]) -> Result<Vec<Array>> {
         for lane in lanes.iter() {
             self.decode_steps[lane.req_index] += 1;
+            self.verify_steps[lane.req_index] += 1;
         }
         step_logits_qwen35(self.model, lanes, self.exactness)
     }
@@ -1340,6 +2170,22 @@ impl<'a> ContinuousDriver<'a> for Qwen35Driver<'_, 'a> {
         mask: Option<&[bool]>,
     ) -> Result<i32> {
         draw_token(&logits, history, params, rng, mask)
+    }
+
+    fn run_step(
+        &mut self,
+        lanes: Vec<Lane<'a, Qwen35Cache>>,
+        sched: &mut Scheduler,
+        on_event: &mut dyn FnMut(usize, StreamEvent),
+    ) -> Result<Vec<Lane<'a, Qwen35Cache>>> {
+        let any_speculative = lanes
+            .iter()
+            .any(|l| !matches!(self.lane_proposers[l.req_index], HybridSlotProposer::None));
+        if any_speculative {
+            self.run_speculative_step(lanes, sched, on_event)
+        } else {
+            run_plain_step(self, lanes, sched, on_event)
+        }
     }
 }
 
@@ -1593,7 +2439,7 @@ mod hybrid_batch_cpu_tests {
         accepted: Vec<i32>,
     }
 
-    impl ConstraintMask for FakeConstraint {
+    impl crate::decode::stream::ConstraintMask for FakeConstraint {
         fn allowed(&mut self) -> &[bool] {
             &self.allowed
         }
@@ -1603,10 +2449,20 @@ mod hybrid_batch_cpu_tests {
         }
     }
 
+    impl RewindableConstraintMask for FakeConstraint {
+        fn checkpoint(&self) -> usize {
+            self.accepted.len()
+        }
+
+        fn rewind(&mut self, checkpoint: usize) {
+            self.accepted.truncate(checkpoint);
+        }
+    }
+
     struct MockSlot<'a> {
         req: BatchRequest,
         delta: i32,
-        constraint: Option<&'a mut dyn ConstraintMask>,
+        constraint: Option<&'a mut dyn RewindableConstraintMask>,
         should_stop: Option<&'a dyn Fn() -> bool>,
     }
 
@@ -1888,6 +2744,603 @@ mod hybrid_batch_cpu_tests {
         assert!(done_events.contains(&(0, FinishReason::Cancelled, 2)));
         assert!(done_events.contains(&(1, FinishReason::Cancelled, 2)));
         assert!(done_events.contains(&(2, FinishReason::Cancelled, 0)));
+    }
+
+    #[test]
+    fn continuous_driver_speculative_run_step_rewinds_constraints_handles_eos_and_refills_slots() {
+        // Weights-free mock driver verifying multi-token speculative `run_step`:
+        // drafts 2 tokens per lane, rewinds constraint state after drafting, accepts matching
+        // targets, stops mid-step on EOS, rolls back unaccepted cache offsets, and refills slots.
+        struct SpecMockDriver<'a> {
+            inner: MockDriver<'a>,
+            drafts_by_slot: Vec<Vec<i32>>,
+            proposed: Vec<u64>,
+            accepted: Vec<u64>,
+            rollbacks: Vec<i32>,
+        }
+
+        impl<'a> ContinuousDriver<'a> for SpecMockDriver<'a> {
+            type Cache = FakeCache;
+            type Logits = Vec<f32>;
+
+            fn cancelled(&self, ri: usize) -> bool {
+                self.inner.cancelled(ri)
+            }
+
+            fn prepare_lane(
+                &mut self,
+                ri: usize,
+                seq: SeqId,
+                sched: &mut Scheduler,
+            ) -> PreparedLane<'a, FakeCache, Vec<f32>> {
+                self.inner.prepare_lane(ri, seq, sched)
+            }
+
+            fn step_logits(&mut self, lanes: &mut [Lane<'a, FakeCache>]) -> Result<Vec<Vec<f32>>> {
+                self.inner.step_logits(lanes)
+            }
+
+            fn sample_logits(
+                &self,
+                logits: Vec<f32>,
+                history: &[i32],
+                params: &SamplingParams,
+                rng: &mut SplitMix64,
+                mask: Option<&[bool]>,
+            ) -> Result<i32> {
+                self.inner.sample_logits(logits, history, params, rng, mask)
+            }
+
+            fn run_step(
+                &mut self,
+                lanes: Vec<Lane<'a, FakeCache>>,
+                sched: &mut Scheduler,
+                on_event: &mut dyn FnMut(usize, StreamEvent),
+            ) -> Result<Vec<Lane<'a, FakeCache>>> {
+                let mut survivors = Vec::new();
+                for mut lane in lanes {
+                    let ri = lane.req_index;
+                    let base = lane.cache.offset;
+                    // Propose up to 2 drafts, advancing and then rewinding constraint state.
+                    let ckpt = lane.constraint.as_ref().map(|c| c.checkpoint());
+                    let mut drafts = Vec::new();
+                    for _ in 0..2 {
+                        if let Some(d) = self.drafts_by_slot[ri].first().copied() {
+                            self.drafts_by_slot[ri].remove(0);
+                            if let Some(c) = lane.constraint.as_deref_mut() {
+                                c.accept(d);
+                            }
+                            drafts.push(d);
+                        }
+                    }
+                    if let (Some(c), Some(cp)) = (lane.constraint.as_deref_mut(), ckpt) {
+                        c.rewind(cp);
+                    }
+                    self.proposed[ri] += drafts.len() as u64;
+                    // Simulate verify advancing cache by 1 + drafts.len().
+                    lane.cache.offset = base + 1 + drafts.len() as i32;
+
+                    let mut accepted_here = 0usize;
+                    let mut rejected = false;
+                    let mut finished = false;
+                    for d in drafts {
+                        let target = self.inner.next_emit_by_slot[ri].remove(0);
+                        let emitted = if target == d {
+                            accepted_here += 1;
+                            d
+                        } else {
+                            rejected = true;
+                            target
+                        };
+                        if let LaneStep::Done = record_lane_token_with_stop(
+                            sched,
+                            lane.seq,
+                            ri,
+                            emitted,
+                            &mut lane.history,
+                            &mut lane.next_token,
+                            lane.constraint.as_deref_mut(),
+                            lane.should_stop,
+                            on_event,
+                        ) {
+                            finished = true;
+                            break;
+                        }
+                        if rejected {
+                            break;
+                        }
+                    }
+                    if !finished && !rejected {
+                        let bonus = self.inner.next_emit_by_slot[ri].remove(0);
+                        if let LaneStep::Done = record_lane_token_with_stop(
+                            sched,
+                            lane.seq,
+                            ri,
+                            bonus,
+                            &mut lane.history,
+                            &mut lane.next_token,
+                            lane.constraint.as_deref_mut(),
+                            lane.should_stop,
+                            on_event,
+                        ) {
+                            finished = true;
+                        }
+                    }
+                    self.accepted[ri] += accepted_here as u64;
+                    let keep = base + 1 + accepted_here as i32;
+                    if lane.cache.offset > keep {
+                        self.rollbacks[ri] += lane.cache.offset - keep;
+                        lane.cache.offset = keep;
+                    }
+                    if !finished {
+                        survivors.push(lane);
+                    }
+                }
+                Ok(survivors)
+            }
+        }
+
+        let mut mask0 = FakeConstraint {
+            allowed: vec![true; 8],
+            accepted: Vec::new(),
+        };
+        let requests = vec![
+            req(vec![10, 11], 4, vec![7]), // slot 0: constrained, 1st draft matches, 2nd rejected
+            req(vec![20, 21], 4, vec![7]), // slot 1: hits EOS 7 mid-verify step
+            req(vec![30, 31], 3, vec![7]), // slot 2: refills freed slot, accepts 2 + bonus
+            req(vec![40, 41], 2, vec![7]), // slot 3: refills freed slot
+        ];
+        let mut driver = SpecMockDriver {
+            inner: MockDriver {
+                cancels: vec![CancelFlag::new(); 4],
+                slots: vec![
+                    Some(MockSlot {
+                        req: requests[0].clone(),
+                        delta: 0,
+                        constraint: Some(&mut mask0),
+                        should_stop: None,
+                    }),
+                    Some(MockSlot {
+                        req: requests[1].clone(),
+                        delta: 0,
+                        constraint: None,
+                        should_stop: None,
+                    }),
+                    Some(MockSlot {
+                        req: requests[2].clone(),
+                        delta: 0,
+                        constraint: None,
+                        should_stop: None,
+                    }),
+                    Some(MockSlot {
+                        req: requests[3].clone(),
+                        delta: 0,
+                        constraint: None,
+                        should_stop: None,
+                    }),
+                ],
+                step_log: Vec::new(),
+                next_emit_by_slot: vec![
+                    vec![1, 2, 3, 4], // slot 0: prefill 1, verify [2, 3], next [4]
+                    vec![2, 3, 7, 5], // slot 1: prefill 2, verify [3, 7(EOS)] -> stops!
+                    vec![1, 2, 3, 4], // slot 2: prefill 1, verify [2, 3] -> finishes len 3
+                    vec![5, 6],       // slot 3: prefill 5, verify [6]
+                ],
+                vocab: 8,
+            },
+            drafts_by_slot: vec![
+                vec![2, 6, 4], // slot 0: 2 accepted, 6 rejected -> 3 emitted, next step 4 accepted
+                vec![3, 7],    // slot 1: 3 accepted, 7 accepted (EOS!)
+                vec![2, 3],    // slot 2: both accepted -> finishes on len 3
+                vec![6],       // slot 3: 6 accepted -> finishes on len 2
+            ],
+            proposed: vec![0; 4],
+            accepted: vec![0; 4],
+            rollbacks: vec![0; 4],
+        };
+
+        let (sched, seq_ids) = run_continuous(
+            &requests,
+            2,
+            &CancelFlag::new(),
+            &mut driver,
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(sched.generated(seq_ids[0]), &[1, 2, 3, 4]);
+        assert_eq!(sched.finish_reason(seq_ids[0]), Some(CoreFinish::Length));
+        assert_eq!(sched.generated(seq_ids[1]), &[2, 3]);
+        assert_eq!(sched.finish_reason(seq_ids[1]), Some(CoreFinish::Stop));
+        assert_eq!(sched.generated(seq_ids[2]), &[1, 2, 3]);
+        assert_eq!(sched.finish_reason(seq_ids[2]), Some(CoreFinish::Length));
+        assert_eq!(sched.generated(seq_ids[3]), &[5, 6]);
+        assert_eq!(sched.finish_reason(seq_ids[3]), Some(CoreFinish::Length));
+
+        assert_eq!(driver.proposed, vec![3, 2, 2, 1]);
+        assert_eq!(driver.accepted, vec![2, 2, 2, 1]);
+        assert_eq!(driver.rollbacks[0], 1, "slot 0 rejected 1 draft");
+        drop(driver);
+        assert_eq!(
+            mask0.accepted,
+            vec![1, 2, 3, 4],
+            "constraint state must match committed tokens only (rewound rejected draft 6)"
+        );
+    }
+
+    #[test]
+    fn speculative_commit_rechecks_per_slot_cancel_after_first_accepted_draft() {
+        struct CancelSpecMockDriver<'a> {
+            inner: MockDriver<'a>,
+            batch_cancel: CancelFlag,
+            drafts_by_slot: Vec<Vec<i32>>,
+            bonus_sampled: Vec<usize>,
+            accepted: Vec<u64>,
+            retired: Vec<usize>,
+        }
+
+        impl<'a> ContinuousDriver<'a> for CancelSpecMockDriver<'a> {
+            type Cache = FakeCache;
+            type Logits = Vec<f32>;
+
+            fn cancelled(&self, ri: usize) -> bool {
+                self.inner.cancelled(ri)
+            }
+
+            fn prepare_lane(
+                &mut self,
+                ri: usize,
+                seq: SeqId,
+                sched: &mut Scheduler,
+            ) -> PreparedLane<'a, FakeCache, Vec<f32>> {
+                self.inner.prepare_lane(ri, seq, sched)
+            }
+
+            fn step_logits(&mut self, lanes: &mut [Lane<'a, FakeCache>]) -> Result<Vec<Vec<f32>>> {
+                self.inner.step_logits(lanes)
+            }
+
+            fn sample_logits(
+                &self,
+                logits: Vec<f32>,
+                history: &[i32],
+                params: &SamplingParams,
+                rng: &mut SplitMix64,
+                mask: Option<&[bool]>,
+            ) -> Result<i32> {
+                self.inner.sample_logits(logits, history, params, rng, mask)
+            }
+
+            fn retire_lane(&mut self, lane: Lane<'a, FakeCache>) -> Result<()> {
+                self.retired.push(lane.req_index);
+                Ok(())
+            }
+
+            fn run_step(
+                &mut self,
+                lanes: Vec<Lane<'a, FakeCache>>,
+                sched: &mut Scheduler,
+                on_event: &mut dyn FnMut(usize, StreamEvent),
+            ) -> Result<Vec<Lane<'a, FakeCache>>> {
+                let mut survivors = Vec::new();
+                for mut lane in lanes {
+                    let ri = lane.req_index;
+                    let drafts: Vec<i32> = self.drafts_by_slot[ri].drain(..).collect();
+                    let batch_cancel = self.batch_cancel.clone();
+                    let lane_cancel = self.inner.cancels.get(ri).cloned();
+                    let is_cancelled = || {
+                        batch_cancel.is_cancelled()
+                            || lane_cancel.as_ref().is_some_and(CancelFlag::is_cancelled)
+                    };
+                    let targets = std::cell::RefCell::new(std::mem::take(
+                        &mut self.inner.next_emit_by_slot[ri],
+                    ));
+                    let bonus_hits = &mut self.bonus_sampled[ri];
+                    let commit = commit_speculative_lane_tokens(
+                        &mut lane,
+                        &drafts,
+                        sched,
+                        &is_cancelled,
+                        |j, _lane| {
+                            let target = targets.borrow_mut().remove(0);
+                            if target == drafts[j] {
+                                Ok((drafts[j], true))
+                            } else {
+                                Ok((target, false))
+                            }
+                        },
+                        |_lane| {
+                            *bonus_hits += 1;
+                            Ok(targets.borrow_mut().remove(0))
+                        },
+                        on_event,
+                    )?;
+                    self.inner.next_emit_by_slot[ri] = targets.into_inner();
+                    self.accepted[ri] += commit.accepted_tokens.len() as u64;
+                    if commit.status == SpeculativeLaneStatus::Continue {
+                        survivors.push(lane);
+                    } else {
+                        self.retire_lane(lane)?;
+                    }
+                }
+                Ok(survivors)
+            }
+        }
+
+        let requests = vec![
+            req(vec![10, 11], 4, vec![7]),
+            req(vec![20, 21], 5, vec![7]),
+            req(vec![30, 31], 2, vec![7]),
+        ];
+        let cancels = vec![CancelFlag::new(), CancelFlag::new(), CancelFlag::new()];
+        let cancel0 = cancels[0].clone();
+        let cancel1 = cancels[1].clone();
+        let batch_cancel = CancelFlag::new();
+        let mut driver = CancelSpecMockDriver {
+            inner: MockDriver {
+                cancels,
+                slots: requests
+                    .iter()
+                    .map(|r| {
+                        Some(MockSlot {
+                            req: r.clone(),
+                            delta: 0,
+                            constraint: None,
+                            should_stop: None,
+                        })
+                    })
+                    .collect(),
+                step_log: Vec::new(),
+                next_emit_by_slot: vec![vec![1, 2, 3, 4], vec![4, 5, 7, 6], vec![1, 2]],
+                vocab: 8,
+            },
+            batch_cancel: batch_cancel.clone(),
+            drafts_by_slot: vec![vec![2, 3], vec![5, 7], vec![2]],
+            bonus_sampled: vec![0; 3],
+            accepted: vec![0; 3],
+            retired: Vec::new(),
+        };
+
+        let mut emitted_tokens: Vec<(usize, i32)> = Vec::new();
+        let mut done_events: Vec<(usize, FinishReason, usize)> = Vec::new();
+        let (sched, seq_ids) = run_continuous(
+            &requests,
+            2,
+            &batch_cancel,
+            &mut driver,
+            &mut |ri, ev| match ev {
+                StreamEvent::Token { id, step } => {
+                    emitted_tokens.push((ri, id));
+                    if ri == 0 && step == 1 {
+                        cancel0.cancel();
+                    }
+                    if ri == 1 && step == 1 {
+                        cancel1.cancel();
+                    }
+                }
+                StreamEvent::Done { reason, generated } => {
+                    done_events.push((ri, reason, generated));
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(sched.generated(seq_ids[0]), &[1, 2]);
+        assert_eq!(
+            generation_output(&sched, seq_ids[0]).finish_reason,
+            FinishReason::Cancelled,
+            "cancelling after draft 0 must not continue into budget-exhausting draft 1 / bonus"
+        );
+        assert_eq!(sched.generated(seq_ids[1]), &[4, 5]);
+        assert_eq!(
+            generation_output(&sched, seq_ids[1]).finish_reason,
+            FinishReason::Cancelled,
+            "cancelling after draft 0 must not continue into stop-token draft 1"
+        );
+        assert_eq!(sched.generated(seq_ids[2]), &[1, 2]);
+        assert_eq!(
+            generation_output(&sched, seq_ids[2]).finish_reason,
+            FinishReason::MaxTokens
+        );
+
+        assert_eq!(
+            driver.bonus_sampled[0], 0,
+            "bonus must not be sampled after cancel"
+        );
+        assert_eq!(
+            driver.bonus_sampled[1], 0,
+            "bonus must not be sampled after cancel"
+        );
+        assert_eq!(driver.accepted[0], 1);
+        assert_eq!(driver.accepted[1], 1);
+        assert_eq!(
+            done_events.len(),
+            3,
+            "each request must emit exactly one Done event"
+        );
+        assert!(done_events.contains(&(0, FinishReason::Cancelled, 2)));
+        assert!(done_events.contains(&(1, FinishReason::Cancelled, 2)));
+        assert!(done_events.contains(&(2, FinishReason::MaxTokens, 2)));
+        assert_eq!(driver.retired, vec![0, 1, 2]);
+        assert!(!emitted_tokens.contains(&(0, 3)));
+        assert!(!emitted_tokens.contains(&(0, 4)));
+        assert!(!emitted_tokens.contains(&(1, 7)));
+    }
+
+    #[test]
+    fn speculative_commit_rechecks_batch_cancel_after_first_accepted_draft() {
+        struct BatchCancelSpecMockDriver<'a> {
+            inner: MockDriver<'a>,
+            batch_cancel: CancelFlag,
+            drafts_by_slot: Vec<Vec<i32>>,
+            bonus_sampled: Vec<usize>,
+            retired: Vec<usize>,
+        }
+
+        impl<'a> ContinuousDriver<'a> for BatchCancelSpecMockDriver<'a> {
+            type Cache = FakeCache;
+            type Logits = Vec<f32>;
+
+            fn cancelled(&self, ri: usize) -> bool {
+                self.inner.cancelled(ri)
+            }
+
+            fn prepare_lane(
+                &mut self,
+                ri: usize,
+                seq: SeqId,
+                sched: &mut Scheduler,
+            ) -> PreparedLane<'a, FakeCache, Vec<f32>> {
+                self.inner.prepare_lane(ri, seq, sched)
+            }
+
+            fn step_logits(&mut self, lanes: &mut [Lane<'a, FakeCache>]) -> Result<Vec<Vec<f32>>> {
+                self.inner.step_logits(lanes)
+            }
+
+            fn sample_logits(
+                &self,
+                logits: Vec<f32>,
+                history: &[i32],
+                params: &SamplingParams,
+                rng: &mut SplitMix64,
+                mask: Option<&[bool]>,
+            ) -> Result<i32> {
+                self.inner.sample_logits(logits, history, params, rng, mask)
+            }
+
+            fn retire_lane(&mut self, lane: Lane<'a, FakeCache>) -> Result<()> {
+                self.retired.push(lane.req_index);
+                Ok(())
+            }
+
+            fn run_step(
+                &mut self,
+                lanes: Vec<Lane<'a, FakeCache>>,
+                sched: &mut Scheduler,
+                on_event: &mut dyn FnMut(usize, StreamEvent),
+            ) -> Result<Vec<Lane<'a, FakeCache>>> {
+                let mut survivors = Vec::new();
+                for mut lane in lanes {
+                    let ri = lane.req_index;
+                    let drafts: Vec<i32> = self.drafts_by_slot[ri].drain(..).collect();
+                    let batch_cancel = self.batch_cancel.clone();
+                    let lane_cancel = self.inner.cancels.get(ri).cloned();
+                    let is_cancelled = || {
+                        batch_cancel.is_cancelled()
+                            || lane_cancel.as_ref().is_some_and(CancelFlag::is_cancelled)
+                    };
+                    let targets = std::cell::RefCell::new(std::mem::take(
+                        &mut self.inner.next_emit_by_slot[ri],
+                    ));
+                    let bonus_hits = &mut self.bonus_sampled[ri];
+                    let commit = commit_speculative_lane_tokens(
+                        &mut lane,
+                        &drafts,
+                        sched,
+                        &is_cancelled,
+                        |j, _lane| {
+                            let target = targets.borrow_mut().remove(0);
+                            if target == drafts[j] {
+                                Ok((drafts[j], true))
+                            } else {
+                                Ok((target, false))
+                            }
+                        },
+                        |_lane| {
+                            *bonus_hits += 1;
+                            Ok(targets.borrow_mut().remove(0))
+                        },
+                        on_event,
+                    )?;
+                    self.inner.next_emit_by_slot[ri] = targets.into_inner();
+                    if commit.status == SpeculativeLaneStatus::Continue {
+                        survivors.push(lane);
+                    } else {
+                        self.retire_lane(lane)?;
+                    }
+                }
+                Ok(survivors)
+            }
+        }
+
+        let requests = vec![
+            req(vec![10, 11], 4, vec![7]),
+            req(vec![20, 21], 4, vec![7]),
+            req(vec![30, 31], 3, vec![7]),
+        ];
+        let batch_cancel = CancelFlag::new();
+        let cancel_trigger = batch_cancel.clone();
+        let mut driver = BatchCancelSpecMockDriver {
+            inner: MockDriver {
+                cancels: vec![CancelFlag::new(); 3],
+                slots: requests
+                    .iter()
+                    .map(|r| {
+                        Some(MockSlot {
+                            req: r.clone(),
+                            delta: 0,
+                            constraint: None,
+                            should_stop: None,
+                        })
+                    })
+                    .collect(),
+                step_log: Vec::new(),
+                next_emit_by_slot: vec![vec![1, 2, 3, 4], vec![4, 5, 6, 1], vec![1, 2, 3]],
+                vocab: 8,
+            },
+            batch_cancel: batch_cancel.clone(),
+            drafts_by_slot: vec![vec![2, 3], vec![5, 6], vec![2, 3]],
+            bonus_sampled: vec![0; 3],
+            retired: Vec::new(),
+        };
+
+        let mut done_events: Vec<(usize, FinishReason, usize)> = Vec::new();
+        let (sched, seq_ids) = run_continuous(
+            &requests,
+            2,
+            &batch_cancel,
+            &mut driver,
+            &mut |ri, ev| match ev {
+                StreamEvent::Token { step: 1, .. } if ri == 0 => {
+                    cancel_trigger.cancel();
+                }
+                StreamEvent::Done { reason, generated } => {
+                    done_events.push((ri, reason, generated));
+                }
+                _ => {}
+            },
+        )
+        .unwrap();
+
+        assert_eq!(sched.generated(seq_ids[0]), &[1, 2]);
+        assert_eq!(
+            generation_output(&sched, seq_ids[0]).finish_reason,
+            FinishReason::Cancelled
+        );
+        assert_eq!(sched.generated(seq_ids[1]), &[4]);
+        assert_eq!(
+            generation_output(&sched, seq_ids[1]).finish_reason,
+            FinishReason::Cancelled
+        );
+        assert!(
+            sched.generated(seq_ids[2]).is_empty(),
+            "queued request must not be prefilled after batch cancel"
+        );
+        assert_eq!(
+            generation_output(&sched, seq_ids[2]).finish_reason,
+            FinishReason::Cancelled
+        );
+        assert_eq!(driver.bonus_sampled, vec![0, 0, 0]);
+        assert_eq!(
+            done_events.len(),
+            3,
+            "no double Done emission on batch cancel"
+        );
+        assert!(done_events.contains(&(0, FinishReason::Cancelled, 2)));
+        assert!(done_events.contains(&(1, FinishReason::Cancelled, 1)));
+        assert!(done_events.contains(&(2, FinishReason::Cancelled, 0)));
+        assert_eq!(driver.retired, vec![0, 1]);
     }
 }
 

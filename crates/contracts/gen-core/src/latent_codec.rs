@@ -921,9 +921,12 @@ pub const KL2D_16CH_TILING_LAW: TilingLaw = TilingLaw::kl2d_8x("kl2d_16ch", 128)
 /// Packed contract latents have 16x pixel stride (`2x2` spatial packing over the 8x decoder conv tower).
 pub const KL2D_FLUX2_TILING_LAW: TilingLaw = TilingLaw::kl2d_packed_16x("kl2d_flux2", 128);
 
-/// Canonical tiling law for FLUX.3's 2x2-packed 8x KL-2D autoencoder (16x packed grid + op-level launch bounds).
-pub const KL2D_FLUX3_TILING_LAW: TilingLaw =
-    TilingLaw::kl2d_op_bounded_16x("kl2d_flux3", 256, 1 << 28);
+/// Canonical tiling law for FLUX.3's 2x2-packed 8x KL-2D autoencoder (16x packed grid +
+/// global GroupNorm halo tiling + op-level launch bounds).
+pub const KL2D_FLUX3_TILING_LAW: TilingLaw = TilingLaw {
+    max_writable_elements: 1 << 28,
+    ..TilingLaw::kl2d_packed_16x("kl2d_flux3", 256)
+};
 
 /// Closed-world BatchNorm normalization identity for FLUX.3's packed autoencoder space.
 pub const FLUX3_BATCHNORM_NORMALIZATION: LatentNormalization =
@@ -1456,7 +1459,7 @@ mod tests {
         let dec_flux3 = KL2D_FLUX3_TILING_LAW
             .plan_decode(1, 1, 64, 64, Some(&cfg), false)
             .unwrap();
-        assert!(!dec_flux3.tiled);
+        assert!(dec_flux3.tiled);
         assert_eq!(
             (dec_flux3.output_height, dec_flux3.output_width),
             (1024, 1024)
@@ -1468,22 +1471,45 @@ mod tests {
     }
 
     #[test]
-    fn flux3_tiling_law_preserves_untiled_launch_bounded_contract() {
+    fn flux3_tiling_law_supports_exact_global_norm_halo_tiling() {
         let law = std::hint::black_box(KL2D_FLUX3_TILING_LAW);
-        assert!(!law.spatial.supported);
+        assert!(law.spatial.supported);
         assert_eq!(law.spatial.spatial_scale, 16);
         assert_eq!(
             law.spatial.quality_class,
-            TilingQualityClass::UntiledLaunchBounded
+            TilingQualityClass::ExactGlobalNormHalo
         );
-        assert_eq!(law.decode_override, DecodeOverrideKind::OpLaunchBounded);
-        assert!(law.to_vae_tiling().is_none());
+        assert_eq!(law.decode_override, DecodeOverrideKind::NativeCodec);
+        assert_eq!(law.max_writable_elements, 1 << 28);
+        assert!(law.to_vae_tiling().is_some());
         let cfg = TilingConfig::spatial_only(512, 64);
         let plan = law.plan_decode(1, 1, 256, 256, Some(&cfg), false).unwrap();
-        assert!(!plan.tiled);
+        assert!(plan.tiled);
         assert_eq!((plan.output_height, plan.output_width), (4096, 4096));
-        assert_eq!(plan.quality_class, TilingQualityClass::UntiledLaunchBounded);
-        assert_eq!(plan.decode_override, DecodeOverrideKind::OpLaunchBounded);
+        assert_eq!(plan.quality_class, TilingQualityClass::ExactGlobalNormHalo);
+
+        // Op-bounded constructor still preserves the untiled launch-bounded contract.
+        let op_bounded = std::hint::black_box(TilingLaw::kl2d_op_bounded_16x(
+            "kl2d_op_bounded_test",
+            256,
+            1 << 28,
+        ));
+        assert!(!op_bounded.spatial.supported);
+        assert_eq!(
+            op_bounded.spatial.quality_class,
+            TilingQualityClass::UntiledLaunchBounded
+        );
+        assert_eq!(
+            op_bounded.decode_override,
+            DecodeOverrideKind::OpLaunchBounded
+        );
+        assert!(op_bounded.to_vae_tiling().is_none());
+        assert_eq!(plan.decode_override, DecodeOverrideKind::NativeCodec);
+        let op_plan = op_bounded
+            .plan_decode(1, 1, 256, 256, Some(&cfg), false)
+            .unwrap();
+        assert!(!op_plan.tiled);
+        assert_eq!(op_plan.decode_override, DecodeOverrideKind::OpLaunchBounded);
     }
 
     #[test]
@@ -2016,9 +2042,18 @@ mod wan_qwen_tests {
             qualify_r2_decode_tiling(&AUDIO_CODEC_TILING_LAW, &[], &[], Some(256), Some(64),)
                 .is_err()
         );
-        assert!(
+        assert!(qualify_r2_decode_tiling(
+            &TilingLaw::kl2d_op_bounded_16x("kl2d_op_bounded_test", 256, 1 << 28),
+            &[],
+            &[],
+            Some(512),
+            Some(64),
+        )
+        .is_err());
+        assert_eq!(
             qualify_r2_decode_tiling(&KL2D_FLUX3_TILING_LAW, &[], &[], Some(512), Some(64),)
-                .is_err()
+                .unwrap(),
+            (512, 64)
         );
         // Selection picks largest quality-qualified candidate edge that fits budget.
         let picked = select_equivalent_r2_tile_edge(

@@ -30,6 +30,7 @@ pub mod loader;
 pub mod memory_strategy;
 pub mod model;
 pub mod pipeline;
+mod residency;
 pub mod scheduler;
 pub mod text_encoder;
 pub mod transformer;
@@ -109,3 +110,6 @@ mod explicit_registry_tests {
         gen_core_testkit::memory_strategy::memory_contract_surface_registry_conformance(&registry);
     }
 }
+
+#[cfg(test)]
+pub(crate) mod model_inference_device;

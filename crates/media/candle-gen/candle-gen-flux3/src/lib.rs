@@ -175,7 +175,7 @@ mod tests {
         }
         assert_eq!(
             registry.memory_contract_surfaces().unwrap().len(),
-            if cfg!(feature = "cuda") { 20 } else { 12 }
+            if cfg!(feature = "cuda") { 40 } else { 24 }
         );
     }
 }

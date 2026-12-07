@@ -1053,7 +1053,11 @@ mod tests {
         // SW-7013 Slice D completes the migration across all 61 MLX memory routes (58 non-resident-only +
         // 3 `resident_only` routes), eliminating all legacy fixtures while preserving all 592
         // surfaces identically.
-        assert_eq!(registry.memory_strategy_registrations().len(), 61);
+        // SW-7441 (OPT-14) adds `mlx-gen-mochi` (+1 registration, +12 surfaces), promotes
+        // `mlx-gen-ltx` `ltx_2_3` to the full 12-surface deferred matrix (+6 surfaces), and
+        // promotes `mlx-gen-svd` from `resident_only: true` to S+D (`resident_only: false`,
+        // +4 surfaces) — 61 -> 62 registrations, 3 -> 2 resident-only routes, 592 -> 614 surfaces.
+        assert_eq!(registry.memory_strategy_registrations().len(), 62);
         let route_derived: Vec<_> = registry
             .memory_strategy_registrations()
             .filter(|registration| {
@@ -1077,7 +1081,9 @@ mod tests {
                     .is_some_and(|spec| spec.resident_only)
             })
             .count();
-        assert_eq!(resident_only_count, 3);
+        // SW-7440 (OPT-13) graduated `scail2_14b` and `krea_realtime_14b` from `resident_only`
+        // (3 -> 1), and SW-7441 (OPT-14) graduated `svd_xt` (1 -> 0).
+        assert_eq!(resident_only_count, 0);
         let surfaces = registry.memory_contract_surfaces().unwrap();
         // 51 providers witness the complete 3-tier x 2-policy x 2-shape MLX surface (MiniMax-H3
         // joined them in the sc-17137 sync, FLUX.2 Dev Control has its exact fixture, LTX-2.5
@@ -1112,17 +1118,23 @@ mod tests {
         // one dense tier. Epic 16774's Iris rung 4 (streamed blocks) adds the deferred load shape
         // to all three routes: `iris_3b` 3 tiers x 2 policies x 2 shapes — 12, depth and restore
         // 1 x 2 x 2 — 4 apiece.
-        // sc-26234's `flux3_klein` and sc-26239's `flux3_klein_base` each witness the dense tier
-        // plus sc-26241's MLX affine q4/q8 tiers, eagerly materialized (no deferred FLUX3 load
-        // shape), under both offload policies — 3 tiers x 2 policies = 6 apiece.
-        // sc-24213's `supra2_img` publishes exactly one surface: the dense tier, resident, eager
-        // (its loader refuses quantization, sequential offload and deferred materialization) — +1.
-        // MOSS Base and SFT each witness bf16 + resident + eager — one surface apiece.
+        // SW-7439 graduates `flux3_klein` and `flux3_klein_base` to R4 deferred block streaming
+        // across bf16/q4/q8 x resident/sequential x eager/deferred — 12 apiece (up from 6 + 6).
+        // SW-7439 graduates `supra2_img`, `moss_image_base`, and `moss_image_sft` from bf16
+        // resident-only eager (+1, +2) to full bf16 x resident/sequential x eager/deferred (+4, +8).
         // SW-7090's `minimax_h3_image` publishes the dense tier, resident, at both materialization
         // shapes — eager, and SW-7094's deferred (rung 4) load — +2.
+        // SW-7440 (OPT-13): `wan2_2_ti2v_5b`, `wan2_2_t2v_14b`, `wan2_2_i2v_14b`, `scail2_14b`,
+        // and `krea_realtime_14b` join the full 12-surface S+D+A+T MLX universe (45 -> 50,
+        // replacing the former 3 + 2 * 3 narrowed Wan entries and adding 2 * 12 for SCAIL-2 and
+        // Krea Realtime).
+        // SW-7441 (OPT-14): `ltx_2_3` adds its deferred half (+6, replacing the former +6 term,
+        // 50 -> 51), `mochi_1` joins the 12-surface group (+12, 51 -> 52), and `svd_xt` leaves
+        // `resident_only` to publish dense bf16 x 2 policies x 2 load shapes (+4) — 686 total
+        // with SW-7439's `flux3_klein`/`flux3_klein_base`/`supra2_img`/`moss_image_{base,sft}` upgrades.
         assert_eq!(
             surfaces.len(),
-            45 * 12 + 6 + 3 + 2 * 3 + 12 + 4 + 4 + 6 + 6 + 2 + 1 + 2
+            52 * 12 + 12 + 4 + 4 + 12 + 12 + 2 + 4 + 8 + 4
         );
         // The MLX catalog's only composed memory routes are Iris depth (a provider-specific API)
         // and Iris restoration (a transform): real routes with no gen-core generator registration.

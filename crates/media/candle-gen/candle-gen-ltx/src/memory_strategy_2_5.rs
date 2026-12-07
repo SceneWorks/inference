@@ -372,7 +372,7 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
             host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
             window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
         },
-        staged_residency: RouteStagedResidencyMode::Unsupported,
+        staged_residency: RouteStagedResidencyMode::FromResidencySurface,
         synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
         codec: RouteCodecMemorySpec::TilingSupported {
             tile_edges: DECODE_TILE_EDGES,
@@ -393,7 +393,7 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
             window_sizes: TRANSFORMER_WINDOW_SIZES,
             components: LTX_2_5_WINDOW_COMPONENTS,
             requires_deferred_materialization: true,
-            requires_sequential_offload: RouteWindowSequentialOffload::PolicyOnly,
+            requires_sequential_offload: RouteWindowSequentialOffload::StagedSequential,
             require_streamable_weight_plan: false,
             overlay_policy: RouteWindowOverlayPolicy::DisallowRuntimeAdapters,
             withheld_reason: None,
@@ -651,12 +651,16 @@ pub(crate) fn prepare_execution(
     {
         return Err(gen_core::Error::Unsupported(reason));
     }
+    let lifetimes = candle_gen::residency::ComponentLifetimes::from_residency_surface(
+        &crate::route_ltx_2_5().structure.residency,
+    );
     let mut plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
         LTX_2_5_DISTILLED_MODEL_ID,
         device,
         contract,
         context,
     )?
+    .with_component_lifetimes(Some(lifetimes))
     .with_default_frames(DEFAULT_FRAMES)
     .with_transformer_blocks(48)?;
     if contract.engages_selection(&context.selection, MemoryStrategy::BoundedAttention) {
@@ -755,9 +759,23 @@ pub(crate) const fn ltx_2_5_distilled_memory_execution() -> gen_core::MemoryExec
 }
 
 /// Validate and resolve request-local transformer loader choices. Both `Generator::validate` and
-/// the split component constructor call this, so a direct trait caller cannot bypass the shared
+/// the component constructors call this, so a direct trait caller cannot bypass the shared
 /// request scope with an unadvertised value.
 pub(crate) fn transformer_execution(
+    request: &GenerationRequest,
+    contract: Option<&MemoryProviderContract>,
+    use_diffusion_decoder: bool,
+) -> gen_core::Result<TransformerExecution> {
+    transformer_execution_for_provider(
+        LTX_2_5_DISTILLED_MODEL_ID,
+        request,
+        contract,
+        use_diffusion_decoder,
+    )
+}
+
+pub(crate) fn transformer_execution_for_provider(
+    provider_id: &str,
     request: &GenerationRequest,
     contract: Option<&MemoryProviderContract>,
     use_diffusion_decoder: bool,
@@ -779,7 +797,7 @@ pub(crate) fn transformer_execution(
         (true, Some(contract)) => contract,
         (true, None) => {
             return Err(gen_core::Error::Unsupported(format!(
-                "{LTX_2_5_DISTILLED_MODEL_ID}: loaded route has no CUDA memory-strategy contract"
+                "{provider_id}: loaded route has no CUDA memory-strategy contract"
             )))
         }
     };
@@ -794,39 +812,39 @@ pub(crate) fn transformer_execution(
     };
     if memory.stage_residency && !implemented(MemoryStrategy::StagedResidency) {
         return Err(gen_core::Error::Unsupported(format!(
-            "{LTX_2_5_DISTILLED_MODEL_ID}: staged residency is not implemented by this loaded route"
+            "{provider_id}: staged residency is not implemented by this loaded route"
         )));
     }
     if memory.tile_vae_decode {
         if use_diffusion_decoder || !implemented(MemoryStrategy::BoundedDecode) {
             return Err(gen_core::Error::Unsupported(format!(
-                "{LTX_2_5_DISTILLED_MODEL_ID}: request-selected bounded decode is available only on the convolutional VAE route"
+                "{provider_id}: request-selected bounded decode is available only on the convolutional VAE route"
             )));
         }
         validate_decode(memory.decode_tile_edge, memory.decode_overlap)?;
     } else if memory.decode_tile_edge.is_some() || memory.decode_overlap.is_some() {
         return Err(gen_core::Error::Unsupported(format!(
-            "{LTX_2_5_DISTILLED_MODEL_ID}: decode parameters were supplied without bounded decode"
+            "{provider_id}: decode parameters were supplied without bounded decode"
         )));
     }
 
     let attention_chunk_size = if memory.chunk_attention {
         let chunk = memory.attention_chunk_size.ok_or_else(|| {
             gen_core::Error::Unsupported(format!(
-                "{LTX_2_5_DISTILLED_MODEL_ID}: bounded attention requires a selected chunk size"
+                "{provider_id}: bounded attention requires a selected chunk size"
             ))
         })?;
         if !implemented(MemoryStrategy::BoundedAttention) || !ATTENTION_CHUNK_SIZES.contains(&chunk)
         {
             return Err(gen_core::Error::Unsupported(format!(
-                "{LTX_2_5_DISTILLED_MODEL_ID}: attention chunk {chunk} is outside the published domain"
+                "{provider_id}: attention chunk {chunk} is outside the published domain"
             )));
         }
         Some(chunk)
     } else {
         if memory.attention_chunk_size.is_some() {
             return Err(gen_core::Error::Unsupported(format!(
-                "{LTX_2_5_DISTILLED_MODEL_ID}: attention chunk supplied without bounded attention"
+                "{provider_id}: attention chunk supplied without bounded attention"
             )));
         }
         None
@@ -835,7 +853,7 @@ pub(crate) fn transformer_execution(
     let transformer_window_size = if memory.stream_transformer_blocks {
         let window = memory.transformer_window_size.ok_or_else(|| {
             gen_core::Error::Unsupported(format!(
-                "{LTX_2_5_DISTILLED_MODEL_ID}: streamed transformer requires a selected window size"
+                "{provider_id}: streamed transformer requires a selected window size"
             ))
         })?;
         let component = memory
@@ -843,14 +861,14 @@ pub(crate) fn transformer_execution(
             .unwrap_or(TransformerComponent::Dit);
         if component != TRANSFORMER_WINDOW_COMPONENT {
             return Err(gen_core::Error::Unsupported(format!(
-                "{LTX_2_5_DISTILLED_MODEL_ID}: transformer window component {component:?} is not the published AV DiT scope"
+                "{provider_id}: transformer window component {component:?} is not the published AV DiT scope"
             )));
         }
         if !implemented(MemoryStrategy::BoundedTransformerResidency)
             || !TRANSFORMER_WINDOW_SIZES.contains(&window)
         {
             return Err(gen_core::Error::Unsupported(format!(
-                "{LTX_2_5_DISTILLED_MODEL_ID}: transformer window {window} is outside the loaded route's published domain"
+                "{provider_id}: transformer window {window} is outside the loaded route's published domain"
             )));
         }
         Some(window)
@@ -858,7 +876,7 @@ pub(crate) fn transformer_execution(
         if memory.transformer_window_size.is_some() || memory.transformer_window_component.is_some()
         {
             return Err(gen_core::Error::Unsupported(format!(
-                "{LTX_2_5_DISTILLED_MODEL_ID}: transformer window parameters were supplied without streamed transformer blocks"
+                "{provider_id}: transformer window parameters were supplied without streamed transformer blocks"
             )));
         }
         None

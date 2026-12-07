@@ -193,11 +193,13 @@ fn build_control_residency_from_admitted_source(
     text_encoder_load_time_quant_bits: Option<i32>,
 ) -> Result<Residency<Flux2TextOwned, Flux2ControlHeavyOwned>> {
     let spec_heavy = spec.clone();
-    Residency::from_policy(
+    Residency::request_scoped_from_policy(
         spec.offload_policy,
-        move || load_control_text(&text_encoder_source, text_encoder_load_time_quant_bits),
+        move |_streamable| {
+            load_control_text(&text_encoder_source, text_encoder_load_time_quant_bits)
+        },
         // The control variant has no PiD overlay, so the heavy loader ignores `use_pid`.
-        move |_use_pid| load_control_heavy(&spec_heavy),
+        move |_use_pid, streamable| load_control_heavy(&spec_heavy, streamable),
     )
 }
 
@@ -225,7 +227,10 @@ fn load_control_text(
 /// branch, from `spec.control`) and the VAE (+ Q4/Q8 + LoRA/LoKr residuals on the base DiT) — everything
 /// but the text encoder. The control branch loads here with the DiT (the heavy phase), not the
 /// text-encoder phase. Byte-identical to the pre-seam composition.
-fn load_control_heavy(spec: &LoadSpec) -> Result<Flux2ControlHeavyOwned> {
+fn load_control_heavy(
+    spec: &LoadSpec,
+    stream_transformer_blocks: bool,
+) -> Result<Flux2ControlHeavyOwned> {
     let root = require_base_dir(
         spec,
         FLUX2_DEV_CONTROL_ID,
@@ -236,8 +241,22 @@ fn load_control_heavy(spec: &LoadSpec) -> Result<Flux2ControlHeavyOwned> {
         FLUX2_DEV_CONTROL_ID,
         "FLUX.2-dev-Fun-Controlnet-Union",
     )?;
-    let mut transformer = loader::load_control_transformer_dev(root, control)?;
+    let stream_blocks =
+        crate::memory_strategy::dev_control_streamable(spec) && stream_transformer_blocks;
+    let mut transformer = loader::load_control_transformer_dev_with(root, control, stream_blocks)?;
     let mut vae = loader::load_vae(root)?;
+    if stream_blocks {
+        // Arm and evict the lazy base block stack BEFORE runtime quantization so
+        // `transformer.quantize` packs only the small resident trunk + control branch and records
+        // `runtime_quant_bits` for streamed base blocks.
+        let quant = crate::loader::read_component_quant(&root.join("transformer"))?;
+        transformer.base_mut().arm_snapshot_block_stream(
+            root.join("transformer"),
+            Flux2Config::dev(),
+            quant,
+        );
+        transformer.base_mut().finalize_block_stream()?;
+    }
     if let Some(q) = spec.quantize {
         let bits = q.bits();
         transformer.quantize(bits)?;
@@ -249,6 +268,28 @@ fn load_control_heavy(spec: &LoadSpec) -> Result<Flux2ControlHeavyOwned> {
         crate::adapters::apply_flux2_adapters(transformer.base_mut(), &spec.adapters)?;
     }
     Ok(Flux2ControlHeavyOwned { transformer, vae })
+}
+
+fn request_dev_control_transformer_window(
+    spec: &LoadSpec,
+    req: &GenerationRequest,
+) -> Result<Option<usize>> {
+    let window = crate::memory_strategy::transformer_window(req)?;
+    if let Some(size) = window {
+        let staged = mlx_gen::request_scope::requested_stage_residency(
+            req.memory,
+            spec.offload_policy == OffloadPolicy::Sequential,
+        );
+        if !crate::memory_strategy::dev_control_streamable(spec)
+            || !staged
+            || size != crate::memory_strategy::TRANSFORMER_WINDOW_SIZE as usize
+        {
+            return Err(Error::Unsupported(
+                "flux2_dev_control: transformer windows require a streamable control load, staged residency, and the supported DiT block window".to_owned(),
+            ));
+        }
+    }
+    Ok(window)
 }
 
 impl Flux2DevControl {
@@ -385,6 +426,9 @@ impl Flux2DevControl {
         self.validate(req)?;
         plan.check_request(&self.descriptor, req)?;
         plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.loaded_spec))?;
+        let transformer_window = request_dev_control_transformer_window(&self.loaded_spec, req)?;
+        mlx_gen::image_execution::policy_debug("flux2.transformer_window", &transformer_window);
+        let decode_tiling = crate::memory_strategy::decode_tiling(req)?;
         let pag = self
             .descriptor
             .capabilities
@@ -446,8 +490,11 @@ impl Flux2DevControl {
         let driver = self.residency.stage_driver(
             execution,
             lifetimes,
-            self.residency.is_sequential(),
-            false,
+            mlx_gen::request_scope::requested_stage_residency(
+                req.memory,
+                self.residency.is_sequential(),
+            ),
+            transformer_window.is_some(),
         )?;
 
         // Staged residency lifecycle (sc-10840): under `Sequential` the seam loads the Mistral-3
@@ -527,6 +574,8 @@ impl Flux2DevControl {
                         let canonical_solver =
                             mlx_gen::gen_core::sampling::canonical_solver_or_euler(sampler_name);
                         let mut eval_idx = 0usize;
+                        let attention_plan = crate::memory_strategy::attention_plan(req);
+                        let block_window = transformer_window.map(|size| (size, &req.cancel));
                         let predict = |latents: &Array, sigma: f32| -> Result<Array> {
                             let ts = sigma * 1000.0;
                             let current_eval = eval_idx;
@@ -536,7 +585,7 @@ impl Flux2DevControl {
                                 current_eval,
                                 total_steps,
                             );
-                            let pos = heavy.transformer.forward_with_mem_pag(
+                            let pos = heavy.transformer.forward_with_mem_pag_options(
                                 latents,
                                 &prompt_embeds,
                                 &latent_ids,
@@ -546,6 +595,8 @@ impl Flux2DevControl {
                                 &control_context,
                                 control_scale,
                                 &mem,
+                                attention_plan,
+                                block_window,
                                 None,
                             )?;
                             let step_pag = pag
@@ -556,7 +607,7 @@ impl Flux2DevControl {
                                 let layers = pag
                                     .as_ref()
                                     .map_or(&[][..], |p| p.step_layers(step_idx, total_steps));
-                                let pert = heavy.transformer.forward_with_mem_pag(
+                                let pert = heavy.transformer.forward_with_mem_pag_options(
                                     latents,
                                     &prompt_embeds,
                                     &latent_ids,
@@ -566,6 +617,8 @@ impl Flux2DevControl {
                                     &control_context,
                                     control_scale,
                                     &mem,
+                                    attention_plan,
+                                    block_window,
                                     Some(layers),
                                 )?;
                                 Ok(add(
@@ -606,13 +659,22 @@ impl Flux2DevControl {
                         )
                     },
                     |_seed, final_latents, on_progress| {
+                        materialize(&final_latents)?;
+                        mlx_gen::memory_probe::clear_cache();
                         on_progress(Progress::Decoding);
                         // The PiD decode overlay (sc-7847) is wired on the FLUX.2 txt2img/edit path;
                         // `flux2_dev_control` is NOT in that story's model list, so it stays on the native
                         // VAE — mirroring the sc-7846 Z-Image Fun-ControlNet scoping decision.
                         let packed =
                             final_latents.reshape(&[1, lat_h as i32, lat_w as i32, in_channels])?;
-                        let decoded = heavy.vae.decode_packed_latents(&packed)?; // NHWC [1,H,W,3]
+                        let decoded = match &decode_tiling {
+                            Some(tiling) => heavy.vae.decode_packed_latents_tiled(
+                                &packed,
+                                tiling,
+                                Some(&req.cancel),
+                            )?,
+                            None => heavy.vae.decode_packed_latents(&packed)?,
+                        }; // NHWC [1,H,W,3]
                         let nchw = decoded.transpose_axes(&[0, 3, 1, 2])?;
                         decoded_to_image(&nchw)
                     },
@@ -693,6 +755,7 @@ pub(crate) fn compile_dev_control(
         FLUX2_DEV_CONTROL_ID,
         "FLUX.2-dev-Fun-Controlnet-Union",
     )?;
+    request_dev_control_transformer_window(spec, req)?;
     compile_control_trajectory(req)
         .map(|plan| plan.bind_load(spec))
         .map(Some)
@@ -752,8 +815,12 @@ impl Generator for Flux2DevControl {
         if let Some(exec) = execution {
             exec.validate_admitted_request(req)?;
         }
-        self.generate_planned_with_observer(req, plan, execution, observer, on_progress)
-            .map_err(Into::into)
+        let (report_res, step_cache) = mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_planned_with_observer(req, plan, execution, observer, on_progress)
+        });
+        let mut report = report_res?;
+        report.step_cache = step_cache;
+        Ok(report)
     }
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
@@ -1079,14 +1146,28 @@ mod tests {
                     .strategies
                     .iter()
                     .all(|capability| match capability.strategy {
-                        MemoryStrategy::Resident => {
+                        MemoryStrategy::Resident
+                        | MemoryStrategy::StagedResidency
+                        | MemoryStrategy::BoundedDecode
+                        | MemoryStrategy::BoundedAttention => {
                             capability.support == gen_core::MemoryStrategySupport::Implemented
                         }
-                        MemoryStrategy::StagedResidency => {
-                            capability.support == gen_core::MemoryStrategySupport::Implemented
+                        MemoryStrategy::BoundedTransformerResidency => {
+                            capability.support == gen_core::MemoryStrategySupport::Missing
                         }
-                        _ => capability.support == gen_core::MemoryStrategySupport::Missing,
                     }));
+                let deferred_spec = spec
+                    .clone()
+                    .with_offload_policy(OffloadPolicy::Sequential)
+                    .with_load_shape(mlx_gen::LoadShape::DeferredMaterialization);
+                let deferred_contract = (registration.contract)(&deferred_spec).unwrap();
+                assert_eq!(
+                    deferred_contract
+                        .capability(MemoryStrategy::BoundedTransformerResidency)
+                        .unwrap()
+                        .support,
+                    gen_core::MemoryStrategySupport::Implemented
+                );
                 let tier = MemoryNumericTier {
                     precision: Precision::Bf16,
                     quant: Some(quant),

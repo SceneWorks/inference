@@ -24,12 +24,18 @@ pub use mlx_layers::exec_policy::{
 
 // AdaLN / gated-residual primitives owned by `mlx_layers::adaln`.
 pub use mlx_layers::adaln::{
-    gated, gated_residual_impl, modulate, modulate_eager, modulate_f32_one_impl,
-    modulate_matching_one_impl, scale_shift,
+    gated, gated_residual_impl, gated_tanh, gated_tanh_eager, gated_tanh_impl, modulate,
+    modulate_eager, modulate_f32_one_impl, modulate_matching_one_impl, rms_norm_modulate,
+    rms_norm_scale_modulate, scale_modulate, scale_modulate_eager, scale_modulate_f32_one_impl,
+    scale_modulate_matching_one_impl, scale_shift, scale_shift_eager, scale_shift_impl,
 };
 
 // Activations & SwiGLU MLP owned by `mlx_layers::mlp`.
-pub use mlx_layers::mlp::{gelu_exact, gelu_quick, gelu_tanh, gelu_tanh_ffn_impl, silu, SwiGluMlp};
+pub use mlx_layers::mlp::{
+    geglu, geglu_eager, geglu_exact, geglu_exact_eager, geglu_exact_impl, geglu_impl, gelu_exact,
+    gelu_quick, gelu_tanh, gelu_tanh_compiled, gelu_tanh_ffn_impl, sigmoid_gate,
+    sigmoid_gate_eager, sigmoid_gate_impl, silu, swiglu, swiglu_eager, swiglu_impl, SwiGluMlp,
+};
 
 // Group normalization owned by `mlx_layers::norm`.
 pub use mlx_layers::norm::group_norm;
@@ -1872,5 +1878,162 @@ mod tests {
             assert_exact_receipt(&report, operation, ToggleDisposition::Applied, None, 1);
         }
         assert_exact_toggle(&report, ToggleDisposition::Applied);
+    }
+
+    #[test]
+    fn extended_retained_epilogues_report_compile_dispositions_and_bypass_in_composable_mode() {
+        use crate::capability::{CapabilityOptOut, PipelineCapability};
+        use crate::diagnostics::CompileDisposition;
+        use mlx_layers::exec_policy::{
+            SITE_GATED_TANH, SITE_GEGLU, SITE_GEGLU_EXACT, SITE_GELU_TANH, SITE_SCALE_MODULATE,
+            SITE_SCALE_SHIFT, SITE_SIGMOID_GATE, SITE_SWIGLU,
+        };
+
+        let _counts = hold_compile_trace_counts();
+        release_retained_compile_glue();
+        let x = patterned(&[1, 4, 16], false);
+        let scale = patterned(&[1, 4, 16], true);
+        let shift = patterned(&[1, 4, 16], false);
+
+        // 1. Production retained arm: 1 RetainedMiss + 1 RetainedHit per handle (scale_modulate
+        //    has two handles: matching-one and f32-one, so 2 misses + 2 hits).
+        {
+            let _glue = CompileGlueGuard::enable();
+            let scope =
+                diagnostics::begin_observed_request("nn-opt16-retained-reach", "test").unwrap();
+            for _ in 0..2 {
+                scale_shift(&x, &scale, &shift).unwrap().eval().unwrap();
+                scale_modulate(&x, &scale, true).unwrap().eval().unwrap();
+                scale_modulate(&x, &scale, false).unwrap().eval().unwrap();
+                gated_tanh(&x, &scale, &shift).unwrap().eval().unwrap();
+                swiglu(&x, &shift).unwrap().eval().unwrap();
+                sigmoid_gate(&x, &scale).unwrap().eval().unwrap();
+                geglu(&x, &shift).unwrap().eval().unwrap();
+                geglu_exact(&x, &shift).unwrap().eval().unwrap();
+                gelu_tanh_compiled(&x).unwrap().eval().unwrap();
+            }
+            let report = scope.finish();
+            for (site, expected) in [
+                (SITE_SCALE_SHIFT, 1u64),
+                (SITE_SCALE_MODULATE, 2u64),
+                (SITE_GATED_TANH, 1u64),
+                (SITE_SWIGLU, 1u64),
+                (SITE_SIGMOID_GATE, 1u64),
+                (SITE_GEGLU, 1u64),
+                (SITE_GEGLU_EXACT, 1u64),
+                (SITE_GELU_TANH, 1u64),
+            ] {
+                for disposition in [
+                    CompileDisposition::RetainedMiss,
+                    CompileDisposition::RetainedHit,
+                ] {
+                    assert!(
+                        report.counters.iter().any(|c| matches!(
+                            c,
+                            DiagnosticCounter::Compile {
+                                site: s,
+                                disposition: d,
+                                count,
+                            } if *s == site && *d == disposition && *count == expected
+                        )),
+                        "expected {expected} {disposition:?} for {site}, got {:?}",
+                        report.counters
+                    );
+                }
+            }
+        }
+
+        // 2. Disabled arm (compile_glue = false): records compiled_glue_disabled fallbacks.
+        {
+            set_compile_glue(false);
+            let scope = diagnostics::begin_observed_request("nn-opt16-disabled", "test").unwrap();
+            let _ = scale_shift(&x, &scale, &shift).unwrap();
+            let _ = scale_modulate(&x, &scale, true).unwrap();
+            let _ = gated_tanh(&x, &scale, &shift).unwrap();
+            let _ = swiglu(&x, &shift).unwrap();
+            let _ = sigmoid_gate(&x, &scale).unwrap();
+            let _ = geglu(&x, &shift).unwrap();
+            let _ = geglu_exact(&x, &shift).unwrap();
+            let _ = gelu_tanh_compiled(&x).unwrap();
+            let report = scope.finish();
+            for site in [
+                SITE_SCALE_SHIFT,
+                SITE_SCALE_MODULATE,
+                SITE_GATED_TANH,
+                SITE_SWIGLU,
+                SITE_SIGMOID_GATE,
+                SITE_GEGLU,
+                SITE_GEGLU_EXACT,
+                SITE_GELU_TANH,
+            ] {
+                assert!(
+                    report.counters.iter().any(|c| matches!(
+                        c,
+                        DiagnosticCounter::Fallback {
+                            site: s,
+                            reason: "compiled_glue_disabled",
+                            count: 1,
+                        } if *s == site
+                    )),
+                    "expected disabled fallback for {site}, got {:?}",
+                    report.counters
+                );
+            }
+            assert!(
+                !report
+                    .counters
+                    .iter()
+                    .any(|c| matches!(c, DiagnosticCounter::Compile { .. })),
+                "expected zero Compile counters when compile_glue is disabled, got {:?}",
+                report.counters
+            );
+        }
+
+        // 3. One-shot arm (RetainedCompilation opted out): records OneShot.
+        {
+            let _opt_out = CapabilityOptOut::install(PipelineCapability::RetainedCompilation);
+            let _glue = CompileGlueGuard::enable();
+            let scope = diagnostics::begin_observed_request("nn-opt16-oneshot", "test").unwrap();
+            swiglu(&x, &shift).unwrap().eval().unwrap();
+            gated_tanh(&x, &scale, &shift).unwrap().eval().unwrap();
+            let report = scope.finish();
+            for site in [SITE_SWIGLU, SITE_GATED_TANH] {
+                assert!(report.counters.iter().any(|c| matches!(
+                    c,
+                    DiagnosticCounter::Compile {
+                        site: s,
+                        disposition: CompileDisposition::OneShot,
+                        count: 1,
+                    } if *s == site
+                )));
+            }
+        }
+
+        // 4. OpMode::Composable bypasses compilation with zero compile events.
+        {
+            let _glue = CompileGlueGuard::enable();
+            let scope = diagnostics::begin_observed_request("nn-opt16-composable", "test").unwrap();
+            crate::op_mode::with_op_mode(crate::OpMode::Composable, || {
+                let _ = scale_shift(&x, &scale, &shift).unwrap();
+                let _ = scale_modulate(&x, &scale, true).unwrap();
+                let _ = gated_tanh(&x, &scale, &shift).unwrap();
+                let _ = swiglu(&x, &shift).unwrap();
+                let _ = sigmoid_gate(&x, &scale).unwrap();
+                let _ = geglu(&x, &shift).unwrap();
+                let _ = geglu_exact(&x, &shift).unwrap();
+                let _ = gelu_tanh_compiled(&x).unwrap();
+            });
+            let report = scope.finish();
+            assert!(
+                !report
+                    .counters
+                    .iter()
+                    .any(|c| matches!(c, DiagnosticCounter::Compile { .. })),
+                "OpMode::Composable must emit zero compile events, got {:?}",
+                report.counters
+            );
+        }
+
+        release_retained_compile_glue();
     }
 }

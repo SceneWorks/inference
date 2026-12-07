@@ -10,15 +10,23 @@
 //! Each `Linear` is dense (the loaded bf16/f32 weight) or GGUF-quantized (`Q4_0`/`Q8_0`); the
 //! `quantize` cascade ([`crate::quant`], sc-5927) folds every DiT Linear in place after load.
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use candle_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockStackConfig, BlockStackDiagnostics, BlockStackLayout,
+    CandleBlockStack, NoopBlockHooks,
+};
 use candle_gen::candle_core::{DType, Device, Result, Tensor};
-use candle_gen::gen_core::Quant;
+use candle_gen::gen_core::{CancelFlag, Quant};
 use candle_gen::quant::ComponentFold;
 use candle_gen::quant::{DenseLinear, QLinear};
 use candle_gen::rope::{RopeLayout, RopeSpec};
+use candle_gen::CandleError;
 
 use crate::config::DitConfig;
-use crate::nn;
-use crate::weights::ModelWeights;
+use crate::weights::{ModelWeights, SourceWeights, Weights};
+use crate::{convert, nn};
 
 type CResult<T> = candle_gen::Result<T>;
 
@@ -650,14 +658,10 @@ struct MMAttention {
     out_txt: Linear,
     nq_txt: Tensor,
     nk_txt: Tensor,
-    freqs: Tensor,
     heads: usize,
     head_dim: usize,
     scale: f64,
     eps: f64,
-    window: (usize, usize, usize),
-    rope_on_text: bool,
-    rope_pixel: bool,
 }
 impl MMAttention {
     fn load(w: &impl ModelWeights, prefix: &str, cfg: &DitConfig) -> CResult<Self> {
@@ -670,14 +674,10 @@ impl MMAttention {
             out_txt: Linear::load(w, &format!("{prefix}.proj_out_txt"), true)?,
             nq_txt: w.tensor(&format!("{prefix}.norm_q_txt.weight"))?.clone(),
             nk_txt: w.tensor(&format!("{prefix}.norm_k_txt.weight"))?.clone(),
-            freqs: w.tensor(&format!("{prefix}.rope.freqs"))?.clone(),
             heads: cfg.heads,
             head_dim: cfg.head_dim,
             scale: (cfg.head_dim as f64).powf(-0.5),
             eps: cfg.norm_eps,
-            window: cfg.window,
-            rope_on_text: cfg.rope_on_text,
-            rope_pixel: cfg.rope_pixel,
         })
     }
 
@@ -967,11 +967,112 @@ impl Block {
 // transformer
 // ---------------------------------------------------------------------------
 
+/// Prefixes loaded once into the DiT trunk when transformer blocks are streamed via
+/// [`CandleBlockStack`]. Keeps only patch in/out, text/time embeddings, output AdaLN, and the
+/// shared RoPE base-frequency vector resident (~1% of the 3B/7B checkpoint).
+const STREAMED_TRUNK_PREFIXES: &[&str] = &[
+    "vid_in.",
+    "txt_in.",
+    "emb_in.",
+    "vid_out_norm.",
+    "vid_out_ada.",
+    "out_shift",
+    "out_scale",
+    "vid_out.",
+    "blocks.0.attn.rope.",
+];
+
+/// Declarative [`BlockStackLayout`] for SeedVR2's Candle DiT stack (`SW-7450` / `OPT-23`).
+pub(crate) fn dit_block_stack_layout(num_layers: usize) -> BlockStackLayout {
+    BlockStackLayout::single_group(
+        "seedvr2_dit",
+        BlockGroupLayout::new(
+            "blocks",
+            "blocks.",
+            BlockGroupKind::DoubleStream,
+            num_layers,
+        )
+        .with_streamable(true)
+        .with_default_window_size(Some(1)),
+    )
+}
+
+/// Shared single-owner [`CandleBlockStack`] driver for SeedVR2's DiT blocks.
+pub(crate) fn dit_block_stack(num_layers: usize) -> CResult<CandleBlockStack> {
+    CandleBlockStack::new(dit_block_stack_layout(num_layers))
+}
+
+#[derive(Clone)]
+enum StreamedBlockSource {
+    File {
+        path: PathBuf,
+        cfg: DitConfig,
+        dtype: DType,
+        device: Device,
+        quant: Option<Quant>,
+    },
+    InMemory {
+        weights: Arc<Weights>,
+        cfg: DitConfig,
+        quant: Option<Quant>,
+    },
+}
+
+impl StreamedBlockSource {
+    fn set_quant(&mut self, quant: Quant) {
+        match self {
+            Self::File { quant: q, .. } | Self::InMemory { quant: q, .. } => *q = Some(quant),
+        }
+    }
+
+    fn load_block(&self, index: usize) -> CResult<Block> {
+        let mut block = match self {
+            Self::File {
+                path,
+                cfg,
+                dtype,
+                device,
+                ..
+            } => {
+                let prefix = format!("blocks.{index}.");
+                let w = SourceWeights::open_filtered(
+                    path,
+                    device,
+                    *dtype,
+                    &[prefix.as_str()],
+                    convert::dit_targets,
+                )?;
+                Block::load(&w, index, cfg)?
+            }
+            Self::InMemory { weights, cfg, .. } => Block::load(weights.as_ref(), index, cfg)?,
+        };
+        let quant = match self {
+            Self::File { quant, .. } | Self::InMemory { quant, .. } => *quant,
+        };
+        if let Some(q) = quant {
+            block.quantize(q)?;
+        }
+        Ok(block)
+    }
+}
+
+enum BlockStorage {
+    Resident(Vec<Block>),
+    Streamed(Box<StreamedBlockSource>),
+}
+
 pub struct Seedvr2Transformer {
     vid_in: PatchIn,
     txt_in: Linear,
     emb_in: TimeEmbedding,
-    blocks: Vec<Block>,
+    blocks: BlockStorage,
+    block_stack: CandleBlockStack,
+    block_window: usize,
+    rope_freqs: Tensor,
+    window: (usize, usize, usize),
+    rope_pixel: bool,
+    rope_on_text: bool,
+    num_layers: usize,
     vid_out_norm: Option<Tensor>,
     out_shift: Option<Tensor>,
     out_scale: Option<Tensor>,
@@ -982,15 +1083,24 @@ pub struct Seedvr2Transformer {
 }
 
 impl Seedvr2Transformer {
-    pub fn from_weights(w: &impl ModelWeights, cfg: &DitConfig) -> CResult<Self> {
-        let blocks = (0..cfg.num_layers)
-            .map(|i| Block::load(w, i, cfg))
-            .collect::<CResult<Vec<_>>>()?;
+    fn build_trunk(
+        w: &impl ModelWeights,
+        cfg: &DitConfig,
+        blocks: BlockStorage,
+        block_window: usize,
+    ) -> CResult<Self> {
+        if cfg.num_layers == 0 {
+            return Err(CandleError::Msg(
+                "seedvr2 dit: num_layers must be >= 1".into(),
+            ));
+        }
+        let block_stack = dit_block_stack(cfg.num_layers)?;
+        let rope_freqs = w.tensor("blocks.0.attn.rope.freqs")?;
         let (vid_out_norm, out_shift, out_scale) = if cfg.use_output_ada {
             (
-                Some(w.tensor("vid_out_norm.weight")?.clone()),
-                Some(w.tensor("out_shift")?.clone()),
-                Some(w.tensor("out_scale")?.clone()),
+                Some(w.tensor("vid_out_norm.weight")?),
+                Some(w.tensor("out_shift")?),
+                Some(w.tensor("out_scale")?),
             )
         } else {
             (None, None, None)
@@ -1000,6 +1110,13 @@ impl Seedvr2Transformer {
             txt_in: Linear::load(w, "txt_in", true)?,
             emb_in: TimeEmbedding::load(w, "emb_in")?,
             blocks,
+            block_stack,
+            block_window: block_window.max(1),
+            rope_freqs,
+            window: cfg.window,
+            rope_pixel: cfg.rope_pixel,
+            rope_on_text: cfg.rope_on_text,
+            num_layers: cfg.num_layers,
             vid_out_norm,
             out_shift,
             out_scale,
@@ -1010,52 +1127,186 @@ impl Seedvr2Transformer {
         })
     }
 
-    /// vid `(1,33,T,H,W)`, txt `(1,Lt,5120)`, scalar `timestep` → `(1,16,T,H,W)`.
-    pub fn forward(&self, vid: &Tensor, txt: &Tensor, timestep: f64) -> Result<Tensor> {
+    pub fn from_weights(w: &impl ModelWeights, cfg: &DitConfig) -> CResult<Self> {
+        let blocks = (0..cfg.num_layers)
+            .map(|i| Block::load(w, i, cfg))
+            .collect::<CResult<Vec<_>>>()?;
+        Self::build_trunk(w, cfg, BlockStorage::Resident(blocks), cfg.num_layers)
+    }
+
+    /// Build a 1-block-streamed (or `window_size`-block-streamed) SeedVR2 DiT from a raw
+    /// safetensors checkpoint: only the small trunk tensors are materialized at load, and each
+    /// transformer block streams through the shared [`CandleBlockStack`] during the 1-step forward.
+    pub fn load_streamed_from_file(
+        path: impl AsRef<Path>,
+        cfg: &DitConfig,
+        dtype: DType,
+        device: &Device,
+        quant: Option<Quant>,
+        window_size: usize,
+    ) -> CResult<Self> {
+        let path = path.as_ref().to_path_buf();
+        let trunk_w = SourceWeights::open_filtered(
+            &path,
+            device,
+            dtype,
+            STREAMED_TRUNK_PREFIXES,
+            convert::dit_targets,
+        )?;
+        let mut model = Self::build_trunk(
+            &trunk_w,
+            cfg,
+            BlockStorage::Streamed(Box::new(StreamedBlockSource::File {
+                path,
+                cfg: *cfg,
+                dtype,
+                device: device.clone(),
+                quant: None,
+            })),
+            window_size,
+        )?;
+        if let Some(q) = quant {
+            model.quantize(q)?;
+        }
+        Ok(model)
+    }
+
+    /// Build a block-streamed SeedVR2 DiT over an in-memory [`Weights`] table (used by synthetic
+    /// parity tests to verify `CandleBlockStack` streaming matches resident execution).
+    pub fn from_weights_streamed(
+        weights: Arc<Weights>,
+        cfg: &DitConfig,
+        quant: Option<Quant>,
+        window_size: usize,
+    ) -> CResult<Self> {
+        let mut model = Self::build_trunk(
+            weights.clone().as_ref(),
+            cfg,
+            BlockStorage::Streamed(Box::new(StreamedBlockSource::InMemory {
+                weights,
+                cfg: *cfg,
+                quant: None,
+            })),
+            window_size,
+        )?;
+        if let Some(q) = quant {
+            model.quantize(q)?;
+        }
+        Ok(model)
+    }
+
+    /// Whether this DiT streams transformer blocks through [`CandleBlockStack`] instead of holding
+    /// all layers resident.
+    pub fn is_streamed(&self) -> bool {
+        matches!(self.blocks, BlockStorage::Streamed(_))
+    }
+
+    /// Configured block-residency window size (1 for 1-block streaming, `num_layers` for resident).
+    pub fn block_window(&self) -> usize {
+        self.block_window
+    }
+
+    /// Total number of transformer blocks in this DiT.
+    pub fn num_layers(&self) -> usize {
+        self.num_layers
+    }
+
+    /// vid `(1,33,T,H,W)`, txt `(1,Lt,5120)`, scalar `timestep` → `(1,16,T,H,W)` plus
+    /// [`BlockStackDiagnostics`] from the single-owner [`CandleBlockStack`] seam.
+    pub fn forward_with_cancel(
+        &self,
+        vid: &Tensor,
+        txt: &Tensor,
+        timestep: f64,
+        cancel: &CancelFlag,
+    ) -> CResult<(Tensor, BlockStackDiagnostics)> {
         let dev = vid.device().clone();
         let txt = self.txt_in.forward(txt)?;
-        let (mut vid, vid_shape) = self.vid_in.forward(vid)?;
+        let (vid, vid_shape) = self.vid_in.forward(vid)?;
         let emb = self
             .emb_in
             .forward(timestep, &dev)?
             .reshape(((), self.vid_dim, 2, 3))?;
-        let mut txt = txt;
 
         let lt = txt.dim(1)?;
-        let a0 = &self.blocks[0].attn;
         let cache_even = build_window_cache(
-            &a0.freqs,
+            &self.rope_freqs,
             vid_shape,
-            a0.window,
+            self.window,
             false,
-            a0.rope_pixel,
-            a0.rope_on_text,
+            self.rope_pixel,
+            self.rope_on_text,
             lt,
             &dev,
         )?;
         let cache_odd = build_window_cache(
-            &a0.freqs,
+            &self.rope_freqs,
             vid_shape,
-            a0.window,
+            self.window,
             true,
-            a0.rope_pixel,
-            a0.rope_on_text,
+            self.rope_pixel,
+            self.rope_on_text,
             lt,
             &dev,
         )?;
-        for (i, block) in self.blocks.iter().enumerate() {
-            let cache = if i % 2 == 1 { &cache_odd } else { &cache_even };
-            let (v, t) = block.forward(&vid, &txt, &emb, cache)?;
-            vid = v;
-            txt = t;
-        }
+        let ((mut vid, _txt), diag) = match &self.blocks {
+            BlockStorage::Resident(blocks) => self.block_stack.run_resident(
+                0,
+                blocks,
+                &BlockStackConfig::resident_default(),
+                cancel,
+                (vid, txt),
+                &mut NoopBlockHooks,
+                |block, (v, t), _kv, ctx| {
+                    let cache = if ctx.local_index % 2 == 1 {
+                        &cache_odd
+                    } else {
+                        &cache_even
+                    };
+                    Ok(block.forward(&v, &t, &emb, cache)?)
+                },
+            )?,
+            BlockStorage::Streamed(source) => {
+                let cfg = BlockStackConfig::windowed(self.block_window);
+                candle_gen::block_stack::run_streamed(
+                    &self.block_stack,
+                    &dev,
+                    0,
+                    &cfg,
+                    cancel,
+                    (vid, txt),
+                    &mut NoopBlockHooks,
+                    || Ok(source.clone()),
+                    |src, idx| src.load_block(idx),
+                    |block, (v, t), _kv, ctx| {
+                        let cache = if ctx.local_index % 2 == 1 {
+                            &cache_odd
+                        } else {
+                            &cache_even
+                        };
+                        Ok(block.forward(&v, &t, &emb, cache)?)
+                    },
+                )?
+            }
+        };
         if self.use_output_ada {
             vid = nn::rms_norm(&vid, self.vid_out_norm.as_ref().unwrap(), self.eps)?;
             let scale = emb_param(&emb, 0, 1)?.broadcast_add(self.out_scale.as_ref().unwrap())?;
             let shift = emb_param(&emb, 0, 0)?.broadcast_add(self.out_shift.as_ref().unwrap())?;
             vid = vid.broadcast_mul(&scale)?.broadcast_add(&shift)?;
         }
-        self.vid_out.forward(&vid, vid_shape)
+        Ok((self.vid_out.forward(&vid, vid_shape)?, diag))
+    }
+
+    /// vid `(1,33,T,H,W)`, txt `(1,Lt,5120)`, scalar `timestep` → `(1,16,T,H,W)`.
+    pub fn forward(&self, vid: &Tensor, txt: &Tensor, timestep: f64) -> Result<Tensor> {
+        let cancel = CancelFlag::default();
+        self.forward_with_cancel(vid, txt, timestep, &cancel)
+            .map(|(out, _)| out)
+            .map_err(|err| match err {
+                CandleError::Candle(inner) => inner,
+                other => candle_gen::candle_core::Error::Msg(other.to_string()),
+            })
     }
 
     /// Quantize every DiT Linear to `quant` (`Q4_0`/`Q8_0`), Linear-only — sc-5927. The VAE stays
@@ -1065,8 +1316,13 @@ impl Seedvr2Transformer {
         self.vid_in.quantize(quant)?;
         self.txt_in.quantize(quant)?;
         self.emb_in.quantize(quant)?;
-        for block in &mut self.blocks {
-            block.quantize(quant)?;
+        match &mut self.blocks {
+            BlockStorage::Resident(blocks) => {
+                for block in blocks {
+                    block.quantize(quant)?;
+                }
+            }
+            BlockStorage::Streamed(source) => source.set_quant(quant),
         }
         self.vid_out.quantize(quant)
     }

@@ -65,8 +65,9 @@ pub struct Flux3Trainer {
 pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
     gen_core_train::refuse_trainer_load_overlays(BASE_MODEL_ID, spec).map_err(Error::from)?;
     crate::memory_strategy::refuse_deferred_load_shape(BASE_MODEL_ID, spec).map_err(Error::from)?;
+    gen_core_train::validate_qlora_load_quant(BASE_MODEL_ID, spec).map_err(Error::from)?;
     if !matches!(spec.weights, WeightsSource::Dir(_))
-        || spec.quantize.is_some()
+        || (!spec.allow_quantized_base && spec.quantize.is_some())
         || !spec.adapters.is_empty()
         || spec.pid.is_some()
         || spec.text_encoder.is_some()
@@ -95,6 +96,11 @@ impl Trainer for Flux3Trainer {
         gen_core_train::validate_control_request(self.descriptor(), req)?;
         gen_core_train::validate_training_techniques(self.descriptor(), req)?;
         gen_core_train::validate_edit_request(self.descriptor(), req)?;
+        let _ = gen_core_train::validate_qlora_request(
+            BASE_MODEL_ID,
+            self.spec.quantize.is_some(),
+            &req.config,
+        )?;
         let opts = TrainingOptions::parse(req)?;
         controller::ensure_new_output(req)?;
         if opts.precision == TrainingPrecision::Bf16
@@ -174,19 +180,48 @@ fn load_training_dit(
 /// it IS the base route and the pinned release config, and its full dense physical inventory
 /// preflighted from the headers — all before any resource, text-encoder, autoencoder, LoRA-target,
 /// dataset or device work.
-fn resolve_training_base(root: &Path) -> Result<Flux3Config> {
+fn resolve_training_base(
+    root: &Path,
+    allow_quantized_base: bool,
+    quantize: Option<gen_core::Quant>,
+    req: &TrainingRequest,
+) -> Result<(Flux3Config, gen_core_flux3::artifacts::NativeDitStorage)> {
+    use gen_core_flux3::artifacts::NativeDitStorage;
+    use gen_core_flux3::quantization::DitFormat;
     let cfg = gen_core_flux3::resolve_checkpoint(root).map_err(Error::from)?;
     cfg.validate_route(BASE_MODEL_ID).map_err(Error::from)?;
     identity::validate_release_config(&cfg).map_err(Error::from)?;
+    let storage = NativeDitStorage::from_package(root).map_err(Error::from)?;
+    let base_is_packed = storage != NativeDitStorage::Publisher(DitFormat::Dense);
+    let qlora = gen_core_train::validate_qlora_request(
+        BASE_MODEL_ID,
+        base_is_packed || quantize.is_some(),
+        &req.config,
+    )
+    .map_err(Error::from)?;
+    if base_is_packed {
+        if !allow_quantized_base || !qlora {
+            return Err(invalid(
+                "packed DiT requires explicit LoadSpec::allow_quantized_base = true and qlora_quantized_base = true (QLoRA opt-in)",
+            ));
+        }
+        if !matches!(
+            storage,
+            NativeDitStorage::GgmlQ4_1 | NativeDitStorage::GgmlQ8_0
+        ) {
+            return Err(invalid(
+                "flux3 Candle QLoRA supports packed GGML Q4_1/Q8_0 bases only; select the GGML tier or dense base",
+            ));
+        }
+    } else if let Some(q) = quantize {
+        return Err(Error::from(gen_core::Error::Unsupported(format!(
+            "{BASE_MODEL_ID} trainer: on-load {q:?} quantization of a dense snapshot is unsupported; \
+             select a prepacked GGML Q4_1/Q8_0 tier for QLoRA"
+        ))));
+    }
     let headers = gen_core_flux3::checkpoint_tensor_headers(root).map_err(Error::from)?;
-    crate::dit::validate_checkpoint_headers(
-        &cfg.dit,
-        gen_core_flux3::artifacts::NativeDitStorage::Publisher(
-            gen_core_flux3::quantization::DitFormat::Dense,
-        ),
-        &headers,
-    )?;
-    Ok(cfg)
+    crate::dit::validate_checkpoint_headers(&cfg.dit, storage, &headers)?;
+    Ok((cfg, storage))
 }
 
 fn execute(
@@ -206,7 +241,8 @@ fn execute(
         WeightsSource::Dir(root) => root,
         _ => return Err(invalid("base directory required")),
     };
-    let cfg = resolve_training_base(root)?;
+    let (cfg, dit_storage) =
+        resolve_training_base(root, spec.allow_quantized_base, spec.quantize, req)?;
     let resources =
         GenerationResources::from_spec(spec, &cfg, BASE_MODEL_ID).map_err(Error::from)?;
     let artifacts =
@@ -451,13 +487,27 @@ fn execute(
                 "dataset/base/component bytes changed during frozen caching; refusing training",
             ));
         }
-        let dit = load_training_dit(
-            &resources.package_dir.join(DIT_WEIGHTS_FILE),
-            &cfg.dit,
-            dtype,
-            &device,
-            &req.cancel,
-        )?;
+        let base_is_packed = dit_storage
+            != gen_core_flux3::artifacts::NativeDitStorage::Publisher(
+                gen_core_flux3::quantization::DitFormat::Dense,
+            );
+        let dit = if base_is_packed {
+            Flux3Dit::load_with_storage(
+                &resources.package_dir.join(DIT_WEIGHTS_FILE),
+                &cfg.dit,
+                dtype,
+                &device,
+                dit_storage,
+            )?
+        } else {
+            load_training_dit(
+                &resources.package_dir.join(DIT_WEIGHTS_FILE),
+                &cfg.dit,
+                dtype,
+                &device,
+                &req.cancel,
+            )?
+        };
         let mut initial = BTreeMap::new();
         for (index, target) in targets.iter().enumerate() {
             check(&req.cancel)?;
@@ -478,18 +528,32 @@ fn execute(
                 .to_device(&device)?,
             );
         }
-        let graph = TrainingGraph::new(
+        let mut graph = TrainingGraph::new_with_qlora(
             dit,
             req.config.rank as usize,
             req.config.alpha as f64,
             &req.config.lora_target_modules,
             initial,
+            base_is_packed,
         )?;
-        let optimizer = TrainOptimizer::from_config(
+        let budget = candle_gen::train::flow_match::device_training_budget_bytes(&device, "flux3");
+        let residency_plan = graph.plan_block_residency(&req.config, Some(budget))?;
+        if opts.gradient_checkpointing && residency_plan.is_streamed() {
+            let offloaded = graph.offload_blocks_for_training()?;
+            eprintln!(
+                "flux3 training: 1-block-window streaming enabled ({offloaded} blocks on host; peak weights {} MiB vs resident {} MiB)",
+                residency_plan.peak_device_weight_bytes / (1024 * 1024),
+                residency_plan.resident_estimated_device_bytes / (1024 * 1024),
+            );
+        }
+        let optimizer_precision = gen_core_train::optimizer_precision_from_config(&req.config)
+            .map_err(|e| Error::Unsupported(e.to_string()))?;
+        let optimizer = TrainOptimizer::from_config_with_precision(
             "adamw",
             graph.vars(),
             req.config.learning_rate,
             req.config.weight_decay,
+            optimizer_precision,
         )?;
         let mut session = CandleSession::new(
             graph,
@@ -514,4 +578,74 @@ fn execute(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use candle_gen::gen_core::train::{TrainingConfig, TrainingItem};
+
+    #[test]
+    fn validate_accepts_both_resident_and_checkpointed_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf()));
+        spec.precision = Precision::Fp32;
+        let trainer = load_trainer(&spec).unwrap();
+        for gradient_checkpointing in [false, true] {
+            let req = TrainingRequest {
+                items: vec![TrainingItem::captioned(
+                    dir.path().join("0.png"),
+                    "synthetic".into(),
+                )],
+                config: TrainingConfig {
+                    optimizer: "adamw".into(),
+                    train_dtype: "f32".into(),
+                    timestep_type: "uniform".into(),
+                    resolution: 64,
+                    rank: 2,
+                    alpha: 2.0,
+                    steps: 1,
+                    batch_size: 1,
+                    gradient_accumulation: 1,
+                    gradient_checkpointing,
+                    ..TrainingConfig::default()
+                },
+                output_dir: dir.path().join(format!("out-{gradient_checkpointing}")),
+                file_name: "adapter.safetensors".into(),
+                trigger_words: vec![],
+                cancel: CancelFlag::new(),
+            };
+            trainer
+                .validate(&req)
+                .unwrap_or_else(|e| panic!("gradient_checkpointing={gradient_checkpointing}: {e}"));
+        }
+    }
+
+    #[test]
+    fn opt9_flux3_load_trainer_refuses_quant_by_default_and_admits_qlora_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        for q in [
+            candle_gen::gen_core::Quant::Q4,
+            candle_gen::gen_core::Quant::Q8,
+        ] {
+            let default_spec =
+                LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf())).with_quant(q);
+            assert!(
+                load_trainer(&default_spec).is_err(),
+                "default LoadSpec must refuse {q:?}"
+            );
+            let opt_in_spec = default_spec.with_allow_quantized_base(true);
+            assert!(
+                load_trainer(&opt_in_spec).is_ok(),
+                "allow_quantized_base=true must admit {q:?}"
+            );
+        }
+        let fp8_spec = LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf()))
+            .with_quant(candle_gen::gen_core::Quant::Fp8Rowwise)
+            .with_allow_quantized_base(true);
+        assert!(
+            load_trainer(&fp8_spec).is_err(),
+            "non-Q4/Q8 quant format must remain refused"
+        );
+    }
 }

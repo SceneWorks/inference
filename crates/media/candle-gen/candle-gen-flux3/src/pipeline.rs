@@ -347,8 +347,19 @@ pub fn generate_one(
 /// `to_pil(autoencoder.decode(tokens, ids))`: decode the packed tokens and convert the `[−1, 1]`
 /// float image to RGB8 (`clamp(−1, 1)`, `(x + 1) · 127.5`, truncated to u8).
 pub fn decode_tokens(ae: &Flux3AutoEncoder, tokens: &Tensor, h: usize, w: usize) -> Result<Image> {
+    decode_tokens_with_tiling(ae, tokens, h, w, None, None)
+}
+
+pub fn decode_tokens_with_tiling(
+    ae: &Flux3AutoEncoder,
+    tokens: &Tensor,
+    h: usize,
+    w: usize,
+    tiling: Option<&candle_gen::gen_core::tiling::TilingConfig>,
+    cancel: Option<&CancelFlag>,
+) -> Result<Image> {
     candle_gen::execution::component_runtime("autoencoder", tokens.device(), DType::F32);
-    let image = ae.decode(tokens, h, w)?;
+    let image = ae.decode_with_tiling(tokens, h, w, tiling, cancel)?;
     float_image_to_rgb8(&image)
 }
 

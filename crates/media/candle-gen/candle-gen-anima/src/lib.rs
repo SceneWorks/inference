@@ -283,6 +283,7 @@ pub struct Anima {
     /// The request-scoped owner keeps the warm resident pipeline correct after a staged request:
     /// staging evicts it, and a subsequent resident request rebuilds the exact same variant.
     residency: candle_gen::Residency<AnimaTextPhase, AnimaHeavyPhase>,
+    armed_stream_window: Arc<std::sync::atomic::AtomicUsize>,
     memory_contract: Option<gen_core::MemoryProviderContract>,
     loaded_spec: LoadSpec,
 }
@@ -360,6 +361,8 @@ fn load_variant(spec: &LoadSpec, variant: Variant) -> gen_core::Result<Box<dyn G
     let heavy_root = root.clone();
     let heavy_device = device.clone();
     let staged_adapters = spec.adapters.clone();
+    let armed_stream_window = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let heavy_stream_window = armed_stream_window.clone();
     let residency = candle_gen::Residency::request_scoped_with_resident_cancelable(
         move |_| {
             let pipeline = AnimaPipeline::from_source(
@@ -387,9 +390,18 @@ fn load_variant(spec: &LoadSpec, variant: Variant) -> gen_core::Result<Box<dyn G
         },
         move |_, _, cancel| {
             candle_gen::check_cancel(cancel)?;
-            loader::AnimaRenderComponents::load(&heavy_root, variant, &heavy_device)
-                .map(Box::new)
-                .map(AnimaHeavyPhase::Staged)
+            let window = heavy_stream_window.load(std::sync::atomic::Ordering::Acquire);
+            let loaded = if window > 0 {
+                loader::AnimaRenderComponents::load_streamed(
+                    &heavy_root,
+                    variant,
+                    &heavy_device,
+                    window,
+                )?
+            } else {
+                loader::AnimaRenderComponents::load(&heavy_root, variant, &heavy_device)?
+            };
+            Ok(AnimaHeavyPhase::Staged(Box::new(loaded)))
         },
     );
     #[cfg(any(feature = "cuda", test))]
@@ -403,6 +415,7 @@ fn load_variant(spec: &LoadSpec, variant: Variant) -> gen_core::Result<Box<dyn G
         adapters: spec.adapters.clone(),
         memory_tier,
         residency,
+        armed_stream_window,
         memory_contract,
         loaded_spec: spec.clone(),
     }))
@@ -548,8 +561,9 @@ impl Anima {
 
         let effective_memory = execution
             .and_then(|exec| exec.effective_memory_for(req))
-            .or(req.memory);
-        let stage_residency = effective_memory.is_some_and(|memory| memory.stage_residency);
+            .or(req.memory)
+            .unwrap_or_default();
+        let stage_residency = effective_memory.stage_residency;
         candle_gen::execution::policy(
             "anima/lib/stage_residency",
             format!("{stage_residency:?}").into(),
@@ -560,8 +574,16 @@ impl Anima {
                 self.descriptor.id
             )));
         }
+        let resolved_memory = memory_strategy::resolve_request_memory_options(
+            self.descriptor.id,
+            &effective_memory,
+            !self.adapters.is_empty(),
+        )?;
         let mut default_observer = match (observer.is_none(), execution) {
-            (true, Some(exec)) => Some(exec.observer()),
+            (true, Some(exec)) => Some(
+                exec.observer()
+                    .with_decode_validator(memory_strategy::decode_validator(self.descriptor.id)),
+            ),
             _ => None,
         };
         let active_observer: Option<&mut dyn gen_core::PhaseObserver> = match observer {
@@ -571,6 +593,17 @@ impl Anima {
                 .map(|obs| obs as &mut dyn gen_core::PhaseObserver),
         };
         let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
+        struct StreamWindowGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for StreamWindowGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(0, std::sync::atomic::Ordering::Release);
+            }
+        }
+        self.armed_stream_window.store(
+            resolved_memory.stream_window_size.unwrap_or(0),
+            std::sync::atomic::Ordering::Release,
+        );
+        let _stream_guard = StreamWindowGuard(&self.armed_stream_window);
         let driver = self.residency.stage_driver(
             execution,
             memory_strategy::anima_component_lifetimes(),
@@ -619,6 +652,8 @@ impl Anima {
                         &run,
                         &cond,
                         uncond.as_ref(),
+                        resolved_memory.decode_tiling.as_ref(),
+                        resolved_memory.attn_scores_budget,
                         &req.preview,
                         &req.cancel,
                         progress,
@@ -629,6 +664,8 @@ impl Anima {
                         &run,
                         &cond,
                         uncond.as_ref(),
+                        resolved_memory.decode_tiling.as_ref(),
+                        resolved_memory.attn_scores_budget,
                         &req.preview,
                         &req.cancel,
                         progress,

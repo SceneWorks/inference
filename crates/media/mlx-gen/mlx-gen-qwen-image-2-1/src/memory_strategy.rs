@@ -8,8 +8,8 @@
 //! |---|---|---|
 //! | 1 | [`MemoryStrategy::StagedResidency`] | **implemented** — `Residency::from_policy` loads the Qwen3 tower, encodes, drops it, then loads the DiT + VAE |
 //! | 2 | [`MemoryStrategy::BoundedDecode`] | **implemented** — [`crate::pipeline::decode_tiling`] → `QwenImage21Vae::decode_rgba_tiled` |
-//! | 3 | [`MemoryStrategy::BoundedAttention`] | not applicable — the DiT's block-causal joint SDPA is a per-segment kernel with no chunked variant on this route |
-//! | 4 | [`MemoryStrategy::BoundedTransformerResidency`] | not applicable — this crate has no block-streaming loader |
+//! | 3 | [`MemoryStrategy::BoundedAttention`] | **implemented** — block-causal chunked attention via [`mlx_gen::attention::AttentionOp`] (`AttnPolicy::dense().with_plan(...)`), bounding score scratch across causal text segments, bidirectional image segments, target rows, and cached decode |
+//! | 4 | [`MemoryStrategy::BoundedTransformerResidency`] | **implemented** — windowed DiT block streaming via [`mlx_gen::block_stack::MlxBlockStack`] (`LoadShape::DeferredMaterialization`) |
 //!
 //! One lever is selectable **beside** the ladder, as a typed execution domain
 //! (`gen_core::execution_domains`), not as a rung:
@@ -1762,7 +1762,87 @@ fn resolved_tier(spec: &LoadSpec, root: &Path) -> CoreResult<Tier> {
     }
 }
 
+/// Constrained score-element budget for block-causal chunked attention (rung 3).
+pub const ATTENTION_CHUNK_SIZE: u32 =
+    gen_core::attention_budget::CONSTRAINED_ATTN_SCORES_BUDGET as u32;
+/// Default bounded transformer window (rung 4): 1 block materialized at a time.
+pub const TRANSFORMER_WINDOW_SIZE: u32 = 1;
+/// Published bounded transformer window ladder (divisors of `DIT_BLOCKS = 32` strictly below 32).
+pub const TRANSFORMER_WINDOW_SIZES: &[u32] = &[1, 2, 4, 8, 16];
+
+/// Whether `spec` can stream the 32-block DiT trunk window by window.
+pub(crate) fn is_streamable_spec(spec: &LoadSpec) -> bool {
+    matches!(spec.load_shape, mlx_gen::LoadShape::DeferredMaterialization)
+        && matches!(spec.weights, WeightsSource::Dir(_))
+}
+
+/// Resolve the block-causal attention score budget for `req`.
+pub(crate) fn attention_budget_for(
+    req: &mlx_gen::GenerationRequest,
+) -> mlx_gen::attention::AttentionBudget {
+    let memory = req.memory.unwrap_or_default();
+    if memory.chunk_attention {
+        let budget = memory
+            .attention_chunk_size
+            .map(u64::from)
+            .unwrap_or(gen_core::attention_budget::CONSTRAINED_ATTN_SCORES_BUDGET);
+        mlx_gen::attention::AttentionBudget::from_score_elements(budget, true)
+    } else {
+        mlx_gen::attention::AttentionBudget::UNBOUNDED
+    }
+}
+
+/// Resolve the DiT block window for `req` against the loaded contract.
+///
+/// * `Ok(None)` — resident DiT (`EagerMaterialization`).
+/// * `Ok(Some(window))` — streamed DiT (`DeferredMaterialization`): the admitted bounded window
+///   when `stream_transformer_blocks` is set, or an all-covering `num_blocks` window when the
+///   request does not select rung 4.
+pub(crate) fn resolve_window_size(
+    req: &mlx_gen::GenerationRequest,
+    contract: &MemoryProviderContract,
+    num_blocks: usize,
+) -> mlx_gen::Result<Option<usize>> {
+    let requested = req
+        .memory
+        .is_some_and(|memory| memory.stream_transformer_blocks);
+    if requested && !contract.lifecycle.transformer_window_materialization {
+        return Err(mlx_gen::Error::Unsupported(format!(
+            "{}: bounded transformer residency requires DeferredMaterialization and directory weights",
+            contract.provider_id
+        )));
+    }
+    if !contract.lifecycle.transformer_window_materialization {
+        return Ok(None);
+    }
+    if requested {
+        let memory = req.memory.expect("requested checked");
+        if memory.transformer_window_component.unwrap_or_default()
+            != gen_core::TransformerComponent::Dit
+        {
+            return Err(mlx_gen::Error::Unsupported(format!(
+                "{}: only the DiT transformer window is implemented",
+                contract.provider_id
+            )));
+        }
+        let window = memory
+            .transformer_window_size
+            .unwrap_or(TRANSFORMER_WINDOW_SIZE);
+        if !TRANSFORMER_WINDOW_SIZES.contains(&window) {
+            return Err(mlx_gen::Error::Unsupported(format!(
+                "{}: transformer_window_size={window} is outside published candidates {TRANSFORMER_WINDOW_SIZES:?}",
+                contract.provider_id
+            )));
+        }
+        return Ok(Some(window as usize));
+    }
+    Ok(Some(num_blocks))
+}
+
 const DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+const QWEN_IMAGE_2_1_ATTENTION_CHUNKS: &[u32] = &[ATTENTION_CHUNK_SIZE];
+const QWEN_IMAGE_2_1_WINDOW_COMPONENTS: &[gen_core::TransformerComponent] =
+    &[gen_core::TransformerComponent::Dit];
 
 const QWEN_IMAGE_2_1_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
     MemoryFormulaVariable::AssetBytes,
@@ -1800,20 +1880,29 @@ pub(crate) fn memory_contract_spec(provider_id: &str) -> gen_core::RouteMemoryCo
             absent_when_component: None,
         },
         pid_decode: None,
-        attention: gen_core::RouteAttentionMemorySpec::StructurallyNotApplicable(
-            "qwen_image_2_1's joint attention is block-causal over per-segment spans; the chunked-score kernel has no block-causal variant on this route",
-        ),
-        block_stack: gen_core::RouteBlockStackMemorySpec::StructurallyNotApplicable(
-            "qwen_image_2_1 has no block-streaming loader; every DiT block is materialized by `load_transformer`",
-        ),
+        attention: gen_core::RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: QWEN_IMAGE_2_1_ATTENTION_CHUNKS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: QWEN_IMAGE_2_1_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: gen_core::RouteWindowSequentialOffload::None,
+            require_streamable_weight_plan: true,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::AllowAny,
+            withheld_reason: None,
+            dense_only: false,
+        },
         additional_prerequisites: &[],
         default_engagement_exclusions: &[],
         resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
         formula: gen_core::RouteMemoryFormulaSpec {
             mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
             base_variables: QWEN_IMAGE_2_1_FORMULA_VARIABLES,
-            include_attention_chunk_when_implemented: false,
-            include_transformer_window_when_implemented: false,
+            include_attention_chunk_when_implemented: true,
+            include_transformer_window_when_implemented: true,
             include_decode_tile_when_implemented: false,
             include_overlay_when_resident_overlay_present: true,
             formula_phases_override: None,
@@ -2765,39 +2854,182 @@ mod tests {
     }
 
     #[test]
-    fn the_contract_declares_the_three_implemented_rungs_and_classifies_the_rest() {
+    fn the_contract_declares_all_five_rungs_with_deferred_block_streaming() {
         let spec = LoadSpec::new(WeightsSource::Dir("/qwen-image-2-1".into()));
-        let contract = weights_free_memory_strategy_contract(MODEL_ID, &spec).unwrap();
+        let eager = weights_free_memory_strategy_contract(MODEL_ID, &spec).unwrap();
         for strategy in [
             MemoryStrategy::Resident,
             MemoryStrategy::StagedResidency,
             MemoryStrategy::BoundedDecode,
+            MemoryStrategy::BoundedAttention,
         ] {
             assert_eq!(
-                contract.capability(strategy).unwrap().support,
+                eager.capability(strategy).unwrap().support,
                 MemoryStrategySupport::Implemented,
-                "{strategy:?}"
+                "{strategy:?} on eager load"
             );
         }
-        for strategy in [
-            MemoryStrategy::BoundedAttention,
-            MemoryStrategy::BoundedTransformerResidency,
-        ] {
-            assert!(
-                matches!(
-                    contract.capability(strategy).unwrap().support,
-                    MemoryStrategySupport::StructurallyNotApplicable { .. }
-                ),
-                "{strategy:?} must be classified, not implied by the ladder order"
-            );
-        }
-        assert_eq!(contract.asset_facts, MemoryAssetFacts::default());
         assert_eq!(
-            contract.calibration.as_ref().unwrap().fingerprint,
+            eager
+                .capability(MemoryStrategy::BoundedAttention)
+                .unwrap()
+                .parameters
+                .attention_chunk_sizes,
+            vec![ATTENTION_CHUNK_SIZE]
+        );
+        assert!(eager.lifecycle.attention_chunking);
+        assert!(eager
+            .formula
+            .uses(MemoryFormulaVariable::AttentionChunkSize));
+        assert_eq!(
+            eager
+                .capability(MemoryStrategy::BoundedTransformerResidency)
+                .unwrap()
+                .support,
+            MemoryStrategySupport::Missing,
+            "eager load cannot stream transformer blocks without DeferredMaterialization"
+        );
+        assert!(!eager.lifecycle.transformer_window_materialization);
+        assert!(!eager
+            .formula
+            .uses(MemoryFormulaVariable::TransformerWindowSize));
+        assert_eq!(eager.asset_facts, MemoryAssetFacts::default());
+        assert_eq!(
+            eager.calibration.as_ref().unwrap().fingerprint,
             MEMORY_CALIBRATION_FINGERPRINT
         );
-        gen_core_testkit::assert_memory_contract_facts_conform(&contract);
+        gen_core_testkit::assert_memory_contract_facts_conform(&eager);
         assert!(weights_free_memory_strategy_contract("qwen_image", &spec).is_err());
+
+        for id in [MODEL_ID, TURBO_MODEL_ID] {
+            let deferred_spec = spec
+                .clone()
+                .with_load_shape(mlx_gen::LoadShape::DeferredMaterialization);
+            let deferred = weights_free_memory_strategy_contract(id, &deferred_spec).unwrap();
+            for strategy in MemoryStrategy::ALL {
+                assert_eq!(
+                    deferred.capability(strategy).unwrap().support,
+                    MemoryStrategySupport::Implemented,
+                    "{id} {strategy:?} on deferred load"
+                );
+            }
+            assert_eq!(
+                deferred
+                    .capability(MemoryStrategy::BoundedTransformerResidency)
+                    .unwrap()
+                    .parameters
+                    .transformer_window_sizes,
+                TRANSFORMER_WINDOW_SIZES.to_vec()
+            );
+            assert_eq!(
+                deferred
+                    .capability(MemoryStrategy::BoundedTransformerResidency)
+                    .unwrap()
+                    .parameters
+                    .transformer_window_components,
+                vec![gen_core::TransformerComponent::Dit]
+            );
+            assert!(deferred.lifecycle.transformer_window_materialization);
+            assert!(deferred
+                .formula
+                .uses(MemoryFormulaVariable::TransformerWindowSize));
+            gen_core_testkit::assert_memory_contract_facts_conform(&deferred);
+        }
+    }
+
+    #[test]
+    fn bounded_attention_and_transformer_residency_safety_and_execution_handles_conform() {
+        for id in [MODEL_ID, TURBO_MODEL_ID] {
+            let deferred_spec = LoadSpec::new(WeightsSource::Dir("/qwen-image-2-1".into()))
+                .with_load_shape(mlx_gen::LoadShape::DeferredMaterialization);
+            let contract = weights_free_memory_strategy_contract(id, &deferred_spec).unwrap();
+            for strategy in [
+                MemoryStrategy::BoundedAttention,
+                MemoryStrategy::BoundedTransformerResidency,
+            ] {
+                let mut context = gen_core::standard_memory_behavior_context(
+                    &contract,
+                    strategy,
+                    gen_core::MemoryNumericTier {
+                        precision: mlx_gen::Precision::Bf16,
+                        quant: None,
+                        component_precision_floors: &[],
+                    },
+                    gen_core::MemoryBehaviorRoute {
+                        mode: MemoryMode::TextToImage,
+                        reference_count: 0,
+                        use_pid: false,
+                        has_phases: false,
+                        overlay: None,
+                    },
+                )
+                .unwrap();
+                context.selection.parameters.decode_tile_edge =
+                    Some(crate::pipeline::DECODE_TILE_EDGE);
+                context.selection.parameters.decode_overlap = Some(DECODE_OVERLAP);
+                context.selection.parameters.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
+                if strategy == MemoryStrategy::BoundedTransformerResidency {
+                    context.selection.parameters.transformer_window_size =
+                        Some(TRANSFORMER_WINDOW_SIZE);
+                    context.selection.parameters.transformer_window_component =
+                        Some(gen_core::TransformerComponent::Dit);
+                }
+                assert_eq!(
+                    safety_check(&deferred_spec, &contract, &context),
+                    MemorySafetyDecision::Accept,
+                    "{id} {strategy:?} must accept published parameters"
+                );
+                let mut handle = prepare_execution_with_cleanup(
+                    id,
+                    &deferred_spec,
+                    &contract,
+                    &context,
+                    mlx_gen::request_scope::MlxScopeCleanup::None,
+                )
+                .unwrap()
+                .expect("opens execution handle");
+                let mut request = mlx_gen::GenerationRequest {
+                    width: context.geometry.width,
+                    height: context.geometry.height,
+                    count: context.geometry.batch,
+                    ..Default::default()
+                };
+                handle.apply_to_request(&mut request).unwrap();
+                let mem = request.memory.expect("memory attached");
+                assert!(mem.chunk_attention);
+                assert_eq!(mem.attention_chunk_size, Some(ATTENTION_CHUNK_SIZE));
+                assert_eq!(
+                    mem.stream_transformer_blocks,
+                    strategy == MemoryStrategy::BoundedTransformerResidency
+                );
+                if strategy == MemoryStrategy::BoundedTransformerResidency {
+                    assert_eq!(mem.transformer_window_size, Some(TRANSFORMER_WINDOW_SIZE));
+                    assert_eq!(
+                        resolve_window_size(&request, &contract, derived::DIT_BLOCKS as usize)
+                            .unwrap(),
+                        Some(TRANSFORMER_WINDOW_SIZE as usize)
+                    );
+                }
+                handle.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
+
+                let mut bad_chunk = context.clone();
+                bad_chunk.selection.parameters.attention_chunk_size =
+                    Some(ATTENTION_CHUNK_SIZE / 2);
+                assert!(matches!(
+                    safety_check(&deferred_spec, &contract, &bad_chunk),
+                    MemorySafetyDecision::Reject { .. }
+                ));
+
+                if strategy == MemoryStrategy::BoundedTransformerResidency {
+                    let mut bad_window = context;
+                    bad_window.selection.parameters.transformer_window_size = Some(3);
+                    assert!(matches!(
+                        safety_check(&deferred_spec, &contract, &bad_window),
+                        MemorySafetyDecision::Reject { .. }
+                    ));
+                }
+            }
+        }
     }
 
     /// No tier promotes any component, so no tier's receipt carries a floor.

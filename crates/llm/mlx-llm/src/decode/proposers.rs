@@ -577,36 +577,20 @@ impl MtpProposer<'_> {
         let captured = self.take_captured_all();
         Ok((end_boundary, captured))
     }
-}
 
-impl Proposer<Qwen35Model> for MtpProposer<'_> {
-    fn kind(&self) -> ProposerKind {
-        ProposerKind::Mtp
-    }
-
-    fn wants_hidden(&self) -> bool {
-        true
-    }
-
-    fn warm(
+    /// Warm the MTP predictor from a fused multimodal prompt without retaining a borrow of `mm`.
+    pub(crate) fn warm_multimodal_prompt(
         &mut self,
         model: &Qwen35Model,
-        prompt: &[i32],
-        prompt_hidden: Option<&Array>,
+        mm: &Qwen35MtpMultimodalPrompt<'_>,
+        hidden: &Array,
     ) -> Result<Option<Array>> {
-        let hidden = prompt_hidden.ok_or_else(|| {
-            Error::Msg("MtpProposer: the target did not return prompt hidden states".into())
-        })?;
-        if self.multimodal.is_none() {
-            return self.warm_text(model, prompt, hidden);
-        }
         if !self.capture_at.is_empty() {
             return Err(Error::Msg(
                 "MtpProposer: a multimodal warm-up cannot capture boundaries past vision tokens"
                     .into(),
             ));
         }
-        let mm = self.multimodal.expect("checked Some");
         let (mut cache, offset, boundary_row) = match self.resume.take() {
             Some(b) => (b.cache, b.len, Some(b.hidden)),
             None => (
@@ -617,15 +601,13 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
                 None,
             ),
         };
-        let prompt_len = prompt.len();
+        let prompt_len = mm.input_ids.len();
         let rows = hidden.shape()[1] as usize;
         if offset >= prompt_len || rows != prompt_len - offset {
             return Err(Error::Msg(format!(
                 "MtpProposer: {rows} hidden rows for a {prompt_len}-token multimodal prompt resumed at {offset}"
             )));
         }
-        // Seed with shifted prompt pairs: embed(x[j + 1]) + H[j], at M-RoPE positions
-        // `1..P` cold or `offset..P` resumed from a pure-text pre-vision boundary.
         let seed = if let Some(b_row) = boundary_row {
             let suffix_len = prompt_len - offset;
             let shifted = seq_rows(mm.embeddings, offset as i32, suffix_len as i32)?;
@@ -657,6 +639,31 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
         self.after_cur = None;
         Ok(seed)
     }
+}
+
+impl Proposer<Qwen35Model> for MtpProposer<'_> {
+    fn kind(&self) -> ProposerKind {
+        ProposerKind::Mtp
+    }
+
+    fn wants_hidden(&self) -> bool {
+        true
+    }
+
+    fn warm(
+        &mut self,
+        model: &Qwen35Model,
+        prompt: &[i32],
+        prompt_hidden: Option<&Array>,
+    ) -> Result<Option<Array>> {
+        let hidden = prompt_hidden.ok_or_else(|| {
+            Error::Msg("MtpProposer: the target did not return prompt hidden states".into())
+        })?;
+        match self.multimodal {
+            None => self.warm_text(model, prompt, hidden),
+            Some(mm) => self.warm_multimodal_prompt(model, mm, hidden),
+        }
+    }
 
     fn propose(
         &mut self,
@@ -679,7 +686,14 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
         let mut draft_history = ctx.history.to_vec();
         for step in 0..ctx.max_drafts {
             let (draft, dist, dev_logits) =
-                sampler.sample_draft_for_verify(&logits, &draft_history)?;
+                match sampler.sample_draft_for_verify(&logits, &draft_history) {
+                    Ok(sample) => sample,
+                    // A speculative draft (e.g. closing `}` under `Constraint::Json` without
+                    // an EOS id) can leave the grammar with zero allowed follow-up tokens:
+                    // stop drafting here so the target verifies the prefix cleanly.
+                    Err(Error::NoAllowedToken { .. }) => break,
+                    Err(e) => return Err(e),
+                };
             if let Some(dist) = dist {
                 dists.push(dist);
             }

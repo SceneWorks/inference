@@ -3,6 +3,7 @@
 //!
 //! Everything follows `modeling_qwen4_moe.py` in Transformers, including which steps it computes in
 //! fp32 while the weights are bf16.
+use std::cell::Cell;
 use std::ops::Range;
 
 use core_llm::qwen4::{
@@ -31,24 +32,142 @@ use crate::primitives::Weights;
 /// Maximum vectorized prefill width and the interval at which Qwen4 releases freed MLX buffers.
 pub(crate) const PREFILL_TOKENS: i32 = 2048;
 
-/// The pieces a prompt of `s` tokens runs in.
-pub(super) fn prefill_pieces(s: i32, width: i32) -> impl Iterator<Item = Range<i32>> {
+/// [`PREFILL_TOKENS`] for a request short of memory or running sequential residency
+/// ([`SmallPieces`], `SW-7429` / `OPT-2`).
+pub(crate) const SMALL_PREFILL_TOKENS: i32 = 512;
+
+/// Maximum vision-attention scores computed at once under [`SmallPieces`]: 50 MB of scores
+/// (matching Candle's `SMALL_ATTN_SCORES`).
+pub(crate) const SMALL_ATTN_SCORES: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    static SMALL_PIECES: Cell<bool> = const { Cell::new(false) };
+    #[cfg(test)]
+    static SMALL_TOKENS_OVERRIDE: Cell<Option<i32>> = const { Cell::new(None) };
+    #[cfg(test)]
+    static SMALL_ATTN_OVERRIDE: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// While it lives, this thread prices and runs a prompt and its images in smaller pieces than
+/// usual: slower, with the same result, for optimized residency or a tight memory budget.
+pub(crate) struct SmallPieces {
+    before: bool,
+    #[cfg(test)]
+    before_tokens: Option<i32>,
+    #[cfg(test)]
+    before_attn: Option<usize>,
+}
+
+impl SmallPieces {
+    pub(crate) fn begin() -> Self {
+        Self {
+            before: SMALL_PIECES.replace(true),
+            #[cfg(test)]
+            before_tokens: SMALL_TOKENS_OVERRIDE.replace(None),
+            #[cfg(test)]
+            before_attn: SMALL_ATTN_OVERRIDE.replace(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_with_chunk(tokens: i32) -> Self {
+        Self {
+            before: SMALL_PIECES.replace(true),
+            before_tokens: SMALL_TOKENS_OVERRIDE.replace(Some(tokens.max(1))),
+            before_attn: SMALL_ATTN_OVERRIDE.replace(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_with_limits(tokens: Option<i32>, attn_scores: Option<usize>) -> Self {
+        Self {
+            before: SMALL_PIECES.replace(true),
+            before_tokens: SMALL_TOKENS_OVERRIDE.replace(tokens.map(|t| t.max(1))),
+            before_attn: SMALL_ATTN_OVERRIDE.replace(attn_scores.map(|s| s.max(1))),
+        }
+    }
+
+    pub(crate) fn active() -> bool {
+        SMALL_PIECES.get()
+    }
+
+    /// The active vision-attention score cap when [`SmallPieces`] is enabled, or `None` when
+    /// running full-frame vision SDPA.
+    pub(crate) fn vision_attn_scores_cap() -> Option<usize> {
+        if !Self::active() {
+            return None;
+        }
+        #[cfg(test)]
+        if let Some(cap) = SMALL_ATTN_OVERRIDE.get() {
+            return Some(cap);
+        }
+        Some(SMALL_ATTN_SCORES)
+    }
+}
+
+impl Drop for SmallPieces {
+    fn drop(&mut self) {
+        SMALL_PIECES.set(self.before);
+        #[cfg(test)]
+        {
+            SMALL_TOKENS_OVERRIDE.set(self.before_tokens);
+            SMALL_ATTN_OVERRIDE.set(self.before_attn);
+        }
+    }
+}
+
+/// Tokens of a prompt that are in the decoder at a time on this thread.
+pub(crate) fn prefill_tokens() -> i32 {
+    if SmallPieces::active() {
+        #[cfg(test)]
+        if let Some(tokens) = SMALL_TOKENS_OVERRIDE.get() {
+            return tokens;
+        }
+        SMALL_PREFILL_TOKENS
+    } else {
+        PREFILL_TOKENS
+    }
+}
+
+/// Active [`SmallPieces`] prefill chunk size, or `None` when [`SmallPieces`] is inactive.
+pub(crate) fn small_prefill_tokens() -> Option<i32> {
+    SmallPieces::active().then(prefill_tokens)
+}
+
+/// The pieces a prompt of `s` tokens runs in, using the active [`prefill_tokens`] chunk size.
+pub(crate) fn prefill_pieces(s: i32) -> impl Iterator<Item = Range<i32>> {
+    prefill_pieces_with_width(s, prefill_tokens())
+}
+
+/// The pieces a prompt of `s` tokens runs in, with an explicit chunk `width`.
+pub(super) fn prefill_pieces_with_width(s: i32, width: i32) -> impl Iterator<Item = Range<i32>> {
+    let width = width.max(1);
     (0..s)
         .step_by(width as usize)
         .map(move |start| start..(start + width).min(s))
 }
 
+/// Before the next of those pieces: return what the finished one left in MLX's buffer cache, and stop
+/// when the request is cancelled.
+///
+/// The cache, the scores and the selected keys of every piece are larger than the last one's, and MLX
+/// reuses a freed buffer only for about its own size. Kept, they add up over a long prompt.
+pub(crate) fn between_pieces() -> Result<()> {
+    mlx_rs::memory::clear_cache();
+    crate::decode::cancel::check_prefill()
+}
+
 /// Stop a cancelled prefill between forwards. Release freed MLX buffers every
-/// [`PREFILL_TOKENS`] tokens as sparse attention's working set grows with the context.
+/// [`prefill_tokens`] tokens as sparse attention's working set grows with the context.
 pub(super) fn between_prefill_rows(end: i32) -> Result<()> {
-    if end % PREFILL_TOKENS == 0 {
+    if end % prefill_tokens() == 0 {
         mlx_rs::memory::clear_cache();
     }
     crate::decode::cancel::check_prefill()
 }
 
 /// The rows of one of those pieces of `x` `[B, S, ..]`.
-pub(super) fn prefill_piece(x: &Array, piece: &Range<i32>) -> Result<Array> {
+pub(crate) fn prefill_piece(x: &Array, piece: &Range<i32>) -> Result<Array> {
     if *piece == (0..x.shape()[1]) {
         return Ok(x.clone());
     }

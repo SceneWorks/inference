@@ -321,13 +321,23 @@ fn load_flux2_heavy(
         variant,
         Flux2Variant::Klein9b | Flux2Variant::Klein9bEdit | Flux2Variant::Klein9bKvEdit
     ) && crate::memory_strategy::klein_streamable(spec);
+    let dev_streamable = variant.is_dev() && crate::memory_strategy::dev_streamable(spec);
+    let stream_blocks = (klein_streamable || dev_streamable) && stream_transformer_blocks;
     // Same predicate that arms the block stream below: a streamed load leaves the block bodies lazy.
-    let mut transformer = loader::load_transformer_with(
-        root,
-        &variant.config(),
-        klein_streamable && stream_transformer_blocks,
-    )?;
+    let mut transformer = loader::load_transformer_with(root, &variant.config(), stream_blocks)?;
     let mut vae = loader::load_vae(root)?;
+    if dev_streamable && stream_transformer_blocks {
+        // Arm and evict the lazy block stack BEFORE runtime quantization so `transformer.quantize`
+        // only packs the small resident trunk and records `runtime_quant_bits` for streamed blocks
+        // rather than materializing all 56 blocks at load time.
+        let quant = crate::loader::read_component_quant(&root.join("transformer"))?;
+        transformer = transformer.with_snapshot_block_stream(
+            root.join("transformer"),
+            variant.config(),
+            quant,
+        );
+        transformer.finalize_block_stream()?;
+    }
     if let Some(q) = spec.quantize {
         let bits = q.bits();
         transformer.quantize(bits)?;
@@ -1046,17 +1056,21 @@ impl Generator for Flux2 {
         let snapshot_root = match &self.loaded_spec.weights {
             WeightsSource::Dir(root) | WeightsSource::File(root) => root.as_path(),
         };
-        mlx_gen::sc20686::observe_generation(
-            snapshot_root,
-            &req.cancel,
-            self.descriptor.id,
-            || mlx_gen::sc20686::RequestFacts::from_request(req),
-            on_progress,
-            |on_progress| {
-                self.generate_planned_with_observer(req, plan, execution, observer, on_progress)
-            },
-        )
-        .map_err(Into::into)
+        let (report_res, step_cache) = mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+            mlx_gen::sc20686::observe_generation(
+                snapshot_root,
+                &req.cancel,
+                self.descriptor.id,
+                || mlx_gen::sc20686::RequestFacts::from_request(req),
+                on_progress,
+                |on_progress| {
+                    self.generate_planned_with_observer(req, plan, execution, observer, on_progress)
+                },
+            )
+        });
+        let mut report = report_res?;
+        report.step_cache = step_cache;
+        Ok(report)
     }
 
     fn memory_strategy_contract(&self) -> Option<&mlx_gen::gen_core::MemoryProviderContract> {
@@ -1211,13 +1225,17 @@ fn request_transformer_window(
 ) -> Result<Option<usize>> {
     let window = crate::memory_strategy::transformer_window(req)?;
     if let Some(size) = window {
-        if variant.is_dev()
-            || !crate::memory_strategy::klein_streamable(spec)
+        let streamable = if variant.is_dev() {
+            crate::memory_strategy::dev_streamable(spec)
+        } else {
+            crate::memory_strategy::klein_streamable(spec)
+        };
+        if !streamable
             || !request_stages_residency(spec.offload_policy == OffloadPolicy::Sequential, req)
             || size != crate::memory_strategy::TRANSFORMER_WINDOW_SIZE as usize
         {
             return Err(Error::Unsupported(
-                "flux2: transformer windows require a streamable Klein load, staged residency, and the supported DiT block window".to_owned(),
+                "flux2: transformer windows require a streamable load, staged residency, and the supported DiT block window".to_owned(),
             ));
         }
     }
@@ -1674,7 +1692,7 @@ impl Flux2 {
 
     /// Decode one image's final packed latent (after returning the denoise's freed transients to
     /// the OS): through the PiD student when one was minted, else the native VAE (tiled when the
-    /// request's decode rung asks, never on dev).
+    /// request's decode rung asks).
     fn decode_image(
         &self,
         vae: &Flux2Vae,
@@ -1706,11 +1724,7 @@ impl Flux2 {
                 d.decode(&packed.transpose_axes(&[0, 3, 1, 2])?)?
             }
             // Native VAE: BN-de-normalize + 2×2-unpatchify + decode → NHWC [1,H,W,3] → NCHW.
-            None => match (!self.variant.is_dev())
-                .then(|| crate::memory_strategy::decode_tiling(req))
-                .transpose()?
-                .flatten()
-            {
+            None => match crate::memory_strategy::decode_tiling(req)? {
                 Some(tiling) => vae
                     .decode_packed_latents_tiled(&packed, &tiling, Some(&req.cancel))?
                     .transpose_axes(&[0, 3, 1, 2])?,
@@ -1845,11 +1859,7 @@ impl Flux2Render<'_> {
             },
             cache,
             self.mem,
-            if self.model.variant.is_dev() {
-                mlx_gen::attention::AttentionPlan::UNBOUNDED
-            } else {
-                crate::memory_strategy::attention_plan(self.req)
-            },
+            crate::memory_strategy::attention_plan(self.req),
             self.transformer_window.map(|size| (size, &self.req.cancel)),
             pag_layers.map(|layers| (layers, target_seq)),
         )?;
@@ -3176,14 +3186,27 @@ mod tests {
             Flux2Variant::Klein9b,
             Flux2Variant::Klein9bEdit,
             Flux2Variant::Klein9bKvEdit,
+            Flux2Variant::Dev,
+            Flux2Variant::DevEdit,
         ] {
             assert_eq!(
                 request_transformer_window(variant, &spec, &req).unwrap(),
                 Some(1)
             );
         }
+        let eager_dev = spec
+            .clone()
+            .with_load_shape(mlx_gen::gen_core::LoadShape::EagerMaterialization);
+        let resident_dev = spec.clone().with_offload_policy(OffloadPolicy::Resident);
+        let overlaid_dev = spec.clone().with_adapters(vec![mlx_gen::AdapterSpec::new(
+            "/nonexistent/lora.safetensors".into(),
+            1.0,
+            mlx_gen::AdapterKind::Lora,
+        )]);
         for variant in [Flux2Variant::Dev, Flux2Variant::DevEdit] {
-            assert!(request_transformer_window(variant, &spec, &req).is_err());
+            for incompatible in [&eager_dev, &resident_dev, &overlaid_dev] {
+                assert!(request_transformer_window(variant, incompatible, &req).is_err());
+            }
         }
         let mut model = Flux2::new_for_tests(Flux2Variant::Klein9b);
         for axis in [

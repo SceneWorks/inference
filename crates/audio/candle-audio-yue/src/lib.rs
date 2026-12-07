@@ -46,6 +46,7 @@ const _: fn() = || {
 };
 
 pub use candle_audio;
+pub use candle_audio::cuda_graph::CudaGraphPolicy;
 pub use candle_audio::gen_core;
 
 pub mod codec;
@@ -73,7 +74,9 @@ pub use config::{Tier, Variant, YueRequest};
 pub use engine::{YueEngine, YueEvent, YueOutput};
 pub use model::{
     descriptor_for, load_with_stages, COMPONENT_LICENSES, PROVIDER_COMPONENTS, REGISTRATIONS,
+    REQUEST_MEMORY_STRATEGIES,
 };
+pub use stage1::{stage1_weight_residency_for_config, LayerResidency, Stage1WeightResidency};
 pub use stages::StageSet;
 
 /// Add the six YuE generators to an explicit audio registry builder via one-call

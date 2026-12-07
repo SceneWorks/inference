@@ -64,6 +64,7 @@ pub(crate) fn denoise_schedule(
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     mlx_gen::video_execution::sampling(
         "mochi",
         "flow_euler",
@@ -73,17 +74,19 @@ pub(crate) fn denoise_schedule(
     mlx_gen::video_execution::schedule("mochi", sigmas);
 
     let mut latents = init_latents.clone();
+    let total_steps = sigmas.len().saturating_sub(1);
     MochiEuler::run(
         sigmas,
         cancel,
         |step, t| -> Result<()> {
+            mlx_gen::step_cache::begin_step(step.index, total_steps);
             // latent_model_input = cat([latents, latents]) → [2, C, F, H, W] (the two CFG branches).
             let lmi = concatenate_axis(&[&latents, &latents], 0)?;
             // Same model timestep for both branches (`t.expand(batch)`).
             let timestep = Array::from_slice(&[t, t], &[2]);
             // AsymmDiT velocity for [neg, pos]; CFG recombine runs in f32 (matches the reference).
             let noise_pred = transformer
-                .forward(&lmi, enc, &timestep, enc_mask)?
+                .forward_cancellable(&lmi, enc, &timestep, enc_mask, cancel)?
                 .as_dtype(Dtype::Float32)?;
             let velocity = cfg_combine(&noise_pred, guidance)?; // [1, C, F, H, W]
             latents = advance(step, &velocity, &latents)?;
@@ -107,16 +110,36 @@ pub fn decode_to_frames(
     latents: &Array,
     cancel: &CancelFlag,
 ) -> Result<Array> {
+    decode_to_frames_with_tiling(vae, latents, None, cancel)
+}
+
+/// De-normalize + AsymmVAE-decode with causal temporal chunking and optional spatial tiling
+/// (`SW-7441` rung 2 bounded decode).
+pub fn decode_to_frames_with_tiling(
+    vae: &MochiVaeDecoder,
+    latents: &Array,
+    spatial_cap: Option<(u32, u32)>,
+    cancel: &CancelFlag,
+) -> Result<Array> {
     if cancel.is_cancelled() {
         return Err(Error::Canceled);
     }
     // Drop whatever the denoise loop left in MLX's caching allocator before the decode's own peak
     // (the scail2 precedent — retained cache otherwise stacks on top of the decode high-water).
     mlx_rs::memory::clear_cache();
-    let video = vae.decode_chunked(latents, DEFAULT_DECODE_CHUNK_FRAMES, Some(cancel))?;
+    let video = vae.decode_with_tiling(
+        latents,
+        DEFAULT_DECODE_CHUNK_FRAMES,
+        spatial_cap,
+        Some(cancel),
+    )?;
     mlx_gen::video_execution::policy(
         "mochi_decode",
-        serde_json::json!({"chunk_frames":DEFAULT_DECODE_CHUNK_FRAMES,"latent_dtype":format!("{:?}",latents.dtype())}),
+        serde_json::json!({
+            "chunk_frames": DEFAULT_DECODE_CHUNK_FRAMES,
+            "spatial_tiling": spatial_cap.is_some(),
+            "latent_dtype": format!("{:?}", latents.dtype())
+        }),
     );
     to_uint8_frames(&video)
 }

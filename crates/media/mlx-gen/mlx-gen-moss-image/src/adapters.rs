@@ -582,8 +582,29 @@ pub(crate) fn save_validated(
             validate_lora_factors(a, b, cfg.alpha / cfg.rank as f32)?;
         }
     }
-    host.install_training_adapter(adapter, params, cfg.alpha, cfg.rank as f32)?;
-    host.materialize_custom()?;
+    if host.has_resident_blocks() {
+        host.install_training_adapter(adapter, params, cfg.alpha, cfg.rank as f32)?;
+        host.materialize_custom()?;
+    } else if matches!(adapter, mlx_gen::train::lora::TrainAdapter::Lokr { .. }) {
+        let g = host.geometry();
+        for path in adapter.paths() {
+            let mut group = std::collections::BTreeMap::new();
+            for suffix in mlx_gen::gen_core::weightsmeta::LOKR_SUFFIXES {
+                if let Some(array) = params.get(format!("{path}{suffix}").as_str()) {
+                    group.insert(suffix.trim_start_matches('.').to_owned(), array.clone());
+                }
+            }
+            let shape = if path.ends_with(".proj.ffn_up_gate") {
+                [2 * g.ffn, g.dim]
+            } else if path.ends_with(".proj.ffn_down") {
+                [g.dim, g.ffn]
+            } else {
+                [g.dim, g.dim]
+            };
+            let lokr = Lokr::from_group(&group, &shape, cfg.alpha / cfg.rank as f32)?;
+            lokr.materialize_and_validate()?;
+        }
+    }
     adapter.save_with_meta(
         params,
         cfg.alpha,

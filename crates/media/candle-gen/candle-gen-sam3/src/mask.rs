@@ -9,13 +9,14 @@
 //! into NCHW). Post-process scores each query `σ(logits)·σ(presence)`, keeps `> threshold`, and
 //! binarizes `σ(mask) > 0.5`.
 
-use candle_gen::candle_core::Tensor;
+use candle_gen::candle_core::{DType, Tensor};
 use candle_gen::candle_nn::ops::sigmoid;
 use candle_gen::gen_core::Quant;
 use candle_gen::Result;
 
 use crate::common::{
-    conv2d_nhwc, group_norm_nhwc, join, layer_norm, upsample_nearest2d_nhwc, Linear, Weights,
+    conv2d_nhwc, group_norm_nhwc, join, layer_norm, matmul_bf16_safe, tensor_bytes,
+    upsample_nearest2d_nhwc, Linear, Weights,
 };
 use crate::config::Sam3DetrConfig;
 use crate::detr::Attn;
@@ -53,12 +54,16 @@ impl MaskEmbedder {
         }
         Ok(())
     }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.layers.iter().map(Linear::resident_weight_bytes).sum()
+    }
 }
 
 /// FPN pixel decoder (`Sam3PixelDecoder`): coarse→fine, nearest-upsample + skip-add + conv/GN/ReLU.
 struct PixelDecoder {
     convs: Vec<(Tensor, Tensor)>, // OIHW conv3×3 (torch-native) + bias
-    norms: Vec<(Tensor, Tensor)>, // GroupNorm weight/bias
+    norms: Vec<(Tensor, Tensor)>, // GroupNorm weight/bias (F32)
 }
 
 impl PixelDecoder {
@@ -74,12 +79,20 @@ impl PixelDecoder {
         let norms = (0..stages)
             .map(|i| -> Result<(Tensor, Tensor)> {
                 Ok((
-                    w.require(&join(prefix, &format!("norms.{i}.weight")))?,
-                    w.require(&join(prefix, &format!("norms.{i}.bias")))?,
+                    w.require_f32(&join(prefix, &format!("norms.{i}.weight")))?,
+                    w.require_f32(&join(prefix, &format!("norms.{i}.bias")))?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self { convs, norms })
+    }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.convs
+            .iter()
+            .chain(self.norms.iter())
+            .map(|(w, b)| tensor_bytes(w) + tensor_bytes(b))
+            .sum()
     }
 
     /// `features`: NHWC, fine→coarse `[288², 144², 72²]`. Returns the finest pixel embedding NHWC.
@@ -136,8 +149,8 @@ impl Sam3MaskHead {
             semantic_proj_w: w.require(&join(&p, "semantic_projection.weight"))?,
             semantic_proj_b: w.require(&join(&p, "semantic_projection.bias"))?,
             prompt_attn: Attn::from_weights(w, &join(&p, "prompt_cross_attn"), cfg)?,
-            prompt_norm_w: w.require(&join(&p, "prompt_cross_attn_norm.weight"))?,
-            prompt_norm_b: w.require(&join(&p, "prompt_cross_attn_norm.bias"))?,
+            prompt_norm_w: w.require_f32(&join(&p, "prompt_cross_attn_norm.weight"))?,
+            prompt_norm_b: w.require_f32(&join(&p, "prompt_cross_attn_norm.bias"))?,
         })
     }
 
@@ -147,6 +160,19 @@ impl Sam3MaskHead {
     pub fn quantize(&mut self, quant: Quant) -> Result<()> {
         self.mask_embedder.quantize(quant)?;
         self.prompt_attn.quantize(quant)
+    }
+
+    /// Resident weight bytes for this mask head.
+    pub fn resident_weight_bytes(&self) -> usize {
+        self.pixel_decoder.resident_weight_bytes()
+            + self.mask_embedder.resident_weight_bytes()
+            + tensor_bytes(&self.instance_proj_w)
+            + tensor_bytes(&self.instance_proj_b)
+            + tensor_bytes(&self.semantic_proj_w)
+            + tensor_bytes(&self.semantic_proj_b)
+            + self.prompt_attn.resident_weight_bytes()
+            + tensor_bytes(&self.prompt_norm_w)
+            + tensor_bytes(&self.prompt_norm_b)
     }
 
     /// `query_hidden`: `[1, Q, D]`; `backbone_features`: NHWC fine→coarse `[288²,144²,72²]`;
@@ -195,7 +221,7 @@ impl Sam3MaskHead {
             .transpose(1, 2)?
             .contiguous()?; // [1, D, HW]
         let nq = mask_emb.dim(1)?;
-        let pred_masks = mask_emb.matmul(&inst_flat)?.reshape((1, nq, ph, pw))?; // [1, Q, 288, 288]
+        let pred_masks = matmul_bf16_safe(&mask_emb, &inst_flat)?.reshape((1, nq, ph, pw))?; // [1, Q, 288, 288]
 
         let semantic_seg = conv2d_nhwc(
             &pixel_embed,
@@ -235,14 +261,19 @@ pub fn post_process_instances(
     threshold: f32,
     mask_threshold: f32,
 ) -> Result<Vec<Instance>> {
-    let presence = sigmoid(presence_logits)?.flatten_all()?.to_vec1::<f32>()?[0];
-    let scores: Vec<f32> = sigmoid(pred_logits)?
+    let presence = sigmoid(&presence_logits.to_dtype(DType::F32)?)?
+        .flatten_all()?
+        .to_vec1::<f32>()?[0];
+    let scores: Vec<f32> = sigmoid(&pred_logits.to_dtype(DType::F32)?)?
         .flatten_all()?
         .to_vec1::<f32>()?
         .iter()
         .map(|&s| s * presence)
         .collect();
-    let boxes: Vec<f32> = pred_boxes.flatten_all()?.to_vec1::<f32>()?;
+    let boxes: Vec<f32> = pred_boxes
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
     let (tw, th) = target_wh;
     let (h, w) = (pred_masks.dim(2)?, pred_masks.dim(3)?);
 
@@ -252,7 +283,7 @@ pub fn post_process_instances(
             continue;
         }
         let b = &boxes[qi * 4..qi * 4 + 4];
-        let mask_logits = pred_masks.narrow(1, qi, 1)?; // [1, 1, h, w]
+        let mask_logits = pred_masks.narrow(1, qi, 1)?.to_dtype(DType::F32)?; // [1, 1, h, w] in F32
         let mask = sigmoid(&mask_logits)?
             .gt(mask_threshold as f64)?
             .reshape((h, w))?; // U8 [h, w]

@@ -87,6 +87,13 @@ fn load_synthetic(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
     out
 }
 
+fn load_synthetic_generator(spec: &LoadSpec) -> gen_core::Result<Yue2Generator> {
+    SYNTHETIC_ENGINE.with(|s| s.set(true));
+    let out = load_generator(spec);
+    SYNTHETIC_ENGINE.with(|s| s.set(false));
+    out
+}
+
 fn small(min: u32, max: u32) -> TokenSampling {
     TokenSampling {
         min_tokens: Some(min),
@@ -174,7 +181,8 @@ fn the_registration_is_a_distinct_conforming_yue2_provider() {
         [
             MemoryStrategy::StagedResidency,
             MemoryStrategy::BoundedDecode,
-            MemoryStrategy::BoundedAttention
+            MemoryStrategy::BoundedAttention,
+            MemoryStrategy::BoundedTransformerResidency,
         ]
     );
     // Either decoder alone is a complete install (at least one is required at load).
@@ -447,9 +455,17 @@ fn the_load_gate_refuses_what_it_cannot_honour() {
     ));
     let mut deferred = ok.clone();
     deferred.load_shape = gen_core::LoadShape::DeferredMaterialization;
+    let deferred_gen = load_synthetic_generator(&deferred).unwrap();
+    assert_eq!(
+        deferred_gen.engine().options().layer_residency,
+        crate::model::LayerResidency::SINGLE_LAYER
+    );
+    let fp8_deferred = deferred
+        .clone()
+        .with_yue2_ar_mode(Yue2ArMode::ExperimentalFp8);
     assert!(matches!(
-        load_synthetic(&deferred),
-        Err(gen_core::Error::Unsupported(m)) if m.contains("load_shape")
+        load_synthetic(&fp8_deferred),
+        Err(gen_core::Error::Unsupported(m)) if m.contains("DeferredMaterialization")
     ));
     let file = LoadSpec::new(WeightsSource::File(tmp.path().join("model.safetensors")))
         .with_component(VAE_COMPONENT_ID, WeightsSource::Dir(tmp.path().into()));
@@ -897,13 +913,25 @@ fn unsupported_or_invalid_memory_controls_are_refused() {
         req.memory = Some(memory);
         generator.validate(&req)
     };
-    let unsupported = [
+    // Valid layer streaming requests are accepted.
+    for valid_stream in [
         GenerationMemory {
             stream_transformer_blocks: true,
             ..Default::default()
         },
         GenerationMemory {
+            stream_transformer_blocks: true,
             transformer_window_size: Some(2),
+            transformer_window_component: Some(gen_core::TransformerComponent::Dit),
+            ..Default::default()
+        },
+    ] {
+        assert!(with(valid_stream).is_ok());
+    }
+    let unsupported = [
+        GenerationMemory {
+            stream_transformer_blocks: true,
+            transformer_window_component: Some(gen_core::TransformerComponent::TextEncoder),
             ..Default::default()
         },
         GenerationMemory {
@@ -928,6 +956,36 @@ fn unsupported_or_invalid_memory_controls_are_refused() {
         );
     }
     let invalid = [
+        (
+            GenerationMemory {
+                transformer_window_size: Some(2),
+                ..Default::default()
+            },
+            "read only with memory.stream_transformer_blocks",
+        ),
+        (
+            GenerationMemory {
+                transformer_window_component: Some(gen_core::TransformerComponent::Dit),
+                ..Default::default()
+            },
+            "read only with memory.stream_transformer_blocks",
+        ),
+        (
+            GenerationMemory {
+                stream_transformer_blocks: true,
+                transformer_window_size: Some(0),
+                ..Default::default()
+            },
+            "at least 1",
+        ),
+        (
+            GenerationMemory {
+                stream_transformer_blocks: true,
+                transformer_window_size: Some((MOT_LAYERS + 1) as u32),
+                ..Default::default()
+            },
+            "exceeds",
+        ),
         (
             GenerationMemory {
                 attention_chunk_size: Some(1 << 30),
@@ -1557,4 +1615,103 @@ fn reused_engine_stages_do_not_claim_prompt_encoding() {
             },
         ]
     ));
+}
+
+#[test]
+fn validate_refuses_host_streamed_residency_on_fp8_engine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let generator = Yue2Generator {
+        descriptor: descriptor(),
+        engine: Yue2Engine::synthetic(EngineOptions::default()).with_ar_precision(ArPrecision::Fp8),
+    };
+    assert_eq!(generator.engine().ar_precision(), ArPrecision::Fp8);
+    assert!(!generator.engine().fp8_status().unwrap().active);
+
+    // Baseline request without host streaming validates cleanly.
+    let base = song_request(None);
+    generator.validate(&base).unwrap();
+
+    // Per-request `stream_transformer_blocks = true` must be refused in `validate` (and `map`),
+    // for both full renders and `plan_only` requests, before any compute or layer migration.
+    let mut streamed = song_request(None);
+    streamed.memory = Some(GenerationMemory {
+        stream_transformer_blocks: true,
+        transformer_window_size: Some(1),
+        ..Default::default()
+    });
+    let err = generator.validate(&streamed).unwrap_err();
+    assert!(
+        matches!(err, gen_core::Error::Unsupported(ref m) if m.contains("experimental FP8 AR")),
+        "validate: {err:?}"
+    );
+    let map_err = generator.map(&streamed).unwrap_err();
+    assert!(
+        matches!(map_err, gen_core::Error::Unsupported(ref m) if m.contains("experimental FP8 AR")),
+        "map: {map_err:?}"
+    );
+
+    let mut plan_only = song_request(Some(&tmp.path().join("plan")));
+    plan_only
+        .audio
+        .as_mut()
+        .unwrap()
+        .song
+        .as_mut()
+        .unwrap()
+        .plan_only = true;
+    plan_only.memory = Some(GenerationMemory {
+        stream_transformer_blocks: true,
+        ..Default::default()
+    });
+    let plan_err = generator.validate(&plan_only).unwrap_err();
+    assert!(
+        matches!(plan_err, gen_core::Error::Unsupported(ref m) if m.contains("experimental FP8 AR")),
+        "plan_only validate: {plan_err:?}"
+    );
+}
+
+/// OPT-19 (SW-7446) AC2: `DeferredMaterialization`, per-request `stream_transformer_blocks`,
+/// experimental FP8 AR, off-CUDA, and process-switch-off all disable CUDA graphs / own-stream
+/// allocation cleanly with zero graph workspace overhead. Weights-free.
+#[test]
+fn cuda_graph_policy_tracks_load_shape_host_streaming_and_stream_opening() {
+    use candle_audio::cuda_graph::CudaGraphPolicy;
+    use candle_audio::gen_core::LoadShape;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let eager = spec(tmp.path(), false);
+    assert_eq!(eager.load_shape, LoadShape::EagerMaterialization);
+    let eager_opts = engine_options(&eager);
+    assert_eq!(eager_opts.cuda_graphs, CudaGraphPolicy::Auto);
+    assert!(should_open_cuda_graph_stream(&eager, true, true));
+    assert!(!should_open_cuda_graph_stream(&eager, false, true));
+    assert!(!should_open_cuda_graph_stream(&eager, true, false));
+
+    let deferred = eager
+        .clone()
+        .with_load_shape(LoadShape::DeferredMaterialization);
+    let deferred_opts = engine_options(&deferred);
+    assert_eq!(deferred_opts.cuda_graphs, CudaGraphPolicy::Disabled);
+    assert!(!should_open_cuda_graph_stream(&deferred, true, true));
+
+    let fp8 = eager.clone().with_yue2_ar_mode(Yue2ArMode::ExperimentalFp8);
+    assert!(!should_open_cuda_graph_stream(&fp8, true, true));
+
+    // Per-request `stream_transformer_blocks = true` forces `cuda_graphs = Disabled` even on an
+    // eager resident engine.
+    let mut streamed_req = song_request(None);
+    streamed_req.memory = Some(GenerationMemory {
+        stream_transformer_blocks: true,
+        transformer_window_size: Some(1),
+        ..Default::default()
+    });
+    let resolved = memory_options(streamed_req.memory.as_ref(), &eager_opts, (16, 16))
+        .unwrap()
+        .expect("override options");
+    assert!(resolved.layer_residency.is_host_streamed());
+    assert_eq!(resolved.cuda_graphs, CudaGraphPolicy::Disabled);
+
+    // Baseline request without host streaming returns `None` (keeps eager engine `Auto`).
+    let baseline = memory_options(None, &eager_opts, (16, 16)).unwrap();
+    assert!(baseline.is_none());
 }

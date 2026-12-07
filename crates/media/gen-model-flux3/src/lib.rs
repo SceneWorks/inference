@@ -16,15 +16,17 @@ use gen_backend::{DType, LayerBackend};
 use gen_core_flux3::DitConfig;
 
 pub use dit::{
-    check_ref_time_pair, BlockParts, Flux3Dit, Flux3DitParts, MlpParts, SampleTokens, REF_TIME_KEYS,
+    check_ref_time_pair, BlockParts, Flux3BlockId, Flux3Dit, Flux3DitParts, MlpParts,
+    PreparedTrainingForward, SampleTokens, REF_TIME_KEYS,
 };
 pub use pipeline::{
     flux3_driver_support, image_ids, Flux3BaseDriver, Flux3FlowMapDriver, Flux3FlowMapForward,
     ReferenceTokens, TextTokens,
 };
 pub use training::{
-    flow_match_pair, flow_matching_loss, flow_matching_loss_and_grads, Flux3TrainBackend,
-    Flux3TrainModel,
+    flow_match_pair, flow_matching_loss, flow_matching_loss_and_grads,
+    flow_matching_loss_and_grads_checkpointed, flow_matching_loss_checkpointed,
+    flow_matching_loss_from_prediction, Flux3TrainBackend, Flux3TrainModel,
 };
 
 /// FLUX.3-specific kernel/storage extension trait over [`LayerBackend`].
@@ -151,6 +153,49 @@ pub trait Flux3Backend: LayerBackend {
         self.broadcast_to(row, &[len, hidden])
     }
 
+    /// Execute one transformer block with backend-native activation checkpointing when supported
+    /// (MLX `mlx_rs::transforms::checkpoint`), threading its hidden state, modulation, RoPE table,
+    /// and any trainable adapter factors across the checkpoint boundary so intermediate
+    /// activations are recomputed during backward.
+    ///
+    /// `run` is `'static` so functional-autodiff runtimes (MLX) can safely retain the closure for
+    /// VJP recomputation after this call returns.
+    ///
+    /// Backends that drive checkpointing externally via segmented VJP (Candle
+    /// `checkpointed_backward`) rely on [`Flux3Dit::prepare_training_forward`] and the per-block
+    /// forward helpers instead; the default invokes `run` directly.
+    #[allow(clippy::too_many_arguments)]
+    fn checkpoint_block<F>(
+        &self,
+        linears: [&Self::Flux3Linear; 6],
+        query_norm: &Self::Tensor,
+        key_norm: &Self::Tensor,
+        x: &Self::Tensor,
+        rope: &Self::RopeTable,
+        shift: &Self::Tensor,
+        scale: &Self::Tensor,
+        gate: &Self::Tensor,
+        run: F,
+    ) -> Result<Self::Tensor, Self::Error>
+    where
+        F: Fn(
+                &Self,
+                [&Self::Flux3Linear; 6],
+                &Self::Tensor,
+                &Self::Tensor,
+                &Self::Tensor,
+                &Self::RopeTable,
+                &Self::Tensor,
+                &Self::Tensor,
+                &Self::Tensor,
+            ) -> Result<Self::Tensor, Self::Error>
+            + 'static,
+    {
+        run(
+            self, linears, query_norm, key_norm, x, rope, shift, scale, gate,
+        )
+    }
+
     /// Combine CFG unconditional & conditional predictions preserving backend intermediate dtype rules.
     fn flux3_cfg_combine(
         &self,
@@ -182,6 +227,38 @@ pub trait Flux3Backend: LayerBackend {
             self.to_dtype(&scaled, DType::F32)?
         };
         self.to_dtype(&self.add(&uncond_f32, &scaled_f32)?, compute)
+    }
+
+    /// Stream early per-mode blocks (`mode`: `0=image`, `1=image_cond`, `2=text`) via backend
+    /// block-stack residency (`CandleBlockStack` / `MlxBlockStack`). Returns `Ok(None)` when the
+    /// DiT holds resident blocks.
+    fn run_streamed_early_blocks(
+        &self,
+        _state: &Self::State,
+        _mode: usize,
+        _x: Self::Tensor,
+        _run_block: impl FnMut(
+            usize,
+            &BlockParts<Self::Flux3Linear, Self::Tensor>,
+            Self::Tensor,
+        ) -> Result<Self::Tensor, Self::Error>,
+    ) -> Result<Option<Self::Tensor>, Self::Error> {
+        Ok(None)
+    }
+
+    /// Stream shared single-stream blocks via backend block-stack residency. Returns `Ok(None)`
+    /// when the DiT holds resident blocks.
+    fn run_streamed_single_blocks(
+        &self,
+        _state: &Self::State,
+        _x: Self::Tensor,
+        _run_block: impl FnMut(
+            usize,
+            &BlockParts<Self::Flux3Linear, Self::Tensor>,
+            Self::Tensor,
+        ) -> Result<Self::Tensor, Self::Error>,
+    ) -> Result<Option<Self::Tensor>, Self::Error> {
+        Ok(None)
     }
 }
 
@@ -296,6 +373,7 @@ mod tests {
         attn_bounds: BoundsLog,
         attn_modes: OpModeLog,
         materializes: Arc<AtomicUsize>,
+        checkpoint_calls: Arc<AtomicUsize>,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -832,6 +910,39 @@ mod tests {
                 dims: vec![n, h * d],
                 dtype: compute,
             })
+        }
+
+        fn checkpoint_block<F>(
+            &self,
+            linears: [&MetaLinear; 6],
+            query_norm: &MetaTensor,
+            key_norm: &MetaTensor,
+            x: &MetaTensor,
+            rope: &(MetaTensor, MetaTensor),
+            shift: &MetaTensor,
+            scale: &MetaTensor,
+            gate: &MetaTensor,
+            run: F,
+        ) -> Result<MetaTensor>
+        where
+            F: Fn(
+                    &Self,
+                    [&MetaLinear; 6],
+                    &MetaTensor,
+                    &MetaTensor,
+                    &MetaTensor,
+                    &(MetaTensor, MetaTensor),
+                    &MetaTensor,
+                    &MetaTensor,
+                    &MetaTensor,
+                ) -> Result<MetaTensor>
+                + 'static,
+        {
+            self.checkpoint_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            run(
+                self, linears, query_norm, key_norm, x, rope, shift, scale, gate,
+            )
         }
     }
 
@@ -1440,5 +1551,120 @@ mod tests {
             .unwrap()
             .expect("lora_A grad present");
         assert_eq!(a_grad.dims, vec![4, 128]);
+    }
+
+    #[test]
+    fn checkpointed_training_forward_visits_every_active_block_and_matches_uncheckpointed_shapes() {
+        let backend = MetaBackend::default();
+        let base_cfg = tiny_cfg(false);
+        let dit = meta_dit(backend.clone(), &base_cfg, DType::BF16);
+        let flow_dit = meta_dit(backend.clone(), &tiny_cfg(true), DType::BF16);
+
+        let img = MetaTensor {
+            dims: vec![6, 16],
+            dtype: DType::F32,
+        };
+        let cond = MetaTensor {
+            dims: vec![6, 16],
+            dtype: DType::F32,
+        };
+        let txt = MetaTensor {
+            dims: vec![3, 64],
+            dtype: DType::BF16,
+        };
+        let target = MetaTensor {
+            dims: vec![6, 16],
+            dtype: DType::F32,
+        };
+        let ids_img = vec![[0.0; 4]; 6];
+        let ids_cond = vec![[0.0, 0.0, 0.0, -1.0]; 6];
+        let ids_txt = vec![[0.0; 4]; 3];
+
+        // Captioned (2 active modes: image + text).
+        let captioned = [SampleTokens {
+            text: &txt,
+            text_ids: &ids_txt,
+            image: &img,
+            image_ids: &ids_img,
+            image_cond: None,
+            timestep: 0.5,
+            target_timestep: None,
+        }];
+        let plain = dit.forward_training(&captioned).unwrap();
+        assert_eq!(
+            backend
+                .checkpoint_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        let ckpt = dit.forward_training_checkpointed(&captioned).unwrap();
+        assert_eq!(ckpt, plain);
+        assert_eq!(backend.current_op_mode(), OpMode::Fused);
+        assert_eq!(
+            backend
+                .checkpoint_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2 * base_cfg.depth + base_cfg.depth_single
+        );
+
+        // PairedEdit (3 active modes: image + image_cond + text).
+        let edit = [SampleTokens {
+            text: &txt,
+            text_ids: &ids_txt,
+            image: &img,
+            image_ids: &ids_img,
+            image_cond: Some((&cond, &ids_cond)),
+            timestep: 0.5,
+            target_timestep: None,
+        }];
+        let before_edit = backend
+            .checkpoint_calls
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let plain_edit = dit.forward_training(&edit).unwrap();
+        let ckpt_edit = dit.forward_training_checkpointed(&edit).unwrap();
+        assert_eq!(ckpt_edit, plain_edit);
+        assert_eq!(
+            backend
+                .checkpoint_calls
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - before_edit,
+            3 * base_cfg.depth + base_cfg.depth_single
+        );
+
+        // PreparedTrainingForward step-by-step seam (Candle's segmented VJP driver).
+        let staged = backend
+            .with_op_mode(OpMode::Composable, || {
+                let prepared = dit.prepare_training_forward(&edit)?;
+                assert_eq!(prepared.active_modes(), &[0, 1, 2]);
+                assert_eq!(prepared.total_image_tokens(), 6);
+                let mut streams = prepared.initial_streams().to_vec();
+                for (slot, &mode) in prepared.active_modes().iter().enumerate() {
+                    for b_idx in 0..base_cfg.depth {
+                        streams[slot] =
+                            dit.forward_early_block(&prepared, mode, b_idx, &streams[slot])?;
+                    }
+                }
+                let mut h = prepared.merge_streams(dit.backend(), &streams)?;
+                for b_idx in 0..base_cfg.depth_single {
+                    h = dit.forward_single_block(&prepared, b_idx, &h)?;
+                }
+                dit.forward_final_layer(&prepared, &h)
+            })
+            .unwrap();
+        assert_eq!(staged, plain_edit);
+
+        // Checkpointed loss_and_grads seam restores OpMode::Fused and rejects flow-map.
+        let mut model = MetaTrainModel {
+            dit,
+            updates_seen: Vec::new(),
+        };
+        let (loss_val, _) = training::flow_matching_loss_and_grads_checkpointed(
+            &backend, &mut model, &edit, &target, 1.0,
+        )
+        .unwrap();
+        assert_eq!(loss_val, 1.0);
+        assert_eq!(backend.current_op_mode(), OpMode::Fused);
+        assert!(flow_dit.forward_training_checkpointed(&captioned).is_err());
+        assert!(flow_dit.prepare_training_forward(&captioned).is_err());
     }
 }

@@ -38,8 +38,13 @@ impl Sam3TextEncoder {
             projection_dim: cfg.projection_dim,
             layer_norm_eps: cfg.layer_norm_eps,
         };
-        let tower =
-            ClipTextTower::from_weights(&tower_cfg, w.inner(), clip_prefix, Some(proj_prefix))?;
+        let tower = ClipTextTower::from_weights_dtype(
+            &tower_cfg,
+            w.inner(),
+            clip_prefix,
+            Some(proj_prefix),
+            w.dtype(),
+        )?;
         Ok(Self { tower })
     }
 
@@ -54,6 +59,17 @@ impl Sam3TextEncoder {
     /// Affine-quantize the CLIP layers' attention/MLP projections + the 1024→256 `text_projection`.
     pub fn quantize(&mut self, quant: Quant) -> Result<()> {
         Ok(self.tower.quantize_int8_fast(quant)?)
+    }
+
+    /// Resident storage bytes for this text encoder tower.
+    pub fn resident_weight_bytes(&self) -> usize {
+        self.tower.resident_weight_bytes()
+    }
+
+    /// Whether every encoder-layer linear projection has been folded to quantized storage.
+    #[cfg(test)]
+    pub(crate) fn all_projections_quantized(&self) -> bool {
+        self.tower.all_projections_packed()
     }
 }
 

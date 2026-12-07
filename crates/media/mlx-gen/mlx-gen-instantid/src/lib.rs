@@ -21,6 +21,9 @@ mod registry;
 pub mod restore;
 pub mod weight_plan;
 
+#[cfg(test)]
+pub(crate) mod model_inference_device;
+
 pub use kps::{draw_kps, letterbox, view_angle_kps, ANGLE_SET_ORDER, VIEW_ANGLE_KPS};
 pub use model::{
     InstantId, InstantIdPaths, InstantIdRequest, DEFAULT_CONTROLNET_SCALE, DEFAULT_IP_SCALE,

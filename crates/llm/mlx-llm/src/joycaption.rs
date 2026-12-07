@@ -35,7 +35,9 @@ use crate::decode::{
 };
 use crate::error::{to_core, Error, Result};
 use crate::image::{SiglipImageProcessor, SiglipPreprocess};
-use crate::models::siglip::{select_vision_feature, SiglipVisionConfig, SiglipVisionTower};
+use crate::models::siglip::{
+    select_vision_feature, SiglipVisionConfig, SiglipVisionTower, StagedSiglipVision,
+};
 use crate::models::CausalLm;
 use crate::primitives::nn::{gelu, gelu_tanh};
 use crate::primitives::sampler::SamplingParams;
@@ -176,10 +178,14 @@ impl LlavaProjector {
 /// HF LLaVA prompt expansion: each `IMAGE_TOKEN_ID` becomes `IMAGE_SEQ_LENGTH` placeholders so the
 /// projected image rows replace them one-for-one.
 pub fn expand_image_tokens(ids: &[i32]) -> Vec<i32> {
-    let mut out = Vec::with_capacity(ids.len() + IMAGE_SEQ_LENGTH.saturating_sub(1));
+    expand_image_tokens_with(ids, IMAGE_SEQ_LENGTH)
+}
+
+fn expand_image_tokens_with(ids: &[i32], image_seq_length: usize) -> Vec<i32> {
+    let mut out = Vec::with_capacity(ids.len() + image_seq_length.saturating_sub(1));
     for &id in ids {
         if id == IMAGE_TOKEN_ID {
-            out.extend(std::iter::repeat_n(IMAGE_TOKEN_ID, IMAGE_SEQ_LENGTH));
+            out.extend(std::iter::repeat_n(IMAGE_TOKEN_ID, image_seq_length));
         } else {
             out.push(id);
         }
@@ -253,16 +259,39 @@ pub struct JoyGeneration {
 /// The loaded JoyCaption VLM: vision tower, projector, language decoder, and image preprocessor.
 pub struct JoyCaptionModel {
     load_report: core_llm::LoadReport,
-    vision: SiglipVisionTower,
+    vision: StagedSiglipVision,
     projector: LlavaProjector,
     language: CausalLm,
     processor: SiglipImageProcessor,
+    image_seq_length: usize,
+    offload_policy: core_llm::OffloadPolicy,
 }
 
 impl JoyCaptionModel {
     /// Load from a `LlavaForConditionalGeneration` snapshot directory. Parses the nested
     /// `text_config` for the Llama decoder and loads the LLaVA-prefixed weight tree.
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self> {
+        Self::from_dir_with_policy(dir, core_llm::OffloadPolicy::Resident)
+    }
+
+    /// Like [`from_dir`](Self::from_dir), honoring `offload_policy`: under
+    /// [`core_llm::OffloadPolicy::Sequential`], the SigLIP vision tower stays on disk until an
+    /// image is encoded and is released immediately after visual projection before decoder prefill.
+    pub fn from_dir_with_policy(
+        dir: impl AsRef<Path>,
+        offload_policy: core_llm::OffloadPolicy,
+    ) -> Result<Self> {
+        Self::from_dir_with_residency(dir, offload_policy, core_llm::LayerResidency::Resident)
+    }
+
+    /// Like [`from_dir_with_policy`](Self::from_dir_with_policy), additionally honoring
+    /// `layer_residency` (`SW-7428` / `OPT-1`): under `Sequential`, decoder layers stream per pass
+    /// instead of remaining resident.
+    pub fn from_dir_with_residency(
+        dir: impl AsRef<Path>,
+        offload_policy: core_llm::OffloadPolicy,
+        layer_residency: core_llm::LayerResidency,
+    ) -> Result<Self> {
         let dir = dir.as_ref();
         let text = crate::__model_input_reader!(
             std::fs::read_to_string(dir.join("config.json")),
@@ -278,23 +307,76 @@ impl JoyCaptionModel {
             .ok_or_else(|| Error::Config("joycaption: config.json has no text_config".into()))?;
         let llama_cfg = ModelConfig::from_json(tc)?;
         let projector_activation = ProjectorActivation::from_config(&v)?;
+        let vision_cfg = v
+            .get("vision_config")
+            .map(SiglipVisionConfig::from_json)
+            .unwrap_or_default();
 
-        let w = Weights::from_dir(dir)?;
-        let language = CausalLm::from_weights(&w, "language_model", llama_cfg)?;
-        let vision = SiglipVisionTower::from_weights(
-            &w,
-            "vision_tower.vision_model",
-            SiglipVisionConfig::default(),
-        )?;
+        let stage_vision = offload_policy.is_sequential();
+        let stream_layers = layer_residency.is_sequential();
+        let staged = if stage_vision {
+            Some(StagedSiglipVision::on_demand(
+                dir,
+                "vision_tower.vision_model",
+                vision_cfg,
+            )?)
+        } else {
+            None
+        };
+        let source = crate::residency::StreamedWeightsSource::Dir(dir.to_path_buf());
+        let w = if stream_layers {
+            source.open_non_layer_excluding(|name| {
+                stage_vision && name.starts_with("vision_tower.")
+            })?
+        } else if stage_vision {
+            Weights::from_dir_without(dir, |name| name.starts_with("vision_tower."))?
+        } else {
+            Weights::from_dir(dir)?
+        };
+        let language = if stream_layers {
+            let m =
+                CausalLm::build_sequential_lazy(&w, source, "language_model", llama_cfg, None, 1)?;
+            w.verify_accessed_gpu_view()?;
+            m.materialize_weights()?;
+            m
+        } else {
+            CausalLm::from_weights(&w, "language_model", llama_cfg)?
+        };
+        let vision = match staged {
+            Some(vision) => vision,
+            None => StagedSiglipVision::resident(SiglipVisionTower::from_weights(
+                &w,
+                "vision_tower.vision_model",
+                vision_cfg,
+            )?),
+        };
         let projector =
             LlavaProjector::from_weights(&w, "multi_modal_projector", projector_activation)?;
+        let processor = SiglipImageProcessor {
+            size: vision_cfg.image_size as usize,
+            ..SiglipImageProcessor::default()
+        };
         Ok(Self {
             vision,
             projector,
             language,
-            processor: SiglipImageProcessor::default(),
+            processor,
+            image_seq_length: vision_cfg.num_patches() as usize,
             load_report: w.native_load_report(),
+            offload_policy,
         })
+    }
+
+    /// Whether the SigLIP vision tower weights are currently resident in memory.
+    pub fn vision_encoder_loaded(&self) -> bool {
+        self.vision.is_loaded()
+    }
+
+    /// The decoder layer streaming observation record, or `None` when layers are resident.
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.language.stream_observation()
     }
 
     /// The language config.
@@ -305,10 +387,26 @@ impl JoyCaptionModel {
     /// Encode `pixels` (interleaved RGB8, `width*height*3` bytes) into projected image features
     /// `[1, IMAGE_SEQ_LENGTH, hidden]` (f32).
     pub fn image_features(&self, pixels: &[u8], width: usize, height: usize) -> Result<Array> {
+        let _small_pieces = self
+            .offload_policy
+            .is_sequential()
+            .then(crate::models::qwen35::qwen4::SmallPieces::begin);
+        let release_guard = self
+            .offload_policy
+            .is_sequential()
+            .then(|| self.vision.release_guard());
         let pix = self.processor.preprocess(pixels, width, height)?;
-        let out = self.vision.forward(&pix)?;
+        let out = self.vision.get()?.forward(&pix)?;
         let feat = select_vision_feature(&out, VISION_FEATURE_LAYER)?;
-        self.projector.forward(&feat)
+        let projected = self.projector.forward(&feat)?;
+        if self.offload_policy.is_sequential() {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            mlx_layers::exec_policy::MlxExecPolicy::new()
+                .materialize(&projected)
+                .map_err(|e| Error::Msg(format!("joycaption vision materialize: {e}")))?;
+        }
+        drop(release_guard);
+        Ok(projected)
     }
 
     /// Generate a caption from a tokenized prompt (containing a single [`IMAGE_TOKEN_ID`]) and the
@@ -333,9 +431,13 @@ impl JoyCaptionModel {
         if cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
+        let _small_pieces = self
+            .offload_policy
+            .is_sequential()
+            .then(crate::models::qwen35::qwen4::SmallPieces::begin);
 
         // Splice the (bf16) image rows into the (bf16) token embeddings, then decode in bf16.
-        let expanded = expand_image_tokens(prompt_ids);
+        let expanded = expand_image_tokens_with(prompt_ids, self.image_seq_length);
         let ids_arr = input_ids(&expanded);
         let embeds = self.language.embed(&ids_arr)?;
         let feat_bf16 = image_features.as_dtype(Dtype::Bfloat16)?;
@@ -401,7 +503,12 @@ impl JoyCaptionProvider {
             ));
         }
         let dir = spec.source_path();
-        let model = JoyCaptionModel::from_dir(dir).map_err(to_core)?;
+        let model = JoyCaptionModel::from_dir_with_residency(
+            dir,
+            spec.offload_policy,
+            spec.layer_residency,
+        )
+        .map_err(to_core)?;
         let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))?;
         spec.verify_source_pins()?;
         Ok(Self {
@@ -410,6 +517,18 @@ impl JoyCaptionProvider {
             tokenizer,
             speculative_default: core_llm::defaults::MLX.speculative,
         })
+    }
+
+    /// Whether the SigLIP vision tower weights are currently resident in memory.
+    pub fn vision_encoder_loaded(&self) -> bool {
+        self.model.vision_encoder_loaded()
+    }
+
+    /// The decoder layer streaming observation record, or `None` when layers are resident.
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.model.stream_observation()
     }
 
     /// Render the request's messages into the model's LLaVA chat prompt + the single image.
@@ -517,8 +636,9 @@ impl TextLlm for JoyCaptionProvider {
             .into_iter()
             .map(|id| id as i32)
             .collect();
-        // Prompt length the engine sees = expanded (image token → IMAGE_SEQ_LENGTH rows).
-        let prompt_len = expand_image_tokens(&prompt_ids).len() as u32;
+        // Prompt length the engine sees = expanded (image token → image_seq_length rows).
+        let prompt_len =
+            expand_image_tokens_with(&prompt_ids, self.model.image_seq_length).len() as u32;
 
         core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
         let features = self
@@ -935,7 +1055,9 @@ mod tests {
             .linear("multi_modal_projector.linear_2", text_hidden, text_hidden);
         let weights = w.weights();
         JoyCaptionModel {
-            vision: SiglipVisionTower::from_weights(&weights, v, vision_cfg).unwrap(),
+            vision: StagedSiglipVision::resident(
+                SiglipVisionTower::from_weights(&weights, v, vision_cfg).unwrap(),
+            ),
             projector: LlavaProjector::from_weights(
                 &weights,
                 "multi_modal_projector",
@@ -945,6 +1067,8 @@ mod tests {
             language: tiny_llama(VOCAB),
             load_report: weights.native_load_report(),
             processor: SiglipImageProcessor::default(),
+            image_seq_length: IMAGE_SEQ_LENGTH,
+            offload_policy: core_llm::OffloadPolicy::Resident,
         }
     }
 

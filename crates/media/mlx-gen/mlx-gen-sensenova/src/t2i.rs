@@ -1134,6 +1134,7 @@ impl T2iModel {
         opts: &T2iOptions,
         mut reporter: Option<StepReporter>,
     ) -> Result<Vec<Array>> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         let cell = self.patch_size * self.merge_size;
         let token_h = height / cell;
         let token_w = width / cell;
@@ -2258,6 +2259,7 @@ impl T2iModel {
         driver_state: &mut DriverRunState,
         hooks: &mut StepHooks<'_, Array>,
     ) -> Result<Array> {
+        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         let attention = attention_plan(opts, Some(cancel));
         let has_img = cache_img.is_some();
         let has_uncond = cache_uncond.is_some();

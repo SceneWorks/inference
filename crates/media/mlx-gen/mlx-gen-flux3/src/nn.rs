@@ -35,6 +35,7 @@ pub struct Loader<'a> {
 }
 
 /// The packed `<stem>.weight` targets of an MLX affine package and their exact parameters.
+#[derive(Clone)]
 pub struct AffineTargets {
     pub targets: std::collections::BTreeSet<String>,
     pub bits: i32,
@@ -98,6 +99,7 @@ impl Loader<'_> {
 
 /// `nn.Linear(bias=False)` as the repo's [`AdaptableLinear`]: the bare forward is `x·Wᵀ`, and an
 /// installed LoRA (sc-26239) adds its residual on top.
+#[derive(Clone)]
 pub struct Linear {
     inner: AdaptableLinear,
     compute: Dtype,
@@ -126,10 +128,25 @@ impl Linear {
     /// Normal inference residual arithmetic is deliberate: source mixed precision and
     /// generation reload must use the same cast/alpha/rank convention.
     pub fn replace_training_lora(&mut self, down: Array, up: Array, scale: f64) -> Result<()> {
-        if self.is_quantized() {
+        self.replace_training_lora_with_qlora(down, up, scale, false)
+    }
+
+    /// Functional training reinjection with optional QLoRA opt-in (`SW-7436`): when
+    /// `allow_quantized_base` is `true`, packed MLX affine Q4/Q8 bases are admitted as frozen
+    /// QLoRA hosts (FP8 bases remain refused).
+    pub fn replace_training_lora_with_qlora(
+        &mut self,
+        down: Array,
+        up: Array,
+        scale: f64,
+        allow_quantized_base: bool,
+    ) -> Result<()> {
+        let allowed_quant =
+            allow_quantized_base && self.inner.is_quantized() && self.inner.fp8_base().is_none();
+        if self.is_quantized() && !allowed_quant {
             return Err(Error::Unsupported(
                 "flux3 training: a packed MLX affine base has no differentiable dense weight; \
-                 train on the original dense package"
+                 train on the original dense package or opt into qlora_quantized_base for affine Q4/Q8"
                     .into(),
             ));
         }
@@ -150,6 +167,62 @@ impl Linear {
                 b: up.transpose_axes(&[1, 0])?.as_dtype(self.compute)?,
                 scale: scale as f32,
             }]);
+        Ok(())
+    }
+
+    /// Append this projection's traced LoRA `(a, b)` arrays to `out` so `mlx_rs::transforms::checkpoint`
+    /// threads them explicitly across a checkpointed block boundary.
+    pub(crate) fn push_training_lora_arrays(&self, out: &mut Vec<Array>) -> Result<()> {
+        for adapter in self.inner.adapters() {
+            match adapter {
+                mlx_gen::adapters::Adapter::Lora { a, b, .. } => {
+                    out.push(a.clone());
+                    out.push(b.clone());
+                }
+                _ => {
+                    return Err(Error::Unsupported(
+                        "flux3 checkpoint: only plain additive LoRA adapters are supported".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebind this cloned projection's LoRA `(a, b)` arrays from the checkpoint closure's traced
+    /// input slice `arrays`, preserving each adapter's scalar `scale`.
+    pub(crate) fn rebind_training_lora_arrays(
+        &mut self,
+        arrays: &[Array],
+        cursor: &mut usize,
+    ) -> Result<()> {
+        if self.inner.adapters().is_empty() {
+            return Ok(());
+        }
+        let mut rebound = Vec::with_capacity(self.inner.adapters().len());
+        for adapter in self.inner.adapters() {
+            match adapter {
+                mlx_gen::adapters::Adapter::Lora { scale, .. } => {
+                    if *cursor + 2 > arrays.len() {
+                        return Err(Error::Msg(
+                            "flux3 checkpoint: adapter factor input underflow".into(),
+                        ));
+                    }
+                    rebound.push(mlx_gen::adapters::Adapter::Lora {
+                        a: arrays[*cursor].clone(),
+                        b: arrays[*cursor + 1].clone(),
+                        scale: *scale,
+                    });
+                    *cursor += 2;
+                }
+                _ => {
+                    return Err(Error::Unsupported(
+                        "flux3 checkpoint: only plain additive LoRA adapters are supported".into(),
+                    ));
+                }
+            }
+        }
+        self.inner.set_adapters(rebound);
         Ok(())
     }
 
@@ -189,7 +262,7 @@ pub fn layer_norm_f32(x: &Array) -> Result<Array> {
 /// (SW-6140), the same three-op chain as this crate's private copy.
 pub fn layernorm_modulation(x: &Array, scale: &Array, shift: &Array) -> Result<Array> {
     let norm = layer_norm_f32(x)?;
-    mlx_gen::nn::modulate_eager(&norm, scale, shift, true)
+    mlx_gen::nn::modulate(&norm, scale, shift, true)
 }
 
 /// `rmsnorm_rope(x, scale, freqs)`: per-head RMSNorm in f32 with an f32 gain, then the adjacent-pair
@@ -214,6 +287,33 @@ pub fn rmsnorm_rope(x: &Array, scale: &Array, cos: &Array, sin: &Array) -> Resul
         mlx_gen::qkv::RopeDtype::Promoted,
     )?;
     Ok(out.as_dtype(x.dtype())?)
+}
+
+thread_local! {
+    static REQUEST_ATTN_BUDGET: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Scope an explicit attention score-element budget for MLX FLUX 3 packed attention.
+pub fn with_attention_budget<T>(budget: Option<u64>, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<u64>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            REQUEST_ATTN_BUDGET.set(self.0);
+        }
+    }
+    let previous = REQUEST_ATTN_BUDGET.replace(budget);
+    let _guard = Guard(previous);
+    f()
+}
+
+fn active_attn_policy() -> AttnPolicy<'static> {
+    match REQUEST_ATTN_BUDGET.get() {
+        Some(budget) => AttnPolicy::dense().with_plan(mlx_gen::AttentionPlan::budgeted(
+            mlx_gen::gen_core::attention::AttentionBudget::from_score_elements(budget, true),
+        )),
+        None => AttnPolicy::dense(),
+    }
 }
 
 /// `packed_attention(q, k, v, bounds)`: per-sample SDPA over `[1, H, L, D]` (samples never attend
@@ -244,7 +344,7 @@ pub fn packed_attention(
             };
             (slice(&q)?, slice(&k)?, slice(&v)?)
         };
-        let o = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
+        let o = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, active_attn_policy())?;
         Ok(o.transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[end - start, h * d])?)
     };
@@ -314,7 +414,7 @@ pub fn packed_attention_pag(
                 &v_sample,
                 scale,
                 AttnMask::None,
-                AttnPolicy::dense(),
+                active_attn_policy(),
             )?
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[end - img_end, h * d])?;
@@ -528,5 +628,33 @@ mod affine_tests {
         assert!(mlx_rs::ops::array_eq(&early, &v_lhd, false)
             .unwrap()
             .item::<bool>());
+    }
+
+    #[test]
+    fn compiled_flux3_layernorm_modulation_matches_eager() {
+        let x = Array::from_slice(&[1.0f32, -0.5, 0.25, 2.0, -1.0, 0.5, 1.5, -0.25], &[2, 4]);
+        let scale = Array::from_slice(&[0.25f32, -0.5, 1.0, 0.125], &[1, 4]);
+        let shift = Array::from_slice(&[-0.25f32, 0.75, -0.5, 0.5], &[1, 4]);
+
+        mlx_gen::nn::set_compile_glue(false);
+        let eager = layernorm_modulation(&x, &scale, &shift).unwrap();
+
+        let _guard = mlx_gen::nn::CompileGlueGuard::enable();
+        let scope =
+            mlx_gen::diagnostics::begin_observed_request("flux3-opt16-epilogue-parity", "flux3")
+                .unwrap();
+        let compiled = layernorm_modulation(&x, &scale, &shift).unwrap();
+        let report = scope.finish();
+
+        assert!(
+            mlx_gen::nn::max_rel_diff(&compiled, &eager) <= mlx_gen::nn::COMPILED_GLUE_F32_ULP_TOL
+        );
+        assert!(report.counters.iter().any(|c| matches!(
+            c,
+            mlx_gen::diagnostics::DiagnosticCounter::Compile {
+                site: mlx_gen::exec_policy::SITE_MODULATE,
+                ..
+            }
+        )));
     }
 }

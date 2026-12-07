@@ -2,6 +2,10 @@
 //! layout and its step loss.
 
 use super::*;
+use mlx_gen::train::block_swap::{
+    mlx_exception, partition_params_by_prefix, plan_block_residency, streamed_checkpointed_vjp,
+    BlockParamSlice, BlockSwapDiagnostics, LazyBlockWeights,
+};
 
 impl LtxTrainer {
     pub(super) fn train_23_impl(
@@ -209,6 +213,30 @@ impl LtxTrainer {
         // never auto-forced — a run that would OOM is caught instead by the fail-fast pre-flight guard
         // above, which recommends this flag rather than silently changing the user's training dynamics.
         let use_checkpoint = cfg.gradient_checkpointing;
+        let approx_block_bytes = {
+            let inner = self.cfg.inner_dim() as u64;
+            (inner * inner * 12) * 2
+        };
+        let approx_trunk_bytes = (self.cfg.inner_dim() as u64) * (self.cfg.inner_dim() as u64) * 4;
+        let effective_budget = match (
+            mlx_gen::memory::recommended_working_set_bytes(),
+            cfg.memory_limit_bytes,
+        ) {
+            (Some(hw), Some(limit)) => Some(hw.min(limit)),
+            (hw, limit) => hw.or(limit),
+        };
+        let residency_plan = plan_block_residency(
+            cfg,
+            approx_trunk_bytes,
+            vec![approx_block_bytes; n_layers],
+            0,
+            effective_budget,
+        )?;
+        let use_streamed_blocks =
+            use_checkpoint && residency_plan.is_streamed() && self.transformer_source.is_some();
+        if use_streamed_blocks {
+            transformer.release_resident_blocks();
+        }
         let checkpoint_block: Option<&[Vec<BlockLoraRef>]> = if use_checkpoint {
             Some(&block_targets)
         } else {
@@ -221,13 +249,7 @@ impl LtxTrainer {
         // block recompute already covers attention; nesting would recompute it twice for no win).
         transformer.set_sdpa_checkpoint(!use_checkpoint);
 
-        // AdamW with wd=0 is identical to Adam, so the one optimizer covers both choices.
-        let weight_decay = if cfg.optimizer.eq_ignore_ascii_case("adam") {
-            0.0
-        } else {
-            cfg.weight_decay
-        };
-        let mut opt = TrainOptimizer::from_config(&cfg.optimizer, cfg.learning_rate, weight_decay)?;
+        let mut opt = mlx_gen::train::trainer_loop::adapter_optimizer(cfg)?;
 
         let accum = cfg.gradient_accumulation.max(1);
         let (total_updates, warmup_updates) =
@@ -310,23 +332,42 @@ impl LtxTrainer {
                     cfg.seed.wrapping_add(step as u64).wrapping_mul(2) + 1,
                 )?),
             )?;
-            let (losses, grads) = compute_step_loss_grads(
-                transformer,
-                &params,
-                &targets,
-                alpha,
-                rank,
-                clean,
-                ctx,
-                positions,
-                sigma,
-                &noise,
-                mae,
-                mask_weight.as_ref(),
-                checkpoint_block,
-                compute_dtype,
-                aux,
-            )?;
+            let (losses, grads) = if use_streamed_blocks {
+                let (losses, grads, _) = compute_step_loss_grads_streamed(
+                    transformer,
+                    self.transformer_source.as_ref(),
+                    &params,
+                    alpha,
+                    clean,
+                    ctx,
+                    positions,
+                    sigma,
+                    &noise,
+                    mae,
+                    mask_weight.as_ref(),
+                    &block_targets,
+                    aux,
+                )?;
+                (losses, grads)
+            } else {
+                compute_step_loss_grads(
+                    transformer,
+                    &params,
+                    &targets,
+                    alpha,
+                    rank,
+                    clean,
+                    ctx,
+                    positions,
+                    sigma,
+                    &noise,
+                    mae,
+                    mask_weight.as_ref(),
+                    checkpoint_block,
+                    compute_dtype,
+                    aux,
+                )?
+            };
             last_loss = losses.total;
             steps_run = step;
             accumulate_grads(&mut accumulated, grads)?;
@@ -373,6 +414,11 @@ impl LtxTrainer {
             // current factors concretely for the forward-only render (the next step's traced `loss_fn`
             // re-installs them); a render failure logs and is skipped, never failing the training run.
             if sampling_enabled && cfg.sample_every > 0 && step % cfg.sample_every == 0 {
+                if use_streamed_blocks {
+                    if let Some(src) = self.transformer_source.as_ref() {
+                        transformer.restore_blocks_from_source(src)?;
+                    }
+                }
                 let lora_dtype = (compute_dtype != Dtype::Float32).then_some(compute_dtype);
                 install_train_lora(transformer, &params, &targets, alpha, rank, lora_dtype)?;
                 let total = sample_ctxs.len() as u32;
@@ -414,6 +460,9 @@ impl LtxTrainer {
                             ));
                         }
                     }
+                }
+                if use_streamed_blocks {
+                    transformer.release_resident_blocks();
                 }
             }
         }
@@ -655,4 +704,110 @@ pub(super) fn compute_step_loss_grads(
         aux: aux_on.then(|| val[2].item::<f32>()),
     };
     Ok((losses, grads))
+}
+
+/// 1-block-window streamed checkpointed step (`SW-7433` / OPT-6) for LTX-2.3 via the shared
+/// [`streamed_checkpointed_vjp`] driver.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compute_step_loss_grads_streamed(
+    dit: &LtxDiT,
+    source: Option<&LazyBlockWeights>,
+    params: &LoraParams,
+    alpha: f32,
+    clean: &Array,
+    context: &Array,
+    positions: &Array,
+    sigma: f32,
+    noise: &Array,
+    mae: bool,
+    mask_weight: Option<&Array>,
+    block_targets: &[Vec<BlockLoraRef>],
+    aux: Option<AuxStep<'_>>,
+) -> Result<(StepLosses, LoraParams, BlockSwapDiagnostics)> {
+    let (diffusion_on, aux_on) = match &aux {
+        Some(a) => (a.plan.diffusion, !a.plan.aux.is_empty()),
+        None => (true, false),
+    };
+    let one_minus = Array::from_slice(&[1.0 - sigma], &[1]);
+    let s = Array::from_slice(&[sigma], &[1]);
+    let x_t = add(&multiply(clean, &one_minus)?, &multiply(noise, &s)?)?;
+    let x_t_f32 = x_t.clone();
+    let target = subtract(noise, clean)?;
+    let timestep = Array::from_slice(&[sigma], &[1, 1]);
+    let pre = dit.train_preprocess(&x_t, &timestep, context, positions)?;
+    mlx_gen::exec_policy::materialize_all(
+        [
+            &pre.ts_emb,
+            &pre.emb_ts,
+            &pre.context,
+            &pre.cos,
+            &pre.sin,
+            &target,
+            &x_t_f32,
+        ]
+        .into_iter()
+        .chain(pre.prompt_ts.as_ref())
+        .chain(mask_weight),
+    )?;
+
+    let num_blocks = dit.num_blocks();
+    let prefixes: Vec<String> = (0..num_blocks)
+        .map(|i| format!("transformer_blocks.{i}."))
+        .collect();
+    let (block_slices, _non_block) = partition_params_by_prefix(params, &prefixes);
+    let empty_tail = BlockParamSlice::default();
+
+    let step_out = streamed_checkpointed_vjp(
+        num_blocks,
+        vec![pre.x.clone()],
+        params,
+        &block_slices,
+        &empty_tail,
+        true,
+        |layer| match source {
+            Some(src) => {
+                let view = src.open_view()?;
+                dit.load_train_block(&view, layer)
+            }
+            None => dit.clone_train_block(layer),
+        },
+        |layer, blk, state, blk_params| {
+            let refs = block_targets.get(layer).map(Vec::as_slice).unwrap_or(&[]);
+            let out =
+                LtxDiT::forward_train_block(blk, &state[0], &pre, None, refs, blk_params, alpha)?;
+            Ok(vec![out])
+        },
+        |state, _tail_params| {
+            let v = dit
+                .train_output_head(&state[0], &pre.emb_ts)
+                .map_err(mlx_exception)?;
+            let diffusion = if diffusion_on {
+                let diff = subtract(&v, &target)?;
+                Some(reduce_loss(&diff, mask_weight, mae)?)
+            } else {
+                None
+            };
+            let aux_term = match &aux {
+                Some(a) if aux_on => {
+                    let x0_hat = Parameterization::FlowNoiseMinusX0 { sigma }
+                        .recover_x0(&x_t_f32, &v.as_dtype(Dtype::Float32)?)
+                        .and_then(|x| unflatten_latent(&x, a.latent_hw))
+                        .map_err(mlx_exception)?;
+                    a.path
+                        .aux_loss(a.plan, a.image, &x0_hat)
+                        .map_err(mlx_exception)?
+                        .map(|t| t.weighted)
+                }
+                _ => None,
+            };
+            combine_step_loss(diffusion, aux_term).map_err(mlx_exception)
+        },
+    )?;
+
+    let losses = StepLosses {
+        total: step_out.loss,
+        diffusion: diffusion_on.then_some(step_out.loss),
+        aux: None,
+    };
+    Ok((losses, step_out.grads, step_out.diagnostics))
 }

@@ -366,6 +366,7 @@ pub struct CandleStarVectorProvider {
     /// the defaults table ([`core_llm::defaults`], E5). The captioner runs no proposer, so a
     /// non-`off` default is reported as the named no-proposer fallback, as an explicit one is.
     speculative_default: core_llm::Speculative,
+    offload_policy: core_llm::OffloadPolicy,
 }
 /// The load's NVFP4 refusal (sc-24139): NVFP4 is not served for StarVector-1B (the Llama
 /// provider serves it for the qwen3_5 hybrid and the llama family, sc-24135 / sc-24140), and
@@ -394,9 +395,36 @@ impl CandleStarVectorProvider {
         let dir = spec.source_path();
         read_config(dir).map_err(to_core)?;
         let device = crate::device::select_eager_device().map_err(to_core)?;
-        let weights = Weights::from_dir(dir, &device).map_err(to_core)?;
+        let stage_vision = spec.offload_policy.is_sequential();
+        let sequential_layers = spec.layer_residency.is_sequential();
+        let staged_vision = stage_vision
+            .then(|| crate::models::starvector::StagedStarVectorClip::on_demand(dir, &device))
+            .transpose()
+            .map_err(to_core)?;
+        let headers = (stage_vision || sequential_layers)
+            .then(|| crate::provider::snapshot_tensor_headers(dir))
+            .transpose()?;
+        let weights = if sequential_layers {
+            let source = crate::residency::StreamedWeightsSource::from_path(dir);
+            source.open_non_layer_excluding(&device, |name| {
+                stage_vision && crate::models::StarVectorClip::is_vision_tensor(name)
+            })
+        } else if stage_vision {
+            Weights::from_dir_without(
+                dir,
+                &device,
+                crate::models::StarVectorClip::is_vision_tensor,
+            )
+        } else {
+            Weights::from_dir(dir, &device)
+        }
+        .map_err(to_core)?;
         for key in REQUIRED_WEIGHT_KEYS {
-            if !weights.contains(key) {
+            let present = match &headers {
+                Some(h) => h.contains_key(*key),
+                None => weights.contains(key),
+            };
+            if !present {
                 return Err(core_llm::Error::Load(format!(
                     "starvector missing checkpoint tensor `{key}`"
                 )));
@@ -411,6 +439,43 @@ impl CandleStarVectorProvider {
         let descriptor = descriptor();
         let svg = svg_descriptor();
         validate_loaded_svg_context_cap("StarVector-1B", &descriptor, &svg, prompt.len())?;
+        let model = if sequential_layers {
+            let vision = match staged_vision {
+                Some(v) => v,
+                None => crate::models::starvector::StagedStarVectorClip::resident(
+                    crate::models::StarVectorClip::from_weights(&weights).map_err(to_core)?,
+                ),
+            };
+            let decoder = crate::models::StarVectorDecoder::from_source_sequential(
+                &weights,
+                crate::residency::StreamedWeightsSource::from_path(dir),
+                crate::models::starvector::StarVectorDecoderGeometry::STARVECTOR_1B,
+                1,
+            )
+            .map_err(to_core)?;
+            StarVectorModel::from_staged_with_decoder(
+                vision,
+                &weights,
+                decoder,
+                spec.offload_policy,
+            )
+            .map_err(to_core)?
+        } else {
+            match staged_vision {
+                Some(vision) => {
+                    let decoder = crate::models::StarVectorDecoder::from_weights(&weights)
+                        .map_err(to_core)?;
+                    StarVectorModel::from_staged_with_decoder(
+                        vision,
+                        &weights,
+                        decoder,
+                        core_llm::OffloadPolicy::Sequential,
+                    )
+                    .map_err(to_core)?
+                }
+                None => StarVectorModel::from_weights(&weights).map_err(to_core)?,
+            }
+        };
         spec.verify_source_pins()?;
         Ok(Self {
             descriptor,
@@ -418,11 +483,32 @@ impl CandleStarVectorProvider {
             processor: StarVectorImageProcessor::default(),
             tokenizer,
             prompt,
-            model: Mutex::new(StarVectorModel::from_weights(&weights).map_err(to_core)?),
+            model: Mutex::new(model),
             native_census: weights.native_census(),
             speculative_default: crate::device::decode_defaults(&device).speculative,
+            offload_policy: spec.offload_policy,
             device,
         })
+    }
+
+    /// Whether the CLIP vision tower is currently resident on the device.
+    pub fn vision_encoder_loaded(&self) -> bool {
+        self.model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .vision_encoder_loaded()
+    }
+
+    /// Decoder layer-streaming observation handle when loaded with
+    /// `LoadSpec::layer_residency == Sequential` (`SW-7428` / `OPT-1`).
+    pub fn stream_observation(
+        &self,
+    ) -> Option<std::sync::Arc<crate::residency::StreamObservation>> {
+        self.model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stream_observation()
+            .cloned()
     }
 }
 pub fn descriptor() -> core_llm::TextLlmDescriptor {
@@ -645,6 +731,10 @@ impl CandleStarVectorProvider {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let result = (|| {
+            let _small = self
+                .offload_policy
+                .is_sequential()
+                .then(crate::models::qwen35::qwen4::SmallPieces::begin);
             let vision = model.image_embeddings(&pixels).map_err(to_core)?;
             let ids = input_ids(&self.prompt, pixels.device())
                 .map_err(|e| core_llm::Error::Msg(e.to_string()))?;

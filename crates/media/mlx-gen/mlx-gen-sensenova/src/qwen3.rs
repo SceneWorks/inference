@@ -21,14 +21,14 @@
 //! interleaved generation) is resolved in sc-3190, where the correct behaviour is defined.
 
 use mlx_rs::fast::rms_norm;
-use mlx_rs::ops::{add, concatenate_axis, matmul, multiply, split};
+use mlx_rs::ops::{add, concatenate_axis, matmul, split};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionOp, AttentionPlan, AttnMask};
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
-use mlx_gen::nn::{repeat_kv, silu};
+use mlx_gen::nn::{repeat_kv, swiglu};
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, Quant, Result};
 
@@ -179,7 +179,7 @@ impl Mlp {
     }
 
     fn forward(&self, x: &Array) -> Result<Array> {
-        let gated = multiply(&silu(&self.gate.forward(x)?)?, &self.up.forward(x)?)?;
+        let gated = swiglu(&self.gate.forward(x)?, &self.up.forward(x)?)?;
         self.down.forward(&gated)
     }
 

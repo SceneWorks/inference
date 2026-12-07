@@ -39,7 +39,8 @@ pub use batch::{
 pub use block_draft::{BlockDraftProposer, TappedCausalLm, TappedQwen35};
 pub use cancel::CancelFlag;
 pub use continuous::{
-    generate_continuous, generate_continuous_qwen35, BatchExactness, ContinuousConfig,
+    generate_continuous, generate_continuous_qwen35, generate_continuous_qwen35_speculative,
+    BatchExactness, ContinuousConfig, ContinuousSpeculative, ContinuousSpeculativeOutput,
 };
 pub use engine::{
     generate_speculative, generate_speculative_adaptive, generate_speculative_monitored,
@@ -49,10 +50,11 @@ pub use engine::{
 };
 pub use gemma4_batch::{generate_gemma4_speculative_batch, BatchedGemma4SpeculativeOutcome};
 pub use graph::{
-    cuda_graphs_enabled, cuda_graphs_scope, graph_param_cache_load_bytes, graph_tally,
-    graph_workspace_admission_bytes, graph_workspace_admission_bytes_with_hidden_row,
-    graph_workspace_tree_admission_bytes, set_cuda_graphs, CudaGraphsScope, GraphRunner,
-    GraphTally, GraphWorkspace, CUDA_GRAPHS_ENV, PARAM_CACHE_ADMISSION_BYTES,
+    cuda_graphs_default_for, cuda_graphs_enabled, cuda_graphs_scope, graph_param_cache_load_bytes,
+    graph_tally, graph_workspace_admission_bytes, graph_workspace_admission_bytes_with_hidden_row,
+    graph_workspace_tree_admission_bytes, set_cuda_graphs, CudaGraphsScope, GraphCensus,
+    GraphRunner, GraphState, GraphTally, GraphWorkspace, CUDA_GRAPHS_ENV,
+    PARAM_CACHE_ADMISSION_BYTES,
 };
 pub use prefix::{
     generate_cached, prefill_restored, prefill_restored_with_plan, Boundary, PrefixCache,
@@ -98,21 +100,21 @@ pub(super) fn record_lane_token(
         tok,
         history,
         next_token,
-        None,
+        None::<&mut dyn ConstraintMask>,
         None,
         on_event,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn record_lane_token_with_stop<'obj>(
+pub(super) fn record_lane_token_with_stop<M: ConstraintMask + ?Sized>(
     sched: &mut Scheduler,
     seq: SeqId,
     request_index: usize,
     tok: i32,
     history: &mut Vec<i32>,
     next_token: &mut i32,
-    constraint: Option<&mut (dyn ConstraintMask + 'obj)>,
+    constraint: Option<&mut M>,
     should_stop: Option<&dyn Fn() -> bool>,
     on_event: &mut dyn FnMut(usize, DecodeEvent),
 ) -> LaneStep {

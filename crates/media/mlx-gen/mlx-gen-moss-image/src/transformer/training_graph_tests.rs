@@ -28,8 +28,7 @@ fn moss_adamw_bias_correction_resume_and_fixed_batch_descent() {
         ])
     };
     let mut params = initial();
-    let mut opt =
-        TrainOptimizer::from_config("adamw", cfg.learning_rate, cfg.weight_decay).unwrap();
+    let mut opt = TrainOptimizer::from_training_config(&cfg).unwrap();
     let mut reference = [1f64, -2.];
     let (mut first, mut second) = ([0f64; 2], [0f64; 2]);
     let directory = tempfile::tempdir().unwrap();
@@ -86,8 +85,7 @@ fn moss_adamw_bias_correction_resume_and_fixed_batch_descent() {
         }
         if update == 1 {
             opt.save_state(&checkpoint).unwrap();
-            let mut loaded =
-                TrainOptimizer::from_config("adamw", cfg.learning_rate, cfg.weight_decay).unwrap();
+            let mut loaded = TrainOptimizer::from_training_config(&cfg).unwrap();
             loaded.load_state_checked(&checkpoint, &params, 2).unwrap();
             resumed = Some((loaded, params.clone()));
             let (arrays, metadata) =
@@ -110,9 +108,7 @@ fn moss_adamw_bias_correction_resume_and_fixed_batch_descent() {
                 }
                 let file = directory.path().join("invalid.safetensors");
                 Array::save_safetensors(arrays.iter(), Some(&bad), &file).unwrap();
-                let mut rejected =
-                    TrainOptimizer::from_config("adamw", cfg.learning_rate, cfg.weight_decay)
-                        .unwrap();
+                let mut rejected = TrainOptimizer::from_training_config(&cfg).unwrap();
                 assert!(rejected.load_state_checked(&file, &params, 2).is_err());
             }
         }
@@ -177,8 +173,7 @@ fn moss_adamw_bias_correction_resume_and_fixed_batch_descent() {
         &cancel,
     )
     .unwrap();
-    let mut opt =
-        TrainOptimizer::from_config("adamw", cfg.learning_rate, cfg.weight_decay).unwrap();
+    let mut opt = TrainOptimizer::from_training_config(&cfg).unwrap();
     opt.update(&mut params, &grads, &cfg, 0, cfg.seed).unwrap();
     let (after, _) = crate::training::loss_grads(
         &mut model,

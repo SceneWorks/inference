@@ -237,7 +237,10 @@ pub use seal::{
     ArtifactSealProgress, ArtifactSealProgressState, PreparedFilePins, PreparedSourcePins,
     SingleFlight, SingleFlightGuard, SourceSeal,
 };
-pub use source::{FileStatFingerprint, OffloadPolicy, ResolvedFileIdentity, WeightsSource};
+pub use source::{
+    FileStatFingerprint, LayerResidency, OffloadPolicy, ResolvedFileIdentity, StreamObservation,
+    WeightsSource,
+};
 pub use speculative::tree::{
     build_lattice_tree, ngram_propose_tree, resolve_tree_verify, resolve_tree_verify_with,
     select_tree_graph_bucket, tree_workspace_rows, DraftLattice, DraftTree, LatticeSampler,
@@ -245,14 +248,15 @@ pub use speculative::tree::{
 };
 pub use speculative::{
     accept_greedy_run, accept_token, auto_block_draft_decision, auto_block_draft_tier,
-    auto_depth_not_admitted, auto_prefers_block_draft, decode_clock, demotion_threshold,
-    draft_compatibility, draft_load_refusal, draft_model_capabilities, draft_refusal,
-    draft_tokenizer_refusal, draft_unpriced_refusal, fit_draft_context,
+    auto_block_draft_verify, auto_depth_not_admitted, auto_prefers_block_draft, decode_clock,
+    demotion_threshold, draft_compatibility, draft_load_refusal, draft_model_capabilities,
+    draft_refusal, draft_tokenizer_refusal, draft_unpriced_refusal, fit_draft_context,
     gemma4_31b_draft_preference, gemma4_31b_preferred_proposer, greedy_commit,
     ngram_peek_match_len, ngram_propose, no_proposer_fallback, prompt_lookup_capabilities,
-    resolve_auto_candidates, resolve_speculative, resolve_speculative_with, settle_draft,
-    verify_depth_bound, with_decode_clock, withdraws_auto_block_draft, withdraws_auto_draft_model,
-    withdraws_mtp, Acceptance, AcceptanceMonitor, AdaptiveAction, AdaptiveSpeculativeController,
+    recommended_block_draft_verify, recommended_draft_lm_head_quantize, resolve_auto_candidates,
+    resolve_speculative, resolve_speculative_with, settle_draft, verify_depth_bound,
+    with_decode_clock, withdraws_auto_block_draft, withdraws_auto_draft_model, withdraws_mtp,
+    Acceptance, AcceptanceMonitor, AdaptiveAction, AdaptiveSpeculativeController,
     AdaptiveStepInput, AdaptiveStepPlan, AutoBlockDraftDecision, AutoCandidate,
     AutoCandidateContext, AutoSpeculativePlan, DecodeClock, DemotionBasis, Gemma4DraftPreference,
     MonitorDecision, PlainDecode, ProposerKind, ResidentQuantization, SpeculativePlan,
@@ -264,6 +268,7 @@ pub use speculative::{
     ADAPTIVE_TREE_DISABLE_ACCEPTANCE_RATIO, ADAPTIVE_TREE_GROW_ACCEPTANCE_RATIO,
     ADAPTIVE_TREE_SHRINK_ACCEPTANCE_RATIO, ADAPTIVE_UNTIMED_SWITCH_GAIN,
     AUTO_BLOCK_DRAFT_DECISIONS, AUTO_BLOCK_DRAFT_NOT_ADMITTED, AUTO_DRAFT_MODEL_NOT_ADMITTED,
+    BATCH_DRAFT_MODEL_UNSUPPORTED, BATCH_SPECULATIVE_NOT_ADMITTED,
     CANDLE_MTP_DEMOTE_BELOW_PER_EXTRA_DRAFT, CANDLE_PROMPT_LOOKUP_DEMOTE_BELOW_AT_ONE_DRAFT,
     CANDLE_PROMPT_LOOKUP_DEMOTE_BELOW_PER_EXTRA_DRAFT, CAPTIONER_NO_PREFIX_CACHE,
     CAPTIONER_NO_PROPOSER, CLEAR_LOSS_CONFIDENCE_Z, CLEAR_LOSS_GAIN, CLEAR_LOSS_MIN_TIMED_STEPS,

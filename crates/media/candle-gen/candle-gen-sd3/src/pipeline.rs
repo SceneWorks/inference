@@ -404,22 +404,56 @@ impl Pipeline {
         Ok(transformer)
     }
 
+    fn load_transformer_streamed(&self, window_size: usize) -> Result<Sd3Transformer> {
+        if !self.adapters.is_empty() {
+            return Err(CandleError::Msg(
+                "sd3: block streaming is unsupported with runtime adapters".into(),
+            ));
+        }
+        let packed_cfg = self.transformer_packed_config();
+        let packed_tier = packed_cfg.is_some();
+        if let Some(cfg) = &packed_cfg {
+            if cfg.group_size != candle_gen::quant::MLX_GROUP_SIZE as i32 {
+                return Err(CandleError::Msg(format!(
+                    "sd3 packed transformer/ tier declares quantization.group_size = {} but the \
+                     candle-gen-sd3 packed loaders assume the MLX default {} (sc-9474).",
+                    cfg.group_size,
+                    candle_gen::quant::MLX_GROUP_SIZE,
+                )));
+            }
+        }
+        let files = self.component_files("transformer")?;
+        Sd3Transformer::new_streamed(
+            &self.cfg,
+            files,
+            self.dtype,
+            &self.device,
+            self.quant,
+            packed_tier,
+            window_size,
+        )
+    }
+
     fn load_decoder(&self) -> Result<AutoEncoderKL> {
         load_vae(self.component_vb("vae")?)
     }
 
     /// Training-only staged text-encoder load. Callers cache every caption and drop this before the
-    /// dense MMDiT is loaded.
+    /// MMDiT is loaded.
     pub(crate) fn load_training_encoders(&self) -> Result<Sd3TextEncoders> {
         Sd3TextEncoders::load(&self.root, self.cfg.t5_seq_len, &self.device, self.dtype)
     }
 
-    /// Training-only dense MMDiT load with no inference adapters or quantization.
+    /// Training MMDiT load with no inference adapters; preserves any admitted QLoRA `self.quant`
+    /// (CPU-staged on-load Q4/Q8 quantization for dense snapshots or direct packed-tier load).
     pub(crate) fn load_training_transformer(&self) -> Result<Sd3Transformer> {
-        Ok(Sd3Transformer::new(
-            &self.cfg,
-            self.component_vb_on("transformer", &self.device)?,
-        )?)
+        self.load_transformer()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_cfg(mut self, cfg: Sd3Config) -> Self {
+        self.cfg = cfg;
+        self
     }
 
     /// Resolve the sorted list of `.safetensors` files in the snapshot component subdir `sub`
@@ -574,12 +608,15 @@ impl Pipeline {
     /// `run.plan().phase_output_size(0)`) inside `run.encode(|| ...)`, blends initial clean latents
     /// with seeded phase-0 noise at `denoise_sigmas[0]` (`full_sigmas[start_step]`), and runs
     /// [`render_core`] (`candle_gen::run_flow_sampler_spans`) across `run.plan().denoise_spans()`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_planned(
         &self,
         req: &GenerationRequest,
         run: &gen_core::RenderRun<'_, '_>,
         components: &Components,
         vae_encoder: Option<&VaeEncoder>,
+        decode_tiling: Option<&candle_gen::gen_core::tiling::TilingConfig>,
+        attn_scores_budget: Option<usize>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Image>> {
         let steps = req
@@ -612,7 +649,7 @@ impl Pipeline {
         let preview = request_preview(req, run.plan());
         run.begin_rendering()?;
         let images = candle_gen::for_each_image_seed(base_seed, req.count, |seed| {
-            render_core(
+            render_core_with_memory(
                 &components.transformer,
                 &components.vae,
                 &cond,
@@ -629,6 +666,8 @@ impl Pipeline {
                 clean.as_ref(),
                 0,
                 Some(run),
+                decode_tiling,
+                attn_scores_budget,
                 &req.cancel,
                 on_progress,
                 &preview,
@@ -639,11 +678,15 @@ impl Pipeline {
     }
 
     /// Planned request-authoritative staged execution over a compiled [`gen_core::RenderRun`] (`SW-6946`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_staged_planned(
         &self,
         req: &GenerationRequest,
         run: &gen_core::RenderRun<'_, '_>,
         start_step: usize,
+        decode_tiling: Option<&candle_gen::gen_core::tiling::TilingConfig>,
+        attn_scores_budget: Option<usize>,
+        stream_window_size: Option<usize>,
         on_progress: &mut dyn FnMut(Progress),
         verify: &dyn Fn() -> Result<()>,
     ) -> Result<Vec<Image>> {
@@ -699,7 +742,10 @@ impl Pipeline {
         candle_gen::check_cancel(&req.cancel)?;
         verify()?;
         let denoiser = SynchronizedPhase::new(
-            self.load_transformer()?,
+            match stream_window_size {
+                Some(window_size) => self.load_transformer_streamed(window_size)?,
+                None => self.load_transformer()?,
+            },
             self.device.clone(),
             "MMDiT and ordered adapters",
         );
@@ -720,6 +766,7 @@ impl Pipeline {
                 self.dtype,
                 clean.as_ref(),
                 run,
+                attn_scores_budget,
                 &req.cancel,
                 on_progress,
                 &preview,
@@ -736,7 +783,9 @@ impl Pipeline {
             candle_gen::execution::output_index(output_index);
             candle_gen::check_cancel(&req.cancel)?;
             on_progress(Progress::Decoding);
-            images.push(run.decode_phase(|| decode_image(&decoder, latent))?);
+            images.push(run.decode_phase(|| {
+                decode_image(&decoder, latent, decode_tiling, Some(&req.cancel))
+            })?);
         }
         decoder.release()?;
         run.finish_rendering();
@@ -756,6 +805,7 @@ fn request_preview<'a>(
 /// `uncond` is `Some`, distilled-single-eval when `None`), and VAE-decode. Decoupled from snapshot
 /// I/O so a test can drive it with a random-weight transformer + VAE.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(crate) fn render_core(
     transformer: &Sd3Transformer,
     vae: &AutoEncoderKL,
@@ -773,6 +823,55 @@ pub(crate) fn render_core(
     clean: Option<&Tensor>,
     start_step: usize,
     run: Option<&gen_core::RenderRun<'_, '_>>,
+    cancel: &gen_core::CancelFlag,
+    on_progress: &mut dyn FnMut(Progress),
+    preview: &candle_gen::preview::PreviewHook<'_>,
+) -> Result<Image> {
+    render_core_with_memory(
+        transformer,
+        vae,
+        cond,
+        uncond,
+        cfg_scale,
+        steps,
+        shift,
+        latent_hw,
+        seed,
+        device,
+        dtype,
+        sampler,
+        scheduler,
+        clean,
+        start_step,
+        run,
+        None,
+        None,
+        cancel,
+        on_progress,
+        preview,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_core_with_memory(
+    transformer: &Sd3Transformer,
+    vae: &AutoEncoderKL,
+    cond: &Sd3Conditioning,
+    uncond: Option<&Sd3Conditioning>,
+    cfg_scale: f32,
+    steps: usize,
+    shift: f32,
+    latent_hw: (usize, usize),
+    seed: u64,
+    device: Device,
+    dtype: DType,
+    sampler: Option<&str>,
+    scheduler: Option<&str>,
+    clean: Option<&Tensor>,
+    start_step: usize,
+    run: Option<&gen_core::RenderRun<'_, '_>>,
+    decode_tiling: Option<&candle_gen::gen_core::tiling::TilingConfig>,
+    attn_scores_budget: Option<usize>,
     cancel: &gen_core::CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
     preview: &candle_gen::preview::PreviewHook<'_>,
@@ -824,11 +923,24 @@ pub(crate) fn render_core(
         Some(preview),
         |latents, sigma| -> Result<Tensor> {
             let t = Tensor::from_vec(vec![sigma * 1000.0], (1,), &device)?;
-            let v_cond = transformer.forward(latents, &cond.context, &cond.pooled, &t)?;
+            let v_cond = transformer.forward_with_memory(
+                latents,
+                &cond.context,
+                &cond.pooled,
+                &t,
+                attn_scores_budget,
+                cancel,
+            )?;
             let v = match uncond {
                 Some(uncond) => {
-                    let v_uncond =
-                        transformer.forward(latents, &uncond.context, &uncond.pooled, &t)?;
+                    let v_uncond = transformer.forward_with_memory(
+                        latents,
+                        &uncond.context,
+                        &uncond.pooled,
+                        &t,
+                        attn_scores_budget,
+                        cancel,
+                    )?;
                     (&v_uncond + ((&v_cond - &v_uncond)? * cfg_scale as f64)?)?
                 }
                 None => v_cond,
@@ -843,8 +955,8 @@ pub(crate) fn render_core(
 
     on_progress(Progress::Decoding);
     match run {
-        Some(run) => run.decode_phase(|| decode_image(vae, &latents)),
-        None => decode_image(vae, &latents),
+        Some(run) => run.decode_phase(|| decode_image(vae, &latents, decode_tiling, Some(cancel))),
+        None => decode_image(vae, &latents, decode_tiling, Some(cancel)),
     }
 }
 
@@ -862,6 +974,7 @@ fn denoise_latents(
     dtype: DType,
     clean: Option<&Tensor>,
     run: &gen_core::RenderRun<'_, '_>,
+    attn_scores_budget: Option<usize>,
     cancel: &gen_core::CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
     preview: &candle_gen::preview::PreviewHook<'_>,
@@ -897,11 +1010,24 @@ fn denoise_latents(
         Some(preview),
         |latents, sigma| -> Result<Tensor> {
             let t = Tensor::from_vec(vec![sigma * 1000.0], (1,), &device)?;
-            let v_cond = transformer.forward(latents, &cond.context, &cond.pooled, &t)?;
+            let v_cond = transformer.forward_with_memory(
+                latents,
+                &cond.context,
+                &cond.pooled,
+                &t,
+                attn_scores_budget,
+                cancel,
+            )?;
             let v = match uncond {
                 Some(uncond) => {
-                    let v_uncond =
-                        transformer.forward(latents, &uncond.context, &uncond.pooled, &t)?;
+                    let v_uncond = transformer.forward_with_memory(
+                        latents,
+                        &uncond.context,
+                        &uncond.pooled,
+                        &t,
+                        attn_scores_budget,
+                        cancel,
+                    )?;
                     (&v_uncond + ((&v_cond - &v_uncond)? * cfg_scale as f64)?)?
                 }
                 None => v_cond,
@@ -916,11 +1042,17 @@ fn denoise_latents(
 /// VAE-decode the final latents `(1, 16, h, w)` to an RGB8 [`Image`]. The VAE applies its own
 /// `/scaling_factor + shift_factor` un-scale inside `decode`; the `[-1, 1]` output maps to `[0, 255]`
 /// u8.
-fn decode_image(vae: &AutoEncoderKL, latents: &Tensor) -> Result<Image> {
+fn decode_image(
+    vae: &AutoEncoderKL,
+    latents: &Tensor,
+    decode_tiling: Option<&candle_gen::gen_core::tiling::TilingConfig>,
+    cancel: Option<&gen_core::CancelFlag>,
+) -> Result<Image> {
     // (1, 3, H, W) in [-1, 1]
-    let tiling = candle_gen::gen_core::tiling::TilingConfig::spatial_only(1024, 0);
+    let default_tiling = candle_gen::gen_core::tiling::TilingConfig::spatial_only(1024, 0);
+    let tiling = decode_tiling.unwrap_or(&default_tiling);
     let decoded = vae
-        .decode_tiled(latents, &tiling, None)?
+        .decode_tiled(latents, tiling, cancel)?
         .to_dtype(DType::F32)?;
     let scaled = ((decoded.clamp(-1f32, 1f32)? + 1.0)? * 127.5)?;
     let img = candle_gen::round_rgb8(&scaled)?;
@@ -1300,7 +1432,7 @@ mod tests {
         let lat = 2usize;
         let clean = Tensor::randn(0f32, 1f32, (1, LATENT_CHANNELS, lat, lat), &device).unwrap();
         let clean_vec = clean.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let direct = decode_image(&vae, &clean).unwrap();
+        let direct = decode_image(&vae, &clean, None, None).unwrap();
 
         for steps in [1usize, 4usize] {
             let req = GenerationRequest {
@@ -1378,6 +1510,7 @@ mod tests {
                 DType::F32,
                 Some(&clean),
                 &staged_run,
+                None,
                 &cancel,
                 &mut |p: Progress| {
                     if matches!(p, Progress::Step { .. }) {
@@ -1395,7 +1528,7 @@ mod tests {
             assert_eq!(staged_denoise_steps, 0, "steps={steps}");
             assert_eq!(staged_vec, clean_vec, "steps={steps}");
             let staged_img = staged_run
-                .decode_phase(|| decode_image(&vae, &staged_latent))
+                .decode_phase(|| decode_image(&vae, &staged_latent, None, None))
                 .unwrap();
             staged_run.finish_rendering();
             assert_eq!(staged_img.pixels, direct.pixels, "steps={steps}");
@@ -1774,7 +1907,7 @@ mod tests {
         // across unplanned, planned resident (`render_core` with `Some(&run)`), and planned staged
         // (`denoise_latents` + `decode_image`) execution.
         let roundtrip = render(Some(&clean), steps);
-        let direct = decode_image(&vae, &clean).unwrap();
+        let direct = decode_image(&vae, &clean, None, None).unwrap();
         assert_eq!(
             roundtrip.pixels, direct.pixels,
             "start_step == steps must decode exactly vae.decode(clean) (empty tail, x_t = clean)"
@@ -1847,13 +1980,14 @@ mod tests {
             DType::F32,
             Some(&clean),
             &staged_run,
+            None,
             &cancel,
             &mut |_p: Progress| {},
             &preview,
         )
         .unwrap();
         let staged_roundtrip = staged_run
-            .decode_phase(|| decode_image(&vae, &staged_latent))
+            .decode_phase(|| decode_image(&vae, &staged_latent, None, None))
             .unwrap();
         staged_run.finish_rendering();
         assert_eq!(staged_roundtrip.pixels, direct.pixels);

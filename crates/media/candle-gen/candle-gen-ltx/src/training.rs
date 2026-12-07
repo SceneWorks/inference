@@ -21,6 +21,10 @@ use candle_gen::gen_core::{
     self, safetensors_file_metadata, safetensors_path_tensor_headers, CancelFlag, Image, LoadSpec,
     Modality, Progress, SafetensorsTensorHeader, WeightsSource,
 };
+use candle_gen::train::block_swap::{
+    checkpointed_backward_with_block_swap, offload_blocks_to_host, plan_swappable_blocks,
+    BlockSwapDiagnostics, HostBlockWindow,
+};
 use candle_gen::train::dataset::{bucket_edges, canvas_image_tensor, decode_rgb, image_canvas};
 use candle_gen::train::flow_match::{
     self, combine_terms, prepared_subject_mask_weight, run_flow_match_training, step_terms,
@@ -1295,14 +1299,17 @@ pub enum TrainingAux {
 }
 
 pub enum TrainingDiT {
-    Ltx23(Box<AvDiT>),
+    Ltx23 {
+        dit: Box<AvDiT>,
+        residency: gen_core_train::ResolvedBlockResidency,
+    },
     Ltx25(Box<AvDiT>),
 }
 
 impl LoraHost for TrainingDiT {
     fn visit_lora_mut(&mut self, f: &mut dyn FnMut(&mut LoraLinear) -> Result<()>) -> Result<()> {
         match self {
-            Self::Ltx23(dit) => dit.visit_lora_mut(f),
+            Self::Ltx23 { dit, .. } => dit.visit_lora_mut(f),
             Self::Ltx25(dit) => dit.visit_lora_mut(f),
         }
     }
@@ -1470,6 +1477,8 @@ mod ltx25_restricted_normal_tests {
 }
 
 pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
+    gen_core_train::validate_qlora_load_quant(LABEL, spec)
+        .map_err(|e| CandleError::Msg(e.to_string()))?;
     let root = match &spec.weights {
         WeightsSource::Dir(path) => path.clone(),
         WeightsSource::File(_) => {
@@ -1502,6 +1511,8 @@ pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
 /// bundle resolver and Gemma-version assertion make a mismatched 2.3/Gemma-3 layout fail before
 /// any trainable factor is built.
 pub fn load_trainer_25(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
+    gen_core_train::validate_qlora_load_quant(MODEL_25_ID, spec)
+        .map_err(|e| CandleError::Msg(e.to_string()))?;
     let root = match &spec.weights {
         WeightsSource::Dir(root) => root,
         WeightsSource::File(_) => {
@@ -1520,7 +1531,7 @@ pub fn load_trainer_25(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
             root.display()
         )));
     }
-    let tier = resolve_ltx25_dev_q4_tier(root, &bundle)?;
+    let tier = resolve_ltx25_dev_tier(root, &bundle, spec.allow_quantized_base)?;
     Ok(Box::new(LtxTrainer {
         descriptor: trainer_descriptor_25(),
         route: TrainingRoute::Ltx25 { bundle, tier },
@@ -1539,6 +1550,13 @@ candle_gen::register_trainer! {
 /// LTX always trains f32. Bf16 was measured to decorrelate gradients through the deep distilled DiT.
 fn validate_ltx_request(req: &TrainingRequest, label: &str) -> Result<()> {
     flow_match::validate_flow_match_request(req, label)?;
+    let qlora = gen_core_train::qlora_quantized_base_from_config(&req.config)
+        .map_err(|e| CandleError::Msg(e.to_string()))?;
+    if qlora && req.config.full_finetune {
+        return Err(CandleError::Msg(format!(
+            "{label}: qlora_quantized_base cannot be combined with full_finetune"
+        )));
+    }
     if req.config.network_type != NetworkType::Lora {
         return Err(CandleError::Msg(format!(
             "{label}: LoKr training is unsupported; LTX training is LoRA-only"
@@ -1848,7 +1866,8 @@ impl Trainer for LtxTrainer {
     }
 
     fn validate(&self, req: &TrainingRequest) -> gen_core::Result<()> {
-        if matches!(self.route, TrainingRoute::Ltx25 { .. }) {
+        if let TrainingRoute::Ltx25 { tier, .. } = &self.route {
+            validate_ltx25_tier_qlora(tier.manifest().quant.bits, &req.config)?;
             // The weights-free 2.5 preflight runs the specific LTX-2.5 refusals (subject mask, the
             // video-less depth workflows) and THEN the technique floor (epic 2123 E3), as the MLX
             // trainer does — the 2.5 reason wins over the generic "not supported" one.
@@ -2058,18 +2077,38 @@ fn tier(root: &std::path::Path, gemma_override: Option<&std::path::Path>) -> Res
     })
 }
 
+/// Enforce explicit `qlora_quantized_base = true` on LTX-2.5 Dev/q8 (`bits == 8`) while keeping
+/// the legacy Dev/q4 (`bits == 4`) route backwards-compatible by default (`SW-7436`).
+fn validate_ltx25_tier_qlora(bits: usize, cfg: &TrainingConfig) -> gen_core::Result<()> {
+    if bits == 8 {
+        gen_core_train::validate_qlora_request(MODEL_25_ID, true, cfg)?;
+    }
+    Ok(())
+}
+
 /// Validate the complete packed 2.5 tier and locate its independently packaged connector.  The
 /// connector cannot be recovered from the packed transformer: q4/q8 tiers intentionally split it
 /// so the Gemma projection and both AV connectors stay dense and identity-addressable.
+#[cfg(test)]
 fn validate_ltx25_dev_q4_manifest(manifest: &crate::tier::Ltx25TierManifest) -> Result<()> {
+    validate_ltx25_dev_manifest(manifest, false)
+}
+
+fn validate_ltx25_dev_manifest(
+    manifest: &crate::tier::Ltx25TierManifest,
+    allow_q8_qlora: bool,
+) -> Result<()> {
+    let tier_ok = (manifest.tier == "q4" && manifest.quant.bits == 4)
+        || (allow_q8_qlora && manifest.tier == "q8" && manifest.quant.bits == 8);
     if !manifest.model_version.starts_with("2.5")
-        || manifest.tier != "q4"
+        || !tier_ok
         || !manifest.quantized
-        || manifest.quant.bits != 4
         || manifest.quant.group != crate::quant::GROUP_SIZE
     {
         return Err(CandleError::Msg(format!(
-            "{MODEL_25_ID} trainer requires the packed LTX-2.5 dev/q4 tier (q4, 4-bit, group {}); got model_version={} tier={} quantized={} bits={} group={}",
+            "{MODEL_25_ID} trainer requires the packed LTX-2.5 dev/{} tier ({}, group {}); got model_version={} tier={} quantized={} bits={} group={}",
+            if allow_q8_qlora { "q4|q8" } else { "q4" },
+            if allow_q8_qlora { "4-bit or 8-bit" } else { "4-bit" },
             crate::quant::GROUP_SIZE,
             manifest.model_version,
             manifest.tier,
@@ -2081,10 +2120,13 @@ fn validate_ltx25_dev_q4_manifest(manifest: &crate::tier::Ltx25TierManifest) -> 
     Ok(())
 }
 
-/// The QLoRA trainer is deliberately narrower than inference: it trains only the exact split
-/// LTX-2.5 Dev/q4 release.  A dense, q8, or distilled artifact has a different memory/trajectory
-/// contract and must fail before a model/connector is materialized.
-fn resolve_ltx25_dev_q4_tier(root: &std::path::Path, bundle: &LtxBundle) -> Result<Ltx25Tier> {
+/// The QLoRA trainer trains the split LTX-2.5 Dev/q4 tier by default and also admits Dev/q8
+/// when explicit QLoRA opt-in (`LoadSpec::allow_quantized_base = true`, `SW-7436`) is set.
+fn resolve_ltx25_dev_tier(
+    root: &std::path::Path,
+    bundle: &LtxBundle,
+    allow_q8_qlora: bool,
+) -> Result<Ltx25Tier> {
     if bundle.layout() != LtxCheckpointLayout::Split {
         return Err(CandleError::Msg(format!(
             "{MODEL_25_ID} trainer requires a split LTX-2.5 bundle, got {}",
@@ -2104,7 +2146,7 @@ fn resolve_ltx25_dev_q4_tier(root: &std::path::Path, bundle: &LtxBundle) -> Resu
             root.display()
         ))
     })?;
-    validate_ltx25_dev_q4_manifest(tier.manifest())?;
+    validate_ltx25_dev_manifest(tier.manifest(), allow_q8_qlora)?;
     tier.validate()
         .map_err(|error| CandleError::Msg(error.to_string()))?;
     let selected_transformer = bundle
@@ -3311,6 +3353,7 @@ fn ltx23_step_loss(
 /// step does not compute the diffusion term; both the dense and the checkpointed backward (the aux
 /// term rides in the final segment, after the velocity head) carry it. `aux = None` ⇒ the legacy
 /// graph.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn compute_ltx23_step_loss_grads(
     dit: &AvDiT,
@@ -3326,13 +3369,52 @@ fn compute_ltx23_step_loss_grads(
     checkpoint: bool,
     aux: Option<&AuxStep<'_>>,
 ) -> Result<(StepLosses, GradStore)> {
+    let (losses, grads, _) = compute_ltx23_step_loss_grads_with_residency(
+        dit,
+        vars,
+        clean,
+        latent_hw,
+        context,
+        positions,
+        sigma,
+        noise,
+        mae,
+        mask_weight,
+        checkpoint,
+        gen_core_train::ResolvedBlockResidency::Resident,
+        aux,
+    )?;
+    Ok((losses, grads))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_ltx23_step_loss_grads_with_residency(
+    dit: &AvDiT,
+    vars: &[Var],
+    clean: &Tensor,
+    latent_hw: (usize, usize),
+    context: &Tensor,
+    positions: &Tensor,
+    sigma: f64,
+    noise: &Tensor,
+    mae: bool,
+    mask_weight: Option<&Tensor>,
+    checkpoint: bool,
+    residency: gen_core_train::ResolvedBlockResidency,
+    aux: Option<&AuxStep<'_>>,
+) -> Result<(StepLosses, GradStore, Option<BlockSwapDiagnostics>)> {
     candle_gen::op_mode::with_op_mode(candle_gen::op_mode::OpMode::Composable, || {
         let (x_t, target) = flow_match::build_batch(clean, noise, sigma)?;
         if checkpoint {
             // The breakdown of the final segment's last evaluation, kept for reporting.
             let breakdown = std::cell::Cell::new(None);
             let (hidden, ctx) = dit.forward_video_pre_main(&x_t, sigma, context, positions)?;
-            let mut segments = dit.video_main_block_segments(&ctx)?;
+            let window = HostBlockWindow::new(dit.train_blocks()?, x_t.device().clone(), residency);
+            let mut segments = if residency.is_streamed() {
+                AvDiT::video_main_block_segments_windowed(&window, &ctx)
+            } else {
+                dit.video_main_block_segments(&ctx)?
+            };
             let target = target.clone();
             let ctx_ref = &ctx;
             let x_t_ref = &x_t;
@@ -3353,7 +3435,18 @@ fn compute_ltx23_step_loss_grads(
                 breakdown_ref.set(Some(losses));
                 Ok(vec![loss])
             }));
-            let (loss_val, grads) = checkpointed_backward(&segments, &[hidden.detach()], vars)?;
+            let (loss_val, grads, diag) = if residency.is_streamed() {
+                let (loss_val, grads, _cot, diag) = checkpointed_backward_with_block_swap(
+                    &window,
+                    &segments,
+                    &[hidden.detach()],
+                    vars,
+                )?;
+                (loss_val, grads, Some(diag))
+            } else {
+                let (loss_val, grads) = checkpointed_backward(&segments, &[hidden.detach()], vars)?;
+                (loss_val, grads, None)
+            };
             drop(segments);
             let losses = breakdown.get().ok_or_else(|| {
                 CandleError::Msg(format!("{LABEL}: the final checkpoint segment never ran"))
@@ -3364,6 +3457,7 @@ fn compute_ltx23_step_loss_grads(
                     ..losses
                 },
                 grads,
+                diag,
             ))
         } else {
             let velocity = dit.forward_video_only(&x_t, sigma, context, positions)?;
@@ -3377,7 +3471,7 @@ fn compute_ltx23_step_loss_grads(
                 mae,
                 aux,
             )?;
-            Ok((losses, loss.backward()?))
+            Ok((losses, loss.backward()?, None))
         }
     })
 }
@@ -3762,11 +3856,11 @@ impl FlowMatchTrainer for LtxTrainer {
         dit: &mut Self::Dit,
         cache: &mut [Self::Cached],
         _aux: &mut Self::Aux,
-        _req: &TrainingRequest,
-        _device: &Device,
+        req: &TrainingRequest,
+        device: &Device,
     ) -> Result<()> {
         match dit {
-            TrainingDiT::Ltx23(dit) => {
+            TrainingDiT::Ltx23 { dit, residency } => {
                 dit.prepare_training()?;
                 for item in cache {
                     if let TrainingCached::Ltx23 {
@@ -3777,6 +3871,22 @@ impl FlowMatchTrainer for LtxTrainer {
                         dit.prepare_training_positions(Some(positions), None)?;
                     }
                 }
+                let hw_budget = flow_match::device_training_budget_bytes(device, LABEL);
+                let effective_budget = req
+                    .config
+                    .memory_limit_bytes
+                    .map_or(hw_budget, |limit| hw_budget.min(limit));
+                let plan = plan_swappable_blocks(
+                    dit.train_blocks()?,
+                    &req.config,
+                    dit.trunk_weight_bytes(),
+                    0,
+                    Some(effective_budget),
+                )?;
+                if plan.is_streamed() {
+                    offload_blocks_to_host(dit.train_blocks_mut()?)?;
+                }
+                *residency = plan.residency;
             }
             TrainingDiT::Ltx25(dit) => {
                 // Immutable packed weights must not all expand onto the eager
@@ -3870,12 +3980,15 @@ impl FlowMatchTrainer for LtxTrainer {
             } => {
                 let paths = tier(root, gemma_override.as_deref())?;
                 paths.validate_group_size()?;
-                Ok(TrainingDiT::Ltx23(Box::new(AvDiT::new_video_only(
-                    paths
-                        .dit_vb(DType::F32, device)?
-                        .pp("model.diffusion_model"),
-                    &AvConfig::ltx_2_3().video,
-                )?)))
+                Ok(TrainingDiT::Ltx23 {
+                    dit: Box::new(AvDiT::new_video_only(
+                        paths
+                            .dit_vb(DType::F32, device)?
+                            .pp("model.diffusion_model"),
+                        &AvConfig::ltx_2_3().video,
+                    )?),
+                    residency: gen_core_train::ResolvedBlockResidency::Resident,
+                })
             }
             TrainingRoute::Ltx25 { bundle, tier, .. } => {
                 let av_cfg = AvConfig::from_bundle(bundle)?;
@@ -3910,7 +4023,7 @@ impl FlowMatchTrainer for LtxTrainer {
         }
         match (dit, cached, positions) {
             (
-                TrainingDiT::Ltx23(dit),
+                TrainingDiT::Ltx23 { dit, residency },
                 TrainingCached::Ltx23 {
                     clean,
                     latent_hw,
@@ -3925,7 +4038,7 @@ impl FlowMatchTrainer for LtxTrainer {
                     flow_match::noise_seed(cfg.seed, step),
                     device,
                 )?;
-                let (losses, grads) = compute_ltx23_step_loss_grads(
+                let (losses, grads, _) = compute_ltx23_step_loss_grads_with_residency(
                     dit,
                     vars,
                     clean,
@@ -3937,6 +4050,7 @@ impl FlowMatchTrainer for LtxTrainer {
                     flow_match::is_mae(cfg),
                     mask_weight.as_ref(),
                     cfg.gradient_checkpointing,
+                    *residency,
                     aux.as_ref(),
                 )?;
                 Ok((losses.total, grads))
@@ -4004,13 +4118,26 @@ impl FlowMatchTrainer for LtxTrainer {
         seed: u64,
     ) -> Result<Image> {
         match (dit, &state.contexts[index], &state.aux) {
-            (TrainingDiT::Ltx23(dit), SampleContext::Ltx23(context), TrainingAux::Ltx23) => {
+            (
+                TrainingDiT::Ltx23 { dit, residency },
+                SampleContext::Ltx23(context),
+                TrainingAux::Ltx23,
+            ) => {
                 let (h, w) = state.latent_hw;
                 let positions = &create_position_grid(1, h, w, DEFAULT_FPS as f32, &self.device)?;
                 let latent = crate::pipeline::create_noise(seed, 1, h, w, &self.device)?;
                 let noise = flatten_latent(&latent)?;
                 let cancel = CancelFlag::new();
                 let mut progress = |_: Progress| {};
+                let window = if residency.is_streamed() {
+                    Some(HostBlockWindow::new(
+                        dit.train_blocks()?,
+                        self.device.clone(),
+                        *residency,
+                    ))
+                } else {
+                    None
+                };
                 let out = candle_gen::run_flow_sampler(
                     None,
                     TimestepConvention::Sigma,
@@ -4020,8 +4147,20 @@ impl FlowMatchTrainer for LtxTrainer {
                     &cancel,
                     &mut progress,
                     None,
-                    |x, sigma| Ok(dit.forward_video_only(x, sigma as f64, context, positions)?),
+                    |x, sigma| match &window {
+                        Some(w) => Ok(dit.forward_video_only_windowed(
+                            x,
+                            sigma as f64,
+                            context,
+                            positions,
+                            w,
+                        )?),
+                        None => Ok(dit.forward_video_only(x, sigma as f64, context, positions)?),
+                    },
                 )?;
+                if let Some(w) = &window {
+                    let _ = w.finish_step()?;
+                }
                 let latent = unflatten_latent(&out.to_dtype(DType::F32)?, 1, h, w)?;
                 frames_to_images(&state.vae.decode(&latent)?)?
                     .into_iter()
@@ -5311,6 +5450,36 @@ mod tests {
         assert!(validate_ltx25_dev_q4_manifest(&manifest).is_err());
     }
 
+    #[test]
+    fn opt9_ltx25_q8_tier_refused_by_default_and_admitted_with_qlora_opt_in() {
+        let source = PathBuf::from("synthetic-split-model-q8.json");
+        let q8 = crate::tier::Ltx25TierManifest::from_value(
+            &source,
+            &json!({
+                "tier":"q8", "model_version":"2.5.0", "quantized":true,
+                "quantization_bits":8, "quantization_group_size":64,
+                "component_detail":[]
+            }),
+        )
+        .unwrap();
+        assert!(
+            validate_ltx25_dev_manifest(&q8, false).is_err(),
+            "LTX-2.5 Q8 must stay refused without explicit allow_quantized_base"
+        );
+        validate_ltx25_dev_manifest(&q8, true).unwrap();
+
+        // SW-7436: LTX-2.5 Dev/q8 validate/train requires explicit qlora_quantized_base = true,
+        // while Dev/q4 stays backwards-compatible by default.
+        let default_cfg = TrainingConfig::default();
+        assert!(validate_ltx25_tier_qlora(4, &default_cfg).is_ok());
+        assert!(validate_ltx25_tier_qlora(8, &default_cfg).is_err());
+        let opt_in_cfg = TrainingConfig {
+            qlora_quantized_base: true,
+            ..Default::default()
+        };
+        assert!(validate_ltx25_tier_qlora(8, &opt_in_cfg).is_ok());
+    }
+
     /// sc-24161: the LTX-2.5 weights-free preflight keeps the shared floors' typed variant — an
     /// edit dataset is a capability gap (`Unsupported`), never flattened to `Msg`.
     #[test]
@@ -6287,6 +6456,141 @@ mod ltx25_depth_anchoring_tests {
         assert_eq!(
             depth_anchoring_frames(&TrainingConfig::default()).unwrap(),
             DEFAULT_DEPTH_ANCHORING_FRAMES
+        );
+    }
+
+    #[test]
+    fn block_residency_planner_accounts_for_ltx_1_block_plus_trunk() {
+        let mib = 1u64 << 20;
+        let trunk = 512 * mib;
+        let per_block = 800 * mib; // 22B AV DiT / 48 blocks
+        let cfg = TrainingConfig {
+            gradient_checkpointing: true,
+            ..TrainingConfig::default()
+        };
+        let input = gen_core_train::TrainerBlockResidencyInput::from_config(
+            &cfg,
+            trunk,
+            vec![per_block; 48],
+            2048 * mib,
+            Some(16 * 1024 * mib),
+        )
+        .unwrap();
+        let plan = gen_core_train::plan_trainer_block_residency(&input).unwrap();
+        assert_eq!(
+            plan.residency,
+            gen_core_train::ResolvedBlockResidency::Streamed1Block
+        );
+        assert_eq!(plan.window_blocks, 1);
+        assert_eq!(plan.peak_device_weight_bytes, trunk + per_block);
+        assert!(plan.fits_budget);
+    }
+
+    /// SW-7433 (AC1): tiny synthetic 2-block LTX video DiT 1-step parity between resident
+    /// checkpointed training and 1-block-window host-swapped streaming.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn streamed_1_block_matches_resident_checkpointed_grads() {
+        let dev = Device::Cpu;
+        let mut cfg = crate::transformer::tests::tiny_cfg();
+        cfg.video.num_layers = 2;
+        let map = crate::transformer::tests::weights(&cfg, &dev);
+        let mut dit =
+            AvDiT::new_video_only(VarBuilder::from_tensors(map, DType::F32, &dev), &cfg.video)
+                .unwrap();
+        let suffixes = LTX_ATTN_TARGETS.map(str::to_string);
+        let set = build_lora_targets(&mut dit, &suffixes, 2, 2.0, 7, &dev).unwrap();
+        for (i, v) in set.vars.iter().enumerate() {
+            v.set(
+                &splitmix_uniform(v.as_tensor().dims(), 100 + i as u64, 0.05, -0.025, &dev)
+                    .unwrap(),
+            )
+            .unwrap();
+        }
+        let clean = splitmix_uniform(&[1, 4, 8], 1, 1.0, 0.0, &dev).unwrap();
+        let noise = splitmix_uniform(&[1, 4, 8], 2, 1.0, 0.0, &dev).unwrap();
+        let context = splitmix_uniform(&[1, 3, 12], 3, 1.0, 0.0, &dev).unwrap();
+        let positions =
+            crate::rope::create_position_grid(1, 2, 2, DEFAULT_FPS as f32, &dev).unwrap();
+
+        let (loss_res, g_res, diag_res) = compute_ltx23_step_loss_grads_with_residency(
+            &dit,
+            &set.vars,
+            &clean,
+            (2, 2),
+            &context,
+            &positions,
+            0.5,
+            &noise,
+            false,
+            None,
+            true,
+            gen_core_train::ResolvedBlockResidency::Resident,
+            None,
+        )
+        .unwrap();
+        assert!(diag_res.is_none());
+
+        let offloaded = offload_blocks_to_host(dit.train_blocks_mut().unwrap()).unwrap();
+        assert!(offloaded > 0);
+        let (loss_str, g_str, diag_str) = compute_ltx23_step_loss_grads_with_residency(
+            &dit,
+            &set.vars,
+            &clean,
+            (2, 2),
+            &context,
+            &positions,
+            0.5,
+            &noise,
+            false,
+            None,
+            true,
+            gen_core_train::ResolvedBlockResidency::Streamed1Block,
+            None,
+        )
+        .unwrap();
+        let diag = diag_str.expect("streamed step must emit diagnostics");
+        assert_eq!(diag.peak_live_blocks, 1);
+        assert_eq!(diag.block_stages, 4);
+        assert_eq!(diag.teardown_syncs, 1);
+
+        assert!(
+            (loss_res.total - loss_str.total).abs() < 1e-4,
+            "ltx loss parity: resident {} vs streamed {}",
+            loss_res.total,
+            loss_str.total
+        );
+        let mut saw_nonzero = false;
+        for (i, v) in set.vars.iter().enumerate() {
+            let a = g_res
+                .get(v.as_tensor())
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let b = g_str
+                .get(v.as_tensor())
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            for (x, y) in a.iter().zip(b.iter()) {
+                assert!(
+                    (x - y).abs() < 1e-4,
+                    "ltx grad mismatch var {i}: resident {x} vs streamed {y}"
+                );
+                if x.abs() > 1e-6 {
+                    saw_nonzero = true;
+                }
+            }
+        }
+        assert!(saw_nonzero, "expected nonzero adapter grads");
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED training::ltx25_depth_anchoring_tests::streamed_1_block_matches_resident_checkpointed_grads"
         );
     }
 }

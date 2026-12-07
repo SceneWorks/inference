@@ -445,7 +445,11 @@ fn encoder_free_memory_contract_spec(
         synchronized_phase_release: RouteSynchronizedPhaseRelease::Never,
         codec: RouteCodecMemorySpec::StructurallyNotApplicable(decode_reason),
         pid_decode: None,
-        attention: RouteAttentionMemorySpec::Missing,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: &[ATTENTION_CHUNK_SIZE],
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
         block_stack: RouteBlockStackMemorySpec::Streamable {
             window_sizes: crate::stream::TRANSFORMER_WINDOW_SIZES,
             components: ENCODER_FREE_WINDOW_COMPONENTS,
@@ -1355,8 +1359,8 @@ fn admitted_execution(
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
 ) -> CoreResult<Option<MemoryRunHandle<'static>>> {
     let task = task_of(&contract.provider_id)?;
-    let windowed = context.selection.strategy == MemoryStrategy::BoundedTransformerResidency;
-    if !task.uses_text_encoder() && !windowed {
+    let optimized = context.selection.strategy.is_optimized();
+    if !task.uses_text_encoder() && !optimized {
         return Ok(None);
     }
     let id = provider_id(task);
@@ -1373,6 +1377,79 @@ fn admitted_execution(
         plan = plan.with_request_validator(generation_request_validator(context.geometry.batch));
     }
     Ok(Some(plan.into_handle(cleanup)))
+}
+
+/// Resolve the request-scoped attention plan for encoder-free Iris routes (`iris_3b_depth` and
+/// `iris_3b_restore`, `SW-7439` / OPT-12). Enforces rung-4 transformer-window checks against
+/// `is_streamed`, rejects stray parameters when `chunk_attention` / `stream_transformer_blocks`
+/// are false, and refuses out-of-domain chunk sizes or window parameters when enabled.
+pub(crate) fn downstream_attention_plan<'a>(
+    provider_id: &str,
+    memory: Option<gen_core::GenerationMemory>,
+    is_streamed: bool,
+    cancel: &'a gen_core::CancelFlag,
+) -> mlx_gen::Result<mlx_gen::AttentionPlan<'a>> {
+    let Some(memory) = memory else {
+        return Ok(mlx_gen::AttentionPlan::UNBOUNDED);
+    };
+    if memory.stage_residency {
+        return Err(mlx_gen::Error::Unsupported(format!(
+            "{provider_id}: staged residency is structurally not applicable on this encoder-free route"
+        )));
+    }
+    if memory.tile_vae_decode
+        || memory.decode_tile_edge.is_some()
+        || memory.decode_overlap.is_some()
+    {
+        return Err(mlx_gen::Error::Unsupported(format!(
+            "{provider_id}: bounded decode is structurally not applicable on this pixel-space route"
+        )));
+    }
+    if !memory.stream_transformer_blocks {
+        if memory.transformer_window_size.is_some() || memory.transformer_window_component.is_some()
+        {
+            return Err(mlx_gen::Error::Unsupported(format!(
+                "{provider_id}: transformer window parameters were provided with stream_transformer_blocks=false"
+            )));
+        }
+    } else {
+        if !is_streamed {
+            return Err(mlx_gen::Error::Unsupported(format!(
+                "{provider_id}: bounded transformer residency requires LoadShape::DeferredMaterialization"
+            )));
+        }
+        if let Some(size) = memory.transformer_window_size {
+            if !crate::stream::TRANSFORMER_WINDOW_SIZES.contains(&size) {
+                return Err(mlx_gen::Error::Unsupported(format!(
+                    "{provider_id}: transformer_window_size={size} is outside {:?}",
+                    crate::stream::TRANSFORMER_WINDOW_SIZES
+                )));
+            }
+        }
+        if let Some(comp) = memory.transformer_window_component {
+            if !ENCODER_FREE_WINDOW_COMPONENTS.contains(&comp) {
+                return Err(mlx_gen::Error::Unsupported(format!(
+                    "{provider_id}: transformer_window_component={comp:?} is unsupported (expected {:?})",
+                    ENCODER_FREE_WINDOW_COMPONENTS
+                )));
+            }
+        }
+    }
+    if !memory.chunk_attention {
+        if memory.attention_chunk_size.is_some() {
+            return Err(mlx_gen::Error::Unsupported(format!(
+                "{provider_id}: attention_chunk_size was provided with chunk_attention=false"
+            )));
+        }
+        return Ok(mlx_gen::AttentionPlan::UNBOUNDED);
+    }
+    let chunk = memory.attention_chunk_size.unwrap_or(ATTENTION_CHUNK_SIZE);
+    if chunk != ATTENTION_CHUNK_SIZE {
+        return Err(mlx_gen::Error::Unsupported(format!(
+            "{provider_id}: attention chunk size {chunk} is outside the published domain [{ATTENTION_CHUNK_SIZE}]"
+        )));
+    }
+    Ok(mlx_gen::AttentionPlan::budgeted(mlx_gen::AttentionBudget::CONSTRAINED).with_cancel(cancel))
 }
 
 /// The registry-load surface the two encoder-free routes witness: the one dense tier (their
@@ -1650,11 +1727,7 @@ mod tests {
                         "implemented",
                         staged,
                         "not-applicable",
-                        if task == IrisTask::Generation {
-                            "implemented"
-                        } else {
-                            "missing"
-                        },
+                        "implemented",
                         if streamed { "implemented" } else { "missing" },
                     ],
                     "{} [{}]",
@@ -1663,10 +1736,7 @@ mod tests {
                 );
                 // No hook is declared for a rung that is not implemented.
                 assert!(!contract.lifecycle.decode_tiling);
-                assert_eq!(
-                    contract.lifecycle.attention_chunking,
-                    task == IrisTask::Generation
-                );
+                assert!(contract.lifecycle.attention_chunking);
                 assert_eq!(
                     contract.lifecycle.transformer_window_materialization,
                     streamed
@@ -2265,9 +2335,12 @@ mod tests {
         for task in [IrisTask::Depth, IrisTask::Restoration] {
             let contract = weights_free(task);
             for strategy in MemoryStrategy::ALL {
-                assert!(registered_valid_fixture(&spec, &contract, strategy)
-                    .unwrap()
-                    .is_empty());
+                let fixtures = registered_valid_fixture(&spec, &contract, strategy).unwrap();
+                if strategy == MemoryStrategy::BoundedAttention {
+                    assert!(!fixtures.is_empty(), "{task:?} supports BoundedAttention");
+                } else {
+                    assert!(fixtures.is_empty(), "{task:?}: {strategy:?}");
+                }
             }
             let own = context(task, &contract, MemoryStrategy::Resident);
             assert!(registered_prepare_execution(&spec, &contract, &own)
@@ -2803,6 +2876,77 @@ mod tests {
             assert_eq!(
                 lokr.asset_facts.overlay_bytes,
                 lokr_file + delta_elements * width
+            );
+        }
+    }
+
+    #[test]
+    fn downstream_attention_plan_validates_rung4_window_controls() {
+        let cancel = gen_core::CancelFlag::new();
+        for provider_id in [DEPTH_MODEL_ID, RESTORE_MODEL_ID] {
+            let valid_stream = gen_core::GenerationMemory {
+                stream_transformer_blocks: true,
+                transformer_window_size: Some(1),
+                transformer_window_component: Some(gen_core::TransformerComponent::Dit),
+                ..Default::default()
+            };
+            // Refused on an eager (non-streamed) backbone.
+            let err = downstream_attention_plan(provider_id, Some(valid_stream), false, &cancel)
+                .expect_err("eager load must refuse stream_transformer_blocks");
+            assert!(
+                err.to_string().contains("DeferredMaterialization"),
+                "{provider_id}: {err}"
+            );
+
+            // Accepted on a deferred (streamed) backbone, both with and without chunk_attention.
+            assert!(
+                downstream_attention_plan(provider_id, Some(valid_stream), true, &cancel).is_ok()
+            );
+            let mut valid_with_attn = valid_stream;
+            valid_with_attn.chunk_attention = true;
+            assert!(
+                downstream_attention_plan(provider_id, Some(valid_with_attn), true, &cancel)
+                    .is_ok()
+            );
+
+            // Invalid window size refused.
+            let bad_size = gen_core::GenerationMemory {
+                stream_transformer_blocks: true,
+                transformer_window_size: Some(2),
+                ..Default::default()
+            };
+            assert!(downstream_attention_plan(provider_id, Some(bad_size), true, &cancel).is_err());
+
+            // Unsupported component refused on encoder-free routes.
+            for bad_comp in [
+                gen_core::TransformerComponent::TextEncoder,
+                gen_core::TransformerComponent::Both,
+            ] {
+                let mem = gen_core::GenerationMemory {
+                    stream_transformer_blocks: true,
+                    transformer_window_component: Some(bad_comp),
+                    ..Default::default()
+                };
+                assert!(
+                    downstream_attention_plan(provider_id, Some(mem), true, &cancel).is_err(),
+                    "{provider_id}: {bad_comp:?} must be rejected"
+                );
+            }
+
+            // Stray window params with stream_transformer_blocks=false refused.
+            let stray_size = gen_core::GenerationMemory {
+                transformer_window_size: Some(1),
+                ..Default::default()
+            };
+            assert!(
+                downstream_attention_plan(provider_id, Some(stray_size), true, &cancel).is_err()
+            );
+            let stray_comp = gen_core::GenerationMemory {
+                transformer_window_component: Some(gen_core::TransformerComponent::Dit),
+                ..Default::default()
+            };
+            assert!(
+                downstream_attention_plan(provider_id, Some(stray_comp), true, &cancel).is_err()
             );
         }
     }

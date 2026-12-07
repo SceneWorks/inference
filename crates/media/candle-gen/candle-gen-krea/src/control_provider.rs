@@ -36,7 +36,9 @@ use candle_gen_qwen_image::vae::{QwenVae, QwenVaeEncoder};
 use rand::{rngs::StdRng, SeedableRng};
 
 use crate::config::Krea2Config;
-use crate::control::{forward_with_prepared_control, ControlBranch, DEFAULT_RESIDUAL_CLAMP};
+use crate::control::{
+    forward_with_prepared_control_windowed, ControlBranch, DEFAULT_RESIDUAL_CLAMP,
+};
 use crate::loader::Weights;
 use crate::pipeline::maybe_apply_style_gain;
 use crate::pipeline::to_image;
@@ -143,6 +145,12 @@ pub struct Krea2ControlRequest {
     pub tile_vae_decode: bool,
     /// Release the prompt encoder before loading the render bundle for this request.
     pub stage_residency: bool,
+    /// Stream main DiT blocks through [`candle_gen::block_stack::CandleBlockStack`] with bounded window residency
+    /// (`SW-7439` / OPT-12). Requires staged residency and clean base weights (no runtime adapters).
+    pub stream_transformer_blocks: bool,
+    /// Optional transformer window size (must match published candidates when
+    /// `stream_transformer_blocks` is true; rejected as stray when false).
+    pub transformer_window_size: Option<u32>,
     /// Cooperative cancellation, checked before each denoise step (the engine contract).
     pub cancel: CancelFlag,
     /// Per-step latent-preview sink (epic 16948, sc-16950) — the bespoke-request twin of
@@ -170,6 +178,8 @@ impl Default for Krea2ControlRequest {
             seed: 0,
             tile_vae_decode: false,
             stage_residency: false,
+            stream_transformer_blocks: false,
+            transformer_window_size: None,
             cancel: CancelFlag::default(),
             preview: PreviewSink::default(),
         }
@@ -220,6 +230,8 @@ pub struct Krea2Control {
     pub(crate) device: Device,
     residency: candle_gen::Residency<Krea2ControlText, Rc<Krea2ControlHeavy>>,
     staged_cache: StagedPoseCache<Krea2ControlHeavy>,
+    /// Request-scoped block-streaming flag read by the staged heavy loader (`SW-7439` / OPT-12).
+    armed_stream_blocks: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Complete caller-prepared identity retained for deferred warm/staged materialization.
     prepared_spec: Option<candle_gen::gen_core::LoadSpec>,
 }
@@ -234,6 +246,7 @@ struct PosePromptKey {
     negative_prompt: Option<String>,
     cfg: bool,
     text_style_gain: Option<u32>,
+    stream_transformer_blocks: bool,
 }
 
 impl PosePromptKey {
@@ -245,6 +258,7 @@ impl PosePromptKey {
             negative_prompt: cfg.then(|| req.negative_prompt.clone().unwrap_or_default()),
             cfg,
             text_style_gain: req.text_style_gain.map(f32::to_bits),
+            stream_transformer_blocks: req.stream_transformer_blocks,
         }
     }
 }
@@ -385,6 +399,8 @@ impl Krea2Control {
         let heavy_branch_tier = paths.branch_tier;
         let heavy_chunk_attention = paths.chunk_attention;
         let heavy_device = device.clone();
+        let armed_stream_blocks = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let loader_stream_blocks = std::sync::Arc::clone(&armed_stream_blocks);
         let residency = candle_gen::Residency::request_scoped(
             move |_| load_control_text(&text_root, &text_encoder, &text_device),
             move |_use_pid, _| {
@@ -398,6 +414,7 @@ impl Krea2Control {
                     &heavy_adapters,
                     heavy_branch_tier,
                     heavy_chunk_attention,
+                    loader_stream_blocks.load(std::sync::atomic::Ordering::SeqCst),
                     &heavy_device,
                 )
                 .map(Rc::new)
@@ -409,6 +426,7 @@ impl Krea2Control {
             device,
             residency,
             staged_cache: StagedPoseCache::default(),
+            armed_stream_blocks,
             prepared_spec: None,
         })
     }
@@ -494,6 +512,43 @@ impl Krea2Control {
         );
         candle_gen::execution::policy("krea/control_decode_tiled", req.tile_vae_decode.into());
         validate_request(req)?;
+        if req.transformer_window_size.is_some() && !req.stream_transformer_blocks {
+            return Err(CandleError::Unsupported(
+                "krea control: transformer_window_size was set with stream_transformer_blocks=false"
+                    .into(),
+            ));
+        }
+        if let Some(window) = req.transformer_window_size {
+            if !crate::SUPPORTED_TRANSFORMER_WINDOWS.contains(&window) {
+                return Err(CandleError::Unsupported(format!(
+                    "krea control: transformer_window_size={window} is outside {:?}",
+                    crate::SUPPORTED_TRANSFORMER_WINDOWS
+                )));
+            }
+        }
+        if req.stream_transformer_blocks && !req.stage_residency {
+            return Err(CandleError::Unsupported(
+                "krea control: stream_transformer_blocks requires stage_residency=true".into(),
+            ));
+        }
+        if req.stream_transformer_blocks {
+            // Evict any warm staged/resident cache and synchronize before loading Phase-1 weights.
+            self.staged_cache.clear();
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )?;
+        }
+        struct ArmedStreamBlocksGuard<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for ArmedStreamBlocksGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        self.armed_stream_blocks.store(
+            req.stream_transformer_blocks,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let _armed_guard = ArmedStreamBlocksGuard(&self.armed_stream_blocks);
         read_with_prepared_spec(self.prepared_spec.as_ref(), || {
             self.staged_cache.run(
                 &self.residency,
@@ -637,6 +692,7 @@ fn load_control_heavy(
     adapters: &[AdapterSpec],
     branch_tier: Option<Quant>,
     chunk_attention: bool,
+    stream_transformer_blocks: bool,
     device: &Device,
 ) -> Result<Krea2ControlHeavy> {
     let cfg = Krea2Config::from_snapshot(root)?;
@@ -644,23 +700,40 @@ fn load_control_heavy(
     let mut branch_tier = branch_tier;
     let mut dit = match control_dit_source(convrot_dit, native_dit.map(|pin| pin.loader_path()))? {
         ControlDitSource::Snapshot => {
-            let mut dit_w = Weights::from_dir(&root.join("transformer"), device, DType::BF16)?;
-            // Diff-patch (`.diff`/`.diff_b`) deltas fold into the dense baseline weights before the DiT
-            // builds (the projector filter-bypass is outside the additive residual surface); low-rank
-            // user adapters then ride as residuals. The pose control branch is never adapted either way.
-            let diff = crate::adapters::fold_diff_patch(&mut dit_w, adapters)?;
-            let mut dit = Krea2Transformer::load_inference(&dit_w, &cfg)?;
-            drop(dit_w);
-            if !adapters.is_empty() {
-                crate::adapters::install_additive_with_diff(
-                    &mut dit,
-                    adapters,
-                    &diff.applied_by_spec,
-                )?;
+            if stream_transformer_blocks {
+                if !adapters.is_empty() {
+                    return Err(CandleError::Unsupported(
+                        "krea control: streamed transformer blocks do not support runtime adapters"
+                            .into(),
+                    ));
+                }
+                let dit_w = Weights::from_dir(&root.join("transformer"), device, DType::BF16)?;
+                Krea2Transformer::load_block_streamed(std::sync::Arc::new(dit_w), &cfg)?
+            } else {
+                let mut dit_w = Weights::from_dir(&root.join("transformer"), device, DType::BF16)?;
+                // Diff-patch (`.diff`/`.diff_b`) deltas fold into the dense baseline weights before the DiT
+                // builds (the projector filter-bypass is outside the additive residual surface); low-rank
+                // user adapters then ride as residuals. The pose control branch is never adapted either way.
+                let diff = crate::adapters::fold_diff_patch(&mut dit_w, adapters)?;
+                let mut dit = Krea2Transformer::load_inference(&dit_w, &cfg)?;
+                drop(dit_w);
+                if !adapters.is_empty() {
+                    crate::adapters::install_additive_with_diff(
+                        &mut dit,
+                        adapters,
+                        &diff.applied_by_spec,
+                    )?;
+                }
+                dit
             }
-            dit
         }
         ControlDitSource::ConvRot(convrot_dit) => {
+            if stream_transformer_blocks {
+                return Err(CandleError::Unsupported(
+                    "krea control: streamed transformer blocks are unavailable on ConvRot DiT"
+                        .into(),
+                ));
+            }
             // Reuse the registered provider's exact descriptor validation, native-key remap, online
             // Hadamard rotation, shared cuBLASLt context, and sm_89 floor. Only the composable DiT type
             // differs because the pose branch injects residuals between main blocks.
@@ -675,6 +748,12 @@ fn load_control_heavy(
             dit
         }
         ControlDitSource::Native(_) => {
+            if stream_transformer_blocks {
+                return Err(CandleError::Unsupported(
+                    "krea control: streamed transformer blocks are supported only for snapshot DiT"
+                        .into(),
+                ));
+            }
             let pin = native_dit.expect("native source selected");
             let (dit, native_nvfp4) =
                 load_control_native_dit(pin, &cfg, adapters, transformer_quant, device, facts)?;
@@ -845,6 +924,10 @@ impl Krea2ControlHeavy {
         // The control branch injects its residual inside `forward_with_control`, so the running latent
         // the preview sees is the ordinary `[1, 16, H/8, W/8]` Krea trajectory — the same latent space
         // the reused Qwen fit was measured in, packed base tier or not (the branch dequants on load).
+        let transformer_window = req
+            .transformer_window_size
+            .map(|w| w as usize)
+            .unwrap_or(crate::transformer::DEFAULT_TRANSFORMER_WINDOW);
         let preview = crate::preview::hook(&req.preview);
         let latent = candle_gen::run_flow_sampler(
             req.sampler.as_deref(),
@@ -857,13 +940,15 @@ impl Krea2ControlHeavy {
             Some(&preview),
             |x, timestep| -> Result<Tensor> {
                 let t = Tensor::from_vec(vec![timestep], (1,), device)?;
-                let v = forward_with_prepared_control(
+                let v = forward_with_prepared_control_windowed(
                     &self.dit,
                     &self.branch,
                     x,
                     &t,
                     &prepared,
                     scale,
+                    transformer_window,
+                    &req.cancel,
                 )?;
                 candle_gen::execution::component_runtime(
                     "krea/control_transformer",
@@ -873,13 +958,15 @@ impl Krea2ControlHeavy {
                 let positive = v.to_dtype(DType::F32)?;
                 match &negative {
                     Some(negative) => {
-                        let negative = forward_with_prepared_control(
+                        let negative = forward_with_prepared_control_windowed(
                             &self.dit,
                             &self.branch,
                             x,
                             &t,
                             negative,
                             scale,
+                            transformer_window,
+                            &req.cancel,
                         )?;
                         candle_gen::execution::component_runtime(
                             "krea/control_transformer",

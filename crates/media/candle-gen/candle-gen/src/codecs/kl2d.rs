@@ -684,19 +684,23 @@ impl Kl2dResnet {
         if cancel.is_some_and(CancelFlag::is_cancelled) {
             return Err(Error::Canceled);
         }
-        if self.launch_bounded {
-            return self.forward(x);
-        }
         let residual = match &self.shortcut {
             Some(sc) => sc.forward(x)?,
             None => x.clone(),
+        };
+        let apply_silu = |t: &Tensor| -> Result<Tensor> {
+            if self.launch_bounded {
+                bounded::silu(t)
+            } else {
+                Ok(nn::ops::silu(t)?)
+            }
         };
         let norm1 = self.norm1.global(x)?;
         let h = tiled_conv2d_3x3_nchw(
             x,
             tile_edge,
             cancel,
-            |tile| Ok(nn::ops::silu(&norm1.apply(tile)?)?),
+            |tile| apply_silu(&norm1.apply(tile)?),
             |tile| self.conv1.forward(tile),
         )?;
         let norm2 = self.norm2.global(&h)?;
@@ -704,13 +708,18 @@ impl Kl2dResnet {
             &h,
             tile_edge,
             cancel,
-            |tile| Ok(nn::ops::silu(&norm2.apply(tile)?)?),
+            |tile| apply_silu(&norm2.apply(tile)?),
             |tile| self.conv2.forward(tile),
         )?;
-        if self.output_scale_factor != 1.0 {
-            Ok(((residual + h)? / self.output_scale_factor)?)
+        let out = if self.launch_bounded {
+            bounded::add(&residual, &h)?
         } else {
-            Ok((residual + h)?)
+            (residual + h)?
+        };
+        if self.output_scale_factor != 1.0 {
+            Ok((out / self.output_scale_factor)?)
+        } else {
+            Ok(out)
         }
     }
 
@@ -1014,16 +1023,17 @@ impl Kl2dStage {
                 "KL-2D tiled decode cannot run an encoder/downsample block".into(),
             ));
         }
-        if self.launch_bounded {
-            return self.forward_up(x);
-        }
         let mut h = x.clone();
         for r in &self.resnets {
             h = r.forward_tiled(&h, tile_edge, cancel)?;
         }
         if let Some(conv) = &self.upsample {
             let (_, _, height, width) = h.dims4()?;
-            let up = h.upsample_nearest2d(2 * height, 2 * width)?;
+            let up = if self.launch_bounded {
+                bounded::nearest2d(&h, 2 * height, 2 * width)?
+            } else {
+                h.upsample_nearest2d(2 * height, 2 * width)?
+            };
             h = tiled_conv2d_3x3_nchw(
                 &up,
                 upsampled_tile_edge,
@@ -1174,9 +1184,6 @@ impl Kl2dDecoder {
         if cancel.is_some_and(CancelFlag::is_cancelled) {
             return Err(Error::Canceled);
         }
-        if self.launch_bounded {
-            return self.tail(head);
-        }
         let tile_edge_at = |remaining: usize| output_tile_edge.div_ceil(remaining.max(1)).max(3);
         let mut remaining = self
             .up_blocks
@@ -1212,7 +1219,14 @@ impl Kl2dDecoder {
             &h,
             output_tile_edge.max(3),
             cancel,
-            |tile| Ok(nn::ops::silu(&norm.apply(tile)?)?),
+            |tile| {
+                let normed = norm.apply(tile)?;
+                if self.launch_bounded {
+                    bounded::silu(&normed)
+                } else {
+                    Ok(nn::ops::silu(&normed)?)
+                }
+            },
             |tile| self.conv_out.forward(tile),
         )
     }
@@ -1673,9 +1687,6 @@ impl AutoencoderKl2d {
             return Err(Error::Canceled);
         }
         let dec = self.require_decoder()?;
-        if self.config.op_launch_bound.is_some() {
-            return self.decode_nchw(latents, hooks);
-        }
         let z = self.denormalize_to_decoder_input(latents)?;
         let (_, _, h, w) = z.dims4()?;
         let geom = self.vae_tiling_geometry();
@@ -3131,7 +3142,7 @@ mod tests {
         assert_eq!(flux3.normalization, Some(FLUX3_BATCHNORM_NORMALIZATION));
         assert_eq!(
             flux3.tiling_law.spatial.quality_class,
-            TilingQualityClass::UntiledLaunchBounded
+            TilingQualityClass::ExactGlobalNormHalo
         );
     }
 

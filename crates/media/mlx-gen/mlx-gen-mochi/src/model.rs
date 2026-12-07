@@ -11,26 +11,42 @@
 //! a hard error — never a silent bf16 run or an on-the-fly requant). The denoise/decode itself lives
 //! in [`crate::pipeline`].
 
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use mlx_rs::ops::concatenate_axis;
 use mlx_rs::{random, Dtype};
 
 use gen_core_family::mochi::{MochiVideo, LATENT_CHANNELS, MOCHI_SHIFT};
-use mlx_gen::gen_core::{self, RenderLoadBinding, VideoPlanLayout};
+use mlx_gen::attention::AttentionBudget;
+use mlx_gen::gen_core::{self, LoadShape, OffloadPolicy, RenderLoadBinding, VideoPlanLayout};
 use mlx_gen::towers::t5::T5TextEncoder;
 use mlx_gen::{
     default_seed, Capabilities, Error, GenerationOutput, GenerationRequest, Generator, Image,
     LoadSpec, Modality, ModelDescriptor, Precision, Progress, Result, WeightsSource,
 };
 
-use std::path::{Path, PathBuf};
-
 use crate::config::{MochiSplitModel, MochiVaeConfig};
+use crate::memory_strategy::{self, MochiExecution};
 use crate::text_encoder::{encode_prompt, load_t5_encoder};
 use crate::tokenizer::{load_tokenizer, MochiTokenizer};
 use crate::transformer::{
-    load_transformer_weights, MochiDitConfig, MochiQuant, MochiTransformer3DModel,
+    load_transformer_weights, MochiBlockStream, MochiDitConfig, MochiQuant, MochiTransformer3DModel,
 };
 use crate::vae::{load_vae_decoder_with_config, MochiVaeDecoder};
+
+static STAGED_TEXT_ENCODER_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of completed staged-residency T5 drops before AsymmDiT load on MLX (`SW-7441`).
+pub fn staged_text_encoder_drops() -> u64 {
+    STAGED_TEXT_ENCODER_DROPS.load(Ordering::Relaxed)
+}
+
+/// Reset the staged text-encoder drop counter prior to a bounded-memory observation.
+pub fn reset_staged_text_encoder_drops() {
+    STAGED_TEXT_ENCODER_DROPS.store(0, Ordering::Relaxed);
+}
 
 /// Public provider id: `"mochi_1"`.
 pub const MODEL_ID: &str = "mochi_1";
@@ -99,12 +115,12 @@ pub(crate) fn route_mochi() -> gen_core::RouteRecord {
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::PromptEncode,
                         ["t5_xxl"],
-                        false,
+                        true,
                     ),
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::Denoise,
                         ["mochi_asymm_dit"],
-                        false,
+                        true,
                     ),
                     gen_core::ResidencyPhaseNode::new(
                         gen_core::ResidencyPhaseKind::Decode,
@@ -112,7 +128,7 @@ pub(crate) fn route_mochi() -> gen_core::RouteRecord {
                         false,
                     ),
                 ],
-                supports_sequential_offload: false,
+                supports_sequential_offload: true,
                 ..Default::default()
             },
             weight_plan: gen_core::WeightPlanDeclaration {
@@ -133,6 +149,7 @@ pub(crate) fn route_mochi() -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -165,7 +182,12 @@ pub(crate) fn route_mochi() -> gen_core::RouteRecord {
         .with_video_plan(gen_core::VideoPlanRegistration {
             provider_id: MODEL_ID,
             compile: compile_video_plan,
-        }),
+        })
+        .with_memory_registration(memory_strategy::MEMORY_REGISTRATION)
+        .with_memory_execution_registration(memory_strategy::memory_execution())
+        .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+        .with_memory_runtime_facts(memory_strategy::runtime_facts)
+        .with_memory_load_validation(memory_strategy::validate_load),
     }
 }
 
@@ -174,24 +196,62 @@ pub fn descriptor() -> ModelDescriptor {
     route_mochi().compute_descriptor()
 }
 
-/// The loaded Mochi 1 model: the reused T5-XXL encoder + tokenizer, the AsymmDiT transformer, and the
-/// AsymmVAE decoder, all held resident for the whole generation. (Sequential residency is a follow-on;
-/// A4 loads everything up front — the milestone is a working end-to-end path, not a memory-minimal one.)
-pub struct Mochi {
-    load_binding: RenderLoadBinding,
-    compute_dtype: Dtype,
-    descriptor: ModelDescriptor,
+struct ResidentMochi {
+    key: MochiExecution,
     tokenizer: MochiTokenizer,
     t5: T5TextEncoder,
     transformer: MochiTransformer3DModel,
     vae: MochiVaeDecoder,
-    vae_config: MochiVaeConfig,
 }
 
-/// Assemble the full Mochi 1 model from a snapshot directory (T5-XXL text encoder + AsymmDiT
-/// transformer + AsymmVAE decoder). The DiT compute precision follows `spec.precision`: `Bf16` (the
-/// default) loads the bf16 on-disk shards as-is for the production-speed path; `Fp32` upcasts them to
-/// the parity-verified f32 regime (see `tests/dit_parity.rs`). The AsymmVAE decode stays f32 either way.
+/// The loaded Mochi 1 model supporting both eager resident execution and 3-phase staged sequential
+/// residency with bounded decode, chunked attention, and windowed block streaming (`SW-7441`).
+pub struct Mochi {
+    load_binding: RenderLoadBinding,
+    load_spec: LoadSpec,
+    root: PathBuf,
+    te_root: PathBuf,
+    vae_root: PathBuf,
+    dit_cfg: MochiDitConfig,
+    compute_dtype: Dtype,
+    descriptor: ModelDescriptor,
+    vae_config: MochiVaeConfig,
+    memory_strategy: Option<gen_core::MemoryProviderContract>,
+    resident: RefCell<Option<ResidentMochi>>,
+}
+
+fn load_transformer_for_execution(
+    root: &Path,
+    dit_cfg: &MochiDitConfig,
+    compute_dtype: Dtype,
+    load_shape: LoadShape,
+    execution: MochiExecution,
+) -> Result<MochiTransformer3DModel> {
+    let use_streamed = execution.is_streamed() || load_shape == LoadShape::DeferredMaterialization;
+    let dit_w = load_transformer_weights(root)?;
+    let mut transformer = if use_streamed {
+        let stream = MochiBlockStream::from_root(root, *dit_cfg, compute_dtype)?;
+        MochiTransformer3DModel::from_weights_streamed(&dit_w, stream, dit_cfg, compute_dtype)?
+    } else {
+        let model = MochiTransformer3DModel::from_weights(&dit_w, dit_cfg, compute_dtype)?;
+        // Materialize at load: left lazy, the first denoise step's command buffers wait on the ~20 GB
+        // DiT read — past the GPU watchdog on a cold page cache (sc-24245).
+        dit_w.materialize_accessed()?;
+        model
+    };
+    if let Some(chunk) = execution.attention_chunk_size {
+        transformer.set_attention_budget(AttentionBudget::from_score_elements(chunk as u64, true));
+    }
+    if let Some(window) = execution.transformer_window_size {
+        transformer.set_transformer_window(window as usize)?;
+    }
+    Ok(transformer)
+}
+
+/// Assemble the Mochi 1 model from a snapshot directory (T5-XXL text encoder + AsymmDiT
+/// transformer + AsymmVAE decoder). When `spec.offload_policy == OffloadPolicy::Sequential` or
+/// `spec.load_shape == LoadShape::DeferredMaterialization`, heavy component loads are deferred to
+/// request execution so staged residency and block streaming never allocate resident duplicates.
 pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
     let (root, vae_root, quant, vae_config) = read_layout(spec)?;
     let te_root = resolve_component_root(&root, "text_encoder");
@@ -200,40 +260,54 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
         ..Default::default()
     };
 
-    // DiT compute precision. `Precision::Bf16` (the LoadSpec default) → **bf16** — the reference's
-    // native precision and the Wan/LTX production-speed path; loading the ~10 B-param AsymmDiT at f32
-    // would double its resident weights (~40 GB) and force swap on all but the largest Macs.
-    // `Precision::Fp32` → the f32 high-precision path the parity goldens are captured against. Both are
-    // driven through the same `from_weights(w, cfg, dtype)` seam (every matmul/SDPA casts to `dtype`);
-    // the VAE decode stays f32 in both (a post-sampling quality island — the Wan/LTX stance).
     let compute_dtype = match spec.precision {
         Precision::Bf16 => Dtype::Bfloat16,
         Precision::Fp32 => Dtype::Float32,
     };
 
-    let tokenizer = load_tokenizer()?;
-    let t5 = load_t5_encoder(&te_root)?;
-    let dit_w = load_transformer_weights(&root)?;
-    let transformer = MochiTransformer3DModel::from_weights(&dit_w, &dit_cfg, compute_dtype)?;
-    // Materialize at load: left lazy, the first denoise step's command buffers wait on the ~20 GB
-    // DiT read — past the GPU watchdog on a cold page cache (sc-24245; see
-    // `mlx_gen_qwen_image::loader::load_transformer_with`).
-    dit_w.materialize_accessed()?;
-    let vae = load_vae_decoder_with_config(&vae_root, &vae_config)?;
+    let memory_strategy = Some(memory_strategy::contract_for_loaded(spec)?);
+    let resident = if spec.offload_policy == OffloadPolicy::Sequential
+        || spec.load_shape == LoadShape::DeferredMaterialization
+    {
+        None
+    } else {
+        let tokenizer = load_tokenizer()?;
+        let t5 = load_t5_encoder(&te_root)?;
+        let transformer = load_transformer_for_execution(
+            &root,
+            &dit_cfg,
+            compute_dtype,
+            spec.load_shape,
+            MochiExecution::default(),
+        )?;
+        let vae = load_vae_decoder_with_config(&vae_root, &vae_config)?;
+        Some(ResidentMochi {
+            key: MochiExecution::default(),
+            tokenizer,
+            t5,
+            transformer,
+            vae,
+        })
+    };
 
     Ok(Box::new(Mochi {
         load_binding: RenderLoadBinding::from_video_spec(spec),
+        load_spec: spec.clone(),
+        root,
+        te_root,
+        vae_root,
+        dit_cfg,
         compute_dtype,
         descriptor: descriptor(),
-        tokenizer,
-        t5,
-        transformer,
-        vae,
         vae_config,
+        memory_strategy,
+        resident: RefCell::new(resident),
     }))
 }
 
-fn read_layout(spec: &LoadSpec) -> Result<(PathBuf, PathBuf, Option<MochiQuant>, MochiVaeConfig)> {
+pub(crate) fn read_layout(
+    spec: &LoadSpec,
+) -> Result<(PathBuf, PathBuf, Option<MochiQuant>, MochiVaeConfig)> {
     let root =
         match &spec.weights {
             WeightsSource::Dir(p) => p.clone(),
@@ -310,7 +384,7 @@ fn video_layout(
 /// Resolve the directory that actually holds a shared component (`vae` / `text_encoder`): the tier
 /// `root` when it contains `<root>/<component>`, else its parent when that does (the A6 shared-sibling
 /// tier layout), else `root` (let the downstream loader emit the specific missing-file error).
-fn resolve_component_root(root: &Path, component: &str) -> PathBuf {
+pub(crate) fn resolve_component_root(root: &Path, component: &str) -> PathBuf {
     if root.join(component).is_dir() {
         return root.to_path_buf();
     }
@@ -330,10 +404,35 @@ pub(crate) fn validate_request(caps: &Capabilities, req: &GenerationRequest) -> 
 }
 
 impl Mochi {
+    fn ensure_resident(&self, cache_key: MochiExecution) -> Result<()> {
+        let mut slot = self.resident.borrow_mut();
+        if slot.as_ref().is_none_or(|r| r.key != cache_key) {
+            *slot = None;
+            mlx_rs::memory::clear_cache();
+            let tokenizer = load_tokenizer()?;
+            let t5 = load_t5_encoder(&self.te_root)?;
+            let transformer = load_transformer_for_execution(
+                &self.root,
+                &self.dit_cfg,
+                self.compute_dtype,
+                self.load_spec.load_shape,
+                cache_key,
+            )?;
+            let vae = load_vae_decoder_with_config(&self.vae_root, &self.vae_config)?;
+            *slot = Some(ResidentMochi {
+                key: cache_key,
+                tokenizer,
+                t5,
+                transformer,
+                vae,
+            });
+        }
+        Ok(())
+    }
+
     /// The rich-`Result` body behind [`Generator::generate`]: T5-XXL masked encode (positive + CFG
     /// unconditional) → seeded latents → the flow-match true-CFG denoise loop → VAE decode →
-    /// `Vec<Image>`. Kept on the crate's own [`mlx_gen::Error`] so `?` lifts device exceptions and the
-    /// family helpers; the `impl_generator!` wrapper bridges the tail into `gen_core::Error`.
+    /// `Vec<Image>`, executing either 3-phase staged sequential residency or cached resident mode.
     fn generate_impl(
         &self,
         req: &GenerationRequest,
@@ -346,6 +445,11 @@ impl Mochi {
             return Err(Error::Canceled);
         }
 
+        let execution = memory_strategy::execution_for_request(
+            req,
+            self.load_spec.offload_policy,
+            self.memory_strategy.as_ref(),
+        )?;
         let seed = req.seed.unwrap_or_else(default_seed);
         let video = MochiVideo::new(
             req,
@@ -361,29 +465,139 @@ impl Mochi {
         )?;
         let guidance = req.guidance.unwrap_or(DEFAULT_GUIDANCE);
 
-        // T5-XXL masked encode (`_get_t5_prompt_embeds`), positive + the CFG-unconditional branch (the
-        // reference encodes the negative prompt, or "" when unset, with `do_classifier_free_guidance`).
+        if execution.stage_residency {
+            // Release any resident cache before staged execution.
+            *self.resident.borrow_mut() = None;
+            mlx_rs::memory::clear_cache();
+
+            // Phase 1: T5-XXL only -> encode [neg, pos] -> materialize -> drop T5 -> clear_cache.
+            let (enc, enc_mask) = {
+                let tokenizer = load_tokenizer()?;
+                let t5 = load_t5_encoder(&self.te_root)?;
+                let (enc, enc_mask) = mlx_gen::gen_core::with_prompt_encoding(
+                    on_progress,
+                    || -> std::result::Result<_, mlx_gen::Error> {
+                        let pos = encode_prompt(&tokenizer, &t5, &req.prompt)?;
+                        let neg_prompt = req.negative_prompt.as_deref().unwrap_or("");
+                        let neg = encode_prompt(&tokenizer, &t5, neg_prompt)?;
+                        let enc = concatenate_axis(&[&neg.prompt_embeds, &pos.prompt_embeds], 0)?;
+                        let enc_mask = concatenate_axis(
+                            &[&neg.prompt_attention_mask, &pos.prompt_attention_mask],
+                            0,
+                        )?;
+                        Ok((enc, enc_mask))
+                    },
+                )?;
+                mlx_gen::exec_policy::materialize_all([&enc, &enc_mask])?;
+                drop(t5);
+                drop(tokenizer);
+                mlx_rs::memory::clear_cache();
+                STAGED_TEXT_ENCODER_DROPS.fetch_add(1, Ordering::Relaxed);
+                (enc, enc_mask)
+            };
+
+            // Phase 2: AsymmDiT only -> denoise -> materialize -> drop DiT -> clear_cache.
+            let key = random::key(seed)?;
+            mlx_gen::video_execution::policy(
+                "mochi_precision",
+                serde_json::json!({
+                    "compute_dtype": format!("{:?}", self.compute_dtype),
+                    "staged_residency": true
+                }),
+            );
+            mlx_gen::video_execution::draw(0, "mochi_initial_normal", seed);
+            let init = random::normal::<f32>(
+                &[
+                    1,
+                    LATENT_CHANNELS as i32,
+                    phase.latent_frames as i32,
+                    video.latent_height as i32,
+                    video.latent_width as i32,
+                ],
+                None,
+                None,
+                Some(&key),
+            )?;
+            let latents = {
+                let transformer = load_transformer_for_execution(
+                    &self.root,
+                    &self.dit_cfg,
+                    self.compute_dtype,
+                    self.load_spec.load_shape,
+                    execution,
+                )?;
+                let latents = crate::pipeline::denoise_schedule(
+                    &transformer,
+                    &init,
+                    &enc,
+                    &enc_mask,
+                    &phase.sigmas,
+                    guidance,
+                    MOCHI_SHIFT,
+                    &req.cancel,
+                    on_progress,
+                )?;
+                mlx_gen::exec_policy::materialize(&latents)?;
+                drop(transformer);
+                mlx_rs::memory::clear_cache();
+                latents
+            };
+            drop((enc, enc_mask, init));
+            active.finish()?;
+
+            // Phase 3: AsymmVAE only -> decode -> materialize -> drop VAE -> clear_cache.
+            on_progress(Progress::Decoding);
+            let frames_arr = {
+                let vae = load_vae_decoder_with_config(&self.vae_root, &self.vae_config)?;
+                let frames_arr = crate::pipeline::decode_to_frames_with_tiling(
+                    &vae,
+                    &latents,
+                    execution.decode_cap,
+                    &req.cancel,
+                )?;
+                mlx_gen::exec_policy::materialize(&frames_arr)?;
+                drop(vae);
+                mlx_rs::memory::clear_cache();
+                frames_arr
+            };
+            drop(latents);
+            let images: Vec<Image> = crate::pipeline::frames_to_images(&frames_arr)?;
+            return Ok(GenerationOutput::Video {
+                frames: images,
+                fps: req.fps.unwrap_or(DEFAULT_FPS),
+                audio: None,
+            });
+        }
+
+        let cache_key = MochiExecution {
+            stage_residency: false,
+            decode_cap: None,
+            ..execution
+        };
+        self.ensure_resident(cache_key)?;
+        let guard = self.resident.borrow();
+        let res = guard.as_ref().expect("resident Mochi populated");
+
+        // T5-XXL masked encode (`_get_t5_prompt_embeds`), positive + the CFG-unconditional branch.
         let (pos, neg, enc, enc_mask) = mlx_gen::gen_core::with_prompt_encoding(
             on_progress,
             || -> std::result::Result<_, mlx_gen::Error> {
-                let pos = encode_prompt(&self.tokenizer, &self.t5, &req.prompt)?;
+                let pos = encode_prompt(&res.tokenizer, &res.t5, &req.prompt)?;
                 let neg_prompt = req.negative_prompt.as_deref().unwrap_or("");
-                let neg = encode_prompt(&self.tokenizer, &self.t5, neg_prompt)?;
-                // CFG batch order [neg, pos] — matches `scheduler::cfg_combine` (uncond = half 0, cond = half 1)
-                // and the reference `torch.cat([negative_prompt_embeds, prompt_embeds])`.
+                let neg = encode_prompt(&res.tokenizer, &res.t5, neg_prompt)?;
                 let enc = concatenate_axis(&[&neg.prompt_embeds, &pos.prompt_embeds], 0)?;
                 let enc_mask =
                     concatenate_axis(&[&neg.prompt_attention_mask, &pos.prompt_attention_mask], 0)?;
                 Ok((pos, neg, enc, enc_mask))
             },
         )?;
-        // Seeded init noise. FlowMatchEuler `init_noise_sigma = 1`, so the seeded standard-normal latent
-        // is used unscaled (RNG is not portable to the reference; the e2e parity gate teacher-forces the
-        // init latents instead of matching MLX's RNG).
         let key = random::key(seed)?;
         mlx_gen::video_execution::policy(
             "mochi_precision",
-            serde_json::json!({"compute_dtype":format!("{:?}",self.compute_dtype)}),
+            serde_json::json!({
+                "compute_dtype": format!("{:?}", self.compute_dtype),
+                "staged_residency": false
+            }),
         );
         mlx_gen::video_execution::draw(0, "mochi_initial_normal", seed);
         let init = random::normal::<f32>(
@@ -400,7 +614,7 @@ impl Mochi {
         )?;
 
         let latents = crate::pipeline::denoise_schedule(
-            &self.transformer,
+            &res.transformer,
             &init,
             &enc,
             &enc_mask,
@@ -414,7 +628,12 @@ impl Mochi {
         drop((pos, neg, enc, enc_mask, init));
         active.finish()?;
         on_progress(Progress::Decoding);
-        let frames_arr = crate::pipeline::decode_to_frames(&self.vae, &latents, &req.cancel)?;
+        let frames_arr = crate::pipeline::decode_to_frames_with_tiling(
+            &res.vae,
+            &latents,
+            execution.decode_cap,
+            &req.cancel,
+        )?;
         drop(latents);
         let images: Vec<Image> = crate::pipeline::frames_to_images(&frames_arr)?;
         Ok(GenerationOutput::Video {
@@ -438,6 +657,19 @@ impl mlx_gen::Generator for Mochi {
         plan.check_provider(self.descriptor(), self.video_load_binding())?;
         self.validate(req)?;
         gen_core_family::mochi::check_layout(plan, &video_layout(req, &self.vae_config)?)
+    }
+
+    fn generate_with_report(
+        &self,
+        req: &mlx_gen::GenerationRequest,
+        on_progress: &mut dyn FnMut(mlx_gen::Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
+        let (out, step_cache) = mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+            mlx_gen::video_execution::without_capture(|| self.generate_impl(req, None, on_progress))
+        });
+        let mut report = mlx_gen::gen_core::GenerationReport::from_output(out?);
+        report.step_cache = step_cache;
+        Ok(report)
     }
 
     fn generate_with_execution_report(
@@ -470,11 +702,14 @@ impl mlx_gen::Generator for Mochi {
                 .map(|obs| obs as &mut dyn mlx_gen::gen_core::PhaseObserver),
         };
         mlx_gen::video_execution::complete(self.descriptor(), &req.cancel, || {
-            self.generate_impl(req, active_observer, &mut |event| {
-                mlx_gen::video_execution::without_capture(|| on_progress(event));
-            })
-            .map(mlx_gen::gen_core::GenerationReport::from_output)
-            .map_err(Into::into)
+            let (out, step_cache) = mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+                self.generate_impl(req, active_observer, &mut |event| {
+                    mlx_gen::video_execution::without_capture(|| on_progress(event));
+                })
+            });
+            let mut report = mlx_gen::gen_core::GenerationReport::from_output(out?);
+            report.step_cache = step_cache;
+            Ok(report)
         })
     }
 
@@ -482,18 +717,60 @@ impl mlx_gen::Generator for Mochi {
         &self.descriptor
     }
     fn validate(&self, req: &mlx_gen::GenerationRequest) -> mlx_gen::gen_core::Result<()> {
-        let s = self;
-        validate_request(&s.descriptor.capabilities, req).map_err(Into::into)
+        validate_request(&self.descriptor.capabilities, req)?;
+        memory_strategy::execution_for_request(
+            req,
+            self.load_spec.offload_policy,
+            self.memory_strategy.as_ref(),
+        )?;
+        Ok(())
     }
     fn generate(
         &self,
         req: &mlx_gen::GenerationRequest,
         on_progress: &mut dyn FnMut(mlx_gen::Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::GenerationOutput> {
-        mlx_gen::video_execution::without_capture(|| {
-            self.generate_impl(req, None, on_progress)
-                .map_err(Into::into)
+        mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+            mlx_gen::video_execution::without_capture(|| {
+                self.generate_impl(req, None, on_progress)
+                    .map_err(Into::into)
+            })
         })
+        .0
+    }
+
+    fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
+        self.memory_strategy.as_ref()
+    }
+
+    fn memory_strategy_safety_check(
+        &self,
+        context: &gen_core::MemoryRunContext,
+    ) -> gen_core::MemorySafetyDecision {
+        let Some(contract) = self.memory_strategy.as_ref() else {
+            return gen_core::MemorySafetyDecision::Reject {
+                reason: format!("{MODEL_ID}: loaded route has no memory strategy contract"),
+            };
+        };
+        memory_strategy::safety_check(&self.load_spec, contract, context)
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        _plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        let Some(contract) = self.memory_strategy.as_ref() else {
+            return Ok(None);
+        };
+        let decision = memory_strategy::safety_check(&self.load_spec, contract, context);
+        if !matches!(decision, gen_core::MemorySafetyDecision::Accept) {
+            return mlx_gen::request_scope::prepare_mlx_execution(
+                decision, MODEL_ID, contract, context, Ok,
+            );
+        }
+        memory_strategy::prepare_admitted_execution(contract, context)
     }
 }
 

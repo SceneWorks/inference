@@ -43,6 +43,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use candle_gen::candle_core::{DType, Device, Tensor, Var};
+use candle_gen::exec_policy::CandleExecPolicy;
+use candle_gen::gen_core::exec_policy::ExecPolicy;
 use candle_gen::gen_core::train::{
     Trainer, TrainerDescriptor, TrainingOutput, TrainingProgress, TrainingRequest,
 };
@@ -68,9 +70,10 @@ use gen_core_iris::{
         export_config_yaml, file_stem, full_model_metadata, full_param_route, grad_group,
         latest_checkpoint, linear_paths_from_keys, prune_checkpoints, publish_checkpoint,
         read_checkpoint_state, select_caption, AdapterMetadata, ArtifactPlan, CheckpointState,
-        GradScaler, HostRng, InitMode, IrisTrainPlan, MixedPrecision, ParamRoute, Prediction,
-        ResumeDataPolicy, TextConditioningMode, TrainFlowDefaults, TrainSchedule, WeightsSelect,
-        CKPT_EMA, CKPT_OPTIMIZER, CKPT_STATE, CKPT_TRAINABLE, TRAINER_ID,
+        GradScaler, HostRng, InitMode, IrisTrainPlan, MixedPrecision, OptimizerOffload, ParamRoute,
+        Prediction, RepaConditioningMode, ResumeDataPolicy, TextConditioningMode,
+        TrainFlowDefaults, TrainSchedule, WeightsSelect, CKPT_EMA, CKPT_OPTIMIZER, CKPT_STATE,
+        CKPT_TRAINABLE, TRAINER_ID,
     },
 };
 use gen_core_iris::{IrisConfig, TextEncoderConfig, TEXT_ENCODER_COMPONENT};
@@ -91,8 +94,8 @@ use model::{
     AdapterTarget, RepaTargets, StepBatch, TrainExtras, TrainModel, Trainable,
 };
 use optim::{
-    clip_grads, ema_update, grad_norm, mul_s, save_tensors, snapshot, IrisOptimizer, MuonShards,
-    Params, Tensors,
+    clip_grads, ema_update, grad_norm, mul_s, save_tensors, snapshot, tensors_to_device,
+    IrisOptimizer, MuonShards, Params, Tensors,
 };
 use teacher::{spatial_normalize, Teacher};
 
@@ -497,9 +500,122 @@ impl TextSource {
     fn remember(&mut self, caption: &str) -> Result<()> {
         if !self.memo.contains_key(caption) {
             let e = self.encode(caption)?;
+            // Keep cached caption embeddings on CPU so they occupy zero discrete VRAM;
+            // each micro-batch transfers only its B rows to the training device.
+            let e = Encoded {
+                states: e.states.to_device(&Device::Cpu)?,
+                mask: e.mask,
+            };
             self.memo.insert(caption.to_string(), e);
         }
         Ok(())
+    }
+
+    fn is_encoder_resident(&self) -> bool {
+        self.encoder.is_some()
+    }
+}
+
+/// Precomputed FP32 DINOv2 REPA target tokens for one training item (already spatially normalized
+/// for iREPA), stored on `Device::Cpu` so cached targets occupy zero discrete GPU VRAM.
+struct CachedRepaTarget {
+    /// `[1, gh*gw, D]` FP32 on `Device::Cpu`.
+    tokens: Tensor,
+    student_grid: (usize, usize),
+    teacher_grid: (usize, usize),
+}
+
+/// The frozen DINOv2 REPA teacher conditioning of a run: resident (`OnTheFly`) or precomputed
+/// per-item targets (`Cached`, teacher dropped before step 0).
+struct RepaSource {
+    teacher: Option<Teacher>,
+    memo: HashMap<usize, CachedRepaTarget>,
+}
+
+impl RepaSource {
+    fn disabled() -> Self {
+        Self {
+            teacher: None,
+            memo: HashMap::new(),
+        }
+    }
+
+    fn is_teacher_resident(&self) -> bool {
+        self.teacher.is_some()
+    }
+
+    fn cached_items(&self) -> usize {
+        self.memo.len()
+    }
+
+    fn prepare(
+        trainer: &IrisTrainer,
+        plan: &IrisTrainPlan,
+        patch_size: usize,
+        pipeline: &DataPipeline,
+        req: &TrainingRequest,
+        device: &Device,
+    ) -> Result<Self> {
+        let Some(repa) = &plan.repa else {
+            return Ok(Self::disabled());
+        };
+        let teacher_path = resolve_teacher_path(&trainer.teacher_dir, repa)?;
+        let teacher = match Teacher::load(&teacher_path, repa.teacher.clone(), device) {
+            Ok(teacher) => teacher,
+            Err(err) => {
+                let _ = ExecPolicy::synchronize(&CandleExecPolicy::new(device.clone()));
+                return Err(err);
+            }
+        };
+        if plan.repa_conditioning == RepaConditioningMode::OnTheFly {
+            return Ok(Self {
+                teacher: Some(teacher),
+                memo: HashMap::new(),
+            });
+        }
+        let cache_res: Result<HashMap<usize, CachedRepaTarget>> = (|| {
+            let mut memo = HashMap::new();
+            for &item_idx in &pipeline.train {
+                if memo.contains_key(&item_idx) {
+                    continue;
+                }
+                if req.cancel.is_cancelled() {
+                    return Err(Error::Canceled);
+                }
+                let item = &req.items[item_idx];
+                let img = preprocess_file_to_shape(&item.image_path, &pipeline.policy)?;
+                let student_grid = (img.height / patch_size, img.width / patch_size);
+                let teacher_grid = repa.teacher_grid(student_grid);
+                let x0 = Tensor::from_vec(img.chw, (1, 3, img.height, img.width), device)?;
+                let mut t = teacher.tokens(&x0, teacher_grid)?;
+                if repa.variant == gen_core_iris::train::repa::RepaVariant::Irepa {
+                    t = spatial_normalize(&t, repa.spatial_norm_gamma)?;
+                }
+                memo.insert(
+                    item_idx,
+                    CachedRepaTarget {
+                        tokens: t.detach().to_device(&Device::Cpu)?,
+                        student_grid,
+                        teacher_grid,
+                    },
+                );
+            }
+            if req.cancel.is_cancelled() {
+                return Err(Error::Canceled);
+            }
+            Ok(memo)
+        })();
+        // Drop the frozen FP32 DINOv2 teacher and synchronize the device on both success and
+        // cancel/error exit so freed pages return to the pool before backbone/optimizer
+        // allocation (and before step 0 or caller cleanup).
+        drop(teacher);
+        let sync_res = ExecPolicy::synchronize(&CandleExecPolicy::new(device.clone()));
+        let memo = cache_res?;
+        sync_res?;
+        Ok(Self {
+            teacher: None,
+            memo,
+        })
     }
 }
 
@@ -532,7 +648,7 @@ struct Run {
     ckpt_root: PathBuf,
     base_identity: String,
     dataset_fingerprint: String,
-    teacher: Option<Teacher>,
+    repa_source: RepaSource,
     topo: Topology,
     scaler: Option<GradScaler>,
     step: u64,
@@ -633,22 +749,25 @@ struct CkptPayload {
 }
 
 /// Read a checkpoint's members: the consolidated files, or (`dcp`) every shard reassembled.
+/// Trainable parameters and REPA projector load onto `device`; EMA and optimizer states load
+/// directly onto `state_device` (`Device::Cpu` when CPU-offloaded, avoiding a transient VRAM spike).
 fn read_checkpoint_members(
     dir: &Path,
     saved: &CheckpointState,
     device: &Device,
+    state_device: &Device,
 ) -> Result<CkptPayload> {
     let shard_files = dcp_shards(dir);
     if shard_files.is_empty() {
-        let opt_file = |name: &str| -> Result<Option<HashMap<String, Tensor>>> {
+        let opt_file = |name: &str, dev: &Device| -> Result<Option<HashMap<String, Tensor>>> {
             let p = dir.join(name);
-            p.is_file().then(|| load_tensors(&p, device)).transpose()
+            p.is_file().then(|| load_tensors(&p, dev)).transpose()
         };
         return Ok(CkptPayload {
             trainable: load_tensors(&dir.join(CKPT_TRAINABLE), device)?,
-            projector: opt_file(CKPT_REPA)?,
-            ema: opt_file(CKPT_EMA)?,
-            optimizer: load_tensors(&dir.join(CKPT_OPTIMIZER), device)?,
+            projector: opt_file(CKPT_REPA, device)?,
+            ema: opt_file(CKPT_EMA, state_device)?,
+            optimizer: load_tensors(&dir.join(CKPT_OPTIMIZER), state_device)?,
         });
     }
     let n = saved
@@ -664,9 +783,16 @@ fn read_checkpoint_members(
             shard_files.len()
         )));
     }
+    let load_dev = if device.same_device(state_device) {
+        device
+    } else {
+        // When optimizer/EMA are CPU-offloaded, assemble DCP shards on CPU first and move only
+        // trainable params/projector onto `device` so optimizer/EMA never touch GPU VRAM.
+        state_device
+    };
     let parts: Vec<HashMap<String, Tensor>> = shard_files
         .iter()
-        .map(|p| load_tensors(p, device))
+        .map(|p| load_tensors(p, load_dev))
         .collect::<Result<_>>()?;
     let mut merged: HashMap<String, Tensor> = HashMap::new();
     let keys: std::collections::BTreeSet<&String> = parts.iter().flat_map(|p| p.keys()).collect();
@@ -684,19 +810,27 @@ fn read_checkpoint_members(
             .collect();
         merged.insert(key.clone(), Tensor::cat(&rows, 0)?);
     }
-    let take = |prefix: &str| -> HashMap<String, Tensor> {
+    let take = |prefix: &str, target_dev: &Device| -> Result<HashMap<String, Tensor>> {
         merged
             .iter()
-            .filter_map(|(k, v)| k.strip_prefix(prefix).map(|s| (s.to_string(), v.clone())))
+            .filter_map(|(k, v)| k.strip_prefix(prefix).map(|s| (s.to_string(), v)))
+            .map(|(k, v)| {
+                let t = if v.device().same_device(target_dev) {
+                    v.clone()
+                } else {
+                    v.to_device(target_dev)?
+                };
+                Ok((k, t))
+            })
             .collect()
     };
-    let trainable = take("p::");
+    let trainable = take("p::", device)?;
     let projector: HashMap<String, Tensor> = trainable
         .iter()
         .filter(|(k, _)| k.starts_with(PROJECTOR_PREFIX))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let ema = take("e::");
+    let ema = take("e::", state_device)?;
     Ok(CkptPayload {
         trainable: trainable
             .into_iter()
@@ -704,7 +838,7 @@ fn read_checkpoint_members(
             .collect(),
         projector: (!projector.is_empty()).then_some(projector),
         ema: (!ema.is_empty()).then_some(ema),
-        optimizer: take("o::"),
+        optimizer: take("o::", state_device)?,
     })
 }
 
@@ -792,7 +926,7 @@ impl Run {
                 return Err(e.into());
             }
         };
-        let coll: Box<dyn Collective> = Box::new(Recording {
+        let mut coll: Box<dyn Collective> = Box::new(Recording {
             inner: coll,
             slot: failure.clone(),
         });
@@ -811,12 +945,151 @@ impl Run {
             );
         }
 
+        let shapes = contract::backbone_tensor_shapes(&config.model);
+        let linear_paths =
+            linear_paths_from_keys(shapes.iter().map(|(k, s)| (k.as_str(), s.len())));
+        let plan = trainer.resolve_plan(req, &linear_paths)?;
+
         on_progress(TrainingProgress::LoadingModel);
+
+        // ---- stage 1: text conditioning (drops Qwen3-VL before REPA/backbone when Cached) --
+        let mut te_cfg: TextEncoderConfig = config.text_encoder.clone();
+        te_cfg.on_caption_overflow = plan.on_caption_overflow.clone();
+        let encoder = match IrisTextEncoder::load(&trainer.text_encoder_dir, &te_cfg, &device) {
+            Ok(encoder) => encoder,
+            Err(err) => {
+                let _ = ExecPolicy::synchronize(&CandleExecPolicy::new(device.clone()));
+                return Err(err);
+            }
+        };
+        let mut text = TextSource {
+            encoder: Some(encoder),
+            memo: HashMap::new(),
+            policy: plan.on_caption_overflow.clone(),
+            max_length: config.text_encoder.max_length,
+        };
+        struct EncodedPrompts {
+            null: Encoded,
+            preview: Vec<(String, Encoded)>,
+            preview_negative: Option<Encoded>,
+        }
+        let is_main_rank = plan.dist.world.rank == 0;
+        let text_stage_res: Result<EncodedPrompts> = (|| {
+            let null = text.encode("")?;
+            let mut preview = Vec::new();
+            let mut preview_negative = None;
+            if plan.preview.every > 0 && is_main_rank {
+                for p in &plan.preview.prompts {
+                    preview.push((p.clone(), text.encode(p)?));
+                }
+                if plan.preview.cfg_scale != 1.0 {
+                    preview_negative = Some(text.encode(&plan.preview.negative_prompt)?);
+                }
+            }
+            let total = req.items.len() as u32;
+            for (i, item) in req.items.iter().enumerate() {
+                if req.cancel.is_cancelled() {
+                    return Err(Error::Canceled);
+                }
+                image::image_dimensions(&item.image_path).map_err(|e| {
+                    Error::Msg(format!(
+                        "iris training: item {} is not a readable image: {e}",
+                        item.image_path.display()
+                    ))
+                })?;
+                let variants = contract::item_caption_variants(
+                    item,
+                    &plan.caption_field,
+                    &plan.caption_fields,
+                );
+                if variants.is_empty() {
+                    return Err(Error::Msg(format!(
+                        "iris training: item {} carries no caption field {:?}",
+                        item.image_path.display(),
+                        plan.caption_field
+                    )));
+                }
+                if plan.text_conditioning == TextConditioningMode::Cached {
+                    for c in &variants {
+                        text.remember(c)?;
+                    }
+                }
+                on_progress(TrainingProgress::Caching {
+                    current: i as u32 + 1,
+                    total,
+                });
+            }
+            if req.cancel.is_cancelled() {
+                return Err(Error::Canceled);
+            }
+            Ok(EncodedPrompts {
+                null,
+                preview,
+                preview_negative,
+            })
+        })();
+        let EncodedPrompts {
+            null,
+            preview,
+            preview_negative,
+        } = match text_stage_res {
+            Ok(encoded) => {
+                if plan.text_conditioning == TextConditioningMode::Cached {
+                    text.encoder = None;
+                    ExecPolicy::synchronize(&CandleExecPolicy::new(device.clone()))?;
+                }
+                encoded
+            }
+            Err(err) => {
+                text.encoder = None;
+                drop(text);
+                let _ = ExecPolicy::synchronize(&CandleExecPolicy::new(device.clone()));
+                return Err(err);
+            }
+        };
+
+        // ---- stage 2: data pipeline --------------------------------------------------------
+        let world = plan.dist.world.clone();
+        let mut pipeline = DataPipeline::new(
+            &req.items,
+            plan.shape.clone(),
+            plan.batch_size,
+            world.rank,
+            world.world_size,
+        )?;
+        if let Some(warning) = pipeline.unused_tail_warning() {
+            eprintln!("{warning}");
+        }
+        let mut local = [pipeline.epoch_batches() as f64];
+        coll.all_reduce_f64(&mut local, ReduceOp::Min)?;
+        pipeline.set_epoch_batches(local[0] as usize)?;
+        let holdout_sizes = pipeline.holdout_sizes(&req.items)?;
+        let total_steps = contract::total_optimizer_steps(
+            pipeline.epoch_batches(),
+            plan.grad_accum,
+            plan.num_epochs,
+            plan.max_steps,
+        );
+        let schedule = TrainSchedule::new(plan.flow.num_train_timesteps, plan.flow.shift);
+        let ckpt_root = checkpoint_root(&req.output_dir, &req.file_name);
+        let dataset_fingerprint = dataset_fingerprint(req)?;
+
+        // ---- stage 3: REPA teacher (drops DINOv2 before backbone/optimizer when Cached) ----
+        let repa_source = RepaSource::prepare(
+            trainer,
+            &plan,
+            config.model.patch_size,
+            &pipeline,
+            req,
+            &device,
+        )?;
+
+        // ---- stage 4: backbone, trainable params, optimizer, EMA ---------------------------
         let weights_path = trainer
             .backbone_dir
             .join(gen_core_iris::BACKBONE_WEIGHTS_FILE);
         let adapter_compute = (!req.config.full_finetune).then_some(compute);
-        let source: Option<HashMap<String, Tensor>> = match &pre.init {
+        let source: Option<HashMap<String, Tensor>> = match &plan.init {
             InitMode::Weights => Some(load_source(&weights_path, adapter_compute, &device)?),
             InitMode::Random => None,
             InitMode::LoadFrom(p) => {
@@ -833,10 +1106,6 @@ impl Run {
         if let Some(src) = &source {
             check_backbone_keys(&config.model, src, "the source weights")?;
         }
-        let shapes = contract::backbone_tensor_shapes(&config.model);
-        let linear_paths =
-            linear_paths_from_keys(shapes.iter().map(|(k, s)| (k.as_str(), s.len())));
-        let plan = trainer.resolve_plan(req, &linear_paths)?;
         let base_identity = backbone_identity(&trainer.backbone_dir, source.is_some())?;
         let adaln_zero_init = trainer.flow_defaults.adaln_zero_init;
 
@@ -858,7 +1127,7 @@ impl Run {
                 )
             }
             art => {
-                let mut base = source.ok_or_else(|| {
+                let base = source.ok_or_else(|| {
                     Error::Msg("iris training: adapter runs need backbone weights".into())
                 })?;
                 let (kind, targets_paths) = match art {
@@ -898,21 +1167,36 @@ impl Run {
                     });
                 }
                 let params = init_adapter(kind, &targets, plan.seed, &device)?;
-                (
-                    TrainModel {
-                        geometry: Default::default(),
-                        cfg: config.model.clone(),
-                        compute,
-                        device: device.clone(),
-                        trainable: Trainable::Adapter {
-                            kind,
-                            targets,
-                            packs: model::prepare_adapter_projection_packs(&mut base)?,
-                            base,
-                        },
+                let mut model = TrainModel {
+                    geometry: Default::default(),
+                    cfg: config.model.clone(),
+                    compute,
+                    device: device.clone(),
+                    trainable: Trainable::Adapter {
+                        kind,
+                        targets,
+                        packs: std::collections::BTreeMap::new(),
+                        base,
+                        host_blocks: None,
                     },
-                    params,
-                )
+                };
+                let budget = candle_gen::train::flow_match::device_training_budget_bytes(
+                    &device,
+                    "iris training",
+                );
+                let residency_plan =
+                    model.plan_block_residency(&req.config, plan.ac.active(), Some(budget))?;
+                if plan.ac.active() && residency_plan.is_streamed() {
+                    let offloaded = model.offload_blocks_for_training()?;
+                    eprintln!(
+                        "iris training: 1-block-window streaming enabled ({offloaded} blocks on host; peak weights {} MiB vs resident {} MiB)",
+                        residency_plan.peak_device_weight_bytes / (1024 * 1024),
+                        residency_plan.resident_estimated_device_bytes / (1024 * 1024),
+                    );
+                } else if let Trainable::Adapter { base, packs, .. } = &mut model.trainable {
+                    *packs = model::prepare_adapter_projection_packs(base)?;
+                }
+                (model, params)
             }
         };
         if let Some(r) = &plan.repa {
@@ -969,109 +1253,36 @@ impl Run {
         } else {
             HashMap::new()
         };
-        let mut opt = IrisOptimizer::new_sharded(&plan.optimizer, &params, &full_rows, route)?;
-        let core_ema = |m: &Params| -> Result<Tensors> {
+        let state_device = match plan.optimizer_offload {
+            OptimizerOffload::None => device.clone(),
+            OptimizerOffload::Cpu => Device::Cpu,
+        };
+        let mut opt = IrisOptimizer::new_sharded_with_options(
+            &plan.optimizer,
+            &params,
+            &full_rows,
+            plan.optimizer_offload,
+            plan.optimizer_precision,
+            route,
+        )?;
+        let core_ema = |m: &Params, dev: &Device| -> Result<Tensors> {
             m.iter()
                 .filter(|(k, _)| !k.starts_with(PROJECTOR_PREFIX))
-                .map(|(k, v)| Ok((k.clone(), v.as_tensor().detach().copy()?)))
+                .map(|(k, v)| {
+                    let t = v.as_tensor().detach().to_dtype(DType::F32)?;
+                    let copied = if t.device().same_device(dev) {
+                        t.copy()?
+                    } else {
+                        t.to_device(dev)?
+                    };
+                    Ok((k.clone(), copied))
+                })
                 .collect()
         };
         let mut ema = match plan.ema {
-            Some(_) => Some(core_ema(&params)?),
+            Some(_) => Some(core_ema(&params, &state_device)?),
             None => None,
         };
-
-        // ---- text conditioning -------------------------------------------------------------
-        let mut te_cfg: TextEncoderConfig = config.text_encoder.clone();
-        te_cfg.on_caption_overflow = plan.on_caption_overflow.clone();
-        let encoder = IrisTextEncoder::load(&trainer.text_encoder_dir, &te_cfg, &device)?;
-        let mut text = TextSource {
-            encoder: Some(encoder),
-            memo: HashMap::new(),
-            policy: plan.on_caption_overflow.clone(),
-            max_length: config.text_encoder.max_length,
-        };
-        let null = text.encode("")?;
-        let mut preview = Vec::new();
-        let mut preview_negative = None;
-        if plan.preview.every > 0 && topo.is_main() {
-            for p in &plan.preview.prompts {
-                preview.push((p.clone(), text.encode(p)?));
-            }
-            if plan.preview.cfg_scale != 1.0 {
-                preview_negative = Some(text.encode(&plan.preview.negative_prompt)?);
-            }
-        }
-        let total = req.items.len() as u32;
-        for (i, item) in req.items.iter().enumerate() {
-            if req.cancel.is_cancelled() {
-                return Err(Error::Canceled);
-            }
-            image::image_dimensions(&item.image_path).map_err(|e| {
-                Error::Msg(format!(
-                    "iris training: item {} is not a readable image: {e}",
-                    item.image_path.display()
-                ))
-            })?;
-            let variants =
-                contract::item_caption_variants(item, &plan.caption_field, &plan.caption_fields);
-            if variants.is_empty() {
-                return Err(Error::Msg(format!(
-                    "iris training: item {} carries no caption field {:?}",
-                    item.image_path.display(),
-                    plan.caption_field
-                )));
-            }
-            if plan.text_conditioning == TextConditioningMode::Cached {
-                for c in &variants {
-                    text.remember(c)?;
-                }
-            }
-            on_progress(TrainingProgress::Caching {
-                current: i as u32 + 1,
-                total,
-            });
-        }
-        if req.cancel.is_cancelled() {
-            return Err(Error::Canceled);
-        }
-        if plan.text_conditioning == TextConditioningMode::Cached {
-            text.encoder = None;
-        }
-
-        let teacher = match &plan.repa {
-            Some(r) => Some(Teacher::load(
-                &resolve_teacher_path(&trainer.teacher_dir, r)?,
-                r.teacher.clone(),
-                &device,
-            )?),
-            None => None,
-        };
-
-        let world = plan.dist.world.clone();
-        let mut pipeline = DataPipeline::new(
-            &req.items,
-            plan.shape.clone(),
-            plan.batch_size,
-            world.rank,
-            world.world_size,
-        )?;
-        if let Some(warning) = pipeline.unused_tail_warning() {
-            eprintln!("{warning}");
-        }
-        let mut local = [pipeline.epoch_batches() as f64];
-        topo.reduce_scalars(&mut local, ReduceOp::Min)?;
-        pipeline.set_epoch_batches(local[0] as usize)?;
-        let holdout_sizes = pipeline.holdout_sizes(&req.items)?;
-        let total_steps = contract::total_optimizer_steps(
-            pipeline.epoch_batches(),
-            plan.grad_accum,
-            plan.num_epochs,
-            plan.max_steps,
-        );
-        let schedule = TrainSchedule::new(plan.flow.num_train_timesteps, plan.flow.shift);
-        let ckpt_root = checkpoint_root(&req.output_dir, &req.file_name);
-        let dataset_fingerprint = dataset_fingerprint(req)?;
 
         let (mut step, mut sched_step, mut lr, mut nan_count, mut last_loss) =
             (0u64, 0u64, plan.optimizer.lr, 0u32, f64::NAN);
@@ -1122,7 +1333,7 @@ impl Run {
             validated.state_identity =
                 checked_generation_state_identity(&saved.state_identity, &plan.state_identity())?;
             check_resume(&validated, &plan, &dataset_fingerprint, &base_identity)?;
-            let payload = read_checkpoint_members(&dir, &saved, &device)?;
+            let payload = read_checkpoint_members(&dir, &saved, &device, &state_device)?;
             let core_keys: Vec<&String> = params
                 .keys()
                 .filter(|k| !k.starts_with(PROJECTOR_PREFIX))
@@ -1172,7 +1383,12 @@ impl Run {
                     let s = saved_ema
                         .get(k)
                         .ok_or_else(|| Error::Msg(format!("iris resume: the EMA lacks {k}")))?;
-                    *v = topo.shard_of(&s.to_dtype(DType::F32)?)?;
+                    let sharded_ema = topo.shard_of(&s.to_dtype(DType::F32)?)?;
+                    *v = if sharded_ema.device().same_device(&state_device) {
+                        sharded_ema
+                    } else {
+                        sharded_ema.to_device(&state_device)?
+                    };
                 }
             }
             let mut slots: HashMap<String, Tensor> = HashMap::new();
@@ -1268,7 +1484,7 @@ impl Run {
             ckpt_root,
             base_identity,
             dataset_fingerprint,
-            teacher,
+            repa_source,
             topo,
             scaler,
             step,
@@ -1332,6 +1548,19 @@ impl Run {
                 "parent_stage": self.plan.parent_stage,
                 "shape_policy": self.plan.shape_policy_id,
                 "activation_checkpointing": self.plan.ac.name(),
+                "text_conditioning": self.plan.text_conditioning.as_str(),
+                "text_encoder_resident": self.text.is_encoder_resident(),
+                "repa_conditioning": self.plan.repa_conditioning.as_str(),
+                "repa_teacher_resident": self.repa_source.is_teacher_resident(),
+                "repa_cached_items": self.repa_source.cached_items(),
+                "optimizer_offload": self.plan.optimizer_offload.as_str(),
+                "optimizer_offloaded_to_cpu": self.opt.offload() == OptimizerOffload::Cpu
+                    && self.opt.all_states_on_cpu(),
+                "ema_offloaded_to_cpu": self.plan.optimizer_offload == OptimizerOffload::Cpu
+                    && self
+                        .ema
+                        .as_ref()
+                        .is_some_and(|e| e.values().all(|t| t.device().is_cpu())),
                 "repa": self.plan.repa.as_ref().map(|r| json!({
                     "variant": r.variant.as_str(), "weight": r.weight, "layer": r.layer,
                     "teacher": r.teacher.entrypoint,
@@ -1388,18 +1617,30 @@ impl Run {
         Ok(full)
     }
 
+    /// Where optimizer states and EMA master weights live (`Device::Cpu` when offloaded).
+    fn state_device(&self) -> Device {
+        match self.plan.optimizer_offload {
+            OptimizerOffload::None => self.model.device.clone(),
+            OptimizerOffload::Cpu => Device::Cpu,
+        }
+    }
+
     /// The full current values (detached copies) of `which` core tensors, gathered under sharding.
+    /// When `which == Ema` and EMA is CPU-offloaded, stays on `Device::Cpu` so export incurs zero
+    /// discrete VRAM spike.
     fn selected_full(&mut self, which: WeightsSelect) -> Result<Tensors> {
-        let src: Tensors = match (which, &self.ema) {
-            (WeightsSelect::Ema, Some(e)) => e.clone(),
-            _ => self
-                .params
-                .iter()
-                .map(|(k, v)| (k.clone(), v.as_tensor().detach()))
-                .collect(),
+        let (src, target_dev): (Tensors, Device) = match (which, &self.ema) {
+            (WeightsSelect::Ema, Some(e)) => (e.clone(), self.state_device()),
+            _ => (
+                self.params
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.as_tensor().detach()))
+                    .collect(),
+                self.model.device.clone(),
+            ),
         };
         let full = if self.plan.dist.sharded() {
-            self.topo.gather_map(&src)?
+            self.topo.gather_map_on(&src, &target_dev)?
         } else {
             src
         };
@@ -1433,8 +1674,11 @@ impl Run {
         let mut pixels = Vec::with_capacity(b * numel);
         let mut states = Vec::with_capacity(b);
         let mut masks = Vec::with_capacity(b);
+        let mut item_indices = Vec::with_capacity(b);
         for (row, &pos) in positions.iter().enumerate() {
-            let item = &req.items[self.pipeline.train[pos]];
+            let item_idx = self.pipeline.train[pos];
+            item_indices.push(item_idx);
+            let item = &req.items[item_idx];
             let img = preprocess_file_to_shape(&item.image_path, &self.pipeline.policy)?;
             if (img.height, img.width) != (hh, ww) {
                 return Err(Error::Msg(format!(
@@ -1477,23 +1721,51 @@ impl Run {
             states: Tensor::cat(&states, 0)?,
             masks,
         };
-        let targets = self.repa_targets(&batch.x0, (hh, ww))?;
+        let targets = self.repa_targets(&batch.x0, (hh, ww), &item_indices)?;
         Ok((batch, targets))
     }
 
-    fn repa_targets(&self, x0: &Tensor, size: (usize, usize)) -> Result<Option<RepaTargets>> {
-        let (Some(plan), Some(teacher)) = (&self.plan.repa, &self.teacher) else {
+    fn repa_targets(
+        &self,
+        x0: &Tensor,
+        size: (usize, usize),
+        item_indices: &[usize],
+    ) -> Result<Option<RepaTargets>> {
+        let Some(plan) = &self.plan.repa else {
             return Ok(None);
         };
         let p = self.config.model.patch_size;
         let student_grid = (size.0 / p, size.1 / p);
         let teacher_grid = plan.teacher_grid(student_grid);
-        let mut t = teacher.tokens(x0, teacher_grid)?;
-        if plan.variant == gen_core_iris::train::repa::RepaVariant::Irepa {
-            t = spatial_normalize(&t, plan.spatial_norm_gamma)?;
+        if let Some(teacher) = &self.repa_source.teacher {
+            let mut t = teacher.tokens(x0, teacher_grid)?;
+            if plan.variant == gen_core_iris::train::repa::RepaVariant::Irepa {
+                t = spatial_normalize(&t, plan.spatial_norm_gamma)?;
+            }
+            return Ok(Some(RepaTargets {
+                teacher: t.detach(),
+                student_grid,
+                teacher_grid,
+            }));
         }
+        let mut rows = Vec::with_capacity(item_indices.len());
+        for &item_idx in item_indices {
+            let cached = self.repa_source.memo.get(&item_idx).ok_or_else(|| {
+                Error::Msg(format!(
+                    "iris training: item {item_idx} is not in the REPA teacher cache"
+                ))
+            })?;
+            if cached.student_grid != student_grid || cached.teacher_grid != teacher_grid {
+                return Err(Error::Msg(format!(
+                    "iris training: cached REPA grid {:?}/{:?} differs from batch {:?}/{:?}",
+                    cached.student_grid, cached.teacher_grid, student_grid, teacher_grid
+                )));
+            }
+            rows.push(cached.tokens.clone());
+        }
+        let stacked = Tensor::cat(&rows, 0)?.to_device(&self.model.device)?;
         Ok(Some(RepaTargets {
-            teacher: t.detach(),
+            teacher: stacked.detach(),
             student_grid,
             teacher_grid,
         }))
@@ -2071,8 +2343,9 @@ impl Run {
         } else {
             raw
         };
+        let state_device = self.state_device();
         let ema = match &self.ema {
-            Some(e) if self.plan.dist.sharded() => Some(self.topo.gather_map(e)?),
+            Some(e) if self.plan.dist.sharded() => Some(self.topo.gather_map_on(e, &state_device)?),
             other => other.clone(),
         };
         let mut opt_state: Vec<(String, Tensor)> = Vec::new();
@@ -2082,7 +2355,7 @@ impl Run {
                 continue;
             }
             let key = name.split("::").next().unwrap_or(&name).to_string();
-            let full = self.topo.gather_full(&key, &v)?;
+            let full = self.topo.gather_full_on(&key, &v, &state_device)?;
             opt_state.push((name, full));
         }
         if self.writes_checkpoints {
@@ -2228,6 +2501,7 @@ impl Run {
         if !self.topo.is_main() {
             return Ok(());
         }
+        let weights = tensors_to_device(&weights, &self.model.device)?;
         let dit = self.model.dit(&weights)?;
         let total = self.preview.len() as u32;
         for (i, (prompt, enc)) in self.preview.iter().enumerate() {

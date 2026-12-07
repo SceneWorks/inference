@@ -189,22 +189,35 @@ fn layer_norm_to_device(norm: &mut LayerNorm, device: &Device) -> Result<()> {
     Ok(())
 }
 
-fn weights_f32_tensor(w: &impl candle_layers::CandleWeightSource, key: &str) -> Result<Tensor> {
+fn weights_tensor(
+    w: &impl candle_layers::CandleWeightSource,
+    key: &str,
+    dtype: DType,
+) -> Result<Tensor> {
     let tensor = w
         .require(key)
         .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-    if tensor.dtype() == DType::F32 {
+    if tensor.dtype() == dtype {
         return Ok(tensor);
     }
     tensor
         .to_device(&Device::Cpu)?
-        .to_dtype(DType::F32)?
+        .to_dtype(dtype)?
         .to_device(tensor.device())
 }
 
+#[cfg(test)]
 fn weights_linear_transposed(
     w: &impl candle_layers::CandleWeightSource,
     name: &str,
+) -> Result<AdaptLinear> {
+    weights_linear_transposed_dtype(w, name, DType::F32)
+}
+
+fn weights_linear_transposed_dtype(
+    w: &impl candle_layers::CandleWeightSource,
+    name: &str,
+    dtype: DType,
 ) -> Result<AdaptLinear> {
     let has_bias = w.contains(&format!("{name}.bias"));
     if let Some(layer) = w
@@ -218,10 +231,10 @@ fn weights_linear_transposed(
             out_dim,
         ));
     }
-    let weight = weights_f32_tensor(w, &format!("{name}.weight"))?;
+    let weight = weights_tensor(w, &format!("{name}.weight"), dtype)?;
     let (out_dim, in_dim) = weight.dims2()?;
     let bias = if has_bias {
-        Some(weights_f32_tensor(w, &format!("{name}.bias"))?)
+        Some(weights_tensor(w, &format!("{name}.bias"), dtype)?)
     } else {
         None
     };
@@ -233,6 +246,44 @@ fn weights_linear_transposed(
         in_dim,
         out_dim,
     ))
+}
+
+fn tensor_storage_bytes(t: &Tensor) -> usize {
+    t.elem_count().saturating_mul(t.dtype().size_in_bytes())
+}
+
+fn layer_norm_bytes(norm: &LayerNorm) -> usize {
+    tensor_storage_bytes(norm.weight()) + norm.bias().map_or(0, tensor_storage_bytes)
+}
+
+fn qembedding_bytes(emb: &QEmbedding) -> usize {
+    match emb {
+        QEmbedding::Dense(e) => tensor_storage_bytes(e.embeddings()),
+        QEmbedding::Quantized { .. } => emb
+            .resident_storage()
+            .map_or(0, |s| s.host_packed_bytes + s.device_table_bytes),
+    }
+}
+
+fn adapt_linear_bytes(lin: &AdaptLinear) -> usize {
+    if let Some(dense) = lin.dense_base() {
+        tensor_storage_bytes(dense.weight()) + dense.bias().map_or(0, tensor_storage_bytes)
+    } else {
+        lin.base_qlinear().map_or(0, QLinear::resident_weight_bytes)
+    }
+}
+
+fn clip_linear_forward(lin: &AdaptLinear, x: &Tensor) -> Result<Tensor> {
+    if x.device().is_cpu() && x.dtype() == DType::BF16 {
+        let x32 = x.to_dtype(DType::F32)?;
+        let y = if let Some(q) = lin.base_qlinear() {
+            q.forward_upcast(&x32)?
+        } else {
+            lin.forward_upcast(&x32)?
+        };
+        return y.to_dtype(DType::BF16);
+    }
+    lin.forward(x)
 }
 
 fn join_prefix(prefix: &str, leaf: &str) -> String {
@@ -272,14 +323,16 @@ impl ClipEmbeddings {
         })
     }
 
-    fn from_weights(w: &Weights, clip_prefix: &str) -> Result<Self> {
-        let tok_w = weights_f32_tensor(
+    fn from_weights_dtype(w: &Weights, clip_prefix: &str, dtype: DType) -> Result<Self> {
+        let tok_w = weights_tensor(
             w,
             &join_prefix(clip_prefix, "embeddings.token_embedding.weight"),
+            dtype,
         )?;
-        let pos_w = weights_f32_tensor(
+        let pos_w = weights_tensor(
             w,
             &join_prefix(clip_prefix, "embeddings.position_embedding.weight"),
+            dtype,
         )?;
         let hidden = tok_w.dim(1)?;
         let max_pos = pos_w.dim(0)?;
@@ -290,6 +343,10 @@ impl ClipEmbeddings {
             position_ids: Tensor::arange(0u32, max_pos as u32, &device)?.unsqueeze(0)?,
             max_position_embeddings: max_pos,
         })
+    }
+
+    fn resident_weight_bytes(&self) -> usize {
+        qembedding_bytes(&self.token_embedding) + qembedding_bytes(&self.position_embedding)
     }
 
     fn move_to_device(&mut self, device: &Device) -> Result<()> {
@@ -354,9 +411,14 @@ impl ClipAttention {
         })
     }
 
-    fn from_weights(cfg: &ClipTextConfig, w: &Weights, prefix: &str) -> Result<Self> {
+    fn from_weights_dtype(
+        cfg: &ClipTextConfig,
+        w: &Weights,
+        prefix: &str,
+        dtype: DType,
+    ) -> Result<Self> {
         let head_dim = cfg.embed_dim / cfg.num_attention_heads;
-        let lin = |name| weights_linear_transposed(w, &join_prefix(prefix, name));
+        let lin = |name| weights_linear_transposed_dtype(w, &join_prefix(prefix, name), dtype);
         Ok(Self {
             q_proj: lin("q_proj")?,
             k_proj: lin("k_proj")?,
@@ -377,13 +439,13 @@ impl ClipAttention {
     fn forward(&self, xs: &Tensor, attention_mask: &Tensor) -> Result<Tensor> {
         let in_dtype = xs.dtype();
         let (bsz, seq_len, embed_dim) = xs.dims3()?;
-        let q = (self.q_proj.forward(xs)? * self.scale)?;
+        let q = (clip_linear_forward(&self.q_proj, xs)? * self.scale)?;
         let q = self.shape(&q, seq_len, bsz)?.to_dtype(DType::F32)?;
         let k = self
-            .shape(&self.k_proj.forward(xs)?, seq_len, bsz)?
+            .shape(&clip_linear_forward(&self.k_proj, xs)?, seq_len, bsz)?
             .to_dtype(DType::F32)?;
         let v = self
-            .shape(&self.v_proj.forward(xs)?, seq_len, bsz)?
+            .shape(&clip_linear_forward(&self.v_proj, xs)?, seq_len, bsz)?
             .to_dtype(DType::F32)?;
         let attn_output = candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
             &q,
@@ -399,7 +461,7 @@ impl ClipAttention {
             .transpose(1, 2)?
             .contiguous()?
             .reshape((bsz, seq_len, embed_dim))?;
-        self.out_proj.forward(&attn_output)
+        clip_linear_forward(&self.out_proj, &attn_output)
     }
 
     fn quantize_onto(&mut self, quant: gen_core::Quant, device: &Device) -> Result<()> {
@@ -418,7 +480,7 @@ impl ClipAttention {
         let fold = ComponentFold::Int8Fast {
             skip_indivisible: true,
             flatten_leading: true,
-            cast_back: false,
+            cast_back: true,
         };
         for proj in [
             &mut self.q_proj,
@@ -429,6 +491,13 @@ impl ClipAttention {
             proj.quantize_component(quant, fold)?;
         }
         Ok(())
+    }
+
+    fn resident_weight_bytes(&self) -> usize {
+        adapt_linear_bytes(&self.q_proj)
+            + adapt_linear_bytes(&self.k_proj)
+            + adapt_linear_bytes(&self.v_proj)
+            + adapt_linear_bytes(&self.out_proj)
     }
 
     fn all_packed(&self) -> bool {
@@ -454,17 +523,22 @@ impl ClipMlp {
         })
     }
 
-    fn from_weights(cfg: &ClipTextConfig, w: &Weights, prefix: &str) -> Result<Self> {
+    fn from_weights_dtype(
+        cfg: &ClipTextConfig,
+        w: &Weights,
+        prefix: &str,
+        dtype: DType,
+    ) -> Result<Self> {
         Ok(Self {
-            fc1: weights_linear_transposed(w, &join_prefix(prefix, "fc1"))?,
-            fc2: weights_linear_transposed(w, &join_prefix(prefix, "fc2"))?,
+            fc1: weights_linear_transposed_dtype(w, &join_prefix(prefix, "fc1"), dtype)?,
+            fc2: weights_linear_transposed_dtype(w, &join_prefix(prefix, "fc2"), dtype)?,
             activation: cfg.activation,
         })
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let xs = self.fc1.forward(xs)?;
-        self.fc2.forward(&self.activation.forward(&xs)?)
+        let xs = clip_linear_forward(&self.fc1, xs)?;
+        clip_linear_forward(&self.fc2, &self.activation.forward(&xs)?)
     }
 
     fn quantize_onto(&mut self, quant: gen_core::Quant, device: &Device) -> Result<()> {
@@ -478,10 +552,14 @@ impl ClipMlp {
         let fold = ComponentFold::Int8Fast {
             skip_indivisible: true,
             flatten_leading: true,
-            cast_back: false,
+            cast_back: true,
         };
         self.fc1.quantize_component(quant, fold)?;
         self.fc2.quantize_component(quant, fold)
+    }
+
+    fn resident_weight_bytes(&self) -> usize {
+        adapt_linear_bytes(&self.fc1) + adapt_linear_bytes(&self.fc2)
     }
 
     fn all_packed(&self) -> bool {
@@ -506,18 +584,28 @@ impl ClipLayer {
         })
     }
 
-    fn from_weights(cfg: &ClipTextConfig, w: &Weights, prefix: &str) -> Result<Self> {
+    fn from_weights_dtype(
+        cfg: &ClipTextConfig,
+        w: &Weights,
+        prefix: &str,
+        dtype: DType,
+    ) -> Result<Self> {
         let ln = |name: &str| -> Result<LayerNorm> {
             Ok(LayerNorm::new(
-                weights_f32_tensor(w, &join_prefix(prefix, &format!("{name}.weight")))?,
-                weights_f32_tensor(w, &join_prefix(prefix, &format!("{name}.bias")))?,
+                weights_tensor(w, &join_prefix(prefix, &format!("{name}.weight")), dtype)?,
+                weights_tensor(w, &join_prefix(prefix, &format!("{name}.bias")), dtype)?,
                 cfg.layer_norm_eps,
             ))
         };
         Ok(Self {
-            self_attn: ClipAttention::from_weights(cfg, w, &join_prefix(prefix, "self_attn"))?,
+            self_attn: ClipAttention::from_weights_dtype(
+                cfg,
+                w,
+                &join_prefix(prefix, "self_attn"),
+                dtype,
+            )?,
             layer_norm1: ln("layer_norm1")?,
-            mlp: ClipMlp::from_weights(cfg, w, &join_prefix(prefix, "mlp"))?,
+            mlp: ClipMlp::from_weights_dtype(cfg, w, &join_prefix(prefix, "mlp"), dtype)?,
             layer_norm2: ln("layer_norm2")?,
         })
     }
@@ -547,6 +635,13 @@ impl ClipLayer {
 
     fn all_packed(&self) -> bool {
         self.self_attn.all_packed() && self.mlp.all_packed()
+    }
+
+    fn resident_weight_bytes(&self) -> usize {
+        self.self_attn.resident_weight_bytes()
+            + self.mlp.resident_weight_bytes()
+            + layer_norm_bytes(&self.layer_norm1)
+            + layer_norm_bytes(&self.layer_norm2)
     }
 }
 
@@ -603,7 +698,7 @@ impl ClipTextTower {
         Self::from_var_builder(cfg, vb.pp("text_model"), storage)
     }
 
-    /// Load from a [`Weights`] map (used by SAM3: `clip_prefix` =
+    /// Load from a [`Weights`] map in F32 (used by SAM3: `clip_prefix` =
     /// `"detector_model.text_encoder.text_model"`, `proj_prefix` =
     /// `Some("detector_model.text_projection")`).
     pub fn from_weights(
@@ -612,22 +707,39 @@ impl ClipTextTower {
         clip_prefix: &str,
         proj_prefix: Option<&str>,
     ) -> Result<Self> {
-        let embeddings = ClipEmbeddings::from_weights(w, clip_prefix)?;
+        Self::from_weights_dtype(cfg, w, clip_prefix, proj_prefix, DType::F32)
+    }
+
+    /// Load from a [`Weights`] map coerced to `dtype` (e.g. `DType::BF16` for SAM3 OPT-24
+    /// reduced-VRAM execution, or `DType::F32` for the dense F32 reference).
+    pub fn from_weights_dtype(
+        cfg: &ClipTextConfig,
+        w: &Weights,
+        clip_prefix: &str,
+        proj_prefix: Option<&str>,
+        dtype: DType,
+    ) -> Result<Self> {
+        let embeddings = ClipEmbeddings::from_weights_dtype(w, clip_prefix, dtype)?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
-            layers.push(ClipLayer::from_weights(
+            layers.push(ClipLayer::from_weights_dtype(
                 cfg,
                 w,
                 &join_prefix(clip_prefix, &format!("encoder.layers.{i}")),
+                dtype,
             )?);
         }
         let final_layer_norm = LayerNorm::new(
-            weights_f32_tensor(w, &join_prefix(clip_prefix, "final_layer_norm.weight"))?,
-            weights_f32_tensor(w, &join_prefix(clip_prefix, "final_layer_norm.bias"))?,
+            weights_tensor(
+                w,
+                &join_prefix(clip_prefix, "final_layer_norm.weight"),
+                dtype,
+            )?,
+            weights_tensor(w, &join_prefix(clip_prefix, "final_layer_norm.bias"), dtype)?,
             cfg.layer_norm_eps,
         );
         let per_token_projection = proj_prefix
-            .map(|p| weights_linear_transposed(w, p))
+            .map(|p| weights_linear_transposed_dtype(w, p, dtype))
             .transpose()?;
         Ok(Self {
             embeddings,
@@ -635,6 +747,22 @@ impl ClipTextTower {
             final_layer_norm,
             per_token_projection,
         })
+    }
+
+    /// Resident storage bytes for this tower's embeddings, layer projections, norms, and optional
+    /// per-token projection.
+    pub fn resident_weight_bytes(&self) -> usize {
+        self.embeddings.resident_weight_bytes()
+            + self
+                .layers
+                .iter()
+                .map(ClipLayer::resident_weight_bytes)
+                .sum::<usize>()
+            + layer_norm_bytes(&self.final_layer_norm)
+            + self
+                .per_token_projection
+                .as_ref()
+                .map_or(0, adapt_linear_bytes)
     }
 
     /// CPU-stage a fused CLIP tower, fold each projection directly onto `device`, and move dense
@@ -663,7 +791,7 @@ impl ClipTextTower {
                 ComponentFold::Int8Fast {
                     skip_indivisible: true,
                     flatten_leading: true,
-                    cast_back: false,
+                    cast_back: true,
                 },
             )?;
         }
@@ -801,7 +929,7 @@ impl ClipTextTower {
         }
         let last_hidden_state = __model_proof_output!(self.final_layer_norm.forward(&x))?;
         match &self.per_token_projection {
-            Some(proj) => proj.forward(&last_hidden_state),
+            Some(proj) => clip_linear_forward(proj, &last_hidden_state),
             None => Ok(last_hidden_state),
         }
     }
@@ -1026,5 +1154,33 @@ mod tests {
             adapted.base_qlinear().and_then(|q| q.native_format_id()),
             Some("fp8-e4m3-scalar-v1")
         );
+    }
+
+    #[test]
+    fn resident_weight_bytes_counts_dense_var_builder_linears() {
+        let cfg = ClipTextConfig {
+            vocab_size: 16,
+            embed_dim: 8,
+            activation: ClipActivation::QuickGelu,
+            intermediate_size: 16,
+            max_position_embeddings: 4,
+            pad_with: None,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            projection_dim: 8,
+            layer_norm_eps: CLIP_LN_EPS,
+        };
+        let vb = VarBuilder::zeros(DType::F32, &Device::Cpu);
+        let tower = ClipTextTower::from_var_builder(&cfg, vb, ClipStorage::Dense).unwrap();
+
+        let elem = DType::F32.size_in_bytes();
+        let emb_bytes = (cfg.vocab_size + cfg.max_position_embeddings) * cfg.embed_dim * elem;
+        let ln_bytes = 2 * cfg.embed_dim * elem;
+        let attn_bytes = 4 * (cfg.embed_dim * cfg.embed_dim + cfg.embed_dim) * elem;
+        let mlp_bytes = ((cfg.embed_dim * cfg.intermediate_size + cfg.intermediate_size)
+            + (cfg.intermediate_size * cfg.embed_dim + cfg.embed_dim))
+            * elem;
+        let expected = emb_bytes + 3 * ln_bytes + attn_bytes + mlp_bytes;
+        assert_eq!(tower.resident_weight_bytes(), expected);
     }
 }

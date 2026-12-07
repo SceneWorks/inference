@@ -22,7 +22,7 @@ use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::gen_core::Quant;
 use candle_gen::{CandleError, Result};
 
-use crate::common::{join, layer_norm, Linear, Weights};
+use crate::common::{join, layer_norm, matmul_bf16_safe, tensor_bytes, Linear, Weights};
 use crate::config::Sam3GeometryConfig;
 use crate::detr::{Attn, Ffn};
 
@@ -47,14 +47,14 @@ impl GeometryLayer {
     fn from_weights(w: &Weights, prefix: &str, cfg: &Sam3GeometryConfig) -> Result<Self> {
         let (nh, hd) = (cfg.num_attention_heads, cfg.head_dim());
         Ok(Self {
-            ln1_w: w.require(&join(prefix, "layer_norm1.weight"))?,
-            ln1_b: w.require(&join(prefix, "layer_norm1.bias"))?,
+            ln1_w: w.require_f32(&join(prefix, "layer_norm1.weight"))?,
+            ln1_b: w.require_f32(&join(prefix, "layer_norm1.bias"))?,
             self_attn: Attn::from_dims(w, &join(prefix, "self_attn"), nh, hd)?,
-            ln2_w: w.require(&join(prefix, "layer_norm2.weight"))?,
-            ln2_b: w.require(&join(prefix, "layer_norm2.bias"))?,
+            ln2_w: w.require_f32(&join(prefix, "layer_norm2.weight"))?,
+            ln2_b: w.require_f32(&join(prefix, "layer_norm2.bias"))?,
             cross_attn: Attn::from_dims(w, &join(prefix, "cross_attn"), nh, hd)?,
-            ln3_w: w.require(&join(prefix, "layer_norm3.weight"))?,
-            ln3_b: w.require(&join(prefix, "layer_norm3.bias"))?,
+            ln3_w: w.require_f32(&join(prefix, "layer_norm3.weight"))?,
+            ln3_b: w.require_f32(&join(prefix, "layer_norm3.bias"))?,
             ffn: Ffn::from_weights(w, &join(prefix, "mlp"))?,
             eps: cfg.layer_norm_eps,
         })
@@ -82,6 +82,18 @@ impl GeometryLayer {
         self.cross_attn.quantize(quant)?;
         self.ffn.quantize(quant)
     }
+
+    fn resident_weight_bytes(&self) -> usize {
+        tensor_bytes(&self.ln1_w)
+            + tensor_bytes(&self.ln1_b)
+            + self.self_attn.resident_weight_bytes()
+            + tensor_bytes(&self.ln2_w)
+            + tensor_bytes(&self.ln2_b)
+            + self.cross_attn.resident_weight_bytes()
+            + tensor_bytes(&self.ln3_w)
+            + tensor_bytes(&self.ln3_b)
+            + self.ffn.resident_weight_bytes()
+    }
 }
 
 /// SAM3 geometry/exemplar prompt encoder (`Sam3GeometryEncoder`).
@@ -100,6 +112,7 @@ pub struct Sam3GeometryEncoder {
     layers: Vec<GeometryLayer>,
     output_ln_w: Tensor,
     output_ln_b: Tensor,
+    compute_dtype: DType,
     cfg: Sam3GeometryConfig,
 }
 
@@ -117,14 +130,15 @@ impl Sam3GeometryEncoder {
             boxes_pool_w: w.require(&join(prefix, "boxes_pool_project.weight"))?,
             boxes_pool_b: w.require(&join(prefix, "boxes_pool_project.bias"))?,
             boxes_pos: Linear::load(w, &join(prefix, "boxes_pos_enc_project"))?,
-            vision_ln_w: w.require(&join(prefix, "vision_layer_norm.weight"))?,
-            vision_ln_b: w.require(&join(prefix, "vision_layer_norm.bias"))?,
+            vision_ln_w: w.require_f32(&join(prefix, "vision_layer_norm.weight"))?,
+            vision_ln_b: w.require_f32(&join(prefix, "vision_layer_norm.bias"))?,
             final_proj: Linear::load(w, &join(prefix, "final_proj"))?,
-            prompt_ln_w: w.require(&join(prefix, "prompt_layer_norm.weight"))?,
-            prompt_ln_b: w.require(&join(prefix, "prompt_layer_norm.bias"))?,
+            prompt_ln_w: w.require_f32(&join(prefix, "prompt_layer_norm.weight"))?,
+            prompt_ln_b: w.require_f32(&join(prefix, "prompt_layer_norm.bias"))?,
             layers,
-            output_ln_w: w.require(&join(prefix, "output_layer_norm.weight"))?,
-            output_ln_b: w.require(&join(prefix, "output_layer_norm.bias"))?,
+            output_ln_w: w.require_f32(&join(prefix, "output_layer_norm.weight"))?,
+            output_ln_b: w.require_f32(&join(prefix, "output_layer_norm.bias"))?,
+            compute_dtype: w.dtype(),
             cfg: cfg.clone(),
         })
     }
@@ -140,6 +154,28 @@ impl Sam3GeometryEncoder {
             layer.quantize(quant)?;
         }
         Ok(())
+    }
+
+    /// Resident weight bytes for this geometry encoder.
+    pub fn resident_weight_bytes(&self) -> usize {
+        tensor_bytes(&self.label_embed)
+            + tensor_bytes(&self.cls_embed)
+            + self.boxes_direct.resident_weight_bytes()
+            + tensor_bytes(&self.boxes_pool_w)
+            + tensor_bytes(&self.boxes_pool_b)
+            + self.boxes_pos.resident_weight_bytes()
+            + tensor_bytes(&self.vision_ln_w)
+            + tensor_bytes(&self.vision_ln_b)
+            + self.final_proj.resident_weight_bytes()
+            + tensor_bytes(&self.prompt_ln_w)
+            + tensor_bytes(&self.prompt_ln_b)
+            + self
+                .layers
+                .iter()
+                .map(GeometryLayer::resident_weight_bytes)
+                .sum::<usize>()
+            + tensor_bytes(&self.output_ln_w)
+            + tensor_bytes(&self.output_ln_b)
     }
 
     /// Encode box prompts into prompt tokens.
@@ -165,13 +201,28 @@ impl Sam3GeometryEncoder {
         let c = self.cfg.hidden_size;
         let device = vision.device();
         let eps = self.cfg.layer_norm_eps;
+        let vision_in = if vision.dtype() == self.compute_dtype {
+            vision.clone()
+        } else {
+            vision.to_dtype(self.compute_dtype)?
+        };
+        let vision_pos_in = if vision_pos.dtype() == self.compute_dtype {
+            vision_pos.clone()
+        } else {
+            vision_pos.to_dtype(self.compute_dtype)?
+        };
+        let boxes_in = if boxes.dtype() == self.compute_dtype {
+            boxes.clone()
+        } else {
+            boxes.to_dtype(self.compute_dtype)?
+        };
 
         // (1) direct projection of the box coordinates
-        let direct = self.boxes_direct.forward(boxes)?; // [1, N, C]
+        let direct = self.boxes_direct.forward(&boxes_in)?; // [1, N, C]
 
         // (2) ROI-align pooling of the channel-normalized 72² feature, then the 7×7 conv
         let norm_feat = __model_proof_output!(layer_norm(
-            vision,
+            &vision_in,
             &self.vision_ln_w,
             &self.vision_ln_b,
             eps
@@ -179,7 +230,7 @@ impl Sam3GeometryEncoder {
         let pooled = self.roi_pool(&boxes_host, n, &norm_feat, h, w)?; // [1, N, C]
 
         // (3) sine position encoding of the box center (+ raw h/w), projected to C
-        let pos_enc = box_pos_encoding(&boxes_host, n, c, device)?; // [1, N, C+2]
+        let pos_enc = box_pos_encoding(&boxes_host, n, c, device)?.to_dtype(self.compute_dtype)?; // [1, N, C+2]
         let pos = self.boxes_pos.forward(&pos_enc)?; // [1, N, C]
 
         // label (positive/negative) embedding + the three box encodings
@@ -205,17 +256,17 @@ impl Sam3GeometryEncoder {
         ))?;
 
         // refine with transformer layers cross-attending to the raw vision feature
-        let vision_flat = vision.reshape((1, h * w, c))?;
+        let vision_flat = vision_in.reshape((1, h * w, c))?;
         let mut x = prompt;
         for layer in &self.layers {
-            x = layer.forward(&x, &vision_flat, vision_pos)?;
+            x = layer.forward(&x, &vision_flat, &vision_pos_in)?;
         }
         __model_proof_output!(layer_norm(&x, &self.output_ln_w, &self.output_ln_b, eps))
     }
 
     /// `roi_align` (bilinear ROI pool, `roi_size`²) + the `boxes_pool_project` 7×7 conv, fused as two
-    /// matmuls: a host-built sampling matrix `[N·R², H·W]` gathers the pooled grid, then the conv
-    /// weight `[C, C·R²]` contracts it to `[1, N, C]`.
+    /// matmuls: a host-built sampling matrix `[N·R², H·W]` gathers the pooled grid (in F32 for exact
+    /// bilinear weighting), then the conv weight `[C, C·R²]` contracts it to `[1, N, C]`.
     fn roi_pool(
         &self,
         boxes_host: &[f32],
@@ -230,17 +281,18 @@ impl Sam3GeometryEncoder {
 
         let s = roi_align_matrix(boxes_host, n, h as i32, w as i32, r as i32);
         let s = Tensor::from_vec(s, (n * r * r, h * w), device)?;
-        let vflat = norm_feat.reshape((h * w, c))?;
+        let vflat = norm_feat.reshape((h * w, c))?.to_dtype(DType::F32)?;
         // sampled grid: [N·R², C] → [N, C, R²] (the conv's (in, kH, kW) order) → [N, C·R²]
         let sampled = s
             .matmul(&vflat)?
             .reshape((n, r * r, c))?
             .transpose(1, 2)?
             .contiguous()?
-            .reshape((n, c * r * r))?;
+            .reshape((n, c * r * r))?
+            .to_dtype(self.compute_dtype)?;
         // boxes_pool_project conv weight [C_out, C_in, R, R] → [C_out, C_in·R²]
         let wflat = self.boxes_pool_w.reshape((c, c * r * r))?;
-        let pooled = sampled.matmul(&wflat.t()?.contiguous()?)?; // [N, C]
+        let pooled = matmul_bf16_safe(&sampled, &wflat.t()?.contiguous()?)?; // [N, C]
         Ok(pooled
             .broadcast_add(&self.boxes_pool_b)?
             .reshape((1, n, c))?)

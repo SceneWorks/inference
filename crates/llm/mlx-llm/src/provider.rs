@@ -74,7 +74,9 @@ use mlx_rs::{Array, Dtype};
 #[cfg(feature = "model-inference-proof")]
 mod sensenova_proof;
 mod sequence_logits;
+mod vision_tower;
 pub use sequence_logits::SequenceInputs;
+use vision_tower::{is_vision_tensor_for, VisionTower, VisionTowerLayout};
 
 /// The registry id of this provider.
 pub const PROVIDER_ID: &str = "mlx-llama";
@@ -602,6 +604,13 @@ impl Decoder {
         }
     }
 
+    fn stream_observation(&self) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        match self {
+            Decoder::Causal(m) => m.stream_observation(),
+            Decoder::Qwen35(m) => m.stream_observation(),
+        }
+    }
+
     /// What the resident projections hold (SW-7200): the affine spec's bit width when they are
     /// quantized, dense when they are not, unknown for a quantized decoder with no affine spec
     /// (Prism).
@@ -684,7 +693,7 @@ fn qwen4_request_bytes(
     let streams = cfg.qwen4.as_ref()?.residual_streams.count as u64;
     let row = (cfg.stream_width() as u64).checked_mul(element)?;
     let beyond_first = row - row / streams;
-    let piece = prompt.min(crate::models::qwen35::qwen4::PREFILL_TOKENS as usize);
+    let piece = prompt.min(crate::models::qwen35::qwen4::prefill_tokens() as usize);
     let prompt_rows = if route.is_mtp() { 2 * prompt as u64 } else { 0 };
     let keep = route.width() + 1;
     let tokens = prompt.checked_add(new as usize)?.checked_add(keep)?;
@@ -801,7 +810,7 @@ fn describe_bytes(
 /// share the identical Qwen3-VL ViT tower (`Qwen3VLVisionModel == Qwen35VisionModel`); only the
 /// decoder prefill differs ([`Decoder::Qwen35`] vs [`Decoder::Causal`]).
 struct Qwen35Vision {
-    tower: Qwen35VisionModel,
+    tower: VisionTower,
     processor: Qwen35ImageProcessor,
     vision_start_token_id: Option<i32>,
     image_token_id: i32,
@@ -867,7 +876,12 @@ impl Qwen35Vision {
                     .saturating_mul(12),
             );
         }
-        let required = vision_workspace_bytes(cfg, tokens, pixels, largest_frame)
+        let workspace = vision_workspace_bytes(cfg, tokens, pixels, largest_frame)
+            .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
+        let required = self
+            .tower
+            .load_bytes()
+            .checked_add(workspace)
             .ok_or_else(|| CoreError::InvalidRequest("visual workspace overflow".into()))?;
         Ok((tokens, required))
     }
@@ -884,15 +898,39 @@ impl Qwen35Vision {
             .map_err(to_core)?;
         let out = self
             .tower
-            .forward_with_deepstack(&pixels, &grid)
+            .get()?
+            .forward_within(&pixels, &grid, self.tower.attention_scores())
             .map_err(to_core)?;
         Ok((out.pooler_output, out.deepstack_features, grid[0]))
+    }
+
+    /// What a request that needs `required` bytes, `encoding` of them to encode its images, needs
+    /// when the encoder is freed as soon as it has run (before the request, if it has no images):
+    /// the larger of encoding and decoding, where decoding also holds the encoder's output and
+    /// gains the bytes of an encoder that is loaded now. `None` for an encoder that stays loaded.
+    fn required_freeing_tower(
+        &self,
+        required: u64,
+        encoding: u64,
+        visual_tokens: usize,
+    ) -> Option<u64> {
+        let freed = self.tower.freeable_bytes()?;
+        let cfg = self.tower.config();
+        let features = (visual_tokens as u64)
+            .saturating_mul(cfg.out_hidden_size.max(0) as u64)
+            .saturating_mul(1 + cfg.deepstack_visual_indexes.len() as u64)
+            .saturating_mul(4);
+        let decoding = required
+            .saturating_sub(encoding)
+            .saturating_add(features)
+            .saturating_sub(freed);
+        Some(encoding.max(decoding))
     }
 
     /// Encode one **video** (sampled frames) to its merged patch rows `[grid_t·n_per_frame, hidden]`,
     /// the per-tap DeepStack features, and the `video_grid_thw` (`[grid_t, h, w]`). The ViT tower is
     /// modality-agnostic — it processes the `grid_t` temporal patches as a block-diagonal-masked
-    /// frame sequence exactly like multiple images — so this reuses `forward_with_deepstack`. The
+    /// frame sequence exactly like multiple images — so this reuses `forward_within`. The
     /// per-frame timestamp tokens are rendered separately (Text–Timestamp Alignment); here we only
     /// produce the visual features and the grid.
     fn encode_video(&self, video: &VideoRef) -> CoreResult<(Array, Vec<Array>, [i32; 3])> {
@@ -904,7 +942,8 @@ impl Qwen35Vision {
         let (pixels, grid) = self.processor.preprocess_video(&frames).map_err(to_core)?;
         let out = self
             .tower
-            .forward_with_deepstack(&pixels, &[grid])
+            .get()?
+            .forward_within(&pixels, &[grid], self.tower.attention_scores())
             .map_err(to_core)?;
         Ok((out.pooler_output, out.deepstack_features, grid))
     }
@@ -927,11 +966,16 @@ fn vision_workspace_bytes(
     // Pricing all frames together is conservative even when attention is frame-local.
     let merge = cfg.spatial_merge_size.max(1) as u64;
     let patches = (tokens as u64).checked_mul(merge)?.checked_mul(merge)?;
-    let attention = patches
+    let mut attention = patches
         .checked_mul(patches)?
         .checked_mul(dim(cfg.num_heads))?
         .checked_mul(12)?
         .min(vision_attention_bytes(cfg, largest_frame)?);
+    if let Some(cap) = crate::models::qwen35::qwen4::SmallPieces::vision_attn_scores_cap() {
+        let row = (largest_frame as u64).checked_mul(dim(cfg.num_heads))?;
+        let capped = row.max(cap as u64).checked_mul(12)?;
+        attention = attention.min(capped);
+    }
     let mlp = patches
         .checked_mul(dim(cfg.intermediate_size))?
         .checked_mul(12)?;
@@ -1486,6 +1530,8 @@ pub struct LlamaProvider {
     /// Validated external PEFT LoRA adapter identity bound to this provider, or `None` for
     /// unadapted base execution (SW-F382).
     adapter_identity: Option<core_llm::adapter::AdapterIdentity>,
+    /// Component residency policy bound at load time (`SW-7429` / `OPT-2`).
+    offload_policy: core_llm::OffloadPolicy,
 }
 
 // A failing load unwinds partial arrays before this earlier-declared guard.
@@ -2324,6 +2370,20 @@ impl LlamaProvider {
     fn load_inner(spec: &LoadSpec, materialize_campaign_weights: bool) -> CoreResult<Self> {
         let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
         spec.verify_source_pins()?;
+        if spec.layer_residency.is_sequential() {
+            if spec.adapter.is_some() {
+                return Err(CoreError::Unsupported(
+                    "layer_residency=Sequential does not support external LoRA adapters (`LoadSpec::adapter`)"
+                        .into(),
+                ));
+            }
+            if spec.source_path().extension().and_then(|v| v.to_str()) == Some("gguf") {
+                return Err(CoreError::Unsupported(
+                    "layer_residency=Sequential requires a safetensors snapshot; GGUF files are unsupported"
+                        .into(),
+                ));
+            }
+        }
         if spec.projector_source.is_some()
             && spec.source_path().extension().and_then(|v| v.to_str()) != Some("gguf")
         {
@@ -2767,7 +2827,19 @@ impl LlamaProvider {
         native_head: bool,
     ) -> CoreResult<Self> {
         let dir = spec.source_path();
+        if spec.layer_residency.is_sequential() && validated_adapter.is_some() {
+            return Err(CoreError::Unsupported(
+                "layer_residency=Sequential does not support external LoRA adapters (`LoadSpec::adapter`)"
+                    .into(),
+            ));
+        }
         if dir.extension().and_then(|v| v.to_str()) == Some("gguf") {
+            if spec.layer_residency.is_sequential() {
+                return Err(CoreError::Unsupported(
+                    "layer_residency=Sequential requires a safetensors snapshot; GGUF files are unsupported"
+                        .into(),
+                ));
+            }
             if validated_adapter.is_some() {
                 return Err(CoreError::Unsupported(
                     "LoRA adapter requires a dense safetensors base snapshot directory with `config.json`; single-file GGUF bases are unsupported"
@@ -2803,7 +2875,6 @@ impl LlamaProvider {
         let campaign_family =
             core_llm::kv_model_family(arch.family(), &architecture_name, &model_type)
                 .map(crate::kv_policy::campaign_family);
-        let mut weights = Weights::from_configured_dir(dir, &cfg_value).map_err(to_core)?;
         let is_prism =
             cfg_value.get("model_type").and_then(|v| v.as_str()) == Some("prism_hadamard_qwen35");
         if is_prism && quant.is_some() {
@@ -2818,6 +2889,72 @@ impl LlamaProvider {
             ));
         }
 
+        // In sequential residency (`SW-7429` / `OPT-2`), validate the vision tower from headers
+        // only and skip reading vision tensors until a multimodal request actually encodes an image
+        // or video.
+        let staged_layout = if is_prism {
+            VisionTowerLayout::PrismMlx
+        } else if crate::sensenova_snapshot::tier(&cfg_value)
+            .map_err(to_core)?
+            .is_some()
+        {
+            VisionTowerLayout::SenseNovaLoop
+        } else {
+            VisionTowerLayout::Standard
+        };
+        let staged_vision = if spec.offload_policy.is_sequential()
+            && (arch == Architecture::Qwen35 || arch == Architecture::Qwen3Vl)
+            && cfg_value.get("vision_config").is_some()
+        {
+            let vcfg = Qwen35VisionConfig::from_json(&cfg_value).map_err(to_core)?;
+            VisionTower::on_demand_with(dir, &cfg_value, &vcfg, staged_layout)?
+        } else {
+            None
+        };
+        let stream_layers = spec.layer_residency.is_sequential();
+        let is_qwen4 = matches!(Qwen4Moe::from_config(&cfg_value), Ok(Some(_)));
+        let stream_source = if stream_layers {
+            if let Some(shards) =
+                crate::sensenova_snapshot::release_shards(dir, &cfg_value).map_err(to_core)?
+            {
+                Some(crate::residency::StreamedWeightsSource::validated_dir(
+                    dir, shards,
+                ))
+            } else if is_qwen4 {
+                let shards = core_llm::qwen4::weight_shards(dir)?;
+                Some(crate::residency::StreamedWeightsSource::validated_dir(
+                    dir, shards,
+                ))
+            } else {
+                Some(crate::residency::StreamedWeightsSource::Dir(
+                    dir.to_path_buf(),
+                ))
+            }
+        } else {
+            None
+        };
+        let mut weights = if let Some(source) = stream_source.as_ref() {
+            let vision_prefix = staged_layout.prefix();
+            let skip_vision = staged_vision.is_some();
+            let mut w = source
+                .open_non_layer_excluding(|name| {
+                    skip_vision && is_vision_tensor_for(name, vision_prefix)
+                })
+                .map_err(to_core)?;
+            if is_qwen4 {
+                w.lookup_dir = Some(dir.to_path_buf());
+            }
+            w
+        } else if staged_vision.is_some() {
+            let prefix = staged_layout.prefix();
+            Weights::from_configured_dir_without(dir, &cfg_value, |name| {
+                is_vision_tensor_for(name, prefix)
+            })
+            .map_err(to_core)?
+        } else {
+            Weights::from_configured_dir(dir, &cfg_value).map_err(to_core)?
+        };
+
         let mut prism_vision_weights = None;
         // What the decoder's own load could not attach (E2): a configured native MTP head the
         // snapshot does not carry, or a variant this runtime does not run.
@@ -2830,12 +2967,23 @@ impl LlamaProvider {
             }
             let mut descriptor = descriptor_for_qwen35(&qcfg);
             let m = if is_prism {
-                let pack = PrismMlxPack::from_dir(dir, &cfg_value, &weights).map_err(to_core)?;
+                let pack = if stream_layers {
+                    let shards = Weights::dir_shards(dir).map_err(to_core)?;
+                    let header_keys = crate::load_memory::snapshot_header_keys(&shards)?;
+                    PrismMlxPack::from_dir_with_keys(dir, &cfg_value, &header_keys)
+                        .map_err(to_core)?
+                } else {
+                    PrismMlxPack::from_dir(dir, &cfg_value, &weights).map_err(to_core)?
+                };
                 descriptor.family = "prism_hadamard_qwen35".into();
-                let model =
-                    Qwen35Model::build_prism_lazy(&weights, qcfg, &pack).map_err(to_core)?;
+                let model = if let Some(source) = stream_source.clone() {
+                    Qwen35Model::build_prism_sequential_lazy(&weights, source, qcfg, &pack, 1)
+                        .map_err(to_core)?
+                } else {
+                    Qwen35Model::build_prism_lazy(&weights, qcfg, &pack).map_err(to_core)?
+                };
                 materialize_decoder(&mut weights, &model.param_groups())?;
-                if pack.has_vision_tower {
+                if pack.has_vision_tower && staged_vision.is_none() {
                     let keys = weights
                         .keys()
                         .filter(|key| key.starts_with("vision_tower."))
@@ -2851,8 +2999,12 @@ impl LlamaProvider {
             } else {
                 // The text decoder nests under `model.language_model` in the VLM-wrapped checkpoint.
                 let prefix = qwen35_dense_prefix(|key| weights.contains(key))?;
-                let mut model =
-                    Qwen35Model::build_lazy(&weights, prefix, qcfg, quant).map_err(to_core)?;
+                let mut model = if let Some(source) = stream_source.clone() {
+                    Qwen35Model::build_sequential_lazy(&weights, source, prefix, qcfg, quant, 1)
+                        .map_err(to_core)?
+                } else {
+                    Qwen35Model::build_lazy(&weights, prefix, qcfg, quant).map_err(to_core)?
+                };
                 // Group by group: read, verify, convert, release (sc-24446) — the order
                 // `load_memory::required_bytes` prices.
                 materialize_decoder(&mut weights, &model.param_groups())?;
@@ -2869,45 +3021,64 @@ impl LlamaProvider {
                 load_fallbacks.push(why.to_string());
                 descriptor.capabilities = descriptor_for_qwen35(m.config()).capabilities;
             }
-            if is_prism || (m.is_quantized() && !m.supports_qwen4_lora()) {
+            if is_prism || stream_layers || (m.is_quantized() && !m.supports_qwen4_lora()) {
                 descriptor.capabilities.supports_lora_adapter = false;
             }
             (Decoder::Qwen35(Box::new(m)), descriptor)
         } else {
             let cfg = ModelConfig::from_json(&cfg_value).map_err(to_core)?;
-            let descriptor = descriptor_for(&cfg);
-            let m = CausalLm::build_lazy(&weights, "", cfg, quant).map_err(to_core)?;
+            let mut descriptor = descriptor_for(&cfg);
+            let m = if let Some(source) = stream_source.clone() {
+                CausalLm::build_sequential_lazy(&weights, source, "", cfg, quant, 1)
+                    .map_err(to_core)?
+            } else {
+                CausalLm::build_lazy(&weights, "", cfg, quant).map_err(to_core)?
+            };
             materialize_decoder(&mut weights, &m.param_groups())?;
+            if stream_layers {
+                descriptor.capabilities.supports_lora_adapter = false;
+            }
             let m = m.with_weights_identity(snapshot_weights_identity(dir));
             (Decoder::Causal(Box::new(m)), descriptor)
         };
 
-        // Qwen-VL vision: load the ViT tower when the checkpoint carries `model.visual.*` (a wrapped
-        // VLM) and the config exposes a `vision_config`. Covers Qwen3.6 (`qwen3_5`) and Qwen3-VL
-        // (`qwen3_vl`), which share the identical Qwen3-VL ViT tower. Absent → a text-only checkpoint.
-        let vision_prefix = if weights.contains("model.visual.patch_embed.proj.weight") {
-            Some("model.visual")
-        } else if is_prism && weights.contains("vision_tower.patch_embed.proj.weight") {
-            Some("vision_tower")
+        // Qwen-VL vision: attach the staged on-demand tower (Sequential) or load the resident ViT
+        // tower when the checkpoint carries `model.visual.*` / `vision_tower.*` and exposes a
+        // `vision_config`. Covers Qwen3.6 (`qwen3_5`), Qwen3-VL (`qwen3_vl`), Qwen4, and
+        // SenseNova-Loop. Absent → a text-only checkpoint.
+        let vision_tower = if let Some(staged) = staged_vision {
+            Some(staged)
         } else {
-            None
-        };
-        let mut vision = if let (true, Some(prefix)) = (
-            (arch == Architecture::Qwen35 || arch == Architecture::Qwen3Vl)
-                && cfg_value
-                    .get("vision_config")
-                    .is_some_and(serde_json::Value::is_object),
-            vision_prefix,
-        ) {
-            let vcfg = Qwen35VisionConfig::from_json(&cfg_value).map_err(to_core)?;
-            let tower = if is_prism {
-                Qwen35VisionModel::from_mlx_weights(&weights, prefix, vcfg.clone())
-            } else if descriptor.family == "sensenova_loop" {
-                Qwen35VisionModel::from_sensenova_weights(&weights, prefix, vcfg.clone())
+            let vision_prefix = if weights.contains("model.visual.patch_embed.proj.weight") {
+                Some("model.visual")
+            } else if is_prism && weights.contains("vision_tower.patch_embed.proj.weight") {
+                Some("vision_tower")
             } else {
-                Qwen35VisionModel::from_weights(&weights, prefix, vcfg.clone())
+                None
+            };
+            if let (true, Some(prefix)) = (
+                (arch == Architecture::Qwen35 || arch == Architecture::Qwen3Vl)
+                    && cfg_value
+                        .get("vision_config")
+                        .is_some_and(serde_json::Value::is_object),
+                vision_prefix,
+            ) {
+                let vcfg = Qwen35VisionConfig::from_json(&cfg_value).map_err(to_core)?;
+                let tower = if is_prism {
+                    Qwen35VisionModel::from_mlx_weights(&weights, prefix, vcfg.clone())
+                } else if descriptor.family == "sensenova_loop" {
+                    Qwen35VisionModel::from_sensenova_weights(&weights, prefix, vcfg.clone())
+                } else {
+                    Qwen35VisionModel::from_weights(&weights, prefix, vcfg.clone())
+                }
+                .map_err(to_core)?;
+                Some(VisionTower::resident(tower))
+            } else {
+                None
             }
-            .map_err(to_core)?;
+        };
+        let mut vision = if let Some(tower) = vision_tower {
+            let vcfg = tower.config().clone();
             let image_token_id = cfg_value
                 .get("image_token_id")
                 .and_then(|x| x.as_i64())
@@ -3066,6 +3237,7 @@ impl LlamaProvider {
                 ..weights.native_load_report()
             },
             adapter_identity,
+            offload_policy: spec.offload_policy,
         })
     }
 
@@ -3159,7 +3331,7 @@ impl LlamaProvider {
                 descriptor.capabilities.supports_vision = true;
                 descriptor.capabilities.supports_video = true;
                 Some(Qwen35Vision {
-                    tower,
+                    tower: VisionTower::resident(tower),
                     processor: Qwen35ImageProcessor::default(),
                     vision_start_token_id: resolve_vision_start_token_id(None, &loaded.tokenizer),
                     image_token_id: 248056,
@@ -3200,12 +3372,20 @@ impl LlamaProvider {
             block_draft: None,
             load_report: core_llm::LoadReport::default(),
             adapter_identity: None,
+            offload_policy: spec.offload_policy,
         })
     }
 
     /// Whether the loaded model's projections are quantized.
     pub fn is_quantized(&self) -> bool {
         self.model.is_quantized() || !self.load_report.projections.is_empty()
+    }
+
+    /// The streaming loader's observation record, or `None` when decoder layers are held resident.
+    pub fn stream_observation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
+        self.model.stream_observation()
     }
 
     /// The cross-turn prefix cache's byte budget (sc-24437) — what the load admitted for it.
@@ -3298,6 +3478,12 @@ impl LlamaProvider {
         self._prism_vision_weights.is_some()
     }
 
+    /// Whether a vision-capable provider's vision encoder weights are currently resident in memory.
+    /// `None` when this provider has no Qwen-VL vision tower.
+    pub fn vision_encoder_loaded(&self) -> Option<bool> {
+        self.vision.as_ref().map(|v| v.tower.is_loaded())
+    }
+
     /// Assemble a provider from already-loaded parts with a default Llama-3 template (used by tests
     /// and converters that don't have a `tokenizer_config.json`).
     pub fn from_parts(model: CausalLm, tokenizer: Tokenizer, stop_tokens: Vec<i32>) -> Self {
@@ -3347,6 +3533,7 @@ impl LlamaProvider {
             block_draft: None,
             load_report: core_llm::LoadReport::default(),
             adapter_identity: None,
+            offload_policy: core_llm::OffloadPolicy::Resident,
         }
     }
 
@@ -3682,7 +3869,22 @@ impl LlamaProvider {
         &self,
         prompt_ids: &[i32],
         messages: &[Message],
+        footprint: Option<&mut dyn FnMut() -> u64>,
+    ) -> CoreResult<MultimodalPrefill> {
+        self.prepare_multimodal_with(
+            prompt_ids,
+            messages,
+            footprint,
+            self.offload_policy.is_sequential(),
+        )
+    }
+
+    fn prepare_multimodal_with(
+        &self,
+        prompt_ids: &[i32],
+        messages: &[Message],
         mut footprint: Option<&mut dyn FnMut() -> u64>,
+        release_tower: bool,
     ) -> CoreResult<MultimodalPrefill> {
         let vision = self.vision.as_ref().ok_or_else(|| {
             CoreError::Load("qwen-vl vision: provider has no vision tower".into())
@@ -3716,6 +3918,9 @@ impl LlamaProvider {
             }
             Ok(())
         };
+
+        let release_now = self.offload_policy.is_sequential() || release_tower;
+        let release_guard = release_now.then(|| vision.tower.release_guard());
 
         let encoding = crate::decode::image_encoding::begin();
         let held_before = footprint.as_mut().map(|read| read());
@@ -3756,18 +3961,24 @@ impl LlamaProvider {
             }
         }
 
-        if self.model.qwen4().is_some() {
-            // Computed with the first piece of the prompt, the encoder's buffers would still be there
-            // when that piece needs its own.
+        if self.model.qwen4().is_some() || release_now {
+            // Materialize the encoded visual outputs BEFORE releasing the vision tower so MLX's
+            // lazy graph no longer retains strong references to vision-tower buffers.
             let rows = || feats.iter().chain(deepstack_by_tap.iter().flatten());
             MlxExecPolicy::new()
                 .materialize_all(rows())
                 .map_err(|e| to_core(e.into()))?;
-            mlx_rs::memory::clear_cache();
+            if release_guard.is_some() {
+                drop(release_guard);
+            } else {
+                mlx_rs::memory::clear_cache();
+            }
             if let Some((read, held_before)) = footprint.zip(held_before) {
                 let rows = rows().map(|a| a.nbytes() as u64).sum();
                 wait_for_encoder_memory(read, held_before, rows).map_err(to_core)?;
             }
+        } else {
+            drop(release_guard);
         }
         drop(encoding);
 
@@ -4590,6 +4801,115 @@ pub(crate) fn select_qwen35_batch_concurrency(
     1
 }
 
+/// Speculative-verification memory parameters for continuous `Qwen35` batch admission (SW-7432).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Qwen35BatchSpeculativeConfig {
+    /// Tokens verified per slot per batched forward (`1 + max_draft_depth`; `1` = plain).
+    pub verify_width: usize,
+    /// Per-slot MTP KV cache bytes per sequence token (`0` when MTP is inactive).
+    pub mtp_kv_per_token_bytes: u64,
+    /// Per-slot block-draft context + step bytes (`0` when block-draft is inactive).
+    pub block_draft_bytes_per_slot: u64,
+}
+
+impl Qwen35BatchSpeculativeConfig {
+    fn is_plain(self) -> bool {
+        self.verify_width <= 1
+            && self.mtp_kv_per_token_bytes == 0
+            && self.block_draft_bytes_per_slot == 0
+    }
+}
+
+/// Peak memory bound for `k` concurrent `Qwen35` slots running batched speculative verification
+/// with `spec.verify_width = 1 + draft_depth` (SW-7432).
+///
+/// Strictly monotonic in both `k` and `spec.verify_width` (so `B >= 2` + speculative always
+/// prices strictly above plain `B >= 2` and above `B = 1`).
+pub(crate) fn qwen35_batch_speculative_peak_bytes(
+    geom: Qwen35BatchGeometry,
+    slots: &[Qwen35BatchSlotGeom],
+    k: usize,
+    spec: Qwen35BatchSpeculativeConfig,
+) -> Option<u64> {
+    if spec.is_plain() {
+        return qwen35_batch_peak_bytes(geom, slots, k);
+    }
+    if k == 0 || k > slots.len() {
+        return None;
+    }
+    let width = spec.verify_width.max(1);
+    let width_u64 = u64::try_from(width).ok()?;
+    let draft_tokens = width_u64.saturating_sub(1);
+    let kv_shape = core_llm::KvCacheShape {
+        layers: geom.full_attn_layers,
+        kv_heads: geom.kv_heads,
+        head_dim: geom.head_dim,
+        element_bytes: geom.kv_element_bytes,
+    };
+    let checkpoint_per_slot = geom.recurrent_bytes_per_slot.checked_mul(width_u64)?;
+
+    let mut persistent = Vec::with_capacity(slots.len());
+    for &s in slots {
+        let total = u64::try_from(s.admitted_prompt)
+            .ok()?
+            .checked_add(u64::from(s.max_new_tokens))?
+            .checked_add(draft_tokens)?;
+        let full_kv = crate::kv_policy::dense_final_kv_bytes(kv_shape, total)?;
+        // MTP keeps live KV plus its `after_cur` rollback snapshot (2x upper bound).
+        let mtp_bytes = spec
+            .mtp_kv_per_token_bytes
+            .checked_mul(total)?
+            .checked_mul(2)?;
+        let slot_bytes = geom
+            .recurrent_bytes_per_slot
+            .checked_add(checkpoint_per_slot)?
+            .checked_add(full_kv)?
+            .checked_add(s.qwen4_state)?
+            .checked_add(mtp_bytes)?
+            .checked_add(spec.block_draft_bytes_per_slot)?;
+        persistent.push(slot_bytes);
+    }
+    persistent.sort_unstable_by(|a, b| b.cmp(a));
+    let sum_persistent = checked_sum(persistent.into_iter().take(k))?;
+    let max_prefill_ws = slots
+        .iter()
+        .map(|s| s.single_prefill_workspace)
+        .max()
+        .unwrap_or(0);
+    let verify_tokens = k.checked_mul(width)?;
+    let step_ws = qwen35_batch_step_workspace_bytes(geom, verify_tokens)?;
+    sum_persistent.checked_add(max_prefill_ws.max(step_ws))
+}
+
+/// Select `(max_batch, speculative_enabled)` for a continuous `Qwen35` batch under `available`
+/// bytes (`equiv-speed-droppable`, SW-7432):
+/// - First tries the highest `k` in `2..=slots.len()` with batched speculation enabled.
+/// - If that does not fit and `allow_drop_speculation` is true (`Speculative::Auto`), drops
+///   speculation cleanly to plain continuous batching (`select_qwen35_batch_concurrency`).
+/// - Otherwise clamps cleanly down to `B = 1` (`(1, false)`).
+pub(crate) fn select_qwen35_batch_speculative_plan(
+    geom: Qwen35BatchGeometry,
+    slots: &[Qwen35BatchSlotGeom],
+    available: u64,
+    spec: Qwen35BatchSpeculativeConfig,
+    allow_drop_speculation: bool,
+) -> (usize, bool) {
+    if !spec.is_plain() {
+        for k in (2..=slots.len()).rev() {
+            if let Some(peak) = qwen35_batch_speculative_peak_bytes(geom, slots, k, spec) {
+                if peak <= available {
+                    return (k, true);
+                }
+            }
+        }
+        if !allow_drop_speculation {
+            return (1, false);
+        }
+    }
+    let plain_k = select_qwen35_batch_concurrency(geom, slots, available);
+    (plain_k, false)
+}
+
 fn clone_core_error(error: &CoreError) -> CoreError {
     match error {
         CoreError::Backend(e) => CoreError::Msg(format!("backend error: {e}")),
@@ -4611,6 +4931,9 @@ struct PreparedQwen35Slot {
     multimodal: bool,
     vision_workspace: u64,
     geom: Qwen35BatchSlotGeom,
+    requested_speculative: core_llm::Speculative,
+    resolved_plan: SpeculativePlan,
+    resolution_fallback: Option<String>,
 }
 
 struct ContinuousReportSpec {
@@ -4621,6 +4944,14 @@ struct ContinuousReportSpec {
     prefill_forwards: u64,
     multimodal: bool,
     fused_path: core_llm::PathReport,
+    proposer: ProposerKind,
+    draft_tokens: Option<u32>,
+    proposed_tokens: u64,
+    accepted_tokens: u64,
+    verify_steps: u64,
+    draft_time: Option<core_llm::DraftTime>,
+    extra_fallbacks: Vec<String>,
+    dropped_for_memory: bool,
 }
 
 impl LlamaProvider {
@@ -4656,9 +4987,13 @@ impl LlamaProvider {
                     && (self.vision.is_some()
                         || (collect_images(&req.messages).is_empty()
                             && collect_videos(&req.messages).is_empty()))
+                    && req.speculative_verify == core_llm::SpeculativeVerify::Linear
                     && !matches!(
                         req.speculative_or(self.speculative_default),
-                        core_llm::Speculative::Proposer { .. }
+                        core_llm::Speculative::Proposer {
+                            proposer: core_llm::SpeculativeProposer::DraftModel,
+                            ..
+                        }
                     )
             }
         }
@@ -4681,20 +5016,61 @@ impl LlamaProvider {
             spec.multimodal,
             false,
         );
-        let mut fallbacks = Vec::new();
+        let mut fallbacks = spec.extra_fallbacks;
         let adaptive_speculative = if requested_speculative == core_llm::Speculative::Auto {
-            let reason =
-                "batched continuous decode executes without per-step speculative proposers";
-            fallbacks.push(reason.to_string());
-            Some(core_llm::AdaptiveSpeculativeReport::auto_stayed_plain(
-                reason,
-                vec![ProposerKind::None],
-            ))
+            if spec.proposer != ProposerKind::None {
+                let depth = spec.draft_tokens.unwrap_or(0);
+                Some(core_llm::AdaptiveSpeculativeReport {
+                    adaptive: true,
+                    candidates: vec![spec.proposer],
+                    initial_proposer: spec.proposer,
+                    initial_depth: depth,
+                    final_proposer: spec.proposer,
+                    final_depth: depth,
+                    depth_changes: 0,
+                    proposer_switches: 0,
+                    events: vec![core_llm::AdaptiveSpeculativeEvent {
+                        token_offset: 0,
+                        verify_step: 0,
+                        kind: core_llm::AdaptiveEventKind::Selected,
+                        from_proposer: spec.proposer,
+                        from_depth: depth,
+                        to_proposer: spec.proposer,
+                        to_depth: depth,
+                        reason: format!(
+                            "batched continuous decode selected `{}` at depth {depth}",
+                            spec.proposer.label()
+                        ),
+                    }],
+                    plain_reason: None,
+                    cost: None,
+                })
+            } else {
+                let reason = if spec.dropped_for_memory {
+                    core_llm::BATCH_SPECULATIVE_NOT_ADMITTED.to_string()
+                } else if let Some(first) = fallbacks.first() {
+                    first.clone()
+                } else {
+                    let msg =
+                        "batched continuous decode executes without per-step speculative proposers"
+                            .to_string();
+                    fallbacks.push(msg.clone());
+                    msg
+                };
+                if spec.dropped_for_memory && !fallbacks.iter().any(|f| f == &reason) {
+                    fallbacks.push(reason.clone());
+                }
+                Some(core_llm::AdaptiveSpeculativeReport::auto_stayed_plain(
+                    reason,
+                    vec![ProposerKind::None],
+                ))
+            }
         } else {
+            let depth = spec.draft_tokens.unwrap_or(0);
             Some(core_llm::AdaptiveSpeculativeReport::explicit(
-                ProposerKind::None,
-                0,
-                None,
+                spec.proposer,
+                depth,
+                fallbacks.first().cloned(),
                 None,
             ))
         };
@@ -4702,11 +5078,14 @@ impl LlamaProvider {
             Decoder::Causal(_) => "paged",
             Decoder::Qwen35(_) => "growing",
         };
+        let draft = (spec.proposer == ProposerKind::BlockDraft)
+            .then(|| self.block_draft.as_ref().map(|d| d.report.clone()))
+            .flatten();
         core_llm::DecodeReport {
             path: "continuous".into(),
-            proposer: ProposerKind::None,
-            draft_tokens: None,
-            draft: None,
+            proposer: spec.proposer,
+            draft_tokens: spec.draft_tokens,
+            draft,
             sampler: sampler_path,
             kv_cache: kv_label.into(),
             attention: "gqa".into(),
@@ -4723,9 +5102,9 @@ impl LlamaProvider {
             fused_primitives: spec.fused_path,
             target_forwards: spec.target_forwards,
             prefill_forwards: spec.prefill_forwards,
-            proposed_tokens: 0,
-            accepted_tokens: 0,
-            verify_steps: 0,
+            proposed_tokens: spec.proposed_tokens,
+            accepted_tokens: spec.accepted_tokens,
+            verify_steps: spec.verify_steps,
             replay_forwards: 0,
             discarded_forwards: 0,
             speculative_demoted_at: None,
@@ -4739,7 +5118,7 @@ impl LlamaProvider {
             adaptive_speculative,
             fallbacks,
             tree_verify: None,
-            draft_time: Default::default(),
+            draft_time: spec.draft_time,
             phase_timings: Default::default(),
         }
     }
@@ -5568,7 +5947,7 @@ impl LlamaProvider {
                 prompt_tokens: prompt_len as u32,
                 generated_tokens: out.tokens.len() as u32,
             };
-            let mut decode_report = self.continuous_decode_report(
+            let decode_report = self.continuous_decode_report(
                 &reqs[s.orig_index],
                 ContinuousReportSpec {
                     constrained: false,
@@ -5582,11 +5961,20 @@ impl LlamaProvider {
                     prefill_forwards: u64::from(s.multimodal),
                     multimodal: s.multimodal,
                     fused_path: fused_path.clone(),
+                    proposer: ProposerKind::None,
+                    draft_tokens: None,
+                    proposed_tokens: 0,
+                    accepted_tokens: 0,
+                    verify_steps: if s.multimodal {
+                        out.tokens.len() as u64
+                    } else {
+                        0
+                    },
+                    draft_time: None,
+                    extra_fallbacks: Vec::new(),
+                    dropped_for_memory: false,
                 },
             );
-            if s.multimodal {
-                decode_report.verify_steps = out.tokens.len() as u64;
-            }
             on_event(
                 s.orig_index,
                 CoreEvent::Done {
@@ -5641,6 +6029,10 @@ impl LlamaProvider {
         indices: &[usize],
         on_event: &mut dyn FnMut(usize, CoreEvent),
     ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
+        let _small_pieces = self
+            .offload_policy
+            .is_sequential()
+            .then(crate::models::qwen35::qwen4::SmallPieces::begin);
         let mut results = Vec::new();
         let mut prepared = Vec::new();
         let Some(batch_geom) = self.qwen35_batch_geometry(model) else {
@@ -5728,6 +6120,40 @@ impl LlamaProvider {
                 let single_slot =
                     qwen35_batch_persistent_slot_bytes(batch_geom, geom).ok_or_else(overflow)?;
                 geom.single_prefill_workspace = single_total.saturating_sub(single_slot);
+                let requested_speculative = req.speculative_or(self.speculative_default);
+                let resolution = core_llm::resolve_speculative_with(
+                    requested_speculative,
+                    &self.descriptor.capabilities,
+                    self.auto_prefers_block_draft(),
+                );
+                let (resolved_plan, resolution_fallback) = match resolution.plan {
+                    SpeculativePlan::Run {
+                        proposer: SpeculativeProposer::Mtp,
+                        ..
+                    } if !model.has_mtp() => (
+                        SpeculativePlan::Off,
+                        Some(
+                            model
+                                .mtp_fallback()
+                                .unwrap_or("speculative: MTP head is not loaded on this model")
+                                .to_string(),
+                        ),
+                    ),
+                    SpeculativePlan::Run {
+                        proposer: SpeculativeProposer::BlockDraft,
+                        ..
+                    } if self.block_draft.is_none() => {
+                        (SpeculativePlan::Off, Some(BLOCK_DRAFT_NOT_LOADED.into()))
+                    }
+                    SpeculativePlan::Run {
+                        proposer: SpeculativeProposer::DraftModel,
+                        ..
+                    } => (
+                        SpeculativePlan::Off,
+                        Some(core_llm::BATCH_DRAFT_MODEL_UNSUPPORTED.into()),
+                    ),
+                    other => (other, resolution.fallback),
+                };
                 Ok(PreparedQwen35Slot {
                     orig_index: i,
                     opens_thinking,
@@ -5735,6 +6161,9 @@ impl LlamaProvider {
                     multimodal,
                     vision_workspace,
                     geom,
+                    requested_speculative,
+                    resolved_plan,
+                    resolution_fallback,
                 })
             })();
             match res {
@@ -5760,26 +6189,96 @@ impl LlamaProvider {
             }
         };
         let slot_geoms: Vec<Qwen35BatchSlotGeom> = prepared.iter().map(|p| p.geom).collect();
+        let max_depth = prepared
+            .iter()
+            .filter_map(|p| p.resolved_plan.depth())
+            .max()
+            .unwrap_or(0) as usize;
+        let any_mtp = prepared.iter().any(|p| {
+            matches!(
+                p.resolved_plan,
+                SpeculativePlan::Run {
+                    proposer: SpeculativeProposer::Mtp,
+                    ..
+                }
+            )
+        });
+        let block_draft_bytes_per_slot = self
+            .block_draft
+            .as_ref()
+            .map(|bd| {
+                prepared
+                    .iter()
+                    .filter_map(|p| match p.resolved_plan {
+                        SpeculativePlan::Run {
+                            proposer: SpeculativeProposer::BlockDraft,
+                            depth,
+                        } => bd.model.config().request_bytes(
+                            p.geom.admitted_prompt,
+                            p.geom.max_new_tokens,
+                            depth as usize,
+                            batch_geom.kv_element_bytes,
+                        ),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let spec_cfg = Qwen35BatchSpeculativeConfig {
+            verify_width: 1 + max_depth,
+            mtp_kv_per_token_bytes: if any_mtp {
+                model.mtp_kv_per_token_bytes().unwrap_or(0)
+            } else {
+                0
+            },
+            block_draft_bytes_per_slot,
+        };
+        let allow_drop_speculation = prepared
+            .iter()
+            .filter(|p| p.resolved_plan != SpeculativePlan::Off)
+            .all(|p| p.requested_speculative == core_llm::Speculative::Auto);
+
         let mut available_to_batch = {
             let prefix = self.prefix.borrow();
             available.saturating_add(prefix.resident_bytes())
         };
-        let mut max_batch =
-            select_qwen35_batch_concurrency(batch_geom, &slot_geoms, available_to_batch);
+        let (mut max_batch, mut spec_enabled) = select_qwen35_batch_speculative_plan(
+            batch_geom,
+            &slot_geoms,
+            available_to_batch,
+            spec_cfg,
+            allow_drop_speculation,
+        );
         if max_batch >= 2 {
-            if let Some(peak) = qwen35_batch_peak_bytes(batch_geom, &slot_geoms, max_batch) {
+            let target_peak = if spec_enabled {
+                qwen35_batch_speculative_peak_bytes(batch_geom, &slot_geoms, max_batch, spec_cfg)
+            } else {
+                qwen35_batch_peak_bytes(batch_geom, &slot_geoms, max_batch)
+            };
+            if let Some(peak) = target_peak {
                 available_to_batch = self.prefix.borrow_mut().reclaim_for(peak, available);
-                max_batch =
-                    select_qwen35_batch_concurrency(batch_geom, &slot_geoms, available_to_batch);
+                (max_batch, spec_enabled) = select_qwen35_batch_speculative_plan(
+                    batch_geom,
+                    &slot_geoms,
+                    available_to_batch,
+                    spec_cfg,
+                    allow_drop_speculation,
+                );
             }
         }
         // Tight memory: clamp cleanly down to B=1 and let `TextLlm::generate` run each slot individually.
         if max_batch < 2 {
             return results;
         }
+        let dropped_for_memory = max_depth > 0 && !spec_enabled;
 
-        let batch_peak =
-            qwen35_batch_peak_bytes(batch_geom, &slot_geoms, max_batch).unwrap_or(u64::MAX);
+        let batch_peak = if spec_enabled {
+            qwen35_batch_speculative_peak_bytes(batch_geom, &slot_geoms, max_batch, spec_cfg)
+        } else {
+            qwen35_batch_peak_bytes(batch_geom, &slot_geoms, max_batch)
+        }
+        .unwrap_or(u64::MAX);
 
         if let Err(error) = self.note_execution_stream() {
             let core = to_core(error);
@@ -5817,6 +6316,7 @@ impl LlamaProvider {
             })
             .collect();
 
+        let resident_block_draft = self.block_draft.as_ref();
         let slots: Vec<crate::decode::continuous::HybridContinuousSlot<'_>> = prepared
             .iter()
             .zip(json_masks.iter_mut())
@@ -5830,6 +6330,11 @@ impl LlamaProvider {
                     waits_for_the_encoder(batch_peak, p.vision_workspace, available_to_batch);
                 let max_new_tokens = req.max_new_tokens;
                 let orig_messages = &req.messages;
+                let active_plan = if spec_enabled {
+                    p.resolved_plan
+                } else {
+                    SpeculativePlan::Off
+                };
                 let prefill: crate::decode::continuous::HybridPrefillFn<'_> = if multimodal {
                     Box::new(move |m| {
                         let mut held = footprint::current;
@@ -5842,35 +6347,309 @@ impl LlamaProvider {
                         let mut cache = m.new_cache();
                         let (t, h, w, delta) = &mm.positions;
                         let pos = [t.as_slice(), h.as_slice(), w.as_slice()];
-                        let logits = m
-                            .prefill_with_deepstack(
-                                &mm.expanded_ids,
-                                &mm.embeds,
-                                pos,
-                                &mut cache,
-                                &mm.visual_pos_mask,
-                                &mm.deepstack,
-                            )
-                            .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
-                        Ok(crate::decode::continuous::PrefilledHybridSlot {
-                            cache,
-                            logits,
-                            history: mm.expanded_ids,
-                            position_delta: *delta,
-                        })
+                        match active_plan {
+                            SpeculativePlan::Run {
+                                proposer: SpeculativeProposer::Mtp,
+                                depth,
+                            } => {
+                                let (prompt_hidden, logits) = m
+                                    .prefill_hidden_and_last_logits_from_embeds_with_deepstack(
+                                        &mm.expanded_ids,
+                                        &mm.embeds,
+                                        pos,
+                                        &mut cache,
+                                        &mm.visual_pos_mask,
+                                        &mm.deepstack,
+                                    )
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let mm_prompt = Qwen35MtpMultimodalPrompt {
+                                    input_ids: &mm.expanded_ids,
+                                    embeddings: &mm.embeds,
+                                    positions: pos,
+                                    visual_pos_mask: &mm.visual_pos_mask,
+                                    deepstack: &mm.deepstack,
+                                    continuation_delta: *delta,
+                                };
+                                let mut proposer = MtpProposer::new();
+                                let seed = proposer
+                                    .warm_multimodal_prompt(m, &mm_prompt, &prompt_hidden)
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let rows = prompt_hidden.shape()[1];
+                                let last_hidden = crate::decode::engine::seq_rows(
+                                    &prompt_hidden,
+                                    rows - 1,
+                                    1,
+                                )
+                                .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let mut pending = vec![&last_hidden];
+                                if let Some(s) = seed.as_ref() {
+                                    pending.push(s);
+                                }
+                                MlxExecPolicy::new()
+                                    .materialize_all(pending)
+                                    .map_err(|e| {
+                                        crate::decode::continuous::HybridPrefillError::Backend(
+                                            e.into(),
+                                        )
+                                    })?;
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: mm.expanded_ids,
+                                    position_delta: *delta,
+                                    last_hidden: Some(last_hidden),
+                                    proposer: crate::decode::continuous::HybridSlotProposer::Mtp {
+                                        proposer,
+                                        depth: depth as usize,
+                                    },
+                                })
+                            }
+                            SpeculativePlan::Run {
+                                proposer: SpeculativeProposer::BlockDraft,
+                                depth,
+                            } => {
+                                let bd = resident_block_draft.ok_or_else(|| {
+                                    crate::decode::continuous::HybridPrefillError::Backend(
+                                        crate::error::Error::Msg(BLOCK_DRAFT_NOT_LOADED.into()),
+                                    )
+                                })?;
+                                let target =
+                                    crate::decode::block_draft::TappedQwen35::for_draft(
+                                        m, &bd.model,
+                                    );
+                                let (tapped, logits) = m
+                                    .prefill_tapped_from_embeds_with_deepstack(
+                                        &mm.expanded_ids,
+                                        &mm.embeds,
+                                        pos,
+                                        &mut cache,
+                                        &mm.visual_pos_mask,
+                                        &mm.deepstack,
+                                        &target.layers,
+                                        target.keep,
+                                    )
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let mut proposer =
+                                    crate::decode::block_draft::BlockDraftProposer::new(&bd.model)
+                                        .with_shadow_head(bd.shadow_head.as_ref());
+                                let seed = crate::decode::Proposer::warm(
+                                    &mut proposer,
+                                    &target,
+                                    &mm.expanded_ids,
+                                    Some(&tapped),
+                                )
+                                .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                if let Some(s) = seed.as_ref() {
+                                    MlxExecPolicy::new().materialize(s).map_err(|e| {
+                                        crate::decode::continuous::HybridPrefillError::Backend(
+                                            e.into(),
+                                        )
+                                    })?;
+                                }
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: mm.expanded_ids,
+                                    position_delta: *delta,
+                                    last_hidden: None,
+                                    proposer:
+                                        crate::decode::continuous::HybridSlotProposer::BlockDraft {
+                                            proposer,
+                                            target,
+                                            depth: depth as usize,
+                                        },
+                                })
+                            }
+                            SpeculativePlan::Run {
+                                proposer: SpeculativeProposer::PromptLookup,
+                                depth,
+                            } => {
+                                let logits = m
+                                    .prefill_with_deepstack(
+                                        &mm.expanded_ids,
+                                        &mm.embeds,
+                                        pos,
+                                        &mut cache,
+                                        &mm.visual_pos_mask,
+                                        &mm.deepstack,
+                                    )
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: mm.expanded_ids,
+                                    position_delta: *delta,
+                                    last_hidden: None,
+                                    proposer:
+                                        crate::decode::continuous::HybridSlotProposer::PromptLookup {
+                                            proposer: NgramProposer::default(),
+                                            depth: depth as usize,
+                                        },
+                                })
+                            }
+                            _ => {
+                                let logits = m
+                                    .prefill_with_deepstack(
+                                        &mm.expanded_ids,
+                                        &mm.embeds,
+                                        pos,
+                                        &mut cache,
+                                        &mm.visual_pos_mask,
+                                        &mm.deepstack,
+                                    )
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: mm.expanded_ids,
+                                    position_delta: *delta,
+                                    last_hidden: None,
+                                    proposer: crate::decode::continuous::HybridSlotProposer::None,
+                                })
+                            }
+                        }
                     })
                 } else {
                     Box::new(move |m| {
                         let mut cache = m.new_cache();
-                        let logits = m
-                            .decode_logits(&input_ids(&prompt_ids), &mut cache, 0)
-                            .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
-                        Ok(crate::decode::continuous::PrefilledHybridSlot {
-                            cache,
-                            logits,
-                            history: prompt_ids,
-                            position_delta: 0,
-                        })
+                        match active_plan {
+                            SpeculativePlan::Run {
+                                proposer: SpeculativeProposer::Mtp,
+                                depth,
+                            } => {
+                                let (prompt_hidden, logits) = m
+                                    .prefill_hidden_and_last_logits(
+                                        &input_ids(&prompt_ids),
+                                        &mut cache,
+                                        0,
+                                    )
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let mut proposer = MtpProposer::new();
+                                let seed = crate::decode::Proposer::warm(
+                                    &mut proposer,
+                                    m,
+                                    &prompt_ids,
+                                    Some(&prompt_hidden),
+                                )
+                                .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let rows = prompt_hidden.shape()[1];
+                                let last_hidden = crate::decode::engine::seq_rows(
+                                    &prompt_hidden,
+                                    rows - 1,
+                                    1,
+                                )
+                                .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let mut pending = vec![&last_hidden];
+                                if let Some(s) = seed.as_ref() {
+                                    pending.push(s);
+                                }
+                                MlxExecPolicy::new()
+                                    .materialize_all(pending)
+                                    .map_err(|e| {
+                                        crate::decode::continuous::HybridPrefillError::Backend(
+                                            e.into(),
+                                        )
+                                    })?;
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: prompt_ids,
+                                    position_delta: 0,
+                                    last_hidden: Some(last_hidden),
+                                    proposer: crate::decode::continuous::HybridSlotProposer::Mtp {
+                                        proposer,
+                                        depth: depth as usize,
+                                    },
+                                })
+                            }
+                            SpeculativePlan::Run {
+                                proposer: SpeculativeProposer::BlockDraft,
+                                depth,
+                            } => {
+                                let bd = resident_block_draft.ok_or_else(|| {
+                                    crate::decode::continuous::HybridPrefillError::Backend(
+                                        crate::error::Error::Msg(BLOCK_DRAFT_NOT_LOADED.into()),
+                                    )
+                                })?;
+                                let target =
+                                    crate::decode::block_draft::TappedQwen35::for_draft(
+                                        m, &bd.model,
+                                    );
+                                let (tapped, logits) = m
+                                    .forward_tapped(
+                                        &input_ids(&prompt_ids),
+                                        &mut cache,
+                                        0,
+                                        &target.layers,
+                                        target.keep,
+                                        false,
+                                    )
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let mut proposer =
+                                    crate::decode::block_draft::BlockDraftProposer::new(&bd.model)
+                                        .with_shadow_head(bd.shadow_head.as_ref());
+                                let seed = crate::decode::Proposer::warm(
+                                    &mut proposer,
+                                    &target,
+                                    &prompt_ids,
+                                    Some(&tapped),
+                                )
+                                .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                if let Some(s) = seed.as_ref() {
+                                    MlxExecPolicy::new().materialize(s).map_err(|e| {
+                                        crate::decode::continuous::HybridPrefillError::Backend(
+                                            e.into(),
+                                        )
+                                    })?;
+                                }
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: prompt_ids,
+                                    position_delta: 0,
+                                    last_hidden: None,
+                                    proposer:
+                                        crate::decode::continuous::HybridSlotProposer::BlockDraft {
+                                            proposer,
+                                            target,
+                                            depth: depth as usize,
+                                        },
+                                })
+                            }
+                            SpeculativePlan::Run {
+                                proposer: SpeculativeProposer::PromptLookup,
+                                depth,
+                            } => {
+                                let logits = m
+                                    .decode_logits(&input_ids(&prompt_ids), &mut cache, 0)
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: prompt_ids,
+                                    position_delta: 0,
+                                    last_hidden: None,
+                                    proposer:
+                                        crate::decode::continuous::HybridSlotProposer::PromptLookup {
+                                            proposer: NgramProposer::default(),
+                                            depth: depth as usize,
+                                        },
+                                })
+                            }
+                            _ => {
+                                let logits = m
+                                    .decode_logits(&input_ids(&prompt_ids), &mut cache, 0)
+                                    .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                Ok(crate::decode::continuous::PrefilledHybridSlot {
+                                    cache,
+                                    logits,
+                                    history: prompt_ids,
+                                    position_delta: 0,
+                                    last_hidden: None,
+                                    proposer: crate::decode::continuous::HybridSlotProposer::None,
+                                })
+                            }
+                        }
                     })
                 };
                 crate::decode::continuous::HybridContinuousSlot {
@@ -5885,7 +6664,7 @@ impl LlamaProvider {
                     cancel: req.cancel.clone(),
                     constraint: mask_opt
                         .as_mut()
-                        .map(|m| m as &mut dyn crate::decode::ConstraintMask),
+                        .map(|m| m as &mut dyn RewindableConstraintMask),
                     should_stop: stop_active
                         .then_some(&should_stop_closures[slot_idx] as &dyn Fn() -> bool),
                     prefill,
@@ -5992,7 +6771,8 @@ impl LlamaProvider {
                 KvPlan::Dense(r) => Some(r),
                 KvPlan::Unreported | KvPlan::Compressed { .. } => None,
             };
-            let mut decode_report = self.continuous_decode_report(
+            let extra_fallbacks: Vec<String> = p.resolution_fallback.iter().cloned().collect();
+            let decode_report = self.continuous_decode_report(
                 req,
                 ContinuousReportSpec {
                     constrained: req.constraint.is_some(),
@@ -6002,9 +6782,22 @@ impl LlamaProvider {
                     prefill_forwards: out.prefill_forwards,
                     multimodal: p.multimodal,
                     fused_path: fused_path.clone(),
+                    proposer: out.proposer,
+                    draft_tokens: out.draft_depth,
+                    proposed_tokens: out.proposed_tokens,
+                    accepted_tokens: out.accepted_tokens,
+                    verify_steps: out.verify_steps,
+                    draft_time: out.draft_time,
+                    extra_fallbacks,
+                    dropped_for_memory: dropped_for_memory
+                        && p.resolved_plan != SpeculativePlan::Off,
                 },
             );
-            decode_report.verify_steps = out.decode_steps;
+            let mtp = (decode_report.proposer == ProposerKind::Mtp).then_some(core_llm::MtpStats {
+                proposed_tokens: decode_report.proposed_tokens as u32,
+                accepted_tokens: decode_report.accepted_tokens as u32,
+                target_forwards: decode_report.target_forwards as u32,
+            });
             let resolved_seed = out
                 .resolved_seed
                 .unwrap_or_else(|| req.seed.unwrap_or_else(crate::decode::stream::default_seed));
@@ -6023,7 +6816,7 @@ impl LlamaProvider {
                         thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
                         tool_calls,
                         usage,
-                        mtp: None,
+                        mtp,
                         timings: None,
                         decode: Some(decode_report),
                         kv_cache: kv_report,
@@ -6581,10 +7374,10 @@ impl LlamaProvider {
         output
     }
 
-    /// Return what a finished Qwen4 request left in MLX's buffer cache, its K/V of the whole context
-    /// among it: the process would hold that until the next request.
+    /// Return what a finished Qwen4 or sequential-residency request left in MLX's buffer cache,
+    /// its K/V of the whole context among it: the process would hold that until the next request.
     fn release_qwen4_request(&self) {
-        if self.model.qwen4().is_some() {
+        if self.model.qwen4().is_some() || self.offload_policy.is_sequential() {
             mlx_rs::memory::clear_cache();
         }
     }
@@ -6745,6 +7538,8 @@ impl LlamaProvider {
             return Err(CoreError::Canceled); // typed pre-inference cancel
         }
         let _cancel = crate::decode::cancel::watch_prefill(&req.cancel);
+        let _small_pieces = (flags.small_pieces || self.offload_policy.is_sequential())
+            .then(crate::models::qwen35::qwen4::SmallPieces::begin);
         // The fused-primitive routes the whole request builds — the vision tower and a prefill
         // run outside the engine included — are what its report names (E3).
         let fused_start = crate::primitives::fused::fused_tally();
@@ -6794,8 +7589,10 @@ impl LlamaProvider {
 
         // MLX uses unified memory. Admit from a fresh host availability snapshot before visual
         // preprocessing or model execution, using pure request geometry for visual expansion.
-        let (admitted_prompt, vision_workspace) = if gemma4_vision_request {
-            self.gemma4_vision_admission(req, &prompt_ids, &images, &videos)?
+        let (admitted_prompt, visual_tokens, vision_workspace) = if gemma4_vision_request {
+            let (admitted_prompt, vision_workspace) =
+                self.gemma4_vision_admission(req, &prompt_ids, &images, &videos)?;
+            (admitted_prompt, 0, vision_workspace)
         } else {
             let (visual_tokens, vision_workspace) = match &self.vision {
                 Some(vision) if multimodal => vision.estimate_workspace(&images, &videos)?,
@@ -6820,7 +7617,7 @@ impl LlamaProvider {
                 .ok_or_else(|| {
                     CoreError::InvalidRequest("expanded prompt geometry overflow".into())
                 })?;
-            (admitted_prompt, vision_workspace)
+            (admitted_prompt, visual_tokens, vision_workspace)
         };
         let vision_workspace = vision_workspace
             .checked_add(request_media_workspace_bytes(&req.messages)?)
@@ -7167,16 +7964,6 @@ impl LlamaProvider {
         // The request's native-memory estimate: the K/V term at the compressed format's bytes
         // when the plan runs compressed (sc-20682), dense otherwise — plus what its speculative
         // route holds beside it (verify overshoot, a draft model's own request, sc-24436/E7).
-        let estimate = |format| {
-            self.speculative_request_bytes(
-                admission_route,
-                format,
-                admitted_prompt,
-                req.max_new_tokens,
-                vision_workspace,
-            )
-            .ok_or_else(|| CoreError::InvalidRequest("request memory estimate overflow".into()))
-        };
         let tree_bytes = self
             .tree_request_bytes(
                 admission_route,
@@ -7185,11 +7972,18 @@ impl LlamaProvider {
                 req.max_new_tokens,
             )
             .ok_or_else(|| CoreError::InvalidRequest("request memory estimate overflow".into()))?;
-        let estimate = |format| {
-            estimate(format)?
-                .checked_add(tree_bytes)
-                .ok_or_else(|| CoreError::InvalidRequest("request memory estimate overflow".into()))
+        let estimate_with_vision = |format, vision_ws| {
+            self.speculative_request_bytes(
+                admission_route,
+                format,
+                admitted_prompt,
+                req.max_new_tokens,
+                vision_ws,
+            )
+            .and_then(|bytes| bytes.checked_add(tree_bytes))
+            .ok_or_else(|| CoreError::InvalidRequest("request memory estimate overflow".into()))
         };
+        let estimate = |format| estimate_with_vision(format, vision_workspace);
         let required = estimate(compressed_format)?;
         // What a compressed generation that turns dense part-way grows to (its transition is
         // admitted against this, sc-20682).
@@ -7230,6 +8024,27 @@ impl LlamaProvider {
             core_llm::available_host_memory_bytes(),
             core_llm::operational_memory_override()?,
         )?;
+        // An on-demand vision encoder is freed right after visual encoding whenever sequential
+        // residency is active (`SW-7429`) or a short request cannot keep it beside the decode.
+        let sequential_release = self.offload_policy.is_sequential();
+        let required_for_freeing = if self.model.qwen4().is_some() {
+            estimate_with_vision(compressed_format, 0)?.saturating_add(vision_workspace)
+        } else {
+            required
+        };
+        let without_tower = self
+            .vision
+            .as_ref()
+            .filter(|_| sequential_release || required > available)
+            .and_then(|vision| {
+                let freed = vision.required_freeing_tower(
+                    required_for_freeing,
+                    vision_workspace,
+                    visual_tokens,
+                )?;
+                (sequential_release || freed < required).then_some((vision, freed))
+            });
+        let required = without_tower.map_or(required, |(_, freed)| freed);
         // Held prefix-cache entries are reclaimable memory (sc-24437, E7): a request that would
         // not fit evicts them least-recently-used first, and the planned snapshots are admitted
         // with it (trimmed lowest-priority first if tight, never forcing request refusal).
@@ -7361,6 +8176,27 @@ impl LlamaProvider {
             required.saturating_add(snapshot_bytes),
             planned_admission.admission.available,
         ) {
+            // Before clamping speculation depth or refusing, retry with `SmallPieces` chunked
+            // prefill and tiled vision attention (`SW-7429` / `OPT-2`).
+            if matches!(error, CoreError::RequestResourceExhausted(_))
+                && !flags.small_pieces
+                && !self.offload_policy.is_sequential()
+            {
+                drop(compressed_outcome);
+                drop(_progress);
+                drop(_small_pieces);
+                return self.generate_resolving(
+                    req,
+                    on_event,
+                    observer,
+                    packed,
+                    prefix_cache,
+                    AutoResolveFlags {
+                        small_pieces: true,
+                        ..flags
+                    },
+                );
+            }
             // Under `auto`, first drop adaptive depth growth headroom back to `recommended_depth`
             // so a tight request that previously fit is never refused for adaptive ceiling sizing,
             // and on Qwen4 further down to one draft; then withdraw an un-admitted proposer and
@@ -7462,7 +8298,19 @@ impl LlamaProvider {
         // admitted at the compressed price, so it is admitted again at the dense price before any
         // K/V exists (sc-20682), held prefix entries reclaimable as above.
         let admit_dense = || -> CoreResult<()> {
-            let required = estimate(None)?;
+            let dense_required = estimate(None)?;
+            let required = if let Some((vision, _)) = without_tower {
+                let for_freeing = if self.model.qwen4().is_some() {
+                    estimate_with_vision(None, 0)?.saturating_add(vision_workspace)
+                } else {
+                    dense_required
+                };
+                vision
+                    .required_freeing_tower(for_freeing, vision_workspace, visual_tokens)
+                    .unwrap_or(dense_required)
+            } else {
+                dense_required
+            };
             let available = core_llm::effective_memory_budget(
                 core_llm::available_host_memory_bytes(),
                 core_llm::operational_memory_override()?,
@@ -7488,12 +8336,16 @@ impl LlamaProvider {
                 planned_admission.admission.available,
             );
             let mut held = footprint::current;
-            Some(self.prepare_multimodal(
+            Some(self.prepare_multimodal_with(
                 &prompt_ids,
                 &req.messages,
                 waits.then_some(&mut held as &mut dyn FnMut() -> u64),
+                without_tower.is_some(),
             )?)
         } else {
+            if let Some((vision, _)) = without_tower {
+                vision.tower.release();
+            }
             None
         };
         let g4 = if gemma4_mm_request {
@@ -8876,6 +9728,8 @@ struct AutoResolveFlags {
     prompt_lookup_withheld: bool,
     /// The deepest `auto` may draft, its adaptive growth included.
     depth_limit: Option<u32>,
+    /// Run prefill and vision attention in smaller bounded pieces (`SW-7429` / `OPT-2`).
+    small_pieces: bool,
 }
 
 /// The proposer a request runs on the engine, after its resolved plan meets the request's shape
@@ -10273,7 +11127,7 @@ fn estimate_qwen4_decoder_bytes(
     mtp_width: u32,
     config: &Qwen35Config,
 ) -> Option<u64> {
-    use crate::models::qwen35::qwen4::{PREFILL_TOKENS, SPARSE_EVAL_QUERIES, SPARSE_TILE};
+    use crate::models::qwen35::qwen4::{prefill_tokens, SPARSE_EVAL_QUERIES, SPARSE_TILE};
     const F32: u64 = 4;
     let nonnegative = |value: i32| u64::try_from(value).ok();
     let (qwen4, moe) = (config.qwen4.as_ref()?, config.moe.as_ref()?);
@@ -10283,7 +11137,7 @@ fn estimate_qwen4_decoder_bytes(
     let hidden = geometry.hidden_size;
     let prompt = u64::try_from(prompt_tokens).ok()?;
     let total = prompt.checked_add(u64::from(max_new_tokens))?;
-    let piece = prompt.min(nonnegative(PREFILL_TOKENS)?);
+    let piece = prompt.min(nonnegative(prefill_tokens())?);
 
     // The prompt's input rows, as embedded and with the images in place, and its rotary tables.
     let rotary = nonnegative(config.rotary_dim())?;
@@ -10411,7 +11265,9 @@ fn estimate_qwen35_workspace_extra_bytes(
     config: &Qwen35Config,
     prism: bool,
 ) -> Option<u64> {
-    let prompt = u64::try_from(prompt_tokens).ok()?;
+    let raw_prompt = u64::try_from(prompt_tokens).ok()?;
+    let prompt = crate::models::qwen35::qwen4::small_prefill_tokens()
+        .map_or(raw_prompt, |chunk| raw_prompt.min(chunk as u64));
     let nonnegative = |value: i32| u64::try_from(value).ok();
     let hidden = nonnegative(config.hidden_size)?;
     let intermediate = nonnegative(config.intermediate_size)?;
@@ -10535,13 +11391,28 @@ fn estimate_routed_request_bytes(
     vision_workspace_bytes: u64,
     mtp_width: u32,
 ) -> Option<u64> {
+    let prompt = u64::try_from(prompt_tokens).ok()?;
     let attention = prefill_attention_tile_bytes(
-        u64::try_from(prompt_tokens).ok()?,
+        prompt,
         geometry.query_heads,
         geometry.kv_heads,
         geometry.head_dim,
         geometry.score_element_bytes,
     )?;
+    if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_tokens() {
+        let total = prompt.checked_add(u64::from(max_new_tokens))?;
+        let kv = geometry.kv_shape().dense_bytes(total)?;
+        let active_rows = prompt_tokens.min(usize::try_from(chunk).ok()?);
+        return core_llm::estimate_tiled_request_bytes_with_kv_bytes(
+            active_rows,
+            geometry,
+            vision_workspace_bytes,
+            mtp_width,
+            attention,
+            1,
+            kv,
+        );
+    }
     core_llm::estimate_tiled_request_bytes_with_recurrent_copies(
         prompt_tokens,
         max_new_tokens,
@@ -10571,15 +11442,19 @@ fn estimate_mlx_compressed_request_bytes(
 ) -> Option<u64> {
     match contract {
         MlxWorkspaceContract::Chunked => {
+            let prompt = u64::try_from(prompt_tokens).ok()?;
+            let active_rows = crate::models::qwen35::qwen4::small_prefill_tokens()
+                .and_then(|chunk| usize::try_from(chunk).ok())
+                .map_or(prompt_tokens, |chunk| prompt_tokens.min(chunk));
             let attention = prefill_attention_tile_bytes(
-                u64::try_from(prompt_tokens).ok()?,
+                prompt,
                 geometry.query_heads,
                 geometry.kv_heads,
                 geometry.head_dim,
                 geometry.score_element_bytes,
             )?;
             core_llm::estimate_tiled_request_bytes_with_kv_bytes(
-                prompt_tokens,
+                active_rows,
                 geometry,
                 vision_workspace_bytes,
                 mtp_width,
@@ -10588,12 +11463,10 @@ fn estimate_mlx_compressed_request_bytes(
                 compressed_kv_bytes,
             )?
             .checked_add(mlx_runtime_request_bytes(
-                prompt_tokens,
-                u64::try_from(prompt_tokens)
-                    .ok()?
-                    .checked_add(u64::from(max_new_tokens))?,
+                active_rows,
+                prompt.checked_add(u64::from(max_new_tokens))?,
                 u64::from(mtp_width),
-                u64::try_from(prompt_tokens)
+                u64::try_from(active_rows)
                     .ok()?
                     .min(SDPA_MAX_FUSED_QLEN as u64),
                 geometry,
@@ -10750,21 +11623,27 @@ fn estimate_mlx_request_bytes(
             geometry,
             true,
         )?,
-        MlxWorkspaceContract::Chunked => mlx_runtime_request_bytes(
-            prompt_tokens,
-            total,
-            u64::from(mtp_width),
-            prompt.min(SDPA_MAX_FUSED_QLEN as u64),
-            geometry,
-            true,
-        )?,
+        MlxWorkspaceContract::Chunked => {
+            let active_prompt = crate::models::qwen35::qwen4::small_prefill_tokens()
+                .map_or(prompt, |chunk| prompt.min(chunk as u64));
+            mlx_runtime_request_bytes(
+                prompt_tokens,
+                total,
+                u64::from(mtp_width),
+                active_prompt.min(SDPA_MAX_FUSED_QLEN as u64),
+                geometry,
+                true,
+            )?
+        }
         MlxWorkspaceContract::Gemma4(config) => {
+            let active_prompt = crate::models::qwen35::qwen4::small_prefill_tokens()
+                .map_or(prompt, |chunk| prompt.min(chunk as u64));
             let (kv_per_pos, _, _) = gemma4_kv_layer_stats(config, geometry.element_bytes)?;
             mlx_runtime_request_bytes_with_kv_position(
                 prompt_tokens,
                 total,
                 u64::from(mtp_width),
-                prompt.min(SDPA_MAX_FUSED_QLEN as u64),
+                active_prompt.min(SDPA_MAX_FUSED_QLEN as u64),
                 geometry,
                 kv_per_pos,
                 true,
@@ -10876,7 +11755,9 @@ fn mlx_runtime_request_bytes_with_kv_position(
     kv_position: u64,
     dense_block_padding: bool,
 ) -> Option<u64> {
-    let prompt = u64::try_from(prompt_tokens).ok()?;
+    let raw_prompt = u64::try_from(prompt_tokens).ok()?;
+    let prompt = crate::models::qwen35::qwen4::small_prefill_tokens()
+        .map_or(raw_prompt, |chunk| raw_prompt.min(chunk as u64));
     // Every allocated position past the committed ones: the verify width the step writes beyond
     // them and — on a dense block-allocated cache — the rest of their last block.
     let block_padding = if dense_block_padding {
@@ -11221,6 +12102,10 @@ fn gemma4_multimodal(v: &serde_json::Value, block: &str, token_key: &str) -> boo
     v.get(token_key).and_then(|x| x.as_i64()).is_some()
 }
 
+#[cfg(test)]
+pub(crate) mod opt1_sequential_layers_tests;
+#[cfg(test)]
+pub(crate) mod opt2_staged_vlm_tests;
 #[cfg(test)]
 pub(crate) mod qwen4_tests;
 #[cfg(test)]

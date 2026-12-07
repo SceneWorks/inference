@@ -27,6 +27,7 @@
 //!
 //! The per-family training loop (cache latents/embeddings → noised forward → loss → backward → clip →
 //! step) lives in each provider crate's `Trainer`, built from these primitives.
+pub mod block_swap;
 pub mod checkpoint;
 pub mod dataset;
 pub mod flow_match;

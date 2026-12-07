@@ -21,7 +21,7 @@ fn tensors(bytes: &[u8]) -> HashMap<String, Tensor> {
     candle_audio::candle_core::safetensors::load_buffer(bytes, &Device::Cpu).unwrap()
 }
 
-pub(crate) fn tiny_model() -> SheetSage2Model {
+pub(crate) fn tiny_model_on(device: &Device) -> SheetSage2Model {
     let reference = tiny_reference();
     let config = &reference["sheetsage2_config"];
     SheetSage2Model::load(
@@ -39,9 +39,13 @@ pub(crate) fn tiny_model() -> SheetSage2Model {
                 "../../testdata/tiny/mert_parent.safetensors"
             )),
         ),
-        &Device::Cpu,
+        device,
     )
     .unwrap()
+}
+
+pub(crate) fn tiny_model() -> SheetSage2Model {
+    tiny_model_on(&Device::Cpu)
 }
 
 /// `(max_abs, relative)` of `ours − theirs`, relative to the reference's max-abs.
@@ -284,4 +288,337 @@ fn load_refuses_mismatched_checkpoints() {
     .err()
     .unwrap();
     assert!(err.to_string().contains("float32"), "{err}");
+}
+
+/// OPT-21 / SW-7448 AC1: BART `StaticKvCache` (in-place preallocated KV + zero-copy `sdpa_gqa`)
+/// matches the reference `Tensor::cat` growing-KV path step-for-step on every logit and token,
+/// while keeping every layer's K/V storage addresses constant across the entire decode.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn bart_static_kv_cache_matches_tensor_cat() {
+    let _serial = crate::test_lock();
+    let model = tiny_model();
+    let reference = tiny_reference();
+    let ref_tensors = tensors(include_bytes!("../../testdata/tiny/reference.safetensors"));
+    let waveform = ref_tensors["input.waveform"].to_vec1::<f32>().unwrap();
+    let memory = model.encode(&waveform).unwrap();
+    let tokens: Vec<u32> = reference["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t.as_u64().unwrap() as u32)
+        .collect();
+    let prefix = model.tokenizer().prompt_prefix(&FULL_TASK_PROMPTS).unwrap();
+    let prefix_len = prefix.len();
+    let max_len = reference["max_sequence_length"].as_u64().unwrap() as usize;
+    let decoder = &model.decoder;
+    let num_layers = model.config().decoder_layers;
+
+    // Boundary error checks on the real Decoder: capacity == 0, capacity > max_positions,
+    // empty token slice, and past + n > cache.capacity() all return Error::Request without
+    // mutating cache.len().
+    assert!(matches!(
+        decoder.start_with_capacity(&memory, 0).err().unwrap(),
+        Error::Request(_)
+    ));
+    assert!(matches!(
+        decoder
+            .start_with_capacity(&memory, decoder.max_positions() + 1)
+            .err()
+            .unwrap(),
+        Error::Request(_)
+    ));
+    {
+        let mut tight_cache = decoder.start_with_capacity(&memory, prefix_len).unwrap();
+        assert!(matches!(
+            decoder.step(&mut tight_cache, &[]).unwrap_err(),
+            Error::Request(_)
+        ));
+        assert_eq!(tight_cache.len(), 0);
+        let _ = decoder
+            .step(&mut tight_cache, &tokens[..prefix_len])
+            .unwrap();
+        assert_eq!(tight_cache.len(), prefix_len);
+        assert!(matches!(
+            decoder.step(&mut tight_cache, &[]).unwrap_err(),
+            Error::Request(_)
+        ));
+        assert_eq!(tight_cache.len(), prefix_len);
+        assert!(matches!(
+            decoder
+                .step(&mut tight_cache, &[tokens[prefix_len]])
+                .unwrap_err(),
+            Error::Request(_)
+        ));
+        assert_eq!(tight_cache.len(), prefix_len);
+    }
+
+    let mut static_cache = decoder.start_with_capacity(&memory, max_len).unwrap();
+    assert_eq!(static_cache.capacity(), max_len);
+    assert_eq!(
+        static_cache.self_kv_bytes(),
+        decoder.static_kv_cache_bytes(max_len)
+    );
+    let initial_addrs: Vec<(usize, usize)> = (0..num_layers)
+        .map(|l| static_cache.self_kv_storage_addresses(l).unwrap())
+        .collect();
+
+    let mut cat_cache = decoder.start_cat(&memory).unwrap();
+
+    // Autoregressive single-token steps + grammar-constrained greedy choice parity (matching
+    // `SheetSage2Model::generate`'s stop_time -> EOS termination).
+    let tokenizer = model.tokenizer();
+    let stop_time = reference["stop_time_seconds"].as_f64().unwrap();
+    let out_index = prefix.iter().position(|&t| t == OUT).unwrap();
+    let mut state = GrammarState::new();
+    for &t in &prefix[out_index + 1..] {
+        state.update(tokenizer, t).unwrap();
+    }
+    let mut generated = prefix.clone();
+    let mut next_input = tokens[..prefix_len].to_vec();
+    let mut step_count = 0usize;
+    let mut worst_rel = 0.0f32;
+    while generated.len() < max_len {
+        let s_logits = decoder.step(&mut static_cache, &next_input).unwrap();
+        let c_logits = decoder.step_cat(&mut cat_cache, &next_input).unwrap();
+        let (step_abs, step_rel) = error(&s_logits, &c_logits);
+        worst_rel = worst_rel.max(step_rel);
+        assert!(
+            step_rel <= 5e-5,
+            "step {step_count}: max_abs {step_abs:.3e} relative {step_rel:.3e}"
+        );
+        for (layer, &want) in initial_addrs.iter().enumerate() {
+            assert_eq!(
+                static_cache.self_kv_storage_addresses(layer).unwrap(),
+                want,
+                "layer {layer} storage address moved at decode step {step_count}"
+            );
+        }
+        let mut s_vec = s_logits.to_vec1::<f32>().unwrap();
+        let mut c_vec = c_logits.to_vec1::<f32>().unwrap();
+        let allowed = state.allowed(tokenizer);
+        mask_logits(&mut s_vec, &allowed);
+        mask_logits(&mut c_vec, &allowed);
+        let s_tok = argmax_first(&s_vec);
+        let c_tok = argmax_first(&c_vec);
+        assert_eq!(
+            s_tok, c_tok,
+            "StaticKvCache vs Tensor::cat token mismatch at step {step_count}"
+        );
+        generated.push(s_tok);
+        step_count += 1;
+        let mut finished = state.update(tokenizer, s_tok).unwrap();
+        if !finished {
+            if let Some(id) = tokenizer.time_id(s_tok) {
+                if tokenizer.token_type(s_tok).unwrap() == TokenType::Time
+                    && f64::from(id) / f64::from(tokenizer.time_hz()) >= stop_time
+                {
+                    generated.push(EOS);
+                    finished = true;
+                }
+            }
+        }
+        if finished {
+            break;
+        }
+        next_input = vec![s_tok];
+    }
+    if generated.last() != Some(&EOS) {
+        generated.push(EOS);
+    }
+    assert_eq!(generated, tokens);
+    println!(
+        "{step_count} steps verified (StaticKvCache vs Tensor::cat), worst relative {worst_rel:.3e}"
+    );
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED model::tests::bart_static_kv_cache_matches_tensor_cat"
+    );
+}
+
+#[cfg(any(feature = "metal", feature = "cuda"))]
+fn assert_device_parity_with_cpu(device: &Device) {
+    crate::provider::check_device(device).unwrap();
+    let cpu_model = tiny_model_on(&Device::Cpu);
+    let dev_model = tiny_model_on(device);
+    let reference = tiny_reference();
+    let ref_tensors = tensors(include_bytes!("../../testdata/tiny/reference.safetensors"));
+    let waveform = ref_tensors["input.waveform"].to_vec1::<f32>().unwrap();
+
+    let cpu_feat = cpu_model.audio_features(&waveform).unwrap();
+    let dev_feat = dev_model.audio_features(&waveform).unwrap();
+    let mut checks = vec![
+        ("mel", error(&dev_feat.mel, &cpu_feat.mel)),
+        (
+            "input_hidden",
+            error(&dev_feat.input_hidden, &cpu_feat.input_hidden),
+        ),
+        ("mixed", error(&dev_feat.mixed, &cpu_feat.mixed)),
+        ("memory", error(&dev_feat.memory, &cpu_feat.memory)),
+    ];
+    for (i, (dev_b, cpu_b)) in dev_feat.blocks.iter().zip(&cpu_feat.blocks).enumerate() {
+        checks.push((["block.0", "block.1"][i], error(dev_b, cpu_b)));
+    }
+    for (name, (max_abs, rel)) in &checks {
+        println!(
+            "{} {name} vs cpu: max_abs {max_abs:.3e} relative {rel:.3e}",
+            crate::provider::device_label(device)
+        );
+        assert!(
+            *rel <= 1e-4,
+            "{} {name}: relative error {rel:.3e} exceeds 1e-4",
+            crate::provider::device_label(device)
+        );
+    }
+
+    // Streamed encode matches materialized features.memory on the accelerator.
+    let dev_memory = dev_model.encode(&waveform).unwrap();
+    let (enc_abs, enc_rel) = error(&dev_memory, &dev_feat.memory);
+    assert!(
+        enc_rel <= 1e-6,
+        "streamed encode diverged from audio_features on {}: max_abs {enc_abs:.3e} rel {enc_rel:.3e}",
+        crate::provider::device_label(device)
+    );
+
+    // Full grammar-constrained greedy decode parity (exercises BART StaticKvCache on `device`).
+    let prefix = cpu_model
+        .tokenizer()
+        .prompt_prefix(&FULL_TASK_PROMPTS)
+        .unwrap();
+    let max_len = reference["max_sequence_length"].as_u64().unwrap() as usize;
+    let stop = Some(reference["stop_time_seconds"].as_f64().unwrap());
+    let mut cpu_steps: Vec<Vec<f32>> = Vec::new();
+    let cpu_tokens = cpu_model
+        .generate(&cpu_feat.memory, &prefix, max_len, stop, |step| {
+            cpu_steps.push(step.logits.to_vec());
+            Ok(())
+        })
+        .unwrap();
+    let mut dev_steps: Vec<Vec<f32>> = Vec::new();
+    let dev_tokens = dev_model
+        .generate(&dev_memory, &prefix, max_len, stop, |step| {
+            dev_steps.push(step.logits.to_vec());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        dev_tokens,
+        cpu_tokens,
+        "{} greedy tokens diverged from CPU",
+        crate::provider::device_label(device)
+    );
+    assert_eq!(dev_steps.len(), cpu_steps.len());
+    let mut worst_logit_rel = 0.0f32;
+    for (i, (d, c)) in dev_steps.iter().zip(&cpu_steps).enumerate() {
+        let d_t = Tensor::new(d.as_slice(), &Device::Cpu).unwrap();
+        let c_t = Tensor::new(c.as_slice(), &Device::Cpu).unwrap();
+        let (_, rel) = error(&d_t, &c_t);
+        worst_logit_rel = worst_logit_rel.max(rel);
+        assert!(
+            rel <= 1e-4,
+            "{} step {i} logits vs cpu: relative {rel:.3e} exceeds 1e-4",
+            crate::provider::device_label(device)
+        );
+    }
+
+    // Verify StaticKvCache stays bounded and matches Tensor::cat on the accelerator as well; on
+    // CUDA/CPU (where `storage_address` is supported), also assert raw storage pointer stability.
+    let mut cache = dev_model
+        .decoder
+        .start_with_capacity(&dev_memory, max_len)
+        .unwrap();
+    let expected_kv_bytes = dev_model.decoder_static_kv_bytes(max_len);
+    assert_eq!(cache.capacity(), max_len);
+    assert_eq!(cache.self_kv_bytes(), expected_kv_bytes);
+    let num_layers = dev_model.config().decoder_layers;
+    let initial_addrs: Option<Vec<(usize, usize)>> = if !device.is_metal() {
+        Some(
+            (0..num_layers)
+                .map(|l| cache.self_kv_storage_addresses(l).unwrap())
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let mut cat_cache = dev_model.decoder.start_cat(&dev_memory).unwrap();
+    let s0 = dev_model.decoder.step(&mut cache, &prefix).unwrap();
+    let c0 = dev_model.decoder.step_cat(&mut cat_cache, &prefix).unwrap();
+    let (_, r0) = error(&s0, &c0);
+    assert!(
+        r0 <= 1e-4,
+        "accelerator prefix StaticKvCache vs cat: {r0:.3e}"
+    );
+    let s1 = dev_model
+        .decoder
+        .step(&mut cache, &[dev_tokens[prefix.len()]])
+        .unwrap();
+    let c1 = dev_model
+        .decoder
+        .step_cat(&mut cat_cache, &[dev_tokens[prefix.len()]])
+        .unwrap();
+    let (_, r1) = error(&s1, &c1);
+    assert!(
+        r1 <= 1e-4,
+        "accelerator step-1 StaticKvCache vs cat: {r1:.3e}"
+    );
+    assert_eq!(cache.len(), prefix.len() + 1);
+    assert_eq!(cache.self_kv_bytes(), expected_kv_bytes);
+    if let Some(addrs) = initial_addrs {
+        for (l, &want) in addrs.iter().enumerate() {
+            assert_eq!(
+                cache.self_kv_storage_addresses(l).unwrap(),
+                want,
+                "layer {l} StaticKvCache storage moved on {}",
+                crate::provider::device_label(device)
+            );
+        }
+    }
+    println!(
+        "{} vs cpu: {} tokens exact, worst step logit relative {worst_logit_rel:.3e}",
+        crate::provider::device_label(device),
+        dev_tokens.len()
+    );
+}
+
+#[cfg(feature = "metal")]
+mod metal {
+    use super::*;
+
+    /// OPT-21 / SW-7448 AC1: SheetSage2 + MERT-v2 running on Metal (bridging only ConvNeXt GRN's
+    /// L2 time-reduction through CPU float64, with BART `StaticKvCache`) matches `Device::Cpu`
+    /// across every encoder state, every decode logit, and every greedy token.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn metal_grn_bridge_and_decoder_match_cpu() {
+        let _serial = crate::test_lock();
+        let metal = Device::new_metal(0).expect("a Metal device on a metal build");
+        assert_device_parity_with_cpu(&metal);
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED model::tests::metal::metal_grn_bridge_and_decoder_match_cpu"
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+mod cuda {
+    use super::*;
+
+    /// OPT-21 / SW-7448 AC1: SheetSage2 + MERT-v2 running on CUDA (native F64 GRN + BART
+    /// `StaticKvCache`) matches `Device::Cpu` across every encoder state, every decode logit, and
+    /// every greedy token.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn cuda_encoder_and_decoder_match_cpu() {
+        let _serial = crate::test_lock();
+        let cuda = Device::new_cuda(0).expect("a CUDA device on a cuda build");
+        assert_device_parity_with_cpu(&cuda);
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED model::tests::cuda::cuda_encoder_and_decoder_match_cpu"
+        );
+    }
 }

@@ -377,6 +377,7 @@ version = "0.0.0"
 dependencies = [
  "candle-audio",
  "candle-audio-yue2",
+ "candle-llm",
  "candle-nn",
  "serde_json",
  "sha2",
@@ -1116,6 +1117,7 @@ dependencies = [
  "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

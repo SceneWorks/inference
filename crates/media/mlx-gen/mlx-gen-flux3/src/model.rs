@@ -27,7 +27,7 @@ use mlx_rs::Dtype;
 
 use crate::autoencoder::Flux3AutoEncoder;
 use crate::dit::Flux3Dit;
-use crate::pipeline::{decode_tokens, denoise_one_with_references};
+use crate::pipeline::denoise_one_with_references;
 use crate::text_encoder::{Flux3TextEncoder, TextConditioning};
 use gen_core_flux3::artifacts::{ArtifactBackend, NativeDitStorage};
 use gen_core_flux3::conversion::ComponentRole;
@@ -284,6 +284,7 @@ pub struct Flux3Klein {
     upsampler_dir: Option<PathBuf>,
     upsampler: gen_core_flux3::phase_resource::PhaseResourceSlot<crate::pup::Flux3PromptUpsampler>,
     image_execution_fence: gen_core::core_llm::text_llm::OwnedExecutionFence<mlx_rs::Stream>,
+    armed_stream_window: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Whether one request runs staged: the request's admitted `GenerationMemory::stage_residency`
@@ -423,6 +424,102 @@ pub fn load_dit_with_storage(
         materialize_all(group.iter().copied())?;
     }
     drop(weights);
+    Ok(dit)
+}
+
+/// Streamed counterpart of [`load_dit_with_storage`]: validates the full inventory header-only,
+/// loads only the stem/modulations/head resident, and streams early and single blocks through
+/// `MlxBlockStack` with `window_size`.
+pub fn load_dit_with_storage_streamed(
+    weights: &Path,
+    config: &Flux3Config,
+    compute: Dtype,
+    storage: NativeDitStorage,
+    window_size: usize,
+) -> Result<Flux3Dit> {
+    let affine = match storage {
+        NativeDitStorage::Publisher(DitFormat::Dense) => None,
+        NativeDitStorage::Publisher(DitFormat::Fp8Rowwise)
+            if mlx_gen::metal_available() && compute == Dtype::Bfloat16 =>
+        {
+            None
+        }
+        NativeDitStorage::Publisher(DitFormat::Fp8Rowwise) => {
+            return Err(Error::Unsupported(
+                "FLUX3 FP8R requires Metal and BF16 compute".into(),
+            ))
+        }
+        NativeDitStorage::MlxAffine { bits, group_size } => Some(crate::nn::AffineTargets {
+            targets: storage.packed_targets(&config.dit)?,
+            bits: bits as i32,
+            group_size: group_size as i32,
+        }),
+        other => {
+            return Err(Error::Unsupported(format!(
+                "flux3: {} DiT storage has no MLX loader; install the MLX affine tier or the \
+                 dense package",
+                other.key()?
+            )))
+        }
+    };
+    let encoded = storage.validate_source_headers(
+        &config.dit,
+        weights,
+        &gen_core::weightsmeta::safetensors_path_tensor_headers(weights)?,
+    )?;
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let _compiled_plan = mlx_gen::weight_plan::compile_mlx_component_source(
+        &crate::weight_plan::flux3_dit_plan(),
+        "transformer",
+        &mlx_gen::WeightsSource::File(weights.to_path_buf()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+    )?;
+    let weights_path = weights.to_path_buf();
+    let dit_cfg_for_open = config.dit.clone();
+    let open_weights = move || -> Result<Weights> {
+        let mut w = Weights::from_file_with_layout(
+            &weights_path,
+            |_| false,
+            |key, tensors| {
+                if tensors[key].ndim() < 2 {
+                    Dtype::Float32
+                } else {
+                    compute
+                }
+            },
+        )
+        .map_err(|e| Error::Msg(format!("flux3: loading {}: {e}", weights_path.display())))?;
+        if encoded {
+            for (key, tensor) in storage.expected_tensors(&dit_cfg_for_open)? {
+                if let (Some(base), [rows, cols]) =
+                    (key.strip_suffix(".weight"), tensor.shape.as_slice())
+                {
+                    let extent = |n: usize| {
+                        i32::try_from(n).map_err(|_| {
+                            Error::Msg(format!("{key}: tensor dimension exceeds MLX index range"))
+                        })
+                    };
+                    w.declare_projection_shape(base, [extent(*rows)?, extent(*cols)?])?;
+                }
+            }
+        }
+        Ok(w)
+    };
+    let dit = Flux3Dit::from_weights_streamed_affine(
+        open_weights,
+        &config.dit,
+        compute,
+        affine,
+        window_size,
+    )?;
+    let arrays = dit.arrays();
+    for group in arrays.chunks(64) {
+        materialize_all(group.iter().copied())?;
+    }
     Ok(dit)
 }
 
@@ -631,13 +728,37 @@ fn load_model(spec: &LoadSpec, base: bool) -> Result<Flux3Klein> {
     let adapters = spec.adapters.clone();
     // Header/config inventory precedes any model-weight materialization.
     let memory_strategy = crate::memory_strategy::generation_contract(spec, &resources, &config)?;
+    let armed_stream_window = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let loader_stream_window = std::sync::Arc::clone(&armed_stream_window);
+    let effective_policy = if spec.load_shape == gen_core::LoadShape::DeferredMaterialization {
+        gen_core::OffloadPolicy::Sequential
+    } else {
+        spec.offload_policy
+    };
     let residency = Residency::from_policy(
-        spec.offload_policy,
+        effective_policy,
         move || fenced_image_load(|| Flux3TextEncoder::load(&te_dir, &te_cfg, text_in)),
         move |_use_pid| {
             fenced_image_load(|| {
-                let mut dit = load_dit_with_storage(&dit_path, &heavy_cfg, compute, storage)?;
-                crate::adapters::install(&mut dit, &adapters)?;
+                let stream_window = loader_stream_window.load(std::sync::atomic::Ordering::Acquire);
+                let dit = if stream_window > 0 {
+                    if !adapters.is_empty() {
+                        return Err(Error::Unsupported(format!(
+                            "{route_id}: transformer block streaming does not support runtime adapters"
+                        )));
+                    }
+                    load_dit_with_storage_streamed(
+                        &dit_path,
+                        &heavy_cfg,
+                        compute,
+                        storage,
+                        stream_window,
+                    )?
+                } else {
+                    let mut dit = load_dit_with_storage(&dit_path, &heavy_cfg, compute, storage)?;
+                    crate::adapters::install(&mut dit, &adapters)?;
+                    dit
+                };
                 let ae = load_autoencoder(&ae_path)?;
                 if ae.latent_channels() as usize != heavy_cfg.dit.image_in_channels {
                     return Err(Error::Msg(format!(
@@ -671,6 +792,7 @@ fn load_model(spec: &LoadSpec, base: bool) -> Result<Flux3Klein> {
         upsampler_dir,
         upsampler: Default::default(),
         image_execution_fence: new_image_fence(),
+        armed_stream_window,
     })
 }
 
@@ -707,6 +829,7 @@ impl Flux3Klein {
         driver: &mlx_gen::ResidencyStageDriver<'_, Flux3TextEncoder, Heavy>,
         req: &GenerationRequest,
         prepared: Option<&PreparedReferences>,
+        mem_opts: &crate::memory_strategy::Flux3MemoryOptions,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<gen_core::Image>> {
         let staged = driver.stage_residency();
@@ -740,11 +863,14 @@ impl Flux3Klein {
                 }, progress)?;
                 let total=params.steps*req.count;
                 let mut tokens=Vec::with_capacity(req.count as usize);
-                for index in 0..req.count {
-                    let done=index*params.steps;
-                    let seed=params.seed.wrapping_add(u64::from(index));
-                    tokens.push(denoise_one_with_references(&heavy.dit,&text,negative.as_ref(),reference_tokens.as_ref(),&params,seed,&req.cancel,|step|progress(Progress::Step{current:done+step as u32,total}))?);
-                }
+                crate::nn::with_attention_budget(mem_opts.attn_budget, || -> Result<()> {
+                    for index in 0..req.count {
+                        let done=index*params.steps;
+                        let seed=params.seed.wrapping_add(u64::from(index));
+                        tokens.push(denoise_one_with_references(&heavy.dit,&text,negative.as_ref(),reference_tokens.as_ref(),&params,seed,&req.cancel,|step|progress(Progress::Step{current:done+step as u32,total}))?);
+                    }
+                    Ok(())
+                })?;
                 Ok((tokens,params))
             },
             |mid:Option<&(Vec<mlx_rs::Array>,GenerationParams)>| {
@@ -756,7 +882,7 @@ impl Flux3Klein {
                 if req.cancel.is_cancelled(){return Err(Error::Canceled);}
                 let (h,w)=params.latent_shape()?;
                 let primary=decode_batch(&tokens,&req.cancel,|token| {
-                    let image=decode_tokens(ae,token,h,w)?;
+                    let image=crate::pipeline::decode_tokens_with_tiling(ae,token,h,w,mem_opts.decode_tiling.as_ref(),Some(&req.cancel))?;
                     match prepared {Some(p)=>Ok(references::crop_output(image,&p.output)?),None=>Ok(image)}
                 });
                 let fence=self.synchronize_image();
@@ -861,10 +987,26 @@ impl Flux3Klein {
             mlx_rs::Stream::task_local_or_default(),
             synchronize_image_stream,
         )?;
+        let mem_opts = crate::memory_strategy::resolve_request_memory_options(
+            self.descriptor.id,
+            req,
+            !self.spec.adapters.is_empty(),
+        )?;
+        struct StreamWindowGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for StreamWindowGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(0, std::sync::atomic::Ordering::Release);
+            }
+        }
+        self.armed_stream_window.store(
+            mem_opts.stream_window_size.unwrap_or(0),
+            std::sync::atomic::Ordering::Release,
+        );
+        let _stream_guard = StreamWindowGuard(&self.armed_stream_window);
         // Preparation belongs to the exclusive request lifecycle. In particular a staged
         // request must evict a reused resident pair before the optional VLM runs.
         let images = if staged {
-            self.staged_images(&driver, req, prepared.as_ref(), on_progress)?
+            self.staged_images(&driver, req, prepared.as_ref(), &mem_opts, on_progress)?
         } else {
             driver.run_two_phase_with_prepare(
                 &req.cancel,
@@ -910,32 +1052,42 @@ impl Flux3Klein {
                 // Every image's Euler loop first, then ONE `Decoding` and the decodes: the
                 // progress contract reports the decode phase once per request.
                 let mut tokens = Vec::with_capacity(req.count as usize);
-                for c in 0..req.count {
-                    let done = c * params.steps;
-                    let seed = params.seed.wrapping_add(u64::from(c));
-                    tokens.push(denoise_one_with_references(
-                        &heavy.dit,
-                        &text,
-                        negative.as_ref(),
-                        reference_tokens.as_ref(),
-                        &params,
-                        seed,
-                        &req.cancel,
-                        |step| {
-                            on_progress(Progress::Step {
-                                current: done + step as u32,
-                                total,
-                            })
-                        },
-                    )?);
-                }
+                crate::nn::with_attention_budget(mem_opts.attn_budget, || -> Result<()> {
+                    for c in 0..req.count {
+                        let done = c * params.steps;
+                        let seed = params.seed.wrapping_add(u64::from(c));
+                        tokens.push(denoise_one_with_references(
+                            &heavy.dit,
+                            &text,
+                            negative.as_ref(),
+                            reference_tokens.as_ref(),
+                            &params,
+                            seed,
+                            &req.cancel,
+                            |step| {
+                                on_progress(Progress::Step {
+                                    current: done + step as u32,
+                                    total,
+                                })
+                            },
+                        )?);
+                    }
+                    Ok(())
+                })?;
                 on_progress(Progress::Decoding);
                 if req.cancel.is_cancelled() {
                     return Err(Error::Canceled);
                 }
                 let (h, w) = params.latent_shape()?;
                 let images = decode_batch(&tokens, &req.cancel, |t| {
-                    let image = decode_tokens(&heavy.ae, t, h, w)?;
+                    let image = crate::pipeline::decode_tokens_with_tiling(
+                        &heavy.ae,
+                        t,
+                        h,
+                        w,
+                        mem_opts.decode_tiling.as_ref(),
+                        Some(&req.cancel),
+                    )?;
                     match prepared.as_ref() {
                         Some(p) => Ok(references::crop_output(image, &p.output)?),
                         None => Ok(image),
@@ -967,6 +1119,7 @@ impl Flux3Klein {
                 nag: None,
                 low_res_start: None,
                 chained_denoise: None,
+                step_cache: None,
                 adapter_apply_reports: Vec::new(),
                 family_report: None,
             },
@@ -980,36 +1133,20 @@ impl Flux3Klein {
             req,
         )?;
         validate_generation_request(self.descriptor.id, req, &self.config)?;
-        refuse_unhonored_memory(req)?;
+        crate::memory_strategy::resolve_request_memory_options(
+            self.descriptor.id,
+            req,
+            !self.spec.adapters.is_empty(),
+        )?;
         Ok(())
     }
 }
 
-/// Refuse the memory-ladder controls this route has no mechanism for, so none is accepted and
-/// ignored: the autoencoder decode is not tiled (sc-26241), there is no bounded-attention path
-/// through the DiT and no block-streaming loader. Staged residency is the one control honoured
-/// ([`stage_residency_for`]), and it is the only one the route's request scope ever writes.
+#[cfg(test)]
 fn refuse_unhonored_memory(req: &GenerationRequest) -> Result<()> {
-    let Some(memory) = req.memory else {
-        return Ok(());
-    };
-    let refusals = [
-        ("tile_vae_decode", memory.tile_vae_decode),
-        ("chunk_attention", memory.chunk_attention),
-        (
-            "stream_transformer_blocks",
-            memory.stream_transformer_blocks,
-        ),
-    ];
-    for (control, set) in refusals {
-        if set {
-            return Err(Error::Unsupported(format!(
-                "{MODEL_ID}: GenerationMemory::{control} is not a memory strategy of the MLX \
-                 distilled FLUX 3 route (it stages residency only)"
-            )));
-        }
-    }
-    Ok(())
+    crate::memory_strategy::resolve_request_memory_options(MODEL_ID, req, false)
+        .map(|_| ())
+        .map_err(Into::into)
 }
 
 impl Generator for Flux3Klein {
@@ -1367,12 +1504,6 @@ mod tests {
             Err(Error::Unsupported(m)) => assert!(m.contains("quantize"), "{m}"),
             other => panic!("expected a typed refusal, got {:?}", other.err()),
         }
-        let spec = LoadSpec::new(WeightsSource::Dir("/flux3-not-on-disk".into()))
-            .with_load_shape(mlx_gen::gen_core::LoadShape::DeferredMaterialization);
-        match load(&spec) {
-            Err(Error::Unsupported(m)) => assert!(m.contains("load_shape"), "{m}"),
-            other => panic!("expected a typed refusal, got {:?}", other.err()),
-        }
     }
 
     /// *Mutation that reds this:* dropping either arm of the `||` in `stage_residency_for`.
@@ -1414,14 +1545,15 @@ mod tests {
             (
                 "tile_vae_decode",
                 GenerationMemory {
-                    tile_vae_decode: true,
+                    tile_vae_decode: false,
+                    decode_tile_edge: Some(512),
                     ..Default::default()
                 },
             ),
             (
                 "chunk_attention",
                 GenerationMemory {
-                    chunk_attention: true,
+                    chunk_attention: false,
                     attention_chunk_size: Some(1 << 26),
                     ..Default::default()
                 },
@@ -1429,7 +1561,8 @@ mod tests {
             (
                 "stream_transformer_blocks",
                 GenerationMemory {
-                    stream_transformer_blocks: true,
+                    stream_transformer_blocks: false,
+                    transformer_window_size: Some(1),
                     ..Default::default()
                 },
             ),
@@ -1440,6 +1573,28 @@ mod tests {
                 }
                 other => panic!("{control}: expected a typed refusal, got {other:?}"),
             }
+        }
+        for memory in [
+            GenerationMemory {
+                tile_vae_decode: true,
+                decode_tile_edge: Some(512),
+                decode_overlap: Some(128),
+                ..Default::default()
+            },
+            GenerationMemory {
+                chunk_attention: true,
+                attention_chunk_size: Some(1 << 26),
+                ..Default::default()
+            },
+            GenerationMemory {
+                stage_residency: true,
+                stream_transformer_blocks: true,
+                transformer_window_size: Some(1),
+                ..Default::default()
+            },
+        ] {
+            refuse_unhonored_memory(&with(memory))
+                .expect("honoured OPT-12 memory control must be accepted");
         }
     }
 

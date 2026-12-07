@@ -38,9 +38,20 @@
 //!
 //! [`StubStage2`] stays as the end-to-end seam test's weights-free double.
 
-use candle_audio::candle_core::{DType, Tensor};
+use candle_audio::candle_core::{DType, Device, Tensor};
+use candle_audio::cuda_graph::{
+    plan_cuda_graph_decode, resolve_cuda_graph_budget, CudaGraphGeometry, CudaGraphPlan,
+    CudaGraphPlanRequest, CudaGraphPolicy,
+};
 use candle_audio::gen_core::{self, CancelFlag};
-use candle_llm::primitives::{KvCache, StaticKvCache};
+use candle_llm::core_llm::operational_memory_override;
+use candle_llm::decode::{
+    cuda_graphs_default_for, cuda_graphs_scope, GraphRunner, GraphState, StepModel, StepOutput,
+    StepRequest, StepTokens,
+};
+use candle_llm::primitives::{
+    CacheMemory, DecodeCache, KvCache, KvCacheKind, SendStaticStepKvCache, StaticKvCache,
+};
 use candle_llm::{CausalLm, LlamaProvider};
 
 use crate::config::{Assets, Tier};
@@ -69,8 +80,18 @@ pub const SLICE_LEN: usize = (STAGE2_SLICE_MAX - STAGE2_SLICE_MIN + 1) as usize;
 /// see [`crate::snapshot::resolve_tier_dir`]) and load it through [`LlamaProvider::load`] (the
 /// shared device selection, memory admission and persisted-`quantization` handling).
 pub fn load(assets: &Assets, tier: Option<Tier>) -> gen_core::Result<Box<dyn Stage2Model>> {
+    load_with_policy(assets, tier, CudaGraphPolicy::Auto)
+}
+
+/// Production loader with an explicit E11 droppable-rung [`CudaGraphPolicy`] (`OPT-19`,
+/// `SW-7446`).
+pub fn load_with_policy(
+    assets: &Assets,
+    tier: Option<Tier>,
+    cuda_graphs: CudaGraphPolicy,
+) -> gen_core::Result<Box<dyn Stage2Model>> {
     let (dir, _tier) = crate::snapshot::resolve_tier_dir(&assets.stage2, tier, "stage-2")?;
-    let lm = CandleStage2Lm::load(&dir, tier)?;
+    let lm = CandleStage2Lm::load_with_policy(&dir, tier, cuda_graphs)?;
     Ok(Box::new(TeacherForcedStage2::new(lm, DEFAULT_BATCH_SIZE)))
 }
 
@@ -115,11 +136,216 @@ fn backend(e: impl std::error::Error + Send + Sync + 'static) -> gen_core::Error
     gen_core::Error::backend(e)
 }
 
+fn effective_cuda_graph_budget(
+    device: &Device,
+    explicit: Option<u64>,
+    pending_kv_bytes: u64,
+) -> Option<u64> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    let override_bytes = operational_memory_override().ok().flatten();
+    #[cfg(feature = "cuda")]
+    let live_free: Option<u64> = if device.is_cuda() {
+        device.as_cuda_device().ok().and_then(|d| {
+            let stream = d.cuda_stream();
+            let context = stream.context();
+            context.bind_to_thread().ok()?;
+            let (free, _total) = context.mem_get_info().ok()?;
+            Some(free as u64)
+        })
+    } else {
+        None
+    };
+    #[cfg(not(feature = "cuda"))]
+    let live_free: Option<u64> = {
+        let _ = device;
+        None
+    };
+    resolve_cuda_graph_budget(explicit, override_bytes, live_free, pending_kv_bytes)
+}
+
+/// [`DecodeCache`] adapter for batched Stage 2 teacher-forced decode (`batch >= 1`, `len = 1` or
+/// `2`) over `candle-llm`'s [`SendStaticStepKvCache`] with device-staged positions (`OPT-19`,
+/// `SW-7446`).
+///
+/// `GraphRunner` sees flattened `[1, batch * len]` token ids so both `len = 1` (residuals 2..7)
+/// and `len = 2` (`[r_7, cb0]` at frame boundaries) share `GraphRunner`'s `[1, tokens]` staging
+/// contract while `Stage2GraphModel` reshapes back to `[batch, len]` inside the graph.
+pub(crate) struct Stage2GraphCache {
+    cache: SendStaticStepKvCache,
+    batch: usize,
+    capacity: usize,
+}
+
+impl Stage2GraphCache {
+    pub(crate) fn new(cache: SendStaticStepKvCache, batch: usize, capacity: usize) -> Self {
+        Self {
+            cache,
+            batch: batch.max(1),
+            capacity,
+        }
+    }
+
+    pub(crate) fn batch(&self) -> usize {
+        self.batch
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub(crate) fn reset(&mut self) {
+        DecodeCache::reset(&mut self.cache);
+    }
+}
+
+impl DecodeCache for Stage2GraphCache {
+    fn len(&self) -> i32 {
+        DecodeCache::len(&self.cache)
+    }
+
+    fn can_take_back(&self, tokens: usize) -> bool {
+        tokens > 0
+            && tokens.is_multiple_of(self.batch)
+            && self.cache.can_take_back(tokens / self.batch)
+    }
+
+    fn rollback_to(&mut self, len: i32) -> candle_llm::Result<()> {
+        self.cache.rollback_to(len)
+    }
+
+    fn reset(&mut self) {
+        DecodeCache::reset(&mut self.cache);
+    }
+
+    fn stage_positions(&mut self) -> candle_llm::Result<()> {
+        self.cache.stage_positions()
+    }
+
+    fn replay_advance(&mut self, tokens: usize) -> candle_llm::Result<()> {
+        if tokens == 0 || !tokens.is_multiple_of(self.batch) {
+            return Err(candle_llm::Error::Msg(format!(
+                "stage-2 graph replay_advance expected a multiple of batch={}, got {tokens}",
+                self.batch
+            )));
+        }
+        self.cache.replay_advance(tokens / self.batch)
+    }
+
+    fn graph_support(&self) -> std::result::Result<(), &'static str> {
+        self.cache.graph_support()
+    }
+
+    fn graph_identity(&self) -> usize {
+        let mut id = self as *const Self as usize;
+        id = id.rotate_left(7) ^ self.cache.graph_identity();
+        id = id.rotate_left(7) ^ self.batch;
+        id = id.rotate_left(7) ^ self.capacity;
+        id
+    }
+
+    fn memory(&self) -> CacheMemory {
+        self.cache.memory()
+    }
+
+    fn kv_kind(&self) -> KvCacheKind {
+        KvCacheKind::Static
+    }
+}
+
+/// [`StepModel`] adapter driving batched Stage 2 decode through `candle-llm`'s [`GraphRunner`]
+/// (`OPT-19`, `SW-7446`).
+pub(crate) struct Stage2GraphModel<'a> {
+    model: &'a CausalLm,
+    batch: usize,
+}
+
+impl<'a> Stage2GraphModel<'a> {
+    pub(crate) fn new(model: &'a CausalLm, batch: usize) -> Self {
+        Self {
+            model,
+            batch: batch.max(1),
+        }
+    }
+}
+
+impl StepModel for Stage2GraphModel<'_> {
+    type Cache = Stage2GraphCache;
+
+    fn new_cache(&self) -> Self::Cache {
+        let cache = SendStaticStepKvCache::try_new(
+            self.model
+                .new_static_cache_batched(self.batch, 1)
+                .expect("minimum stage-2 static cache"),
+        )
+        .expect("static cache is non-paged");
+        Stage2GraphCache::new(cache, self.batch, 1)
+    }
+
+    fn graph_support(&self) -> std::result::Result<(), &'static str> {
+        if self.batch == 0 || self.batch > GraphRunner::<CausalLm>::MAX_CAPTURED_TOKENS {
+            return Err("stage2_batch_exceeds_graph_limit");
+        }
+        self.model.graph_support()
+    }
+
+    fn device(&self) -> &Device {
+        self.model.device()
+    }
+
+    fn vocab_size(&self) -> usize {
+        SLICE_LEN
+    }
+
+    fn forward_step(
+        &self,
+        cache: &mut Self::Cache,
+        request: StepRequest<'_>,
+    ) -> candle_llm::Result<StepOutput> {
+        let flat = request.tokens.ids(self.model.device())?;
+        let (_one, total) = flat.dims2()?;
+        if total == 0 || !total.is_multiple_of(self.batch) {
+            return Err(candle_llm::Error::Msg(format!(
+                "stage-2 graph forward_step expected a multiple of batch={}, got {total}",
+                self.batch
+            )));
+        }
+        let seq_len = total / self.batch;
+        let ids = flat.reshape((self.batch, seq_len))?;
+        let inner_req = StepRequest {
+            tokens: StepTokens::Device(&ids),
+            scope: request.scope,
+            want_hidden: false,
+            prefill: request.prefill,
+            snapshot_at: None,
+            snapshot_points: Vec::new(),
+        };
+        let out = cache
+            .cache
+            .with_step_mut(|inner| self.model.forward_step(inner, inner_req))?;
+        let logits = out
+            .logits
+            .narrow(1, STAGE2_SLICE_MIN as usize, SLICE_LEN)?
+            .contiguous()?;
+        Ok(StepOutput {
+            logits,
+            hidden: None,
+        })
+    }
+}
+
 /// The candle-llm stage-2 LM: a Llama [`CausalLm`] (bf16 dense, or a prepared q8/q4 tier) decoded
-/// through a preallocated per-group [`StaticKvCache`].
+/// through a preallocated per-group [`StaticKvCache`] — or, when on CUDA under [`CudaGraphPolicy::Auto`]
+/// with sufficient budget headroom, `candle-llm`'s shared [`GraphRunner`] (`OPT-19`, `SW-7446`).
 pub struct CandleStage2Lm {
     model: CausalLm,
     cache: Option<StaticKvCache>,
+    cuda_graphs: CudaGraphPolicy,
+    cuda_graph_budget_bytes: Option<u64>,
+    last_graph_plan: Option<CudaGraphPlan>,
+    graph_cache: Option<Stage2GraphCache>,
+    graph_state: Option<GraphState>,
     offset: i32,
 }
 
@@ -127,6 +353,7 @@ impl std::fmt::Debug for CandleStage2Lm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CandleStage2Lm")
             .field("device", &self.model().device().location())
+            .field("cuda_graphs", &self.cuda_graphs)
             .field("offset", &self.offset)
             .finish_non_exhaustive()
     }
@@ -147,10 +374,45 @@ impl CandleStage2Lm {
         tier: Option<Tier>,
         cancel: Option<gen_core::CancelFlag>,
     ) -> gen_core::Result<Self> {
+        Self::load_with_cancel_and_policy(dir, tier, cancel, CudaGraphPolicy::Auto)
+    }
+
+    /// [`Self::load`] with an explicit E11 droppable-rung [`CudaGraphPolicy`] (`OPT-19`).
+    pub fn load_with_policy(
+        dir: &std::path::Path,
+        tier: Option<Tier>,
+        cuda_graphs: CudaGraphPolicy,
+    ) -> gen_core::Result<Self> {
+        Self::load_with_cancel_and_policy(
+            dir,
+            tier,
+            candle_llm::core_llm::active_load_cancel(),
+            cuda_graphs,
+        )
+    }
+
+    /// Cooperative-cancel counterpart to [`Self::load_with_policy`], passing `cuda_graphs` into
+    /// `candle-llm`'s `LoadSpec` so disabled loads stay on the legacy stream with zero param-cache
+    /// reservation.
+    pub fn load_with_cancel_and_policy(
+        dir: &std::path::Path,
+        tier: Option<Tier>,
+        cancel: Option<gen_core::CancelFlag>,
+        cuda_graphs: CudaGraphPolicy,
+    ) -> gen_core::Result<Self> {
         if let Some(flag) = &cancel {
             flag.check()?;
         }
-        let spec = crate::snapshot::lm_load_spec_with_cancel(dir, tier, cancel);
+        let spec = crate::snapshot::lm_load_spec_with_options(
+            dir,
+            tier,
+            cancel,
+            if cuda_graphs.is_disabled() {
+                Some(false)
+            } else {
+                None
+            },
+        );
         let provider = LlamaProvider::load(&spec).map_err(crate::snapshot::lm_load_error)?;
         let model = provider.into_causal_lm().ok_or_else(|| {
             gen_core::Error::Unsupported(format!(
@@ -158,16 +420,170 @@ impl CandleStage2Lm {
                 dir.display()
             ))
         })?;
-        Ok(Self::from_model(model))
+        Ok(Self::from_model(model).with_cuda_graphs(cuda_graphs))
     }
 
     /// Wrap an already-built model (explicit device / dtype — the parity and divergence tests).
     pub fn from_model(model: CausalLm) -> Self {
+        let cuda_graphs = if model.host_stream_window().is_some() {
+            CudaGraphPolicy::Disabled
+        } else {
+            CudaGraphPolicy::Auto
+        };
         Self {
             model,
             cache: None,
+            cuda_graphs,
+            cuda_graph_budget_bytes: None,
+            last_graph_plan: None,
+            graph_cache: None,
+            graph_state: None,
             offset: 0,
         }
+    }
+
+    /// Configure the E11 droppable-rung [`CudaGraphPolicy`] (`OPT-19`, `SW-7446`).
+    pub fn with_cuda_graphs(mut self, policy: CudaGraphPolicy) -> Self {
+        self.set_cuda_graphs(policy);
+        self
+    }
+
+    /// Update the E11 droppable-rung [`CudaGraphPolicy`]. Disabling drops any held graph state
+    /// immediately (zero workspace bytes).
+    pub fn set_cuda_graphs(&mut self, policy: CudaGraphPolicy) {
+        self.cuda_graphs = policy;
+        if policy.is_disabled() {
+            self.graph_state = None;
+            self.graph_cache = None;
+        }
+    }
+
+    /// Configured E11 droppable-rung [`CudaGraphPolicy`].
+    pub fn cuda_graphs(&self) -> CudaGraphPolicy {
+        self.cuda_graphs
+    }
+
+    /// Override the VRAM budget headroom considered by the E11 droppable-rung CUDA-graph planner
+    /// (tests and admission harnesses).
+    pub fn with_cuda_graph_budget(mut self, budget_bytes: Option<u64>) -> Self {
+        self.cuda_graph_budget_bytes = budget_bytes;
+        self
+    }
+
+    /// Graph workspace geometry for one Stage 2 chunk group of `(batch, capacity)`.
+    pub fn cuda_graph_geometry(&self, batch: usize, capacity: usize) -> CudaGraphGeometry {
+        let cfg = self.model.config();
+        let batch = batch.max(1);
+        let max_captured = GraphRunner::<CausalLm>::MAX_CAPTURED_TOKENS;
+        let (max_step_tokens, captured_shapes): (u64, u64) =
+            if batch.saturating_mul(2) <= max_captured {
+                (2, 2)
+            } else {
+                (1, 1)
+            };
+        CudaGraphGeometry {
+            num_layers: cfg.num_layers,
+            hidden_size: u64::try_from(cfg.hidden_size).unwrap_or(0),
+            intermediate_size: u64::try_from(cfg.intermediate_size).unwrap_or(0),
+            query_heads: u64::try_from(cfg.num_heads).unwrap_or(0),
+            head_dim: u64::try_from(cfg.head_dim).unwrap_or(0),
+            vocab_size: u64::try_from(cfg.vocab_size).unwrap_or(0),
+            staged_vocab_size: SLICE_LEN as u64,
+            element_bytes: self.model.compute_dtype().size_in_bytes() as u64,
+            capacity: capacity as u64,
+            batch_rows_per_shape: (batch as u64).saturating_mul(max_step_tokens),
+            captured_shapes,
+        }
+    }
+
+    /// Model-intrinsic CUDA-graph blocker, if any (independent of device/budget).
+    pub fn cuda_graph_blocker(&self, batch: usize) -> Option<&'static str> {
+        if batch == 0 || batch > GraphRunner::<CausalLm>::MAX_CAPTURED_TOKENS {
+            return Some("stage2_batch_exceeds_graph_limit");
+        }
+        let cfg = self.model.config();
+        if self.model.is_embedding_quantized() {
+            return Some("quantized_embeddings");
+        }
+        if cfg.moe.is_some() {
+            return Some("moe_routing");
+        }
+        None
+    }
+
+    /// Pending static KV allocation (in bytes) if CUDA graphs engage for `(batch, capacity)` and
+    /// no matching graph KV cache is already resident and reusable.
+    pub(crate) fn pending_graph_kv_bytes(&self, batch: usize, capacity: usize) -> u64 {
+        let reuse = self
+            .graph_cache
+            .as_ref()
+            .is_some_and(|c| c.batch() == batch && c.capacity() == capacity);
+        if reuse {
+            0
+        } else {
+            (self.model.static_kv_bytes(capacity) as u64).saturating_mul(batch as u64)
+        }
+    }
+
+    /// Plan E11 CUDA-graph eligibility for a chunk group `(batch, capacity)` on this model's
+    /// live device and effective budget.
+    pub fn cuda_graph_plan_for(&self, batch: usize, capacity: usize) -> CudaGraphPlan {
+        let device = self.model.device();
+        let on_cuda = cfg!(feature = "cuda") && device.is_cuda();
+        let process_switch_enabled = cuda_graphs_default_for(on_cuda);
+        let pending_kv_bytes = self.pending_graph_kv_bytes(batch, capacity);
+        let budget =
+            effective_cuda_graph_budget(device, self.cuda_graph_budget_bytes, pending_kv_bytes);
+        self.cuda_graph_plan_for_target(batch, capacity, on_cuda, process_switch_enabled, budget)
+    }
+
+    /// Portable E11 CUDA-graph planner against an explicit target environment (enables deterministic
+    /// macOS/CPU validation of CUDA-resident engagement vs tight-budget / host-streamed skips).
+    pub fn cuda_graph_plan_for_target(
+        &self,
+        batch: usize,
+        capacity: usize,
+        on_cuda: bool,
+        process_switch_enabled: bool,
+        available_budget_bytes: Option<u64>,
+    ) -> CudaGraphPlan {
+        let geometry = self.cuda_graph_geometry(batch, capacity);
+        let model_blocker = self.cuda_graph_blocker(batch).or_else(|| {
+            if on_cuda && self.model.device().is_cuda() {
+                self.model.graph_support().err()
+            } else {
+                None
+            }
+        });
+        plan_cuda_graph_decode(&CudaGraphPlanRequest {
+            policy: self.cuda_graphs,
+            on_cuda,
+            optimized_composition: self.model.host_stream_window().is_some(),
+            process_switch_enabled,
+            model_blocker,
+            available_budget_bytes,
+            geometry,
+        })
+    }
+
+    /// Most recent E11 CUDA-graph plan settled by [`Stage2Lm::begin`].
+    pub fn last_cuda_graph_plan(&self) -> Option<&CudaGraphPlan> {
+        self.last_graph_plan.as_ref()
+    }
+
+    /// Live CUDA-graph workspace bytes held by this LM (`0` whenever graphs are skipped or
+    /// dropped).
+    pub fn cuda_graph_workspace_bytes(&self) -> usize {
+        self.graph_state
+            .as_ref()
+            .map_or(0, |s| s.workspace().total_bytes())
+    }
+
+    /// Number of currently captured CUDA graphs (`0` whenever graphs are skipped).
+    pub fn captured_cuda_graphs(&self) -> usize {
+        self.graph_state
+            .as_ref()
+            .map_or(0, GraphState::captured_graphs)
     }
 
     /// The decoder.
@@ -187,14 +603,53 @@ impl Stage2Lm for CandleStage2Lm {
             "stage2-kv",
             candle_audio::execution::json!({"capacity":capacity}),
         );
-        self.cache = None; // release the previous group's buffers before allocating
-        let model = &self.model;
-        let max = usize::try_from(model.config().max_position_embeddings).unwrap_or(0);
+        let max = usize::try_from(self.model.config().max_position_embeddings).unwrap_or(0);
         if max > 0 && capacity > max {
             return Err(gen_core::Error::Msg(format!(
                 "candle-audio-yue: a stage-2 chunk needs {capacity} positions, the model has {max}"
             )));
         }
+
+        let reuse = self
+            .graph_cache
+            .as_ref()
+            .is_some_and(|c| c.batch() == batch && c.capacity() == capacity);
+        if !reuse {
+            // Release any previous group's mismatched graph/KV buffers before measuring live CUDA
+            // free VRAM so planning accounts only for the upcoming KV allocation.
+            self.graph_state = None;
+            self.graph_cache = None;
+            self.cache = None;
+        }
+
+        let plan = self.cuda_graph_plan_for(batch, capacity);
+        candle_audio::execution::policy("stage2-cuda-graph", plan.to_json());
+        self.last_graph_plan = Some(plan);
+
+        if plan.engaged() {
+            self.cache = None;
+            if reuse {
+                if let Some(cache) = self.graph_cache.as_mut() {
+                    cache.reset();
+                }
+            } else {
+                let cache = self
+                    .model
+                    .new_static_cache_batched(batch, capacity)
+                    .and_then(SendStaticStepKvCache::try_new)
+                    .map_err(backend)?;
+                self.graph_cache = Some(Stage2GraphCache::new(cache, batch, capacity));
+                self.graph_state = Some(GraphState::new());
+            }
+            self.offset = 0;
+            return Ok(());
+        }
+
+        // Skipped (off-CUDA, host-streamed, tight budget, or explicit opt-out): zero graph bytes.
+        self.graph_state = None;
+        self.graph_cache = None;
+        self.cache = None; // release the previous group's buffers before allocating
+        let model = &self.model;
         let layout = model.kv_layout();
         let shape = layout
             .layers
@@ -226,6 +681,38 @@ impl Stage2Lm for CandleStage2Lm {
                 "stage-2 step needs a non-empty, uniform token batch".into(),
             ));
         }
+
+        if let Some(graph_cache) = self.graph_cache.as_mut() {
+            if graph_cache.batch() != batch {
+                return Err(gen_core::Error::Msg(format!(
+                    "stage-2 step batch {batch} does not match begun batch {}",
+                    graph_cache.batch()
+                )));
+            }
+            let flat: Vec<i32> = tokens.iter().flatten().map(|&t| t as i32).collect();
+            let graph_model = Stage2GraphModel::new(&self.model, batch);
+            let out = if self.offset == 0
+                || flat.len() > GraphRunner::<Stage2GraphModel<'_>>::MAX_CAPTURED_TOKENS
+            {
+                graph_model
+                    .forward_step(graph_cache, StepRequest::last(&flat).as_prefill())
+                    .map_err(backend)?
+            } else {
+                let state = self.graph_state.take().unwrap_or_default();
+                let _scope = cuda_graphs_scope(Some(true));
+                let runner = GraphRunner::from_state(&graph_model, state);
+                let step_res = runner.forward_step(graph_cache, StepRequest::last(&flat));
+                self.graph_state = Some(runner.into_state());
+                step_res.map_err(backend)?
+            };
+            self.offset += len as i32;
+            return out
+                .logits
+                .to_dtype(DType::F32)
+                .and_then(|l| l.to_vec2::<f32>())
+                .map_err(backend);
+        }
+
         let flat: Vec<u32> = tokens.iter().flatten().copied().collect();
         let model = &self.model;
         let cache = self

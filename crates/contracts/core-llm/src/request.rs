@@ -1234,6 +1234,41 @@ mod tests {
         );
         assert!(with_builder.verify_source_pins().is_ok());
     }
+
+    #[test]
+    fn load_spec_offload_policy_defaults_resident_and_supports_sequential() {
+        let default_spec = LoadSpec::dense("/tmp/model");
+        assert_eq!(default_spec.offload_policy, crate::OffloadPolicy::Resident);
+        assert!(!default_spec.offload_policy.is_sequential());
+        assert_eq!(default_spec.layer_residency, crate::OffloadPolicy::Resident);
+        assert!(!default_spec.layer_residency.is_sequential());
+
+        let seq_spec = default_spec
+            .clone()
+            .with_offload_policy(crate::OffloadPolicy::Sequential);
+        assert_eq!(seq_spec.offload_policy, crate::OffloadPolicy::Sequential);
+        assert!(seq_spec.offload_policy.is_sequential());
+        assert_eq!(
+            seq_spec.layer_residency,
+            crate::OffloadPolicy::Resident,
+            "vision-tower offload_policy must remain independent of layer_residency"
+        );
+
+        let layer_seq_spec = default_spec.with_layer_residency(crate::LayerResidency::Sequential);
+        assert_eq!(
+            layer_seq_spec.offload_policy,
+            crate::OffloadPolicy::Resident
+        );
+        assert_eq!(
+            layer_seq_spec.layer_residency,
+            crate::OffloadPolicy::Sequential
+        );
+        assert!(layer_seq_spec.layer_residency.is_sequential());
+
+        let both = layer_seq_spec.with_offload_policy(crate::OffloadPolicy::Sequential);
+        assert!(both.offload_policy.is_sequential());
+        assert!(both.layer_residency.is_sequential());
+    }
 }
 
 /// How a provider should load a model. Backend-neutral: the provider interprets `source` (a
@@ -1335,6 +1370,26 @@ pub struct LoadSpec {
     /// (XL-2 axis 5). When present in prepared mode, loads enforce finalization, coverage of
     /// configured single-file sources, and pre/post-read stat integrity before serving weights.
     pub prepared_pins: Option<crate::seal::PreparedSourcePins>,
+    /// Component-residency strategy for this load (`SW-7429`, `OPT-2`).
+    ///
+    /// [`OffloadPolicy::Resident`](crate::OffloadPolicy::Resident) (the default) keeps default
+    /// residency semantics while still permitting tight-memory release and `SmallPieces` fallback.
+    /// [`OffloadPolicy::Sequential`](crate::OffloadPolicy::Sequential) selects optimized staged
+    /// residency: VLM vision towers stay unloaded until an image/video request needs them, drop
+    /// immediately after visual encoding before autoregressive decode, and run `SmallPieces`
+    /// chunked prefill and bounded vision attention.
+    pub offload_policy: crate::source::OffloadPolicy,
+    /// Decoder-layer residency strategy for this load (`SW-7428`, `OPT-1`).
+    ///
+    /// [`OffloadPolicy::Resident`](crate::OffloadPolicy::Resident) (the default) keeps every
+    /// decoder layer resident on device for the lifetime of the loaded model.
+    /// [`OffloadPolicy::Sequential`](crate::OffloadPolicy::Sequential) streams decoder layers in
+    /// bounded windows (`SequentialStack` / layer-window materialization), reducing decoder weight
+    /// peak residency from all N layers to a bounded layer window plus resident trunk (embeddings,
+    /// final norm, LM head) while preserving numerically equivalent output. Independent of
+    /// [`offload_policy`](Self::offload_policy), so callers can enable vision-tower staging alone
+    /// or combine it with decoder layer streaming.
+    pub layer_residency: crate::source::LayerResidency,
 }
 
 /// Load-time quantization request.
@@ -1407,6 +1462,18 @@ impl LoadSpec {
     /// Attach a caller-prepared [`crate::PreparedSourcePins`] set for this load.
     pub fn with_prepared_pins(mut self, pins: crate::seal::PreparedSourcePins) -> Self {
         self.prepared_pins = Some(pins);
+        self
+    }
+
+    /// Select the component-residency [`crate::OffloadPolicy`] for this load.
+    pub fn with_offload_policy(mut self, policy: crate::source::OffloadPolicy) -> Self {
+        self.offload_policy = policy;
+        self
+    }
+
+    /// Select the decoder-layer residency [`crate::LayerResidency`] for this load (`SW-7428`).
+    pub fn with_layer_residency(mut self, policy: crate::source::LayerResidency) -> Self {
+        self.layer_residency = policy;
         self
     }
 

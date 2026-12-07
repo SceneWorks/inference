@@ -252,6 +252,32 @@ impl Flux3AutoEncoder {
         self.codec.decode_tokens_nhwc(tokens, h, w, &NoopKl2dHooks)
     }
 
+    /// Bounded tiled counterpart of [`Self::decode`]: when `tiling` is `Some`, decodes through
+    /// shared [`AutoencoderKl2d::decode_packed_nhwc_tiled`]; otherwise decodes whole.
+    pub fn decode_with_tiling(
+        &self,
+        tokens: &Array,
+        h: i32,
+        w: i32,
+        tiling: Option<&TilingConfig>,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        let Some(tiling) = tiling else {
+            return self.decode(tokens, h, w);
+        };
+        let packed_ch = self.latent_channels();
+        let sh = tokens.shape();
+        if h <= 0 || w <= 0 || sh != [h * w, packed_ch] {
+            return Err(layout_error(format!(
+                "decode expects tokens [{}, {packed_ch}] for a {h}x{w} grid, got {sh:?}",
+                h.max(0) * w.max(0)
+            )));
+        }
+        let grid = tokens.reshape(&[1, h, w, packed_ch])?;
+        self.codec
+            .decode_packed_nhwc_tiled(&grid, tiling, cancel, &NoopKl2dHooks)
+    }
+
     /// Every parameter array, for the load-time evaluation sweep.
     pub fn arrays(&self) -> Vec<&Array> {
         self.codec.arrays()

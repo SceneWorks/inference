@@ -123,13 +123,28 @@ impl From<&core_llm::WeightsSource> for StreamedWeightsSource {
 
 /// Extract the 0-based decoder layer index from a checkpoint tensor key such as
 /// `model.layers.12.self_attn.q_proj.weight`, `model.language_model.layers.3.mlp.down_proj.weight`,
-/// or `transformer.encoder.layers.0.self_attention.dense.weight`. Returns `None` for non-layer keys
-/// (`embed_tokens`, `norm`, `lm_head`, vision towers, etc.).
+/// `transformer.encoder.layers.0.self_attention.dense.weight`, or StarVector-1B's
+/// `model.svg_transformer.transformer.h.0.ln_1.weight`. Returns `None` for non-decoder-layer keys
+/// (`embed_tokens`, `norm`, `lm_head`, `mtp.*`, vision/audio towers, etc.).
 pub(crate) fn layer_index_of(key: &str) -> Option<usize> {
+    if key.starts_with("mtp.")
+        || key.starts_with("vision_tower.")
+        || key.starts_with("vision_model.")
+        || key.starts_with("visual.")
+        || key.starts_with("model.visual.")
+        || key.starts_with("model.image_encoder.")
+        || key.starts_with("model.vision_embedder.")
+        || key.starts_with("model.audio_embedder.")
+        || key.contains(".ple.")
+    {
+        return None;
+    }
     let rest = key
         .split_once(".layers.")
         .map(|(_, r)| r)
-        .or_else(|| key.strip_prefix("layers."))?;
+        .or_else(|| key.strip_prefix("layers."))
+        .or_else(|| key.split_once(".transformer.h.").map(|(_, r)| r))
+        .or_else(|| key.strip_prefix("transformer.h."))?;
     let idx = rest.split('.').next()?;
     idx.parse::<usize>().ok()
 }
@@ -176,7 +191,270 @@ fn validate_direct_shard_filename<'a>(index_path: &Path, raw: &'a str) -> Result
     Ok(name)
 }
 
+#[derive(Clone, Debug)]
+struct IndexedShardPlan {
+    layer_shards: BTreeMap<usize, Vec<PathBuf>>,
+    missing_layer_error: BTreeMap<usize, String>,
+}
+
+/// Pre-resolved, validated shard inventory and per-layer shard map for a [`StreamedWeightsSource`].
+///
+/// Resolved once when opening a sequential stack so per-layer streaming never repeats `read_dir`
+/// or `model.safetensors.index.json` JSON parsing on every layer of every token.
+#[derive(Clone, Debug)]
+pub(crate) struct ShardPlan {
+    all_shards: Vec<PathBuf>,
+    indexed: Option<IndexedShardPlan>,
+}
+
+impl ShardPlan {
+    /// Whether this plan was resolved from a `model.safetensors.index.json` shard index.
+    pub(crate) fn is_indexed(&self) -> bool {
+        self.indexed.is_some()
+    }
+
+    /// Resolve the validated shard list needed for physical decoder `layer_idx` from cache.
+    pub(crate) fn shards_for_layer(&self, layer_idx: usize) -> Result<&[PathBuf]> {
+        if let Some(indexed) = &self.indexed {
+            if let Some(msg) = indexed.missing_layer_error.get(&layer_idx) {
+                return Err(Error::Config(msg.clone()));
+            }
+            if let Some(shards) = indexed.layer_shards.get(&layer_idx) {
+                if !shards.is_empty() {
+                    return Ok(shards.as_slice());
+                }
+            }
+        }
+        Ok(self.all_shards.as_slice())
+    }
+
+    /// Resolve the unique validated shards covering decoder layers `0..max_layers` from cache.
+    pub(crate) fn shards_for_layers(&self, max_layers: usize) -> Result<Vec<PathBuf>> {
+        if max_layers == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(indexed) = &self.indexed {
+            let mut shards = BTreeSet::new();
+            for layer_idx in 0..max_layers {
+                if let Some(msg) = indexed.missing_layer_error.get(&layer_idx) {
+                    return Err(Error::Config(msg.clone()));
+                }
+                if let Some(layer_list) = indexed.layer_shards.get(&layer_idx) {
+                    shards.extend(layer_list.iter().cloned());
+                }
+            }
+            if !shards.is_empty() {
+                return Ok(shards.into_iter().collect());
+            }
+        }
+        Ok(self.all_shards.clone())
+    }
+
+    /// Open only the shard(s) and non-table keys needed for a single physical decoder `layer_idx`.
+    pub(crate) fn open_for_layer(&self, layer_idx: usize) -> Result<Weights> {
+        let shards = self.shards_for_layer(layer_idx)?;
+        Weights::from_selected_shards(shards, |k| {
+            layer_index_of(k) == Some(layer_idx) && !core_llm::qwen4::is_table_tensor(k)
+        })
+    }
+
+    /// Open only the shard(s) and non-table keys needed for decoder layers `0..max_layers`.
+    pub(crate) fn open_for_layers(&self, max_layers: usize) -> Result<Weights> {
+        if max_layers == 0 {
+            return Ok(Weights::default());
+        }
+        let shards = self.shards_for_layers(max_layers)?;
+        Weights::from_selected_shards(&shards, |k| {
+            layer_index_of(k).is_some_and(|idx| idx < max_layers)
+                && !core_llm::qwen4::is_table_tensor(k)
+        })
+    }
+
+    /// Header-only probe: whether any decoder layer in `0..max_layers` carries native quantized
+    /// projections (FP8, ConvRot Int8, MXFP8 via `_quantization_metadata`, `.comfy_quant`, or
+    /// header dtypes) that bind natively when streamed. Keeps `native_projections` and
+    /// `resident_quantization()` accurate for sequential loads whose trunk weights are BF16.
+    pub(crate) fn has_native_decoder_projections(&self, max_layers: usize) -> Result<bool> {
+        let shards = self.shards_for_layers(max_layers)?;
+        if shards.is_empty() {
+            return Ok(false);
+        }
+        let in_window = |k: &str| {
+            layer_index_of(k).is_some_and(|idx| idx < max_layers)
+                && !core_llm::qwen4::is_table_tensor(k)
+        };
+        let mut tables = Vec::new();
+        let mut saw_candidate = false;
+        for shard in &shards {
+            let header = crate::load_memory::read_safetensors_header(shard)
+                .map_err(|e| Error::Msg(e.to_string()))?;
+            if let Some(meta) = header
+                .get("__metadata__")
+                .and_then(|m| m.get("_quantization_metadata"))
+                .and_then(|v| v.as_str())
+            {
+                tables.push(meta.to_owned());
+                saw_candidate = true;
+            }
+            if let Some(obj) = header.as_object() {
+                for (key, info) in obj {
+                    if !in_window(key) {
+                        continue;
+                    }
+                    if matches!(
+                        info.get("dtype").and_then(|d| d.as_str()),
+                        Some("F8_E4M3" | "F8_E5M2")
+                    ) || (info.get("dtype").and_then(|d| d.as_str()) == Some("I8")
+                        && key.ends_with(".weight"))
+                        || key.ends_with(".comfy_quant")
+                    {
+                        saw_candidate = true;
+                    }
+                }
+            }
+        }
+        if !saw_candidate {
+            return Ok(false);
+        }
+        let plan = mlx_layers::source::projection_plan(
+            &shards,
+            in_window,
+            &tables,
+            crate::models::qwen35::stacked_expert_key,
+            crate::primitives::weights::coefficient_key,
+        )?;
+        Ok(plan.is_some_and(|p| {
+            p.tensors.iter().any(|row| {
+                in_window(&row.logical_key)
+                    && row.residency.mode
+                        == mlx_layers::gen_core::checkpoint_codec::ResidencyMode::Packed
+            })
+        }))
+    }
+}
+
+fn validate_allowed_inventory(
+    dir: &Path,
+    allowed_shards: &[PathBuf],
+) -> Result<BTreeMap<OsString, PathBuf>> {
+    if allowed_shards.is_empty() {
+        return Err(Error::Msg(format!(
+            "no .safetensors files in {}",
+            dir.display()
+        )));
+    }
+    let mut allowed_by_name: BTreeMap<OsString, PathBuf> = BTreeMap::new();
+    for shard in allowed_shards {
+        let Some(file_name) = shard.file_name() else {
+            return Err(Error::Config(format!(
+                "invalid shard path `{}` in inventory",
+                shard.display()
+            )));
+        };
+        if shard.parent() != Some(dir)
+            || shard.extension().and_then(|s| s.to_str()) != Some("safetensors")
+        {
+            return Err(Error::Config(format!(
+                "shard `{}` is not a direct .safetensors file in {}",
+                shard.display(),
+                dir.display()
+            )));
+        }
+        allowed_by_name.insert(file_name.to_os_string(), shard.clone());
+    }
+    Ok(allowed_by_name)
+}
+
 impl StreamedWeightsSource {
+    /// Resolve and cache the validated shard inventory and per-layer shard map once at open time.
+    pub(crate) fn resolve_shard_plan(&self) -> Result<ShardPlan> {
+        match self {
+            Self::File(p) => Ok(ShardPlan {
+                all_shards: vec![p.clone()],
+                indexed: None,
+            }),
+            Self::Dir(dir) => {
+                let allowed = direct_safetensors_shards(dir)?;
+                Self::resolve_dir_plan(dir, &allowed, false)
+            }
+            Self::ValidatedDir { dir, shards } => Self::resolve_dir_plan(dir, shards, true),
+        }
+    }
+
+    fn resolve_dir_plan(
+        dir: &Path,
+        allowed_shards: &[PathBuf],
+        strict_inventory: bool,
+    ) -> Result<ShardPlan> {
+        let allowed_by_name = validate_allowed_inventory(dir, allowed_shards)?;
+        let index_path = dir.join("model.safetensors.index.json");
+        let indexed = if index_path.symlink_metadata().is_ok() {
+            let text = std::fs::read_to_string(&index_path)?;
+            let parsed: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| Error::Config(format!("parse {}: {e}", index_path.display())))?;
+            let weight_map = parsed
+                .get("weight_map")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| {
+                    Error::Config(format!(
+                        "{}: missing or non-object `weight_map`",
+                        index_path.display()
+                    ))
+                })?;
+            let mut layer_shard_sets: BTreeMap<usize, BTreeSet<PathBuf>> = BTreeMap::new();
+            let mut missing_layer_error: BTreeMap<usize, String> = BTreeMap::new();
+            for (key, shard_val) in weight_map {
+                let file = shard_val.as_str().ok_or_else(|| {
+                    Error::Config(format!(
+                        "{}: non-string shard entry for `{key}`",
+                        index_path.display()
+                    ))
+                })?;
+                let file_name = validate_direct_shard_filename(&index_path, file)?;
+                let resolved = allowed_by_name.get(file_name);
+                if core_llm::qwen4::is_table_tensor(key) {
+                    continue;
+                }
+                match resolved {
+                    Some(allowed) => {
+                        if let Some(idx) = layer_index_of(key) {
+                            layer_shard_sets
+                                .entry(idx)
+                                .or_default()
+                                .insert(allowed.clone());
+                        }
+                    }
+                    None => {
+                        let msg = format!(
+                            "{}: shard `{file}` for `{key}` is outside the validated shard inventory",
+                            index_path.display()
+                        );
+                        if strict_inventory {
+                            return Err(Error::Config(msg));
+                        }
+                        if let Some(idx) = layer_index_of(key) {
+                            missing_layer_error.entry(idx).or_insert(msg);
+                        }
+                    }
+                }
+            }
+            let layer_shards = layer_shard_sets
+                .into_iter()
+                .map(|(idx, set)| (idx, set.into_iter().collect()))
+                .collect();
+            Some(IndexedShardPlan {
+                layer_shards,
+                missing_layer_error,
+            })
+        } else {
+            None
+        };
+        Ok(ShardPlan {
+            all_shards: allowed_shards.to_vec(),
+            indexed,
+        })
+    }
+
     /// Classify `path` as [`Self::Dir`] when it is a directory, else [`Self::File`].
     pub fn from_path(path: impl AsRef<Path>) -> Self {
         Self::from(core_llm::WeightsSource::from_path(path))
@@ -221,42 +499,49 @@ impl StreamedWeightsSource {
     /// When `self` is a sharded directory carrying `model.safetensors.index.json`, shards that hold
     /// only decoder layers are never opened.
     pub(crate) fn open_non_layer(&self) -> Result<Weights> {
+        self.open_non_layer_excluding(|_| false)
+    }
+
+    /// Like [`Self::open_non_layer`], additionally omitting any tensor where `extra_skip(key)` is
+    /// true (for combining `offload_policy = Sequential` vision staging with `layer_residency =
+    /// Sequential` decoder layer streaming, and skipping Qwen4 lookup tables).
+    pub(crate) fn open_non_layer_excluding(
+        &self,
+        extra_skip: impl Fn(&str) -> bool,
+    ) -> Result<Weights> {
+        let keep = |k: &str| {
+            layer_index_of(k).is_none() && !core_llm::qwen4::is_table_tensor(k) && !extra_skip(k)
+        };
         match self {
-            Self::File(p) => Weights::from_file(p),
+            Self::File(p) => Weights::from_selected_shards(std::slice::from_ref(p), keep),
             Self::Dir(dir) => {
                 let allowed = direct_safetensors_shards(dir)?;
-                Self::open_dir_filtered_with_inventory(dir, &allowed, false, |k| {
-                    layer_index_of(k).is_none()
-                })
+                let mut w = Self::open_dir_filtered_with_inventory(dir, &allowed, false, keep)?;
+                w.lookup_dir = Some(dir.clone());
+                Ok(w)
             }
             Self::ValidatedDir { dir, shards } => {
-                Self::open_dir_filtered_with_inventory(dir, shards, true, |k| {
-                    layer_index_of(k).is_none()
-                })
+                let mut w = Self::open_dir_filtered_with_inventory(dir, shards, true, keep)?;
+                w.lookup_dir = Some(dir.clone());
+                Ok(w)
             }
         }
     }
 
+    /// Open only the shard(s) and non-table keys needed for a single physical decoder `layer_idx`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn open_for_layer(&self, layer_idx: usize) -> Result<Weights> {
+        self.resolve_shard_plan()?.open_for_layer(layer_idx)
+    }
+
     /// Open only the shards/keys needed to execute decoder layers `0..max_layers`.
     /// When `max_layers == 0`, returns an empty [`Weights`] map without touching disk.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_for_layers(&self, max_layers: usize) -> Result<Weights> {
         if max_layers == 0 {
             return Ok(Weights::default());
         }
-        match self {
-            Self::File(p) => Weights::from_file(p),
-            Self::Dir(dir) => {
-                let allowed = direct_safetensors_shards(dir)?;
-                Self::open_dir_filtered_with_inventory(dir, &allowed, false, |k| {
-                    layer_index_of(k).is_some_and(|idx| idx < max_layers)
-                })
-            }
-            Self::ValidatedDir { dir, shards } => {
-                Self::open_dir_filtered_with_inventory(dir, shards, true, |k| {
-                    layer_index_of(k).is_some_and(|idx| idx < max_layers)
-                })
-            }
-        }
+        self.resolve_shard_plan()?.open_for_layers(max_layers)
     }
 
     fn open_dir_filtered_with_inventory(
@@ -265,31 +550,7 @@ impl StreamedWeightsSource {
         strict_inventory: bool,
         selected: impl Fn(&str) -> bool,
     ) -> Result<Weights> {
-        if allowed_shards.is_empty() {
-            return Err(Error::Msg(format!(
-                "no .safetensors files in {}",
-                dir.display()
-            )));
-        }
-        let mut allowed_by_name: BTreeMap<OsString, PathBuf> = BTreeMap::new();
-        for shard in allowed_shards {
-            let Some(file_name) = shard.file_name() else {
-                return Err(Error::Config(format!(
-                    "invalid shard path `{}` in inventory",
-                    shard.display()
-                )));
-            };
-            if shard.parent() != Some(dir)
-                || shard.extension().and_then(|s| s.to_str()) != Some("safetensors")
-            {
-                return Err(Error::Config(format!(
-                    "shard `{}` is not a direct .safetensors file in {}",
-                    shard.display(),
-                    dir.display()
-                )));
-            }
-            allowed_by_name.insert(file_name.to_os_string(), shard.clone());
-        }
+        let allowed_by_name = validate_allowed_inventory(dir, allowed_shards)?;
 
         let index_path = dir.join("model.safetensors.index.json");
         if index_path.symlink_metadata().is_ok() {
@@ -323,7 +584,10 @@ impl StreamedWeightsSource {
                         ))
                     })?;
                     shards.insert(allowed.clone());
-                } else if strict_inventory && resolved.is_none() {
+                } else if strict_inventory
+                    && resolved.is_none()
+                    && !core_llm::qwen4::is_table_tensor(key)
+                {
                     return Err(Error::Config(format!(
                         "{}: shard `{file}` for `{key}` is outside the validated shard inventory",
                         index_path.display()
@@ -346,69 +610,190 @@ impl StreamedWeightsSource {
 /// and `gen-core`.
 pub use core_llm::OffloadPolicy as EncoderResidency;
 
-/// What the streaming loader actually did — the loader-identity record.
-///
-/// Counters are cumulative across forwards and shared with every clone of the `Arc`, so a caller
-/// can snapshot before a pass and diff after. A resident model has no `StreamObservation` at all
-/// ([`CausalLm::stream_observation`] returns `None`), which is a stronger statement than a counter
-/// reading zero: it says the streaming loader was never constructed, not that it ran and did
-/// nothing.
-///
-/// [`CausalLm::stream_observation`]: crate::CausalLm::stream_observation
-#[derive(Debug, Default)]
-pub struct StreamObservation {
-    layers_materialized: AtomicUsize,
-    view_drains: AtomicUsize,
-    passes: AtomicUsize,
-    layers_per_pass: AtomicUsize,
+/// What the streaming loader actually did — the canonical loader-identity record shared with
+/// `core-llm` and `candle-llm` (`sc-18798`, `SW-7428`).
+pub use core_llm::StreamObservation;
+
+struct OpenShardView {
+    shard: Option<PathBuf>,
+    view: Weights,
+    drained_layers: BTreeSet<usize>,
 }
 
-impl StreamObservation {
-    /// Layers built out of a reopened view and then dropped, over every forward so far.
-    pub fn layers_materialized(&self) -> usize {
-        self.layers_materialized.load(Ordering::Relaxed)
+/// Single-owner per-pass weight view manager shared across every MLX sequential decoder stack
+/// (`CausalLm`, `Qwen35Model`, `StarCoder2`, `GptBigCode`).
+///
+/// Uses a pre-resolved [`ShardPlan`] (no per-layer `read_dir` or JSON index parsing). For indexed
+/// sharded directories (`model.safetensors.index.json`), opens the shard(s) carrying the current
+/// physical layer and reuses an open single-shard view across adjacent layers sharing that shard
+/// while still draining accessed keys per layer via [`Weights::remove_accessed`]. For single-file
+/// or unindexed snapshots, opens one lazy view per pass and transparently re-opens only when a
+/// looped schedule (`SenseNovaLoop`) revisits an already-drained physical layer.
+pub(crate) struct PassView<'a> {
+    plan: &'a ShardPlan,
+    active: Option<OpenShardView>,
+    max_layers: usize,
+    #[cfg(test)]
+    shard_opens: usize,
+}
+
+impl<'a> PassView<'a> {
+    pub(crate) fn open(plan: &'a ShardPlan, max_layers: usize) -> Result<Self> {
+        let mut this = Self {
+            plan,
+            active: None,
+            max_layers,
+            #[cfg(test)]
+            shard_opens: 0,
+        };
+        if !plan.is_indexed() && max_layers > 0 {
+            let view = plan.open_for_layers(max_layers)?;
+            #[cfg(test)]
+            {
+                this.shard_opens += 1;
+            }
+            this.active = Some(OpenShardView {
+                shard: None,
+                view,
+                drained_layers: BTreeSet::new(),
+            });
+        }
+        Ok(this)
     }
 
-    /// [`Weights::remove_accessed`] calls — one per materialized layer when the stream is correct.
-    /// A drain count below the materialization count means layers were built without releasing the
-    /// view's handle on their tensors, i.e. the stream is bounding nothing.
-    pub fn view_drains(&self) -> usize {
-        self.view_drains.load(Ordering::Relaxed)
+    #[cfg(test)]
+    pub(crate) fn shard_opens(&self) -> usize {
+        self.shard_opens
     }
 
-    /// Completed stack passes.
-    pub fn passes(&self) -> usize {
-        self.passes.load(Ordering::Relaxed)
-    }
+    /// Execute one materialized physical layer `physical` under the three load-bearing residency
+    /// invariants (verify GPU view before forward, materialize boundary carry before dropping the
+    /// layer, drain accessed keys + clear MLX cache on window boundaries).
+    pub(crate) fn run_layer<L, R>(
+        &mut self,
+        physical: usize,
+        observation: &StreamObservation,
+        flush_window: bool,
+        build: impl FnOnce(&Weights) -> Result<L>,
+        forward: impl FnOnce(&L) -> Result<(R, Vec<Array>)>,
+    ) -> Result<R> {
+        if self.plan.is_indexed() {
+            let shards = self.plan.shards_for_layer(physical)?;
+            if shards.len() == 1 {
+                let target_shard = &shards[0];
+                let reusable = self.active.as_ref().is_some_and(|open| {
+                    open.shard.as_deref() == Some(target_shard.as_path())
+                        && !open.drained_layers.contains(&physical)
+                });
+                if !reusable {
+                    // Drop the previous shard before opening the next one so only one shard's
+                    // lazy map is live at a time.
+                    self.active = None;
+                    let max_layers = self.max_layers;
+                    let view = Weights::from_selected_shards(shards, |k| {
+                        layer_index_of(k).is_some_and(|idx| idx < max_layers)
+                            && !core_llm::qwen4::is_table_tensor(k)
+                    })?;
+                    #[cfg(test)]
+                    {
+                        self.shard_opens += 1;
+                    }
+                    self.active = Some(OpenShardView {
+                        shard: Some(target_shard.clone()),
+                        view,
+                        drained_layers: BTreeSet::new(),
+                    });
+                }
+                let open = self.active.as_mut().expect("active shard view opened");
+                let out = {
+                    let layer = build(&open.view)?;
+                    open.view.verify_accessed_gpu_view()?;
+                    observation.record_layer();
+                    let (out, boundary) = forward(&layer)?;
+                    if flush_window && !boundary.is_empty() {
+                        MlxExecPolicy::new().materialize_all(boundary.iter())?;
+                    }
+                    out
+                };
+                open.view.remove_accessed();
+                open.drained_layers.insert(physical);
+                observation.record_drain();
+                if flush_window {
+                    mlx_rs::memory::clear_cache();
+                }
+                return Ok(out);
+            }
 
-    /// Layers the most recent completed pass covered.
-    ///
-    /// The discriminator for a stream that ran but covered an empty range: `passes()` advances,
-    /// `layers_materialized()` does not, and this reads 0.
-    pub fn layers_in_last_pass(&self) -> usize {
-        self.layers_per_pass.load(Ordering::Relaxed)
-    }
+            // Boundary layer spanning multiple shards: drop any cached single shard first, open
+            // only this layer across its shards, drain, and release immediately.
+            self.active = None;
+            let mut view = self.plan.open_for_layer(physical)?;
+            #[cfg(test)]
+            {
+                self.shard_opens += 1;
+            }
+            let out = {
+                let layer = build(&view)?;
+                view.verify_accessed_gpu_view()?;
+                observation.record_layer();
+                let (out, boundary) = forward(&layer)?;
+                if flush_window && !boundary.is_empty() {
+                    MlxExecPolicy::new().materialize_all(boundary.iter())?;
+                }
+                out
+            };
+            view.remove_accessed();
+            observation.record_drain();
+            drop(view);
+            if flush_window {
+                mlx_rs::memory::clear_cache();
+            }
+            return Ok(out);
+        }
 
-    pub(crate) fn record_layer(&self) {
-        self.layers_materialized.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn record_drain(&self) {
-        self.view_drains.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn record_pass(&self, layers: usize) {
-        self.passes.fetch_add(1, Ordering::Relaxed);
-        self.layers_per_pass.store(layers, Ordering::Relaxed);
+        let needs_reopen = self
+            .active
+            .as_ref()
+            .is_none_or(|open| open.drained_layers.contains(&physical));
+        if needs_reopen {
+            self.active = None;
+            let view = self.plan.open_for_layers(self.max_layers)?;
+            #[cfg(test)]
+            {
+                self.shard_opens += 1;
+            }
+            self.active = Some(OpenShardView {
+                shard: None,
+                view,
+                drained_layers: BTreeSet::new(),
+            });
+        }
+        let open = self.active.as_mut().expect("shared view opened");
+        let out = {
+            let layer = build(&open.view)?;
+            open.view.verify_accessed_gpu_view()?;
+            observation.record_layer();
+            let (out, boundary) = forward(&layer)?;
+            if flush_window && !boundary.is_empty() {
+                MlxExecPolicy::new().materialize_all(boundary.iter())?;
+            }
+            out
+        };
+        open.view.remove_accessed();
+        open.drained_layers.insert(physical);
+        observation.record_drain();
+        if flush_window {
+            mlx_rs::memory::clear_cache();
+        }
+        Ok(out)
     }
 }
 
 /// A decoder layer stack materialized in bounded windows from a re-openable source (single
 /// `.safetensors` file or sharded directory).
 pub(crate) struct SequentialStack {
-    /// The single file or sharded directory layers are re-read from. Must stay readable for the
-    /// model's lifetime — the stream reopens only the shards needed per pass.
-    source: WeightsSource,
+    /// Pre-resolved shard plan cached once at load time (zero per-layer `read_dir` / JSON parse).
+    shard_plan: ShardPlan,
     plan: LayerPlan,
     /// Replayed per materialized layer so a streamed layer is byte-identical to its resident twin.
     quant: Option<QuantSpec>,
@@ -422,7 +807,7 @@ pub(crate) struct SequentialStack {
 impl std::fmt::Debug for SequentialStack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SequentialStack")
-            .field("source", &self.source)
+            .field("shard_plan", &self.shard_plan)
             .field("max_layers", &self.max_layers)
             .field("window_size", &self.window_size())
             .field(
@@ -435,14 +820,14 @@ impl std::fmt::Debug for SequentialStack {
 
 impl SequentialStack {
     pub(crate) fn new(
-        source: WeightsSource,
+        shard_plan: ShardPlan,
         plan: LayerPlan,
         quant: Option<QuantSpec>,
         max_layers: usize,
         window_size: usize,
     ) -> Self {
         Self {
-            source,
+            shard_plan,
             plan,
             quant,
             max_layers,
@@ -472,11 +857,69 @@ impl SequentialStack {
         &self.observation
     }
 
+    /// Open a fresh [`PassView`] for `layers_executed` layers (capped at `max_layers`).
+    pub(crate) fn open_pass(&self, layers_executed: usize) -> Result<PassView<'_>> {
+        PassView::open(&self.shard_plan, layers_executed.min(self.max_layers))
+    }
+
+    /// Materialize layer `i` through `pass`, run it over `h`, drop the layer, and drain its tensors.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_layer_in_pass(
+        &self,
+        pass: &mut PassView<'_>,
+        cfg: &ModelConfig,
+        i: usize,
+        h: &Array,
+        ropes: &RopeTables,
+        mask: AttnMask<'_>,
+        narrowing: MaskNarrowing,
+        cache: Option<&mut dyn KvCache>,
+        shared: &mut SharedKv,
+        flush_window: bool,
+    ) -> Result<Array> {
+        pass.run_layer(
+            i,
+            &self.observation,
+            flush_window,
+            |view| self.plan.load(view, cfg, self.quant, i),
+            |layer| {
+                let out = layer.forward(h, ropes, mask, narrowing, cache, i, shared)?;
+                let carry = vec![out.clone()];
+                Ok((out, carry))
+            },
+        )
+    }
+
+    /// Per-sequence batched counterpart to [`Self::run_layer_in_pass`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_layer_per_seq_in_pass(
+        &self,
+        pass: &mut PassView<'_>,
+        cfg: &ModelConfig,
+        i: usize,
+        h: &Array,
+        ropes: &RopeTables,
+        caches: &mut [&mut dyn KvCache],
+        flush_window: bool,
+    ) -> Result<Array> {
+        pass.run_layer(
+            i,
+            &self.observation,
+            flush_window,
+            |view| self.plan.load(view, cfg, self.quant, i),
+            |layer| {
+                let out = layer.forward_per_seq(h, ropes, caches, i)?;
+                let carry = vec![out.clone()];
+                Ok((out, carry))
+            },
+        )
+    }
+
     /// Open a fresh lazy view of the source covering only layers `0..layers_executed` (capped at
     /// `max_layers`). Called once per stack pass.
     pub(crate) fn open_for(&self, layers_executed: usize) -> Result<Weights> {
         let limit = layers_executed.min(self.max_layers);
-        self.source.open_for_layers(limit)
+        self.shard_plan.open_for_layers(limit)
     }
 
     /// Materialize layer `i` out of `view`, run it over `h`, drop the layer, and drain the view of
@@ -545,11 +988,354 @@ mod tests {
             layer_index_of("encoder.layers.5.mlp.dense_h_to_4h.weight"),
             Some(5)
         );
+        assert_eq!(
+            layer_index_of(
+                "model.svg_transformer.transformer.model.layers.3.self_attn.q_proj.weight"
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            layer_index_of("model.svg_transformer.transformer.h.7.ln_1.weight"),
+            Some(7)
+        );
+        assert_eq!(layer_index_of("mtp.layers.0.self_attn.q_proj.weight"), None);
+        assert_eq!(
+            layer_index_of("vision_tower.vision_model.encoder.layers.0.self_attn.q_proj.weight"),
+            None
+        );
+        assert_eq!(
+            layer_index_of("vision_model.encoder.layers.0.self_attn.q_proj.weight"),
+            None
+        );
+        assert_eq!(layer_index_of("visual.blocks.0.attn.qkv.weight"), None);
+        assert_eq!(
+            layer_index_of("visual.layers.0.self_attn.q_proj.weight"),
+            None
+        );
+        assert_eq!(
+            layer_index_of(
+                "model.image_encoder.visual_encoder.encoder.layers.0.self_attn.q_proj.weight"
+            ),
+            None
+        );
+        assert_eq!(
+            layer_index_of("model.visual.blocks.0.attn.qkv.weight"),
+            None
+        );
         assert_eq!(layer_index_of("model.embed_tokens.weight"), None);
         assert_eq!(layer_index_of("model.norm.weight"), None);
         assert_eq!(layer_index_of("lm_head.weight"), None);
         assert_eq!(layer_index_of("embedding.word_embeddings.weight"), None);
         assert_eq!(layer_index_of("encoder.final_layernorm.weight"), None);
+    }
+
+    fn write_minimal_safetensors(
+        path: &Path,
+        tensors: &[(&str, &str, &[usize], usize)],
+        metadata: Option<serde_json::Value>,
+    ) {
+        let mut header = serde_json::Map::new();
+        if let Some(meta) = metadata {
+            header.insert("__metadata__".to_string(), meta);
+        }
+        let mut offset = 0usize;
+        for &(name, dtype, shape, nbytes) in tensors {
+            let end = offset + nbytes;
+            header.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            offset = end;
+        }
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + offset);
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.resize(out.len() + offset, 0u8);
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn qwen4_table_only_shard_excluded_from_validated_dir_allows_layer_1_and_strips_table_tensors()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("qwen4_snapshot");
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard_weights = dir.join("model-00001-of-00002.safetensors");
+        let shard_table_only = dir.join("model-00002-of-00002.safetensors");
+        write_minimal_safetensors(
+            &shard_weights,
+            &[
+                (
+                    "model.language_model.embed_tokens.weight",
+                    "F32",
+                    &[2, 2],
+                    16,
+                ),
+                (
+                    "model.language_model.layers.1.self_attn.q_proj.weight",
+                    "F32",
+                    &[2, 2],
+                    16,
+                ),
+                (
+                    "model.language_model.layers.1.ple.key_proj.weight",
+                    "F32",
+                    &[2, 2],
+                    16,
+                ),
+                (
+                    "model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
+                    "F32",
+                    &[2],
+                    8,
+                ),
+            ],
+            None,
+        );
+        // Deliberately write garbage in the table-only shard (excluded from validated inventory):
+        // sequential loading must neither refuse it in the index nor attempt to open it.
+        std::fs::write(&shard_table_only, b"not-a-safetensors-file").unwrap();
+
+        let index_path = dir.join("model.safetensors.index.json");
+        let index = serde_json::json!({
+            "weight_map": {
+                "model.language_model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+                "model.language_model.layers.1.self_attn.q_proj.weight": "model-00001-of-00002.safetensors",
+                "model.language_model.layers.1.ple.key_proj.weight": "model-00001-of-00002.safetensors",
+                "model.language_model.layers.1.ple.ple_embedding.layer_multipliers": "model-00001-of-00002.safetensors",
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": "model-00002-of-00002.safetensors",
+            }
+        });
+        std::fs::write(&index_path, index.to_string()).unwrap();
+
+        let validated = StreamedWeightsSource::validated_dir(&dir, vec![shard_weights.clone()]);
+        let trunk = validated
+            .open_non_layer()
+            .expect("table-only shard outside validated inventory must not block trunk load");
+        assert!(trunk.contains("model.language_model.embed_tokens.weight"));
+        assert!(trunk.contains("model.language_model.layers.1.ple.key_proj.weight"));
+        assert!(
+            !trunk.contains("model.language_model.layers.1.ple.ple_embedding.layer_multipliers")
+        );
+
+        let direct_layer1 = validated
+            .open_for_layer(1)
+            .expect("open_for_layer(1) must succeed with excluded table-only shard");
+        assert!(direct_layer1.contains("model.language_model.layers.1.self_attn.q_proj.weight"));
+        assert!(!direct_layer1
+            .contains("model.language_model.layers.1.ple.ple_embedding.layer_multipliers"));
+
+        let plan = validated
+            .resolve_shard_plan()
+            .expect("table-only shard outside validated inventory must not block shard plan");
+        assert_eq!(
+            plan.shards_for_layer(1).unwrap(),
+            std::slice::from_ref(&shard_weights)
+        );
+
+        // Remove the index file after resolving the plan to prove cached plan resolution.
+        std::fs::remove_file(&index_path).unwrap();
+        let layer1 = plan
+            .open_for_layer(1)
+            .expect("cached shard plan must open layer 1 cleanly");
+        assert!(layer1.contains("model.language_model.layers.1.self_attn.q_proj.weight"));
+        assert!(
+            !layer1.contains("model.language_model.layers.1.ple.ple_embedding.layer_multipliers"),
+            "layer 1 streaming must exclude Qwen4 lookup-table tensors"
+        );
+
+        // Path traversal on a table tensor entry must STILL be refused before any I/O.
+        let bad_index = serde_json::json!({
+            "weight_map": {
+                "model.language_model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": "../escape.safetensors",
+            }
+        });
+        std::fs::write(&index_path, bad_index.to_string()).unwrap();
+        let err = validated
+            .resolve_shard_plan()
+            .expect_err("path traversal on table tensor must still be refused");
+        assert!(matches!(err, Error::Config(_)), "got {err:?}");
+        let err_trunk = validated
+            .open_non_layer()
+            .expect_err("path traversal on table tensor must still be refused on trunk load");
+        assert!(matches!(err_trunk, Error::Config(_)), "got {err_trunk:?}");
+    }
+
+    #[test]
+    fn pass_view_reuses_open_shard_across_adjacent_layers_and_drains_accessed_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sharded_snapshot");
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard1 = dir.join("model-00001-of-00002.safetensors");
+        let shard2 = dir.join("model-00002-of-00002.safetensors");
+        write_minimal_safetensors(
+            &shard1,
+            &[
+                ("model.layers.0.weight", "F32", &[2, 2], 16),
+                ("model.layers.1.weight", "F32", &[2, 2], 16),
+            ],
+            None,
+        );
+        write_minimal_safetensors(
+            &shard2,
+            &[("model.layers.2.weight", "F32", &[2, 2], 16)],
+            None,
+        );
+        let index_path = dir.join("model.safetensors.index.json");
+        std::fs::write(
+            &index_path,
+            serde_json::json!({
+                "weight_map": {
+                    "model.layers.0.weight": "model-00001-of-00002.safetensors",
+                    "model.layers.1.weight": "model-00001-of-00002.safetensors",
+                    "model.layers.2.weight": "model-00002-of-00002.safetensors",
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let source = StreamedWeightsSource::Dir(dir);
+        let plan = source.resolve_shard_plan().unwrap();
+        // Delete index to prove PassView uses cached ShardPlan without re-reading disk index.
+        std::fs::remove_file(&index_path).unwrap();
+
+        let obs = StreamObservation::default();
+        let mut pass = PassView::open(&plan, 3).unwrap();
+        assert_eq!(pass.shard_opens(), 0);
+
+        // Layer 0 opens shard1 (open #1).
+        pass.run_layer(
+            0,
+            &obs,
+            false,
+            |view| {
+                assert!(view.contains("model.layers.0.weight"));
+                assert!(view.contains("model.layers.1.weight"));
+                let _ = view.require("model.layers.0.weight")?;
+                Ok(())
+            },
+            |_| Ok(((), Vec::new())),
+        )
+        .unwrap();
+        assert_eq!(pass.shard_opens(), 1);
+
+        // Adjacent layer 1 shares shard1: reuses the open shard without re-opening, and layer 0's
+        // key was already drained via `remove_accessed()`.
+        pass.run_layer(
+            1,
+            &obs,
+            true,
+            |view| {
+                assert!(
+                    !view.contains("model.layers.0.weight"),
+                    "layer 0 must be drained before layer 1 runs"
+                );
+                let _ = view.require("model.layers.1.weight")?;
+                Ok(())
+            },
+            |_| Ok(((), Vec::new())),
+        )
+        .unwrap();
+        assert_eq!(pass.shard_opens(), 1);
+
+        // Layer 2 lives in shard2: switches shard (open #2).
+        pass.run_layer(
+            2,
+            &obs,
+            true,
+            |view| {
+                let _ = view.require("model.layers.2.weight")?;
+                Ok(())
+            },
+            |_| Ok(((), Vec::new())),
+        )
+        .unwrap();
+        assert_eq!(pass.shard_opens(), 2);
+
+        // Looped revisit of layer 0 transparently re-opens shard1 (open #3).
+        pass.run_layer(
+            0,
+            &obs,
+            true,
+            |view| {
+                let _ = view.require("model.layers.0.weight")?;
+                Ok(())
+            },
+            |_| Ok(((), Vec::new())),
+        )
+        .unwrap();
+        assert_eq!(pass.shard_opens(), 3);
+        assert_eq!(obs.layers_materialized(), 4);
+        assert_eq!(obs.view_drains(), 4);
+    }
+
+    #[test]
+    fn shard_plan_detects_native_decoder_projections_when_trunk_is_bf16() {
+        let root = tempfile::tempdir().unwrap();
+        let dense_file = root.path().join("dense.safetensors");
+        write_minimal_safetensors(
+            &dense_file,
+            &[
+                ("model.embed_tokens.weight", "BF16", &[4, 4], 32),
+                (
+                    "model.layers.0.self_attn.q_proj.weight",
+                    "BF16",
+                    &[4, 4],
+                    32,
+                ),
+            ],
+            None,
+        );
+        let dense_plan = StreamedWeightsSource::File(dense_file)
+            .resolve_shard_plan()
+            .unwrap();
+        assert!(!dense_plan.has_native_decoder_projections(1).unwrap());
+
+        let fp8_file = root.path().join("fp8.safetensors");
+        let qmeta = serde_json::json!({
+            "format_version": "1.0",
+            "layers": {
+                "model.layers.0.self_attn.q_proj": {
+                    "format": "float8_e4m3fn"
+                }
+            }
+        })
+        .to_string();
+        write_minimal_safetensors(
+            &fp8_file,
+            &[
+                ("model.embed_tokens.weight", "BF16", &[4, 4], 32),
+                (
+                    "model.layers.0.self_attn.q_proj.weight",
+                    "F8_E4M3",
+                    &[4, 4],
+                    16,
+                ),
+                (
+                    "model.layers.0.self_attn.q_proj.weight_scale",
+                    "F32",
+                    &[],
+                    4,
+                ),
+            ],
+            Some(serde_json::json!({ "_quantization_metadata": qmeta })),
+        );
+        let fp8_plan = StreamedWeightsSource::File(fp8_file)
+            .resolve_shard_plan()
+            .unwrap();
+        assert_eq!(
+            fp8_plan.has_native_decoder_projections(1).unwrap(),
+            mlx_layers::source::metal_available()
+        );
+        // Zero loaded layers inspects no decoder layers.
+        assert!(!fp8_plan.has_native_decoder_projections(0).unwrap());
     }
 
     #[test]

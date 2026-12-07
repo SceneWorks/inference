@@ -100,6 +100,11 @@ impl SinusoidalPositionalEncoding {
         Ok(())
     }
 
+    #[cfg(feature = "training")]
+    pub(crate) fn weight_elems(&self) -> u64 {
+        super::array_elems(&self.sigmas)
+    }
+
     /// The host bytes [`Self::timestep`]`(dims)` holds from construction (its lazy `sigmas` graph
     /// keeps the f32 `arange` table and its four f32 scalars): header-free pricing of the U-Net
     /// load (`loader::unet_load_parts`).
@@ -156,6 +161,11 @@ impl TimestepEmbedding {
     pub(crate) fn materialize_weights(&self) -> Result<()> {
         self.linear1.materialize_weights()?;
         self.linear2.materialize_weights()
+    }
+
+    #[cfg(feature = "training")]
+    pub(crate) fn weight_elems(&self) -> u64 {
+        super::linear_elems(&self.linear1).saturating_add(super::linear_elems(&self.linear2))
     }
 
     /// Cast both MLP Linears to `dtype` (sc-4941 bf16 training). The sinusoidal `sigmas` tables stay

@@ -59,6 +59,7 @@ impl Workflow {
 pub struct TrainingOptions {
     pub precision: TrainingPrecision,
     pub workflow: Workflow,
+    pub gradient_checkpointing: bool,
     pub caption_dropout: f32,
     pub max_sequence_length: usize,
     pub center_crop: bool,
@@ -99,9 +100,6 @@ impl TrainingOptions {
             return Err(invalid(
                 "the pinned source objective is weighted velocity MSE, not MAE/another loss",
             ));
-        }
-        if cfg.gradient_checkpointing {
-            return Err(invalid("this dense autograd profile does not yet implement activation recomputation; disable gradient checkpointing rather than silently ignoring it"));
         }
         if cfg.sample_every > 0 && !cfg.sample_prompts.is_empty() {
             return Err(invalid("in-training sample rendering is not advertised by this profile; final adapters load through ordinary generation"));
@@ -305,6 +303,7 @@ impl TrainingOptions {
         Ok(Self {
             precision: TrainingPrecision::parse(&cfg.train_dtype)?,
             workflow,
+            gradient_checkpointing: cfg.gradient_checkpointing,
             caption_dropout,
             max_sequence_length,
             center_crop: boolean("center_crop", false)?,

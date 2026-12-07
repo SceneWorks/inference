@@ -28,8 +28,9 @@ pub use batch::{generate_batch, BatchRequest};
 pub use block_draft::{BlockDraftHost, BlockDraftProposer, TappedCausalLm, TappedQwen35};
 pub use cancel::CancelFlag;
 pub use continuous::{
-    generate_continuous, generate_continuous_kv, generate_continuous_qwen35, BatchExactness,
-    ContinuousConfig, ContinuousKv, ContinuousOutput,
+    generate_continuous, generate_continuous_kv, generate_continuous_qwen35,
+    generate_continuous_qwen35_speculative, BatchExactness, ContinuousConfig, ContinuousKv,
+    ContinuousOutput, ContinuousSpeculative, ContinuousSpeculativeOutput,
 };
 pub use engine::{
     generate_speculative, CacheRollback, CheckpointRingRollback, DraftSampler, Drafts,
@@ -153,21 +154,21 @@ pub(super) fn record_lane_token(
         tok,
         history,
         next_token,
-        None,
+        None::<&mut dyn ConstraintMask>,
         None,
         on_event,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn record_lane_token_with_stop<'obj>(
+pub(super) fn record_lane_token_with_stop<M: ConstraintMask + ?Sized>(
     sched: &mut Scheduler,
     seq: SeqId,
     request_index: usize,
     tok: i32,
     history: &mut Vec<i32>,
     next_token: &mut i32,
-    constraint: Option<&mut (dyn ConstraintMask + 'obj)>,
+    constraint: Option<&mut M>,
     should_stop: Option<&dyn Fn() -> bool>,
     on_event: &mut dyn FnMut(usize, DecodeEvent),
 ) -> LaneStep {

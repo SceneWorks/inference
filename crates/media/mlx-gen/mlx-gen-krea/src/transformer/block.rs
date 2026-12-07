@@ -8,7 +8,7 @@
 //! `sigmoid(to_gate(x))` before `to_out`. Block gates (`pregate`/`postgate`) are raw (no activation).
 
 use mlx_rs::fast::rms_norm;
-use mlx_rs::ops::{add, concatenate_axis, multiply, sigmoid, split};
+use mlx_rs::ops::{add, concatenate_axis, split};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
@@ -266,7 +266,7 @@ impl GatedAttention {
             .reshape(&[b, s, self.heads * self.head_dim])?;
 
         // Sigmoid gate the attention output, then the shared output projection.
-        let gated = multiply(&o, &sigmoid(&gate)?)?;
+        let gated = mlx_gen::nn::sigmoid_gate(&o, &gate)?;
         self.o.forward_with_phase(&gated, adapters)
     }
 
@@ -587,6 +587,10 @@ impl NagLayout<'_> {
     }
 }
 impl SingleStreamBlock {
+    /// Whether this block's linear projections hold a packed Q4/Q8 quantized base (`SW-7436`).
+    pub(crate) fn is_quantized(&self) -> bool {
+        self.attn.q.is_quantized() || self.mlp.gate.is_quantized()
+    }
     pub fn from_weights(
         w: &Weights,
         prefix: &str,
@@ -686,10 +690,7 @@ impl SingleStreamBlock {
         let (prescale, preshift, pregate) = (&m[0], &m[1], &m[2]);
         let (postscale, postshift, postgate) = (&m[3], &m[4], &m[5]);
 
-        let pre = add(
-            &multiply(&self.prenorm.forward(x)?, &plus1(prescale)?)?,
-            preshift,
-        )?;
+        let pre = mlx_gen::nn::modulate(&self.prenorm.forward(x)?, prescale, preshift, false)?;
         let attn = self.attn.forward_guided(
             &pre,
             Some((cos, sin)),
@@ -698,14 +699,11 @@ impl SingleStreamBlock {
             adapters,
             nag,
         )?;
-        let x = add(x, &multiply(pregate, &attn)?)?;
+        let x = mlx_gen::nn::gated(x, pregate, &attn)?;
 
-        let post = add(
-            &multiply(&self.postnorm.forward(&x)?, &plus1(postscale)?)?,
-            postshift,
-        )?;
+        let post = mlx_gen::nn::modulate(&self.postnorm.forward(&x)?, postscale, postshift, false)?;
         let mlp = self.mlp.forward_with_phase(&post, adapters)?;
-        Ok(add(&x, &multiply(postgate, &mlp)?)?)
+        mlx_gen::nn::gated(&x, postgate, &mlp)
     }
 
     pub fn quantize(&mut self, bits: i32) -> Result<()> {

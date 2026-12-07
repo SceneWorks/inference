@@ -155,6 +155,12 @@ pub struct ZImageTransformer {
     /// the tiny context-refiner LoRA grads (per-param cosine vs f32 as low as 0.43), while costing
     /// nothing to keep precise. `None` (every inference path) = zero behavior change.
     pub(crate) train_unify_dtype: Option<mlx_rs::Dtype>,
+    /// Whether the snapshot loaded pre-quantized Q4/Q8 weights (`SW-7436`); retained across
+    /// [`Self::release_resident_layers`] so `is_quantized()` stays truthful during 1-block streaming.
+    prequantized: bool,
+    /// Runtime Q4/Q8 bit-width applied in-memory to a dense snapshot (`SW-7436`), replayed by
+    /// [`Self::load_train_layer`] on streamed dense blocks before `cast_weights`.
+    pub(crate) runtime_quant_bits: Option<i32>,
     /// Ladder rung 4 (SC-15754): how to rebuild the 30 unified `layers` from the snapshot one window
     /// at a time. `Some` only for a re-openable source (a snapshot dir / single `.safetensors`);
     /// `None` for an in-memory or ComfyUI-normalized load, where rung 4 is declared unavailable in the
@@ -210,13 +216,22 @@ impl ZImageTransformer {
                 .collect()
         };
 
+        let x_embedder = crate::quant::lin(w, &p(&format!("all_x_embedder.{key}")), true)?;
+        let cap_linear = crate::quant::lin(w, &p("cap_embedder.1"), true)?;
+        let layers = block_vec("layers", cfg.n_layers)?;
+        let prequantized = x_embedder.is_quantized()
+            || cap_linear.is_quantized()
+            || layers
+                .first()
+                .is_some_and(|b| b.feed_forward.w1.is_quantized());
+
         Ok(Self {
             // Packed-detect (sc-8670): the image patch embedder + caption projection load packed
             // from a pre-quantized snapshot or dense otherwise; both carry a bias. `cap_embedder.0`
             // is the caption RMSNorm scale (1-D) and stays a raw dense `Array`.
-            x_embedder: crate::quant::lin(w, &p(&format!("all_x_embedder.{key}")), true)?,
+            x_embedder,
             cap_norm_w: w.require(&p("cap_embedder.0.weight"))?.clone(),
-            cap_linear: crate::quant::lin(w, &p("cap_embedder.1"), true)?,
+            cap_linear,
             t_embedder: TimestepEmbedder::from_weights(
                 w,
                 &p("t_embedder"),
@@ -224,12 +239,14 @@ impl ZImageTransformer {
             )?,
             noise_refiner: block_vec("noise_refiner", cfg.n_refiner_layers)?,
             context_refiner: context_vec("context_refiner", cfg.n_refiner_layers)?,
-            layers: block_vec("layers", cfg.n_layers)?,
+            layers,
             rope: RopeEmbedder::new(cfg.rope_theta, &cfg.axes_dims, &cfg.axes_lens),
             final_layer: FinalLayer::from_weights(w, &p(&format!("all_final_layer.{key}")))?,
             x_pad_token: w.require(&p("x_pad_token"))?.reshape(&[1, cfg.dim])?,
             cap_pad_token: w.require(&p("cap_pad_token"))?.reshape(&[1, cfg.dim])?,
             train_unify_dtype: None,
+            prequantized,
+            runtime_quant_bits: None,
             block_stream: None,
             cfg,
         })
@@ -331,6 +348,7 @@ impl ZImageTransformer {
     /// cast the Q8/Q4 e2e collapses to the dense floor (~0.03% px>8 @1024²) — see
     /// `tests/e2e_real_weights.rs` and `tests/q8_xemb_diag.rs`.
     pub fn quantize(&mut self, bits: i32) -> Result<()> {
+        let was_quantized = self.is_quantized();
         for lin in [&mut self.x_embedder, &mut self.cap_linear] {
             lin.quantize(bits, None)?;
         }
@@ -344,6 +362,9 @@ impl ZImageTransformer {
         }
         for block in &mut self.layers {
             block.quantize(bits)?;
+        }
+        if !was_quantized {
+            self.runtime_quant_bits = Some(bits);
         }
         // Rung 4 replays the identical quantization on every materialized block, so a streamed window
         // is byte-identical to its resident twin. Recorded unconditionally: on a pre-quantized
@@ -416,6 +437,18 @@ impl ZImageTransformer {
     /// is destructive, so a trainer asked for f32 after a bf16 cast must reload, not proceed.
     pub fn compute_dtype(&self) -> Option<mlx_rs::Dtype> {
         self.x_embedder.weight_dtype()
+    }
+
+    /// Whether the DiT carries a packed Q4/Q8 quantized base (`SW-7436`).
+    pub fn is_quantized(&self) -> bool {
+        self.prequantized
+            || self.runtime_quant_bits.is_some()
+            || self.x_embedder.is_quantized()
+            || self.cap_linear.is_quantized()
+            || self
+                .layers
+                .first()
+                .is_some_and(|b| b.feed_forward.w1.is_quantized())
     }
 
     /// Build the [`Prepared`] step-invariant inputs (patchify metadata + RoPE freqs) for a latent of
@@ -1400,6 +1433,204 @@ impl ZImageTransformer {
         Ok(out.multiply(Array::from_slice(&[-1.0f32], &[1]))?)
     }
 
+    /// Number of main transformer layers in the config (`SW-7433`).
+    #[cfg(feature = "training")]
+    pub(crate) fn num_main_layers(&self) -> usize {
+        self.cfg.n_layers
+    }
+
+    /// Release all resident main `layers` once 1-block-window training streaming is armed
+    /// (`SW-7433`).
+    #[cfg(feature = "training")]
+    pub(crate) fn release_resident_layers(&mut self) -> usize {
+        let count = self.layers.len();
+        self.layers.clear();
+        self.layers.shrink_to_fit();
+        mlx_rs::memory::clear_cache();
+        count
+    }
+
+    /// Re-materialize resident main `layers` from `source` (used around periodic preview rendering
+    /// while 1-block-window streaming is enabled, `SW-7433`).
+    #[cfg(feature = "training")]
+    pub(crate) fn restore_layers_from_source(
+        &mut self,
+        source: &mlx_gen::train::block_swap::LazyBlockWeights,
+        weight_prefix: &str,
+    ) -> Result<()> {
+        let n = self.num_main_layers();
+        if self.layers.len() == n {
+            return Ok(());
+        }
+        let mut layers = Vec::with_capacity(n);
+        for layer in 0..n {
+            layers.push(self.load_train_layer(Some(source), weight_prefix, layer)?);
+        }
+        self.layers = layers;
+        Ok(())
+    }
+
+    /// Run pre-main embedders + `noise_refiner` + `context_refiner`, returning
+    /// `(unified, t_emb, x_len)` (`SW-7433`).
+    #[cfg(feature = "training")]
+    pub(crate) fn train_pre_main(
+        &self,
+        prep: &Prepared,
+        x: &Array,
+        timestep: f32,
+    ) -> Result<(Array, Array, i32)> {
+        let t = Array::from_slice(&[timestep * self.cfg.t_scale], &[1]);
+        let t_emb = self.t_embedder.forward(&t)?;
+        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let cancel = mlx_gen::CancelFlag::default();
+        let resident_cfg = BlockStackConfig::resident_default();
+
+        let x_tokens = self.patchify_image_tokens(x, prep.img_pad)?;
+        let mut x_emb = self.x_embedder.forward(&x_tokens)?;
+        x_emb = apply_pad(&x_emb, &prep.x_keep, &self.x_pad_token)?;
+        let x_emb = x_emb.expand_dims(0)?;
+        let x_emb = if self.noise_refiner.is_empty() {
+            x_emb
+        } else {
+            let group_idx = stack
+                .layout()
+                .group_index("noise_refiner")
+                .expect("z_image layout declares noise_refiner group");
+            let (out, _) = stack.run_resident(
+                group_idx,
+                &self.noise_refiner,
+                &resident_cfg,
+                &cancel,
+                x_emb,
+                &mut NoopBlockHooks,
+                |layer, state, _kv, _ctx| layer.forward(&state, &prep.x_freqs, &t_emb),
+            )?;
+            out
+        };
+        let cap_normed = rms_norm(&prep.cap_tokens, &self.cap_norm_w, self.cfg.norm_eps)?;
+        let mut cap_emb = self.cap_linear.forward(&cap_normed)?;
+        cap_emb = apply_pad(&cap_emb, &prep.cap_keep, &self.cap_pad_token)?;
+        let cap_emb = cap_emb.expand_dims(0)?;
+        let cap_emb = if self.context_refiner.is_empty() {
+            cap_emb
+        } else {
+            let group_idx = stack
+                .layout()
+                .group_index("context_refiner")
+                .expect("z_image layout declares context_refiner group");
+            let (out, _) = stack.run_resident(
+                group_idx,
+                &self.context_refiner,
+                &resident_cfg,
+                &cancel,
+                cap_emb,
+                &mut NoopBlockHooks,
+                |layer, state, _kv, _ctx| layer.forward(&state, &prep.cap_freqs),
+            )?;
+            out
+        };
+        let cap_emb = match self.train_unify_dtype {
+            Some(dt) => cap_emb.as_dtype(dt)?,
+            None => cap_emb,
+        };
+        let x_len = x_emb.shape()[1];
+        let unified = concatenate_axis(&[&x_emb, &cap_emb], 1)?;
+        Ok((unified, t_emb, x_len))
+    }
+
+    /// Run post-main `final_layer` + unpatchify + negate (`SW-7433`).
+    #[cfg(feature = "training")]
+    pub(crate) fn train_post_main(
+        &self,
+        unified: &Array,
+        t_emb: &Array,
+        x_len: i32,
+        prep: &Prepared,
+    ) -> Result<Array> {
+        let unified = self.final_layer.forward(unified, t_emb)?;
+        let embed_dim = unified.shape()[2];
+        let head = unified
+            .reshape(&[unified.shape()[1], embed_dim])?
+            .take_axis(row_indices(x_len), 0)?;
+        let out = self.unpatchify(&head, prep.x_size)?;
+        Ok(out.multiply(Array::from_slice(&[-1.0f32], &[1]))?)
+    }
+
+    /// Load a single Z-Image main layer on demand for 1-block-window streaming (`SW-7433`).
+    #[cfg(feature = "training")]
+    pub(crate) fn load_train_layer(
+        &self,
+        source: Option<&mlx_gen::train::block_swap::LazyBlockWeights>,
+        weight_prefix: &str,
+        index: usize,
+    ) -> Result<ZImageTransformerBlock> {
+        if let Some(src) = source {
+            let mut view = src.open_view()?;
+            let key = if weight_prefix.is_empty() {
+                format!("layers.{index}")
+            } else {
+                format!("{weight_prefix}.layers.{index}")
+            };
+            let mut blk = ZImageTransformerBlock::from_weights(&view, &key, self.cfg.block_cfg())?;
+            if let Some(bits) = self.runtime_quant_bits {
+                blk.quantize(bits)?;
+            }
+            if self.train_unify_dtype.is_some() || self.is_quantized() {
+                blk.cast_weights(self.train_unify_dtype.unwrap_or(mlx_rs::Dtype::Float32))?;
+            }
+            view.materialize_accessed()?;
+            view.remove_accessed();
+            return Ok(blk);
+        }
+        self.layers.get(index).cloned().ok_or_else(|| {
+            mlx_gen::Error::Msg(format!(
+                "z-image block swap: layer {index} is neither streamed nor resident"
+            ))
+        })
+    }
+
+    /// Run one Z-Image main layer with explicit trainable LoRA factors (`SW-7433`).
+    #[cfg(feature = "training")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_train_layer(
+        index: usize,
+        blk: &mut ZImageTransformerBlock,
+        state: &[Array],
+        freqs: &Array,
+        t_emb: &Array,
+        locals: &[String],
+        bparams: &LoraParams,
+        alpha: f32,
+    ) -> MlxResult<Vec<Array>> {
+        let dt = state[0].dtype();
+        for local in locals {
+            let ak = format!("layers.{index}.{local}.lora_a");
+            let bk = format!("layers.{index}.{local}.lora_b");
+            let a_raw = bparams
+                .get(ak.as_str())
+                .ok_or_else(|| Exception::custom(format!("LoRA param missing: {ak}")))?;
+            let b_raw = bparams
+                .get(bk.as_str())
+                .ok_or_else(|| Exception::custom(format!("LoRA param missing: {bk}")))?;
+            let a = a_raw.t().as_dtype(dt)?;
+            let rank = a.shape()[1] as f32;
+            let b = b_raw
+                .t()
+                .multiply(Array::from_slice(&[alpha / rank], &[1]))?
+                .as_dtype(dt)?;
+            let segs: Vec<&str> = local.split('.').collect();
+            blk.adaptable_mut(&segs)
+                .ok_or_else(|| {
+                    Exception::custom(format!("checkpoint LoRA target not found: {local}"))
+                })?
+                .set_training_adapters(vec![Adapter::Lora { a, b, scale: 1.0 }]);
+        }
+        let out = blk
+            .forward(&state[0], freqs, t_emb)
+            .map_err(|e| Exception::custom(e.to_string()))?;
+        Ok(vec![out])
+    }
+
     /// `x`: latent `(C, F, H, W)`; `cap_feats`: `(cap_len, cap_feat_dim)`; `timestep` in `[0,1]`.
     /// Returns the latent-shaped velocity `(C, F, H, W)`. Single-shot convenience: builds the
     /// `Prepared` and runs one `forward_with` — bit-identical to caching
@@ -2056,5 +2287,227 @@ mod patch_meta_tests {
             .any(|e| e.starts_with("observe:layers:1:")));
         assert!(hooks.events.contains(&"open:0..2".to_string()));
         assert!(hooks.events.contains(&"evict:2..4".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod sw7436_qlora_streaming_tests {
+    use super::*;
+    use mlx_rs::Dtype;
+
+    fn tiny_cfg() -> ZImageTransformerConfig {
+        ZImageTransformerConfig {
+            patch_size: 2,
+            f_patch_size: 1,
+            in_channels: 16,
+            dim: 64,
+            n_layers: 1,
+            n_refiner_layers: 0,
+            n_heads: 2,
+            norm_eps: 1e-5,
+            cap_feat_dim: 64,
+            rope_theta: 256.0,
+            t_scale: 1000.0,
+            axes_dims: vec![16, 8, 8],
+            axes_lens: vec![64, 64, 64],
+            frequency_embedding_size: 64,
+        }
+    }
+
+    fn write_tiny_z_image_dir(
+        dir: &std::path::Path,
+        cfg: &ZImageTransformerConfig,
+        prequant_bf16_layer: bool,
+    ) {
+        std::fs::create_dir_all(dir).unwrap();
+        let dim = cfg.dim;
+        let patch_in = cfg.in_channels * cfg.patch_size * cfg.patch_size;
+        let embed_key = cfg.embed_key();
+        let mut named: Vec<(String, Array)> = Vec::new();
+        fn push_lin(
+            named: &mut Vec<(String, Array)>,
+            prefix: &str,
+            out: i32,
+            inp: i32,
+            bias: bool,
+            dt: Dtype,
+            quant: bool,
+        ) {
+            let w = Array::zeros::<f32>(&[out, inp])
+                .unwrap()
+                .as_dtype(dt)
+                .unwrap();
+            if quant {
+                let (wq, scales, biases) = mlx_rs::ops::quantize(&w, Some(64), Some(4)).unwrap();
+                named.push((format!("{prefix}.weight"), wq));
+                named.push((format!("{prefix}.scales"), scales));
+                named.push((format!("{prefix}.biases"), biases));
+            } else {
+                named.push((format!("{prefix}.weight"), w));
+            }
+            if bias {
+                named.push((
+                    format!("{prefix}.bias"),
+                    Array::zeros::<f32>(&[out]).unwrap().as_dtype(dt).unwrap(),
+                ));
+            }
+        }
+        let dt = if prequant_bf16_layer {
+            Dtype::Bfloat16
+        } else {
+            Dtype::Float32
+        };
+        // Keep `x_embedder` dense at `dt` (BF16 in prequant_bf16_layer) to mirror BF16-scale
+        // pre-quantized snapshots where `compute_dtype() == Some(Dtype::Bfloat16)`.
+        push_lin(
+            &mut named,
+            &format!("all_x_embedder.{embed_key}"),
+            dim,
+            patch_in,
+            true,
+            dt,
+            false,
+        );
+        named.push((
+            "cap_embedder.0.weight".into(),
+            Array::ones::<f32>(&[cfg.cap_feat_dim]).unwrap(),
+        ));
+        push_lin(
+            &mut named,
+            "cap_embedder.1",
+            dim,
+            cfg.cap_feat_dim,
+            true,
+            Dtype::Float32,
+            false,
+        );
+        push_lin(
+            &mut named,
+            "t_embedder.linear1",
+            dim,
+            cfg.frequency_embedding_size,
+            true,
+            dt,
+            false,
+        );
+        push_lin(&mut named, "t_embedder.linear2", dim, dim, true, dt, false);
+        push_lin(
+            &mut named,
+            &format!("all_final_layer.{embed_key}.linear"),
+            patch_in,
+            dim,
+            true,
+            dt,
+            false,
+        );
+        push_lin(
+            &mut named,
+            &format!("all_final_layer.{embed_key}.adaLN_modulation.0"),
+            dim,
+            dim,
+            true,
+            dt,
+            false,
+        );
+        named.push((
+            "x_pad_token".into(),
+            Array::zeros::<f32>(&[dim]).unwrap().as_dtype(dt).unwrap(),
+        ));
+        named.push(("cap_pad_token".into(), Array::zeros::<f32>(&[dim]).unwrap()));
+
+        for i in 0..cfg.n_layers {
+            for (leaf, out, inp, has_bias) in [
+                ("attention.to_q", dim, dim, false),
+                ("attention.to_k", dim, dim, false),
+                ("attention.to_v", dim, dim, false),
+                ("attention.to_out.0", dim, dim, false),
+                ("feed_forward.w1", dim, dim, false),
+                ("feed_forward.w2", dim, dim, false),
+                ("feed_forward.w3", dim, dim, false),
+                ("adaLN_modulation.0", 4 * dim, dim, false),
+            ] {
+                push_lin(
+                    &mut named,
+                    &format!("layers.{i}.{leaf}"),
+                    out,
+                    inp,
+                    has_bias,
+                    dt,
+                    prequant_bf16_layer,
+                );
+            }
+            for (leaf, len) in [
+                ("attention.norm_q.weight", dim / cfg.n_heads),
+                ("attention.norm_k.weight", dim / cfg.n_heads),
+                ("attention_norm1.weight", dim),
+                ("attention_norm2.weight", dim),
+                ("ffn_norm1.weight", dim),
+                ("ffn_norm2.weight", dim),
+            ] {
+                named.push((
+                    format!("layers.{i}.{leaf}"),
+                    Array::ones::<f32>(&[len]).unwrap().as_dtype(dt).unwrap(),
+                ));
+            }
+        }
+        let refs: Vec<(&str, &Array)> = named.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        Array::save_safetensors(refs, None, dir.join("model.safetensors")).unwrap();
+    }
+
+    /// SW-7436: pre-quantized BF16-scale Z-Image snapshot with `train_dtype = "f32"` + 1-block
+    /// streaming must cast streamed quantized layers to F32 even when `train_unify_dtype` is `None`.
+    #[test]
+    fn prequantized_bf16_scale_f32_streaming_casts_streamed_layer_to_f32() {
+        let cfg = tiny_cfg();
+        let tmp = tempfile::tempdir().unwrap();
+        write_tiny_z_image_dir(tmp.path(), &cfg, true);
+
+        let w = Weights::from_dir(tmp.path()).unwrap();
+        let mut dit = ZImageTransformer::from_weights(&w, "", cfg).unwrap();
+        assert!(dit.is_quantized());
+        assert_eq!(dit.compute_dtype(), Some(Dtype::Bfloat16));
+        assert_eq!(dit.runtime_quant_bits, None);
+
+        // Casting to F32 leaves `train_unify_dtype = None`, yet streamed layers from the BF16-scale
+        // directory MUST still be cast to F32 even after resident layers are released.
+        dit.cast_weights(Dtype::Float32).unwrap();
+        assert_eq!(dit.train_unify_dtype, None);
+        assert_eq!(dit.release_resident_layers(), 1);
+        assert!(
+            dit.is_quantized(),
+            "pre-quantized Z-Image must remain quantized after release_resident_layers"
+        );
+        let src = mlx_gen::train::block_swap::LazyBlockWeights::from_dir(tmp.path()).unwrap();
+        let blk = dit.load_train_layer(Some(&src), "", 0).unwrap();
+        assert!(blk.feed_forward.w1.is_quantized());
+        assert_eq!(blk.feed_forward.w1.compute_dtype(), Some(Dtype::Float32));
+    }
+
+    /// SW-7436: runtime `quantize(4)` on a dense Z-Image directory records `runtime_quant_bits =
+    /// Some(4)` and quantizes streamed blocks loaded from that dense directory.
+    #[test]
+    fn runtime_quantize_dense_dir_quantizes_streamed_layer() {
+        let cfg = tiny_cfg();
+        let tmp = tempfile::tempdir().unwrap();
+        write_tiny_z_image_dir(tmp.path(), &cfg, false);
+
+        let w = Weights::from_dir(tmp.path()).unwrap();
+        let mut dit = ZImageTransformer::from_weights(&w, "", cfg).unwrap();
+        assert!(!dit.is_quantized());
+        dit.quantize(4).unwrap();
+        assert_eq!(dit.runtime_quant_bits, Some(4));
+        assert!(dit.is_quantized());
+
+        dit.cast_weights(Dtype::Float32).unwrap();
+        assert_eq!(dit.release_resident_layers(), 1);
+        assert!(dit.is_quantized());
+
+        let src = mlx_gen::train::block_swap::LazyBlockWeights::from_dir(tmp.path()).unwrap();
+        let blk = dit.load_train_layer(Some(&src), "", 0).unwrap();
+        assert!(
+            blk.feed_forward.w1.is_quantized(),
+            "streamed dense layer must be quantized when runtime_quant_bits = Some(4)"
+        );
+        assert_eq!(blk.feed_forward.w1.compute_dtype(), Some(Dtype::Float32));
     }
 }

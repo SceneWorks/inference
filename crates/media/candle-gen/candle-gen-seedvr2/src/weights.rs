@@ -134,6 +134,35 @@ impl SourceWeights {
         )?;
         Ok(out)
     }
+
+    /// Open only tensors matching `prefixes` via header-only mmap so 1-block DiT streaming
+    /// materializes the trunk or a single block without loading the entire checkpoint onto device.
+    pub(crate) fn open_filtered(
+        path: &std::path::Path,
+        device: &Device,
+        dtype: candle_gen::candle_core::DType,
+        prefixes: &[&str],
+        targets: impl Fn(&str) -> Vec<String>,
+    ) -> CResult<Self> {
+        let source = candle_gen::Weights::from_file_filtered(path, device, dtype, prefixes)?;
+        let mut physical = HashMap::new();
+        for key in source.keys().filter(|k| !source.is_checkpoint_companion(k)) {
+            for target in targets(key) {
+                if physical.insert(target.clone(), key.clone()).is_some() {
+                    return Err(CandleError::Msg(format!(
+                        "duplicate converted SeedVR2 key {target}"
+                    )));
+                }
+            }
+        }
+        Ok(Self {
+            source,
+            physical,
+            dtype,
+            layers: Default::default(),
+        })
+    }
+
     fn key(&self, key: &str) -> CResult<&str> {
         self.physical
             .get(key)

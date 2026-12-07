@@ -285,9 +285,17 @@ impl Pipeline {
     /// - a packed `unet/` builds the vendored, packed-detecting SDXL UNet with the two Kolors deltas; a
     ///   dense `unet/` builds the stock [`KolorsUNet`] (the byte-exact default path);
     /// - the VAE stays dense f32 in every tier (the MLX packer mirrors it, not packs it).
+    #[allow(dead_code)]
     pub(crate) fn load_components(&self) -> Result<Components> {
+        self.load_components_with_memory(false)
+    }
+
+    pub(crate) fn load_components_with_memory(
+        &self,
+        force_vendored_unet: bool,
+    ) -> Result<Components> {
         let (tokenizer, chatglm) = self.load_conditioner()?;
-        let unet = self.load_unet()?;
+        let unet = self.load_unet_with_memory(force_vendored_unet, None)?;
         let vae = self.load_vae()?;
         let pid = self.load_pid()?;
         Ok(Components {
@@ -331,18 +339,31 @@ impl Pipeline {
     }
 
     /// Materialize only the denoise phase, preserving the packed/dense fork.
-    fn load_unet(&self) -> Result<KolorsUnet> {
+    fn load_unet_with_memory(
+        &self,
+        force_vendored: bool,
+        stream_window_size: Option<usize>,
+    ) -> Result<KolorsUnet> {
         self.ensure_load_seal()?;
+        if stream_window_size.is_some() && !self.adapters.is_empty() {
+            return Err(CandleError::Msg(
+                "kolors: block streaming is unsupported with runtime adapters".into(),
+            ));
+        }
         // UNet: a packed MLX tier (a `quantization` block in `unet/config.json`) builds the vendored,
         // packed-detecting SDXL UNet + the two Kolors deltas straight from the packed parts; a dense
         // snapshot builds the stock `KolorsUNet` (byte-exact default path, zero regression) unless
-        // adapters or a lossy-attention opt-in need the vendored one ([`select_unet_build`]).
+        // adapters, bounded attention, block streaming, or a lossy-attention opt-in need the vendored one.
         let packed = detect_packed_unet(&self.root)?;
-        let build = select_unet_build(
-            packed.is_some(),
-            !self.adapters.is_empty(),
-            candle_gen::fused_attention::requested_lossy_attention().any(),
-        );
+        let build = if force_vendored || stream_window_size.is_some() {
+            UnetBuild::Vendored
+        } else {
+            select_unet_build(
+                packed.is_some(),
+                !self.adapters.is_empty(),
+                candle_gen::fused_attention::requested_lossy_attention().any(),
+            )
+        };
         candle_gen::execution::policy("kolors/unet_build", format!("{build:?}").into());
         match (packed, build) {
             (Some((unet_file, group_size)), _) => {
@@ -359,7 +380,11 @@ impl Pipeline {
                     &candle_gen::gen_core::CancelFlag::new(),
                     &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
                     |_compiled| {
-                        candle_gen::mmap_var_builder(&[unet_file], DType::F32, &self.device)
+                        candle_gen::mmap_var_builder(
+                            std::slice::from_ref(&unet_file),
+                            DType::F32,
+                            &self.device,
+                        )
                     },
                     |_compiled, v| Ok(v),
                     |_compiled, v| Ok(v),
@@ -368,19 +393,26 @@ impl Pipeline {
                     |_compiled, v| Ok(v),
                     |v, receipt| Ok((receipt, v)),
                 )?;
-                // The vendored UNet + the 5632 `add_embedding` (both packed-detecting via the shared
-                // `candle_gen::quant` seam); `sdxl_unet_config` is the canonical 3-block SDXL geometry
-                // Kolors shares. `false` = math attention (the vendored flash path is a stub).
-                let vendored = load_vendored_unet_with_adapters(
-                    &self.root,
-                    &self.device,
-                    DType::F32,
-                    &self.adapters,
-                    ADDITION_TIME_EMBED_DIM,
-                    PROJECTION_INPUT_DIM,
-                )?;
-                // The Kolors `encoder_hid_proj` is packed inside `unet/` (pack-all), so it must
-                // packed-detect too — a bare `candle_nn::Linear` would read the u32 codes as garbage.
+                let stream_source = stream_window_size.map(|window_size| {
+                    Arc::new(candle_gen_sdxl::SpatialTransformerStreamSource {
+                        files: vec![unet_file],
+                        dtype: DType::F32,
+                        device: self.device.clone(),
+                        group_size,
+                        window_size: window_size.max(1),
+                    })
+                });
+                let vendored =
+                    candle_gen_sdxl::with_spatial_transformer_stream_source(stream_source, || {
+                        load_vendored_unet_with_adapters(
+                            &self.root,
+                            &self.device,
+                            DType::F32,
+                            &self.adapters,
+                            ADDITION_TIME_EMBED_DIM,
+                            PROJECTION_INPUT_DIM,
+                        )
+                    })?;
                 let encoder_hid_proj = QLinear::linear_detect_gs(
                     CONTEXT_DIM,
                     CROSS_ATTENTION_DIM,
@@ -399,15 +431,31 @@ impl Pipeline {
                 false,
             )?))),
             (None, UnetBuild::Vendored) => {
-                let vs = self.f32_vb(&self.root.join("unet"))?;
-                let vendored = load_vendored_unet_with_adapters(
-                    &self.root,
-                    &self.device,
-                    DType::F32,
-                    &self.adapters,
-                    ADDITION_TIME_EMBED_DIM,
-                    PROJECTION_INPUT_DIM,
-                )?;
+                let unet_dir = self.root.join("unet");
+                let vs = self.f32_vb(&unet_dir)?;
+                let stream_source = if let Some(window_size) = stream_window_size {
+                    let files = candle_gen::sorted_safetensors(&unet_dir, "kolors")?;
+                    Some(Arc::new(candle_gen_sdxl::SpatialTransformerStreamSource {
+                        files,
+                        dtype: DType::F32,
+                        device: self.device.clone(),
+                        group_size: MLX_GROUP_SIZE,
+                        window_size: window_size.max(1),
+                    }))
+                } else {
+                    None
+                };
+                let vendored =
+                    candle_gen_sdxl::with_spatial_transformer_stream_source(stream_source, || {
+                        load_vendored_unet_with_adapters(
+                            &self.root,
+                            &self.device,
+                            DType::F32,
+                            &self.adapters,
+                            ADDITION_TIME_EMBED_DIM,
+                            PROJECTION_INPUT_DIM,
+                        )
+                    })?;
                 let encoder_hid_proj = QLinear::linear_detect_gs(
                     CONTEXT_DIM,
                     CROSS_ATTENTION_DIM,
@@ -467,6 +515,7 @@ impl Pipeline {
         &self,
         req: &GenerationRequest,
         components: &Components,
+        decode_tiling: Option<&candle_gen::gen_core::tiling::TilingConfig>,
         mut run: Option<&mut gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Image>> {
@@ -619,7 +668,13 @@ impl Pipeline {
             ensure_not_cancelled(req)?;
             let mut do_decode = || {
                 on_progress(Progress::Decoding);
-                common::decode(&components.vae, pid_decoder.as_ref(), &latents)
+                common::decode_with_tiling(
+                    &components.vae,
+                    pid_decoder.as_ref(),
+                    &latents,
+                    decode_tiling,
+                    Some(&req.cancel),
+                )
             };
             if let Some(run) = run {
                 run.decode_phase(&mut do_decode)
@@ -638,9 +693,13 @@ impl Pipeline {
     /// conditioning.  Every phase synchronizes before it is dropped, including on cancellation or
     /// an error through [`SynchronizedPhase`]'s drop guard.  This must remain separate from the warm
     /// [`Components`] cache: a staged request must never inherit resident heavyweight components.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_staged(
         &self,
         req: &GenerationRequest,
+        decode_tiling: Option<&candle_gen::gen_core::tiling::TilingConfig>,
+        chunk_attention: bool,
+        stream_window_size: Option<usize>,
         mut run: Option<&mut gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Image>> {
@@ -706,7 +765,10 @@ impl Pipeline {
             run.begin_rendering().map_err(CandleError::from)?;
         }
         ensure_not_cancelled(req)?;
-        let unet = SynchronizedPhase::new(self.load_unet()?, self.device.clone());
+        let unet = SynchronizedPhase::new(
+            self.load_unet_with_memory(chunk_attention, stream_window_size)?,
+            self.device.clone(),
+        );
         let encoder_hidden_states = unet.project_context(&context)?;
         let sampler = match img2img {
             Some((_, strength)) => {
@@ -793,7 +855,13 @@ impl Pipeline {
             ensure_not_cancelled(req)?;
             let mut do_decode = || {
                 on_progress(Progress::Decoding);
-                common::decode(&decoder.0, pid_decoder.as_ref(), latent)
+                common::decode_with_tiling(
+                    &decoder.0,
+                    pid_decoder.as_ref(),
+                    latent,
+                    decode_tiling,
+                    Some(&req.cancel),
+                )
             };
             let decoded = if let Some(run) = run {
                 run.decode_phase(&mut do_decode)?
@@ -1612,5 +1680,88 @@ mod tests {
         assert_eq!(c.norm_num_groups, 32);
         assert!(c.use_quant_conv);
         assert!(c.use_post_quant_conv);
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_streamed_unet_and_chunked_attention_parity() {
+        use candle_gen::candle_nn::{VarBuilder, VarMap};
+        use candle_gen_sdxl::{BlockConfig, UNet2DConditionModel, UNet2DConditionModelConfig};
+        let dev = Device::Cpu;
+        let cfg = UNet2DConditionModelConfig {
+            center_input_sample: false,
+            flip_sin_to_cos: true,
+            freq_shift: 0.,
+            blocks: vec![
+                BlockConfig {
+                    out_channels: 32,
+                    use_cross_attn: None,
+                    attention_head_dim: 8,
+                },
+                BlockConfig {
+                    out_channels: 64,
+                    use_cross_attn: Some(1),
+                    attention_head_dim: 8,
+                },
+            ],
+            layers_per_block: 1,
+            downsample_padding: 1,
+            mid_block_scale_factor: 1.,
+            norm_num_groups: 32,
+            norm_eps: 1e-5,
+            cross_attention_dim: 16,
+            use_linear_projection: false,
+        };
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let resident = UNet2DConditionModel::new(vb, 4, 4, false, cfg.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kolors_unet_tiny.safetensors");
+        vm.save(&path).unwrap();
+
+        let source = std::sync::Arc::new(candle_gen_sdxl::SpatialTransformerStreamSource {
+            files: vec![path.clone()],
+            dtype: DType::F32,
+            device: dev.clone(),
+            group_size: 64,
+            window_size: 1,
+        });
+        let streamed =
+            candle_gen_sdxl::with_spatial_transformer_stream_source(Some(source), || {
+                // SAFETY: freshly written temp safetensors owned by this test.
+                let vb_s = unsafe {
+                    VarBuilder::from_mmaped_safetensors(&[path.as_path()], DType::F32, &dev)
+                }
+                .unwrap();
+                UNet2DConditionModel::new(vb_s, 4, 4, false, cfg.clone())
+            })
+            .unwrap();
+
+        let x = Tensor::randn(0f32, 0.5f32, (1, 4, 16, 16), &dev).unwrap();
+        let ehs = Tensor::randn(0f32, 0.5f32, (1, 5, 16), &dev).unwrap();
+        let want = resident.forward(&x, 500.0, &ehs).unwrap();
+        let mem = candle_gen::gen_core::GenerationMemory {
+            chunk_attention: true,
+            attention_chunk_size: Some(64),
+            ..Default::default()
+        };
+        let got =
+            candle_gen_sdxl::with_attention_memory(Some(mem), || streamed.forward(&x, 500.0, &ehs))
+                .unwrap();
+        let max_diff = (&want - &got)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            max_diff < 1e-5,
+            "kolors resident vs streamed+chunked max_diff={max_diff}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED pipeline::tests::resident_vs_optimized_streamed_unet_and_chunked_attention_parity");
     }
 }

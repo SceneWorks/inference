@@ -125,6 +125,8 @@ impl AnimaPipeline {
         run: &candle_gen::gen_core::RenderRun<'_, '_>,
         cond: &Tensor,
         uncond: Option<&Tensor>,
+        decode_tiling: Option<&candle_gen::gen_core::tiling::TilingConfig>,
+        attn_scores_budget: Option<usize>,
         preview_sink: &PreviewSink,
         cancel: &CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
@@ -135,6 +137,8 @@ impl AnimaPipeline {
             run,
             cond,
             uncond,
+            decode_tiling,
+            attn_scores_budget,
             preview_sink,
             cancel,
             on_progress,
@@ -374,6 +378,7 @@ fn denoise_image(
     full_w: u32,
     full_h: u32,
     seed: u64,
+    attn_scores_budget: Option<usize>,
     preview_sink: &PreviewSink,
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
@@ -404,10 +409,19 @@ fn denoise_image(
         } else {
             phase1_rope.as_ref().unwrap_or(&phase0_rope)
         };
-        let v_cond = dit.forward_prepared(x, &s, cond, dtype, rope)?;
+        let v_cond =
+            dit.forward_prepared_with_memory(x, &s, cond, dtype, rope, attn_scores_budget, cancel)?;
         let v = match uncond {
             Some(u) => {
-                let v_u = dit.forward_prepared(x, &s, u, dtype, rope)?;
+                let v_u = dit.forward_prepared_with_memory(
+                    x,
+                    &s,
+                    u,
+                    dtype,
+                    rope,
+                    attn_scores_budget,
+                    cancel,
+                )?;
                 (&v_u + ((v_cond - &v_u)? * guidance)?)?
             }
             None => v_cond,
@@ -438,6 +452,8 @@ fn render_encoded_components_planned(
     run: &candle_gen::gen_core::RenderRun<'_, '_>,
     cond: &Tensor,
     uncond: Option<&Tensor>,
+    decode_tiling: Option<&candle_gen::gen_core::tiling::TilingConfig>,
+    attn_scores_budget: Option<usize>,
     preview_sink: &PreviewSink,
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
@@ -473,6 +489,7 @@ fn render_encoded_components_planned(
                 full_w,
                 full_h,
                 seed,
+                attn_scores_budget,
                 preview_sink,
                 cancel,
                 on_progress,
@@ -481,7 +498,15 @@ fn render_encoded_components_planned(
         |_seed, latent, on_progress| {
             on_progress(Progress::Decoding);
             let latent_nchw = latent.squeeze(LATENT_TEMPORAL_AXIS)?;
-            let decoded = render.vae().decode(&latent_nchw)?;
+            let decoded = match decode_tiling {
+                Some(tiling) => candle_gen::LatentDecoder::decode_tiled(
+                    render.vae(),
+                    &latent_nchw,
+                    tiling,
+                    Some(cancel),
+                )?,
+                None => render.vae().decode(&latent_nchw)?,
+            };
             to_image(&decoded)
         },
     )
@@ -527,6 +552,7 @@ fn render_encoded_components(
         opts.width,
         opts.height,
         opts.seed,
+        None,
         &opts.preview,
         cancel,
         on_progress,

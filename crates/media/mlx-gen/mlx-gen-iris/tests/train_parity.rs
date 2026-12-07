@@ -410,6 +410,7 @@ fn adapter_case(kind_name: &str, opt_kind: OptimizerKind, tol: f32) {
                 kind,
                 targets,
                 base,
+                block_source: None,
             },
         };
         let mut opt = IrisOptimizer::new(&plan(opt_kind), &params, |k, nd| {

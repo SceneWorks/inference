@@ -608,6 +608,27 @@ impl Block {
         Ok((encoder, hidden))
     }
 
+    fn adaptable_shapes(cfg: &TransformerConfig) -> [(&'static str, (usize, usize)); 14] {
+        let inner = cfg.inner_dim();
+        let ff_hidden = inner * 4;
+        [
+            ("img_mod.1", (6 * inner, inner)),
+            ("txt_mod.1", (6 * inner, inner)),
+            ("attn.to_q", (inner, inner)),
+            ("attn.to_k", (inner, inner)),
+            ("attn.to_v", (inner, inner)),
+            ("attn.to_out.0", (inner, inner)),
+            ("attn.add_q_proj", (inner, inner)),
+            ("attn.add_k_proj", (inner, inner)),
+            ("attn.add_v_proj", (inner, inner)),
+            ("attn.to_add_out", (inner, inner)),
+            ("img_mlp.net.0.proj", (ff_hidden, inner)),
+            ("img_mlp.net.2", (inner, ff_hidden)),
+            ("txt_mlp.net.0.proj", (ff_hidden, inner)),
+            ("txt_mlp.net.2", (inner, ff_hidden)),
+        ]
+    }
+
     /// Visit every adaptable projection in this block under `{prefix}` (`transformer_blocks.{i}`): the
     /// two AdaLN modulation projections (`img_mod.1` / `txt_mod.1`), the joint attention, and the two
     /// stream MLPs — the full per-block adaptable surface (sc-11091). The Lightning distill adapts the
@@ -677,6 +698,71 @@ pub struct QwenTransformer {
     dtype: DType,
 }
 
+/// Deferred per-block additive adapter residual attached when a streamed block materializes
+/// (`SW-7439` / OPT-12, unlocking `qwen_image_edit_2511_lightning` and runtime LoRAs on R4).
+pub(crate) enum StreamedBlockResidual {
+    Lora { a: Tensor, b: Tensor, scale: f64 },
+    Lokr(candle_gen::quant::LokrFactors),
+}
+
+/// Pre-validated per-block adapter residuals indexed by `(block_index, canonical_path)`.
+#[derive(Default)]
+pub(crate) struct StreamedBlockAdapters {
+    by_block: std::collections::BTreeMap<
+        usize,
+        std::collections::BTreeMap<String, Vec<StreamedBlockResidual>>,
+    >,
+}
+
+impl StreamedBlockAdapters {
+    pub(crate) fn push(
+        &mut self,
+        block_index: usize,
+        path: String,
+        residual: StreamedBlockResidual,
+    ) {
+        self.by_block
+            .entry(block_index)
+            .or_default()
+            .entry(path)
+            .or_default()
+            .push(residual);
+    }
+
+    fn attach_block(
+        &self,
+        block_index: usize,
+        block: &mut Block,
+        device: &Device,
+    ) -> candle_gen::Result<()> {
+        let Some(entries) = self.by_block.get(&block_index) else {
+            return Ok(());
+        };
+        let prefix = format!("transformer_blocks.{block_index}");
+        block.visit_adaptable_mut(&prefix, &mut |path, lin| {
+            if let Some(residuals) = entries.get(path) {
+                for residual in residuals {
+                    match residual {
+                        StreamedBlockResidual::Lora { a, b, scale } => {
+                            lin.push_lora(a.to_device(device)?, b.to_device(device)?, *scale)
+                                .map_err(|error| {
+                                    candle_gen::candle_core::Error::Msg(error.to_string())
+                                })?;
+                        }
+                        StreamedBlockResidual::Lokr(factors) => {
+                            lin.push_lokr_structured(factors.to_device(device)?)
+                                .map_err(|error| {
+                                    candle_gen::candle_core::Error::Msg(error.to_string())
+                                })?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
 enum TransformerBlocks {
     Resident(Vec<Block>),
     Streamed {
@@ -685,6 +771,7 @@ enum TransformerBlocks {
         sidecars: Option<Arc<PackedWeightSidecars>>,
         config: TransformerConfig,
         count: usize,
+        adapters: Option<Arc<StreamedBlockAdapters>>,
     },
 }
 
@@ -739,6 +826,7 @@ impl QwenTransformer {
                 sidecars,
                 config: *cfg,
                 count: cfg.num_layers,
+                adapters: None,
             }
         } else {
             let mut blocks = Vec::with_capacity(cfg.num_layers);
@@ -781,6 +869,50 @@ impl QwenTransformer {
     /// moved here at install (else the residual matmul is a device mismatch).
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    /// Return `(config, block_count)` for streamed block adapter validation.
+    pub(crate) fn streamed_block_specs(&self) -> Option<(TransformerConfig, usize)> {
+        match &self.blocks {
+            TransformerBlocks::Streamed { config, count, .. } => Some((*config, *count)),
+            TransformerBlocks::Resident(_) => None,
+        }
+    }
+
+    /// Return the canonical per-block `(subpath, (out_features, in_features))` surface.
+    pub(crate) fn block_adaptable_shapes(
+        cfg: &TransformerConfig,
+    ) -> [(&'static str, (usize, usize)); 14] {
+        Block::adaptable_shapes(cfg)
+    }
+
+    /// Visit adaptable non-block projections (`img_in`, `txt_in`, `time_text_embed`, `norm_out`,
+    /// `proj_out`) on a streamed transformer.
+    pub(crate) fn visit_non_block_adaptable_mut(
+        &mut self,
+        f: &mut dyn FnMut(&str, &mut QLinear) -> candle_gen::Result<()>,
+    ) -> candle_gen::Result<()> {
+        f("img_in", &mut self.img_in)?;
+        f("txt_in", &mut self.txt_in)?;
+        self.time_embed.visit_adaptable_mut("time_text_embed", f)?;
+        self.norm_out.visit_adaptable_mut("norm_out", f)?;
+        f("proj_out", &mut self.proj_out)?;
+        Ok(())
+    }
+
+    /// Attach pre-validated per-block residuals to a streamed transformer so each materialized
+    /// block applies them during [`Self::run_blocks`].
+    pub(crate) fn set_streamed_block_adapters(
+        &mut self,
+        block_adapters: Arc<StreamedBlockAdapters>,
+    ) -> candle_gen::Result<()> {
+        let TransformerBlocks::Streamed { adapters, .. } = &mut self.blocks else {
+            return Err(candle_gen::CandleError::Msg(
+                "qwen-image: set_streamed_block_adapters called on resident transformer".to_owned(),
+            ));
+        };
+        *adapters = Some(block_adapters);
+        Ok(())
     }
 
     /// Walk every adaptable projection, invoking `f(path, &mut QLinear)` once each with the projection's
@@ -920,11 +1052,13 @@ impl QwenTransformer {
                 group_size,
                 sidecars,
                 config,
+                adapters,
                 ..
             } => {
                 let streamed_cfg = stack_config
                     .with_window(Some(transformer_window))
                     .with_cancel_per_block(true);
+                let device = self.device.clone();
                 let (out, _) = candle_gen::block_stack::run_streamed(
                     &stack,
                     &self.device,
@@ -935,7 +1069,7 @@ impl QwenTransformer {
                     &mut NoopBlockHooks,
                     || Ok(weights.clone()),
                     |view, index| {
-                        match sidecars.as_deref() {
+                        let mut block = match sidecars.as_deref() {
                             Some(sidecars) => Block::new_streamed(
                                 config,
                                 view.pp("transformer_blocks").pp(index),
@@ -949,7 +1083,11 @@ impl QwenTransformer {
                                 *group_size,
                             ),
                         }
-                        .map_err(candle_gen::CandleError::from)
+                        .map_err(candle_gen::CandleError::from)?;
+                        if let Some(adapters) = adapters.as_deref() {
+                            adapters.attach_block(index, &mut block, &device)?;
+                        }
+                        Ok(block)
                     },
                     |block, (encoder, hidden), _kv, ctx| {
                         block.forward_pag(
@@ -1852,6 +1990,80 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::streamed_transformer_matches_resident_with_ragged_window_and_cancels");
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_edit_streamed_transformer_parity() {
+        use candle_gen::gen_core::attention_budget::{AttentionBudget, AttentionPlan};
+        use candle_gen::gen_core::CancelFlag;
+
+        let mut cfg = tiny_cfg();
+        cfg.num_layers = 4;
+        let resident = QwenTransformer::new(&cfg, named_vb(73)).unwrap();
+        let streamed = QwenTransformer::new_block_streamed_gs(&cfg, named_vb(73), 64).unwrap();
+        let dev = Device::Cpu;
+        let target_hw = (2usize, 2usize);
+        let ref_hw = (2usize, 3usize);
+        let hidden = Tensor::randn(
+            0f32,
+            0.5f32,
+            (
+                1,
+                target_hw.0 * target_hw.1 + ref_hw.0 * ref_hw.1,
+                cfg.in_channels,
+            ),
+            &dev,
+        )
+        .unwrap();
+        let encoder = Tensor::randn(0f32, 0.5f32, (1, 5, cfg.joint_attention_dim), &dev).unwrap();
+        let cancel = CancelFlag::default();
+        let plan = AttentionPlan::budgeted(AttentionBudget::from_score_elements(32, false))
+            .with_cancel(&cancel);
+
+        let want = resident
+            .forward_edit_with_memory(
+                &hidden,
+                &encoder,
+                0.5,
+                target_hw.0,
+                target_hw.1,
+                &[ref_hw],
+                false,
+                AttentionPlan::UNBOUNDED,
+                1,
+                &cancel,
+            )
+            .unwrap();
+        let got = streamed
+            .forward_edit_with_memory(
+                &hidden,
+                &encoder,
+                0.5,
+                target_hw.0,
+                target_hw.1,
+                &[ref_hw],
+                false,
+                plan,
+                1,
+                &cancel,
+            )
+            .unwrap();
+        let max_diff = (&want - &got)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            max_diff < 1e-5,
+            "qwen_image edit resident vs streamed+chunked max_diff={max_diff}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::resident_vs_optimized_edit_streamed_transformer_parity");
     }
 
     /// scale=0 (and `control = None`) reproduce the plain base forward **byte-exact** — the zero-init

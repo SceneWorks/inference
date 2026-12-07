@@ -1,8 +1,88 @@
 //! Source-specific optimizer-step policy. Do not substitute the generic native
 //! flow driver's short-window averaging or warmup indexing for these contracts.
+use crate::DitConfig;
 use gen_core::{Error, Result};
+
+use super::options::Workflow;
 fn invalid(detail: impl std::fmt::Display) -> Error {
     Error::Unsupported(format!("flux3 training policy: {detail}"))
+}
+
+/// One checkpoint boundary segment in the FLUX.3 DiT training graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckpointSegment {
+    /// One early per-mode block (`mode`: 0 = image, 1 = image_cond, 2 = text; `block`: 0..depth).
+    EarlyBlock { mode: usize, block: usize },
+    /// Narrow + concatenate active early mode streams into the unified single-stream residual.
+    MergeStreams,
+    /// One shared single-stream block (`block`: 0..depth_single).
+    SingleBlock { block: usize },
+    /// Final AdaLN + linear projection + weighted F32 velocity MSE loss.
+    FinalLoss,
+}
+
+/// Pure, weights-free execution plan for FLUX.3 training activation residency.
+///
+/// - When `enabled = false` (resident anchor): monolithic autograd retains all
+///   `active_modes.len() * depth + depth_single` block activation graphs simultaneously.
+/// - When `enabled = true` (optimized composition): per-block activation checkpointing retains
+///   only O(1) block's internal activations plus lightweight boundary tensors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GradientCheckpointPlan {
+    pub enabled: bool,
+    pub workflow: Workflow,
+    pub active_modes: Vec<usize>,
+    pub segments: Vec<CheckpointSegment>,
+    pub total_blocks: usize,
+    pub retained_activation_blocks: usize,
+}
+
+/// Build the FLUX.3 gradient checkpointing plan from `cfg`, `workflow`, and the requested toggle.
+///
+/// Refuses distilled flow-map checkpoints (FLUX.3 LoRA training requires the undistilled base DiT).
+pub fn plan_gradient_checkpointing(
+    cfg: &DitConfig,
+    workflow: Workflow,
+    enabled: bool,
+) -> Result<GradientCheckpointPlan> {
+    if cfg.flow_map {
+        return Err(invalid(
+            "gradient checkpointing requires the undistilled base DiT",
+        ));
+    }
+    let active_modes = match workflow {
+        Workflow::Captioned => vec![0, 2],
+        Workflow::PairedEdit => vec![0, 1, 2],
+    };
+    let total_blocks = active_modes
+        .len()
+        .checked_mul(cfg.depth)
+        .and_then(|n| n.checked_add(cfg.depth_single))
+        .ok_or_else(|| invalid("block count overflow in checkpoint plan"))?;
+    let (segments, retained_activation_blocks) = if enabled {
+        let mut segments = Vec::with_capacity(total_blocks + 2);
+        for &mode in &active_modes {
+            for block in 0..cfg.depth {
+                segments.push(CheckpointSegment::EarlyBlock { mode, block });
+            }
+        }
+        segments.push(CheckpointSegment::MergeStreams);
+        for block in 0..cfg.depth_single {
+            segments.push(CheckpointSegment::SingleBlock { block });
+        }
+        segments.push(CheckpointSegment::FinalLoss);
+        (segments, usize::from(total_blocks > 0))
+    } else {
+        (Vec::new(), total_blocks)
+    };
+    Ok(GradientCheckpointPlan {
+        enabled,
+        workflow,
+        active_modes,
+        segments,
+        total_blocks,
+        retained_activation_blocks,
+    })
 }
 
 /// Apply to the LOSS before backward, as Accelerator.backward does. A short tail

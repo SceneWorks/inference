@@ -84,3 +84,91 @@ fn short_accumulation_tail_keeps_configured_divisor_and_epoch_flush_count() {
     assert!(accumulation_loss_scale(0).is_err());
     assert!(optimizer_update_budget(3, 2, 0).is_err());
 }
+
+#[test]
+fn gradient_checkpointing_plan_covers_both_modes_and_workflows() {
+    use gen_core_flux3::training::{
+        options::Workflow,
+        policy::{plan_gradient_checkpointing, CheckpointSegment},
+    };
+    use gen_core_flux3::DitConfig;
+
+    let release_dit = |flow_map: bool| DitConfig {
+        hidden: 3072,
+        heads: 24,
+        depth: 5,
+        depth_single: 28,
+        mlp_ratio: 3.0,
+        axes_dim: vec![32, 32, 32, 32],
+        theta: 10000.0,
+        image_in_channels: 128,
+        image_cond_in_channels: 128,
+        text_in_channels: 20480,
+        out_modes: vec!["image".into()],
+        vec_in_dim: None,
+        image_rope_scale: 0.5,
+        flow_map,
+    };
+    let base = release_dit(false);
+
+    // Captioned, resident anchor (uncheckpointed).
+    let cap_resident = plan_gradient_checkpointing(&base, Workflow::Captioned, false).unwrap();
+    assert!(!cap_resident.enabled);
+    assert_eq!(cap_resident.active_modes, vec![0, 2]);
+    assert!(cap_resident.segments.is_empty());
+    assert_eq!(cap_resident.total_blocks, 2 * 5 + 28);
+    assert_eq!(cap_resident.retained_activation_blocks, 38);
+
+    // Captioned, optimized composition (checkpointed): no image_cond blocks, O(1) active block.
+    let cap_ckpt = plan_gradient_checkpointing(&base, Workflow::Captioned, true).unwrap();
+    assert!(cap_ckpt.enabled);
+    assert_eq!(cap_ckpt.active_modes, vec![0, 2]);
+    assert_eq!(cap_ckpt.total_blocks, 38);
+    assert_eq!(cap_ckpt.retained_activation_blocks, 1);
+    assert_eq!(cap_ckpt.segments.len(), 38 + 2);
+    assert!(cap_ckpt
+        .segments
+        .iter()
+        .all(|s| !matches!(s, CheckpointSegment::EarlyBlock { mode: 1, .. })));
+    assert_eq!(cap_ckpt.segments[10], CheckpointSegment::MergeStreams);
+    assert_eq!(
+        cap_ckpt.segments[11],
+        CheckpointSegment::SingleBlock { block: 0 }
+    );
+    assert_eq!(
+        *cap_ckpt.segments.last().unwrap(),
+        CheckpointSegment::FinalLoss
+    );
+
+    // PairedEdit, resident anchor vs checkpointed.
+    let edit_resident = plan_gradient_checkpointing(&base, Workflow::PairedEdit, false).unwrap();
+    assert_eq!(edit_resident.active_modes, vec![0, 1, 2]);
+    assert!(edit_resident.segments.is_empty());
+    assert_eq!(edit_resident.total_blocks, 3 * 5 + 28);
+    assert_eq!(edit_resident.retained_activation_blocks, 43);
+
+    let edit_ckpt = plan_gradient_checkpointing(&base, Workflow::PairedEdit, true).unwrap();
+    assert!(edit_ckpt.enabled);
+    assert_eq!(edit_ckpt.active_modes, vec![0, 1, 2]);
+    assert_eq!(edit_ckpt.total_blocks, 43);
+    assert_eq!(edit_ckpt.retained_activation_blocks, 1);
+    assert_eq!(edit_ckpt.segments.len(), 43 + 2);
+    assert_eq!(
+        edit_ckpt
+            .segments
+            .iter()
+            .filter(|s| matches!(s, CheckpointSegment::EarlyBlock { mode: 1, .. }))
+            .count(),
+        5
+    );
+    assert_eq!(edit_ckpt.segments[15], CheckpointSegment::MergeStreams);
+    assert_eq!(
+        *edit_ckpt.segments.last().unwrap(),
+        CheckpointSegment::FinalLoss
+    );
+
+    // Flow-map checkpoints cannot train under either mode.
+    let flow = release_dit(true);
+    assert!(plan_gradient_checkpointing(&flow, Workflow::Captioned, false).is_err());
+    assert!(plan_gradient_checkpointing(&flow, Workflow::PairedEdit, true).is_err());
+}
