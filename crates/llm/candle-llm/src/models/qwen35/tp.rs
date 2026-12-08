@@ -67,6 +67,7 @@ fn build_horiz_group_from_tensors<const N: usize>(
     tensors: [Tensor; N],
     widths: [usize; N],
     formats: [Option<ProjectionFormat>; N],
+    dev: &Device,
 ) -> Result<HorizGroup<N>> {
     let all_same_format = formats[1..]
         .iter()
@@ -80,15 +81,24 @@ fn build_horiz_group_from_tensors<const N: usize>(
         true
     };
     if !unfused_projections_forced() && all_same_format && nvfp4_ok {
+        // Concatenate sharded slices on CPU before uploading to `dev` so CUDA's stream-ordered
+        // memory pool never holds duplicate transient copies of each piece alongside the fused
+        // weight.
         let refs: Vec<&Tensor> = tensors.iter().collect();
-        let fused = Tensor::cat(&refs, 0)?;
+        let fused_cpu = Tensor::cat(&refs, 0)?;
         drop(tensors);
+        let fused = fused_cpu.to_device(dev)?;
+        drop(fused_cpu);
         let proj = Projection::load_as(fused, None, formats[0].as_ref())?;
         return Ok(HorizGroup::Fused { proj, widths });
     }
     let mut separate = Vec::with_capacity(N);
     for (t, fmt) in tensors.into_iter().zip(formats) {
-        separate.push(Projection::load_eligible(t, None, fmt.as_ref())?);
+        separate.push(Projection::load_eligible(
+            t.to_device(dev)?,
+            None,
+            fmt.as_ref(),
+        )?);
     }
     Ok(HorizGroup::Separate(
         separate.try_into().unwrap_or_else(|_| unreachable!()),
@@ -99,9 +109,10 @@ fn build_tp2_delta_in_proj(
     tensors: [Tensor; 4],
     widths: [usize; 4],
     qkvz_fmt: Option<&ProjectionFormat>,
+    dev: &Device,
 ) -> Result<DeltaInProj> {
     if !unfused_projections_forced() && qkvz_fmt.is_none() {
-        let g = build_horiz_group_from_tensors(tensors, widths, [None, None, None, None])?;
+        let g = build_horiz_group_from_tensors(tensors, widths, [None, None, None, None], dev)?;
         return Ok(DeltaInProj::FusedAll(g));
     }
     let [qkv, z, a, b] = tensors;
@@ -109,8 +120,9 @@ fn build_tp2_delta_in_proj(
         [qkv, z],
         [widths[0], widths[1]],
         [qkvz_fmt.cloned(), qkvz_fmt.cloned()],
+        dev,
     )?;
-    let ab = build_horiz_group_from_tensors([a, b], [widths[2], widths[3]], [None, None])?;
+    let ab = build_horiz_group_from_tensors([a, b], [widths[2], widths[3]], [None, None], dev)?;
     Ok(DeltaInProj::Paired { qkvz, ab })
 }
 
@@ -181,11 +193,10 @@ pub(super) fn build_tp2_decoder_layer_pair(
 
         let mut built = Vec::with_capacity(2);
         for (rank, dev) in devices.iter().copied().enumerate() {
-            let qkv_r = shard_deltanet_qkv_rows(&qkv_full, full_key_dim, full_value_dim, rank)?
-                .to_device(dev)?;
-            let z_r = shard_tensor_half(&z_full, 0, rank)?.to_device(dev)?;
-            let a_r = shard_tensor_half(&a_full, 0, rank)?.to_device(dev)?;
-            let b_r = shard_tensor_half(&b_full, 0, rank)?.to_device(dev)?;
+            let qkv_r = shard_deltanet_qkv_rows(&qkv_full, full_key_dim, full_value_dim, rank)?;
+            let z_r = shard_tensor_half(&z_full, 0, rank)?;
+            let a_r = shard_tensor_half(&a_full, 0, rank)?;
+            let b_r = shard_tensor_half(&b_full, 0, rank)?;
             let conv_r = shard_deltanet_qkv_rows(&conv_full, full_key_dim, full_value_dim, rank)?
                 .to_device(dev)?;
             let a_log_r = shard_tensor_half(&a_log_full, 0, rank)?.to_device(dev)?;
@@ -202,6 +213,7 @@ pub(super) fn build_tp2_decoder_layer_pair(
                     plan.linear_num_value_heads_per_rank,
                 ],
                 qkv_fmt.as_ref(),
+                dev,
             )?;
             let out_proj = Projection::load_eligible(out_r, None, out_fmt.as_ref())?;
             built.push(Mixer::Delta(GatedDeltaNet {
@@ -250,14 +262,15 @@ pub(super) fn build_tp2_decoder_layer_pair(
         for (rank, dev) in devices.iter().copied().enumerate() {
             // `q_proj` is laid out head-major `[nh, 2 * hd]`, so halving dim 0 keeps each head's
             // `[query || gate]` pair intact.
-            let q_r = shard_tensor_half(&q_full, 0, rank)?.to_device(dev)?;
-            let k_r = shard_tensor_half(&k_full, 0, rank)?.to_device(dev)?;
-            let v_r = shard_tensor_half(&v_full, 0, rank)?.to_device(dev)?;
+            let q_r = shard_tensor_half(&q_full, 0, rank)?;
+            let k_r = shard_tensor_half(&k_full, 0, rank)?;
+            let v_r = shard_tensor_half(&v_full, 0, rank)?;
             let o_r = shard_tensor_half(&o_full, 1, rank)?.to_device(dev)?;
             let qkv = build_horiz_group_from_tensors(
                 [q_r, k_r, v_r],
                 [nh * hd * 2, nkv * hd, nkv * hd],
                 [q_fmt.clone(), k_fmt.clone(), v_fmt.clone()],
+                dev,
             )?;
             let o_proj = Projection::load_eligible(o_r, None, o_fmt.as_ref())?;
             built.push(Mixer::Attn(Qwen35Attention {
@@ -354,13 +367,14 @@ fn build_tp2_ffn_pair(
 
         let mut built = Vec::with_capacity(2);
         for (rank, dev) in devices.iter().copied().enumerate() {
-            let g_r = shard_tensor_half(&gate_full, 0, rank)?.to_device(dev)?;
-            let u_r = shard_tensor_half(&up_full, 0, rank)?.to_device(dev)?;
+            let g_r = shard_tensor_half(&gate_full, 0, rank)?;
+            let u_r = shard_tensor_half(&up_full, 0, rank)?;
             let d_r = shard_tensor_half(&down_full, 1, rank)?.to_device(dev)?;
             let gate_up = build_horiz_group_from_tensors(
                 [g_r, u_r],
                 [inter, inter],
                 [gate_fmt.clone(), up_fmt.clone()],
+                dev,
             )?;
             let down = Projection::load_eligible(d_r, None, down_fmt.as_ref())?;
             built.push(Ffn::Dense(Mlp { gate_up, down }));

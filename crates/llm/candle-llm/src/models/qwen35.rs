@@ -9651,6 +9651,9 @@ impl Qwen35Model {
             && matches!(dtype, DType::BF16 | DType::F16)
             && !modelopt
             && !matches!(format, Some(ProjectionFormat::Nvfp4(_)));
+        if let Qwen35Stack::Tp2(tp) = &stack {
+            crate::tp::trim_cuda_mem_pools(tp.group.devices());
+        }
         Ok(Self {
             exact_qwen4_rows,
             visits,

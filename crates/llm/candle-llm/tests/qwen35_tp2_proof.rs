@@ -216,7 +216,9 @@ fn qwen38_27b_bf16_tp2_parity_speculative_and_scaling() {
             .text
     };
     let tp1_vram = sample_gpu_vram_mib();
+    let tp1_devices = tp1.devices().to_vec();
     drop(tp1);
+    candle_llm::tp::trim_cuda_mem_pools(&tp1_devices);
 
     // --- Phase 2: Dual-GPU TP=2 BF16 ---
     let tp2 = LlamaProvider::load(&build_spec(2)).expect("load Qwen3.8-27B BF16 TP=2");
@@ -384,7 +386,9 @@ fn qwen4_35b_a3b_bf16_tp2_parity_speculative_and_graphs() {
     assert_eq!(tp1.tp_size(), 1);
     let tp1_plain = run_warmed_plain_decode(&tp1, PROMPT, max_new_tokens);
     let tp1_vram = sample_gpu_vram_mib();
+    let tp1_devices = tp1.devices().to_vec();
     drop(tp1);
+    candle_llm::tp::trim_cuda_mem_pools(&tp1_devices);
 
     // --- Phase 2: Dual-GPU Qwen4 BF16 TP=2 ---
     let tp2 = LlamaProvider::load(&build_spec(2)).expect("load Qwen4-35B-A3B BF16 TP=2");

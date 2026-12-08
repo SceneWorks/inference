@@ -12,15 +12,16 @@
 //!    single CUDA graph and passes [`GraphCensus`](crate::decode::graph::GraphCensus) with zero
 //!    host memcpy nodes.
 //! 3. **Pinned host staging** (`#[cfg(feature = "cuda")]` fallback when P2P is unavailable, e.g.
-//!    Windows WDDM without peer DMA) — uses preallocated permanent `cuMemHostAlloc(...,
-//!    CU_MEMHOSTALLOC_PORTABLE)` staging buffers, fixed per-rank device receive buffers, and
-//!    cross-stream `cuEventRecord` / `cuStreamWaitEvent` + `cuMemcpyDtoHAsync_v2` /
-//!    `cuMemcpyHtoDAsync_v2` + GPU addition in identical operand order (`rank0 + rank1`). Because
-//!    the fast path performs zero `cuStreamSynchronize` calls, zero host CPU reductions, and
-//!    targets only permanently-owned pinned host buffers whitelisted in
-//!    [`GraphCensus`](crate::decode::graph::GraphCensus), it captures cleanly into a single
-//!    multi-GPU CUDA graph. Oversized prefills fall back to dynamically grown overflow buffers
-//!    outside graph capture.
+//!    Windows WDDM without peer DMA) — prefers a **zero-copy device-mapped pinned-host collective
+//!    kernel** (`CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP` +
+//!    `cuMemHostGetDevicePointer_v2` + NVRTC single-CTA `tp2_collective.cu` using
+//!    `ld.acquire.sys` / `st.release.sys` and vectorized 128-bit `uint4` PCIe transfers). That
+//!    eliminates all per-collective cross-adapter `CUevent` fences (leaving only the single
+//!    `fork_from_rank0` / `join_to_rank0` pair per step) while capturing cleanly into a single
+//!    multi-GPU CUDA graph. If device-mapped host memory or kernel compilation is unavailable,
+//!    falls back to permanent portable `cuMemHostAlloc` staging with cross-stream events + async
+//!    DMA + GPU add. Oversized prefills fall back to dynamically grown overflow buffers outside
+//!    graph capture.
 //! 4. **CPU loopback** — deterministic single-host simulation for geometry and sharding unit tests.
 
 use candle_core::{DType, Device, Tensor};
@@ -457,6 +458,7 @@ impl TpGroup {
         let pinned = cuda::PinnedHostBackend::new(c0, c1, &devices, staging_elems, dtype)?;
         tracing::info!(
             transport = "pinned_host",
+            zero_copy_mapped = pinned.uses_mapped_collective(),
             hidden_size,
             staging_elems,
             "Initialized CUDA TP=2 collective via graph-capturable portable pinned-host staging"
@@ -592,6 +594,18 @@ impl TpGroup {
     }
 }
 
+/// Synchronize each CUDA device stream in `devices` and trim its default (and current, if
+/// distinct) stream-ordered CUDA memory pool back to zero cached bytes so transient load/unload
+/// staging slabs are returned to the OS/driver immediately.
+///
+/// No-op for non-CUDA devices and non-CUDA builds.
+pub fn trim_cuda_mem_pools(devices: &[Device]) {
+    #[cfg(feature = "cuda")]
+    cuda::trim_cuda_mem_pools(devices);
+    #[cfg(not(feature = "cuda"))]
+    let _ = devices;
+}
+
 #[cfg(feature = "cuda")]
 #[warn(clippy::undocumented_unsafe_blocks)]
 mod cuda {
@@ -615,6 +629,70 @@ mod cuda {
     fn bind_ctx(ctx: &Arc<CudaContext>, what: &str) -> Result<()> {
         ctx.bind_to_thread()
             .map_err(|e| Error::Msg(format!("CUDA TP=2 bind context ({what}): {e:?}")))
+    }
+
+    pub(super) fn trim_cuda_mem_pools(devices: &[Device]) {
+        let mut first_ctx: Option<Arc<CudaContext>> = None;
+        for dev in devices {
+            let Device::Cuda(cuda_dev) = dev else {
+                continue;
+            };
+            let stream = cuda_dev.cuda_stream();
+            let ctx = stream.context();
+            if first_ctx.is_none() {
+                first_ctx = Some(ctx.clone());
+            }
+            if ctx.bind_to_thread().is_err() {
+                continue;
+            }
+            // SAFETY: `stream` is live and its CUDA context is bound; synchronizing drains
+            // pending `cuMemFreeAsync` operations back into the pool before trimming.
+            let _ = unsafe { sys::cuStreamSynchronize(stream.cu_stream()) };
+            let cu_dev = ctx.cu_device();
+            let mut default_pool: sys::CUmemoryPool = std::ptr::null_mut();
+            // SAFETY: `cu_dev` is a live `CUdevice` handle and `default_pool` is a valid
+            // out-pointer.
+            if unsafe { sys::cuDeviceGetDefaultMemPool(&mut default_pool, cu_dev) }
+                == sys::CUresult::CUDA_SUCCESS
+                && !default_pool.is_null()
+            {
+                // SAFETY: `default_pool` is a live `CUmemoryPool` handle for `cu_dev`.
+                let _ = unsafe { sys::cuMemPoolTrimTo(default_pool, 0) };
+            }
+            let mut current_pool: sys::CUmemoryPool = std::ptr::null_mut();
+            // SAFETY: `cu_dev` is a live `CUdevice` handle and `current_pool` is a valid
+            // out-pointer.
+            if unsafe { sys::cuDeviceGetMemPool(&mut current_pool, cu_dev) }
+                == sys::CUresult::CUDA_SUCCESS
+                && !current_pool.is_null()
+                && current_pool != default_pool
+            {
+                // SAFETY: `current_pool` is a live `CUmemoryPool` handle for `cu_dev`.
+                let _ = unsafe { sys::cuMemPoolTrimTo(current_pool, 0) };
+            }
+        }
+        if let Some(ctx0) = first_ctx {
+            let _ = ctx0.bind_to_thread();
+        }
+    }
+
+    fn is_stream_capturing(stream: &Arc<CudaStream>) -> bool {
+        if stream.context().bind_to_thread().is_err() {
+            return false;
+        }
+        let mut status = sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+        // SAFETY: `stream` is live, its context is bound, and `status` is a valid out-pointer.
+        let res = unsafe { sys::cuStreamIsCapturing(stream.cu_stream(), &mut status) };
+        res == sys::CUresult::CUDA_SUCCESS
+            && status != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
+    }
+
+    fn flush_stream_wddm(stream: &Arc<CudaStream>) {
+        if stream.context().bind_to_thread().is_ok() {
+            // SAFETY: `stream` is live and its context is bound; `cuStreamQuery` is a non-blocking
+            // WDDM command-buffer flush hint (`CUDA_SUCCESS` or `CUDA_ERROR_NOT_READY`).
+            let _ = unsafe { sys::cuStreamQuery(stream.cu_stream()) };
+        }
     }
 
     /// Extract the exact byte-offset `CUdeviceptr` of a contiguous CUDA tensor.
@@ -1101,16 +1179,177 @@ mod cuda {
         }
     }
 
+    /// Permanent device-mapped pinned-host slab (`CU_MEMHOSTALLOC_PORTABLE |
+    /// CU_MEMHOSTALLOC_DEVICEMAP`) + pre-compiled single-CTA `tp2_collective` kernels on both GPUs.
+    struct MappedSlab {
+        host_ptr: *mut u8,
+        dev_ptrs: [sys::CUdeviceptr; 2],
+        buf_stride: usize,
+        ctx0: Arc<CudaContext>,
+        kernels: [candle_quant_kernels::tp2_collective::Tp2CollectiveKernels; 2],
+    }
+
+    // SAFETY: `host_ptr` is exclusively owned by `MappedSlab` and allocated with
+    // `CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`, valid across host threads and both
+    // CUDA contexts.
+    unsafe impl Send for MappedSlab {}
+    // SAFETY: `MappedSlab` is never reallocated and GPU accesses are strictly ordered by the
+    // unified acquire/release sequence protocol in `tp2_collective.cu` and the `LlamaProvider`
+    // decode lock.
+    unsafe impl Sync for MappedSlab {}
+
+    impl Drop for MappedSlab {
+        fn drop(&mut self) {
+            if !self.host_ptr.is_null() && self.ctx0.bind_to_thread().is_ok() {
+                // SAFETY: `self.host_ptr` was allocated by `cuMemHostAlloc` and is freed once.
+                unsafe { sys::cuMemFreeHost(self.host_ptr.cast::<c_void>()) };
+                self.host_ptr = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl MappedSlab {
+        fn try_new(
+            c0: &CudaDevice,
+            c1: &CudaDevice,
+            staging_bytes: usize,
+        ) -> Result<Option<Self>> {
+            let s0 = c0.cuda_stream();
+            let s1 = c1.cuda_stream();
+            let ctx0 = s0.context();
+            let ctx1 = s1.context();
+            let d0 = ctx0.cu_device();
+            let d1 = ctx1.cu_device();
+
+            let mut can_map0: i32 = 0;
+            let mut can_map1: i32 = 0;
+            // SAFETY: `d0` and `d1` are live `CUdevice` handles and both out-pointers are valid.
+            let r0 = unsafe {
+                sys::cuDeviceGetAttribute(
+                    &mut can_map0,
+                    sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY,
+                    d0,
+                )
+            };
+            // SAFETY: same as above for GPU 1.
+            let r1 = unsafe {
+                sys::cuDeviceGetAttribute(
+                    &mut can_map1,
+                    sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY,
+                    d1,
+                )
+            };
+            if r0 != sys::CUresult::CUDA_SUCCESS
+                || r1 != sys::CUresult::CUDA_SUCCESS
+                || can_map0 == 0
+                || can_map1 == 0
+            {
+                tracing::warn!(
+                    ?r0,
+                    ?r1,
+                    can_map0,
+                    can_map1,
+                    "CUDA mapped host memory unavailable; using async pinned-host memcpy fallback"
+                );
+                return Ok(None);
+            }
+
+            let Some((buf_stride, slab_bytes)) =
+                candle_quant_kernels::tp2_collective::slab_layout(staging_bytes)
+            else {
+                return Err(Error::Config("TP=2 mapped slab byte size overflow".into()));
+            };
+
+            // Pre-compile and resolve all four `tp2_collective` kernels on BOTH contexts before
+            // returning so CUDA graph capture never triggers NVRTC or module lookups.
+            let k0 = match candle_quant_kernels::tp2_collective::Tp2CollectiveKernels::load(c0) {
+                Ok(k) => k,
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "tp2_collective kernel compilation failed on rank 0; using async pinned-host fallback"
+                    );
+                    return Ok(None);
+                }
+            };
+            let k1 = match candle_quant_kernels::tp2_collective::Tp2CollectiveKernels::load(c1) {
+                Ok(k) => k,
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "tp2_collective kernel compilation failed on rank 1; using async pinned-host fallback"
+                    );
+                    return Ok(None);
+                }
+            };
+
+            bind_ctx(ctx0, "mapped slab cuMemHostAlloc")?;
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            let flags = sys::CU_MEMHOSTALLOC_PORTABLE | sys::CU_MEMHOSTALLOC_DEVICEMAP;
+            // SAFETY: `ctx0` is bound, `raw` is a valid out-pointer, and `slab_bytes > 0`.
+            let alloc_res = unsafe { sys::cuMemHostAlloc(&mut raw, slab_bytes, flags) };
+            if alloc_res != sys::CUresult::CUDA_SUCCESS || raw.is_null() {
+                tracing::warn!(
+                    ?alloc_res,
+                    slab_bytes,
+                    "cuMemHostAlloc(PORTABLE | DEVICEMAP) declined; using async pinned-host fallback"
+                );
+                return Ok(None);
+            }
+            // SAFETY: `raw` is freshly allocated with `slab_bytes` writable bytes; zeroing
+            // initializes `counter0/1`, `flag0/1`, `done0/1`, and payload buffers to 0.
+            unsafe { std::ptr::write_bytes(raw.cast::<u8>(), 0, slab_bytes) };
+
+            let mut dev_ptr0: sys::CUdeviceptr = 0;
+            // SAFETY: `ctx0` is bound, `raw` was allocated with `DEVICEMAP`, and `dev_ptr0` is
+            // a valid out-pointer.
+            let map0 = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev_ptr0, raw, 0) };
+            bind_ctx(ctx1, "mapped slab cuMemHostGetDevicePointer_v2 rank1")?;
+            let mut dev_ptr1: sys::CUdeviceptr = 0;
+            // SAFETY: `ctx1` is bound, `raw` was allocated with `PORTABLE | DEVICEMAP`, and
+            // `dev_ptr1` is a valid out-pointer.
+            let map1 = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev_ptr1, raw, 0) };
+
+            if map0 != sys::CUresult::CUDA_SUCCESS
+                || map1 != sys::CUresult::CUDA_SUCCESS
+                || dev_ptr0 == 0
+                || dev_ptr1 == 0
+            {
+                let _ = ctx0.bind_to_thread();
+                // SAFETY: `raw` was allocated by `cuMemHostAlloc` above and is not stored.
+                unsafe { sys::cuMemFreeHost(raw) };
+                tracing::warn!(
+                    ?map0,
+                    ?map1,
+                    "cuMemHostGetDevicePointer_v2 failed; using async pinned-host fallback"
+                );
+                return Ok(None);
+            }
+
+            bind_ctx(ctx0, "mapped slab init restore")?;
+            Ok(Some(Self {
+                host_ptr: raw.cast::<u8>(),
+                dev_ptrs: [dev_ptr0, dev_ptr1],
+                buf_stride,
+                ctx0: ctx0.clone(),
+                kernels: [k0, k1],
+            }))
+        }
+    }
+
     /// Graph-capturable async portable pinned-host collective backend (Windows WDDM & Linux when
     /// bidirectional CUDA P2P is unavailable).
     ///
-    /// Uses permanent preallocated portable pinned buffers (`host_staging`) and fixed per-rank
-    /// device receive buffers (`recv_staging`) with cross-stream CUDA events so decode/verify
-    /// steps execute and capture with zero `cuStreamSynchronize` calls, zero host CPU reductions,
-    /// and zero `Mutex` locks. Non-captured oversized prefills (`elems > staging_elems || dtype !=
-    /// staging_dtype`) fall back to `overflow_buffers`.
+    /// Prefers `mapped_slab` (zero-copy device-mapped pinned host + NVRTC single-CTA collective
+    /// kernels) so per-layer collectives require ZERO cross-adapter `CUevent` fences. Falls back
+    /// to permanent preallocated portable pinned buffers (`host_staging`) and fixed per-rank
+    /// device receive buffers (`recv_staging`) with cross-stream CUDA events when mapped host
+    /// memory or kernel compilation is unavailable. Non-captured oversized prefills fall back to
+    /// `overflow_buffers`.
     pub(super) struct PinnedHostBackend {
         streams: [Arc<CudaStream>; 2],
+        /// Preferred zero-copy device-mapped pinned-host collective slab + compiled kernels.
+        mapped_slab: Option<MappedSlab>,
         /// Fixed preallocated portable pinned buffers (`>= staging_elems * staging_dtype.size_in_bytes()`).
         /// NEVER reallocated so captured CUDA graph memcpy nodes keep valid addresses for the
         /// lifetime of the owning `TpGroup` / model (which strictly outlives `GraphRunner<'m, M>`).
@@ -1146,6 +1385,7 @@ mod cuda {
             let staging_bytes = staging_elems
                 .checked_mul(dtype.size_in_bytes())
                 .ok_or_else(|| Error::Config("TP=2 pinned staging byte size overflow".into()))?;
+            let mapped_slab = MappedSlab::try_new(c0, c1, staging_bytes)?;
             let h0 = PinnedBuf::new(ctx0, staging_bytes)?;
             let h1 = PinnedBuf::new(ctx1, staging_bytes)?;
             let recv0 = Tensor::zeros(staging_elems, dtype, &devices[0])?;
@@ -1161,6 +1401,7 @@ mod cuda {
             bind_ctx(ctx0, "pinned init restore")?;
             Ok(Self {
                 streams: [s0, s1],
+                mapped_slab,
                 host_staging: [h0, h1],
                 recv_staging: [recv0, recv1],
                 staging_elems,
@@ -1173,6 +1414,10 @@ mod cuda {
                 ev1_done,
                 overflow_buffers: Mutex::new([ov0, ov1]),
             })
+        }
+
+        pub(super) fn uses_mapped_collective(&self) -> bool {
+            self.mapped_slab.is_some()
         }
 
         pub(super) fn allowed_host_ranges(&self) -> Vec<(usize, usize)> {
@@ -1199,6 +1444,48 @@ mod cuda {
             let src_ptr = tensor_device_ptr(&t0)?;
             let ctx0 = self.streams[0].context();
             let ctx1 = self.streams[1].context();
+
+            if let Some(slab) = &self.mapped_slab {
+                if bytes <= slab.buf_stride {
+                    if let Ok(nbytes_u32) = u32::try_from(bytes) {
+                        bind_ctx(ctx1, "mapped broadcast alloc rank1")?;
+                        let out1 = Tensor::zeros(t0.shape(), dtype, dev1)?;
+                        let dst1_ptr = tensor_device_ptr(&out1)?;
+                        let stride_u64 = slab.buf_stride as u64;
+                        // SAFETY: `src_ptr` holds `bytes` valid bytes in `ctx0`, `dst1_ptr` holds
+                        // `bytes` valid bytes in `ctx1`, `slab.dev_ptrs` map the same zeroed host
+                        // slab with `bytes <= buf_stride`, and both ranks launch paired kernels.
+                        unsafe {
+                            slab.kernels[0].launch_broadcast_bytes(
+                                &self.streams[0],
+                                src_ptr,
+                                0,
+                                slab.dev_ptrs[0],
+                                stride_u64,
+                                nbytes_u32,
+                                0,
+                            )?;
+                            slab.kernels[1].launch_broadcast_bytes(
+                                &self.streams[1],
+                                0,
+                                dst1_ptr,
+                                slab.dev_ptrs[1],
+                                stride_u64,
+                                nbytes_u32,
+                                1,
+                            )?;
+                        }
+                        if !is_stream_capturing(&self.streams[0])
+                            && !is_stream_capturing(&self.streams[1])
+                        {
+                            flush_stream_wddm(&self.streams[0]);
+                            flush_stream_wddm(&self.streams[1]);
+                        }
+                        bind_ctx(ctx0, "mapped broadcast restore")?;
+                        return Ok(out1);
+                    }
+                }
+            }
 
             if elems <= self.staging_elems && dtype == self.staging_dtype {
                 // Graph-capturable async fast path using permanent `host_staging[0]` and
@@ -1319,6 +1606,57 @@ mod cuda {
             let ptr1 = tensor_device_ptr(&t1)?;
             let ctx0 = self.streams[0].context();
             let ctx1 = self.streams[1].context();
+
+            if let Some(slab) = &self.mapped_slab {
+                if bytes <= slab.buf_stride
+                    && matches!(dtype, DType::BF16 | DType::F16 | DType::F32)
+                {
+                    if let Ok(elems_u32) = u32::try_from(elems) {
+                        bind_ctx(ctx0, "mapped all_reduce alloc rank0")?;
+                        let out0 = Tensor::zeros(t0.shape(), dtype, &devices[0])?;
+                        let out0_ptr = tensor_device_ptr(&out0)?;
+
+                        bind_ctx(ctx1, "mapped all_reduce alloc rank1")?;
+                        let out1 = Tensor::zeros(t1.shape(), dtype, &devices[1])?;
+                        let out1_ptr = tensor_device_ptr(&out1)?;
+
+                        let stride_u64 = slab.buf_stride as u64;
+                        // SAFETY: `ptr0`/`out0_ptr` (`ctx0`) and `ptr1`/`out1_ptr` (`ctx1`) hold
+                        // `elems` elements of `dtype`, `slab.dev_ptrs` map the same zeroed host
+                        // slab with `bytes <= buf_stride`, and both ranks launch paired kernels.
+                        unsafe {
+                            slab.kernels[0].launch_allreduce(
+                                &self.streams[0],
+                                dtype,
+                                ptr0,
+                                out0_ptr,
+                                slab.dev_ptrs[0],
+                                stride_u64,
+                                elems_u32,
+                                0,
+                            )?;
+                            slab.kernels[1].launch_allreduce(
+                                &self.streams[1],
+                                dtype,
+                                ptr1,
+                                out1_ptr,
+                                slab.dev_ptrs[1],
+                                stride_u64,
+                                elems_u32,
+                                1,
+                            )?;
+                        }
+                        if !is_stream_capturing(&self.streams[0])
+                            && !is_stream_capturing(&self.streams[1])
+                        {
+                            flush_stream_wddm(&self.streams[0]);
+                            flush_stream_wddm(&self.streams[1]);
+                        }
+                        bind_ctx(ctx0, "mapped all_reduce restore")?;
+                        return Ok((out0, out1));
+                    }
+                }
+            }
 
             if elems <= self.staging_elems && dtype == self.staging_dtype {
                 // Graph-capturable async fast path: ZERO `cuStreamSynchronize`, ZERO host CPU
