@@ -3220,11 +3220,16 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
         return 0
 
     required_vram = 62 * GIB if plan["target_family"] == "qwen35" else 76 * GIB
-    with speculative_bench_campaign.claim_card(
+    device, lock, baseline = speculative_bench_campaign.claim_card(
         output_dir, required_vram, float(plan["wait_minutes"])
-    ) as card:
-        card_env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(card["index"])}
-        summary["card"] = card
+    )
+    try:
+        card_env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(device["uuid"])}
+        summary["card"] = {
+            "device": device,
+            "baseline": baseline,
+            "required_bytes": required_vram,
+        }
 
         if mode == "distill":
             dataset_dir = scratch_dir / "dataset"
@@ -3416,6 +3421,8 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
                         }
                     )
             summary["paired_comparisons"] = comparisons
+    finally:
+        lock.close()
 
     (output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return 0
