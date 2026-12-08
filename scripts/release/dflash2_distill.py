@@ -72,6 +72,7 @@ All fields are optional; ``{}`` runs ``mode="preflight"`` safely without mutatin
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -123,6 +124,9 @@ NAMED_PINS: dict[str, tuple[str, str, str]] = {
 HUB_PIN_RE = re.compile(
     r"^hub:(?P<repo>[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)@(?P<rev>[0-9a-f]{40})(?:/(?P<subpath>.+))?$"
 )
+PUBLISH_REPO_RE = re.compile(r"^SceneWorks/[A-Za-z0-9._-]+$")
+URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://|^[A-Za-z][A-Za-z0-9+.-]+:")
+WINDOWS_ABS_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 ALLOWED_APACHE_LICENSES = frozenset({"apache-2.0", "apache 2.0", "apache-2"})
 
@@ -1532,8 +1536,13 @@ def build_torch_dflash2_classes():
                 v = v.repeat_interleave(repeat, dim=1)
 
             scale = self.head_dim ** -0.5
+            attn_mask_q = (
+                attn_mask.to(dtype=q.dtype)
+                if attn_mask is not None and attn_mask.dtype != q.dtype
+                else attn_mask
+            )
             attn = F.scaled_dot_product_attention(
-                q, k, v, attn_mask=attn_mask, is_causal=False, scale=scale
+                q, k, v, attn_mask=attn_mask_q, is_causal=False, scale=scale
             )
             attn = attn.transpose(1, 2).contiguous().view(bsz, t_len, self.num_heads * self.head_dim)
             return self.o_proj(attn)
@@ -1881,6 +1890,19 @@ def build_torch_dflash2_classes():
     }
 
 
+def _read_snapshot_source_revision(snapshot_dir: Path) -> str | None:
+    """Return ``source_revision`` from ``snapshot_dir/SOURCE_REVISION.json`` if present."""
+    src_rev_path = Path(snapshot_dir) / "SOURCE_REVISION.json"
+    if not src_rev_path.is_file():
+        return None
+    try:
+        data = json.loads(src_rev_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    rev = data.get("source_revision")
+    return rev if isinstance(rev, str) and rev.strip() else None
+
+
 def export_dflash2_checkpoint(
     model: Any,
     raw_config: Mapping[str, Any],
@@ -1888,11 +1910,13 @@ def export_dflash2_checkpoint(
     *,
     target_family: str = "qwen35",
     target_spec: Mapping[str, Any] | None = None,
-    teacher_repo: str = DEFAULT_QWEN38_TEACHER_REPO,
-    base_draft_repo: str | None = DEFAULT_QWEN38_DRAFT_REPO,
+    teacher_repo: str | None = None,
+    teacher_revision: str | None = None,
+    base_draft_repo: str | None = None,
+    base_draft_revision: str | None = None,
     training_summary: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Export merged BF16 DFlash2 checkpoint with Apache-2.0 LICENSE and strict contract check."""
+    """Export merged BF16 DFlash2 checkpoint with Apache-2.0 LICENSE, SOURCE_REVISION.json, and strict contract check."""
     from safetensors.torch import save_file
 
     output_dir = Path(output_dir)
@@ -1910,6 +1934,39 @@ def export_dflash2_checkpoint(
     save_file(cpu_state, str(output_dir / "model.safetensors"), metadata={"format": "pt"})
     (output_dir / "LICENSE").write_text(apache2_license_text(), encoding="utf-8")
 
+    mode_label = (
+        str(training_summary.get("mode"))
+        if training_summary and training_summary.get("mode")
+        else ("lora" if base_draft_repo else "from-scratch")
+    )
+    resolved_teacher_repo = teacher_repo or "unknown"
+    commit_sha = os.environ.get("GITHUB_SHA", "")
+    workflow_run = ""
+    if os.environ.get("GITHUB_RUN_ID"):
+        workflow_run = (
+            f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/"
+            f"{os.environ.get('GITHUB_REPOSITORY', 'SceneWorks/inference')}/"
+            f"actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
+        )
+    source_record: dict[str, Any] = {
+        "source_repo": resolved_teacher_repo,
+        "source_revision": teacher_revision,
+        "teacher_repo": resolved_teacher_repo,
+        "teacher_revision": teacher_revision,
+        "base_draft_repo": base_draft_repo,
+        "base_draft_revision": base_draft_revision,
+        "init_mode": mode_label,
+        "target_family": target_family,
+        "license": "Apache-2.0",
+        "storage": "bf16",
+        "producer": "SceneWorks/inference scripts/release/dflash2_distill.py",
+        "producer_revision": commit_sha,
+        "workflow_run": workflow_run,
+    }
+    (output_dir / "SOURCE_REVISION.json").write_text(
+        json.dumps(source_record, indent=2) + "\n", encoding="utf-8"
+    )
+
     summary_lines = ""
     if training_summary:
         summary_lines = (
@@ -1917,7 +1974,16 @@ def export_dflash2_checkpoint(
             + json.dumps(training_summary, indent=2)
             + "\n```\n"
         )
-    base_line = f"- Base draft: `{base_draft_repo}` (Apache-2.0)\n" if base_draft_repo else "- Initialized from scratch (Apache-2.0)\n"
+    teacher_rev_suffix = f" @ `{teacher_revision}`" if teacher_revision else ""
+    if base_draft_repo:
+        base_rev_suffix = f" @ `{base_draft_revision}`" if base_draft_revision else ""
+        base_line = f"- Base draft: `{base_draft_repo}`{base_rev_suffix} (Apache-2.0)\n"
+    else:
+        base_line = "- Base draft: none (initialized from scratch, Apache-2.0)\n"
+    if mode_label == "lora":
+        weights_note = "draft-only LoRA merged cleanly into BF16 draft weights"
+    else:
+        weights_note = "draft-only from-scratch training exported to BF16 draft weights"
     readme = (
         "---\n"
         "license: apache-2.0\n"
@@ -1930,11 +1996,13 @@ def export_dflash2_checkpoint(
         "Domain-adapted DFlash2 block-draft checkpoint distilled for SceneWorks's structured JSON\n"
         "describer (`describer_json`) and abliterated H3 prompt expansion (`h3_expand`) workloads.\n\n"
         "## Provenance & License\n\n"
-        f"- Teacher: `{teacher_repo}` (Apache-2.0)\n"
+        f"- Teacher: `{resolved_teacher_repo}`{teacher_rev_suffix} (Apache-2.0)\n"
         f"{base_line}"
-        "- Target family: `" + target_family + "`\n"
+        f"- Init mode: `{mode_label}`\n"
+        f"- Target family: `{target_family}`\n"
         "- License: Apache-2.0 (zero MiniMax-H3-Image-PE weights, prompts, or outputs used)\n"
-        "- Target weights modified: none (draft-only LoRA merged cleanly into BF16 draft weights)\n"
+        f"- Target weights modified: none ({weights_note})\n"
+        "- Exact machine-readable provenance: `SOURCE_REVISION.json`\n"
         f"{summary_lines}"
     )
     (output_dir / "README.md").write_text(readme, encoding="utf-8")
@@ -1965,6 +2033,116 @@ def _locate_decoder_layers_and_io(teacher_model: Any) -> tuple[Any, Any, Any]:
     return layers, embed.weight.detach(), lm_head.weight.detach()
 
 
+def _select_teacher_tap_hooks(
+    layers: Sequence[Any],
+    *,
+    target_family: str,
+    target_layer_ids: Sequence[int],
+) -> list[tuple[int, Any, str]]:
+    """Return ``[(target_layer_id, module, hook_kind)]`` for teacher hidden-state extraction.
+
+    - ``qwen35``: post-hook on ``layers[tid]`` captures the layer's output hidden state ``[B, T, H]``.
+    - ``qwen4``: pre-hook on ``layers[tid + 1].input_layernorm`` captures the collapsed ``[B, T, H]``
+      residual stream entering layer ``tid + 1`` attention (after ``attn_hyper_connection`` mixes the
+      4-stream hyper-connection state, matching ``generate_tiny_dflash2.py`` and
+      ``core_llm::BlockDraftFamily::Qwen4``).
+    """
+    specs: list[tuple[int, Any, str]] = []
+    if target_family == "qwen4":
+        for tid in target_layer_ids:
+            h_idx = tid + 1
+            if h_idx < 0 or h_idx >= len(layers):
+                raise ContractValidationError(
+                    f"qwen4 target_layer_id {tid} requires layer {h_idx}, "
+                    f"but teacher has {len(layers)} layers"
+                )
+            layer = layers[h_idx]
+            if not hasattr(layer, "input_layernorm"):
+                raise ContractValidationError(
+                    f"qwen4 teacher layer {h_idx} has no `input_layernorm` module for collapsed tap hook"
+                )
+            specs.append((tid, layer.input_layernorm, "pre"))
+    else:
+        for tid in target_layer_ids:
+            if tid < 0 or tid >= len(layers):
+                raise ContractValidationError(
+                    f"target_layer_id {tid} out of range for teacher with {len(layers)} layers"
+                )
+            specs.append((tid, layers[tid], "post"))
+    return specs
+
+
+def _register_teacher_tap_hooks(
+    layers: Sequence[Any],
+    *,
+    target_family: str,
+    target_layer_ids: Sequence[int],
+    captured: dict[int, Any],
+) -> list[Any]:
+    """Attach hooks that capture BF16 ``[B, T, H]`` teacher taps onto CPU."""
+    torch, _, _ = _require_torch()
+    handles = []
+    for tid, module, kind in _select_teacher_tap_hooks(
+        layers, target_family=target_family, target_layer_ids=target_layer_ids
+    ):
+        if kind == "pre":
+            def _pre_hook(_mod: Any, args: Any, _tid: int = tid) -> None:
+                h = args[0] if isinstance(args, tuple) else args
+                if h.ndim != 3:
+                    raise ContractValidationError(
+                        f"expected collapsed 3D [B, T, H] tap at layer {_tid + 1} input_layernorm, "
+                        f"got shape {tuple(h.shape)}"
+                    )
+                captured[_tid] = h.detach().to(device="cpu", dtype=torch.bfloat16)
+
+            handles.append(module.register_forward_pre_hook(_pre_hook))
+        else:
+            def _post_hook(_mod: Any, _inp: Any, out: Any, _tid: int = tid) -> None:
+                h = out[0] if isinstance(out, tuple) else out
+                captured[_tid] = h.detach().to(device="cpu", dtype=torch.bfloat16)
+
+            handles.append(module.register_forward_hook(_post_hook))
+    return handles
+
+
+def _load_teacher_model(
+    teacher_snapshot: Path,
+    *,
+    target_family: str,
+    device: str,
+) -> Any:
+    """Load the BF16 teacher model; Qwen4 reuses ``qwen4_reference.load``'s MappedRows mmap loader."""
+    torch, _, _ = _require_torch()
+    teacher_snapshot = Path(teacher_snapshot)
+    os.environ["USE_HUB_KERNELS"] = "NO"
+    if target_family == "qwen4":
+        from scripts.release import qwen4_reference
+
+        print(
+            f"[extract] loading Qwen4 BF16 teacher from {teacher_snapshot} via "
+            f"qwen4_reference.load (MappedRows mmap n-gram table) on {device}",
+            flush=True,
+        )
+        return qwen4_reference.load(teacher_snapshot, device)
+
+    from transformers import AutoModelForCausalLM, AutoModelForImageTextToText
+
+    cfg_raw = json.loads((teacher_snapshot / "config.json").read_text(encoding="utf-8"))
+    archs = cfg_raw.get("architectures") or []
+    is_vlm = any("ConditionalGeneration" in a or "VL" in a for a in archs)
+    loader = AutoModelForImageTextToText if is_vlm else AutoModelForCausalLM
+    print(
+        f"[extract] loading BF16 teacher from {teacher_snapshot} via {loader.__name__} on {device}",
+        flush=True,
+    )
+    return loader.from_pretrained(
+        teacher_snapshot,
+        dtype=torch.bfloat16,
+        device_map={"": device},
+        attn_implementation="sdpa",
+    ).eval()
+
+
 def extract_teacher_dataset(
     teacher_snapshot: Path,
     output_dir: Path,
@@ -1977,15 +2155,18 @@ def extract_teacher_dataset(
     seed: int = 42,
     extra_eval_texts: Sequence[str] = (),
     teacher_license: str = "Apache-2.0",
+    teacher_repo: str | None = None,
+    teacher_revision: str | None = None,
 ) -> dict[str, Any]:
     """Extract teacher completions, 5-layer tapped hidden states, and frozen embed/lm_head."""
+    teacher_snapshot = Path(teacher_snapshot)
     validate_source_license(teacher_snapshot, teacher_license, role="teacher")
     prompts = build_training_prompts(domains=domains, max_prompts_per_domain=max_prompts_per_domain)
     disjoint_report = verify_prompt_corpus_disjoint(prompts, extra_eval_texts=extra_eval_texts)
 
     torch, _, _ = _require_torch()
     from safetensors.torch import save_file
-    from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer
+    from transformers import AutoTokenizer
 
     os.environ["USE_HUB_KERNELS"] = "NO"
     torch.manual_seed(seed)
@@ -1996,17 +2177,7 @@ def extract_teacher_dataset(
     samples_dir.mkdir(parents=True, exist_ok=True)
 
     tokenizer = AutoTokenizer.from_pretrained(teacher_snapshot, trust_remote_code=False)
-    cfg_raw = json.loads((Path(teacher_snapshot) / "config.json").read_text(encoding="utf-8"))
-    archs = cfg_raw.get("architectures") or []
-    is_vlm = any("ConditionalGeneration" in a or "VL" in a for a in archs)
-    loader = AutoModelForImageTextToText if is_vlm else AutoModelForCausalLM
-    print(f"[extract] loading BF16 teacher from {teacher_snapshot} via {loader.__name__} on {device}", flush=True)
-    teacher = loader.from_pretrained(
-        teacher_snapshot,
-        dtype=torch.bfloat16,
-        device_map={"": device},
-        attn_implementation="sdpa",
-    ).eval()
+    teacher = _load_teacher_model(teacher_snapshot, target_family=target_family, device=device)
 
     layers, embed_weight, lm_head_weight = _locate_decoder_layers_and_io(teacher)
     save_file(
@@ -2017,12 +2188,6 @@ def extract_teacher_dataset(
         str(output_dir / "target_io.safetensors"),
         metadata={"format": "pt"},
     )
-
-    if target_family == "qwen4":
-        # Qwen4 taps the input residual mix of layer (i + 1) (matching core_llm::BlockDraftFamily::Qwen4).
-        hook_indices = [i + 1 for i in target_layer_ids]
-    else:
-        hook_indices = list(target_layer_ids)
 
     manifest_samples: list[dict[str, Any]] = []
     t0 = time.monotonic()
@@ -2056,18 +2221,12 @@ def extract_teacher_dataset(
 
         # Single full-sequence prefill pass with hooks to capture exact tapped hidden states.
         captured: dict[int, Any] = {}
-        handles = []
-        if target_family == "qwen4":
-            for tid, h_idx in zip(target_layer_ids, hook_indices):
-                def _pre_hook(_mod, args, _tid=tid):
-                    captured[_tid] = args[0].detach().to(device="cpu", dtype=torch.bfloat16)
-                handles.append(layers[h_idx].register_forward_pre_hook(_pre_hook))
-        else:
-            for tid in target_layer_ids:
-                def _post_hook(_mod, _inp, out, _tid=tid):
-                    h = out[0] if isinstance(out, tuple) else out
-                    captured[_tid] = h.detach().to(device="cpu", dtype=torch.bfloat16)
-                handles.append(layers[tid].register_forward_hook(_post_hook))
+        handles = _register_teacher_tap_hooks(
+            layers,
+            target_family=target_family,
+            target_layer_ids=target_layer_ids,
+            captured=captured,
+        )
 
         try:
             with torch.no_grad():
@@ -2102,10 +2261,18 @@ def extract_teacher_dataset(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
+    resolved_teacher_repo = teacher_repo or str(teacher_snapshot)
+    resolved_teacher_revision = (
+        teacher_revision
+        if teacher_revision is not None
+        else _read_snapshot_source_revision(teacher_snapshot)
+    )
     manifest = {
         "target_family": target_family,
         "target_layer_ids": list(target_layer_ids),
         "teacher_snapshot": str(teacher_snapshot),
+        "teacher_repo": resolved_teacher_repo,
+        "teacher_revision": resolved_teacher_revision,
         "teacher_license": teacher_license,
         "disjoint": disjoint_report,
         "target_io": "target_io.safetensors",
@@ -2149,9 +2316,13 @@ def train_dflash2_distill(
     target_family: str = "qwen35",
     init_from_draft: Path | None = None,
     from_scratch: bool = False,
+    from_scratch_config: Mapping[str, Any] | None = None,
+    target_spec: Mapping[str, Any] | None = None,
     draft_license: str = "Apache-2.0",
-    teacher_repo: str = DEFAULT_QWEN38_TEACHER_REPO,
-    base_draft_repo: str | None = DEFAULT_QWEN38_DRAFT_REPO,
+    teacher_repo: str | None = None,
+    teacher_revision: str | None = None,
+    base_draft_repo: str | None = None,
+    base_draft_revision: str | None = None,
     lora_rank: int = 32,
     lora_alpha: float = 64.0,
     lora_dropout: float = 0.0,
@@ -2183,9 +2354,27 @@ def train_dflash2_distill(
 
     dataset_dir = Path(dataset_dir)
     manifest = json.loads((dataset_dir / "dataset_manifest.json").read_text(encoding="utf-8"))
+    resolved_teacher_repo = (
+        teacher_repo
+        or manifest.get("teacher_repo")
+        or manifest.get("teacher_snapshot")
+        or "unknown"
+    )
+    resolved_teacher_revision = (
+        teacher_revision if teacher_revision is not None else manifest.get("teacher_revision")
+    )
+    if init_from_draft is not None:
+        resolved_base_draft_repo: str | None = base_draft_repo or str(init_from_draft)
+        resolved_base_draft_revision: str | None = (
+            base_draft_revision
+            if base_draft_revision is not None
+            else _read_snapshot_source_revision(Path(init_from_draft))
+        )
+    else:
+        resolved_base_draft_repo = None
+        resolved_base_draft_revision = None
+
     target_io = load_file(str(dataset_dir / manifest["target_io"]))
-    embed_weight = target_io["embed_tokens.weight"].to(device=device, dtype=torch.bfloat16)
-    lm_head_weight = target_io["lm_head.weight"].to(device=device, dtype=torch.bfloat16)
 
     if init_from_draft is not None:
         raw_cfg = json.loads((Path(init_from_draft) / "config.json").read_text(encoding="utf-8"))
@@ -2204,14 +2393,21 @@ def train_dflash2_distill(
             target_suffixes=lora_targets,
         )
         mode_name = "lora"
+        io_dtype = torch.bfloat16
+        use_cuda_bf16_autocast = False
     else:
-        raw_cfg = (
-            dict(QWEN4_35B_DFLASH2_CONFIG)
-            if target_family == "qwen4"
-            else dict(QWEN38_27B_DFLASH2_CONFIG)
-        )
+        if from_scratch_config is not None:
+            raw_cfg = dict(from_scratch_config)
+        else:
+            raw_cfg = (
+                dict(QWEN4_35B_DFLASH2_CONFIG)
+                if target_family == "qwen4"
+                else dict(QWEN38_27B_DFLASH2_CONFIG)
+            )
         cfg = parse_dflash2_config(raw_cfg)
-        model = cls["DFlash2DraftModel"](cfg).to(device=device, dtype=torch.bfloat16)
+        # Keep from-scratch master weights in FP32 so AdamW updates never underflow in BF16;
+        # run forward under CUDA BF16 autocast and cast exported tensors to BF16 on export only.
+        model = cls["DFlash2DraftModel"](cfg).to(device=device, dtype=torch.float32)
         # Standard small normal initialization matching initializer_range=0.02.
         for name, param in model.named_parameters():
             if "norm" in name:
@@ -2223,6 +2419,11 @@ def train_dflash2_distill(
                 torch.nn.init.normal_(param, mean=0.0, std=0.02)
         lora_modules = []
         mode_name = "from-scratch"
+        use_cuda_bf16_autocast = device.type == "cuda"
+        io_dtype = torch.bfloat16 if use_cuda_bf16_autocast else torch.float32
+
+    embed_weight = target_io["embed_tokens.weight"].to(device=device, dtype=io_dtype)
+    lm_head_weight = target_io["lm_head.weight"].to(device=device, dtype=io_dtype)
 
     # Build train/val split (deterministic 90/10 split per sample so val measures generalization).
     samples = list(manifest["samples"])
@@ -2241,7 +2442,7 @@ def train_dflash2_distill(
         seq_ids: Any, taps: Any, anchor_c: int
     ) -> tuple[Any, dict[str, float]]:
         ctx_start = max(0, anchor_c - max_ctx)
-        ctx_taps = taps[ctx_start:anchor_c].unsqueeze(0).to(device=device, dtype=torch.bfloat16)
+        ctx_taps = taps[ctx_start:anchor_c].unsqueeze(0).to(device=device, dtype=io_dtype)
         ctx_pos = torch.arange(ctx_start, anchor_c, device=device, dtype=torch.long)
         blk_pos = torch.arange(anchor_c, anchor_c + cfg.block_size, device=device, dtype=torch.long)
 
@@ -2252,10 +2453,16 @@ def train_dflash2_distill(
         blk_ids[0, 0] = anchor_tok
         blk_embeds = F.embedding(blk_ids, embed_weight)
 
-        draft_rows = model.forward_block(
-            ctx_taps, blk_embeds, ctx_positions=ctx_pos, blk_positions=blk_pos
-        )  # [1, B-1, H]
-        raw_logits = F.linear(draft_rows, lm_head_weight)  # [1, B-1, V]
+        autocast_ctx = (
+            torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+            if use_cuda_bf16_autocast
+            else contextlib.nullcontext()
+        )
+        with autocast_ctx:
+            draft_rows = model.forward_block(
+                ctx_taps, blk_embeds, ctx_positions=ctx_pos, blk_positions=blk_pos
+            )  # [1, B-1, H]
+            raw_logits = F.linear(draft_rows, lm_head_weight)  # [1, B-1, V]
         logits = model.transform_logits(raw_logits)
         targets = seq_ids[anchor_c + 1 : anchor_c + cfg.block_size].to(device=device, dtype=torch.long)
 
@@ -2280,9 +2487,10 @@ def train_dflash2_distill(
             pred_ids = seq_ids[anchor_c : anchor_c + cfg.block_size - 1].unsqueeze(0).to(
                 device=device, dtype=torch.long
             )
-            sel_scores = model.candidate_selector.score_gold_predecessors(
-                cand_ids, cand_unary, draft_rows, pred_ids
-            )  # [1, B-1, K]
+            with autocast_ctx:
+                sel_scores = model.candidate_selector.score_gold_predecessors(
+                    cand_ids, cand_unary, draft_rows, pred_ids
+                )  # [1, B-1, K]
             sel_per_pos = F.cross_entropy(sel_scores.squeeze(0), gold_idx, reduction="none")
             sel_loss = (sel_per_pos * pos_w).sum()
             total_loss = ce_loss + selector_loss_weight * sel_loss
@@ -2333,6 +2541,7 @@ def train_dflash2_distill(
     print(f"[train] baseline validation metrics: {json.dumps(baseline_val)}", flush=True)
 
     trainable = [p for p in model.parameters() if p.requires_grad]
+    trainable_dtypes = sorted({str(p.dtype).replace("torch.", "") for p in trainable})
     trainable_params = sum(p.numel() for p in trainable)
     optimizer = torch.optim.AdamW(trainable, lr=learning_rate, weight_decay=weight_decay)
 
@@ -2418,11 +2627,17 @@ def train_dflash2_distill(
     training_summary = {
         "mode": mode_name,
         "target_family": target_family,
+        "teacher_repo": resolved_teacher_repo,
+        "teacher_revision": resolved_teacher_revision,
+        "base_draft_repo": resolved_base_draft_repo,
+        "base_draft_revision": resolved_base_draft_revision,
         "lora_rank": lora_rank if mode_name == "lora" else None,
         "lora_alpha": lora_alpha if mode_name == "lora" else None,
         "lora_modules_wrapped": len(lora_modules),
         "lora_modules_merged": merged_layers,
         "trainable_parameters": trainable_params,
+        "trainable_dtypes": trainable_dtypes,
+        "autocast_bf16": use_cuda_bf16_autocast,
         "epochs": epochs,
         "pos_decay": pos_decay,
         "selector_loss_weight": selector_loss_weight,
@@ -2438,8 +2653,11 @@ def train_dflash2_distill(
         raw_cfg,
         output_checkpoint_dir,
         target_family=target_family,
-        teacher_repo=teacher_repo,
-        base_draft_repo=base_draft_repo if mode_name == "lora" else None,
+        target_spec=target_spec,
+        teacher_repo=resolved_teacher_repo,
+        teacher_revision=resolved_teacher_revision,
+        base_draft_repo=resolved_base_draft_repo,
+        base_draft_revision=resolved_base_draft_revision,
         training_summary=training_summary,
     )
     return {"training": training_summary, "validation": validation}
@@ -2448,6 +2666,20 @@ def train_dflash2_distill(
 # ---------------------------------------------------------------------------
 # Public Hub Publication (Reusing scripts/ci/publish_hf_tiers.py patterns)
 # ---------------------------------------------------------------------------
+
+
+def _validate_publish_repo(repo_id: str) -> str:
+    """Ensure ``publish_repo`` matches ``^SceneWorks/[A-Za-z0-9._-]+$`` without traversal."""
+    if (
+        not isinstance(repo_id, str)
+        or not PUBLISH_REPO_RE.fullmatch(repo_id)
+        or ".." in repo_id
+        or repo_id.split("/", 1)[1] in (".", "..")
+    ):
+        raise DistillError(
+            f"publish_repo must match ^SceneWorks/[A-Za-z0-9._-]+$ with no '..' traversal, got {repo_id!r}"
+        )
+    return repo_id
 
 
 def publish_dflash2_checkpoint(
@@ -2459,10 +2691,7 @@ def publish_dflash2_checkpoint(
     report_path: Path | None = None,
 ) -> dict[str, Any]:
     """Publish a validated Apache-2.0 DFlash2 checkpoint publicly under ``SceneWorks/``."""
-    if not repo_id.startswith("SceneWorks/"):
-        raise DistillError(
-            f"publish_repo must be under the SceneWorks/ organization, got {repo_id!r}"
-        )
+    _validate_publish_repo(repo_id)
     validate_source_license(repo_id, "Apache-2.0", role="publish target")
     validation = validate_exported_checkpoint(
         checkpoint_dir, target_family=target_family, require_license=True
@@ -2489,9 +2718,11 @@ def publish_dflash2_checkpoint(
         if ".cache" in rel.parts or any(part.startswith(".") for part in rel.parts):
             continue
         local[rel.as_posix()] = path
-    if "config.json" not in local or "model.safetensors" not in local or "LICENSE" not in local:
+    required_files = ("config.json", "model.safetensors", "LICENSE", "SOURCE_REVISION.json")
+    missing_files = [name for name in required_files if name not in local]
+    if missing_files:
         raise ContractValidationError(
-            f"checkpoint {checkpoint_dir} must contain config.json, model.safetensors, and LICENSE"
+            f"checkpoint {checkpoint_dir} is missing required publication files: {', '.join(missing_files)}"
         )
 
     api = HfApi()
@@ -2574,12 +2805,88 @@ def publish_dflash2_checkpoint(
 # ---------------------------------------------------------------------------
 
 
+def _parse_bounded_int(
+    req: Mapping[str, Any],
+    key: str,
+    default: int,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    raw = req.get(key, default)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise DistillError(f"`{key}` must be an integer, got {raw!r}")
+    if min_value is not None and raw < min_value:
+        raise DistillError(f"`{key}` must be >= {min_value}, got {raw}")
+    if max_value is not None and raw > max_value:
+        raise DistillError(f"`{key}` must be <= {max_value}, got {raw}")
+    return raw
+
+
+def _parse_bounded_float(
+    req: Mapping[str, Any],
+    key: str,
+    default: float,
+    *,
+    min_value: float | None = None,
+    min_inclusive: bool = True,
+    max_value: float | None = None,
+    max_inclusive: bool = True,
+) -> float:
+    raw = req.get(key, default)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise DistillError(f"`{key}` must be a finite number, got {raw!r}")
+    val = float(raw)
+    if not math.isfinite(val):
+        raise DistillError(f"`{key}` must be finite, got {raw!r}")
+    if min_value is not None:
+        if (val < min_value) if min_inclusive else (val <= min_value):
+            op = ">=" if min_inclusive else ">"
+            raise DistillError(f"`{key}` must be {op} {min_value}, got {val}")
+    if max_value is not None:
+        if (val > max_value) if max_inclusive else (val >= max_value):
+            op = "<=" if max_inclusive else "<"
+            raise DistillError(f"`{key}` must be {op} {max_value}, got {val}")
+    return val
+
+
+def _validate_local_source_path(raw_value: str, *, role: str) -> str:
+    """Require an absolute, normalized local filesystem path without URL schemes or traversal."""
+    if not raw_value or raw_value != raw_value.strip():
+        raise DistillError(f"local {role} path must be non-empty without surrounding whitespace: {raw_value!r}")
+    if any(ch in raw_value for ch in ("\x00", "\n", "\r")):
+        raise DistillError(f"local {role} path contains forbidden control characters: {raw_value!r}")
+    if URL_SCHEME_RE.match(raw_value):
+        raise DistillError(
+            f"URL schemes are forbidden in {role} source spec: {raw_value!r}; "
+            "use a pinned `hub:<org>/<repo>@<40-hex>` spec or an absolute local path"
+        )
+    if WINDOWS_ABS_PATH_RE.match(raw_value):
+        remainder = raw_value[2:]
+        segments = [seg for seg in re.split(r"[\\/]+", remainder) if seg]
+    elif raw_value.startswith("/") and not raw_value.startswith("//"):
+        if "\\" in raw_value:
+            raise DistillError(f"backslashes are forbidden in POSIX {role} path: {raw_value!r}")
+        segments = [seg for seg in raw_value.split("/") if seg]
+    else:
+        raise DistillError(
+            f"local {role} path must be an absolute local path, got {raw_value!r}"
+        )
+    if any(seg in (".", "..") for seg in segments):
+        raise DistillError(
+            f"local {role} path must be normalized with no '.' or '..' segments: {raw_value!r}"
+        )
+    return raw_value
+
+
 def _resolve_source_spec(
     raw_value: str,
     *,
     role: str,
     declared_license: str,
 ) -> dict[str, Any]:
+    if not isinstance(raw_value, str) or not raw_value or raw_value != raw_value.strip():
+        raise DistillError(f"{role} source spec must be a non-empty string, got {raw_value!r}")
     if raw_value in NAMED_PINS:
         repo, rev, pin_lic = NAMED_PINS[raw_value]
         validate_source_license(repo, pin_lic, role=role)
@@ -2590,21 +2897,39 @@ def _resolve_source_spec(
             "subfolder": "",
             "license": pin_lic,
         }
-    hub_match = HUB_PIN_RE.match(raw_value)
-    if hub_match:
+    if raw_value.startswith("hub:"):
+        hub_match = HUB_PIN_RE.match(raw_value)
+        if not hub_match:
+            raise DistillError(
+                f"malformed hub: spec for {role}: {raw_value!r}; "
+                "expected 'hub:<org>/<repo>@<40-hex>[/<subpath>]'"
+            )
         repo = hub_match.group("repo")
         rev = hub_match.group("rev")
-        subpath = (hub_match.group("subpath") or "").strip("/")
+        raw_subpath = hub_match.group("subpath") or ""
+        if raw_subpath:
+            if "\\" in raw_subpath or ":" in raw_subpath:
+                raise DistillError(
+                    f"invalid hub subpath for {role}: {raw_subpath!r} "
+                    "(backslashes and colons are forbidden)"
+                )
+            parts = raw_subpath.split("/")
+            if any(part in ("", ".", "..") for part in parts):
+                raise DistillError(
+                    f"invalid hub subpath for {role}: {raw_subpath!r} "
+                    "(empty, '.', and '..' segments are forbidden)"
+                )
         validate_source_license(repo, declared_license, role=role)
         return {
             "kind": "hub",
             "repository": repo,
             "revision": rev,
-            "subfolder": subpath,
+            "subfolder": raw_subpath,
             "license": declared_license,
         }
-    validate_source_license(raw_value, declared_license, role=role)
-    return {"kind": "local", "path": raw_value, "license": declared_license}
+    local_path = _validate_local_source_path(raw_value, role=role)
+    validate_source_license(local_path, declared_license, role=role)
+    return {"kind": "local", "path": local_path, "license": declared_license}
 
 
 def plan_workflow_request(
@@ -2669,11 +2994,35 @@ def plan_workflow_request(
         )
 
     domains = list(req.get("domains", ["describer_json", "h3_expand"]))
-    max_prompts = int(req.get("max_prompts_per_domain", 48))
-    if max_prompts <= 0 or max_prompts > len(DESCRIBER_TRAINING_SCENES):
-        raise DistillError(
-            f"max_prompts_per_domain must be in 1..{len(DESCRIBER_TRAINING_SCENES)}, got {max_prompts}"
-        )
+    max_prompts = _parse_bounded_int(
+        req,
+        "max_prompts_per_domain",
+        48,
+        min_value=1,
+        max_value=len(DESCRIBER_TRAINING_SCENES),
+    )
+    max_new_tokens_extract = _parse_bounded_int(req, "max_new_tokens_extract", 320, min_value=1)
+    lora_rank = _parse_bounded_int(req, "lora_rank", 32, min_value=1)
+    lora_alpha = _parse_bounded_float(req, "lora_alpha", 64.0, min_value=0.0, min_inclusive=False)
+    lora_dropout = _parse_bounded_float(
+        req, "lora_dropout", 0.0, min_value=0.0, min_inclusive=True, max_value=1.0, max_inclusive=False
+    )
+    epochs = _parse_bounded_int(req, "epochs", 4, min_value=1)
+    batch_size = _parse_bounded_int(req, "batch_size", 4, min_value=1)
+    grad_accum = _parse_bounded_int(req, "grad_accum", 4, min_value=1)
+    learning_rate = _parse_bounded_float(
+        req, "learning_rate", 2e-4, min_value=0.0, min_inclusive=False
+    )
+    pos_decay = _parse_bounded_float(
+        req, "pos_decay", 0.85, min_value=0.0, min_inclusive=False, max_value=1.0, max_inclusive=True
+    )
+    selector_loss_weight = _parse_bounded_float(
+        req, "selector_loss_weight", 0.25, min_value=0.0, min_inclusive=True
+    )
+    seed = _parse_bounded_int(req, "seed", 42)
+    bench_max_new_tokens = _parse_bounded_int(req, "bench_max_new_tokens", 256, min_value=1)
+    bench_repeats = _parse_bounded_int(req, "bench_repeats", 3, min_value=1)
+    wait_minutes = _parse_bounded_float(req, "wait_minutes", 60.0, min_value=0.0, min_inclusive=True)
 
     # Validate prompt disjointness and license cleanliness up front during planning.
     prompts = build_training_prompts(domains=domains, max_prompts_per_domain=max_prompts)
@@ -2681,11 +3030,10 @@ def plan_workflow_request(
 
     publish = bool(req.get("publish", False))
     publish_repo = str(req.get("publish_repo", "SceneWorks/qwen3.8-27b-dflash2-domain"))
+    _validate_publish_repo(publish_repo)
     if publish:
         if mode != "distill":
             raise DistillError("`publish: true` is only allowed with `mode: 'distill'`")
-        if not publish_repo.startswith("SceneWorks/"):
-            raise DistillError(f"`publish_repo` must start with 'SceneWorks/', got {publish_repo!r}")
         validate_source_license(publish_repo, "Apache-2.0", role="publish target")
 
     bench_precisions = list(req.get("bench_precisions", ["q8", "q4"]))
@@ -2717,7 +3065,7 @@ def plan_workflow_request(
             "subfolder": distilled_spec["subfolder"],
         }
 
-    plan = {
+    plan: dict[str, Any] = {
         "mode": mode,
         "target_family": target_family,
         "from_scratch": from_scratch,
@@ -2726,28 +3074,30 @@ def plan_workflow_request(
         "distilled_draft": distilled_spec,
         "domains": domains,
         "max_prompts_per_domain": max_prompts,
-        "max_new_tokens_extract": int(req.get("max_new_tokens_extract", 320)),
-        "lora_rank": int(req.get("lora_rank", 32)),
-        "lora_alpha": float(req.get("lora_alpha", 64.0)),
-        "lora_dropout": float(req.get("lora_dropout", 0.0)),
-        "epochs": int(req.get("epochs", 4)),
-        "batch_size": int(req.get("batch_size", 4)),
-        "grad_accum": int(req.get("grad_accum", 4)),
-        "learning_rate": float(req.get("learning_rate", 2e-4)),
-        "pos_decay": float(req.get("pos_decay", 0.85)),
-        "selector_loss_weight": float(req.get("selector_loss_weight", 0.25)),
-        "seed": int(req.get("seed", 42)),
+        "max_new_tokens_extract": max_new_tokens_extract,
+        "lora_rank": lora_rank,
+        "lora_alpha": lora_alpha,
+        "lora_dropout": lora_dropout,
+        "epochs": epochs,
+        "batch_size": batch_size,
+        "grad_accum": grad_accum,
+        "learning_rate": learning_rate,
+        "pos_decay": pos_decay,
+        "selector_loss_weight": selector_loss_weight,
+        "seed": seed,
         "publish": publish,
         "publish_repo": publish_repo,
         "run_bench": bool(req.get("run_bench", mode != "preflight")),
         "bench_precisions": bench_precisions,
         "bench_prompt_sets": bench_prompt_sets,
-        "bench_max_new_tokens": int(req.get("bench_max_new_tokens", 256)),
-        "bench_repeats": int(req.get("bench_repeats", 3)),
-        "wait_minutes": float(req.get("wait_minutes", 60.0)),
+        "bench_max_new_tokens": bench_max_new_tokens,
+        "bench_repeats": bench_repeats,
+        "wait_minutes": wait_minutes,
         "disjoint": disjoint,
         "hub_snapshots": hub_snapshots,
     }
+    if hub_snapshots:
+        plan["asset_setup"] = "hub-snapshots"
     if output_dir is not None:
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -2757,7 +3107,7 @@ def plan_workflow_request(
 
 def _locked_cuda_python() -> str:
     """Resolve the hash-locked PyTorch/transformers/huggingface_hub interpreter via uv."""
-    script = str(REPOSITORY / "scripts/release/gemma4_reference.py")
+    script = str(REPOSITORY / "scripts/release/qwen4_reference.py")
     subprocess.run(
         ["uv", "sync", "--locked", "--no-build", "--python", sys.executable, "--script", script],
         check=True,
@@ -2789,6 +3139,47 @@ def _resolve_staged_path(spec: Mapping[str, Any] | None, env_var: str) -> Path |
     if not val:
         raise DistillError(f"staged Hub snapshot environment variable {env_var} is unset")
     return Path(val)
+
+
+def _source_provenance(spec: Mapping[str, Any] | None) -> tuple[str | None, str | None]:
+    """Return ``(repo_or_path, revision_or_none)`` from a planned source spec."""
+    if spec is None:
+        return None, None
+    if spec.get("kind") == "hub":
+        return str(spec["repository"]), str(spec["revision"])
+    return str(spec["path"]), None
+
+
+def _build_speculative_bench_env(
+    *,
+    base_env: Mapping[str, str],
+    teacher_path: Path,
+    draft_dir: Path,
+    precision: str,
+    prompt_set: str,
+    max_new_tokens: int,
+    repeats: int,
+    output_path: Path,
+) -> dict[str, str]:
+    """Build environment bindings for ``candle-llm``'s ``speculative_bench``."""
+    bench_env = {
+        **base_env,
+        "SPECULATIVE_BENCH_SNAPSHOT": str(teacher_path),
+        "SPECULATIVE_BENCH_DRAFT": str(draft_dir),
+        "SPECULATIVE_BENCH_DRAFT_QUANTIZE": precision,
+        "SPECULATIVE_BENCH_PROMPT_SET": prompt_set,
+        "SPECULATIVE_BENCH_NEW_TOKENS": str(max_new_tokens),
+        "SPECULATIVE_BENCH_REPEATS": str(repeats),
+        "SPECULATIVE_BENCH_OPTIONS": json.dumps(
+            ["off", {"proposer": "block_draft", "depth": "recommended"}]
+        ),
+        "SPECULATIVE_BENCH_OUTPUT": str(output_path),
+    }
+    if prompt_set == "describer_json":
+        bench_env["SPECULATIVE_BENCH_CONSTRAINT"] = "json"
+    elif prompt_set == "h3_expand":
+        bench_env["SPECULATIVE_BENCH_CONSTRAINT"] = "h3_expand_schema"
+    return bench_env
 
 
 def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
@@ -2838,6 +3229,8 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
         if mode == "distill":
             dataset_dir = scratch_dir / "dataset"
             exported_dir = scratch_dir / "exported-dflash2"
+            teacher_repo, teacher_revision = _source_provenance(plan["teacher"])
+            base_draft_repo, base_draft_revision = _source_provenance(plan["base_draft"])
             extract_cmd = [
                 cuda_python,
                 str(Path(__file__).resolve()),
@@ -2857,6 +3250,10 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
                 "--seed",
                 str(plan["seed"]),
             ]
+            if teacher_repo:
+                extract_cmd.extend(["--teacher-repo", teacher_repo])
+            if teacher_revision:
+                extract_cmd.extend(["--teacher-revision", teacher_revision])
             subprocess.run(extract_cmd, check=True, env=card_env)
 
             train_cmd = [
@@ -2892,10 +3289,18 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
                 "--summary-out",
                 str(output_dir / "distill-summary.json"),
             ]
+            if teacher_repo:
+                train_cmd.extend(["--teacher-repo", teacher_repo])
+            if teacher_revision:
+                train_cmd.extend(["--teacher-revision", teacher_revision])
             if plan["from_scratch"]:
                 train_cmd.append("--from-scratch")
             else:
                 train_cmd.extend(["--init-from-draft", str(base_draft_path)])
+                if base_draft_repo:
+                    train_cmd.extend(["--base-draft-repo", base_draft_repo])
+                if base_draft_revision:
+                    train_cmd.extend(["--base-draft-revision", base_draft_revision])
             subprocess.run(train_cmd, check=True, env=card_env)
 
             # Strict Python BlockDraftConfig + Q8/Q4 contract verification.
@@ -2955,23 +3360,16 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
                     docs: dict[str, Path] = {}
                     for arm, draft_dir in (("base", base_draft_path), ("distilled", distilled_path)):
                         doc_path = bench_dir / f"{arm}-{prompt_set}-{prec}.json"
-                        bench_env = {
-                            **card_env,
-                            "SPECULATIVE_BENCH_SNAPSHOT": str(teacher_path),
-                            "SPECULATIVE_BENCH_DRAFT": str(draft_dir),
-                            "SPECULATIVE_BENCH_DRAFT_QUANTIZE": prec,
-                            "SPECULATIVE_BENCH_PROMPT_SET": prompt_set,
-                            "SPECULATIVE_BENCH_MAX_NEW_TOKENS": str(plan["bench_max_new_tokens"]),
-                            "SPECULATIVE_BENCH_REPEATS": str(plan["bench_repeats"]),
-                            "SPECULATIVE_BENCH_OPTIONS": json.dumps(
-                                ["off", {"proposer": "block_draft", "depth": "recommended"}]
-                            ),
-                            "SPECULATIVE_BENCH_OUTPUT": str(doc_path),
-                        }
-                        if prompt_set == "describer_json":
-                            bench_env["SPECULATIVE_BENCH_CONSTRAINT"] = "json"
-                        elif prompt_set == "h3_expand":
-                            bench_env["SPECULATIVE_BENCH_CONSTRAINT"] = "h3_expand_schema"
+                        bench_env = _build_speculative_bench_env(
+                            base_env=card_env,
+                            teacher_path=teacher_path,
+                            draft_dir=draft_dir,
+                            precision=prec,
+                            prompt_set=prompt_set,
+                            max_new_tokens=int(plan["bench_max_new_tokens"]),
+                            repeats=int(plan["bench_repeats"]),
+                            output_path=doc_path,
+                        )
                         subprocess.run(
                             [
                                 "cargo",
@@ -3055,6 +3453,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ext.add_argument("--max-new-tokens", type=int, default=320)
     p_ext.add_argument("--seed", type=int, default=42)
     p_ext.add_argument("--teacher-license", default="Apache-2.0")
+    p_ext.add_argument("--teacher-repo", default=None)
+    p_ext.add_argument("--teacher-revision", default=None)
 
     p_tr = sub.add_parser("train", help="Distill DFlash2 via LoRA or from-scratch & export BF16")
     p_tr.add_argument("--dataset", type=Path, required=True)
@@ -3063,6 +3463,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--init-from-draft", type=Path, default=None)
     p_tr.add_argument("--from-scratch", action="store_true")
     p_tr.add_argument("--draft-license", default="Apache-2.0")
+    p_tr.add_argument("--teacher-repo", default=None)
+    p_tr.add_argument("--teacher-revision", default=None)
+    p_tr.add_argument("--base-draft-repo", default=None)
+    p_tr.add_argument("--base-draft-revision", default=None)
     p_tr.add_argument("--lora-rank", type=int, default=32)
     p_tr.add_argument("--lora-alpha", type=float, default=64.0)
     p_tr.add_argument("--lora-dropout", type=float, default=0.0)
@@ -3121,6 +3525,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_new_tokens=args.max_new_tokens,
             seed=args.seed,
             teacher_license=args.teacher_license,
+            teacher_repo=args.teacher_repo,
+            teacher_revision=args.teacher_revision,
         )
         print(json.dumps({"extracted_samples": len(manifest["samples"])}, indent=2))
         return 0
@@ -3132,6 +3538,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             init_from_draft=args.init_from_draft,
             from_scratch=args.from_scratch,
             draft_license=args.draft_license,
+            teacher_repo=args.teacher_repo,
+            teacher_revision=args.teacher_revision,
+            base_draft_repo=args.base_draft_repo,
+            base_draft_revision=args.base_draft_revision,
             lora_rank=args.lora_rank,
             lora_alpha=args.lora_alpha,
             lora_dropout=args.lora_dropout,

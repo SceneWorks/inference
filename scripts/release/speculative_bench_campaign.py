@@ -3887,6 +3887,34 @@ def _row_metrics(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _is_greedy_sampling(row: dict[str, Any], doc: dict[str, Any]) -> bool:
+    """Detect greedy sampling per-row (matching ``core_llm::Sampling::is_greedy``)."""
+    sampling = row.get("sampling")
+    if sampling is None:
+        sampling = doc.get("sampling")
+    if sampling == "greedy":
+        return True
+    if isinstance(sampling, dict):
+        temperature = sampling.get("temperature")
+        return (
+            not isinstance(temperature, bool)
+            and isinstance(temperature, (int, float))
+            and math.isfinite(temperature)
+            and temperature <= 0.0
+        )
+    return False
+
+
+def _nonempty_token_digest(row: dict[str, Any]) -> str | None:
+    """Return a non-empty ``BenchRow.token_digest`` string (``<fnv1a64>:<count>``), or ``None``."""
+    digest = row.get("token_digest")
+    if isinstance(digest, str):
+        cleaned = digest.strip()
+        if cleaned:
+            return cleaned
+    return None
+
+
 def compare_draft_documents(
     *,
     base_path: Path,
@@ -3906,13 +3934,13 @@ def compare_draft_documents(
             f"no shared block_draft prompt rows between {base_path} and {candidate_path}"
         )
 
-    is_greedy = base_doc.get("sampling") == "greedy" and cand_doc.get("sampling") == "greedy"
     prompt_rows: list[dict[str, Any]] = []
     decode_ratios: list[float] = []
     wall_speedups: list[float] = []
     base_acc_list: list[float] = []
     cand_acc_list: list[float] = []
-    all_greedy_ok: bool | None = True if is_greedy else None
+    any_greedy = False
+    all_greedy_ok = True
 
     for pid in shared_prompts:
         b_row = base_drafts[pid]
@@ -3952,12 +3980,25 @@ def compare_draft_documents(
         b_vs_off = (b_tok_s / b_off_tok_s) if (b_tok_s and b_off_tok_s) else None
         c_vs_off = (c_tok_s / c_off_tok_s) if (c_tok_s and c_off_tok_s) else None
 
+        row_is_greedy = _is_greedy_sampling(b_row, base_doc) and _is_greedy_sampling(c_row, cand_doc)
         greedy_identical: bool | None = None
-        if is_greedy:
-            b_toks = b_row.get("output_tokens")
-            c_toks = c_row.get("output_tokens")
-            off_toks = base_offs[pid].get("output_tokens") if pid in base_offs else None
-            greedy_identical = (b_toks == c_toks) and (off_toks is None or c_toks == off_toks)
+        if row_is_greedy:
+            any_greedy = True
+            b_digest = _nonempty_token_digest(b_row)
+            c_digest = _nonempty_token_digest(c_row)
+            if b_digest is None or c_digest is None:
+                # Fail closed when a greedy row omits or empties `token_digest`.
+                greedy_identical = False
+            else:
+                greedy_identical = b_digest == c_digest
+                if pid in base_offs and _is_greedy_sampling(base_offs[pid], base_doc):
+                    base_off_digest = _nonempty_token_digest(base_offs[pid])
+                    if base_off_digest is None or c_digest != base_off_digest:
+                        greedy_identical = False
+                if pid in cand_offs and _is_greedy_sampling(cand_offs[pid], cand_doc):
+                    cand_off_digest = _nonempty_token_digest(cand_offs[pid])
+                    if cand_off_digest is None or c_digest != cand_off_digest:
+                        greedy_identical = False
             if not greedy_identical:
                 all_greedy_ok = False
 
@@ -4006,7 +4047,7 @@ def compare_draft_documents(
             ),
             "geomean_decode_tok_s_ratio": _geomean(decode_ratios),
             "geomean_wall_ms_speedup": _geomean(wall_speedups),
-            "all_greedy_identical": all_greedy_ok,
+            "all_greedy_identical": all_greedy_ok if any_greedy else None,
         },
     }
 

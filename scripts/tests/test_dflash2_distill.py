@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import yaml
 
+from scripts.ci import stage_pinned_hub_snapshots as stager
 from scripts.release import dflash2_distill as mod
 from scripts.release import speculative_bench_campaign as camp
 
@@ -321,6 +326,7 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
             preflight = mod.plan_workflow_request("{}", output_dir=out)
             self.assertEqual(preflight["mode"], "preflight")
             self.assertFalse(preflight["publish"])
+            self.assertEqual(preflight["asset_setup"], "hub-snapshots")
             self.assertIn("DFLASH2_TEACHER_SNAPSHOT", preflight["hub_snapshots"])
             self.assertIn("DFLASH2_BASE_DRAFT_SNAPSHOT", preflight["hub_snapshots"])
 
@@ -333,8 +339,20 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
                 }
             )
             self.assertEqual(distill["mode"], "distill")
+            self.assertEqual(distill["asset_setup"], "hub-snapshots")
             self.assertTrue(distill["publish"])
             self.assertTrue(distill["run_bench"])
+
+            # Local-only plan has no hub_snapshots and omits asset_setup.
+            local_plan = mod.plan_workflow_request(
+                {
+                    "mode": "preflight",
+                    "teacher": "/weights/qwen38",
+                    "init_from_draft": r"D:\weights\qwen38-dflash2",
+                }
+            )
+            self.assertEqual(local_plan["hub_snapshots"], {})
+            self.assertNotIn("asset_setup", local_plan)
 
             # Publishing outside SceneWorks/ is refused.
             with self.assertRaises(mod.DistillError):
@@ -354,6 +372,7 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
             )
             self.assertTrue(q4_plan["from_scratch"])
             self.assertIsNone(q4_plan["base_draft"])
+            self.assertEqual(q4_plan["asset_setup"], "hub-snapshots")
 
             # Fine-tuning from RadixArk's undeclared-license Qwen4 draft is strictly refused.
             with self.assertRaises(mod.LicenseComplianceError):
@@ -366,6 +385,223 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
                         "init_from_draft": f"hub:RadixArk/Qwen4-35B-A3B-Dflash2@{'b' * 40}",
                     }
                 )
+
+    def test_stage_pinned_hub_snapshots_accepts_planned_json(self) -> None:
+        """Exercise stage_pinned_hub_snapshots.py's plan validation directly on plan.json."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            hub_dir = root / "hub"
+            runner_temp = root / "runner_temp"
+            github_env = root / "github_env"
+            hub_dir.mkdir()
+            runner_temp.mkdir()
+            github_env.write_text("", encoding="utf-8")
+
+            plan = mod.plan_workflow_request("{}", output_dir=out_dir)
+            plan_path = out_dir / "plan.json"
+            self.assertEqual(plan["asset_setup"], "hub-snapshots")
+
+            captured_snapshots: dict = {}
+
+            def _fake_stage(snapshots: dict, hub: Path, *, native_home=None) -> dict:
+                captured_snapshots.update(snapshots)
+                return {
+                    name: {
+                        **pin,
+                        "path": str(hub / name.lower()),
+                        "status": "verified",
+                        "fetched": [],
+                        "kept_existing": [],
+                        "placed_by_another_job": [],
+                        "manifest_sha256": "0" * 64,
+                        "files": {},
+                    }
+                    for name, pin in snapshots.items()
+                }
+
+            env = {
+                "GITHUB_ENV": str(github_env),
+                "RUNNER_TEMP": str(runner_temp),
+                "MODEL_PROOF_HUB_ROOT": str(hub_dir),
+            }
+            with (
+                mock.patch.object(sys, "argv", ["stage_pinned_hub_snapshots.py", "--plan", str(plan_path)]),
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.object(stager, "stage", side_effect=_fake_stage),
+            ):
+                rc = stager.main()
+
+            self.assertEqual(rc, 0)
+            self.assertIn("DFLASH2_TEACHER_SNAPSHOT", captured_snapshots)
+            self.assertIn("DFLASH2_BASE_DRAFT_SNAPSHOT", captured_snapshots)
+            written_env = github_env.read_text(encoding="utf-8")
+            self.assertIn("DFLASH2_TEACHER_SNAPSHOT=", written_env)
+            self.assertIn("DFLASH2_BASE_DRAFT_SNAPSHOT=", written_env)
+            self.assertTrue((runner_temp / "model-proof-hub-snapshots.json").is_file())
+
+    def test_request_validation_rejects_malformed_specs_paths_repos_and_bounds(self) -> None:
+        valid_rev = "a" * 40
+        # 1. Malformed hub: specs and unsafe subpaths must fail closed.
+        bad_hub_specs = [
+            "hub:huihui-ai/Huihui-Qwen3.8-27B-abliterated@deadbeef",  # short SHA
+            "hub:huihui-ai/Huihui-Qwen3.8-27B-abliterated",  # missing @rev
+            "hub:badrepo@" + valid_rev,  # missing org/
+            f"hub:huihui-ai/Huihui-Qwen3.8-27B-abliterated@{valid_rev}/../escape",
+            f"hub:huihui-ai/Huihui-Qwen3.8-27B-abliterated@{valid_rev}/a/./b",
+            f"hub:huihui-ai/Huihui-Qwen3.8-27B-abliterated@{valid_rev}/a\\b",
+            f"hub:huihui-ai/Huihui-Qwen3.8-27B-abliterated@{valid_rev}/a//b",
+            f"hub:huihui-ai/Huihui-Qwen3.8-27B-abliterated@{valid_rev}/a:b",
+        ]
+        for spec in bad_hub_specs:
+            with self.subTest(hub_spec=spec):
+                with self.assertRaises(mod.DistillError):
+                    mod.plan_workflow_request({"mode": "preflight", "teacher": spec})
+
+        # 2. URL schemes, relative paths, and traversal in local paths must be refused.
+        bad_local_specs = [
+            "http://example.com/model",
+            "https://huggingface.co/org/model",
+            "file:///weights/qwen38",
+            "file:/weights/qwen38",
+            "s3://bucket/model",
+            "weights/qwen38",
+            "./weights/qwen38",
+            "../weights/qwen38",
+            "/weights/../etc/passwd",
+            "/weights/./qwen38",
+            "/weights/foo\\bar",
+            r"D:\weights\..\secret",
+            r"D:\weights\.\qwen38",
+            "//server/share/model",
+        ]
+        for spec in bad_local_specs:
+            with self.subTest(local_spec=spec):
+                with self.assertRaises(mod.DistillError):
+                    mod.plan_workflow_request({"mode": "preflight", "teacher": spec})
+
+        # 3. Invalid publish_repo values must be rejected in both planning and publication.
+        bad_publish_repos = [
+            "other-org/draft",
+            "SceneWorks/",
+            "SceneWorks/sub/path",
+            "SceneWorks/bad name",
+            "SceneWorks/..",
+            "SceneWorks/foo..bar",
+            "SceneWorks/draft?query=1",
+        ]
+        for repo in bad_publish_repos:
+            with self.subTest(publish_repo=repo):
+                with self.assertRaises(mod.DistillError):
+                    mod.plan_workflow_request(
+                        {"mode": "distill", "publish": True, "publish_repo": repo}
+                    )
+                with self.assertRaises(mod.DistillError):
+                    mod.publish_dflash2_checkpoint(Path("/nonexistent"), repo, "msg")
+
+        # 4. Out-of-bounds or mistyped numeric hyperparameters must be rejected.
+        bad_hparams = [
+            {"epochs": 0},
+            {"epochs": -1},
+            {"epochs": True},
+            {"lora_rank": 0},
+            {"lora_alpha": 0.0},
+            {"lora_dropout": -0.1},
+            {"lora_dropout": 1.0},
+            {"batch_size": 0},
+            {"grad_accum": 0},
+            {"learning_rate": 0.0},
+            {"learning_rate": -1e-4},
+            {"learning_rate": float("nan")},
+            {"pos_decay": 0.0},
+            {"pos_decay": 1.01},
+            {"selector_loss_weight": -0.01},
+            {"max_new_tokens_extract": 0},
+            {"bench_max_new_tokens": 0},
+            {"bench_repeats": 0},
+            {"wait_minutes": -1.0},
+        ]
+        for override in bad_hparams:
+            with self.subTest(override=override):
+                with self.assertRaises(mod.DistillError):
+                    mod.plan_workflow_request({"mode": "preflight", **override})
+
+    def test_speculative_bench_env_uses_new_tokens_not_max_new_tokens(self) -> None:
+        env_json = mod._build_speculative_bench_env(
+            base_env={"CUDA_VISIBLE_DEVICES": "0"},
+            teacher_path=Path("/weights/teacher"),
+            draft_dir=Path("/weights/draft"),
+            precision="q8",
+            prompt_set="describer_json",
+            max_new_tokens=256,
+            repeats=3,
+            output_path=Path("/out/base.json"),
+        )
+        self.assertEqual(env_json["SPECULATIVE_BENCH_NEW_TOKENS"], "256")
+        self.assertNotIn("SPECULATIVE_BENCH_MAX_NEW_TOKENS", env_json)
+        self.assertEqual(env_json["SPECULATIVE_BENCH_REPEATS"], "3")
+        self.assertEqual(env_json["SPECULATIVE_BENCH_CONSTRAINT"], "json")
+
+        env_h3 = mod._build_speculative_bench_env(
+            base_env={},
+            teacher_path=Path("/weights/teacher"),
+            draft_dir=Path("/weights/draft"),
+            precision="q4",
+            prompt_set="h3_expand",
+            max_new_tokens=192,
+            repeats=2,
+            output_path=Path("/out/h3.json"),
+        )
+        self.assertEqual(env_h3["SPECULATIVE_BENCH_NEW_TOKENS"], "192")
+        self.assertNotIn("SPECULATIVE_BENCH_MAX_NEW_TOKENS", env_h3)
+        self.assertEqual(env_h3["SPECULATIVE_BENCH_CONSTRAINT"], "h3_expand_schema")
+
+    def test_teacher_tap_hook_selection_for_qwen35_and_qwen4(self) -> None:
+        dummy_layers = [
+            SimpleNamespace(idx=i, input_layernorm=SimpleNamespace(layer_idx=i, kind="ln"))
+            for i in range(40)
+        ]
+        q35_hooks = mod._select_teacher_tap_hooks(
+            dummy_layers, target_family="qwen35", target_layer_ids=(5, 19, 33)
+        )
+        self.assertEqual(
+            [(tid, m.idx, kind) for tid, m, kind in q35_hooks],
+            [(5, 5, "post"), (19, 19, "post"), (33, 33, "post")],
+        )
+
+        q4_hooks = mod._select_teacher_tap_hooks(
+            dummy_layers, target_family="qwen4", target_layer_ids=(19, 23, 27, 31, 35)
+        )
+        self.assertEqual(
+            [(tid, m.layer_idx, m.kind, kind) for tid, m, kind in q4_hooks],
+            [
+                (19, 20, "ln", "pre"),
+                (23, 24, "ln", "pre"),
+                (27, 28, "ln", "pre"),
+                (31, 32, "ln", "pre"),
+                (35, 36, "ln", "pre"),
+            ],
+        )
+
+        # Missing input_layernorm on Qwen4 fails loudly.
+        broken_layers = [SimpleNamespace(idx=i) for i in range(40)]
+        with self.assertRaises(mod.ContractValidationError):
+            mod._select_teacher_tap_hooks(
+                broken_layers, target_family="qwen4", target_layer_ids=(19,)
+            )
+
+        # Qwen4 teacher loading delegates to qwen4_reference.load (MappedRows mmap n-gram table).
+        fake_model = object()
+        fake_q4_ref = SimpleNamespace(load=mock.Mock(return_value=fake_model))
+        with (
+            mock.patch.object(mod, "_require_torch", return_value=(None, None, None)),
+            mock.patch.dict(sys.modules, {"scripts.release.qwen4_reference": fake_q4_ref}),
+        ):
+            loaded = mod._load_teacher_model(
+                Path("/weights/qwen4"), target_family="qwen4", device="cuda"
+            )
+        self.assertIs(loaded, fake_model)
+        fake_q4_ref.load.assert_called_once_with(Path("/weights/qwen4"), "cuda")
 
     def test_real_weights_workflow_wiring_and_input_cap(self) -> None:
         rw_path = REPO / ".github" / "workflows" / "real-weights.yml"
@@ -386,39 +622,65 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
         self.assertEqual(job["runs-on"], ["self-hosted", "windows", "cuda", "real-weights"])
 
     def test_paired_draft_comparison_metrics_and_greedy_parity(self) -> None:
-        def _make_doc(acc: float, tok_s: float, wall_ms: float, tokens: list[int], sampling: str = "greedy") -> dict:
+        greedy_sampling = {
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "presence_penalty": 0.0,
+            "repetition_penalty": 1.0,
+            "repetition_context": 0,
+        }
+
+        def _make_doc(
+            acc: float,
+            tok_s: float,
+            wall_ms: float,
+            draft_digest: str | None,
+            *,
+            off_digest: str | None = "deadbeef01234567:256",
+            doc_sampling: dict | str = greedy_sampling,
+            row_sampling: dict | None = None,
+        ) -> dict:
+            off_row: dict = {
+                "prompt_id": "describer_json_scene",
+                "class": "describer_json",
+                "requested": "off",
+                "prompt_tokens": 100,
+                "generated_tokens": 256,
+                "sampling": row_sampling if row_sampling is not None else doc_sampling,
+                "samples": [{"decode_tok_s": 40.0, "wall_ms": 6000.0, "prefix_hit_tokens": 0}],
+            }
+            if off_digest is not None:
+                off_row["token_digest"] = off_digest
+            draft_row: dict = {
+                "prompt_id": "describer_json_scene",
+                "class": "describer_json",
+                "requested": {"proposer": "block_draft", "depth": "recommended"},
+                "prompt_tokens": 100,
+                "mean_accepted_length": acc,
+                "generated_tokens": 256,
+                "verify_steps": 64,
+                "draft": {"source": "draft", "format": "dflash2", "precision": "q8"},
+                "draft_time": {"per_call_ms": 3.2},
+                "sampling": row_sampling if row_sampling is not None else doc_sampling,
+                "samples": [{"decode_tok_s": tok_s, "wall_ms": wall_ms, "prefix_hit_tokens": 0}],
+            }
+            if draft_digest is not None:
+                draft_row["token_digest"] = draft_digest
             return {
+                "schema": "speculative-bench/v1",
                 "backend": "candle-cuda",
                 "prompt_set": "describer_json",
-                "sampling": sampling,
-                "rows": [
-                    {
-                        "prompt_id": "describer_json_scene",
-                        "requested": "off",
-                        "prompt_tokens": 100,
-                        "output_tokens": [1, 2, 3, 4],
-                        "samples": [{"decode_tok_s": 40.0, "wall_ms": 6000.0, "prefix_hit_tokens": 0}],
-                    },
-                    {
-                        "prompt_id": "describer_json_scene",
-                        "requested": {"proposer": "block_draft", "depth": "recommended"},
-                        "prompt_tokens": 100,
-                        "mean_accepted_length": acc,
-                        "generated_tokens": 256,
-                        "verify_steps": 64,
-                        "draft": {"format": "dflash2", "precision": "q8"},
-                        "draft_time": {"per_call_ms": 3.2},
-                        "output_tokens": tokens,
-                        "samples": [{"decode_tok_s": tok_s, "wall_ms": wall_ms, "prefix_hit_tokens": 0}],
-                    },
-                ],
+                "sampling": doc_sampling,
+                "rows": [off_row, draft_row],
             }
 
         with tempfile.TemporaryDirectory() as tmp:
             base_p = Path(tmp) / "base.json"
             cand_p = Path(tmp) / "distilled.json"
-            base_p.write_text(json.dumps(_make_doc(2.4, 80.0, 3200.0, [1, 2, 3, 4])), encoding="utf-8")
-            cand_p.write_text(json.dumps(_make_doc(3.6, 108.0, 2400.0, [1, 2, 3, 4])), encoding="utf-8")
+            digest_ok = "deadbeef01234567:256"
+            base_p.write_text(json.dumps(_make_doc(2.4, 80.0, 3200.0, digest_ok)), encoding="utf-8")
+            cand_p.write_text(json.dumps(_make_doc(3.6, 108.0, 2400.0, digest_ok)), encoding="utf-8")
 
             report = camp.compare_draft_documents(
                 base_path=base_p,
@@ -435,22 +697,61 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
             self.assertIn("describer_json_scene", md)
             self.assertIn("+1.20", md)
 
-            # Greedy token mismatch must be flagged (E1).
-            cand_p.write_text(json.dumps(_make_doc(3.6, 108.0, 2400.0, [1, 2, 3, 99])), encoding="utf-8")
+            # Greedy token_digest mismatch between base and candidate must fail (E1).
+            cand_p.write_text(
+                json.dumps(_make_doc(3.6, 108.0, 2400.0, "cafebabe89abcdef:256")), encoding="utf-8"
+            )
             bad = camp.compare_draft_documents(base_path=base_p, candidate_path=cand_p)
             self.assertFalse(bad["aggregate"]["all_greedy_identical"])
 
+            # Greedy mismatch against `off` row must also fail (E1).
+            base_p.write_text(
+                json.dumps(_make_doc(2.4, 80.0, 3200.0, digest_ok, off_digest="0000000000000001:256")),
+                encoding="utf-8",
+            )
+            cand_p.write_text(
+                json.dumps(_make_doc(3.6, 108.0, 2400.0, digest_ok, off_digest=digest_ok)),
+                encoding="utf-8",
+            )
+            bad_off = camp.compare_draft_documents(base_path=base_p, candidate_path=cand_p)
+            self.assertFalse(bad_off["aggregate"]["all_greedy_identical"])
 
-@unittest.skipUnless(_has_torch_and_safetensors(), "torch + safetensors not installed in this Python")
+            # Missing or empty token_digest under greedy sampling must fail closed!
+            base_p.write_text(json.dumps(_make_doc(2.4, 80.0, 3200.0, digest_ok)), encoding="utf-8")
+            for missing_val in (None, ""):
+                cand_p.write_text(
+                    json.dumps(_make_doc(3.6, 108.0, 2400.0, missing_val)), encoding="utf-8"
+                )
+                missing_rep = camp.compare_draft_documents(base_path=base_p, candidate_path=cand_p)
+                self.assertFalse(missing_rep["aggregate"]["all_greedy_identical"])
+
+            # Per-row non-greedy sampling override disables greedy parity check.
+            stochastic = {**greedy_sampling, "temperature": 0.7}
+            base_p.write_text(
+                json.dumps(_make_doc(2.4, 80.0, 3200.0, None, row_sampling=stochastic)),
+                encoding="utf-8",
+            )
+            cand_p.write_text(
+                json.dumps(_make_doc(3.6, 108.0, 2400.0, None, row_sampling=stochastic)),
+                encoding="utf-8",
+            )
+            stoch_rep = camp.compare_draft_documents(base_path=base_p, candidate_path=cand_p)
+            self.assertIsNone(stoch_rep["aggregate"]["all_greedy_identical"])
+
+
+@unittest.skipUnless(
+    os.environ.get("DFLASH2_RUN_TORCH_TESTS") == "1" and _has_torch_and_safetensors(),
+    "set DFLASH2_RUN_TORCH_TESTS=1 with torch + safetensors installed to run PyTorch DFlash2 tests",
+)
 class TorchDFlash2DistillTests(unittest.TestCase):
-    def test_torch_dflash2_matches_sglang_tiny_qwen4_and_gemma4_references(self) -> None:
-        """Verify PyTorch DFlash2 forward & selector math against committed random-weight references."""
+    def test_torch_dflash2_matches_sglang_tiny_qwen4_reference(self) -> None:
+        """Verify PyTorch DFlash2 forward & selector math against committed random-weight Qwen4 reference."""
         import torch
         from safetensors.torch import load_file
 
         cls = mod.build_torch_dflash2_classes()
 
-        # 1) Causal DFlash2 (Qwen4 tiny_dflash2 reference)
+        # Causal DFlash2 (Qwen4 tiny_dflash2 reference)
         q4_dir = REPO / "crates" / "llm" / "testdata" / "qwen4" / "tiny_dflash2"
         q4_ref = load_file(
             str(REPO / "crates" / "llm" / "testdata" / "qwen4" / "tiny_dflash2_reference.safetensors")
@@ -489,6 +790,39 @@ class TorchDFlash2DistillTests(unittest.TestCase):
             ).squeeze(0)
             torch.testing.assert_close(scores, q4_ref["scores"].float(), rtol=1e-3, atol=1e-3)
 
+    def test_torch_qwen4_tap_hook_captures_collapsed_3d_attention_input(self) -> None:
+        import torch
+        import torch.nn as nn
+
+        class _FakeQwen4Layer(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.input_layernorm = nn.Identity()
+
+            def forward(self, streams_4d: torch.Tensor) -> torch.Tensor:
+                # Collapse [B, T, 4, H] -> [B, T, H] before input_layernorm, mirroring Qwen4 hyper-connections.
+                collapsed = streams_4d.mean(dim=2)
+                _ = self.input_layernorm(collapsed)
+                return streams_4d
+
+        layers = nn.ModuleList([_FakeQwen4Layer() for _ in range(4)])
+        captured: dict[int, torch.Tensor] = {}
+        handles = mod._register_teacher_tap_hooks(
+            layers, target_family="qwen4", target_layer_ids=(0, 2), captured=captured
+        )
+        try:
+            streams = torch.randn(1, 5, 4, 16)
+            for layer in layers:
+                streams = layer(streams)
+        finally:
+            for h in handles:
+                h.remove()
+
+        self.assertEqual(sorted(captured), [0, 2])
+        for tid in (0, 2):
+            self.assertEqual(tuple(captured[tid].shape), (1, 5, 16))
+            self.assertEqual(captured[tid].dtype, torch.bfloat16)
+
     def test_torch_lora_inject_merge_exactness_and_export(self) -> None:
         import torch
 
@@ -524,7 +858,7 @@ class TorchDFlash2DistillTests(unittest.TestCase):
             y_merged = model.forward_block(taps, embeds)
         torch.testing.assert_close(y_merged, y_lora, rtol=1e-5, atol=1e-5)
 
-        # Export to BF16 safetensors and verify zero extra tensors + strict BlockDraftConfig.
+        # Export to BF16 safetensors and verify zero extra tensors + strict BlockDraftConfig + SOURCE_REVISION.json.
         tiny_target_spec = {
             "family": "qwen35",
             "hidden_size": 64,
@@ -540,6 +874,10 @@ class TorchDFlash2DistillTests(unittest.TestCase):
                 out_dir,
                 target_family="qwen35",
                 target_spec=tiny_target_spec,
+                teacher_repo=mod.DEFAULT_QWEN38_TEACHER_REPO,
+                teacher_revision=mod.DEFAULT_QWEN38_TEACHER_REV,
+                base_draft_repo=mod.DEFAULT_QWEN38_DRAFT_REPO,
+                base_draft_revision=mod.DEFAULT_QWEN38_DRAFT_REV,
             )
             self.assertTrue(report["valid"])
             self.assertTrue(report["mlx_q8_q4_compatible"])
@@ -547,6 +885,110 @@ class TorchDFlash2DistillTests(unittest.TestCase):
             self.assertEqual(report["tensor_count"], len(mod.expected_dflash2_tensors(cfg)))
             self.assertTrue((out_dir / "LICENSE").is_file())
             self.assertTrue((out_dir / "README.md").is_file())
+            self.assertTrue((out_dir / "SOURCE_REVISION.json").is_file())
+            src_rev = json.loads((out_dir / "SOURCE_REVISION.json").read_text(encoding="utf-8"))
+            self.assertEqual(src_rev["teacher_repo"], mod.DEFAULT_QWEN38_TEACHER_REPO)
+            self.assertEqual(src_rev["teacher_revision"], mod.DEFAULT_QWEN38_TEACHER_REV)
+            self.assertEqual(src_rev["base_draft_repo"], mod.DEFAULT_QWEN38_DRAFT_REPO)
+            self.assertEqual(src_rev["base_draft_revision"], mod.DEFAULT_QWEN38_DRAFT_REV)
+            self.assertEqual(src_rev["init_mode"], "lora")
+            readme = (out_dir / "README.md").read_text(encoding="utf-8")
+            self.assertIn(mod.DEFAULT_QWEN38_TEACHER_REV, readme)
+            self.assertIn(mod.DEFAULT_QWEN38_DRAFT_REV, readme)
+
+    def test_torch_from_scratch_uses_fp32_master_weights_and_actual_provenance(self) -> None:
+        import torch
+        from safetensors.torch import save_file
+
+        raw_cfg = _tiny_qwen35_config()
+        raw_cfg["is_causal"] = True
+        cfg = mod.parse_dflash2_config(raw_cfg)
+        tiny_q4_spec = {
+            "family": "qwen4",
+            "hidden_size": 64,
+            "num_layers": 4,
+            "vocab_size": 256,
+            "tokenizer_vocab": 250,
+        }
+        q4_rev = "c" * 40
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ds_dir = root / "dataset"
+            (ds_dir / "samples").mkdir(parents=True)
+            out_dir = root / "exported"
+
+            torch.manual_seed(11)
+            save_file(
+                {
+                    "embed_tokens.weight": torch.randn(cfg.vocab_size, cfg.hidden_size, dtype=torch.bfloat16),
+                    "lm_head.weight": torch.randn(cfg.vocab_size, cfg.hidden_size, dtype=torch.bfloat16),
+                },
+                str(ds_dir / "target_io.safetensors"),
+                metadata={"format": "pt"},
+            )
+            seq_len = 24
+            save_file(
+                {
+                    "input_ids": torch.randint(0, 200, (seq_len,), dtype=torch.int64),
+                    "taps": torch.randn(seq_len, cfg.tap_width, dtype=torch.bfloat16),
+                },
+                str(ds_dir / "samples" / "s0.safetensors"),
+                metadata={"format": "pt"},
+            )
+            manifest = {
+                "target_family": "qwen4",
+                "target_layer_ids": [0, 2],
+                "teacher_snapshot": "/weights/qwen4-heretic",
+                "teacher_repo": mod.DEFAULT_QWEN4_TEACHER_REPO,
+                "teacher_revision": q4_rev,
+                "teacher_license": "Apache-2.0",
+                "target_io": "target_io.safetensors",
+                "samples": [
+                    {
+                        "id": "s0",
+                        "domain": "describer_json",
+                        "file": "samples/s0.safetensors",
+                        "prompt_len": 6,
+                        "seq_len": seq_len,
+                        "completion_len": seq_len - 6,
+                    }
+                ],
+            }
+            (ds_dir / "dataset_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            result = mod.train_dflash2_distill(
+                ds_dir,
+                out_dir,
+                target_family="qwen4",
+                from_scratch=True,
+                from_scratch_config=raw_cfg,
+                target_spec=tiny_q4_spec,
+                epochs=1,
+                batch_size=1,
+                grad_accum=1,
+                max_windows_per_sample=2,
+            )
+
+            # Finding 6: from-scratch trainable master weights stay FP32 during AdamW, exported to BF16.
+            self.assertEqual(result["training"]["trainable_dtypes"], ["float32"])
+            self.assertTrue(result["validation"]["valid"])
+
+            # Finding 5: actual Qwen4 provenance flows into SOURCE_REVISION.json and README.md.
+            src_rev = json.loads((out_dir / "SOURCE_REVISION.json").read_text(encoding="utf-8"))
+            self.assertEqual(src_rev["teacher_repo"], mod.DEFAULT_QWEN4_TEACHER_REPO)
+            self.assertEqual(src_rev["teacher_revision"], q4_rev)
+            self.assertIsNone(src_rev["base_draft_repo"])
+            self.assertIsNone(src_rev["base_draft_revision"])
+            self.assertEqual(src_rev["init_mode"], "from-scratch")
+            self.assertEqual(src_rev["target_family"], "qwen4")
+
+            readme = (out_dir / "README.md").read_text(encoding="utf-8")
+            self.assertIn(mod.DEFAULT_QWEN4_TEACHER_REPO, readme)
+            self.assertIn(q4_rev, readme)
+            self.assertIn("initialized from scratch", readme)
+            self.assertNotIn(mod.DEFAULT_QWEN38_TEACHER_REPO, readme)
+            self.assertNotIn(mod.DEFAULT_QWEN38_DRAFT_REPO, readme)
 
 
 if __name__ == "__main__":
