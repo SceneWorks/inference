@@ -747,7 +747,8 @@ mod cuda {
                 return Ok(None);
             }
 
-            let enable_peer = |local: &Arc<CudaContext>, peer: &Arc<CudaContext>, label: &str| {
+            let enable_peer =
+                |local: &Arc<CudaContext>, peer: &Arc<CudaContext>, label: &str| -> Result<bool> {
                 bind_ctx(local, label)?;
                 // SAFETY: `local` is bound to this thread and `peer.cu_ctx()` is a live peer
                 // CUDA context whose device passed `cuDeviceCanAccessPeer`.
