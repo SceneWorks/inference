@@ -627,8 +627,9 @@ mod cuda {
     use std::sync::{Arc, Mutex};
 
     use candle_core::cuda_backend::cudarc::driver::{sys, CudaContext, CudaSlice, CudaStream, DevicePtr};
-    use candle_core::cuda_backend::CudaStorageSlice;
-    use candle_core::{CudaDevice, DType, Device, Storage, Tensor};
+    use candle_core::cuda_backend::{CudaDType, CudaStorage, CudaStorageSlice};
+    use candle_core::op::BackpropOp;
+    use candle_core::{CudaDevice, DType, Device, Shape, Storage, Tensor};
 
     use crate::error::{Error, Result};
 
@@ -1193,13 +1194,52 @@ mod cuda {
         }
     }
 
+    fn wrap_cuda_slice<T: CudaDType>(
+        slice: CudaSlice<T>,
+        dev: &CudaDevice,
+        shape: Shape,
+    ) -> Tensor {
+        Tensor::from_storage(
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(slice, dev.clone())),
+            shape,
+            BackpropOp::none(),
+            false,
+        )
+    }
+
+    /// Allocate an uninitialized CUDA tensor whose entire buffer will be overwritten by the
+    /// immediately following collective kernel, avoiding a redundant `cuMemsetD8Async` per call.
+    fn alloc_uninit_cuda_tensor(dev: &Device, shape: &Shape, dtype: DType) -> Result<Tensor> {
+        let Device::Cuda(cuda_dev) = dev else {
+            return Ok(Tensor::zeros(shape, dtype, dev)?);
+        };
+        let n = shape.elem_count();
+        // SAFETY: callers immediately overwrite all `n` elements on `cuda_dev`'s stream before any
+        // subsequent operation reads the returned tensor.
+        let tensor = match dtype {
+            DType::BF16 => wrap_cuda_slice(unsafe { cuda_dev.alloc::<half::bf16>(n) }?, cuda_dev, shape.clone()),
+            DType::F16 => wrap_cuda_slice(unsafe { cuda_dev.alloc::<half::f16>(n) }?, cuda_dev, shape.clone()),
+            DType::F32 => wrap_cuda_slice(unsafe { cuda_dev.alloc::<f32>(n) }?, cuda_dev, shape.clone()),
+            DType::U8 => wrap_cuda_slice(unsafe { cuda_dev.alloc::<u8>(n) }?, cuda_dev, shape.clone()),
+            DType::U32 => wrap_cuda_slice(unsafe { cuda_dev.alloc::<u32>(n) }?, cuda_dev, shape.clone()),
+            DType::I64 => wrap_cuda_slice(unsafe { cuda_dev.alloc::<i64>(n) }?, cuda_dev, shape.clone()),
+            DType::F64 => wrap_cuda_slice(unsafe { cuda_dev.alloc::<f64>(n) }?, cuda_dev, shape.clone()),
+            _ => Tensor::zeros(shape, dtype, dev)?,
+        };
+        Ok(tensor)
+    }
+
     /// Permanent device-mapped pinned-host slab (`CU_MEMHOSTALLOC_PORTABLE |
-    /// CU_MEMHOSTALLOC_DEVICEMAP`) + pre-compiled single-CTA `tp2_collective` kernels on both GPUs.
+    /// CU_MEMHOSTALLOC_DEVICEMAP`), per-rank local VRAM sequence counters, and pre-compiled
+    /// single-CTA `tp2_collective` kernels on both GPUs.
     struct MappedSlab {
         host_ptr: *mut u8,
         dev_ptrs: [sys::CUdeviceptr; 2],
+        _local_counters: [Tensor; 2],
+        counter_ptrs: [sys::CUdeviceptr; 2],
         buf_stride: usize,
         ctx0: Arc<CudaContext>,
+        ctx1: Arc<CudaContext>,
         kernels: [candle_quant_kernels::tp2_collective::Tp2CollectiveKernels; 2],
     }
 
@@ -1234,7 +1274,7 @@ mod cuda {
             out
         }
 
-        fn reset_header(&self) {
+        fn reset_header(&self) -> Result<()> {
             // SAFETY: caller has synchronized both GPU streams so neither rank accesses the slab.
             unsafe {
                 std::ptr::write_bytes(
@@ -1244,6 +1284,22 @@ mod cuda {
                 );
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            bind_ctx(&self.ctx0, "mapped reset counter0")?;
+            // SAFETY: `counter_ptrs[0]` is a valid 4-byte `u32` allocation in `ctx0`, and rank 0's
+            // stream is synchronized/idle.
+            cu_ok(
+                unsafe { sys::cuMemsetD32_v2(self.counter_ptrs[0], 0, 1) },
+                "mapped reset counter0",
+            )?;
+            bind_ctx(&self.ctx1, "mapped reset counter1")?;
+            // SAFETY: `counter_ptrs[1]` is a valid 4-byte `u32` allocation in `ctx1`, and rank 1's
+            // stream is synchronized/idle.
+            cu_ok(
+                unsafe { sys::cuMemsetD32_v2(self.counter_ptrs[1], 0, 1) },
+                "mapped reset counter1",
+            )?;
+            bind_ctx(&self.ctx0, "mapped reset restore")?;
+            Ok(())
         }
 
         fn self_test(
@@ -1280,23 +1336,29 @@ mod cuda {
             let out1_ptr = tensor_device_ptr(&out1)?;
 
             // 1. Live 2-GPU broadcast self-test (with 5s kernel watchdog).
+            bind_ctx(ctx0, "mapped self_test bcast0")?;
+            // SAFETY: `b0_ptr` and `self.dev_ptrs[0]`/`counter_ptrs[0]` are valid in `ctx0`.
             unsafe {
-                bind_ctx(ctx0, "mapped self_test bcast0")?;
                 self.kernels[0].launch_broadcast_bytes(
                     &streams[0],
                     b0_ptr,
                     0,
                     self.dev_ptrs[0],
+                    self.counter_ptrs[0],
                     stride_u64,
                     probe_bytes as u32,
                     0,
                 )?;
-                bind_ctx(ctx1, "mapped self_test bcast1")?;
+            }
+            bind_ctx(ctx1, "mapped self_test bcast1")?;
+            // SAFETY: `b1_ptr` and `self.dev_ptrs[1]`/`counter_ptrs[1]` are valid in `ctx1`.
+            unsafe {
                 self.kernels[1].launch_broadcast_bytes(
                     &streams[1],
                     0,
                     b1_ptr,
                     self.dev_ptrs[1],
+                    self.counter_ptrs[1],
                     stride_u64,
                     probe_bytes as u32,
                     1,
@@ -1305,11 +1367,13 @@ mod cuda {
             flush_stream_wddm(&streams[0]);
             flush_stream_wddm(&streams[1]);
             bind_ctx(ctx0, "mapped self_test sync0 bcast")?;
+            // SAFETY: `streams[0]` is live and its context is bound.
             cu_ok(
                 unsafe { sys::cuStreamSynchronize(streams[0].cu_stream()) },
                 "mapped self_test sync0 bcast",
             )?;
             bind_ctx(ctx1, "mapped self_test sync1 bcast")?;
+            // SAFETY: `streams[1]` is live and its context is bound.
             cu_ok(
                 unsafe { sys::cuStreamSynchronize(streams[1].cu_stream()) },
                 "mapped self_test sync1 bcast",
@@ -1330,29 +1394,35 @@ mod cuda {
                 )));
             }
 
-            // 2. Live 2-GPU all-reduce self-test + 32-step micro-benchmark.
+            // 2. Live 2-GPU all-reduce self-test + 32-step ping-pong micro-benchmark.
             const BENCH_ITERS: usize = 32;
             let t0 = std::time::Instant::now();
             for _ in 0..BENCH_ITERS {
+                bind_ctx(ctx0, "mapped self_test ar0")?;
+                // SAFETY: `a0_ptr`, `out0_ptr`, `dev_ptrs[0]`, and `counter_ptrs[0]` are valid in `ctx0`.
                 unsafe {
-                    bind_ctx(ctx0, "mapped self_test ar0")?;
                     self.kernels[0].launch_allreduce(
                         &streams[0],
                         DType::BF16,
                         a0_ptr,
                         out0_ptr,
                         self.dev_ptrs[0],
+                        self.counter_ptrs[0],
                         stride_u64,
                         PROBE_ELEMS as u32,
                         0,
                     )?;
-                    bind_ctx(ctx1, "mapped self_test ar1")?;
+                }
+                bind_ctx(ctx1, "mapped self_test ar1")?;
+                // SAFETY: `a1_ptr`, `out1_ptr`, `dev_ptrs[1]`, and `counter_ptrs[1]` are valid in `ctx1`.
+                unsafe {
                     self.kernels[1].launch_allreduce(
                         &streams[1],
                         DType::BF16,
                         a1_ptr,
                         out1_ptr,
                         self.dev_ptrs[1],
+                        self.counter_ptrs[1],
                         stride_u64,
                         PROBE_ELEMS as u32,
                         1,
@@ -1362,11 +1432,13 @@ mod cuda {
             flush_stream_wddm(&streams[0]);
             flush_stream_wddm(&streams[1]);
             bind_ctx(ctx0, "mapped self_test sync0 ar")?;
+            // SAFETY: `streams[0]` is live and its context is bound.
             cu_ok(
                 unsafe { sys::cuStreamSynchronize(streams[0].cu_stream()) },
                 "mapped self_test sync0 ar",
             )?;
             bind_ctx(ctx1, "mapped self_test sync1 ar")?;
+            // SAFETY: `streams[1]` is live and its context is bound.
             cu_ok(
                 unsafe { sys::cuStreamSynchronize(streams[1].cu_stream()) },
                 "mapped self_test sync1 ar",
@@ -1395,8 +1467,7 @@ mod cuda {
                     out1_vals.last()
                 )));
             }
-            self.reset_header();
-            bind_ctx(ctx0, "mapped self_test restore")?;
+            self.reset_header()?;
             Ok(us_per_call)
         }
 
@@ -1518,12 +1589,22 @@ mod cuda {
                 return Ok(None);
             }
 
+            bind_ctx(ctx0, "mapped slab local counter0")?;
+            let counter0 = Tensor::zeros(1, DType::U32, &devices[0])?;
+            let counter_ptr0 = tensor_device_ptr(&counter0)?;
+            bind_ctx(ctx1, "mapped slab local counter1")?;
+            let counter1 = Tensor::zeros(1, DType::U32, &devices[1])?;
+            let counter_ptr1 = tensor_device_ptr(&counter1)?;
+
             bind_ctx(ctx0, "mapped slab init restore")?;
             let slab = Self {
                 host_ptr: raw.cast::<u8>(),
                 dev_ptrs: [dev_ptr0, dev_ptr1],
+                _local_counters: [counter0, counter1],
+                counter_ptrs: [counter_ptr0, counter_ptr1],
                 buf_stride,
                 ctx0: ctx0.clone(),
+                ctx1: ctx1.clone(),
                 kernels: [k0, k1],
             };
             match slab.self_test(&[s0.clone(), s1.clone()], devices) {
@@ -1677,29 +1758,35 @@ mod cuda {
                 if bytes <= slab.buf_stride {
                     if let Ok(nbytes_u32) = u32::try_from(bytes) {
                         bind_ctx(ctx1, "mapped broadcast alloc rank1")?;
-                        let out1 = Tensor::zeros(t0.shape(), dtype, dev1)?;
+                        let out1 = alloc_uninit_cuda_tensor(dev1, t0.shape(), dtype)?;
                         let dst1_ptr = tensor_device_ptr(&out1)?;
                         let stride_u64 = slab.buf_stride as u64;
-                        // SAFETY: `src_ptr` holds `bytes` valid bytes in `ctx0`, `dst1_ptr` holds
-                        // `bytes` valid bytes in `ctx1`, `slab.dev_ptrs` map the same zeroed host
-                        // slab with `bytes <= buf_stride`, and both ranks launch paired kernels.
+                        bind_ctx(ctx0, "mapped broadcast launch rank0")?;
+                        // SAFETY: `src_ptr` holds `bytes` valid bytes in `ctx0`, `slab.dev_ptrs[0]`
+                        // and `slab.counter_ptrs[0]` are valid in `ctx0`, `bytes <= buf_stride`,
+                        // and rank 1 launches the matching paired broadcast immediately below.
                         unsafe {
-                            bind_ctx(ctx0, "mapped broadcast launch rank0")?;
                             slab.kernels[0].launch_broadcast_bytes(
                                 &self.streams[0],
                                 src_ptr,
                                 0,
                                 slab.dev_ptrs[0],
+                                slab.counter_ptrs[0],
                                 stride_u64,
                                 nbytes_u32,
                                 0,
                             )?;
-                            bind_ctx(ctx1, "mapped broadcast launch rank1")?;
+                        }
+                        bind_ctx(ctx1, "mapped broadcast launch rank1")?;
+                        // SAFETY: `dst1_ptr` holds `bytes` writable bytes in `ctx1` and
+                        // `slab.dev_ptrs[1]`/`counter_ptrs[1]` are valid in `ctx1`.
+                        unsafe {
                             slab.kernels[1].launch_broadcast_bytes(
                                 &self.streams[1],
                                 0,
                                 dst1_ptr,
                                 slab.dev_ptrs[1],
+                                slab.counter_ptrs[1],
                                 stride_u64,
                                 nbytes_u32,
                                 1,
@@ -1843,36 +1930,42 @@ mod cuda {
                 {
                     if let Ok(elems_u32) = u32::try_from(elems) {
                         bind_ctx(ctx0, "mapped all_reduce alloc rank0")?;
-                        let out0 = Tensor::zeros(t0.shape(), dtype, &devices[0])?;
+                        let out0 = alloc_uninit_cuda_tensor(&devices[0], t0.shape(), dtype)?;
                         let out0_ptr = tensor_device_ptr(&out0)?;
 
                         bind_ctx(ctx1, "mapped all_reduce alloc rank1")?;
-                        let out1 = Tensor::zeros(t1.shape(), dtype, &devices[1])?;
+                        let out1 = alloc_uninit_cuda_tensor(&devices[1], t1.shape(), dtype)?;
                         let out1_ptr = tensor_device_ptr(&out1)?;
 
                         let stride_u64 = slab.buf_stride as u64;
-                        // SAFETY: `ptr0`/`out0_ptr` (`ctx0`) and `ptr1`/`out1_ptr` (`ctx1`) hold
-                        // `elems` elements of `dtype`, `slab.dev_ptrs` map the same zeroed host
-                        // slab with `bytes <= buf_stride`, and both ranks launch paired kernels.
+                        bind_ctx(ctx0, "mapped all_reduce launch rank0")?;
+                        // SAFETY: `ptr0`/`out0_ptr`, `slab.dev_ptrs[0]`, and `slab.counter_ptrs[0]`
+                        // are valid in `ctx0`, `bytes <= buf_stride`, and rank 1 launches the
+                        // matching paired all-reduce immediately below.
                         unsafe {
-                            bind_ctx(ctx0, "mapped all_reduce launch rank0")?;
                             slab.kernels[0].launch_allreduce(
                                 &self.streams[0],
                                 dtype,
                                 ptr0,
                                 out0_ptr,
                                 slab.dev_ptrs[0],
+                                slab.counter_ptrs[0],
                                 stride_u64,
                                 elems_u32,
                                 0,
                             )?;
-                            bind_ctx(ctx1, "mapped all_reduce launch rank1")?;
+                        }
+                        bind_ctx(ctx1, "mapped all_reduce launch rank1")?;
+                        // SAFETY: `ptr1`/`out1_ptr`, `slab.dev_ptrs[1]`, and `slab.counter_ptrs[1]`
+                        // are valid in `ctx1`.
+                        unsafe {
                             slab.kernels[1].launch_allreduce(
                                 &self.streams[1],
                                 dtype,
                                 ptr1,
                                 out1_ptr,
                                 slab.dev_ptrs[1],
+                                slab.counter_ptrs[1],
                                 stride_u64,
                                 elems_u32,
                                 1,

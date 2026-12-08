@@ -111,6 +111,9 @@ struct MeasuredDecode {
     tokens: u32,
     elapsed_secs: f64,
     tok_per_sec: f64,
+    steady_tokens: u32,
+    steady_elapsed_secs: f64,
+    steady_tok_per_sec: f64,
     graph_path: String,
     graph_replays: u64,
     graph_fallback: Option<String>,
@@ -121,17 +124,33 @@ fn run_warmed_plain_decode(
     prompt: &str,
     max_new_tokens: u32,
 ) -> MeasuredDecode {
-    // Warmup request populates CUDA graphs / kernel caches so steady-state timing measures raw
-    // decode bandwidth rather than one-time graph capture overhead.
+    // Warmup request populates kernel caches before the timed run.
     provider.clear_prefix_cache();
     let _warm = provider
         .generate(&plain_greedy_request(prompt, 8), &mut |_| {})
         .expect("warmup greedy decode");
 
+    // `GraphRunner` captures per-request on token 2 (after prefill + 1 eager warmup token) and
+    // replays from token 3 onward. Record steady-state timing starting on emitted callback #5 so
+    // `steady_tok_per_sec` measures pure steady-state graph-replayed decode bandwidth without
+    // one-time prefill, capture, instantiate, upload, or eager self-check overhead.
+    const STEADY_START_EVENT: u32 = 5;
+    let mut emitted_events: u32 = 0;
+    let mut steady_start: Option<Instant> = None;
+    let mut steady_end: Option<Instant> = None;
+
     provider.clear_prefix_cache();
     let t0 = Instant::now();
     let out = provider
-        .generate(&plain_greedy_request(prompt, max_new_tokens), &mut |_| {})
+        .generate(&plain_greedy_request(prompt, max_new_tokens), &mut |_| {
+            emitted_events += 1;
+            let now = Instant::now();
+            if emitted_events == STEADY_START_EVENT {
+                steady_start = Some(now);
+            } else if emitted_events > STEADY_START_EVENT {
+                steady_end = Some(now);
+            }
+        })
         .expect("measured greedy decode");
     let elapsed_secs = t0.elapsed().as_secs_f64();
     let tokens = out.usage.generated_tokens;
@@ -140,12 +159,24 @@ fn run_warmed_plain_decode(
     } else {
         0.0
     };
+    let (steady_tokens, steady_elapsed_secs, steady_tok_per_sec) =
+        match (steady_start, steady_end) {
+            (Some(s), Some(e)) if e > s && emitted_events > STEADY_START_EVENT => {
+                let st_tok = emitted_events - STEADY_START_EVENT;
+                let st_secs = (e - s).as_secs_f64();
+                (st_tok, st_secs, f64::from(st_tok) / st_secs)
+            }
+            _ => (tokens, elapsed_secs, tok_per_sec),
+        };
     let report = out.decode.expect("decode report");
     MeasuredDecode {
         text: out.text,
         tokens,
         elapsed_secs,
         tok_per_sec,
+        steady_tokens,
+        steady_elapsed_secs,
+        steady_tok_per_sec,
         graph_path: report.graph_path,
         graph_replays: report.cuda_graphs.replayed,
         graph_fallback: report.cuda_graphs.fallback_reason,
@@ -183,7 +214,7 @@ fn qwen38_27b_bf16_tp2_parity_speculative_and_scaling() {
     let max_new_tokens: u32 = std::env::var("CANDLE_TP2_DECODE_TOKENS")
         .ok()
         .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(64);
+        .unwrap_or(128);
     let min_scaling: f64 = std::env::var("CANDLE_TP2_MIN_SCALING")
         .ok()
         .and_then(|s| s.trim().parse().ok())
@@ -205,7 +236,10 @@ fn qwen38_27b_bf16_tp2_parity_speculative_and_scaling() {
     assert_eq!(tp1.tp_size(), 1);
     let tp1_plain = run_warmed_plain_decode(&tp1, PROMPT, max_new_tokens);
     eprintln!(
-        "[tp2-proof] TP=1 plain done: {:.2} tok/s ({} tok in {:.2}s, graph={}, replays={})",
+        "[tp2-proof] TP=1 plain done: steady={:.2} tok/s ({} tok in {:.2}s), wall={:.2} tok/s ({} tok in {:.2}s, graph={}, replays={})",
+        tp1_plain.steady_tok_per_sec,
+        tp1_plain.steady_tokens,
+        tp1_plain.steady_elapsed_secs,
         tp1_plain.tok_per_sec,
         tp1_plain.tokens,
         tp1_plain.elapsed_secs,
@@ -241,7 +275,15 @@ fn qwen38_27b_bf16_tp2_parity_speculative_and_scaling() {
     // 1. Greedy parity + raw single-stream BF16 decode bandwidth scaling + CUDA graph replay.
     let tp2_plain = run_warmed_plain_decode(&tp2, PROMPT, max_new_tokens);
     eprintln!(
-        "[tp2-proof] TP=2 plain done: {:.2} tok/s ({} tok in {:.2}s, scaling={:.3}x, graph={}, replays={}, fallback={:?})",
+        "[tp2-proof] TP=2 plain done: steady={:.2} tok/s ({} tok in {:.2}s, steady_scaling={:.3}x), wall={:.2} tok/s ({} tok in {:.2}s, wall_scaling={:.3}x, graph={}, replays={}, fallback={:?})",
+        tp2_plain.steady_tok_per_sec,
+        tp2_plain.steady_tokens,
+        tp2_plain.steady_elapsed_secs,
+        if tp1_plain.steady_tok_per_sec > 0.0 {
+            tp2_plain.steady_tok_per_sec / tp1_plain.steady_tok_per_sec
+        } else {
+            0.0
+        },
         tp2_plain.tok_per_sec,
         tp2_plain.tokens,
         tp2_plain.elapsed_secs,
@@ -329,10 +371,15 @@ fn qwen38_27b_bf16_tp2_parity_speculative_and_scaling() {
         );
     }
 
-    let scaling_ratio = if tp1_plain.tok_per_sec > 0.0 {
+    let wall_scaling_ratio = if tp1_plain.tok_per_sec > 0.0 {
         tp2_plain.tok_per_sec / tp1_plain.tok_per_sec
     } else {
         0.0
+    };
+    let scaling_ratio = if tp1_plain.steady_tok_per_sec > 0.0 {
+        tp2_plain.steady_tok_per_sec / tp1_plain.steady_tok_per_sec
+    } else {
+        wall_scaling_ratio
     };
 
     let report = serde_json::json!({
@@ -340,11 +387,15 @@ fn qwen38_27b_bf16_tp2_parity_speculative_and_scaling() {
         "snapshot": snapshot.display().to_string(),
         "transport": format!("{transport:?}"),
         "decode_tokens": tp2_plain.tokens,
+        "steady_decode_tokens": tp2_plain.steady_tokens,
         "greedy_parity": true,
         "tp1_elapsed_secs": tp1_plain.elapsed_secs,
         "tp2_elapsed_secs": tp2_plain.elapsed_secs,
         "tp1_tok_per_sec": tp1_plain.tok_per_sec,
         "tp2_tok_per_sec": tp2_plain.tok_per_sec,
+        "tp1_steady_tok_per_sec": tp1_plain.steady_tok_per_sec,
+        "tp2_steady_tok_per_sec": tp2_plain.steady_tok_per_sec,
+        "wall_scaling_ratio": wall_scaling_ratio,
         "scaling_ratio": scaling_ratio,
         "min_scaling_required": min_scaling,
         "tp1_graph_path": tp1_plain.graph_path,
@@ -376,8 +427,10 @@ fn qwen38_27b_bf16_tp2_parity_speculative_and_scaling() {
 
     assert!(
         scaling_ratio >= min_scaling,
-        "TP=2 raw BF16 decode scaling ratio {scaling_ratio:.3}x is below required {min_scaling:.2}x \
-         (TP=1: {:.2} tok/s, TP=2: {:.2} tok/s, transport: {transport:?})",
+        "TP=2 raw BF16 steady decode scaling ratio {scaling_ratio:.3}x is below required {min_scaling:.2}x \
+         (steady TP=1: {:.2} tok/s, TP=2: {:.2} tok/s; wall: {:.2} -> {:.2} tok/s = {wall_scaling_ratio:.3}x; transport: {transport:?})",
+        tp1_plain.steady_tok_per_sec,
+        tp2_plain.steady_tok_per_sec,
         tp1_plain.tok_per_sec,
         tp2_plain.tok_per_sec
     );
@@ -396,7 +449,7 @@ fn qwen4_35b_a3b_bf16_tp2_parity_speculative_and_graphs() {
     let max_new_tokens: u32 = std::env::var("CANDLE_TP2_DECODE_TOKENS")
         .ok()
         .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(64);
+        .unwrap_or(128);
 
     let build_spec = |tp_size: usize| {
         let mut spec = LoadSpec::dense(snapshot.to_string_lossy().into_owned())
@@ -506,21 +559,30 @@ fn qwen4_35b_a3b_bf16_tp2_parity_speculative_and_graphs() {
         "Qwen4 TP=2 tree verify request must record clean fallback reason"
     );
 
-    let scaling_ratio = if tp1_plain.tok_per_sec > 0.0 {
+    let wall_scaling_ratio = if tp1_plain.tok_per_sec > 0.0 {
         tp2_plain.tok_per_sec / tp1_plain.tok_per_sec
     } else {
         0.0
+    };
+    let scaling_ratio = if tp1_plain.steady_tok_per_sec > 0.0 {
+        tp2_plain.steady_tok_per_sec / tp1_plain.steady_tok_per_sec
+    } else {
+        wall_scaling_ratio
     };
     let report = serde_json::json!({
         "model": "qwen4-35b-a3b-bf16",
         "snapshot": snapshot.display().to_string(),
         "transport": format!("{transport:?}"),
         "decode_tokens": tp2_plain.tokens,
+        "steady_decode_tokens": tp2_plain.steady_tokens,
         "greedy_parity": true,
         "tp1_elapsed_secs": tp1_plain.elapsed_secs,
         "tp2_elapsed_secs": tp2_plain.elapsed_secs,
         "tp1_tok_per_sec": tp1_plain.tok_per_sec,
         "tp2_tok_per_sec": tp2_plain.tok_per_sec,
+        "tp1_steady_tok_per_sec": tp1_plain.steady_tok_per_sec,
+        "tp2_steady_tok_per_sec": tp2_plain.steady_tok_per_sec,
+        "wall_scaling_ratio": wall_scaling_ratio,
         "scaling_ratio": scaling_ratio,
         "tp1_graph_path": tp1_plain.graph_path,
         "tp1_graph_replays": tp1_plain.graph_replays,
