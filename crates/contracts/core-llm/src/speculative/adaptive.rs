@@ -944,6 +944,12 @@ pub struct AdaptiveSpeculativeController {
     pending_lookup_cascade: bool,
     lookup_cascade_steps: u64,
     lookup_cascade_accepted: u64,
+    /// Remaining non-cascade steps before the prompt-lookup cascade may fire again after a
+    /// low-acceptance (`drafts >= 2 && accepted < 2`) cascade step (SW-7360).
+    cascade_cooldown: u8,
+    /// Consecutive low-acceptance (`drafts >= 2 && accepted < 2`) prompt-lookup cascade steps,
+    /// driving exponential backoff `2 -> 4 -> 8` and resetting to `0` on `accepted >= 2` (SW-7360).
+    cascade_miss_streak: u8,
 
     probe_steps: u32,
     plain_ns: Vec<u64>,
@@ -1084,6 +1090,8 @@ impl AdaptiveSpeculativeController {
                 pending_lookup_cascade: false,
                 lookup_cascade_steps: 0,
                 lookup_cascade_accepted: 0,
+                cascade_cooldown: 0,
+                cascade_miss_streak: 0,
                 probe_steps: 0,
                 plain_ns: Vec::new(),
                 shapes: Vec::new(),
@@ -1189,6 +1197,8 @@ impl AdaptiveSpeculativeController {
                 pending_lookup_cascade: false,
                 lookup_cascade_steps: 0,
                 lookup_cascade_accepted: 0,
+                cascade_cooldown: 0,
+                cascade_miss_streak: 0,
                 probe_steps: 0,
                 plain_ns: Vec::new(),
                 shapes: Vec::new(),
@@ -1282,6 +1292,8 @@ impl AdaptiveSpeculativeController {
             pending_lookup_cascade: false,
             lookup_cascade_steps: 0,
             lookup_cascade_accepted: 0,
+            cascade_cooldown: 0,
+            cascade_miss_streak: 0,
             probe_steps: 0,
             plain_ns: Vec::new(),
             shapes: Vec::new(),
@@ -1405,20 +1417,57 @@ impl AdaptiveSpeculativeController {
         self.pending_lookup_cascade = true;
     }
 
-    /// Whether the zero-latency per-step prompt-lookup cascade ahead of `BlockDraft` is active
-    /// for the next step (SW-7360): `Auto` mode, `BlockDraft` actively drafting (not probing plain,
-    /// not paused, not mid-probe), and `PromptLookup` is an eligible candidate.
-    pub fn lookup_cascade_enabled(&self) -> bool {
+    /// Whether the zero-latency per-step prompt-lookup cascade ahead of `BlockDraft` is
+    /// configured for the active proposer (ignoring temporary miss-backoff cooldown): `Auto` mode,
+    /// `BlockDraft` active (not demoted, not paused, not mid-probe), and `PromptLookup` is an
+    /// eligible candidate (SW-7360).
+    ///
+    /// Used to suppress redundant `PromptLookup` switch probes and CPU `ngram_peek_match_len`
+    /// scans even while the cascade is temporarily backed off on [`cascade_cooldown`](Self::cascade_cooldown).
+    pub fn lookup_cascade_configured(&self) -> bool {
         self.adaptive
             && !self.demoted
             && self.pause.is_none()
             && self.active_probe.is_none()
-            && !self.probing_plain()
             && self.active_proposer == ProposerKind::BlockDraft
             && self
                 .candidates
                 .iter()
                 .any(|c| c.proposer == ProposerKind::PromptLookup)
+    }
+
+    /// Whether the zero-latency per-step prompt-lookup cascade ahead of `BlockDraft` is active
+    /// for the next step (SW-7360): [`lookup_cascade_configured`](Self::lookup_cascade_configured)
+    /// and not in miss-backoff cooldown (`cascade_cooldown == 0`).
+    ///
+    /// Intentionally allowed during [`probing_plain`](Self::probing_plain) so verbatim prompt-copy
+    /// spans fire immediately on step 0 without paying the initial plain-decode baseline probe.
+    pub fn lookup_cascade_enabled(&self) -> bool {
+        self.lookup_cascade_configured() && self.cascade_cooldown == 0
+    }
+
+    /// Draft depth to use for the zero-latency per-step prompt-lookup cascade on the next step,
+    /// or `0` when the cascade is inactive (SW-7360).
+    ///
+    /// Returns `active_depth` even while [`probing_plain`](Self::probing_plain) is true
+    /// (`AdaptiveStepPlan::depth == 0`) so engines can fire the cascade on step 0 without waiting
+    /// for plain-probe calibration to complete.
+    pub fn lookup_cascade_depth(&self) -> usize {
+        if self.lookup_cascade_enabled() {
+            self.active_depth as usize
+        } else {
+            0
+        }
+    }
+
+    /// Remaining miss-backoff cooldown steps before the prompt-lookup cascade may fire again.
+    pub fn cascade_cooldown(&self) -> u8 {
+        self.cascade_cooldown
+    }
+
+    /// Consecutive low-acceptance (`drafts >= 2 && accepted < 2`) prompt-lookup cascade steps.
+    pub fn cascade_miss_streak(&self) -> u8 {
+        self.cascade_miss_streak
     }
 
     /// Steps served by the prompt-lookup cascade so far.
@@ -1588,17 +1637,25 @@ impl AdaptiveSpeculativeController {
             self.lookup_cascade_accepted = self
                 .lookup_cascade_accepted
                 .saturating_add(input.accepted as u64);
+            if input.drafts >= 2 && input.accepted < 2 {
+                self.cascade_miss_streak = self.cascade_miss_streak.saturating_add(1);
+                self.cascade_cooldown = (2u8 << (self.cascade_miss_streak - 1).min(2)).min(8);
+            } else if input.accepted >= 2 {
+                self.cascade_miss_streak = 0;
+                self.cascade_cooldown = 0;
+            }
             self.total_verifies += 1;
             // Cascade steps have 0 ms draft forward cost and variable verify width; keep them out
-            // of BlockDraft's shape warmup table, step_ns cost curve, depth_steps histogram, and
-            // rolling demotion window so they neither bias depth adaptation nor trigger false
-            // demotion.
+            // of BlockDraft's shape warmup table, step_ns cost curve, depth_steps histogram,
+            // plain-probe baseline (`plain_ns`/`probe_steps`), and rolling demotion window so
+            // they neither bias depth adaptation nor trigger false demotion.
             return AdaptiveAction::Continue;
         }
         if !self.adaptive || self.demoted {
             return AdaptiveAction::Continue;
         }
 
+        self.cascade_cooldown = self.cascade_cooldown.saturating_sub(1);
         let probing_plain = self.probing_plain();
         let width = 1 + input.drafts;
         let shape_proposer = if probing_plain {
@@ -2484,7 +2541,7 @@ impl AdaptiveSpeculativeController {
         let have_baseline =
             self.incumbent_ns_per_token.is_some() || (!self.timed && self.total_verifies >= 4);
         let (probe_proposer, reason, is_dry_recovery) = if is_gpu_proposer(self.active_proposer)
-            && !self.lookup_cascade_enabled()
+            && !self.lookup_cascade_configured()
             && self.lookup_match_streak >= ADAPTIVE_LOOKUP_TRIGGER_MATCHES
             && self.can_switch_to(ProposerKind::PromptLookup)
             && (have_baseline || self.window_verifies >= ADAPTIVE_LOOKUP_MIN_INCUMBENT_VERIFIES)
@@ -5708,9 +5765,10 @@ mod tests {
             None,
         );
 
-        // Disabled during initial plain probe.
+        // Enabled immediately on step 0 during initial plain probe (SW-7360 fast path).
         assert!(ctrl.probing_plain());
-        assert!(!ctrl.lookup_cascade_enabled());
+        assert!(ctrl.lookup_cascade_enabled());
+        assert_eq!(ctrl.lookup_cascade_depth(), 7);
         for step in 0..PLAIN_PROBE_MAX_STEPS {
             ctrl.observe_step(AdaptiveStepInput {
                 accepted: 0,
@@ -5722,9 +5780,10 @@ mod tests {
             });
         }
 
-        // Enabled immediately once BlockDraft is active.
+        // Remains enabled once BlockDraft is active.
         assert!(!ctrl.probing_plain());
         assert!(ctrl.lookup_cascade_enabled());
+        assert_eq!(ctrl.lookup_cascade_depth(), 7);
 
         // Interleave many cascade steps (including 0-accept and variable widths) and verify they
         // never corrupt BlockDraft's shapes, step_ns, depth_steps, or trigger false demotion.
@@ -5802,5 +5861,213 @@ mod tests {
             None,
         );
         assert!(!no_lookup.lookup_cascade_enabled());
+        assert_eq!(no_lookup.lookup_cascade_depth(), 0);
+    }
+
+    #[test]
+    fn lookup_cascade_fires_during_probing_plain_and_applies_miss_backoff() {
+        let plan = AutoSpeculativePlan {
+            candidates: vec![
+                AutoCandidate {
+                    proposer: ProposerKind::BlockDraft,
+                    recommended_depth: 7,
+                    max_depth: 7,
+                },
+                AutoCandidate {
+                    proposer: ProposerKind::PromptLookup,
+                    recommended_depth: 4,
+                    max_depth: 8,
+                },
+                AutoCandidate::plain(),
+            ],
+            fallbacks: Vec::new(),
+        };
+        let mut ctrl = AdaptiveSpeculativeController::for_request(
+            crate::Speculative::Auto,
+            plan,
+            vec![
+                ProposerKind::BlockDraft,
+                ProposerKind::PromptLookup,
+                ProposerKind::None,
+            ],
+            PlainDecode::Candle,
+            true,
+            7,
+            ProposerKind::BlockDraft,
+            7,
+            None,
+        );
+
+        // Step 0: probing_plain() is true (next_step().depth == 0), yet cascade is enabled at active_depth.
+        assert!(ctrl.probing_plain());
+        assert_eq!(ctrl.next_step().depth, 0);
+        assert!(ctrl.lookup_cascade_enabled());
+        assert_eq!(ctrl.lookup_cascade_depth(), 7);
+
+        // Run 4 cascade steps during probing_plain(): they record cascade stats without polluting
+        // plain_ns or probe_steps.
+        let mut gen = 0u64;
+        for _ in 0..4 {
+            gen += 6;
+            ctrl.note_step_lookup_cascade();
+            let action = ctrl.observe_step(AdaptiveStepInput {
+                accepted: 5,
+                drafts: 7,
+                committed: 6,
+                generated_tokens: gen,
+                cost: StepCost::from_total(12_000_000),
+                lookup_peek_len: 0,
+            });
+            assert_eq!(action, AdaptiveAction::Continue);
+        }
+        assert!(ctrl.probing_plain(), "cascade steps must not consume probing_plain");
+        assert!(ctrl.plain_ns.is_empty(), "cascade steps must not pollute plain_ns");
+        assert_eq!(ctrl.probe_steps, 0, "cascade steps must not increment probe_steps");
+        assert_eq!(ctrl.lookup_cascade_steps(), 4);
+        assert_eq!(ctrl.lookup_cascade_accepted(), 20);
+        assert_eq!(ctrl.cascade_cooldown(), 0);
+        assert_eq!(ctrl.cascade_miss_streak(), 0);
+
+        // Non-matching plain steps still calibrate plain_ns and finish probing_plain cleanly.
+        for _ in 0..PLAIN_PROBE_MAX_STEPS {
+            gen += 1;
+            ctrl.observe_step(AdaptiveStepInput {
+                accepted: 0,
+                drafts: 0,
+                committed: 1,
+                generated_tokens: gen,
+                cost: StepCost::from_total(10_000_000),
+                lookup_peek_len: 0,
+            });
+        }
+        assert!(!ctrl.probing_plain());
+        assert_eq!(ctrl.plain_ns.len(), PLAIN_PROBE_STEPS as usize);
+        assert_eq!(ctrl.plain_step_ns(), Some(10_000_000));
+
+        // Helper for a non-cascade BlockDraft step.
+        let non_cascade_step = |ctrl: &mut AdaptiveSpeculativeController, gen: &mut u64| {
+            *gen += 4;
+            ctrl.observe_step(AdaptiveStepInput {
+                accepted: 3,
+                drafts: 7,
+                committed: 4,
+                generated_tokens: *gen,
+                cost: StepCost::from_total(15_000_000),
+                lookup_peek_len: 0,
+            });
+        };
+
+        // Miss #1 (drafts=4, accepted=1 < 2): cooldown -> 2, streak -> 1.
+        gen += 2;
+        ctrl.note_step_lookup_cascade();
+        ctrl.observe_step(AdaptiveStepInput {
+            accepted: 1,
+            drafts: 4,
+            committed: 2,
+            generated_tokens: gen,
+            cost: StepCost::from_total(11_000_000),
+            lookup_peek_len: 0,
+        });
+        assert_eq!(ctrl.cascade_miss_streak(), 1);
+        assert_eq!(ctrl.cascade_cooldown(), 2);
+        assert!(!ctrl.lookup_cascade_enabled());
+        assert_eq!(ctrl.lookup_cascade_depth(), 0);
+        assert!(
+            ctrl.lookup_cascade_configured(),
+            "cooldown must not disable lookup_cascade_configured (no spurious PromptLookup switch probe)"
+        );
+
+        // 2 non-cascade steps decrement cooldown 2 -> 1 -> 0.
+        non_cascade_step(&mut ctrl, &mut gen);
+        assert_eq!(ctrl.cascade_cooldown(), 1);
+        assert!(!ctrl.lookup_cascade_enabled());
+        non_cascade_step(&mut ctrl, &mut gen);
+        assert_eq!(ctrl.cascade_cooldown(), 0);
+        assert!(ctrl.lookup_cascade_enabled());
+        assert_eq!(ctrl.lookup_cascade_depth(), 7);
+
+        // Miss #2 (drafts=4, accepted=0 < 2): cooldown -> 4, streak -> 2.
+        gen += 1;
+        ctrl.note_step_lookup_cascade();
+        ctrl.observe_step(AdaptiveStepInput {
+            accepted: 0,
+            drafts: 4,
+            committed: 1,
+            generated_tokens: gen,
+            cost: StepCost::from_total(11_000_000),
+            lookup_peek_len: 0,
+        });
+        assert_eq!(ctrl.cascade_miss_streak(), 2);
+        assert_eq!(ctrl.cascade_cooldown(), 4);
+        for expected in (0..4).rev() {
+            non_cascade_step(&mut ctrl, &mut gen);
+            assert_eq!(ctrl.cascade_cooldown(), expected);
+        }
+        assert!(ctrl.lookup_cascade_enabled());
+
+        // Miss #3: cooldown -> 8, streak -> 3.
+        gen += 2;
+        ctrl.note_step_lookup_cascade();
+        ctrl.observe_step(AdaptiveStepInput {
+            accepted: 1,
+            drafts: 5,
+            committed: 2,
+            generated_tokens: gen,
+            cost: StepCost::from_total(11_000_000),
+            lookup_peek_len: 0,
+        });
+        assert_eq!(ctrl.cascade_miss_streak(), 3);
+        assert_eq!(ctrl.cascade_cooldown(), 8);
+        for _ in 0..8 {
+            non_cascade_step(&mut ctrl, &mut gen);
+        }
+        assert_eq!(ctrl.cascade_cooldown(), 0);
+
+        // Miss #4: cooldown remains capped at 8.
+        gen += 1;
+        ctrl.note_step_lookup_cascade();
+        ctrl.observe_step(AdaptiveStepInput {
+            accepted: 0,
+            drafts: 2,
+            committed: 1,
+            generated_tokens: gen,
+            cost: StepCost::from_total(11_000_000),
+            lookup_peek_len: 0,
+        });
+        assert_eq!(ctrl.cascade_miss_streak(), 4);
+        assert_eq!(ctrl.cascade_cooldown(), 8);
+        for _ in 0..8 {
+            non_cascade_step(&mut ctrl, &mut gen);
+        }
+        assert!(ctrl.lookup_cascade_enabled());
+
+        // Hit (accepted >= 2): resets streak and cooldown to 0.
+        gen += 3;
+        ctrl.note_step_lookup_cascade();
+        ctrl.observe_step(AdaptiveStepInput {
+            accepted: 2,
+            drafts: 4,
+            committed: 3,
+            generated_tokens: gen,
+            cost: StepCost::from_total(11_000_000),
+            lookup_peek_len: 0,
+        });
+        assert_eq!(ctrl.cascade_miss_streak(), 0);
+        assert_eq!(ctrl.cascade_cooldown(), 0);
+        assert!(ctrl.lookup_cascade_enabled());
+
+        // Next miss starts fresh at cooldown = 2 (not 8).
+        gen += 2;
+        ctrl.note_step_lookup_cascade();
+        ctrl.observe_step(AdaptiveStepInput {
+            accepted: 1,
+            drafts: 4,
+            committed: 2,
+            generated_tokens: gen,
+            cost: StepCost::from_total(11_000_000),
+            lookup_peek_len: 0,
+        });
+        assert_eq!(ctrl.cascade_miss_streak(), 1);
+        assert_eq!(ctrl.cascade_cooldown(), 2);
     }
 }

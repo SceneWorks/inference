@@ -2896,3 +2896,143 @@ fn lookup_cascade_greedy_and_sampled_constrained_json_stop_and_rollback_parity()
     assert_eq!(res, None, "invalid constrained continuation must fall through");
     assert_eq!(m.checkpoint(), cp_before, "constraint must be rewound on miss");
 }
+
+/// SW-7360 step-0 fast path: on a timed `Auto` run (`probing_plain() == true`), a >= 4-token
+/// prompt match fires the zero-latency lookup cascade immediately on step 0 (bypassing the 7-step
+/// plain-probe tax) while keeping `BlockDraft`'s hidden-row state 100% synced, and non-matching
+/// steps still calibrate `plain_ns` so `BlockDraft` takes over on novel tokens.
+#[test]
+fn lookup_cascade_fires_during_probing_plain_while_misses_calibrate_plain_ns() {
+    let mut prompt: Vec<i32> = (10..42).collect();
+    prompt.extend([99, 98, 97, 10, 11, 12]);
+
+    let vocab = 256;
+    let plan = AutoSpeculativePlan {
+        candidates: vec![
+            AutoCandidate {
+                proposer: ProposerKind::BlockDraft,
+                recommended_depth: 6,
+                max_depth: 6,
+            },
+            AutoCandidate {
+                proposer: ProposerKind::PromptLookup,
+                recommended_depth: 4,
+                max_depth: 6,
+            },
+            AutoCandidate::plain(),
+        ],
+        fallbacks: Vec::new(),
+    };
+
+    // 1. Pure verbatim prompt copy on a timed run: first token `13` completes the 4-token match
+    //    `[10, 11, 12, 13]` immediately, so every decode step runs via lookup cascade and finishes
+    //    well below `PLAIN_PROBE_MAX_STEPS` (7) without running any plain-probe or BlockDraft step.
+    let pure_copy: Vec<i32> = (13..38).collect(); // 25 tokens
+    let clock = Rc::new(FakeClock::default());
+    let copy_target = ScriptedTarget::new(vocab, prompt.len(), pure_copy.clone(), clock.clone());
+    let mut copy_proposer = StatefulProposer {
+        kind: ProposerKind::BlockDraft,
+        vocab,
+        prompt_len: prompt.len(),
+        expected: pure_copy.clone(),
+        right: std::iter::once(0..pure_copy.len()).collect(),
+        fed: Vec::new(),
+        proposed: false,
+        steps: Vec::new(),
+        largest: 0,
+    };
+    let copy_run = with_decode_clock(Some(clock.clone()), || {
+        generate_speculative(
+            &copy_target,
+            &mut copy_proposer,
+            SpeculativePrompt::Tokens(&prompt),
+            &greedy_config(pure_copy.len()),
+            6,
+            &CancelFlag::new(),
+            &mut |_| {},
+            EngineOptions {
+                speculative_mode: Speculative::Auto,
+                adaptive_plan: Some(plan.clone()),
+                provisioned_max_depth: Some(6),
+                ..EngineOptions::default()
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(copy_run.output.tokens, pure_copy);
+    let copy_adaptive = copy_run
+        .report
+        .adaptive_speculative
+        .as_ref()
+        .expect("adaptive report");
+    assert!(
+        copy_adaptive.lookup_cascade_steps >= 3,
+        "cascade must fire immediately during probing_plain(): {copy_adaptive:?}"
+    );
+    assert!(
+        copy_adaptive.lookup_cascade_accepted >= 18,
+        "cascade must accept verbatim prefix tokens immediately: {copy_adaptive:?}"
+    );
+    assert!(
+        copy_run.report.verify_steps < u64::from(core_llm::PLAIN_PROBE_MAX_STEPS),
+        "pure verbatim copy must bypass the 7-step plain probe (verify_steps={})",
+        copy_run.report.verify_steps
+    );
+    assert!(
+        copy_proposer.steps.is_empty(),
+        "BlockDraft should not be invoked when cascade covers the whole copy"
+    );
+
+    // 2. Verbatim prefix followed by novel tokens on a timed run: cascade serves the verbatim
+    //    prefix during probing_plain(), then novel steps calibrate plain_ns, and BlockDraft takes
+    //    over seamlessly with 100% synced hidden-row context.
+    let mut mixed = Vec::new();
+    mixed.extend(13..35); // 22 verbatim tokens -> immediate cascade during probing_plain
+    mixed.extend(100..136); // 36 novel tokens -> plain_probe calibration, then BlockDraft
+    let clock2 = Rc::new(FakeClock::default());
+    let mixed_target = ScriptedTarget::new(vocab, prompt.len(), mixed.clone(), clock2.clone());
+    let mut mixed_proposer = StatefulProposer {
+        kind: ProposerKind::BlockDraft,
+        vocab,
+        prompt_len: prompt.len(),
+        expected: mixed.clone(),
+        right: std::iter::once(0..mixed.len()).collect(),
+        fed: Vec::new(),
+        proposed: false,
+        steps: Vec::new(),
+        largest: 0,
+    };
+    let mixed_run = with_decode_clock(Some(clock2), || {
+        generate_speculative(
+            &mixed_target,
+            &mut mixed_proposer,
+            SpeculativePrompt::Tokens(&prompt),
+            &greedy_config(mixed.len()),
+            6,
+            &CancelFlag::new(),
+            &mut |_| {},
+            EngineOptions {
+                speculative_mode: Speculative::Auto,
+                adaptive_plan: Some(plan),
+                provisioned_max_depth: Some(6),
+                ..EngineOptions::default()
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(mixed_run.output.tokens, mixed);
+    let mixed_adaptive = mixed_run
+        .report
+        .adaptive_speculative
+        .as_ref()
+        .expect("adaptive report");
+    assert!(
+        mixed_adaptive.lookup_cascade_steps >= 3,
+        "cascade must fire on verbatim prefix during probing_plain(): {mixed_adaptive:?}"
+    );
+    assert!(
+        !mixed_proposer.steps.is_empty(),
+        "non-matching novel steps must finish plain_probe and hand off to BlockDraft"
+    );
+    assert_eq!(mixed_adaptive.final_proposer, ProposerKind::BlockDraft);
+}

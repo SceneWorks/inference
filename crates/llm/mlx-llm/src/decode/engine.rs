@@ -2455,11 +2455,22 @@ where
         let forced_jump = !forced.is_empty();
         // Zero-latency per-step suffix-automaton prompt-lookup cascade ahead of `BlockDraft`
         // (SW-7360): triggers on prompt/history matches >= 4 tokens with 0 ms draft forward cost
-        // and falls straight through to `BlockDraftProposer` on misses.
-        let cascade_drafts = if jump_cap > 0
+        // (including during `probing_plain()` so verbatim prompt copies never pay the initial
+        // plain-probe tax) and falls straight through to `BlockDraftProposer` (or plain probe) on
+        // misses.
+        let cascade_depth = controller
+            .lookup_cascade_depth()
+            .min(provisioned_width)
+            .min(remaining.saturating_sub(1));
+        let cascade_cap = if tree_rows > 0 {
+            cascade_depth.min(tree_rows)
+        } else {
+            cascade_depth
+        };
+        let cascade_drafts = if cascade_cap > 0
+            && !demoted
             && !forced_jump
-            && use_primary
-            && controller.lookup_cascade_enabled()
+            && (use_primary || probing)
         {
             lookup_cascade_sam
                 .as_mut()
@@ -2467,7 +2478,7 @@ where
                     propose_lookup_cascade(
                         sam,
                         &history,
-                        jump_cap,
+                        cascade_cap,
                         1,
                         &config.stop_tokens,
                         constraint.as_deref_mut(),
@@ -2514,10 +2525,29 @@ where
         };
         let checkpoint = constraint.as_ref().map(|c| c.checkpoint());
 
-        // 1. Propose. Deterministic grammar jump-forward emits a zero-draft-cost linear chain
-        //    without invoking the proposer; otherwise the constraint is rewound only when a
-        //    sampled draft advanced it, and tree runs ask for a tree.
-        let (proposal, branching) = if k == 0 {
+        // 1. Propose. Lookup cascade fires before the `k == 0` plain-probe early exit so
+        //    verbatim prompt-copy spans bypass the initial plain probe at 0 ms draft cost;
+        //    deterministic grammar jump-forward emits a zero-draft-cost linear chain without
+        //    invoking the proposer; otherwise the constraint is rewound only when a sampled draft
+        //    advanced it, and tree runs ask for a tree.
+        let (proposal, branching) = if lookup_cascade {
+            let prop_clock = clock.as_ref().map(|c| c.now());
+            let dists = if config.sampling.temperature <= 0.0 {
+                Vec::new()
+            } else {
+                cascade_drafts.iter().map(|&d| vec![(d, 1.0)]).collect()
+            };
+            let proposed = (
+                Proposal {
+                    drafts: Drafts::Host(cascade_drafts),
+                    dists,
+                    device_draft_logits: Vec::new(),
+                },
+                None,
+            );
+            proposal_ns = proposal_ns.saturating_add(elapsed_ns(prop_clock));
+            proposed
+        } else if k == 0 {
             (Proposal::default(), None)
         } else if forced_jump {
             let prop_clock = clock.as_ref().map(|c| c.now());
@@ -2540,23 +2570,6 @@ where
                 .draft_time
                 .get_or_insert_with(core_llm::DraftTime::default)
                 .record(draft_started.elapsed(), true);
-            proposed
-        } else if lookup_cascade {
-            let prop_clock = clock.as_ref().map(|c| c.now());
-            let dists = if config.sampling.temperature <= 0.0 {
-                Vec::new()
-            } else {
-                cascade_drafts.iter().map(|&d| vec![(d, 1.0)]).collect()
-            };
-            let proposed = (
-                Proposal {
-                    drafts: Drafts::Host(cascade_drafts),
-                    dists,
-                    device_draft_logits: Vec::new(),
-                },
-                None,
-            );
-            proposal_ns = proposal_ns.saturating_add(elapsed_ns(prop_clock));
             proposed
         } else {
             let ctx = ProposeContext {
@@ -2730,13 +2743,14 @@ where
                 dists,
                 device_draft_logits,
             } = proposal;
+            let draft_cap = if lookup_cascade { cascade_cap } else { k };
             let drafted = match drafts {
                 Drafts::Host(mut host) => {
                     // Nothing past the first stop token is a proposal: it could never be committed.
                     if let Some(stop) = host.iter().position(|t| config.stop_tokens.contains(t)) {
                         host.truncate(stop + 1);
                     }
-                    host.truncate(k);
+                    host.truncate(draft_cap);
                     Drafts::Host(host)
                 }
                 Drafts::Device(dev) => {
@@ -2965,7 +2979,7 @@ where
         let lookup_peek_len = if controller.is_adaptive()
             && !demoted
             && !probing
-            && !controller.lookup_cascade_enabled()
+            && !controller.lookup_cascade_configured()
             && step_plan.proposer != ProposerKind::PromptLookup
             && controller.can_switch_to(ProposerKind::PromptLookup)
         {
