@@ -678,6 +678,10 @@ impl Decoder {
 
     /// Stage a TP=2 step onto both `state0` (rank 0) and `state1` (rank 1) with a single disk read
     /// of the n-gram table rows (`SW-7362`).
+    ///
+    /// Rank-0 tensors are pushed to rank 1 through `tp.broadcast_from_rank0` (executed on rank 0's
+    /// stream / synchronized before drop) so rank 0 never issues `cuMemFreeAsync` while rank 1 is
+    /// still reading them when cudarc event tracking is disabled.
     pub(in super::super) fn stage_pair(
         &self,
         state0: &mut State,
@@ -685,8 +689,9 @@ impl Decoder {
         ids: &[u32],
         embed: impl Fn(&[u32]) -> Result<Tensor>,
         dtype: DType,
-        devices: &[Device; 2],
+        tp: &crate::tp::TpGroup,
     ) -> Result<()> {
+        let devices = tp.devices();
         let at = state0.len;
         let current = |fixed: &Fixed| matches!(&fixed.staged, Some((p, i)) if *p == at && i == ids);
         let needs_write = match (&state0.fixed, &state1.fixed) {
@@ -699,11 +704,11 @@ impl Decoder {
         };
         let inputs = if needs_write {
             let embeds0 = embed(ids)?;
-            let embeds1 = embeds0.to_device(&devices[1])?;
+            let embeds1 = tp.broadcast_from_rank0(&embeds0)?;
             let rows0 = self.table_rows(&[&*state0], &[ids], dtype, &devices[0])?;
             let rows1 = rows0
                 .iter()
-                .map(|t| Ok(t.to_device(&devices[1])?))
+                .map(|t| tp.broadcast_from_rank0(t))
                 .collect::<Result<Vec<_>>>()?;
             Some(((embeds0, rows0), (embeds1, rows1)))
         } else {

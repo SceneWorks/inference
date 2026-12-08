@@ -960,11 +960,14 @@ impl LlamaProvider {
                         let tree_graphs = crate::decode::graph_workspace_tree_admission_bytes(
                             &geometry, reach, hidden_row, tree_rows,
                         )?;
-                        let replay_already =
-                            u64::try_from(qwen35.tree_replay_bytes(1 + tree_rows)).ok()?;
+                        let replay_already = u64::try_from(
+                            qwen35.tree_replay_bytes(1 + tree_rows) / qwen35.tp_size(),
+                        )
+                        .ok()?;
                         let workspace_full = u64::try_from(
-                            qwen35
-                                .tree_graph_workspace_estimate_bytes(usize::try_from(reach).ok()?),
+                            qwen35.per_rank_tree_graph_workspace_estimate_bytes(
+                                usize::try_from(reach).ok()?,
+                            ),
                         )
                         .ok()?;
                         let workspace_delta = workspace_full.saturating_sub(replay_already);
@@ -2284,7 +2287,8 @@ impl LlamaProvider {
                             .ok_or_else(|| {
                                 CoreError::InvalidRequest("request memory estimate overflow".into())
                             })?;
-                        let available = request_available_memory(model.device())?;
+                        let available =
+                            request_available_memory_for_devices(&self.model.all_devices())?;
                         core_llm::admit_request_memory_with_geometry(
                             m.expanded_ids.len(),
                             req.max_new_tokens,

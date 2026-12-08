@@ -768,6 +768,75 @@ mod cuda {
                 return Ok(None);
             }
 
+            // CUDA 12 stream-ordered allocations (`cuMemAllocAsync`, used by cudarc 0.19.8) come
+            // from each device's memory pool rather than legacy `cuMemAlloc`; `cuCtxEnablePeerAccess`
+            // alone does not grant peer access to pool allocations. Enable bidirectional read/write
+            // peer access on both default (and current, if distinct) memory pools.
+            let enable_pool_peer =
+                |owner_dev: sys::CUdevice, peer_dev: sys::CUdevice, label: &str| -> bool {
+                    let mut default_pool: sys::CUmemoryPool = std::ptr::null_mut();
+                    // SAFETY: `owner_dev` is a live `CUdevice` handle and `default_pool` is a valid
+                    // out-pointer.
+                    let res =
+                        unsafe { sys::cuDeviceGetDefaultMemPool(&mut default_pool, owner_dev) };
+                    if res != sys::CUresult::CUDA_SUCCESS || default_pool.is_null() {
+                        tracing::warn!(
+                            ?res,
+                            label,
+                            "cuDeviceGetDefaultMemPool failed; falling back"
+                        );
+                        return false;
+                    }
+                    let desc = sys::CUmemAccessDesc {
+                        location: sys::CUmemLocation {
+                            type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
+                            id: peer_dev,
+                        },
+                        flags: sys::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+                    };
+                    // SAFETY: `default_pool` is a valid device memory pool handle and `&desc`
+                    // points to one initialized `CUmemAccessDesc` for `peer_dev`.
+                    let res = unsafe { sys::cuMemPoolSetAccess(default_pool, &desc, 1) };
+                    if res != sys::CUresult::CUDA_SUCCESS {
+                        tracing::warn!(
+                            ?res,
+                            label,
+                            "cuMemPoolSetAccess(default) declined; falling back"
+                        );
+                        return false;
+                    }
+                    // Also grant peer access on the device's current pool if a custom pool is
+                    // installed (e.g. a capped pool in tests).
+                    let mut current_pool: sys::CUmemoryPool = std::ptr::null_mut();
+                    // SAFETY: `owner_dev` is a live `CUdevice` handle and `current_pool` is a valid
+                    // out-pointer.
+                    let cur_res =
+                        unsafe { sys::cuDeviceGetMemPool(&mut current_pool, owner_dev) };
+                    if cur_res == sys::CUresult::CUDA_SUCCESS
+                        && !current_pool.is_null()
+                        && current_pool != default_pool
+                    {
+                        // SAFETY: `current_pool` is a valid device memory pool handle and `&desc`
+                        // points to one initialized `CUmemAccessDesc` for `peer_dev`.
+                        let res = unsafe { sys::cuMemPoolSetAccess(current_pool, &desc, 1) };
+                        if res != sys::CUresult::CUDA_SUCCESS {
+                            tracing::warn!(
+                                ?res,
+                                label,
+                                "cuMemPoolSetAccess(current) declined; falling back"
+                            );
+                            return false;
+                        }
+                    }
+                    true
+                };
+            if !enable_pool_peer(d0, d1, "cuMemPoolSetAccess(pool0->dev1)")
+                || !enable_pool_peer(d1, d0, "cuMemPoolSetAccess(pool1->dev0)")
+            {
+                let _ = ctx0.bind_to_thread();
+                return Ok(None);
+            }
+
             let recv0 = Tensor::zeros(staging_elems, dtype, &devices[0])?;
             let recv1 = Tensor::zeros(staging_elems, dtype, &devices[1])?;
             let ev_fork = OwnedEvent::new(ctx0)?;
@@ -826,10 +895,16 @@ mod cuda {
             }
             let dst_ptr = tensor_device_ptr(&recv_buf)?;
 
+            // Ensure rank 1 has finished any prior read of `recv_staging[1]` (when `use_fixed`)
+            // or zero-initialization of `owned_temp` before rank 0 overwrites `dst_ptr`.
+            self.ev1_ready.record(&self.streams[1])?;
+            self.ev1_ready.wait_on(&self.streams[0])?;
+
             bind_ctx(ctx0, "broadcast cuMemcpyPeerAsync")?;
             // SAFETY: `src_ptr` points to `bytes` bytes of valid device memory in `ctx0` owned by
             // `t0`, `dst_ptr` points to `bytes` bytes of valid device memory in `ctx1` owned by
-            // `recv_buf`, and peer access is enabled between `ctx0` and `ctx1`.
+            // `recv_buf`, peer access is enabled between `ctx0` and `ctx1`, and `stream0` waited
+            // on `ev1_ready` so `dst_ptr` is idle on `stream1`.
             cu_ok(
                 unsafe {
                     sys::cuMemcpyPeerAsync(
@@ -846,10 +921,11 @@ mod cuda {
             self.ev0_done.record(&self.streams[0])?;
             self.ev0_done.wait_on(&self.streams[1])?;
             // Copy out of fixed `recv_staging[1]` so the returned tensor never aliases it across
-            // subsequent layer all-reduces.
+            // subsequent layer all-reduces or broadcasts.
             let out1 = if owned_temp.is_some() {
                 recv_buf
             } else {
+                bind_ctx(ctx1, "broadcast copy rank1")?;
                 recv_buf.copy()?
             };
             bind_ctx(ctx0, "broadcast restore")?;

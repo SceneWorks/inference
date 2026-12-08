@@ -6896,7 +6896,7 @@ impl Qwen35Model {
                 ids,
                 embed,
                 self.dtype,
-                tp.group.devices(),
+                &tp.group,
             );
         }
         let state = cache.qwen4.as_mut().ok_or_else(DecoderLayer::mismatch)?;

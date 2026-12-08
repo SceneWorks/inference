@@ -168940,6 +168940,216 @@
   },
   {
     "package": "candle-llm",
+    "target": "qwen35_tp2_proof",
+    "target_kind": "test",
+    "fqn": "qwen38_27b_bf16_tp2_parity_speculative_and_scaling",
+    "source": "crates/llm/candle-llm/tests/qwen35_tp2_proof.rs",
+    "cargo_target_metadata": {
+      "name": "qwen35_tp2_proof",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": null,
+    "expected_devices": [],
+    "cargo_features": [],
+    "fixture_identity": "product-pinned Hub snapshots staged into the runner Hub cache and bound by path: target huihui-ai/Huihui-Qwen3.8-27B-abliterated@739e3c5b89849f6c238ce1e5b70008612ae42cdd (CANDLE_TP2_QWEN38_27B_SNAPSHOT) and optional dflash2 draft SceneWorks/qwen3.8-27b-dflash2@9030fabfb5e3ca0c5c180f84927af86aa9f9a2e9 (CANDLE_TP2_DRAFT_SNAPSHOT); verifies 2-GPU TP=2 BF16 load, greedy parity vs TP=1, CUDA graph replay, linear/tree speculative verify parity, and >= 1.6x decode scaling",
+    "configuration_source": "crates/llm/candle-llm/tests/qwen35_tp2_proof.rs::qwen38_27b_bf16_tp2_parity_speculative_and_scaling",
+    "required_environment": [
+      "CANDLE_TP2_QWEN38_27B_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "CANDLE_TP2_DRAFT_SNAPSHOT",
+      "CANDLE_TP2_DECODE_TOKENS",
+      "CANDLE_TP2_MIN_SCALING",
+      "CANDLE_TP2_PROOF_OUT",
+      "CANDLE_LLM_TP_TRANSPORT"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary on 2-GPU Candle CUDA TP=2 with real Qwen3.8-27B BF16 weights",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [
+      "CANDLE_LLM_CUDA_STREAM",
+      "CANDLE_LLM_DEVICE"
+    ],
+    "default_configuration": null,
+    "configurations": {
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/tests/qwen35_tp2_proof.rs::qwen38_27b_bf16_tp2_parity_speculative_and_scaling/source-fixed-candle-cuda",
+        "environment": {
+          "CANDLE_LLM_CUDA_STREAM": "own",
+          "CANDLE_LLM_DEVICE": null
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including Qwen3.8-27B BF16 TP=1 reference, TP=2 load across 2 CUDA GPUs, greedy parity, CUDA graph capture/replay, linear and tree speculative verification parity, and raw BF16 decode throughput scaling.",
+        "required_work": [
+          "Entire selected source test body including Qwen3.8-27B BF16 TP=1 reference, TP=2 load across 2 CUDA GPUs, greedy parity, CUDA graph capture/replay, linear and tree speculative verification parity, and raw BF16 decode throughput scaling."
+        ]
+      }
+    },
+    "configuration_kind": "source-controls",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/tests/qwen35_tp2_proof.rs::qwen38_27b_bf16_tp2_parity_speculative_and_scaling",
+      "requirements": [
+        {
+          "slot": "target-weights",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-configurations",
+          "role": "artifact-input",
+          "readers": [
+            "crates/llm/candle-llm/src/provider.rs::read_json::std::fs::read_to_string@267613"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "hub_snapshots": [
+      {
+        "environment": "CANDLE_TP2_QWEN38_27B_SNAPSHOT",
+        "pin": "huihui-ai/Huihui-Qwen3.8-27B-abliterated@739e3c5b89849f6c238ce1e5b70008612ae42cdd"
+      }
+    ]
+  },
+  {
+    "package": "candle-llm",
+    "target": "qwen35_tp2_proof",
+    "target_kind": "test",
+    "fqn": "qwen4_35b_a3b_bf16_tp2_parity_speculative_and_graphs",
+    "source": "crates/llm/candle-llm/tests/qwen35_tp2_proof.rs",
+    "cargo_target_metadata": {
+      "name": "qwen35_tp2_proof",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": null,
+    "expected_devices": [],
+    "cargo_features": [],
+    "fixture_identity": "product-pinned Hub snapshot staged into the runner Hub cache and bound by path: SceneWorks/qwen4-35b-a3b-heretic-candle@9a1d3dffbce02341d25fde2cd36f4ce930945864 (CANDLE_TP2_QWEN4_SNAPSHOT); verifies 2-GPU TP=2 Qwen4-35B-A3B BF16 load, greedy parity vs TP=1, CUDA graph replay, batched linear speculative verify, and clean tree-verify refusal",
+    "configuration_source": "crates/llm/candle-llm/tests/qwen35_tp2_proof.rs::qwen4_35b_a3b_bf16_tp2_parity_speculative_and_graphs",
+    "required_environment": [
+      "CANDLE_TP2_QWEN4_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "CANDLE_TP2_DECODE_TOKENS",
+      "CANDLE_TP2_QWEN4_PROOF_OUT",
+      "CANDLE_LLM_TP_TRANSPORT"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary on 2-GPU Candle CUDA TP=2 with real Qwen4-35B-A3B BF16 weights",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [
+      "CANDLE_LLM_CUDA_STREAM",
+      "CANDLE_LLM_DEVICE"
+    ],
+    "default_configuration": null,
+    "configurations": {
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/tests/qwen35_tp2_proof.rs::qwen4_35b_a3b_bf16_tp2_parity_speculative_and_graphs/source-fixed-candle-cuda",
+        "environment": {
+          "CANDLE_LLM_CUDA_STREAM": "own",
+          "CANDLE_LLM_DEVICE": null
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including Qwen4-35B-A3B BF16 TP=1 reference, TP=2 load across 2 CUDA GPUs, greedy parity, CUDA graph capture/replay, batched linear speculative verification, and clean tree-verify refusal.",
+        "required_work": [
+          "Entire selected source test body including Qwen4-35B-A3B BF16 TP=1 reference, TP=2 load across 2 CUDA GPUs, greedy parity, CUDA graph capture/replay, batched linear speculative verification, and clean tree-verify refusal."
+        ]
+      }
+    },
+    "configuration_kind": "source-controls",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/tests/qwen35_tp2_proof.rs::qwen4_35b_a3b_bf16_tp2_parity_speculative_and_graphs",
+      "requirements": [
+        {
+          "slot": "target-weights",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-configurations",
+          "role": "artifact-input",
+          "readers": [
+            "crates/llm/candle-llm/src/provider.rs::read_json::std::fs::read_to_string@267613"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "hub_snapshots": [
+      {
+        "environment": "CANDLE_TP2_QWEN4_SNAPSHOT",
+        "pin": "SceneWorks/qwen4-35b-a3b-heretic-candle@9a1d3dffbce02341d25fde2cd36f4ce930945864"
+      }
+    ]
+  },
+  {
+    "package": "candle-llm",
     "target": "qwen38_lora",
     "target_kind": "test",
     "fqn": "qwen38_27b_pi_lora_qualification_candle_cuda",

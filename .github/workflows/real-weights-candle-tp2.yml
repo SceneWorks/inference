@@ -4,7 +4,8 @@ name: Real-weight validation (Candle/CUDA TP=2 proof)
 # `real-weights.yml`'s `candle-tp2-proof` job after its `validate-selection` barrier.
 # Dispatch-only on its own profile (`candle-tp2-proof`), never `all`, never PR/push CI.
 # Reuses `qwen4_request` as its JSON request carrier so `real-weights.yml` stays within GitHub's
-# 25-input cap. No `concurrency` here: the caller's group already serializes the physical host.
+# 25-input cap. No `concurrency` here: `candle_tp2_proof.py` acquires host-global per-card UUID
+# locks (`%PUBLIC%\SceneWorks\gpu-locks\<UUID>.lock`) for both physical GPUs in ascending order.
 
 on:
   workflow_call:
@@ -14,7 +15,7 @@ on:
         type: string
         required: true
       request_json:
-        description: JSON request specifying snapshot paths and proof options (`scripts/release/candle_tp2_proof.py`)
+        description: JSON request specifying snapshot pins/paths and proof options (`scripts/release/candle_tp2_proof.py`)
         type: string
         required: true
 
@@ -32,8 +33,6 @@ jobs:
     timeout-minutes: 240
     env:
       CANDLE_TP2_REQUEST: ${{ inputs.request_json }}
-      CANDLE_TP2_OUT: ${{ runner.temp }}/candle-tp2-proof-${{ github.run_id }}-${{ github.run_attempt }}
-      CANDLE_TP2_DEFAULT_QWEN38_27B_SNAPSHOT: ${{ vars.CANDLE_BONSAI_QWEN38_SNAPSHOT }}
       MODEL_PROOF_HUB_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
       CUDA_DEVICE_ORDER: PCI_BUS_ID
       CUDA_VISIBLE_DEVICES: "0,1"
@@ -50,6 +49,12 @@ jobs:
       - name: Install reviewed CPython 3.12
         shell: cmd
         run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
+      - name: Validate the request and initialize the evidence directory
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-tp2-proof\validate-the-request-and-initialize-the-evidence-directory.cmd
+      - name: Stage the pinned Hub snapshots
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-tp2-proof\stage-the-pinned-hub-snapshot.cmd
       # `dtolnay/rust-toolchain` runs its steps with `shell: bash`; on this runner a bare `bash` is
       # WSL's `C:\Windows\System32\bash.exe`, which has no distribution (sc-24446).
       - name: Select Git Bash

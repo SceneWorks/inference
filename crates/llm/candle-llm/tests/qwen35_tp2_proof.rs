@@ -172,7 +172,7 @@ fn write_report_if_requested(env_var: &str, report: &serde_json::Value) {
 }
 
 #[test]
-#[ignore = "real-weights 2-GPU CUDA proof; dispatch real-weights.yml profile=candle-tp2-proof"]
+#[ignore = "model inference; explicit model-proof workflow"]
 fn qwen38_27b_bf16_tp2_parity_speculative_and_scaling() {
     require_two_cuda_gpus();
     let snapshot = env_required_path("CANDLE_TP2_QWEN38_27B_SNAPSHOT");
@@ -341,10 +341,15 @@ fn qwen38_27b_bf16_tp2_parity_speculative_and_scaling() {
         tp1_plain.tok_per_sec,
         tp2_plain.tok_per_sec
     );
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED qwen38_27b_bf16_tp2_parity_speculative_and_scaling"
+    );
 }
 
 #[test]
-#[ignore = "real-weights 2-GPU CUDA proof; dispatch real-weights.yml profile=candle-tp2-proof"]
+#[ignore = "model inference; explicit model-proof workflow"]
 fn qwen4_35b_a3b_bf16_tp2_parity_speculative_and_graphs() {
     require_two_cuda_gpus();
     let snapshot = env_required_path("CANDLE_TP2_QWEN4_SNAPSHOT");
@@ -496,4 +501,9 @@ fn qwen4_35b_a3b_bf16_tp2_parity_speculative_and_graphs() {
         serde_json::to_string(&report).unwrap()
     );
     write_report_if_requested("CANDLE_TP2_QWEN4_PROOF_OUT", &report);
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED qwen4_35b_a3b_bf16_tp2_parity_speculative_and_graphs"
+    );
 }
