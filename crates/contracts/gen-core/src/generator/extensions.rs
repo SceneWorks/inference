@@ -234,6 +234,8 @@ impl MossImageExtension {
 /// FLUX 3 family extension (`REG-4`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Flux3Extension {
+    /// Optional caller framing before model-specific reference encoding.
+    pub reference_fit: Option<crate::imageops::fit::FitMode>,
     /// FLUX 3 reference-output intent before API defaults are inserted.
     pub reference_output: Option<crate::flux3::references::ReferenceOutputSize>,
     /// Lossless FLUX 3 placement/edit layout document.
@@ -244,11 +246,15 @@ pub struct Flux3Extension {
 
 impl Flux3Extension {
     pub fn is_empty(&self) -> bool {
-        self.reference_output.is_none() && self.layout.is_none() && self.layout_bindings.is_empty()
+        self.reference_fit.is_none()
+            && self.reference_output.is_none()
+            && self.layout.is_none()
+            && self.layout_bindings.is_empty()
     }
 
     pub fn first_nonfinite_float(&self) -> Option<(&'static str, f32)> {
         let Self {
+            reference_fit: _,
             reference_output: _,
             layout: _,
             layout_bindings: _,

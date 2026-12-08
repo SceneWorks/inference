@@ -12,9 +12,11 @@ pub const MULTI_REFERENCE_MAX_PIXELS: u64 = 1024 * 1024;
 /// Pixel-coordinate correspondence. Source coordinates refer to the EXIF-oriented RGB input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReferenceGeometry {
+    /// Optional caller framing, before this model's own encoder preparation.
+    pub input_fit: Option<gen_core::imageops::fit::FitGeometry>,
     pub source_size: (u32, u32),
     pub fitted_size: (u32, u32),
-    /// Kept rectangle in the fitted (resized source) image; no deduplication/reordering.
+    /// Kept rectangle after model resizing of the optionally caller-fitted frame.
     pub source_region: [u32; 4],
     /// Placement of that rectangle on the conditioning canvas.
     pub canvas_region: [u32; 4],
@@ -142,6 +144,7 @@ fn geometry(width: u32, height: u32, multi: bool) -> Result<(ReferenceGeometry, 
         let (left, top) = ((fit.0 - w) / 2, (fit.1 - h) / 2);
         Ok((
             ReferenceGeometry {
+                input_fit: None,
                 source_size: (width, height),
                 fitted_size: fit,
                 source_region: [left, top, left + w, top + h],
@@ -154,6 +157,7 @@ fn geometry(width: u32, height: u32, multi: bool) -> Result<(ReferenceGeometry, 
         let (left, top) = ((canvas.0 - fit.0) / 2, (canvas.1 - fit.1) / 2);
         Ok((
             ReferenceGeometry {
+                input_fit: None,
                 source_size: (width, height),
                 fitted_size: fit,
                 source_region: [0, 0, fit.0, fit.1],
@@ -236,6 +240,34 @@ pub fn plan(dimensions: &[(u32, u32)], size: ReferenceOutputSize) -> Result<Refe
     })
 }
 
+/// Apply caller framing without changing source identity, authored output axes, or admission.
+pub fn plan_with_fit(
+    dimensions: &[(u32, u32)],
+    size: ReferenceOutputSize,
+    mode: Option<gen_core::imageops::fit::FitMode>,
+) -> Result<ReferencePlan> {
+    let original = plan(dimensions, size)?;
+    let Some(mode) = mode else {
+        return Ok(original);
+    };
+    let target = original
+        .output
+        .crop
+        .map(|r| (r[2] - r[0], r[3] - r[1]))
+        .unwrap_or(original.output.canvas);
+    let fits = dimensions
+        .iter()
+        .map(|&source| gen_core::imageops::fit::FitGeometry::new(source, target, mode))
+        .collect::<Result<Vec<_>>>()?;
+    let mut fitted = plan(&vec![target; dimensions.len()], size)?;
+    fitted.output = original.output;
+    for (geometry, fit) in fitted.geometry.iter_mut().zip(fits) {
+        geometry.source_size = fit.source_size;
+        geometry.input_fit = Some(fit);
+    }
+    Ok(fitted)
+}
+
 /// Validate the entire set before allocating/resampling conditioning images. The caller resolves
 /// owned assets and EXIF orientation before supplying RGB. PUP intentionally sees the originals.
 pub fn prepare(images: &[Image], size: ReferenceOutputSize) -> Result<PreparedReferences> {
@@ -247,6 +279,14 @@ pub fn prepare_borrowed(
     images: &[&Image],
     size: ReferenceOutputSize,
 ) -> Result<PreparedReferences> {
+    prepare_borrowed_with_fit(images, size, None)
+}
+
+fn prepare_borrowed_with_fit(
+    images: &[&Image],
+    size: ReferenceOutputSize,
+    mode: Option<gen_core::imageops::fit::FitMode>,
+) -> Result<PreparedReferences> {
     // Count first, then every buffer and geometry, before performing any resize.
     if !(1..=MAX_REFERENCES).contains(&images.len()) {
         return Err(invalid("expected 1–10 ordered references"));
@@ -254,12 +294,13 @@ pub fn prepare_borrowed(
     for (index, image) in images.iter().enumerate() {
         buffer_valid(image, index)?;
     }
-    let plan = plan(
+    let plan = plan_with_fit(
         &images
             .iter()
             .map(|i| (i.width, i.height))
             .collect::<Vec<_>>(),
         size,
+        mode,
     )?;
     let multi = images.len() > 1;
     let mut prepared = Vec::with_capacity(images.len());
@@ -268,6 +309,14 @@ pub fn prepare_borrowed(
         .iter()
         .zip(plan.geometry.into_iter().zip(plan.canvases))
     {
+        let image = match g.input_fit {
+            Some(fit) => std::borrow::Cow::Owned(Image {
+                width: fit.canvas.0,
+                height: fit.canvas.1,
+                pixels: fit.apply(&image.pixels, 3)?,
+            }),
+            None => std::borrow::Cow::Borrowed(*image),
+        };
         let fit = g.fitted_size;
         let resized = if fit == (image.width, image.height) {
             image.pixels.clone()
@@ -422,10 +471,11 @@ fn ordered_inputs(req: &gen_core::GenerationRequest) -> Result<Vec<Input<'_>>> {
             .extensions
             .flux3
             .as_ref()
-            .and_then(|f| f.reference_output)
-            .is_some()
+            .is_some_and(|f| f.reference_output.is_some() || f.reference_fit.is_some())
     {
-        return Err(invalid("reference-output intent requires 1–10 references"));
+        return Err(invalid(
+            "reference-output/fit intent requires 1–10 references",
+        ));
     }
     Ok(inputs)
 }
@@ -453,6 +503,20 @@ pub fn request_images(
         .collect())
 }
 
+/// Prepare the same fitted frames and native canvases that request_plan priced.
+pub fn prepare_request(req: &gen_core::GenerationRequest) -> Result<Option<PreparedReferences>> {
+    let images = request_images(req)?;
+    if images.is_empty() {
+        return Ok(None);
+    }
+    prepare_borrowed_with_fit(
+        &images.iter().map(|i| i.as_ref()).collect::<Vec<_>>(),
+        request_output(req),
+        req.extensions.flux3.as_ref().and_then(|f| f.reference_fit),
+    )
+    .map(Some)
+}
+
 /// Validate original RGB/RGBA buffers and derive context cost without converting pixels/GPU work.
 /// The consumer must use this before admission, not after accepting a default-size estimate.
 pub fn request_plan(req: &gen_core::GenerationRequest) -> Result<Option<ReferencePlan>> {
@@ -467,9 +531,10 @@ pub(super) fn image_request_plan(
     if inputs.is_empty() {
         return Ok(None);
     }
-    plan(
+    plan_with_fit(
         &inputs.iter().map(Input::dimensions).collect::<Vec<_>>(),
         request_output(req),
+        req.extensions.flux3.as_ref().and_then(|f| f.reference_fit),
     )
     .map(Some)
 }
@@ -491,12 +556,13 @@ pub fn validate_request_with_resolved_output(
     }
 }
 
-/// Existing PUP consumes ORIGINAL ordered RGB/RGBA, never AE RGB-converted/resized canvases.
-/// Its own alpha-over-white/JPEG policy is intentionally separate. Text-only behavior is unchanged.
+/// PUP consumes ordered RGB/RGBA with optional caller framing, never AE-converted/native canvases.
+/// Its alpha-over-white/JPEG policy stays separate. With no framing, originals are unchanged.
 pub fn upsampler_input(req: &gen_core::GenerationRequest) -> Result<super::pup::UpsamplerInput> {
     use super::pup::{ReferenceImage, UpsampleMode, UpsamplerInput};
     let inputs = ordered_inputs(req)?;
     let layout = super::layouts::compile_request(req)?;
+    let plan = image_request_plan(req)?;
     let mode = UpsampleMode::infer(
         inputs.len(),
         layout.as_ref().is_some_and(|l| !l.boxes.is_empty())
@@ -506,19 +572,29 @@ pub fn upsampler_input(req: &gen_core::GenerationRequest) -> Result<super::pup::
         prompt: req.prompt.clone(),
         references: inputs
             .into_iter()
-            .map(|input| match input {
-                Input::Rgb(image) => ReferenceImage::Rgb8 {
-                    width: image.width,
-                    height: image.height,
-                    pixels: image.pixels.clone(),
-                },
-                Input::Rgba(image) => ReferenceImage::Rgba8 {
-                    width: image.width,
-                    height: image.height,
-                    pixels: image.pixels.clone(),
-                },
+            .enumerate()
+            .map(|(index, input)| {
+                let fit = plan.as_ref().and_then(|p| p.geometry[index].input_fit);
+                Ok(match input {
+                    Input::Rgb(image) => ReferenceImage::Rgb8 {
+                        width: fit.map(|f| f.canvas.0).unwrap_or(image.width),
+                        height: fit.map(|f| f.canvas.1).unwrap_or(image.height),
+                        pixels: match fit {
+                            Some(f) => f.apply(&image.pixels, 3)?,
+                            None => image.pixels.clone(),
+                        },
+                    },
+                    Input::Rgba(image) => ReferenceImage::Rgba8 {
+                        width: fit.map(|f| f.canvas.0).unwrap_or(image.width),
+                        height: fit.map(|f| f.canvas.1).unwrap_or(image.height),
+                        pixels: match fit {
+                            Some(f) => f.apply(&image.pixels, 4)?,
+                            None => image.pixels.clone(),
+                        },
+                    },
+                })
             })
-            .collect(),
+            .collect::<Result<Vec<_>>>()?,
         boxes: layout.map(|l| l.boxes),
         mode,
         bypass: !req.enhance_prompt,

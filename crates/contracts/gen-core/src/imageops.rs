@@ -77,11 +77,22 @@ fn precompute_coeffs(
     support_radius: f64,
     filter: &dyn Fn(f64) -> f64,
 ) -> Vec<(usize, Vec<f64>)> {
+    precompute_coeffs_window(in_size, out_size, 0, out_size, support_radius, filter)
+}
+
+fn precompute_coeffs_window(
+    in_size: usize,
+    out_size: usize,
+    start: usize,
+    count: usize,
+    support_radius: f64,
+    filter: &dyn Fn(f64) -> f64,
+) -> Vec<(usize, Vec<f64>)> {
     let scale = in_size as f64 / out_size as f64;
     let filterscale = scale.max(1.0);
     let support = support_radius * filterscale;
-    let mut out = Vec::with_capacity(out_size);
-    for xx in 0..out_size {
+    let mut out = Vec::with_capacity(count);
+    for xx in start..start + count {
         let center = (xx as f64 + 0.5) * scale;
         let xmin = ((center - support + 0.5).floor() as i64).max(0) as usize;
         let xmax = ((center + support + 0.5).floor() as i64).min(in_size as i64) as usize;
@@ -169,6 +180,35 @@ fn resize_u8(
     support_radius: f64,
     filter: &dyn Fn(f64) -> f64,
 ) -> crate::Result<Vec<f32>> {
+    resize_u8_window(
+        src,
+        (in_w, in_h),
+        (out_w, out_h),
+        [0, 0, out_w, out_h],
+        c,
+        support_radius,
+        filter,
+    )
+}
+
+// Resample only the kept rectangle of a virtual resize. Cover/crop must not allocate an
+// arbitrarily wide/tall intermediate for a narrow input fitted to a landscape output.
+fn resize_u8_window(
+    src: &[u8],
+    input: (usize, usize),
+    resized: (usize, usize),
+    region: [usize; 4],
+    c: usize,
+    support_radius: f64,
+    filter: &dyn Fn(f64) -> f64,
+) -> crate::Result<Vec<f32>> {
+    let (in_w, in_h) = input;
+    let (full_w, full_h) = resized;
+    let [left, top, right, bottom] = region;
+    if left >= right || top >= bottom || right > full_w || bottom > full_h {
+        return Err(Error::Msg("resize: invalid kept rectangle".into()));
+    }
+    let (out_w, out_h) = (right - left, bottom - top);
     // Reject zero/degenerate dims up front (F-008/L-E): a 0 source edge makes the buffer guard below
     // vacuous (`in_h*in_w*c == 0`) and yields a silent uniform-black output instead of a rejection,
     // and a 0 target edge later divides by zero in `precompute_coeffs`. The shipped envelope never
@@ -195,29 +235,49 @@ fn resize_u8(
     let bias = 1i64 << (PRECISION_BITS - 1);
 
     // Horizontal pass: (in_h, in_w) -> (in_h, out_w).
-    let hcoeffs = quantize_coeffs(&precompute_coeffs(in_w, out_w, support_radius, filter));
-    let mut horiz = vec![0f32; in_h * out_w * c];
-    for y in 0..in_h {
+    let hcoeffs = quantize_coeffs(&precompute_coeffs_window(
+        in_w,
+        full_w,
+        left,
+        out_w,
+        support_radius,
+        filter,
+    ));
+    let vcoeffs = quantize_coeffs(&precompute_coeffs_window(
+        in_h,
+        full_h,
+        top,
+        out_h,
+        support_radius,
+        filter,
+    ));
+    let first_row = vcoeffs.iter().map(|(y, _)| *y).min().unwrap_or(0);
+    let end_row = vcoeffs
+        .iter()
+        .map(|(y, weights)| y + weights.len())
+        .max()
+        .unwrap_or(0);
+    let mut horiz = vec![0f32; (end_row - first_row) * out_w * c];
+    for y in first_row..end_row {
         for (xx, (xmin, w)) in hcoeffs.iter().enumerate() {
             for ch in 0..c {
                 let mut acc = bias;
                 for (k, &wk) in w.iter().enumerate() {
                     acc += src[(y * in_w + xmin + k) * c + ch] as i64 * wk;
                 }
-                horiz[(y * out_w + xx) * c + ch] = clip8(acc);
+                horiz[((y - first_row) * out_w + xx) * c + ch] = clip8(acc);
             }
         }
     }
 
     // Vertical pass: (in_h, out_w) -> (out_h, out_w). Reads the integer-valued horiz samples.
-    let vcoeffs = quantize_coeffs(&precompute_coeffs(in_h, out_h, support_radius, filter));
     let mut out = vec![0f32; out_h * out_w * c];
     for (yy, (ymin, w)) in vcoeffs.iter().enumerate() {
         for x in 0..out_w {
             for ch in 0..c {
                 let mut acc = bias;
                 for (k, &wk) in w.iter().enumerate() {
-                    acc += horiz[((ymin + k) * out_w + x) * c + ch] as i64 * wk;
+                    acc += horiz[((ymin + k - first_row) * out_w + x) * c + ch] as i64 * wk;
                 }
                 out[(yy * out_w + x) * c + ch] = clip8(acc);
             }
@@ -942,3 +1002,6 @@ mod tests {
         assert!((rgb_nchw[1] - (-1.0)).abs() < 1e-5);
     }
 }
+
+/// Shared caller-selected image fitting, independent of any model or backend.
+pub mod fit;

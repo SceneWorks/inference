@@ -274,7 +274,12 @@ fn source_coords(
     geometry: Option<&references::ReferenceGeometry>,
 ) -> Result<[f64; 4]> {
     match space {
-        Space::Normalized => return Ok(v),
+        Space::Normalized => {
+            return Ok(geometry
+                .and_then(|g| g.input_fit)
+                .map(|fit| fit.normalized_box(v))
+                .unwrap_or(v))
+        }
         Space::Original => v = orient_box(v, binding.original_size, binding.orientation)?,
         Space::Oriented => {}
         Space::Fitted | Space::ReferenceCanvas => {
@@ -288,8 +293,8 @@ fn source_coords(
                 v[1] += dx;
                 v[3] += dx;
             }
-            // Invert the source's resize/crop/pad. The caption addresses the original oriented
-            // reference, not negative-l AE token coordinates or the prepared canvas.
+            // Undo only the model's resize/crop/pad. The caption/PUP address the caller-fitted
+            // frame when present, otherwise the original oriented reference.
             return normalize(v, g.fitted_size);
         }
         _ => {
@@ -298,7 +303,11 @@ fn source_coords(
             ));
         }
     }
-    normalize(v, binding.oriented_size())
+    let normalized = normalize(v, binding.oriented_size())?;
+    Ok(geometry
+        .and_then(|g| g.input_fit)
+        .map(|fit| fit.normalized_box(normalized))
+        .unwrap_or(normalized))
 }
 
 /// Transform all four rectangle corners, using continuous pixel EDGE coordinates (no -1).
