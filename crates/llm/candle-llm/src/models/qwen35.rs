@@ -10039,6 +10039,13 @@ impl StepModel for Qwen35Model {
         }
     }
 
+    fn independent_extra_graph_streams(&self) -> bool {
+        match &self.stack {
+            Qwen35Stack::Tp2(tp) => tp.group.uses_independent_rank_graphs(),
+            Qwen35Stack::Resident(_) | Qwen35Stack::Sequential(_) => false,
+        }
+    }
+
     fn vocab_size(&self) -> usize {
         self.cfg.vocab_size as usize
     }

@@ -463,19 +463,23 @@ def run_test(test_name: str, env: dict[str, str], log_path: Path) -> None:
     ]
     print(f"+ {' '.join(cmd)}", flush=True)
     with log_path.open("w", encoding="utf-8") as log_file:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            check=False,
+            bufsize=1,
         )
-        log_file.write(proc.stdout)
-        sys.stdout.write(proc.stdout)
-        sys.stdout.flush()
-    if proc.returncode != 0:
-        raise SystemExit(f"TP=2 proof test `{test_name}` failed with exit code {proc.returncode}")
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            log_file.write(line)
+            log_file.flush()
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        returncode = proc.wait()
+    if returncode != 0:
+        raise SystemExit(f"TP=2 proof test `{test_name}` failed with exit code {returncode}")
 
 
 def cmd_plan(out_dir: Path, environ: dict[str, str]) -> int:

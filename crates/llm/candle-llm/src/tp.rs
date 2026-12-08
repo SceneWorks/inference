@@ -517,6 +517,20 @@ impl TpGroup {
         }
     }
 
+    /// Whether CUDA-graph capture should record each rank stream independently (`exec0` on GPU 0,
+    /// `exec1` on GPU 1) rather than joining both streams through cross-adapter `CUevent` nodes.
+    ///
+    /// True for [`TpTransport::PinnedHost`] when the zero-copy device-mapped slab collective is
+    /// active, eliminating all per-token cross-adapter WDDM KMD event fences and preventing WDDM
+    /// multi-adapter graph batch serialization deadlocks.
+    pub fn uses_independent_rank_graphs(&self) -> bool {
+        match &self.backend {
+            #[cfg(feature = "cuda")]
+            TpBackend::PinnedHost(pinned) => pinned.uses_mapped_collective(),
+            _ => false,
+        }
+    }
+
     /// Fork stream execution (and CUDA graph capture, when active on rank 0's stream) from rank 0
     /// onto rank 1 before rank 1 launches any work for the current step.
     pub fn fork_from_rank0(&self) -> Result<()> {
@@ -1209,9 +1223,187 @@ mod cuda {
     }
 
     impl MappedSlab {
+        fn header_snapshot(&self) -> [u32; 8] {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            let mut out = [0u32; 8];
+            for (i, slot) in out.iter_mut().enumerate() {
+                // SAFETY: `self.host_ptr` is a valid 512-byte-aligned pinned host allocation with
+                // eight 64-byte-spaced `u32` header slots.
+                *slot = unsafe { std::ptr::read_volatile(self.host_ptr.add(i * 64).cast::<u32>()) };
+            }
+            out
+        }
+
+        fn reset_header(&self) {
+            // SAFETY: caller has synchronized both GPU streams so neither rank accesses the slab.
+            unsafe {
+                std::ptr::write_bytes(
+                    self.host_ptr,
+                    0,
+                    candle_quant_kernels::tp2_collective::SLAB_HEADER_BYTES,
+                );
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn self_test(
+            &self,
+            streams: &[Arc<CudaStream>; 2],
+            devices: &[Device; 2],
+        ) -> Result<f64> {
+            const PROBE_ELEMS: usize = 5120;
+            let probe_bytes = PROBE_ELEMS * DType::BF16.size_in_bytes();
+            if probe_bytes > self.buf_stride {
+                return Err(Error::Config(
+                    "mapped slab smaller than self-test probe".into(),
+                ));
+            }
+            let ctx0 = streams[0].context();
+            let ctx1 = streams[1].context();
+            let stride_u64 = self.buf_stride as u64;
+
+            bind_ctx(ctx0, "mapped self_test alloc rank0")?;
+            let b0 = Tensor::full(1.5f32, PROBE_ELEMS, &devices[0])?.to_dtype(DType::BF16)?;
+            let a0 = Tensor::full(1.5f32, PROBE_ELEMS, &devices[0])?.to_dtype(DType::BF16)?;
+            let out0 = Tensor::zeros(PROBE_ELEMS, DType::BF16, &devices[0])?;
+
+            bind_ctx(ctx1, "mapped self_test alloc rank1")?;
+            let b1 = Tensor::zeros(PROBE_ELEMS, DType::BF16, &devices[1])?;
+            let a1 = Tensor::full(2.25f32, PROBE_ELEMS, &devices[1])?.to_dtype(DType::BF16)?;
+            let out1 = Tensor::zeros(PROBE_ELEMS, DType::BF16, &devices[1])?;
+
+            let b0_ptr = tensor_device_ptr(&b0)?;
+            let b1_ptr = tensor_device_ptr(&b1)?;
+            let a0_ptr = tensor_device_ptr(&a0)?;
+            let a1_ptr = tensor_device_ptr(&a1)?;
+            let out0_ptr = tensor_device_ptr(&out0)?;
+            let out1_ptr = tensor_device_ptr(&out1)?;
+
+            // 1. Live 2-GPU broadcast self-test (with 5s kernel watchdog).
+            unsafe {
+                bind_ctx(ctx0, "mapped self_test bcast0")?;
+                self.kernels[0].launch_broadcast_bytes(
+                    &streams[0],
+                    b0_ptr,
+                    0,
+                    self.dev_ptrs[0],
+                    stride_u64,
+                    probe_bytes as u32,
+                    0,
+                )?;
+                bind_ctx(ctx1, "mapped self_test bcast1")?;
+                self.kernels[1].launch_broadcast_bytes(
+                    &streams[1],
+                    0,
+                    b1_ptr,
+                    self.dev_ptrs[1],
+                    stride_u64,
+                    probe_bytes as u32,
+                    1,
+                )?;
+            }
+            flush_stream_wddm(&streams[0]);
+            flush_stream_wddm(&streams[1]);
+            bind_ctx(ctx0, "mapped self_test sync0 bcast")?;
+            cu_ok(
+                unsafe { sys::cuStreamSynchronize(streams[0].cu_stream()) },
+                "mapped self_test sync0 bcast",
+            )?;
+            bind_ctx(ctx1, "mapped self_test sync1 bcast")?;
+            cu_ok(
+                unsafe { sys::cuStreamSynchronize(streams[1].cu_stream()) },
+                "mapped self_test sync1 bcast",
+            )?;
+            let hdr = self.header_snapshot();
+            if hdr[6] != 0 {
+                return Err(Error::Msg(format!(
+                    "broadcast watchdog tripped: err_flag=0x{:08x}, obs={}, header={hdr:?}",
+                    hdr[6], hdr[7]
+                )));
+            }
+            let b1_vals: Vec<f32> = b1.to_dtype(DType::F32)?.to_vec1()?;
+            if b1_vals.first().copied() != Some(1.5) || b1_vals.last().copied() != Some(1.5) {
+                return Err(Error::Msg(format!(
+                    "broadcast value mismatch: first={:?}, last={:?}",
+                    b1_vals.first(),
+                    b1_vals.last()
+                )));
+            }
+
+            // 2. Live 2-GPU all-reduce self-test + 32-step micro-benchmark.
+            const BENCH_ITERS: usize = 32;
+            let t0 = std::time::Instant::now();
+            for _ in 0..BENCH_ITERS {
+                unsafe {
+                    bind_ctx(ctx0, "mapped self_test ar0")?;
+                    self.kernels[0].launch_allreduce(
+                        &streams[0],
+                        DType::BF16,
+                        a0_ptr,
+                        out0_ptr,
+                        self.dev_ptrs[0],
+                        stride_u64,
+                        PROBE_ELEMS as u32,
+                        0,
+                    )?;
+                    bind_ctx(ctx1, "mapped self_test ar1")?;
+                    self.kernels[1].launch_allreduce(
+                        &streams[1],
+                        DType::BF16,
+                        a1_ptr,
+                        out1_ptr,
+                        self.dev_ptrs[1],
+                        stride_u64,
+                        PROBE_ELEMS as u32,
+                        1,
+                    )?;
+                }
+            }
+            flush_stream_wddm(&streams[0]);
+            flush_stream_wddm(&streams[1]);
+            bind_ctx(ctx0, "mapped self_test sync0 ar")?;
+            cu_ok(
+                unsafe { sys::cuStreamSynchronize(streams[0].cu_stream()) },
+                "mapped self_test sync0 ar",
+            )?;
+            bind_ctx(ctx1, "mapped self_test sync1 ar")?;
+            cu_ok(
+                unsafe { sys::cuStreamSynchronize(streams[1].cu_stream()) },
+                "mapped self_test sync1 ar",
+            )?;
+            let us_per_call = t0.elapsed().as_secs_f64() * 1e6 / (BENCH_ITERS as f64);
+
+            let hdr = self.header_snapshot();
+            if hdr[6] != 0 {
+                return Err(Error::Msg(format!(
+                    "allreduce watchdog tripped: err_flag=0x{:08x}, obs={}, header={hdr:?}",
+                    hdr[6], hdr[7]
+                )));
+            }
+            let out0_vals: Vec<f32> = out0.to_dtype(DType::F32)?.to_vec1()?;
+            let out1_vals: Vec<f32> = out1.to_dtype(DType::F32)?.to_vec1()?;
+            if out0_vals.first().copied() != Some(3.75)
+                || out0_vals.last().copied() != Some(3.75)
+                || out1_vals.first().copied() != Some(3.75)
+                || out1_vals.last().copied() != Some(3.75)
+            {
+                return Err(Error::Msg(format!(
+                    "allreduce value mismatch: out0=({:?},{:?}), out1=({:?},{:?})",
+                    out0_vals.first(),
+                    out0_vals.last(),
+                    out1_vals.first(),
+                    out1_vals.last()
+                )));
+            }
+            self.reset_header();
+            bind_ctx(ctx0, "mapped self_test restore")?;
+            Ok(us_per_call)
+        }
+
         fn try_new(
             c0: &CudaDevice,
             c1: &CudaDevice,
+            devices: &[Device; 2],
             staging_bytes: usize,
         ) -> Result<Option<Self>> {
             let s0 = c0.cuda_stream();
@@ -1327,13 +1519,38 @@ mod cuda {
             }
 
             bind_ctx(ctx0, "mapped slab init restore")?;
-            Ok(Some(Self {
+            let slab = Self {
                 host_ptr: raw.cast::<u8>(),
                 dev_ptrs: [dev_ptr0, dev_ptr1],
                 buf_stride,
                 ctx0: ctx0.clone(),
                 kernels: [k0, k1],
-            }))
+            };
+            match slab.self_test(&[s0.clone(), s1.clone()], devices) {
+                Ok(us_per_call) => {
+                    eprintln!(
+                        "[tp2-mapped] self-test passed (10KB BF16 broadcast+allreduce bit-exact, 32x allreduce = {us_per_call:.1} us/call)"
+                    );
+                    tracing::info!(
+                        us_per_call,
+                        buf_stride,
+                        "TP=2 zero-copy mapped host collective self-test passed"
+                    );
+                    Ok(Some(slab))
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[tp2-mapped] self-test failed ({err}); falling back to async pinned-host memcpy"
+                    );
+                    tracing::warn!(
+                        %err,
+                        "TP=2 zero-copy mapped host collective self-test failed; using async pinned-host fallback"
+                    );
+                    drop(slab);
+                    let _ = bind_ctx(ctx0, "mapped slab fallback restore");
+                    Ok(None)
+                }
+            }
         }
     }
 
@@ -1385,7 +1602,7 @@ mod cuda {
             let staging_bytes = staging_elems
                 .checked_mul(dtype.size_in_bytes())
                 .ok_or_else(|| Error::Config("TP=2 pinned staging byte size overflow".into()))?;
-            let mapped_slab = MappedSlab::try_new(c0, c1, staging_bytes)?;
+            let mapped_slab = MappedSlab::try_new(c0, c1, devices, staging_bytes)?;
             let h0 = PinnedBuf::new(ctx0, staging_bytes)?;
             let h1 = PinnedBuf::new(ctx1, staging_bytes)?;
             let recv0 = Tensor::zeros(staging_elems, dtype, &devices[0])?;
@@ -1425,12 +1642,23 @@ mod cuda {
         }
 
         pub(super) fn fork_from_rank0(&self) -> Result<()> {
+            if self.mapped_slab.is_some() {
+                // Zero-copy mapped collectives synchronize both ranks directly over the host slab
+                // and capture independent per-rank CUDA graphs (`exec0` on GPU 0, `exec1` on GPU
+                // 1). Emitting a cross-adapter WDDM `CUevent` here would both add a KMD fence and
+                // risk packing `ev_fork.record(s0)` into the same WDDM command buffer as a
+                // subsequent spinning `tp2_broadcast_bytes(rank=0)` kernel.
+                return Ok(());
+            }
             self.ev_fork.record(&self.streams[0])?;
             self.ev_fork.wait_on(&self.streams[1])?;
             bind_ctx(self.streams[0].context(), "pinned fork_from_rank0 restore")
         }
 
         pub(super) fn join_to_rank0(&self) -> Result<()> {
+            if self.mapped_slab.is_some() {
+                return Ok(());
+            }
             self.ev_join.record(&self.streams[1])?;
             self.ev_join.wait_on(&self.streams[0])?;
             bind_ctx(self.streams[0].context(), "pinned join_to_rank0 restore")
@@ -1456,6 +1684,7 @@ mod cuda {
                         // `bytes` valid bytes in `ctx1`, `slab.dev_ptrs` map the same zeroed host
                         // slab with `bytes <= buf_stride`, and both ranks launch paired kernels.
                         unsafe {
+                            bind_ctx(ctx0, "mapped broadcast launch rank0")?;
                             slab.kernels[0].launch_broadcast_bytes(
                                 &self.streams[0],
                                 src_ptr,
@@ -1465,6 +1694,7 @@ mod cuda {
                                 nbytes_u32,
                                 0,
                             )?;
+                            bind_ctx(ctx1, "mapped broadcast launch rank1")?;
                             slab.kernels[1].launch_broadcast_bytes(
                                 &self.streams[1],
                                 0,
@@ -1625,6 +1855,7 @@ mod cuda {
                         // `elems` elements of `dtype`, `slab.dev_ptrs` map the same zeroed host
                         // slab with `bytes <= buf_stride`, and both ranks launch paired kernels.
                         unsafe {
+                            bind_ctx(ctx0, "mapped all_reduce launch rank0")?;
                             slab.kernels[0].launch_allreduce(
                                 &self.streams[0],
                                 dtype,
@@ -1635,6 +1866,7 @@ mod cuda {
                                 elems_u32,
                                 0,
                             )?;
+                            bind_ctx(ctx1, "mapped all_reduce launch rank1")?;
                             slab.kernels[1].launch_allreduce(
                                 &self.streams[1],
                                 dtype,

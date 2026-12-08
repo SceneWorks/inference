@@ -20,10 +20,16 @@ pub const TP2_COLLECTIVE_SRC: KernelSource = KernelSource {
 
 /// Byte offset where rank 0's payload buffer begins inside the mapped pinned-host slab.
 ///
-/// The first 512 bytes hold six 64B-isolated `u32` sequence/flag/done slots (`counter0`,
-/// `counter1`, `flag0`, `flag1`, `done0`, `done1`) plus alignment padding so `buf0` starts at a
-/// 256B-aligned address.
+/// The first 512 bytes hold eight 64B-isolated `u32` slots (`counter0`, `counter1`, `flag0`,
+/// `flag1`, `done0`, `done1`, `error_flag`, `error_observed`) so `buf0` starts at a 256B-aligned
+/// address.
 pub const SLAB_HEADER_BYTES: usize = 512;
+
+/// Byte offset of the `u32` spin-watchdog error flag inside the mapped slab header (`0` = ok).
+pub const SLAB_ERROR_FLAG_OFFSET: usize = 384;
+
+/// Byte offset of the `u32` observed peer counter written alongside `error_flag` on timeout.
+pub const SLAB_ERROR_OBSERVED_OFFSET: usize = 448;
 
 /// Required alignment for each rank's payload buffer (`buf0`, `buf1`) inside the mapped slab.
 pub const SLAB_BUF_ALIGN: usize = 256;
@@ -208,6 +214,8 @@ mod tests {
         assert!(TP2_COLLECTIVE_SRC.src.contains("ld.acquire.sys.global.u32"));
         assert!(TP2_COLLECTIVE_SRC.src.contains("st.release.sys.global.u32"));
         assert!(TP2_COLLECTIVE_SRC.src.contains("ld.global.cv.v4.u32"));
+        assert!(TP2_COLLECTIVE_SRC.src.contains("tp2_wait_u32"));
+        assert!(TP2_COLLECTIVE_SRC.src.contains("%%globaltimer"));
     }
 
     #[test]

@@ -402,6 +402,14 @@ pub trait StepModel {
         Vec::new()
     }
 
+    /// Whether [`GraphRunner`](crate::decode::GraphRunner) should capture each device in
+    /// [`extra_graph_devices`](Self::extra_graph_devices) as an independent per-rank CUDA graph
+    /// (`exec0` on rank 0, `exec1` on rank 1) launched back-to-back with WDDM queue flushes
+    /// rather than joining them into a single cross-adapter graph via `CUevent` nodes.
+    fn independent_extra_graph_streams(&self) -> bool {
+        false
+    }
+
     /// Logit width.
     fn vocab_size(&self) -> usize;
 

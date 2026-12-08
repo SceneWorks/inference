@@ -109,6 +109,10 @@ impl StepModel for TappedQwen35<'_> {
         self.model.graph_allowed_host_ranges()
     }
 
+    fn independent_extra_graph_streams(&self) -> bool {
+        self.model.independent_extra_graph_streams()
+    }
+
     fn vocab_size(&self) -> usize {
         StepModel::vocab_size(self.model)
     }
@@ -238,6 +242,10 @@ impl StepModel for TappedCausalLm<'_> {
 
     fn graph_allowed_host_ranges(&self) -> Vec<(usize, usize)> {
         StepModel::graph_allowed_host_ranges(self.model)
+    }
+
+    fn independent_extra_graph_streams(&self) -> bool {
+        StepModel::independent_extra_graph_streams(self.model)
     }
 
     fn vocab_size(&self) -> usize {

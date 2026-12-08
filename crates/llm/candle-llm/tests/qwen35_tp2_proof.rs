@@ -200,9 +200,18 @@ fn qwen38_27b_bf16_tp2_parity_speculative_and_scaling() {
     };
 
     // --- Phase 1: Single-device BF16 reference (TP=1) ---
+    eprintln!("[tp2-proof] loading Qwen3.8-27B BF16 TP=1 reference...");
     let tp1 = LlamaProvider::load(&build_spec(1)).expect("load Qwen3.8-27B BF16 TP=1 reference");
     assert_eq!(tp1.tp_size(), 1);
     let tp1_plain = run_warmed_plain_decode(&tp1, PROMPT, max_new_tokens);
+    eprintln!(
+        "[tp2-proof] TP=1 plain done: {:.2} tok/s ({} tok in {:.2}s, graph={}, replays={})",
+        tp1_plain.tok_per_sec,
+        tp1_plain.tokens,
+        tp1_plain.elapsed_secs,
+        tp1_plain.graph_path,
+        tp1_plain.graph_replays
+    );
     assert!(
         tp1_plain.tokens >= 16,
         "TP=1 reference produced too few tokens: {}",
@@ -221,14 +230,30 @@ fn qwen38_27b_bf16_tp2_parity_speculative_and_scaling() {
     candle_llm::tp::trim_cuda_mem_pools(&tp1_devices);
 
     // --- Phase 2: Dual-GPU TP=2 BF16 ---
+    eprintln!("[tp2-proof] loading Qwen3.8-27B BF16 TP=2...");
     let tp2 = LlamaProvider::load(&build_spec(2)).expect("load Qwen3.8-27B BF16 TP=2");
     assert_eq!(tp2.tp_size(), 2);
     assert_eq!(tp2.devices().len(), 2);
     let transport = tp2.tp_transport().expect("TP=2 transport");
     let tp2_vram = sample_gpu_vram_mib();
+    eprintln!("[tp2-proof] TP=2 loaded (transport={transport:?}, vram={tp2_vram:?})");
 
     // 1. Greedy parity + raw single-stream BF16 decode bandwidth scaling + CUDA graph replay.
     let tp2_plain = run_warmed_plain_decode(&tp2, PROMPT, max_new_tokens);
+    eprintln!(
+        "[tp2-proof] TP=2 plain done: {:.2} tok/s ({} tok in {:.2}s, scaling={:.3}x, graph={}, replays={}, fallback={:?})",
+        tp2_plain.tok_per_sec,
+        tp2_plain.tokens,
+        tp2_plain.elapsed_secs,
+        if tp1_plain.tok_per_sec > 0.0 {
+            tp2_plain.tok_per_sec / tp1_plain.tok_per_sec
+        } else {
+            0.0
+        },
+        tp2_plain.graph_path,
+        tp2_plain.graph_replays,
+        tp2_plain.graph_fallback
+    );
     assert_eq!(
         tp2_plain.text, tp1_plain.text,
         "Qwen3.8-27B BF16 TP=2 greedy output diverged from TP=1 reference"

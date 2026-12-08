@@ -6,22 +6,31 @@
 // Eliminates cross-adapter WDDM KMD `CUevent` fences on Windows multi-GPU setups without P2P DMA
 // by synchronizing directly over a permanently mapped pinned-host slab (`CU_MEMHOSTALLOC_PORTABLE |
 // CU_MEMHOSTALLOC_DEVICEMAP`) with system-scope acquire/release atomics and 128-bit `uint4` PCIe
-// transfers.
+// transfers. Paired with independent per-rank CUDA graphs (`exec0` on GPU 0, `exec1` on GPU 1),
+// steady-state TP=2 decode executes with zero cross-adapter `CUevent`s per token.
 //
 // Permanent zero-initialized slab layout (`SLAB_HEADER_BYTES = 512`, `buf_stride` 256B-aligned):
-//   offset   0: u32 counter0 (64B slot, GPU 0 only)
-//   offset  64: u32 counter1 (64B slot, GPU 1 only)
-//   offset 128: u32 flag0    (64B slot, st.release.sys by GPU 0, ld.acquire.sys by GPU 1)
-//   offset 192: u32 flag1    (64B slot, st.release.sys by GPU 1, ld.acquire.sys by GPU 0)
-//   offset 256: u32 done0    (64B slot, st.release.sys by GPU 0, ld.acquire.sys by GPU 1)
-//   offset 320: u32 done1    (64B slot, st.release.sys by GPU 1, ld.acquire.sys by GPU 0)
-//   offset 512: buf0         (`buf_stride` bytes, 256B-aligned)
-//   offset 512 + buf_stride: buf1 (`buf_stride` bytes, 256B-aligned)
+//   offset   0: u32 counter0       (64B slot, GPU 0 only)
+//   offset  64: u32 counter1       (64B slot, GPU 1 only)
+//   offset 128: u32 flag0          (64B slot, st.release.sys by GPU 0, ld.acquire.sys by GPU 1)
+//   offset 192: u32 flag1          (64B slot, st.release.sys by GPU 1, ld.acquire.sys by GPU 0)
+//   offset 256: u32 done0          (64B slot, st.release.sys by GPU 0, ld.acquire.sys by GPU 1)
+//   offset 320: u32 done1          (64B slot, st.release.sys by GPU 1, ld.acquire.sys by GPU 0)
+//   offset 384: u32 error_flag     (64B slot, non-zero if a spin-wait watchdog ever trips)
+//   offset 448: u32 error_observed (64B slot, last peer counter value observed on watchdog timeout)
+//   offset 512: buf0               (`buf_stride` bytes, 256B-aligned)
+//   offset 512 + buf_stride: buf1  (`buf_stride` bytes, 256B-aligned)
 //
 // Unified sequence invariant: both `tp2_allreduce_*` and `tp2_broadcast_bytes` advance `counter0`,
 // `counter1`, `flag0`, `flag1`, `done0`, and `done1` to the same `seq` on every call, so arbitrary
 // interleavings of eager calls, broadcasts, all-reduces, and CUDA graph replays never desync and
 // require zero changing kernel arguments across graph replays.
+
+__device__ __forceinline__ unsigned long long tp2_globaltimer_ns() {
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
 
 __device__ __forceinline__ unsigned int ld_acquire_sys_u32(const unsigned int* ptr) {
     unsigned int val;
@@ -31,6 +40,44 @@ __device__ __forceinline__ unsigned int ld_acquire_sys_u32(const unsigned int* p
 
 __device__ __forceinline__ void st_release_sys_u32(unsigned int* ptr, unsigned int val) {
     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+// Bounded system-scope spin-wait with a 5-second wall-clock (`%globaltimer`) watchdog so a
+// mismatched launch or non-coherent host path can never hang a GPU or trigger WDDM TDR.
+__device__ __forceinline__ bool tp2_wait_u32(
+    const unsigned int* peer_ptr,
+    unsigned int target,
+    unsigned int* err_flag,
+    unsigned int* err_obs,
+    unsigned int rank,
+    unsigned int phase
+) {
+    unsigned long long start_ns = tp2_globaltimer_ns();
+    for (unsigned int iter = 0u; iter < 100000000u; ++iter) {
+        unsigned int v = ld_acquire_sys_u32(peer_ptr);
+        if ((int)(v - target) >= 0) {
+            return true;
+        }
+        if ((iter & 255u) == 255u) {
+            if (ld_acquire_sys_u32(err_flag) != 0u) {
+                return false;
+            }
+            if ((tp2_globaltimer_ns() - start_ns) > 5000000000ull) {
+                st_release_sys_u32(err_obs, v);
+                st_release_sys_u32(
+                    err_flag,
+                    (phase << 24) | ((rank & 1u) << 16) | (target & 0xffffu)
+                );
+                return false;
+            }
+        }
+    }
+    st_release_sys_u32(err_obs, ld_acquire_sys_u32(peer_ptr));
+    st_release_sys_u32(
+        err_flag,
+        (phase << 24) | ((rank & 1u) << 16) | (target & 0xffffu)
+    );
+    return false;
 }
 
 __device__ __forceinline__ uint4 ld_global_cv_u4(const uint4* ptr) {
@@ -160,28 +207,37 @@ extern "C" __global__ void tp2_allreduce_bf16(
     const unsigned int* peer_flag = (const unsigned int*)(slab + (rank == 0u ? 192u : 128u));
     unsigned int* my_done = (unsigned int*)(slab + (rank == 0u ? 256u : 320u));
     const unsigned int* peer_done = (const unsigned int*)(slab + (rank == 0u ? 320u : 256u));
+    unsigned int* err_flag = (unsigned int*)(slab + 384u);
+    unsigned int* err_obs = (unsigned int*)(slab + 448u);
     unsigned char* my_buf = slab + 512ull + (rank == 0u ? 0ull : buf_stride);
     const unsigned char* peer_buf = slab + 512ull + (rank == 0u ? buf_stride : 0ull);
 
     __shared__ unsigned int s_seq;
+    __shared__ unsigned int s_abort;
     if (threadIdx.x == 0u) {
         unsigned int seq = (*my_counter) + 1u;
         *my_counter = seq;
         s_seq = seq;
         unsigned int prev = seq - 1u;
-        while ((int)(ld_acquire_sys_u32(peer_done) - prev) < 0) {}
+        s_abort = tp2_wait_u32(peer_done, prev, err_flag, err_obs, rank, 1u) ? 0u : 1u;
     }
     __syncthreads();
+    if (s_abort != 0u) {
+        return;
+    }
 
     tp2_copy_to_slab((const unsigned char*)src, my_buf, elems << 1);
-
+    __threadfence_system();
     __syncthreads();
+
     if (threadIdx.x == 0u) {
-        __threadfence_system();
         st_release_sys_u32(my_flag, s_seq);
-        while ((int)(ld_acquire_sys_u32(peer_flag) - s_seq) < 0) {}
+        s_abort = tp2_wait_u32(peer_flag, s_seq, err_flag, err_obs, rank, 2u) ? 0u : 1u;
     }
     __syncthreads();
+    if (s_abort != 0u) {
+        return;
+    }
 
     const unsigned short* peer_u16 = (const unsigned short*)peer_buf;
     if (((((unsigned long long)src) | ((unsigned long long)dst)) & 15ull) == 0ull) {
@@ -212,9 +268,9 @@ extern "C" __global__ void tp2_allreduce_bf16(
         }
     }
 
+    __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0u) {
-        __threadfence_system();
         st_release_sys_u32(my_done, s_seq);
     }
 }
@@ -232,28 +288,37 @@ extern "C" __global__ void tp2_allreduce_f16(
     const unsigned int* peer_flag = (const unsigned int*)(slab + (rank == 0u ? 192u : 128u));
     unsigned int* my_done = (unsigned int*)(slab + (rank == 0u ? 256u : 320u));
     const unsigned int* peer_done = (const unsigned int*)(slab + (rank == 0u ? 320u : 256u));
+    unsigned int* err_flag = (unsigned int*)(slab + 384u);
+    unsigned int* err_obs = (unsigned int*)(slab + 448u);
     unsigned char* my_buf = slab + 512ull + (rank == 0u ? 0ull : buf_stride);
     const unsigned char* peer_buf = slab + 512ull + (rank == 0u ? buf_stride : 0ull);
 
     __shared__ unsigned int s_seq;
+    __shared__ unsigned int s_abort;
     if (threadIdx.x == 0u) {
         unsigned int seq = (*my_counter) + 1u;
         *my_counter = seq;
         s_seq = seq;
         unsigned int prev = seq - 1u;
-        while ((int)(ld_acquire_sys_u32(peer_done) - prev) < 0) {}
+        s_abort = tp2_wait_u32(peer_done, prev, err_flag, err_obs, rank, 1u) ? 0u : 1u;
     }
     __syncthreads();
+    if (s_abort != 0u) {
+        return;
+    }
 
     tp2_copy_to_slab((const unsigned char*)src, my_buf, elems << 1);
-
+    __threadfence_system();
     __syncthreads();
+
     if (threadIdx.x == 0u) {
-        __threadfence_system();
         st_release_sys_u32(my_flag, s_seq);
-        while ((int)(ld_acquire_sys_u32(peer_flag) - s_seq) < 0) {}
+        s_abort = tp2_wait_u32(peer_flag, s_seq, err_flag, err_obs, rank, 2u) ? 0u : 1u;
     }
     __syncthreads();
+    if (s_abort != 0u) {
+        return;
+    }
 
     const unsigned short* peer_u16 = (const unsigned short*)peer_buf;
     if (((((unsigned long long)src) | ((unsigned long long)dst)) & 15ull) == 0ull) {
@@ -284,9 +349,9 @@ extern "C" __global__ void tp2_allreduce_f16(
         }
     }
 
+    __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0u) {
-        __threadfence_system();
         st_release_sys_u32(my_done, s_seq);
     }
 }
@@ -304,28 +369,37 @@ extern "C" __global__ void tp2_allreduce_f32(
     const unsigned int* peer_flag = (const unsigned int*)(slab + (rank == 0u ? 192u : 128u));
     unsigned int* my_done = (unsigned int*)(slab + (rank == 0u ? 256u : 320u));
     const unsigned int* peer_done = (const unsigned int*)(slab + (rank == 0u ? 320u : 256u));
+    unsigned int* err_flag = (unsigned int*)(slab + 384u);
+    unsigned int* err_obs = (unsigned int*)(slab + 448u);
     unsigned char* my_buf = slab + 512ull + (rank == 0u ? 0ull : buf_stride);
     const unsigned char* peer_buf = slab + 512ull + (rank == 0u ? buf_stride : 0ull);
 
     __shared__ unsigned int s_seq;
+    __shared__ unsigned int s_abort;
     if (threadIdx.x == 0u) {
         unsigned int seq = (*my_counter) + 1u;
         *my_counter = seq;
         s_seq = seq;
         unsigned int prev = seq - 1u;
-        while ((int)(ld_acquire_sys_u32(peer_done) - prev) < 0) {}
+        s_abort = tp2_wait_u32(peer_done, prev, err_flag, err_obs, rank, 1u) ? 0u : 1u;
     }
     __syncthreads();
+    if (s_abort != 0u) {
+        return;
+    }
 
     tp2_copy_to_slab((const unsigned char*)src, my_buf, elems << 2);
-
+    __threadfence_system();
     __syncthreads();
+
     if (threadIdx.x == 0u) {
-        __threadfence_system();
         st_release_sys_u32(my_flag, s_seq);
-        while ((int)(ld_acquire_sys_u32(peer_flag) - s_seq) < 0) {}
+        s_abort = tp2_wait_u32(peer_flag, s_seq, err_flag, err_obs, rank, 2u) ? 0u : 1u;
     }
     __syncthreads();
+    if (s_abort != 0u) {
+        return;
+    }
 
     const float* peer_f32 = (const float*)peer_buf;
     if (((((unsigned long long)src) | ((unsigned long long)dst)) & 15ull) == 0ull) {
@@ -352,9 +426,9 @@ extern "C" __global__ void tp2_allreduce_f32(
         }
     }
 
+    __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0u) {
-        __threadfence_system();
         st_release_sys_u32(my_done, s_seq);
     }
 }
@@ -373,33 +447,43 @@ extern "C" __global__ void tp2_broadcast_bytes(
     const unsigned int* peer_flag = (const unsigned int*)(slab + (rank == 0u ? 192u : 128u));
     unsigned int* my_done = (unsigned int*)(slab + (rank == 0u ? 256u : 320u));
     const unsigned int* peer_done = (const unsigned int*)(slab + (rank == 0u ? 320u : 256u));
+    unsigned int* err_flag = (unsigned int*)(slab + 384u);
+    unsigned int* err_obs = (unsigned int*)(slab + 448u);
     unsigned char* buf0 = slab + 512ull;
 
     __shared__ unsigned int s_seq;
+    __shared__ unsigned int s_abort;
     if (threadIdx.x == 0u) {
         unsigned int seq = (*my_counter) + 1u;
         *my_counter = seq;
         s_seq = seq;
         unsigned int prev = seq - 1u;
-        while ((int)(ld_acquire_sys_u32(peer_done) - prev) < 0) {}
+        s_abort = tp2_wait_u32(peer_done, prev, err_flag, err_obs, rank, 3u) ? 0u : 1u;
     }
     __syncthreads();
+    if (s_abort != 0u) {
+        return;
+    }
 
     if (rank == 0u) {
         tp2_copy_to_slab(src, buf0, nbytes);
+        __threadfence_system();
         __syncthreads();
         if (threadIdx.x == 0u) {
-            __threadfence_system();
             st_release_sys_u32(my_flag, s_seq);
-            while ((int)(ld_acquire_sys_u32(peer_flag) - s_seq) < 0) {}
-            st_release_sys_u32(my_done, s_seq);
+            if (tp2_wait_u32(peer_flag, s_seq, err_flag, err_obs, rank, 4u)) {
+                st_release_sys_u32(my_done, s_seq);
+            }
         }
     } else {
         if (threadIdx.x == 0u) {
             st_release_sys_u32(my_flag, s_seq);
-            while ((int)(ld_acquire_sys_u32(peer_flag) - s_seq) < 0) {}
+            s_abort = tp2_wait_u32(peer_flag, s_seq, err_flag, err_obs, rank, 4u) ? 0u : 1u;
         }
         __syncthreads();
+        if (s_abort != 0u) {
+            return;
+        }
         if ((((unsigned long long)dst) & 15ull) == 0ull) {
             unsigned int nvec = nbytes >> 4;
             const uint4* s4 = (const uint4*)buf0;
@@ -415,9 +499,9 @@ extern "C" __global__ void tp2_broadcast_bytes(
                 dst[i] = ld_global_cv_u8(buf0 + i);
             }
         }
+        __threadfence_system();
         __syncthreads();
         if (threadIdx.x == 0u) {
-            __threadfence_system();
             st_release_sys_u32(my_done, s_seq);
         }
     }

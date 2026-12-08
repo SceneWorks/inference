@@ -399,19 +399,23 @@ class CandleTp2ProofGpuLockTests(unittest.TestCase):
             captured_cmd: list[str] = []
 
             class FakeProc:
-                returncode = 0
-                stdout = "ok\n"
+                def __init__(self):
+                    self.stdout = iter(["line1\n", "ok\n"])
 
-            def fake_run(cmd, **_kwargs):
+                def wait(self):
+                    return 0
+
+            def fake_popen(cmd, **_kwargs):
                 captured_cmd.extend(cmd)
                 return FakeProc()
 
-            with patch.object(tp2.subprocess, "run", side_effect=fake_run):
+            with patch.object(tp2.subprocess, "Popen", side_effect=fake_popen):
                 tp2.run_test("qwen38_27b_bf16_tp2_parity_speculative_and_scaling", {}, log_path)
 
             self.assertIn("--features", captured_cmd)
             feat_idx = captured_cmd.index("--features")
             self.assertEqual(captured_cmd[feat_idx + 1], "cuda,model-inference-proof")
+            self.assertEqual(log_path.read_text(encoding="utf-8"), "line1\nok\n")
 
     def test_low_vram_releases_locks_retries_and_orders_high_vram_card_first(self):
         with tempfile.TemporaryDirectory() as tmp:
