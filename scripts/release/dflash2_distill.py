@@ -3581,7 +3581,8 @@ def plan_workflow_request(
             raise DistillError(f"bench_precisions entries must be 'q8' or 'q4', got {prec!r}")
     bench_prompt_sets = list(req.get("bench_prompt_sets", ["describer_json", "h3_expand"]))
     for ps in bench_prompt_sets:
-        if ps not in ("describer_json", "h3_expand", "condense", "qwen38_production"):
+        base_ps = ps[:-7] if isinstance(ps, str) and ps.endswith(":greedy") else ps
+        if base_ps not in ("describer_json", "h3_expand", "condense", "qwen38_production"):
             raise DistillError(f"unsupported bench_prompt_set {ps!r}")
 
     hub_snapshots: dict[str, dict[str, str]] = {}
@@ -3709,12 +3710,14 @@ def _build_speculative_bench_env(
     output_path: Path,
 ) -> dict[str, str]:
     """Build environment bindings for ``candle-llm``'s ``speculative_bench``."""
+    greedy_override = prompt_set.endswith(":greedy")
+    base_prompt_set = prompt_set[:-7] if greedy_override else prompt_set
     bench_env = {
         **base_env,
         "SPECULATIVE_BENCH_SNAPSHOT": str(teacher_path),
         "SPECULATIVE_BENCH_DRAFT": str(draft_dir),
         "SPECULATIVE_BENCH_DRAFT_QUANTIZE": precision,
-        "SPECULATIVE_BENCH_PROMPT_SET": prompt_set,
+        "SPECULATIVE_BENCH_PROMPT_SET": base_prompt_set,
         "SPECULATIVE_BENCH_NEW_TOKENS": str(max_new_tokens),
         "SPECULATIVE_BENCH_REPEATS": str(repeats),
         "SPECULATIVE_BENCH_OPTIONS": json.dumps(
@@ -3722,9 +3725,11 @@ def _build_speculative_bench_env(
         ),
         "SPECULATIVE_BENCH_OUTPUT": str(output_path),
     }
-    if prompt_set == "describer_json":
+    if greedy_override:
+        bench_env["SPECULATIVE_BENCH_SAMPLING"] = json.dumps({"temperature": 0.0})
+    if base_prompt_set == "describer_json":
         bench_env["SPECULATIVE_BENCH_CONSTRAINT"] = "json"
-    elif prompt_set == "h3_expand":
+    elif base_prompt_set == "h3_expand":
         bench_env["SPECULATIVE_BENCH_CONSTRAINT"] = "h3_expand_schema"
     return bench_env
 
@@ -3987,6 +3992,7 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
             comparisons: list[dict[str, Any]] = []
             for prec in plan["bench_precisions"]:
                 for prompt_set in plan["bench_prompt_sets"]:
+                    ps_slug = prompt_set.replace(":", "-")
                     docs: dict[str, Path] = {}
                     for arm, draft_dir in (("base", base_draft_path), ("distilled", distilled_path)):
                         _wait_for_card_free_vram(
@@ -3994,7 +4000,7 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
                             BENCH_MIN_FREE_VRAM_MIB,
                             float(plan["wait_minutes"]),
                         )
-                        doc_path = bench_dir / f"{arm}-{prompt_set}-{prec}.json"
+                        doc_path = bench_dir / f"{arm}-{ps_slug}-{prec}.json"
                         bench_env = _build_speculative_bench_env(
                             base_env=card_env,
                             teacher_path=teacher_path,
@@ -4035,8 +4041,8 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
                         base_label=f"base:{prec}",
                         candidate_label=f"distilled:{prec}",
                     )
-                    comp_json = bench_dir / f"paired-{prompt_set}-{prec}.json"
-                    comp_md = bench_dir / f"paired-{prompt_set}-{prec}.md"
+                    comp_json = bench_dir / f"paired-{ps_slug}-{prec}.json"
+                    comp_md = bench_dir / f"paired-{ps_slug}-{prec}.md"
                     comp_json.write_text(json.dumps(comp, indent=2) + "\n", encoding="utf-8")
                     comp_md.write_text(
                         speculative_bench_campaign.format_draft_comparison_markdown(comp),
