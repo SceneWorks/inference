@@ -211,11 +211,46 @@ class LicenseAndPromptGuardTests(unittest.TestCase):
                 mod.validate_source_license(mm_dir, "Apache-2.0", role="teacher")
 
     def test_training_prompts_are_disjoint_from_eval_and_minimax_free(self) -> None:
-        prompts = mod.build_training_prompts(("describer_json", "h3_expand"), 48)
-        self.assertEqual(len(prompts), 96)
+        self.assertEqual(len(mod.DESCRIBER_TRAINING_SCENES), 64)
+        self.assertEqual(len(mod.H3_EXPAND_TRAINING_IDEAS), 64)
+        prompts = mod.build_training_prompts(("describer_json", "h3_expand"), 64)
+        self.assertEqual(len(prompts), 128)
         report = mod.verify_prompt_corpus_disjoint(prompts)
         self.assertTrue(report["disjoint"])
         self.assertTrue(report["minimax_clean"])
+
+        # Explicit zero 4-gram overlap against RESERVED_EVAL_PHRASES.
+        eval_4grams = set()
+        for phrase in mod.RESERVED_EVAL_PHRASES:
+            eval_4grams |= mod._word_ngrams(phrase, 4)
+        for rec in prompts:
+            user_text = " ".join(m["content"] for m in rec["messages"] if m["role"] == "user")
+            self.assertEqual(
+                mod._word_ngrams(user_text, 4) & eval_4grams,
+                set(),
+                f"training prompt {rec['id']} shares a 4-gram with RESERVED_EVAL_PHRASES",
+            )
+
+        # Verify domain thinking and sampling schedules match production constraints.
+        describer_prompts = [p for p in prompts if p["domain"] == "describer_json"]
+        h3_prompts = [p for p in prompts if p["domain"] == "h3_expand"]
+        self.assertEqual(len(describer_prompts), 64)
+        self.assertEqual(len(h3_prompts), 64)
+        for idx, p in enumerate(describer_prompts):
+            self.assertFalse(p["enable_thinking"])
+            if idx % 2 == 0:
+                self.assertFalse(p["do_sample"])
+                self.assertEqual(p["temperature"], 0.0)
+            else:
+                self.assertTrue(p["do_sample"])
+                self.assertAlmostEqual(p["temperature"], 0.4)
+                self.assertAlmostEqual(p["top_p"], 0.9)
+        for p in h3_prompts:
+            self.assertTrue(p["enable_thinking"])
+            self.assertTrue(p["do_sample"])
+            self.assertAlmostEqual(p["temperature"], 0.7)
+            self.assertAlmostEqual(p["top_p"], 0.95)
+            self.assertEqual(p["top_k"], 20)
 
         # Colliding with a reserved eval prompt must fail loudly.
         contaminated = [
@@ -243,6 +278,61 @@ class LicenseAndPromptGuardTests(unittest.TestCase):
         ]
         with self.assertRaises(mod.LicenseComplianceError):
             mod.verify_prompt_corpus_disjoint(mm_contaminated)
+
+    def test_normalize_teacher_completion_strips_fences_and_compacts_h3_schema(self) -> None:
+        # 1. describer_json: strip markdown fence & prose, return clean valid JSON starting with '{'.
+        raw_desc = (
+            "Here is the scene description:\n```json\n"
+            '{\n  "description": "man_1 coiling rope",\n  "style": "Documentary"\n}\n'
+            "```\n"
+        )
+        clean_desc = mod.normalize_teacher_completion("describer_json", raw_desc)
+        self.assertTrue(clean_desc.startswith("{"))
+        self.assertNotIn("```", clean_desc)
+        parsed_desc = json.loads(clean_desc)
+        self.assertEqual(parsed_desc["description"], "man_1 coiling rope")
+        self.assertEqual(parsed_desc["style"], "Documentary")
+
+        # 2. h3_expand with full <think>...</think> + fenced pretty JSON -> compact schema JSON.
+        raw_h3 = (
+            "<think>\nChoose 21:9 for wide horizon.\n</think>\n\n"
+            "```json\n"
+            "{\n"
+            '  "aspect_ratio": "21:9",\n'
+            '  "expanded_caption": "Wide cinema frame of an icebreaker cutting through sapphire ice.",\n'
+            '  "extra_ignored": true\n'
+            "}\n"
+            "```\n"
+        )
+        clean_h3 = mod.normalize_teacher_completion("h3_expand", raw_h3)
+        self.assertEqual(
+            clean_h3,
+            "<think>\nChoose 21:9 for wide horizon.\n</think>"
+            '{"expanded_caption":"Wide cinema frame of an icebreaker cutting through sapphire ice.","aspect_ratio":"21:9"}',
+        )
+
+        # 3. h3_expand when prompt opened <think>\n so completion starts with reasoning + </think>.
+        raw_h3_prompt_opened = (
+            "Reasoning about framing.\n</think>\n```json\n"
+            '{\n  "expanded_caption": "Moody jazz hall", "aspect_ratio": "16:9"\n}\n```'
+        )
+        clean_h3_po = mod.normalize_teacher_completion("h3_expand", raw_h3_prompt_opened)
+        self.assertEqual(
+            clean_h3_po,
+            'Reasoning about framing.\n</think>{"expanded_caption":"Moody jazz hall","aspect_ratio":"16:9"}',
+        )
+
+        # 4. Malformed / truncated outputs fall back cleanly to fence-stripped text without crashing.
+        malformed_desc = '```json\n{"description": "truncated'
+        self.assertEqual(
+            mod.normalize_teacher_completion("describer_json", malformed_desc),
+            '{"description": "truncated',
+        )
+        malformed_h3 = "<think>\nok\n</think>\n```json\n{not valid json"
+        self.assertEqual(
+            mod.normalize_teacher_completion("h3_expand", malformed_h3),
+            "<think>\nok\n</think>{not valid json",
+        )
 
 
 class PureLinearAlgebraAndLoRAMathTests(unittest.TestCase):
@@ -513,6 +603,15 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
             {"learning_rate": 0.0},
             {"learning_rate": -1e-4},
             {"learning_rate": float("nan")},
+            {"weight_decay": -0.01},
+            {"kl_weight": -0.01},
+            {"kl_weight": 1.01},
+            {"kl_temperature": 0.0},
+            {"extract_batch_size": 0},
+            {"teacher_top_k": -1},
+            {"window_stride": 0},
+            {"max_windows_per_sample": 0},
+            {"min_publish_acc_delta": -0.1},
             {"pos_decay": 0.0},
             {"pos_decay": 1.01},
             {"selector_loss_weight": -0.01},
@@ -525,6 +624,202 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
             with self.subTest(override=override):
                 with self.assertRaises(mod.DistillError):
                     mod.plan_workflow_request({"mode": "preflight", **override})
+
+        # 5. Non-overfitting defaults are surfaced in plan_workflow_request.
+        defaults = mod.plan_workflow_request("{}")
+        self.assertEqual(defaults["max_prompts_per_domain"], 64)
+        self.assertEqual(defaults["extract_batch_size"], 8)
+        self.assertEqual(defaults["teacher_top_k"], 64)
+        self.assertEqual(defaults["window_stride"], 3)
+        self.assertEqual(defaults["max_windows_per_sample"], 64)
+        self.assertEqual(defaults["lora_rank"], 16)
+        self.assertAlmostEqual(defaults["lora_alpha"], 32.0)
+        self.assertAlmostEqual(defaults["lora_dropout"], 0.05)
+        self.assertEqual(defaults["epochs"], 3)
+        self.assertAlmostEqual(defaults["learning_rate"], 6e-5)
+        self.assertAlmostEqual(defaults["weight_decay"], 0.05)
+        self.assertAlmostEqual(defaults["kl_weight"], 0.85)
+        self.assertAlmostEqual(defaults["kl_temperature"], 1.0)
+        self.assertAlmostEqual(defaults["min_publish_acc_delta"], 0.25)
+
+    def test_stratified_split_warmup_cosine_and_best_val_metric_selection(self) -> None:
+        samples = [
+            {"id": f"d_{i}", "domain": "describer_json"} for i in range(64)
+        ] + [
+            {"id": f"h_{i}", "domain": "h3_expand"} for i in range(64)
+        ]
+        train, val = mod.stratified_train_val_split(samples)
+        self.assertEqual(len(train), 112)
+        self.assertEqual(len(val), 16)
+        val_domains = [r["domain"] for r in val]
+        self.assertEqual(val_domains.count("describer_json"), 8)
+        self.assertEqual(val_domains.count("h3_expand"), 8)
+        self.assertEqual({r["id"] for r in train} & {r["id"] for r in val}, set())
+
+        # Warmup over first 10% then cosine decay to 0.1.
+        self.assertAlmostEqual(mod.warmup_cosine_lr_multiplier(0, 100), 0.1, places=6)
+        self.assertAlmostEqual(mod.warmup_cosine_lr_multiplier(9, 100), 1.0, places=6)
+        self.assertAlmostEqual(mod.warmup_cosine_lr_multiplier(10, 100), 1.0, places=6)
+        self.assertAlmostEqual(mod.warmup_cosine_lr_multiplier(55, 100), 0.55, places=6)
+        self.assertAlmostEqual(mod.warmup_cosine_lr_multiplier(100, 100), 0.1, places=6)
+
+        # Best-val comparison prefers higher accepted_prefix, breaking ties within 1e-4 by lower distill_loss.
+        base = {"accepted_prefix": 2.50, "distill_loss": 1.80}
+        self.assertTrue(mod.is_better_val_metrics({"accepted_prefix": 2.65, "distill_loss": 2.10}, base))
+        self.assertFalse(mod.is_better_val_metrics({"accepted_prefix": 2.40, "distill_loss": 0.90}, base))
+        self.assertTrue(mod.is_better_val_metrics({"accepted_prefix": 2.50005, "distill_loss": 1.60}, base))
+        self.assertFalse(mod.is_better_val_metrics({"accepted_prefix": 2.50005, "distill_loss": 1.90}, base))
+
+    def test_benchmark_before_publish_gate_and_vram_wait(self) -> None:
+        # Unit check on evaluate_publish_gate.
+        good_comps = [
+            {
+                "prompt_set": "describer_json",
+                "precision": "q8",
+                "aggregate": {"mean_accepted_delta": 0.42, "all_greedy_identical": True},
+            },
+            {
+                "prompt_set": "h3_expand",
+                "precision": "q8",
+                "aggregate": {"mean_accepted_delta": 0.30, "all_greedy_identical": None},
+            },
+        ]
+        self.assertEqual(mod.evaluate_publish_gate(good_comps, min_publish_acc_delta=0.25), (True, None))
+
+        bad_comps = [
+            good_comps[0],
+            {
+                "prompt_set": "h3_expand",
+                "precision": "q8",
+                "aggregate": {"mean_accepted_delta": -0.22, "all_greedy_identical": None},
+            },
+        ]
+        ok, reason = mod.evaluate_publish_gate(bad_comps, min_publish_acc_delta=0.25)
+        self.assertFalse(ok)
+        self.assertIn("h3_expand:q8", reason or "")
+
+        ok_none, reason_none = mod.evaluate_publish_gate(good_comps, min_publish_acc_delta=None)
+        self.assertFalse(ok_none)
+        self.assertIn("None", reason_none or "")
+
+        # End-to-end run_workflow_job order & gate verification (both skip and pass cases).
+        for case_name, delta, expect_rc, expect_publish in (
+            ("below_threshold_skips_publish", 0.10, 1, False),
+            ("above_threshold_publishes_after_bench", 0.45, 0, True),
+        ):
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                out_dir = root / "out"
+                scratch_dir = root / "scratch"
+                teacher_dir = root / "teacher"
+                base_draft = root / "base_draft"
+                teacher_dir.mkdir()
+                base_draft.mkdir()
+                (teacher_dir / "LICENSE").write_text(mod.apache2_license_text(), encoding="utf-8")
+                (base_draft / "LICENSE").write_text(mod.apache2_license_text(), encoding="utf-8")
+
+                mod.plan_workflow_request(
+                    {
+                        "mode": "distill",
+                        "teacher": str(teacher_dir),
+                        "init_from_draft": str(base_draft),
+                        "publish": True,
+                        "publish_repo": "SceneWorks/qwen3.8-27b-dflash2-domain",
+                        "min_publish_acc_delta": 0.25,
+                        "bench_precisions": ["q8"],
+                        "bench_prompt_sets": ["describer_json"],
+                        "window_stride": 3,
+                        "max_windows_per_sample": 64,
+                        "kl_weight": 0.85,
+                        "kl_temperature": 1.0,
+                        "extract_batch_size": 8,
+                        "teacher_top_k": 64,
+                    },
+                    output_dir=out_dir,
+                )
+
+                call_order: list[str] = []
+                extract_args: list[str] = []
+                train_args: list[str] = []
+
+                def _fake_run(cmd, **kwargs):
+                    cmd_list = [str(c) for c in cmd]
+                    if "extract" in cmd_list:
+                        call_order.append("extract")
+                        extract_args.extend(cmd_list)
+                    elif "train" in cmd_list:
+                        call_order.append("train")
+                        train_args.extend(cmd_list)
+                    elif "--no-run" in cmd_list:
+                        call_order.append("bench-build")
+                    elif "speculative_bench" in cmd_list:
+                        call_order.append("bench-run")
+                        Path(kwargs["env"]["SPECULATIVE_BENCH_OUTPUT"]).write_text("{}", encoding="utf-8")
+                    elif "publish" in cmd_list:
+                        call_order.append("publish")
+                        report_idx = cmd_list.index("--report") + 1
+                        Path(cmd_list[report_idx]).write_text(
+                            json.dumps({"repository": "SceneWorks/qwen3.8-27b-dflash2-domain", "revision": "abc"}),
+                            encoding="utf-8",
+                        )
+                    return SimpleNamespace(returncode=0)
+
+                fake_lock = mock.Mock()
+                fake_device = {"uuid": "GPU-00000000-0000-0000-0000-000000000000", "index": 0}
+                # First VRAM check sees 40 GiB (< 64 GiB) -> waits once -> then sees 80 GiB.
+                vram_readings = iter([40 * 1024, 80 * 1024, 80 * 1024])
+                fake_comp = {
+                    "rows": [],
+                    "aggregate": {
+                        "mean_accepted_delta": delta,
+                        "geomean_decode_tok_s_ratio": 1.15,
+                        "geomean_wall_ms_speedup": 1.15,
+                        "all_greedy_identical": True,
+                    },
+                }
+
+                with (
+                    mock.patch.object(mod, "_locked_cuda_python", return_value="/fake/python"),
+                    mock.patch.object(mod, "validate_exported_checkpoint", return_value={"valid": True}),
+                    mock.patch.object(mod, "_query_card_free_vram_mib", side_effect=lambda _u: next(vram_readings)),
+                    mock.patch.object(mod.time, "sleep") as sleep_mock,
+                    mock.patch.object(mod.subprocess, "run", side_effect=_fake_run),
+                    mock.patch.object(
+                        camp, "claim_card", return_value=(fake_device, fake_lock, {"used_mib": 100})
+                    ),
+                    mock.patch.object(camp, "compare_draft_documents", return_value=fake_comp),
+                    mock.patch.object(camp, "format_draft_comparison_markdown", return_value="# md\n"),
+                ):
+                    rc = mod.run_workflow_job(out_dir, scratch_dir)
+
+                self.assertEqual(rc, expect_rc)
+                fake_lock.close.assert_called_once()
+                sleep_mock.assert_called_once()
+
+                # Verify new CLI flags passed through to extract and train subprocesses.
+                self.assertIn("--extract-batch-size", extract_args)
+                self.assertIn("--teacher-top-k", extract_args)
+                self.assertIn("--window-stride", train_args)
+                self.assertIn("--max-windows-per-sample", train_args)
+                self.assertIn("--kl-weight", train_args)
+                self.assertIn("--kl-temperature", train_args)
+                self.assertIn("--weight-decay", train_args)
+
+                summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+                if expect_publish:
+                    self.assertEqual(
+                        call_order,
+                        ["extract", "train", "bench-build", "bench-run", "bench-run", "publish"],
+                    )
+                    self.assertIn("publish_report", summary)
+                    self.assertNotIn("publish_skipped_reason", summary)
+                else:
+                    self.assertEqual(
+                        call_order,
+                        ["extract", "train", "bench-build", "bench-run", "bench-run"],
+                    )
+                    self.assertNotIn("publish_report", summary)
+                    self.assertIn("publish_skipped_reason", summary)
 
     def test_speculative_bench_env_uses_new_tokens_not_max_new_tokens(self) -> None:
         env_json = mod._build_speculative_bench_env(
@@ -989,6 +1284,474 @@ class TorchDFlash2DistillTests(unittest.TestCase):
             self.assertIn("initialized from scratch", readme)
             self.assertNotIn(mod.DEFAULT_QWEN38_TEACHER_REPO, readme)
             self.assertNotIn(mod.DEFAULT_QWEN38_DRAFT_REPO, readme)
+
+    def test_torch_soft_kl_alignment_zero_kl_and_synthetic_distill_decrease(self) -> None:
+        import torch
+        from safetensors.torch import save_file
+
+        # 1. Explicit off-by-one alignment check:
+        #    Anchor c predicts targets = seq_ids[c + 1 : c + B] (length B - 1).
+        #    Teacher prefill logits predicting seq_ids[c + 1 + j] live at index c + j.
+        vocab = 32
+        block_size = 5  # B - 1 = 4 draft positions
+        seq_len = 12
+        anchor_c = 4
+        # Build sequence where token t = t + 10.
+        seq_ids = torch.arange(10, 10 + seq_len, dtype=torch.int64)
+        # Teacher prefill logits at pos t place peak mass on seq_ids[t + 1] (next token!).
+        teacher_full = torch.full((seq_len, vocab), -6.0, dtype=torch.float32)
+        for pos in range(seq_len - 1):
+            next_tok = int(seq_ids[pos + 1].item())
+            teacher_full[pos, next_tok] = 4.0
+            teacher_full[pos, (next_tok + 1) % vocab] = 1.0
+        k_top = vocab  # Full vocab top-K => exact KL == 0 when draft == teacher.
+        t_top_logits, t_top_ids = torch.topk(teacher_full, k=k_top, dim=-1)
+        pos_w = torch.tensor(mod.position_loss_weights(block_size - 1, 0.85), dtype=torch.float32)
+
+        # Draft logits matching teacher at exact aligned indices [c : c + B - 1] give KL == 0.
+        aligned_teacher_slice = teacher_full[anchor_c : anchor_c + block_size - 1]
+        kl_aligned = mod.compute_soft_kl_loss(
+            aligned_teacher_slice.unsqueeze(0),
+            t_top_ids[anchor_c : anchor_c + block_size - 1],
+            t_top_logits[anchor_c : anchor_c + block_size - 1],
+            pos_w,
+            kl_temperature=1.0,
+        )
+        self.assertAlmostEqual(float(kl_aligned.item()), 0.0, places=5)
+
+        # Shifted by +1 (wrong off-by-one slice [c + 1 : c + B]) yields strictly positive KL.
+        kl_misaligned = mod.compute_soft_kl_loss(
+            aligned_teacher_slice.unsqueeze(0),
+            t_top_ids[anchor_c + 1 : anchor_c + block_size],
+            t_top_logits[anchor_c + 1 : anchor_c + block_size],
+            pos_w,
+            kl_temperature=1.0,
+        )
+        self.assertGreater(float(kl_misaligned.item()), 2.0)
+
+        # 2. Synthetic PyTorch soft-KL distillation run: loss decreases & per_domain_val populated.
+        raw_cfg = _tiny_qwen35_config()
+        cfg = mod.parse_dflash2_config(raw_cfg)
+        tiny_spec = {
+            "family": "qwen35",
+            "hidden_size": 64,
+            "num_layers": 4,
+            "vocab_size": 256,
+            "tokenizer_vocab": 250,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ds_dir = root / "dataset"
+            (ds_dir / "samples").mkdir(parents=True)
+            base_dir = root / "base_draft"
+            out_dir = root / "exported"
+
+            torch.manual_seed(17)
+            cls = mod.build_torch_dflash2_classes()
+            base_model = cls["DFlash2DraftModel"](cfg).to(torch.bfloat16)
+            mod.export_dflash2_checkpoint(
+                base_model, raw_cfg, base_dir, target_family="qwen35", target_spec=tiny_spec
+            )
+
+            embed_w = torch.randn(cfg.vocab_size, cfg.hidden_size, dtype=torch.bfloat16)
+            lm_w = torch.randn(cfg.vocab_size, cfg.hidden_size, dtype=torch.bfloat16)
+            save_file(
+                {"embed_tokens.weight": embed_w, "lm_head.weight": lm_w},
+                str(ds_dir / "target_io.safetensors"),
+                metadata={"format": "pt"},
+            )
+
+            sample_records = []
+            seq_len_ds = 20
+            k_save = 16
+            # Deterministic repeated pattern so small LoRA learns quickly across epochs.
+            pattern_ids = torch.tensor([((i * 7 + 3) % 180) for i in range(seq_len_ds)], dtype=torch.int64)
+            shared_taps = torch.randn(seq_len_ds, cfg.tap_width, dtype=torch.bfloat16)
+            t_ids = torch.zeros((seq_len_ds, k_save), dtype=torch.int32)
+            t_logits = torch.full((seq_len_ds, k_save), -2.0, dtype=torch.bfloat16)
+            for pos in range(seq_len_ds - 1):
+                nxt = int(pattern_ids[pos + 1].item())
+                t_ids[pos, 0] = nxt
+                t_logits[pos, 0] = 5.0
+                for j in range(1, k_save):
+                    t_ids[pos, j] = (nxt + j) % 200
+                    t_logits[pos, j] = 1.0 - 0.1 * j
+
+            for dom in ("describer_json", "h3_expand"):
+                for i in range(2):
+                    sid = f"{dom}_{i}"
+                    save_file(
+                        {
+                            "input_ids": pattern_ids,
+                            "taps": shared_taps,
+                            "teacher_top_ids": t_ids,
+                            "teacher_top_logits": t_logits,
+                        },
+                        str(ds_dir / "samples" / f"{sid}.safetensors"),
+                        metadata={"format": "pt"},
+                    )
+                    sample_records.append(
+                        {
+                            "id": sid,
+                            "domain": dom,
+                            "file": f"samples/{sid}.safetensors",
+                            "prompt_len": 4,
+                            "seq_len": seq_len_ds,
+                            "completion_len": seq_len_ds - 4,
+                        }
+                    )
+            manifest = {
+                "target_family": "qwen35",
+                "target_layer_ids": [0, 2],
+                "teacher_snapshot": "/weights/qwen38",
+                "teacher_repo": mod.DEFAULT_QWEN38_TEACHER_REPO,
+                "teacher_revision": mod.DEFAULT_QWEN38_TEACHER_REV,
+                "teacher_license": "Apache-2.0",
+                "target_io": "target_io.safetensors",
+                "samples": sample_records,
+            }
+            (ds_dir / "dataset_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            res = mod.train_dflash2_distill(
+                ds_dir,
+                out_dir,
+                target_family="qwen35",
+                init_from_draft=base_dir,
+                target_spec=tiny_spec,
+                lora_rank=8,
+                lora_alpha=16.0,
+                lora_dropout=0.0,
+                epochs=3,
+                batch_size=1,
+                grad_accum=1,
+                learning_rate=5e-3,
+                weight_decay=0.0,
+                kl_weight=0.85,
+                kl_temperature=1.0,
+                window_stride=4,
+                max_windows_per_sample=4,
+                seed=7,
+            )
+            tr = res["training"]
+            self.assertIn("describer_json", tr["per_domain_val"])
+            self.assertIn("h3_expand", tr["per_domain_val"])
+            self.assertGreater(tr["baseline_val"]["kl_loss"], 0.0)
+            self.assertLess(tr["best_val"]["distill_loss"], tr["baseline_val"]["distill_loss"])
+            self.assertGreaterEqual(tr["best_epoch"], 1)
+            self.assertTrue(res["validation"]["valid"])
+
+    def test_torch_best_val_checkpoint_restores_best_epoch_not_overfitted_final(self) -> None:
+        import torch
+        from safetensors.torch import load_file, save_file
+
+        raw_cfg = _tiny_qwen35_config()
+        cfg = mod.parse_dflash2_config(raw_cfg)
+        tiny_spec = {
+            "family": "qwen35",
+            "hidden_size": 64,
+            "num_layers": 4,
+            "vocab_size": 256,
+            "tokenizer_vocab": 250,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ds_dir = root / "dataset"
+            (ds_dir / "samples").mkdir(parents=True)
+            base_dir = root / "base_draft"
+            out_dir = root / "exported"
+
+            torch.manual_seed(23)
+            cls = mod.build_torch_dflash2_classes()
+            base_model = cls["DFlash2DraftModel"](cfg).to(torch.bfloat16)
+            mod.export_dflash2_checkpoint(
+                base_model, raw_cfg, base_dir, target_family="qwen35", target_spec=tiny_spec
+            )
+            base_weights = load_file(str(base_dir / "model.safetensors"))
+
+            save_file(
+                {
+                    "embed_tokens.weight": torch.randn(cfg.vocab_size, cfg.hidden_size, dtype=torch.bfloat16),
+                    "lm_head.weight": torch.randn(cfg.vocab_size, cfg.hidden_size, dtype=torch.bfloat16),
+                },
+                str(ds_dir / "target_io.safetensors"),
+                metadata={"format": "pt"},
+            )
+            seq_len_ds = 18
+            # Train sample has target token 5; val sample has conflicting target token 99 so
+            # aggressive training on train degrades val -> epoch 0 (baseline) must be restored!
+            save_file(
+                {
+                    "input_ids": torch.full((seq_len_ds,), 5, dtype=torch.int64),
+                    "taps": torch.ones(seq_len_ds, cfg.tap_width, dtype=torch.bfloat16),
+                },
+                str(ds_dir / "samples" / "train0.safetensors"),
+                metadata={"format": "pt"},
+            )
+            save_file(
+                {
+                    "input_ids": torch.full((seq_len_ds,), 99, dtype=torch.int64),
+                    "taps": torch.ones(seq_len_ds, cfg.tap_width, dtype=torch.bfloat16),
+                },
+                str(ds_dir / "samples" / "val0.safetensors"),
+                metadata={"format": "pt"},
+            )
+            manifest = {
+                "target_family": "qwen35",
+                "target_layer_ids": [0, 2],
+                "teacher_snapshot": "/weights/qwen38",
+                "teacher_license": "Apache-2.0",
+                "target_io": "target_io.safetensors",
+                "samples": [
+                    {
+                        "id": "train0",
+                        "domain": "describer_json",
+                        "file": "samples/train0.safetensors",
+                        "prompt_len": 4,
+                        "seq_len": seq_len_ds,
+                        "completion_len": seq_len_ds - 4,
+                    },
+                    {
+                        "id": "val0",
+                        "domain": "describer_json",
+                        "file": "samples/val0.safetensors",
+                        "prompt_len": 4,
+                        "seq_len": seq_len_ds,
+                        "completion_len": seq_len_ds - 4,
+                    },
+                ],
+            }
+            (ds_dir / "dataset_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            res = mod.train_dflash2_distill(
+                ds_dir,
+                out_dir,
+                target_family="qwen35",
+                init_from_draft=base_dir,
+                target_spec=tiny_spec,
+                lora_rank=8,
+                lora_alpha=16.0,
+                lora_dropout=0.0,
+                epochs=2,
+                batch_size=1,
+                grad_accum=1,
+                learning_rate=2e-2,
+                weight_decay=0.0,
+                kl_weight=0.0,
+                window_stride=4,
+                max_windows_per_sample=2,
+                seed=23,
+            )
+            tr = res["training"]
+            # Epoch 1 improved val (39.39 < 45.14), then Epoch 2 overfit train0 (val 56.55 > 39.39).
+            # Best-val selection must restore Epoch 1 instead of exporting the overfitted final epoch!
+            self.assertEqual(tr["best_epoch"], 1)
+            self.assertGreater(tr["final_val"]["distill_loss"], tr["best_val"]["distill_loss"])
+            self.assertEqual(tr["best_val"], tr["history"][0]["val"])
+
+            # Verify exported BF16 weights differ from base (Epoch 1 applied) AND reproduce best_val
+            # rather than the degraded final epoch when re-evaluated!
+            exported_weights = load_file(str(out_dir / "model.safetensors"))
+            max_diff = max(
+                float((exported_weights[k].float() - base_weights[k].float()).abs().max().item())
+                for k in base_weights
+            )
+            self.assertGreater(max_diff, 1e-4)
+
+            eval_model = cls["DFlash2DraftModel"](cfg).to(torch.bfloat16)
+            eval_model.load_strict_state_dict(exported_weights)
+            eval_model.eval()
+            target_io = load_file(str(ds_dir / "target_io.safetensors"))
+            val_blob = load_file(str(ds_dir / "samples" / "val0.safetensors"))
+            pos_w = torch.tensor(mod.position_loss_weights(cfg.block_size - 1, 0.85), dtype=torch.float32)
+            with torch.no_grad():
+                losses = []
+                for c in mod._sample_block_windows(4, seq_len_ds, cfg.block_size, stride=4, max_windows_per_sample=2):
+                    ctx_taps = val_blob["taps"][:c].unsqueeze(0)
+                    blk_ids = torch.full((1, cfg.block_size), cfg.mask_token_id, dtype=torch.long)
+                    blk_ids[0, 0] = int(val_blob["input_ids"][c].item())
+                    blk_emb = torch.nn.functional.embedding(blk_ids, target_io["embed_tokens.weight"])
+                    rows = eval_model.forward_block(
+                        ctx_taps,
+                        blk_emb,
+                        ctx_positions=torch.arange(c),
+                        blk_positions=torch.arange(c, c + cfg.block_size),
+                    )
+                    logits = eval_model.transform_logits(
+                        torch.nn.functional.linear(rows, target_io["lm_head.weight"])
+                    )
+                    targets = val_blob["input_ids"][c + 1 : c + cfg.block_size]
+                    ce = (torch.nn.functional.cross_entropy(logits.squeeze(0), targets, reduction="none") * pos_w).sum()
+                    losses.append(float(ce.item()))
+            exported_val_loss = sum(losses) / len(losses)
+            # Exported checkpoint matches Epoch 1 best_val (within BF16 merge rounding) and is far
+            # below the overfitted final epoch's val loss.
+            self.assertAlmostEqual(exported_val_loss, tr["best_val"]["distill_loss"], delta=0.5)
+            self.assertLess(exported_val_loss, tr["final_val"]["distill_loss"] - 5.0)
+
+            # Second check: when every epoch degrades val (epoch 0 is strictly best), epoch-0
+            # baseline weights are restored identically.
+            out_dir_ep0 = root / "exported_ep0"
+            with mock.patch.object(mod, "is_better_val_metrics", return_value=False):
+                res_ep0 = mod.train_dflash2_distill(
+                    ds_dir,
+                    out_dir_ep0,
+                    target_family="qwen35",
+                    init_from_draft=base_dir,
+                    target_spec=tiny_spec,
+                    lora_rank=8,
+                    lora_alpha=16.0,
+                    lora_dropout=0.0,
+                    epochs=2,
+                    batch_size=1,
+                    grad_accum=1,
+                    learning_rate=2e-2,
+                    weight_decay=0.0,
+                    kl_weight=0.0,
+                    window_stride=4,
+                    max_windows_per_sample=2,
+                    seed=23,
+                )
+            self.assertEqual(res_ep0["training"]["best_epoch"], 0)
+            ep0_weights = load_file(str(out_dir_ep0 / "model.safetensors"))
+            for key, base_t in base_weights.items():
+                torch.testing.assert_close(ep0_weights[key], base_t, rtol=0, atol=0)
+
+    def test_torch_batched_extract_normalizes_and_saves_teacher_top_k(self) -> None:
+        import torch
+        import torch.nn as nn
+        from safetensors.torch import load_file
+
+        vocab_size = 64
+        hidden_size = 8
+        eos_id = 2
+        pad_id = 0
+
+        class _FakeTokenizer:
+            def __init__(self) -> None:
+                self.eos_token_id = eos_id
+                self.pad_token_id = pad_id
+                self.padding_side = "right"
+                self.vocab_map = {
+                    '```json\n{"description":"ok"}\n```': [10, 11, 12, 13],
+                    '{"description":"ok"}': [14, 15],
+                    '<think>r</think>\n```json\n{"aspect_ratio":"16:9","expanded_caption":"sky"}\n```': [20, 21, 22, 23],
+                    '<think>r</think>{"expanded_caption":"sky","aspect_ratio":"16:9"}': [24, 25, 26],
+                }
+                self.rev_map = {tuple(v): k for k, v in self.vocab_map.items()}
+                self.seen_batch_sizes: list[int] = []
+                self.seen_padding_sides: list[str] = []
+
+            def apply_chat_template(self, messages, **_kwargs) -> str:
+                return f"PROMPT:{messages[-1]['content'][:16]}|"
+
+            def __call__(self, text, return_tensors=None, padding=False, add_special_tokens=False):
+                def _enc_one(s: str) -> list[int]:
+                    prefix, _, rest = s.partition("|")
+                    base_ids = [5 + (sum(ord(c) for c in prefix) % 4), 6, 7]
+                    if rest and rest in self.vocab_map:
+                        return base_ids + self.vocab_map[rest]
+                    return base_ids
+
+                if isinstance(text, list):
+                    self.seen_batch_sizes.append(len(text))
+                    self.seen_padding_sides.append(self.padding_side)
+                    seqs = [_enc_one(t) for t in text]
+                    max_l = max(len(s) for s in seqs)
+                    padded = []
+                    masks = []
+                    for s in seqs:
+                        pad_n = max_l - len(s)
+                        padded.append([self.pad_token_id] * pad_n + s)
+                        masks.append([0] * pad_n + [1] * len(s))
+                    return {
+                        "input_ids": torch.tensor(padded, dtype=torch.long),
+                        "attention_mask": torch.tensor(masks, dtype=torch.long),
+                    }
+                ids = _enc_one(text)
+                if return_tensors == "pt":
+                    return {"input_ids": torch.tensor([ids], dtype=torch.long)}
+                return {"input_ids": ids}
+
+            def decode(self, ids, skip_special_tokens=False) -> str:
+                return self.rev_map.get(tuple(ids), "")
+
+        class _FakeLayer(nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + 0.1
+
+        class _FakeTeacher(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.embed_tokens = nn.Embedding(vocab_size, hidden_size)
+                self.layers = nn.ModuleList([_FakeLayer() for _ in range(4)])
+                self.lm_head = nn.Linear(hidden_size, vocab_size, bias=False)
+                self.generation_config = SimpleNamespace(eos_token_id=eos_id)
+
+            def generate(self, input_ids, attention_mask=None, do_sample=False, temperature=None, top_p=None, top_k=None, max_new_tokens=16, pad_token_id=None):
+                bsz = input_ids.shape[0]
+                comp = (
+                    torch.tensor([[20, 21, 22, 23, eos_id]], dtype=torch.long).expand(bsz, -1)
+                    if top_k == 20
+                    else torch.tensor([[10, 11, 12, 13, eos_id]], dtype=torch.long).expand(bsz, -1)
+                )
+                return torch.cat([input_ids, comp], dim=1)
+
+            def forward(self, input_ids, use_cache=False):
+                h = self.embed_tokens(input_ids)
+                for layer in self.layers:
+                    h = layer(h)
+                return SimpleNamespace(logits=self.lm_head(h))
+
+        fake_tok = _FakeTokenizer()
+        fake_teacher = _FakeTeacher().eval()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            teacher_dir = root / "teacher"
+            out_dir = root / "dataset"
+            teacher_dir.mkdir()
+            (teacher_dir / "LICENSE").write_text(mod.apache2_license_text(), encoding="utf-8")
+
+            fake_transformers = SimpleNamespace(
+                AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: fake_tok)
+            )
+            with (
+                mock.patch.dict(sys.modules, {"transformers": fake_transformers}),
+                mock.patch.object(mod, "_load_teacher_model", return_value=fake_teacher),
+            ):
+                manifest = mod.extract_teacher_dataset(
+                    teacher_dir,
+                    out_dir,
+                    target_family="qwen35",
+                    target_layer_ids=(0, 2),
+                    domains=("describer_json", "h3_expand"),
+                    max_prompts_per_domain=4,
+                    max_new_tokens=16,
+                    extract_batch_size=2,
+                    teacher_top_k=12,
+                    seed=42,
+                )
+
+            # Batched left-padded generate was used (2 describer greedy + 2 describer sampled + 2x2 h3).
+            self.assertTrue(fake_tok.seen_batch_sizes)
+            self.assertTrue(all(bs == 2 for bs in fake_tok.seen_batch_sizes))
+            self.assertTrue(all(side == "left" for side in fake_tok.seen_padding_sides))
+            self.assertEqual(fake_tok.padding_side, "right")
+            self.assertEqual(len(manifest["samples"]), 8)
+            self.assertEqual(manifest["teacher_top_k"], 12)
+
+            for rec in manifest["samples"]:
+                self.assertTrue(rec["normalized"])
+                self.assertTrue(rec["has_teacher_top_k"])
+                blob = load_file(str(out_dir / rec["file"]))
+                seq_len = int(blob["input_ids"].shape[0])
+                # Normalized completion + EOS preserved.
+                self.assertEqual(int(blob["input_ids"][-1].item()), eos_id)
+                self.assertEqual(tuple(blob["taps"].shape), (seq_len, 2 * hidden_size))
+                self.assertEqual(tuple(blob["teacher_top_ids"].shape), (seq_len, 12))
+                self.assertEqual(blob["teacher_top_ids"].dtype, torch.int32)
+                self.assertEqual(tuple(blob["teacher_top_logits"].shape), (seq_len, 12))
+                self.assertEqual(blob["teacher_top_logits"].dtype, torch.bfloat16)
 
 
 if __name__ == "__main__":

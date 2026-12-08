@@ -46,20 +46,28 @@ All fields are optional; ``{}`` runs ``mode="preflight"`` safely without mutatin
       "from_scratch": false,
       "distilled_draft": "<abs path or hub:... for bench-only>",
       "domains": ["describer_json", "h3_expand"],
-      "max_prompts_per_domain": 48,
+      "max_prompts_per_domain": 64,
       "max_new_tokens_extract": 320,
-      "lora_rank": 32,
-      "lora_alpha": 64.0,
-      "lora_dropout": 0.0,
-      "epochs": 4,
+      "extract_batch_size": 8,
+      "teacher_top_k": 64,
+      "window_stride": 3,
+      "max_windows_per_sample": 64,
+      "lora_rank": 16,
+      "lora_alpha": 32.0,
+      "lora_dropout": 0.05,
+      "epochs": 3,
       "batch_size": 4,
       "grad_accum": 4,
-      "learning_rate": 2e-4,
+      "learning_rate": 6e-5,
+      "weight_decay": 0.05,
+      "kl_weight": 0.85,
+      "kl_temperature": 1.0,
       "pos_decay": 0.85,
       "selector_loss_weight": 0.25,
       "seed": 42,
       "publish": false,
       "publish_repo": "SceneWorks/qwen3.8-27b-dflash2-domain",
+      "min_publish_acc_delta": 0.25,
       "run_bench": true,
       "bench_precisions": ["q8", "q4"],
       "bench_prompt_sets": ["describer_json", "h3_expand"],
@@ -99,6 +107,7 @@ BLOCK_DRAFT_GROUP_SIZE = 64
 CANDLE_Q8_BLOCK_SIZE = 32
 CANDLE_Q4_K_BLOCK_SIZE = 256
 GIB = 1024**3
+BENCH_MIN_FREE_VRAM_MIB = 64 * 1024
 
 DEFAULT_QWEN38_TEACHER_REPO = "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
 DEFAULT_QWEN38_TEACHER_REV = "739e3c5b89849f6c238ce1e5b70008612ae42cdd"
@@ -1076,6 +1085,22 @@ DESCRIBER_TRAINING_SCENES: tuple[str, ...] = (
     "a stone carver, man_1, tapping a steel point chisel into pale limestone relief foliage inside an airy dusty studio",
     "a runner, woman_1, lacing trail shoes on a mossy basalt boulder beside a quiet conifer forest path at sunrise",
     "a watch collector, man_1, examining an antique brass marine chronometer resting in a velvet-lined mahogany box under soft window light",
+    "a violin restorer, woman_1, scraping hide glue residue from a maple bridge blank beside tiny brass finger planes under steady north skylight",
+    "a lighthouse technician, man_1, polishing curved Fresnel glass prisms inside a whitewashed lantern gallery overlooking choppy silver swells",
+    "two marine biologists, man_1 and woman_1, logging tidepool sea-star measurements on waterproof clipboards along barnacle-crusted basalt ledges at low tide",
+    "a shoemaker, man_1, hammering brass tacks into a thick leather outsole braced on a cast-iron cobbler last in a dimly lit neighborhood shop",
+    "an astronomer, woman_1, adjusting counterweight collars on a brass refractor telescope beneath an open wooden dome at deep blue twilight",
+    "a cooper, man_1, driving galvanized steel hoops down onto toasted white oak barrel staves with a heavy mallet in a sunlit courtyard",
+    "a botanical illustrator, woman_1, stippling fine India ink veins onto cream watercolor paper beside freshly cut magnolia blossoms",
+    "a chimney sweep, man_1, coiling flexible fiberglass rods on a slate roof terrace while morning mist drifts between terracotta chimney pots",
+    "a glass engraver, woman_1, guiding a crystal goblet against a spinning copper wheel illuminated by a focused halogen bench lamp",
+    "a horse farrier, man_1, rasping a freshly fitted iron horseshoe beside an open pickup forge under broad pecan tree shade",
+    "a map conservator, woman_1, flattening a folded nineteenth-century nautical chart beneath glass weights on a wide birch worktable",
+    "a harpist, woman_1, tuning gilded nylon strings in the hushed wings of a timber concert hall before evening doors open",
+    "a cheesemaker, man_1, turning clothbound wheels of aged cheddar along cool cedar ripening racks inside a vaulted stone cellar",
+    "a kite maker, person_1, gluing split bamboo spars onto translucent crimson silk tissue spread across a bright tatami studio floor",
+    "a ferry deckhand, man_1, securing thick hemp mooring lines around a painted iron bollard as harbor gulls wheel in crisp afternoon wind",
+    "a stained-glass artisan, woman_1, soldering narrow lead came strips around cobalt and amber cathedral glass panels on a chalk-marked bench",
 )
 
 H3_EXPAND_TRAINING_IDEAS: tuple[str, ...] = (
@@ -1127,12 +1152,28 @@ H3_EXPAND_TRAINING_IDEAS: tuple[str, ...] = (
     "A misty highland stone bridge reflected perfectly in dark peat water surrounded by rust-colored heather",
     "A vivid street parade of glowing paper dragon lanterns winding down a narrow historic alley at night",
     "A serene desert canyon slot glowing with reflected vermilion bounce light over wind-carved sandstone curves",
+    "A solitary wind-carved juniper tree clinging to a chalk sea cliff above turquoise Atlantic surf at golden dusk",
+    "An overhead view of narrow timber log rafts drifting down a jade mountain river framed by autumn larch groves",
+    "A rain-washed Prague cobblestone tramway curving past glowing amber cafe windows during hushed winter twilight",
+    "A vaulted limestone salt cathedral illuminated by deep sapphire uplights along towering hand-hewn pillars",
+    "A vintage espresso roastery interior where copper cooling trays swirl glossy dark beans in clouds of fragrant steam",
+    "A high-altitude salt flat after brief rain mirroring towering anvil thunderheads across an endless glass horizon",
+    "A narrow Venetian bookbindery with stacks of marbled endpapers, brass type drawers, and warm afternoon canal bounce light",
+    "A solitary wooden fishing pier extending into glassy bioluminescent bay water under a moonless star-packed sky",
+    "A close-up of rain droplets beading on bright crimson Japanese maple leaves overhanging a dark cedar eaves trough",
+    "A cavernous nineteenth-century iron market hall bathed in diagonal shafts of morning sun through frosted clerestory glass",
+    "A slow tracking shot along a foggy Scottish heather moor where a dry-stone wall vanishes into drifting silver cloud",
+    "A warm sunlit courtyard pottery kiln being unbricked at dawn to reveal rows of glowing glazed terracotta amphorae",
+    "An aerial view of geometric crimson and ochre salt evaporation ponds beside a quiet turquoise coastal lagoon",
+    "A cozy mountain refuge dining room glowing with oil lanterns while heavy snow piles against thick larch window frames",
+    "A dramatic low-angle shot of giant sequoia trunks rising into swirling coastal mist with fern-carpeted forest floor below",
+    "A sleek silver hydrofoil ferry skimming across choppy cobalt Mediterranean swells leaving twin white foam plumes at sunset",
 )
 
 
 def build_training_prompts(
     domains: Sequence[str] = ("describer_json", "h3_expand"),
-    max_prompts_per_domain: int = 48,
+    max_prompts_per_domain: int = 64,
 ) -> list[dict[str, Any]]:
     """Build deterministic, Apache-2.0-clean training prompt records for teacher extraction."""
     prompts: list[dict[str, Any]] = []
@@ -1143,13 +1184,16 @@ def build_training_prompts(
 
     if "describer_json" in domains:
         for idx, scene in enumerate(DESCRIBER_TRAINING_SCENES[:max_prompts_per_domain]):
+            # Alternate greedy (mode) on even indices and production T=0.4 / top_p=0.9 on odd indices.
+            sampled = bool(idx % 2 == 1)
             prompts.append(
                 {
                     "id": f"train_describer_{idx:03d}",
                     "domain": "describer_json",
                     "enable_thinking": False,
-                    "temperature": 0.4,
-                    "top_p": 0.9,
+                    "do_sample": sampled,
+                    "temperature": 0.4 if sampled else 0.0,
+                    "top_p": 0.9 if sampled else 1.0,
                     "messages": [
                         {"role": "system", "content": DESCRIBER_TRAINING_SYSTEM},
                         {
@@ -1166,11 +1210,12 @@ def build_training_prompts(
                 {
                     "id": f"train_h3_expand_{idx:03d}",
                     "domain": "h3_expand",
-                    # Mix thinking=False and thinking=True so draft excels on both direct JSON and
-                    # thinking-prefixed H3 expansions used by production h3_expand.
-                    "enable_thinking": bool(idx % 2 == 1),
-                    "temperature": 0.85,
+                    # Production h3_expand_prompt_set() runs thinking=on on 100% of prompts.
+                    "enable_thinking": True,
+                    "do_sample": True,
+                    "temperature": 0.7,
                     "top_p": 0.95,
+                    "top_k": 20,
                     "messages": [
                         {"role": "system", "content": H3_EXPAND_TRAINING_SYSTEM},
                         {
@@ -1184,6 +1229,87 @@ def build_training_prompts(
                 }
             )
     return prompts
+
+
+def _strip_markdown_fences(text: str) -> str:
+    """Strip wrapping markdown code fences (e.g. ````` ```json ... ``` `````) if present."""
+    stripped = text.strip()
+    fence_match = re.search(r"```(?:[a-zA-Z0-9_-]+)?\s*\n?(.*?)```", stripped, flags=re.DOTALL)
+    if fence_match is not None:
+        return fence_match.group(1).strip()
+    stripped = re.sub(r"^```(?:[a-zA-Z0-9_-]+)?\s*\n?", "", stripped)
+    stripped = re.sub(r"\n?```\s*$", "", stripped)
+    return stripped.strip()
+
+
+def _extract_first_json_object(text: str) -> tuple[dict[str, Any], str] | None:
+    """Locate and decode the first valid top-level JSON object ``{...}`` in ``text``."""
+    decoder = json.JSONDecoder()
+    pos = text.find("{")
+    while pos != -1:
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+            if isinstance(obj, dict):
+                return obj, text[pos:end].strip()
+        except json.JSONDecodeError:
+            pass
+        pos = text.find("{", pos + 1)
+    return None
+
+
+def normalize_teacher_completion(domain: str, text: str) -> str:
+    """Normalize unconstrained teacher output to match production JSON/schema constraints.
+
+    - ``describer_json`` (``Constraint::Json``, thinking=off): strip markdown fences and
+      surrounding prose, validate ``{...}`` with ``json.loads`` / ``JSONDecoder``, and return
+      a clean JSON object starting with ``{``.
+    - ``h3_expand`` (``Constraint::JsonSchema(h3_expand_t2i_schema())``, ``compile_compact``,
+      thinking=on): preserve any ``<think>...</think>`` (or prompt-opened ``... </think>``)
+      prefix verbatim, strip markdown fences from the remainder, parse ``{...}``, and when valid
+      with ``expanded_caption`` and ``aspect_ratio`` re-serialize compactly with
+      ``separators=(",", ":")`` in schema property order.
+    - Falls back cleanly to fence-stripped text without raising if JSON parsing fails.
+    """
+    if domain == "describer_json":
+        stripped = _strip_markdown_fences(text)
+        extracted = _extract_first_json_object(stripped)
+        if extracted is not None:
+            _obj, raw_json = extracted
+            # Re-verify with json.loads as an explicit dict check.
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                return raw_json
+        return stripped
+
+    if domain == "h3_expand":
+        close_tag = "</think>"
+        if close_tag in text:
+            end_idx = text.find(close_tag) + len(close_tag)
+            think_prefix = text[:end_idx]
+            remainder = text[end_idx:]
+        else:
+            think_prefix = ""
+            remainder = text
+
+        stripped = _strip_markdown_fences(remainder)
+        extracted = _extract_first_json_object(stripped)
+        if extracted is not None:
+            obj, _raw_json = extracted
+            if (
+                "expanded_caption" in obj
+                and "aspect_ratio" in obj
+                and isinstance(obj["expanded_caption"], str)
+                and isinstance(obj["aspect_ratio"], str)
+            ):
+                compact_obj = {
+                    "expanded_caption": obj["expanded_caption"],
+                    "aspect_ratio": obj["aspect_ratio"],
+                }
+                compact_json = json.dumps(compact_obj, ensure_ascii=False, separators=(",", ":"))
+                return f"{think_prefix}{compact_json}"
+        return f"{think_prefix}{stripped}"
+
+    return text
 
 
 def _normalize_text_for_overlap(text: str) -> str:
@@ -2143,6 +2269,39 @@ def _load_teacher_model(
     ).eval()
 
 
+def _collect_eos_token_ids(tokenizer: Any, teacher: Any) -> set[int]:
+    """Collect all EOS token IDs declared on ``tokenizer`` or ``teacher.generation_config``."""
+    eos_ids: set[int] = set()
+    for raw in (
+        getattr(tokenizer, "eos_token_id", None),
+        getattr(getattr(teacher, "generation_config", None), "eos_token_id", None),
+    ):
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            eos_ids.add(raw)
+        elif isinstance(raw, (list, tuple, set)):
+            for item in raw:
+                if isinstance(item, int) and not isinstance(item, bool):
+                    eos_ids.add(item)
+    return eos_ids
+
+
+def _render_chat_prompt(tokenizer: Any, prompt: Mapping[str, Any]) -> str:
+    chat_kwargs: dict[str, Any] = {
+        "tokenize": False,
+        "add_generation_prompt": True,
+    }
+    try:
+        return str(
+            tokenizer.apply_chat_template(
+                prompt["messages"],
+                enable_thinking=bool(prompt.get("enable_thinking", False)),
+                **chat_kwargs,
+            )
+        )
+    except TypeError:
+        return str(tokenizer.apply_chat_template(prompt["messages"], **chat_kwargs))
+
+
 def extract_teacher_dataset(
     teacher_snapshot: Path,
     output_dir: Path,
@@ -2150,15 +2309,17 @@ def extract_teacher_dataset(
     target_family: str = "qwen35",
     target_layer_ids: Sequence[int] = (5, 19, 33, 47, 61),
     domains: Sequence[str] = ("describer_json", "h3_expand"),
-    max_prompts_per_domain: int = 48,
+    max_prompts_per_domain: int = 64,
     max_new_tokens: int = 320,
+    extract_batch_size: int = 8,
+    teacher_top_k: int = 64,
     seed: int = 42,
     extra_eval_texts: Sequence[str] = (),
     teacher_license: str = "Apache-2.0",
     teacher_repo: str | None = None,
     teacher_revision: str | None = None,
 ) -> dict[str, Any]:
-    """Extract teacher completions, 5-layer tapped hidden states, and frozen embed/lm_head."""
+    """Extract constraint-normalized teacher completions, 5-layer taps, and top-K soft logits."""
     teacher_snapshot = Path(teacher_snapshot)
     validate_source_license(teacher_snapshot, teacher_license, role="teacher")
     prompts = build_training_prompts(domains=domains, max_prompts_per_domain=max_prompts_per_domain)
@@ -2178,6 +2339,7 @@ def extract_teacher_dataset(
 
     tokenizer = AutoTokenizer.from_pretrained(teacher_snapshot, trust_remote_code=False)
     teacher = _load_teacher_model(teacher_snapshot, target_family=target_family, device=device)
+    eos_ids = _collect_eos_token_ids(tokenizer, teacher)
 
     layers, embed_weight, lm_head_weight = _locate_decoder_layers_and_io(teacher)
     save_file(
@@ -2189,73 +2351,214 @@ def extract_teacher_dataset(
         metadata={"format": "pt"},
     )
 
-    manifest_samples: list[dict[str, Any]] = []
-    t0 = time.monotonic()
-    for idx, prompt in enumerate(prompts):
-        chat_kwargs: dict[str, Any] = {
-            "tokenize": False,
-            "add_generation_prompt": True,
-        }
-        try:
-            rendered = tokenizer.apply_chat_template(
-                prompt["messages"],
-                enable_thinking=bool(prompt.get("enable_thinking", False)),
-                **chat_kwargs,
-            )
-        except TypeError:
-            rendered = tokenizer.apply_chat_template(prompt["messages"], **chat_kwargs)
-
-        encoded = tokenizer(rendered, return_tensors="pt", add_special_tokens=False)
-        input_ids = encoded["input_ids"].to(device)
-        prompt_len = int(input_ids.shape[1])
-
-        with torch.no_grad():
-            gen_ids = teacher.generate(
-                input_ids=input_ids,
-                max_new_tokens=max_new_tokens,
-                do_sample=True,
-                temperature=float(prompt.get("temperature", 0.6)),
-                top_p=float(prompt.get("top_p", 0.9)),
-                pad_token_id=tokenizer.eos_token_id,
-            )
-
-        # Single full-sequence prefill pass with hooks to capture exact tapped hidden states.
-        captured: dict[int, Any] = {}
-        handles = _register_teacher_tap_hooks(
-            layers,
-            target_family=target_family,
-            target_layer_ids=target_layer_ids,
-            captured=captured,
+    # Pre-render and group prompts with identical sampling/thinking settings for batched generate.
+    effective_batch_size = 1 if target_family == "qwen4" else max(1, int(extract_batch_size))
+    grouped_prompts: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    for prompt in prompts:
+        rendered = _render_chat_prompt(tokenizer, prompt)
+        prompt_ids = list(tokenizer(rendered, add_special_tokens=False)["input_ids"])
+        key = (
+            prompt["domain"],
+            bool(prompt.get("enable_thinking", False)),
+            bool(prompt.get("do_sample", True)),
+            float(prompt.get("temperature", 0.6)),
+            float(prompt.get("top_p", 0.9)),
+            prompt.get("top_k"),
+        )
+        grouped_prompts.setdefault(key, []).append(
+            {"prompt": prompt, "rendered": rendered, "prompt_ids": prompt_ids}
         )
 
+    def _generate_batch(
+        batch_items: Sequence[Mapping[str, Any]],
+        *,
+        do_sample: bool,
+        temperature: float,
+        top_p: float,
+        top_k: int | None,
+    ) -> list[tuple[list[int], int | None]]:
+        orig_padding_side = getattr(tokenizer, "padding_side", "right")
+        orig_pad_token_id = getattr(tokenizer, "pad_token_id", None)
+        pad_id = (
+            orig_pad_token_id
+            if isinstance(orig_pad_token_id, int) and not isinstance(orig_pad_token_id, bool)
+            else (
+                tokenizer.eos_token_id
+                if isinstance(tokenizer.eos_token_id, int)
+                and not isinstance(tokenizer.eos_token_id, bool)
+                else (min(eos_ids) if eos_ids else 0)
+            )
+        )
+        tokenizer.padding_side = "left"
+        tokenizer.pad_token_id = pad_id
         try:
-            with torch.no_grad():
-                teacher(input_ids=gen_ids, use_cache=False)
-        finally:
-            for h in handles:
-                h.remove()
-
-        taps = torch.cat([captured[tid].squeeze(0) for tid in target_layer_ids], dim=-1).contiguous()
-        seq_ids = gen_ids.squeeze(0).to(device="cpu", dtype=torch.int64).contiguous()
-        sample_file = samples_dir / f"{prompt['id']}.safetensors"
-        save_file({"input_ids": seq_ids, "taps": taps}, str(sample_file), metadata={"format": "pt"})
-        completion_len = int(seq_ids.shape[0]) - prompt_len
-        manifest_samples.append(
-            {
-                "id": prompt["id"],
-                "domain": prompt["domain"],
-                "file": f"samples/{sample_file.name}",
-                "prompt_len": prompt_len,
-                "seq_len": int(seq_ids.shape[0]),
-                "completion_len": completion_len,
+            if len(batch_items) > 1:
+                encoded = tokenizer(
+                    [it["rendered"] for it in batch_items],
+                    return_tensors="pt",
+                    padding=True,
+                    add_special_tokens=False,
+                )
+            else:
+                encoded = tokenizer(
+                    batch_items[0]["rendered"],
+                    return_tensors="pt",
+                    add_special_tokens=False,
+                )
+            input_ids = encoded["input_ids"].to(device)
+            padded_prompt_len = int(input_ids.shape[1])
+            gen_kwargs: dict[str, Any] = {
+                "input_ids": input_ids,
+                "max_new_tokens": max_new_tokens,
+                "pad_token_id": pad_id,
             }
-        )
-        if (idx + 1) % 10 == 0 or idx + 1 == len(prompts):
+            if len(batch_items) > 1 and "attention_mask" in encoded:
+                gen_kwargs["attention_mask"] = encoded["attention_mask"].to(device)
+            if do_sample:
+                gen_kwargs["do_sample"] = True
+                gen_kwargs["temperature"] = temperature
+                gen_kwargs["top_p"] = top_p
+                if top_k is not None:
+                    gen_kwargs["top_k"] = int(top_k)
+            else:
+                gen_kwargs["do_sample"] = False
+
+            with torch.no_grad():
+                gen_ids = teacher.generate(**gen_kwargs)
+
+            results: list[tuple[list[int], int | None]] = []
+            for row_idx in range(len(batch_items)):
+                comp_tokens = [int(t) for t in gen_ids[row_idx, padded_prompt_len:].tolist()]
+                emitted_eos_id: int | None = None
+                raw_comp: list[int] = comp_tokens
+                for k_idx, tok in enumerate(comp_tokens):
+                    if tok in eos_ids:
+                        emitted_eos_id = tok
+                        raw_comp = comp_tokens[:k_idx]
+                        break
+                if emitted_eos_id is None and pad_id not in eos_ids:
+                    while raw_comp and raw_comp[-1] == pad_id:
+                        raw_comp.pop()
+                results.append((raw_comp, emitted_eos_id))
+            return results
+        except (RuntimeError, ValueError, TypeError) as exc:
+            if len(batch_items) <= 1:
+                raise
             print(
-                f"[extract] {idx + 1}/{len(prompts)} samples extracted "
-                f"(last={prompt['id']} completion={completion_len} tok, elapsed={time.monotonic() - t0:.1f}s)",
+                f"[extract] batched generate (size={len(batch_items)}) fell back to batch_size=1: {exc}",
                 flush=True,
             )
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            fallback_results: list[tuple[list[int], int | None]] = []
+            for item in batch_items:
+                fallback_results.extend(
+                    _generate_batch(
+                        [item],
+                        do_sample=do_sample,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                    )
+                )
+            return fallback_results
+        finally:
+            tokenizer.padding_side = orig_padding_side
+            tokenizer.pad_token_id = orig_pad_token_id
+
+    manifest_samples: list[dict[str, Any]] = []
+    t0 = time.monotonic()
+    extracted_count = 0
+    for key, items in grouped_prompts.items():
+        _domain, _enable_thinking, do_sample, temperature, top_p, top_k = key
+        for batch_start in range(0, len(items), effective_batch_size):
+            batch_items = items[batch_start : batch_start + effective_batch_size]
+            batch_outputs = _generate_batch(
+                batch_items,
+                do_sample=do_sample,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+            )
+            for item, (raw_comp, emitted_eos_id) in zip(batch_items, batch_outputs):
+                prompt = item["prompt"]
+                rendered = item["rendered"]
+                prompt_ids = item["prompt_ids"]
+                prompt_len = len(prompt_ids)
+
+                raw_text = tokenizer.decode(raw_comp, skip_special_tokens=False)
+                clean_text = normalize_teacher_completion(prompt["domain"], raw_text)
+                clean_full_ids = list(
+                    tokenizer(rendered + clean_text, add_special_tokens=False)["input_ids"]
+                )
+                if len(clean_full_ids) <= prompt_len and raw_comp:
+                    clean_full_ids = [*prompt_ids, *raw_comp]
+                if emitted_eos_id is not None:
+                    clean_full_ids.append(emitted_eos_id)
+                clean_ids = torch.tensor([clean_full_ids], device=device, dtype=torch.long)
+
+                # Single full-sequence prefill pass on constraint-clean sequence captures
+                # BOTH 5-layer tapped hidden states AND teacher top-K soft logits.
+                captured: dict[int, Any] = {}
+                handles = _register_teacher_tap_hooks(
+                    layers,
+                    target_family=target_family,
+                    target_layer_ids=target_layer_ids,
+                    captured=captured,
+                )
+                try:
+                    with torch.no_grad():
+                        outputs = teacher(input_ids=clean_ids, use_cache=False)
+                finally:
+                    for h in handles:
+                        h.remove()
+
+                taps = torch.cat(
+                    [captured[tid].squeeze(0) for tid in target_layer_ids], dim=-1
+                ).contiguous()
+                seq_ids = clean_ids.squeeze(0).to(device="cpu", dtype=torch.int64).contiguous()
+                sample_tensors: dict[str, Any] = {"input_ids": seq_ids, "taps": taps}
+
+                raw_logits = (
+                    outputs.logits
+                    if hasattr(outputs, "logits")
+                    else (outputs[0] if isinstance(outputs, (tuple, list)) and outputs else None)
+                )
+                if teacher_top_k > 0 and raw_logits is not None:
+                    vocab_size = int(raw_logits.shape[-1])
+                    k_save = min(int(teacher_top_k), vocab_size)
+                    top_logits, top_ids = torch.topk(raw_logits.squeeze(0), k=k_save, dim=-1)
+                    sample_tensors["teacher_top_ids"] = (
+                        top_ids.detach().to(device="cpu", dtype=torch.int32).contiguous()
+                    )
+                    sample_tensors["teacher_top_logits"] = (
+                        top_logits.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+                    )
+
+                sample_file = samples_dir / f"{prompt['id']}.safetensors"
+                save_file(sample_tensors, str(sample_file), metadata={"format": "pt"})
+                eff_prompt_len = min(prompt_len, int(seq_ids.shape[0]))
+                completion_len = int(seq_ids.shape[0]) - eff_prompt_len
+                manifest_samples.append(
+                    {
+                        "id": prompt["id"],
+                        "domain": prompt["domain"],
+                        "file": f"samples/{sample_file.name}",
+                        "prompt_len": eff_prompt_len,
+                        "seq_len": int(seq_ids.shape[0]),
+                        "completion_len": completion_len,
+                        "normalized": clean_text != raw_text,
+                        "has_teacher_top_k": "teacher_top_ids" in sample_tensors,
+                    }
+                )
+                extracted_count += 1
+                if extracted_count % 10 == 0 or extracted_count == len(prompts):
+                    print(
+                        f"[extract] {extracted_count}/{len(prompts)} samples extracted "
+                        f"(last={prompt['id']} completion={completion_len} tok, "
+                        f"elapsed={time.monotonic() - t0:.1f}s)",
+                        flush=True,
+                    )
 
     del teacher
     if torch.cuda.is_available():
@@ -2274,6 +2577,8 @@ def extract_teacher_dataset(
         "teacher_repo": resolved_teacher_repo,
         "teacher_revision": resolved_teacher_revision,
         "teacher_license": teacher_license,
+        "extract_batch_size": effective_batch_size,
+        "teacher_top_k": int(teacher_top_k),
         "disjoint": disjoint_report,
         "target_io": "target_io.safetensors",
         "samples": manifest_samples,
@@ -2309,6 +2614,96 @@ def _sample_block_windows(
     return anchors
 
 
+def stratified_train_val_split(
+    samples: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Deterministic per-domain train/val split taking ``max(1, len(dom) // 8)`` val per domain."""
+    by_domain: dict[str, list[dict[str, Any]]] = {}
+    for rec in samples:
+        dom = str(rec.get("domain") or "default")
+        by_domain.setdefault(dom, []).append(dict(rec))
+
+    train_samples: list[dict[str, Any]] = []
+    val_samples: list[dict[str, Any]] = []
+    for dom_samples in by_domain.values():
+        if len(dom_samples) >= 2:
+            val_per_domain = max(1, len(dom_samples) // 8)
+            train_samples.extend(dom_samples[:-val_per_domain])
+            val_samples.extend(dom_samples[-val_per_domain:])
+        else:
+            train_samples.extend(dom_samples)
+    if not val_samples and train_samples:
+        val_samples = [train_samples[0]]
+    return train_samples, val_samples
+
+
+def warmup_cosine_lr_multiplier(
+    step: int,
+    total_steps: int,
+    *,
+    warmup_fraction: float = 0.1,
+    min_lr_ratio: float = 0.1,
+) -> float:
+    """Linear warmup over first ``warmup_fraction`` of steps, then cosine decay to ``min_lr_ratio``."""
+    if total_steps <= 1:
+        return 1.0
+    warmup_steps = max(1, int(round(total_steps * warmup_fraction)))
+    if warmup_steps >= total_steps:
+        warmup_steps = max(1, total_steps - 1)
+    if step < warmup_steps:
+        return float(step + 1) / float(warmup_steps)
+    decay_steps = max(1, total_steps - warmup_steps)
+    progress = min(1.0, float(step - warmup_steps) / float(decay_steps))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+
+def is_better_val_metrics(
+    candidate: Mapping[str, float],
+    best: Mapping[str, float],
+    *,
+    tie_eps: float = 1e-4,
+) -> bool:
+    """Return True if ``candidate`` beats ``best`` on accepted_prefix (tie-break: lower distill_loss)."""
+    cand_acc = float(candidate.get("accepted_prefix", 0.0))
+    best_acc = float(best.get("accepted_prefix", 0.0))
+    if cand_acc > best_acc + tie_eps:
+        return True
+    if abs(cand_acc - best_acc) <= tie_eps:
+        cand_loss = float(candidate.get("distill_loss", candidate.get("ce_loss", float("inf"))))
+        best_loss = float(best.get("distill_loss", best.get("ce_loss", float("inf"))))
+        return cand_loss < best_loss
+    return False
+
+
+def compute_soft_kl_loss(
+    draft_logits: Any,
+    teacher_top_ids: Any,
+    teacher_top_logits: Any,
+    pos_w: Any,
+    *,
+    kl_temperature: float = 1.0,
+) -> Any:
+    """Weighted top-K soft-logit KL divergence between teacher and draft distributions.
+
+    For anchor ``c``, ``draft_logits`` predicts ``seq_ids[c + 1 .. c + B - 1]`` and MUST be
+    aligned against teacher prefill logits at ``teacher_top_{ids,logits}[c : c + B - 1]``.
+    """
+    torch, _, F = _require_torch()
+    if kl_temperature <= 0.0:
+        raise ValueError(f"kl_temperature must be > 0, got {kl_temperature}")
+    logits_2d = draft_logits.squeeze(0) if draft_logits.ndim == 3 else draft_logits
+    t_logits = teacher_top_logits.to(device=logits_2d.device, dtype=torch.float32)
+    t_ids = teacher_top_ids.to(device=logits_2d.device, dtype=torch.long)
+    p_teacher = F.softmax(t_logits / kl_temperature, dim=-1)  # [B-1, K]
+    log_p_draft = F.log_softmax(logits_2d.float() / kl_temperature, dim=-1)  # [B-1, V]
+    gathered_log_p = log_p_draft.gather(-1, t_ids)  # [B-1, K]
+    per_pos_kl = (
+        p_teacher * (torch.log(p_teacher.clamp_min(1e-12)) - gathered_log_p)
+    ).sum(dim=-1) * (kl_temperature**2)  # [B-1]
+    return (per_pos_kl * pos_w.to(device=logits_2d.device, dtype=torch.float32)).sum()
+
+
 def train_dflash2_distill(
     dataset_dir: Path,
     output_checkpoint_dir: Path,
@@ -2323,24 +2718,30 @@ def train_dflash2_distill(
     teacher_revision: str | None = None,
     base_draft_repo: str | None = None,
     base_draft_revision: str | None = None,
-    lora_rank: int = 32,
-    lora_alpha: float = 64.0,
-    lora_dropout: float = 0.0,
+    lora_rank: int = 16,
+    lora_alpha: float = 32.0,
+    lora_dropout: float = 0.05,
     lora_targets: Sequence[str] = DEFAULT_LORA_TARGET_SUFFIXES,
-    epochs: int = 4,
+    epochs: int = 3,
     batch_size: int = 4,
     grad_accum: int = 4,
-    learning_rate: float = 2e-4,
-    weight_decay: float = 0.01,
+    learning_rate: float = 6e-5,
+    weight_decay: float = 0.05,
+    kl_weight: float = 0.85,
+    kl_temperature: float = 1.0,
     pos_decay: float = 0.85,
     selector_loss_weight: float = 0.25,
-    window_stride: int = 8,
-    max_windows_per_sample: int = 24,
+    window_stride: int = 3,
+    max_windows_per_sample: int = 64,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Train DFlash2 via LoRA (``--init-from-draft``) or full params (``--from-scratch``)."""
     if bool(init_from_draft) == bool(from_scratch):
         raise DistillError("specify exactly one of `init_from_draft` or `from_scratch=True`")
+    if not (0.0 <= kl_weight <= 1.0):
+        raise DistillError(f"`kl_weight` must be in [0, 1], got {kl_weight}")
+    if kl_temperature <= 0.0:
+        raise DistillError(f"`kl_temperature` must be > 0, got {kl_temperature}")
     if init_from_draft is not None:
         validate_source_license(init_from_draft, draft_license, role="base draft")
 
@@ -2425,11 +2826,9 @@ def train_dflash2_distill(
     embed_weight = target_io["embed_tokens.weight"].to(device=device, dtype=io_dtype)
     lm_head_weight = target_io["lm_head.weight"].to(device=device, dtype=io_dtype)
 
-    # Build train/val split (deterministic 90/10 split per sample so val measures generalization).
+    # Stratified per-domain train/val split so both describer_json and h3_expand are evaluated.
     samples = list(manifest["samples"])
-    val_count = max(1, len(samples) // 10) if len(samples) >= 4 else 0
-    train_samples = samples[:-val_count] if val_count else samples
-    val_samples = samples[-val_count:] if val_count else samples[:1]
+    train_samples, val_samples = stratified_train_val_split(samples)
 
     pos_w = torch.tensor(
         position_loss_weights(cfg.block_size - 1, pos_decay),
@@ -2437,9 +2836,15 @@ def train_dflash2_distill(
         dtype=torch.float32,
     )
     max_ctx = cfg.context_rows or 2047
+    ce_weight = 1.0 - kl_weight
 
     def _compute_window_loss(
-        seq_ids: Any, taps: Any, anchor_c: int
+        seq_ids: Any,
+        taps: Any,
+        anchor_c: int,
+        *,
+        teacher_top_ids: Any = None,
+        teacher_top_logits: Any = None,
     ) -> tuple[Any, dict[str, float]]:
         ctx_start = max(0, anchor_c - max_ctx)
         ctx_taps = taps[ctx_start:anchor_c].unsqueeze(0).to(device=device, dtype=io_dtype)
@@ -2469,7 +2874,29 @@ def train_dflash2_distill(
         per_pos_ce = F.cross_entropy(logits.squeeze(0), targets, reduction="none")  # [B-1]
         ce_loss = (per_pos_ce * pos_w).sum()
 
-        total_loss = ce_loss
+        kl_loss_val = 0.0
+        if (
+            teacher_top_ids is not None
+            and teacher_top_logits is not None
+            and kl_weight > 0.0
+        ):
+            # Draft row j predicts seq_ids[c + 1 + j], which corresponds to teacher prefill
+            # logit index c + j (slice [c : c + B - 1]).
+            t_ids_win = teacher_top_ids[anchor_c : anchor_c + cfg.block_size - 1]
+            t_logits_win = teacher_top_logits[anchor_c : anchor_c + cfg.block_size - 1]
+            kl_loss = compute_soft_kl_loss(
+                logits,
+                t_ids_win,
+                t_logits_win,
+                pos_w,
+                kl_temperature=kl_temperature,
+            )
+            distill_loss = kl_weight * kl_loss + ce_weight * ce_loss
+            kl_loss_val = float(kl_loss.detach().item())
+        else:
+            distill_loss = ce_loss
+
+        total_loss = distill_loss
         sel_loss_val = 0.0
         if selector_loss_weight > 0.0:
             k_cand = min(cfg.selector_top_k, logits.shape[-1])
@@ -2493,7 +2920,7 @@ def train_dflash2_distill(
                 )  # [1, B-1, K]
             sel_per_pos = F.cross_entropy(sel_scores.squeeze(0), gold_idx, reduction="none")
             sel_loss = (sel_per_pos * pos_w).sum()
-            total_loss = ce_loss + selector_loss_weight * sel_loss
+            total_loss = distill_loss + selector_loss_weight * sel_loss
             sel_loss_val = float(sel_loss.detach().item())
 
         # Greedy prefix acceptance length estimate (matches target tokens contiguously from pos 0).
@@ -2506,21 +2933,42 @@ def train_dflash2_distill(
             else:
                 break
         return total_loss, {
+            "distill_loss": float(distill_loss.detach().item()),
+            "kl_loss": kl_loss_val,
             "ce_loss": float(ce_loss.detach().item()),
             "selector_loss": sel_loss_val,
             "pos0_acc": float(matches[0]) if matches else 0.0,
             "accepted_prefix": float(accepted_prefix),
         }
 
+    metric_keys = (
+        "distill_loss",
+        "kl_loss",
+        "ce_loss",
+        "selector_loss",
+        "pos0_acc",
+        "accepted_prefix",
+    )
+
     @torch.no_grad()
-    def _evaluate(sample_records: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+    def _evaluate_with_domains(
+        sample_records: Sequence[Mapping[str, Any]],
+    ) -> tuple[dict[str, float], dict[str, dict[str, float]]]:
         model.eval()
-        totals = {"ce_loss": 0.0, "selector_loss": 0.0, "pos0_acc": 0.0, "accepted_prefix": 0.0}
+        totals = {k: 0.0 for k in metric_keys}
         count = 0
+        dom_totals: dict[str, dict[str, float]] = {}
+        dom_counts: dict[str, int] = {}
         for rec in sample_records:
+            dom = str(rec.get("domain") or "default")
+            if dom not in dom_totals:
+                dom_totals[dom] = {k: 0.0 for k in metric_keys}
+                dom_counts[dom] = 0
             blob = load_file(str(dataset_dir / rec["file"]))
             seq_ids = blob["input_ids"]
             taps = blob["taps"]
+            t_top_ids = blob.get("teacher_top_ids")
+            t_top_logits = blob.get("teacher_top_logits")
             anchors = _sample_block_windows(
                 rec["prompt_len"],
                 rec["seq_len"],
@@ -2529,23 +2977,57 @@ def train_dflash2_distill(
                 max_windows_per_sample=max_windows_per_sample,
             )
             for c in anchors:
-                _, m = _compute_window_loss(seq_ids, taps, c)
-                for k in totals:
+                _, m = _compute_window_loss(
+                    seq_ids,
+                    taps,
+                    c,
+                    teacher_top_ids=t_top_ids,
+                    teacher_top_logits=t_top_logits,
+                )
+                for k in metric_keys:
                     totals[k] += m[k]
+                    dom_totals[dom][k] += m[k]
                 count += 1
-        if count == 0:
-            return totals
-        return {k: v / count for k, v in totals.items()}
+                dom_counts[dom] += 1
+        combined = {k: (v / count if count else 0.0) for k, v in totals.items()}
+        per_domain = {
+            dom: {k: (v / dom_counts[dom] if dom_counts[dom] else 0.0) for k, v in d_tot.items()}
+            for dom, d_tot in dom_totals.items()
+        }
+        return combined, per_domain
 
-    baseline_val = _evaluate(val_samples)
-    print(f"[train] baseline validation metrics: {json.dumps(baseline_val)}", flush=True)
+    def _snapshot_trainable() -> dict[str, Any]:
+        return {
+            name: param.detach().to(device="cpu").clone()
+            for name, param in model.named_parameters()
+            if param.requires_grad
+        }
+
+    def _restore_trainable(snapshot: Mapping[str, Any]) -> None:
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if name in snapshot:
+                    param.copy_(snapshot[name].to(device=param.device, dtype=param.dtype))
+
+    baseline_val, baseline_per_domain_val = _evaluate_with_domains(val_samples)
+    print(
+        f"[train] baseline validation metrics: {json.dumps(baseline_val)} "
+        f"per_domain={json.dumps(baseline_per_domain_val)}",
+        flush=True,
+    )
+
+    # Snapshot epoch-0 trainable parameters before training so we always export best-val weights.
+    best_epoch = 0
+    best_val = dict(baseline_val)
+    best_per_domain_val = {dom: dict(vals) for dom, vals in baseline_per_domain_val.items()}
+    best_state = _snapshot_trainable()
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     trainable_dtypes = sorted({str(p.dtype).replace("torch.", "") for p in trainable})
     trainable_params = sum(p.numel() for p in trainable)
     optimizer = torch.optim.AdamW(trainable, lr=learning_rate, weight_decay=weight_decay)
 
-    # Pre-index training windows so cosine LR schedule knows exact step count.
+    # Pre-index training windows so warmup + cosine LR schedule knows exact optimizer step count.
     all_windows: list[tuple[dict[str, Any], int]] = []
     for rec in train_samples:
         anchors = _sample_block_windows(
@@ -2560,10 +3042,14 @@ def train_dflash2_distill(
     if not all_windows:
         raise DistillError("no valid training windows found in extracted dataset")
 
-    steps_per_epoch = max(1, math.ceil(len(all_windows) / max(1, batch_size * grad_accum)))
+    accum_denom = max(1, batch_size * grad_accum)
+    steps_per_epoch = max(1, math.ceil(len(all_windows) / accum_denom))
     total_steps = max(1, epochs * steps_per_epoch)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=total_steps, eta_min=learning_rate * 0.1
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lr_lambda=lambda step: warmup_cosine_lr_multiplier(
+            step, total_steps, warmup_fraction=0.1, min_lr_ratio=0.1
+        ),
     )
 
     history: list[dict[str, Any]] = []
@@ -2574,7 +3060,6 @@ def train_dflash2_distill(
         epoch_loss = 0.0
         epoch_windows = 0
         micro_accum = 0
-        accum_denom = max(1, batch_size * grad_accum)
 
         # Group by sample so we read each safetensors file once per epoch.
         sample_order = list(train_samples)
@@ -2584,6 +3069,8 @@ def train_dflash2_distill(
             blob = load_file(str(dataset_dir / rec["file"]))
             seq_ids = blob["input_ids"]
             taps = blob["taps"]
+            t_top_ids = blob.get("teacher_top_ids")
+            t_top_logits = blob.get("teacher_top_logits")
             anchors = _sample_block_windows(
                 rec["prompt_len"],
                 rec["seq_len"],
@@ -2592,7 +3079,13 @@ def train_dflash2_distill(
                 max_windows_per_sample=max_windows_per_sample,
             )
             for c in anchors:
-                loss, _ = _compute_window_loss(seq_ids, taps, c)
+                loss, _ = _compute_window_loss(
+                    seq_ids,
+                    taps,
+                    c,
+                    teacher_top_ids=t_top_ids,
+                    teacher_top_logits=t_top_logits,
+                )
                 (loss / accum_denom).backward()
                 epoch_loss += float(loss.detach().item())
                 epoch_windows += 1
@@ -2610,15 +3103,30 @@ def train_dflash2_distill(
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
 
-        val_metrics = _evaluate(val_samples)
+        val_metrics, val_per_domain = _evaluate_with_domains(val_samples)
+        improved = is_better_val_metrics(val_metrics, best_val)
+        if improved:
+            best_epoch = epoch
+            best_val = dict(val_metrics)
+            best_per_domain_val = {dom: dict(vals) for dom, vals in val_per_domain.items()}
+            best_state = _snapshot_trainable()
         ep_record = {
             "epoch": epoch,
             "train_loss": epoch_loss / max(1, epoch_windows),
             "val": val_metrics,
+            "per_domain_val": val_per_domain,
+            "is_best": improved,
             "elapsed_s": round(time.monotonic() - t_start, 2),
         }
         history.append(ep_record)
         print(f"[train] epoch {epoch}/{epochs}: {json.dumps(ep_record)}", flush=True)
+
+    # Restore best-val trainable parameters before merging LoRA & exporting.
+    _restore_trainable(best_state)
+    print(
+        f"[train] restored best-val weights from epoch {best_epoch}: {json.dumps(best_val)}",
+        flush=True,
+    )
 
     merged_layers = 0
     if mode_name == "lora":
@@ -2633,17 +3141,29 @@ def train_dflash2_distill(
         "base_draft_revision": resolved_base_draft_revision,
         "lora_rank": lora_rank if mode_name == "lora" else None,
         "lora_alpha": lora_alpha if mode_name == "lora" else None,
+        "lora_dropout": lora_dropout if mode_name == "lora" else None,
         "lora_modules_wrapped": len(lora_modules),
         "lora_modules_merged": merged_layers,
         "trainable_parameters": trainable_params,
         "trainable_dtypes": trainable_dtypes,
         "autocast_bf16": use_cuda_bf16_autocast,
         "epochs": epochs,
+        "learning_rate": learning_rate,
+        "weight_decay": weight_decay,
+        "kl_weight": kl_weight,
+        "ce_weight": ce_weight,
+        "kl_temperature": kl_temperature,
         "pos_decay": pos_decay,
         "selector_loss_weight": selector_loss_weight,
+        "window_stride": window_stride,
+        "max_windows_per_sample": max_windows_per_sample,
         "train_samples": len(train_samples),
         "val_samples": len(val_samples),
+        "best_epoch": best_epoch,
         "baseline_val": baseline_val,
+        "baseline_per_domain_val": baseline_per_domain_val,
+        "best_val": best_val,
+        "per_domain_val": best_per_domain_val,
         "final_val": history[-1]["val"] if history else baseline_val,
         "history": history,
     }
@@ -2997,21 +3517,34 @@ def plan_workflow_request(
     max_prompts = _parse_bounded_int(
         req,
         "max_prompts_per_domain",
-        48,
+        64,
         min_value=1,
-        max_value=len(DESCRIBER_TRAINING_SCENES),
+        max_value=min(len(DESCRIBER_TRAINING_SCENES), len(H3_EXPAND_TRAINING_IDEAS)),
     )
     max_new_tokens_extract = _parse_bounded_int(req, "max_new_tokens_extract", 320, min_value=1)
-    lora_rank = _parse_bounded_int(req, "lora_rank", 32, min_value=1)
-    lora_alpha = _parse_bounded_float(req, "lora_alpha", 64.0, min_value=0.0, min_inclusive=False)
+    extract_batch_size = _parse_bounded_int(req, "extract_batch_size", 8, min_value=1)
+    teacher_top_k = _parse_bounded_int(req, "teacher_top_k", 64, min_value=0)
+    window_stride = _parse_bounded_int(req, "window_stride", 3, min_value=1)
+    max_windows_per_sample = _parse_bounded_int(req, "max_windows_per_sample", 64, min_value=1)
+    lora_rank = _parse_bounded_int(req, "lora_rank", 16, min_value=1)
+    lora_alpha = _parse_bounded_float(req, "lora_alpha", 32.0, min_value=0.0, min_inclusive=False)
     lora_dropout = _parse_bounded_float(
-        req, "lora_dropout", 0.0, min_value=0.0, min_inclusive=True, max_value=1.0, max_inclusive=False
+        req, "lora_dropout", 0.05, min_value=0.0, min_inclusive=True, max_value=1.0, max_inclusive=False
     )
-    epochs = _parse_bounded_int(req, "epochs", 4, min_value=1)
+    epochs = _parse_bounded_int(req, "epochs", 3, min_value=1)
     batch_size = _parse_bounded_int(req, "batch_size", 4, min_value=1)
     grad_accum = _parse_bounded_int(req, "grad_accum", 4, min_value=1)
     learning_rate = _parse_bounded_float(
-        req, "learning_rate", 2e-4, min_value=0.0, min_inclusive=False
+        req, "learning_rate", 6e-5, min_value=0.0, min_inclusive=False
+    )
+    weight_decay = _parse_bounded_float(
+        req, "weight_decay", 0.05, min_value=0.0, min_inclusive=True
+    )
+    kl_weight = _parse_bounded_float(
+        req, "kl_weight", 0.85, min_value=0.0, min_inclusive=True, max_value=1.0, max_inclusive=True
+    )
+    kl_temperature = _parse_bounded_float(
+        req, "kl_temperature", 1.0, min_value=0.0, min_inclusive=False
     )
     pos_decay = _parse_bounded_float(
         req, "pos_decay", 0.85, min_value=0.0, min_inclusive=False, max_value=1.0, max_inclusive=True
@@ -3020,6 +3553,12 @@ def plan_workflow_request(
         req, "selector_loss_weight", 0.25, min_value=0.0, min_inclusive=True
     )
     seed = _parse_bounded_int(req, "seed", 42)
+    if "min_publish_acc_delta" in req and req["min_publish_acc_delta"] is None:
+        min_publish_acc_delta: float | None = None
+    else:
+        min_publish_acc_delta = _parse_bounded_float(
+            req, "min_publish_acc_delta", 0.25, min_value=0.0, min_inclusive=True
+        )
     bench_max_new_tokens = _parse_bounded_int(req, "bench_max_new_tokens", 256, min_value=1)
     bench_repeats = _parse_bounded_int(req, "bench_repeats", 3, min_value=1)
     wait_minutes = _parse_bounded_float(req, "wait_minutes", 60.0, min_value=0.0, min_inclusive=True)
@@ -3075,6 +3614,10 @@ def plan_workflow_request(
         "domains": domains,
         "max_prompts_per_domain": max_prompts,
         "max_new_tokens_extract": max_new_tokens_extract,
+        "extract_batch_size": extract_batch_size,
+        "teacher_top_k": teacher_top_k,
+        "window_stride": window_stride,
+        "max_windows_per_sample": max_windows_per_sample,
         "lora_rank": lora_rank,
         "lora_alpha": lora_alpha,
         "lora_dropout": lora_dropout,
@@ -3082,11 +3625,15 @@ def plan_workflow_request(
         "batch_size": batch_size,
         "grad_accum": grad_accum,
         "learning_rate": learning_rate,
+        "weight_decay": weight_decay,
+        "kl_weight": kl_weight,
+        "kl_temperature": kl_temperature,
         "pos_decay": pos_decay,
         "selector_loss_weight": selector_loss_weight,
         "seed": seed,
         "publish": publish,
         "publish_repo": publish_repo,
+        "min_publish_acc_delta": min_publish_acc_delta,
         "run_bench": bool(req.get("run_bench", mode != "preflight")),
         "bench_precisions": bench_precisions,
         "bench_prompt_sets": bench_prompt_sets,
@@ -3182,8 +3729,91 @@ def _build_speculative_bench_env(
     return bench_env
 
 
+def _query_card_free_vram_mib(device_uuid: str) -> int:
+    """Query free GPU VRAM (MiB) on the claimed physical card via ``nvidia-smi``."""
+    out = subprocess.check_output(
+        [
+            "nvidia-smi",
+            "--query-gpu=memory.free",
+            "--format=csv,noheader,nounits",
+            f"--id={device_uuid}",
+        ],
+        text=True,
+        timeout=30,
+    ).strip()
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise DistillError(f"unexpected nvidia-smi memory.free output for {device_uuid}: {out!r}")
+    return int(lines[0])
+
+
+def _wait_for_card_free_vram(
+    device_uuid: str,
+    required_free_mib: int = BENCH_MIN_FREE_VRAM_MIB,
+    wait_minutes: float = 60.0,
+    *,
+    poll_interval_s: float = 10.0,
+) -> int:
+    """Wait until the claimed GPU has at least ``required_free_mib`` free VRAM (prevents WDDM paging)."""
+    deadline = time.monotonic() + max(0.0, float(wait_minutes)) * 60.0
+    last_free_mib = 0
+    while True:
+        last_free_mib = _query_card_free_vram_mib(device_uuid)
+        if last_free_mib >= required_free_mib:
+            return last_free_mib
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise DistillError(
+                f"card {device_uuid} free VRAM remained at {last_free_mib} MiB "
+                f"(< {required_free_mib} MiB required) after waiting {wait_minutes} min"
+            )
+        print(
+            f"[bench] card {device_uuid} free VRAM is {last_free_mib} MiB "
+            f"(< {required_free_mib} MiB required); waiting for transient GPU process to clear...",
+            flush=True,
+        )
+        time.sleep(min(poll_interval_s, remaining))
+
+
+def evaluate_publish_gate(
+    comparisons: Sequence[Mapping[str, Any]],
+    *,
+    min_publish_acc_delta: float | None,
+) -> tuple[bool, str | None]:
+    """Verify paired benchmark acceptance deltas and greedy parity before Hub publication."""
+    if min_publish_acc_delta is None:
+        return (
+            False,
+            "min_publish_acc_delta is None; refusing unchecked publication without an explicit threshold",
+        )
+    if not comparisons:
+        return (
+            False,
+            "no paired speculative_bench comparisons were collected to verify min_publish_acc_delta",
+        )
+    failures: list[str] = []
+    threshold = float(min_publish_acc_delta)
+    for comp in comparisons:
+        label = f"{comp.get('prompt_set', '?')}:{comp.get('precision', '?')}"
+        agg = comp.get("aggregate") or {}
+        if agg.get("all_greedy_identical") is False:
+            failures.append(f"{label} failed greedy token parity (all_greedy_identical=False)")
+            continue
+        delta = agg.get("mean_accepted_delta")
+        if delta is None or isinstance(delta, bool) or not isinstance(delta, (int, float)) or not math.isfinite(float(delta)):
+            failures.append(f"{label} missing finite mean_accepted_delta")
+            continue
+        if float(delta) < threshold:
+            failures.append(
+                f"{label} mean_accepted_delta={float(delta):+.3f} < required {threshold:+.3f}"
+            )
+    if failures:
+        return False, "; ".join(failures)
+    return True, None
+
+
 def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
-    """Orchestrate preflight / distill / verify / publish / paired-bench on the CUDA runner."""
+    """Orchestrate preflight / distill / verify / paired-bench / gated-publish on the CUDA runner."""
     from scripts.release import speculative_bench_campaign
 
     output_dir = Path(output_dir)
@@ -3223,6 +3853,7 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
     device, lock, baseline = speculative_bench_campaign.claim_card(
         output_dir, required_vram, float(plan["wait_minutes"])
     )
+    exit_code = 0
     try:
         card_env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(device["uuid"])}
         summary["card"] = {
@@ -3231,6 +3862,7 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
             "required_bytes": required_vram,
         }
 
+        exported_dir: Path | None = None
         if mode == "distill":
             dataset_dir = scratch_dir / "dataset"
             exported_dir = scratch_dir / "exported-dflash2"
@@ -3252,6 +3884,10 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
                 str(plan["max_prompts_per_domain"]),
                 "--max-new-tokens",
                 str(plan["max_new_tokens_extract"]),
+                "--extract-batch-size",
+                str(plan.get("extract_batch_size", 8)),
+                "--teacher-top-k",
+                str(plan.get("teacher_top_k", 64)),
                 "--seed",
                 str(plan["seed"]),
             ]
@@ -3285,6 +3921,16 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
                 str(plan["grad_accum"]),
                 "--learning-rate",
                 str(plan["learning_rate"]),
+                "--weight-decay",
+                str(plan.get("weight_decay", 0.05)),
+                "--kl-weight",
+                str(plan.get("kl_weight", 0.85)),
+                "--kl-temperature",
+                str(plan.get("kl_temperature", 1.0)),
+                "--window-stride",
+                str(plan.get("window_stride", 3)),
+                "--max-windows-per-sample",
+                str(plan.get("max_windows_per_sample", 64)),
                 "--pos-decay",
                 str(plan["pos_decay"]),
                 "--selector-loss-weight",
@@ -3314,28 +3960,7 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
             )
             distilled_path = exported_dir
 
-            if plan["publish"]:
-                commit_sha = os.environ.get("GITHUB_SHA", "local")[:12]
-                pub_cmd = [
-                    cuda_python,
-                    str(Path(__file__).resolve()),
-                    "publish",
-                    "--checkpoint",
-                    str(exported_dir),
-                    "--repo",
-                    plan["publish_repo"],
-                    "--target-family",
-                    plan["target_family"],
-                    "--message",
-                    f"SW-7361: publish domain-adapted DFlash2 draft ({commit_sha})",
-                    "--report",
-                    str(output_dir / "publish-report.json"),
-                ]
-                subprocess.run(pub_cmd, check=True, env=card_env)
-                summary["publish_report"] = json.loads(
-                    (output_dir / "publish-report.json").read_text(encoding="utf-8")
-                )
-
+        # Run paired speculative_bench BEFORE publishing so regressing checkpoints are never published.
         if plan["run_bench"] and distilled_path is not None and base_draft_path is not None:
             bench_dir = output_dir / "bench"
             bench_dir.mkdir(parents=True, exist_ok=True)
@@ -3364,6 +3989,11 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
                 for prompt_set in plan["bench_prompt_sets"]:
                     docs: dict[str, Path] = {}
                     for arm, draft_dir in (("base", base_draft_path), ("distilled", distilled_path)):
+                        _wait_for_card_free_vram(
+                            str(device["uuid"]),
+                            BENCH_MIN_FREE_VRAM_MIB,
+                            float(plan["wait_minutes"]),
+                        )
                         doc_path = bench_dir / f"{arm}-{prompt_set}-{prec}.json"
                         bench_env = _build_speculative_bench_env(
                             base_env=card_env,
@@ -3421,11 +4051,45 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
                         }
                     )
             summary["paired_comparisons"] = comparisons
+
+        if mode == "distill" and plan["publish"] and exported_dir is not None:
+            gate_ok, skip_reason = evaluate_publish_gate(
+                summary.get("paired_comparisons", []),
+                min_publish_acc_delta=plan.get("min_publish_acc_delta"),
+            )
+            if gate_ok:
+                commit_sha = os.environ.get("GITHUB_SHA", "local")[:12]
+                pub_cmd = [
+                    cuda_python,
+                    str(Path(__file__).resolve()),
+                    "publish",
+                    "--checkpoint",
+                    str(exported_dir),
+                    "--repo",
+                    plan["publish_repo"],
+                    "--target-family",
+                    plan["target_family"],
+                    "--message",
+                    f"SW-7361: publish domain-adapted DFlash2 draft ({commit_sha})",
+                    "--report",
+                    str(output_dir / "publish-report.json"),
+                ]
+                subprocess.run(pub_cmd, check=True, env=card_env)
+                summary["publish_report"] = json.loads(
+                    (output_dir / "publish-report.json").read_text(encoding="utf-8")
+                )
+            else:
+                summary["publish_skipped_reason"] = skip_reason
+                print(
+                    f"[publish] SKIPPED publication to {plan['publish_repo']}: {skip_reason}",
+                    flush=True,
+                )
+                exit_code = 1
     finally:
         lock.close()
 
     (output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    return 0
+    return exit_code
 
 
 # ---------------------------------------------------------------------------
@@ -3456,8 +4120,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ext.add_argument("--output", type=Path, required=True)
     p_ext.add_argument("--target-family", default="qwen35", choices=sorted(TARGET_SPECS))
     p_ext.add_argument("--domains", default="describer_json,h3_expand")
-    p_ext.add_argument("--max-prompts-per-domain", type=int, default=48)
+    p_ext.add_argument("--max-prompts-per-domain", type=int, default=64)
     p_ext.add_argument("--max-new-tokens", type=int, default=320)
+    p_ext.add_argument("--extract-batch-size", type=int, default=8)
+    p_ext.add_argument("--teacher-top-k", type=int, default=64)
     p_ext.add_argument("--seed", type=int, default=42)
     p_ext.add_argument("--teacher-license", default="Apache-2.0")
     p_ext.add_argument("--teacher-repo", default=None)
@@ -3474,13 +4140,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--teacher-revision", default=None)
     p_tr.add_argument("--base-draft-repo", default=None)
     p_tr.add_argument("--base-draft-revision", default=None)
-    p_tr.add_argument("--lora-rank", type=int, default=32)
-    p_tr.add_argument("--lora-alpha", type=float, default=64.0)
-    p_tr.add_argument("--lora-dropout", type=float, default=0.0)
-    p_tr.add_argument("--epochs", type=int, default=4)
+    p_tr.add_argument("--lora-rank", type=int, default=16)
+    p_tr.add_argument("--lora-alpha", type=float, default=32.0)
+    p_tr.add_argument("--lora-dropout", type=float, default=0.05)
+    p_tr.add_argument("--epochs", type=int, default=3)
     p_tr.add_argument("--batch-size", type=int, default=4)
     p_tr.add_argument("--grad-accum", type=int, default=4)
-    p_tr.add_argument("--learning-rate", type=float, default=2e-4)
+    p_tr.add_argument("--learning-rate", type=float, default=6e-5)
+    p_tr.add_argument("--weight-decay", type=float, default=0.05)
+    p_tr.add_argument("--kl-weight", type=float, default=0.85)
+    p_tr.add_argument("--kl-temperature", type=float, default=1.0)
+    p_tr.add_argument("--window-stride", type=int, default=3)
+    p_tr.add_argument("--max-windows-per-sample", type=int, default=64)
     p_tr.add_argument("--pos-decay", type=float, default=0.85)
     p_tr.add_argument("--selector-loss-weight", type=float, default=0.25)
     p_tr.add_argument("--seed", type=int, default=42)
@@ -3530,6 +4201,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             domains=domains,
             max_prompts_per_domain=args.max_prompts_per_domain,
             max_new_tokens=args.max_new_tokens,
+            extract_batch_size=args.extract_batch_size,
+            teacher_top_k=args.teacher_top_k,
             seed=args.seed,
             teacher_license=args.teacher_license,
             teacher_repo=args.teacher_repo,
@@ -3556,6 +4229,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             batch_size=args.batch_size,
             grad_accum=args.grad_accum,
             learning_rate=args.learning_rate,
+            weight_decay=args.weight_decay,
+            kl_weight=args.kl_weight,
+            kl_temperature=args.kl_temperature,
+            window_stride=args.window_stride,
+            max_windows_per_sample=args.max_windows_per_sample,
             pos_decay=args.pos_decay,
             selector_loss_weight=args.selector_loss_weight,
             seed=args.seed,
