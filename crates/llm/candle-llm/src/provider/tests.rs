@@ -5927,7 +5927,7 @@ fn prism_provider(head: Option<&std::path::Path>) -> (tempfile::TempDir, super::
     .unwrap();
     let mut provider = super::LlamaProvider::load_dir(
         target.path(),
-        &candle_core::Device::Cpu,
+        &[candle_core::Device::Cpu],
         None,
         true,
         core_llm::OffloadPolicy::Resident,
@@ -9718,4 +9718,217 @@ fn qwen35_continuous_batch_speculative_matches_single_greedy_and_reports_stats()
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen35_continuous_batch_speculative_matches_single_greedy_and_reports_stats");
+}
+
+#[test]
+fn tp2_load_validation_refuses_unsupported_combinations_and_accepts_qwen35_and_qwen4() {
+    use super::validate_tensor_parallel_load;
+    let qwen35_27b = serde_json::json!({
+        "model_type": "qwen3_5",
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "hidden_size": 5120,
+            "intermediate_size": 17408,
+            "num_hidden_layers": 64,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "vocab_size": 248320,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 48,
+            "linear_conv_kernel_dim": 4
+        }
+    });
+    let qwen4_35b_moe = serde_json::json!({
+        "model_type": "qwen3_5_moe",
+        "text_config": {
+            "model_type": "qwen3_5_moe_text",
+            "hidden_size": 2048,
+            "intermediate_size": 512,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "num_hidden_layers": 40,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "vocab_size": 248320,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_conv_kernel_dim": 4
+        }
+    });
+
+    // Valid Qwen3.8-27B BF16 and Qwen4/Qwen3.5 MoE BF16 configs pass validation.
+    let spec_ok = LoadSpec::dense("model_dir").with_tensor_parallel(2);
+    assert_eq!(
+        validate_tensor_parallel_load(&spec_ok, Some(&qwen35_27b)).unwrap(),
+        2
+    );
+    assert_eq!(
+        validate_tensor_parallel_load(&spec_ok, Some(&qwen4_35b_moe)).unwrap(),
+        2
+    );
+
+    // Invalid world sizes fail closed.
+    let err0 = validate_tensor_parallel_load(
+        &LoadSpec::dense("model_dir").with_tensor_parallel(0),
+        Some(&qwen35_27b),
+    )
+    .unwrap_err();
+    assert!(matches!(err0, CoreError::Unsupported(_)));
+    let err4 = validate_tensor_parallel_load(
+        &LoadSpec::dense("model_dir").with_tensor_parallel(4),
+        Some(&qwen35_27b),
+    )
+    .unwrap_err();
+    assert!(matches!(err4, CoreError::Unsupported(_)));
+
+    // Sequential layer residency refused under TP=2.
+    let spec_seq = LoadSpec::dense("model_dir")
+        .with_tensor_parallel(2)
+        .with_layer_residency(core_llm::LayerResidency::Sequential);
+    assert!(matches!(
+        validate_tensor_parallel_load(&spec_seq, Some(&qwen35_27b)),
+        Err(CoreError::Unsupported(_))
+    ));
+
+    // LoRA adapter refused under TP=2.
+    let spec_lora = LoadSpec::dense("model_dir")
+        .with_tensor_parallel(2)
+        .with_adapter("adapter_dir");
+    assert!(matches!(
+        validate_tensor_parallel_load(&spec_lora, Some(&qwen35_27b)),
+        Err(CoreError::Unsupported(_))
+    ));
+
+    // Quantized TP=2 refused cleanly.
+    let mut spec_q4 = LoadSpec::dense("model_dir").with_tensor_parallel(2);
+    spec_q4.quantize = Some(core_llm::Quantize::Q4);
+    assert!(matches!(
+        validate_tensor_parallel_load(&spec_q4, Some(&qwen35_27b)),
+        Err(CoreError::Unsupported(_))
+    ));
+
+    // GGUF refused under TP=2.
+    let spec_gguf = LoadSpec::dense("model.gguf").with_tensor_parallel(2);
+    assert!(matches!(
+        validate_tensor_parallel_load(&spec_gguf, Some(&qwen35_27b)),
+        Err(CoreError::Unsupported(_))
+    ));
+
+    // Non-Qwen35 family refused under TP=2.
+    let llama_cfg = serde_json::json!({
+        "model_type": "llama",
+        "hidden_size": 4096,
+        "intermediate_size": 14336,
+        "num_hidden_layers": 32,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "vocab_size": 32000
+    });
+    assert!(matches!(
+        validate_tensor_parallel_load(&spec_ok, Some(&llama_cfg)),
+        Err(CoreError::Unsupported(_))
+    ));
+
+    // Odd KV heads refused under TP=2.
+    let mut odd_kv = qwen35_27b.clone();
+    odd_kv["text_config"]["num_key_value_heads"] = serde_json::json!(3);
+    assert!(matches!(
+        validate_tensor_parallel_load(&spec_ok, Some(&odd_kv)),
+        Err(CoreError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn tp2_per_rank_memory_pricing_splits_layers_and_fits_27b_on_dual_32gb_gpus() {
+    use super::{tp2_per_rank_load_bytes, SnapshotTensors, TensorHeader};
+    let mut tensors = SnapshotTensors::new();
+    let header = |dtype: &str, shape: Vec<usize>| TensorHeader {
+        dtype: dtype.to_string(),
+        shape,
+    };
+    // Trunk (rank 0 only): embed_tokens (248320 x 5120 BF16 = ~2.54 GB) + lm_head (~2.54 GB) + norm
+    tensors.insert(
+        "model.language_model.embed_tokens.weight".into(),
+        header("BF16", vec![248_320, 5120]),
+    );
+    tensors.insert("lm_head.weight".into(), header("BF16", vec![248_320, 5120]));
+    tensors.insert(
+        "model.language_model.norm.weight".into(),
+        header("BF16", vec![5120]),
+    );
+    // 64 dense Qwen3.8-27B layers (~50 GB total -> ~25 GB/GPU sharded).
+    for i in 0..64 {
+        let p = format!("model.language_model.layers.{i}");
+        tensors.insert(format!("{p}.input_layernorm.weight"), header("BF16", vec![5120]));
+        tensors.insert(
+            format!("{p}.post_attention_layernorm.weight"),
+            header("BF16", vec![5120]),
+        );
+        tensors.insert(format!("{p}.mlp.gate_proj.weight"), header("BF16", vec![17_408, 5120]));
+        tensors.insert(format!("{p}.mlp.up_proj.weight"), header("BF16", vec![17_408, 5120]));
+        tensors.insert(format!("{p}.mlp.down_proj.weight"), header("BF16", vec![5120, 17_408]));
+        if i % 4 == 3 {
+            tensors.insert(
+                format!("{p}.self_attn.q_proj.weight"),
+                header("BF16", vec![24 * 256 * 2, 5120]),
+            );
+            tensors.insert(
+                format!("{p}.self_attn.k_proj.weight"),
+                header("BF16", vec![4 * 256, 5120]),
+            );
+            tensors.insert(
+                format!("{p}.self_attn.v_proj.weight"),
+                header("BF16", vec![4 * 256, 5120]),
+            );
+            tensors.insert(
+                format!("{p}.self_attn.o_proj.weight"),
+                header("BF16", vec![5120, 24 * 256]),
+            );
+        } else {
+            tensors.insert(
+                format!("{p}.linear_attn.in_proj_qkv.weight"),
+                header("BF16", vec![10_240, 5120]),
+            );
+            tensors.insert(
+                format!("{p}.linear_attn.in_proj_z.weight"),
+                header("BF16", vec![6144, 5120]),
+            );
+            tensors.insert(
+                format!("{p}.linear_attn.out_proj.weight"),
+                header("BF16", vec![5120, 6144]),
+            );
+        }
+    }
+
+    let host_embedding = 248_320u64 * 5120 * 2; // embed_tokens kept on host
+    let (host_req, rank0_req, rank1_req) =
+        tp2_per_rank_load_bytes(&tensors, host_embedding, 5120).unwrap();
+    // Rank 0 holds ~25 GB sharded layers + ~2.54 GB lm_head + ~1.2 GB headroom (~28.8 GB < 32 GiB).
+    // Rank 1 holds ~25 GB sharded layers + ~1.2 GB headroom (~26.2 GB < rank0).
+    let gib = 1024u64 * 1024 * 1024;
+    assert!(rank0_req > rank1_req, "rank0 holds trunk lm_head so rank0 > rank1");
+    assert!(
+        rank0_req < 32 * gib,
+        "27B BF16 TP=2 rank0 admission ({:.2} GiB) must fit on a 32 GiB GPU",
+        rank0_req as f64 / gib as f64
+    );
+    assert!(
+        rank1_req < 30 * gib,
+        "27B BF16 TP=2 rank1 admission ({:.2} GiB) must fit on a 32 GiB GPU",
+        rank1_req as f64 / gib as f64
+    );
+    // Streaming host working set stays bounded (<< full 55 GB checkpoint).
+    assert!(
+        host_req < 12 * gib,
+        "TP=2 streaming host working set ({:.2} GiB) must stay bounded",
+        host_req as f64 / gib as f64
+    );
 }

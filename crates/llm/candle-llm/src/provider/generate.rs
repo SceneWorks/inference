@@ -960,11 +960,14 @@ impl LlamaProvider {
                         let tree_graphs = crate::decode::graph_workspace_tree_admission_bytes(
                             &geometry, reach, hidden_row, tree_rows,
                         )?;
-                        let replay_already =
-                            u64::try_from(qwen35.tree_replay_bytes(1 + tree_rows)).ok()?;
+                        let replay_already = u64::try_from(
+                            qwen35.tree_replay_bytes(1 + tree_rows) / qwen35.tp_size(),
+                        )
+                        .ok()?;
                         let workspace_full = u64::try_from(
-                            qwen35
-                                .tree_graph_workspace_estimate_bytes(usize::try_from(reach).ok()?),
+                            qwen35.per_rank_tree_graph_workspace_estimate_bytes(
+                                usize::try_from(reach).ok()?,
+                            ),
                         )
                         .ok()?;
                         let workspace_delta = workspace_full.saturating_sub(replay_already);
@@ -1136,7 +1139,7 @@ impl LlamaProvider {
             }
             Ok::<_, CoreError>((plan, items))
         };
-        let available = request_available_memory(self.model.device())?;
+        let available = request_available_memory_for_devices(&self.model.all_devices())?;
         // An on-demand vision encoder is freed right after visual encoding whenever sequential
         // residency is active (`SW-7429`) or a short request cannot keep it beside the decode.
         let sequential_release = self.offload_policy.is_sequential();
@@ -2284,7 +2287,8 @@ impl LlamaProvider {
                             .ok_or_else(|| {
                                 CoreError::InvalidRequest("request memory estimate overflow".into())
                             })?;
-                        let available = request_available_memory(model.device())?;
+                        let available =
+                            request_available_memory_for_devices(&self.model.all_devices())?;
                         core_llm::admit_request_memory_with_geometry(
                             m.expanded_ids.len(),
                             req.max_new_tokens,
@@ -3705,7 +3709,7 @@ impl LlamaProvider {
         }
         let mut results = Vec::new();
         let mut admitted: Vec<(usize, bool, Vec<i32>)> = Vec::new();
-        let available = match request_available_memory(self.model.device()) {
+        let available = match request_available_memory_for_devices(&self.model.all_devices()) {
             Ok(bytes) => bytes,
             Err(error) => {
                 for &i in indices {
@@ -3999,7 +4003,7 @@ impl LlamaProvider {
             embeds: Tensor,
             block_ids: Vec<i32>,
         }
-        let available = match request_available_memory(self.model.device()) {
+        let available = match request_available_memory_for_devices(&self.model.all_devices()) {
             Ok(bytes) => bytes,
             Err(error) => {
                 for &i in indices {
@@ -4744,7 +4748,7 @@ impl LlamaProvider {
         if prepared.len() < 2 {
             return results;
         }
-        let available = match request_available_memory(self.model.device()) {
+        let available = match request_available_memory_for_devices(&self.model.all_devices()) {
             Ok(bytes) => bytes,
             Err(error) => {
                 for p in &prepared {

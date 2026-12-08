@@ -101,6 +101,10 @@ impl StepModel for TappedQwen35<'_> {
         self.model.device()
     }
 
+    fn extra_graph_devices(&self) -> &[candle_core::Device] {
+        self.model.extra_graph_devices()
+    }
+
     fn vocab_size(&self) -> usize {
         StepModel::vocab_size(self.model)
     }

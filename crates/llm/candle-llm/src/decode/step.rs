@@ -384,6 +384,16 @@ pub trait StepModel {
     /// Where input-id tensors must live.
     fn device(&self) -> &Device;
 
+    /// Additional devices participating in a multi-GPU step (e.g. rank 1 under TP=2, `SW-7362`).
+    ///
+    /// [`GraphRunner`](crate::decode::GraphRunner) checks capture capability, holds
+    /// `enable_cuda_graph_htod_cache` guards, drains recorded context errors on abandoned
+    /// captures, and trims unused graph-pool memory on every device returned here alongside
+    /// [`device`](Self::device).
+    fn extra_graph_devices(&self) -> &[Device] {
+        &[]
+    }
+
     /// Logit width.
     fn vocab_size(&self) -> usize;
 

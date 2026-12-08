@@ -228,10 +228,16 @@ pub(super) fn unsupported(what: &str) -> Error {
 }
 
 /// An RMS norm's multiplier: the checkpoint stores it less one.
-fn norm_weight(w: &Weights, key: String, shape: &[usize]) -> Result<Tensor> {
+fn norm_weight_on(w: &Weights, key: String, shape: &[usize], device: &Device) -> Result<Tensor> {
     Ok(dense_weight(w, &key, DType::F32)?
+        .to_device(device)?
         .affine(1.0, 1.0)?
         .reshape(shape)?)
+}
+
+fn dense_linear_on(w: &Weights, key: &str, dtype: DType, device: &Device) -> Result<Projection> {
+    let t = dense_weight(w, key, dtype)?.to_device(device)?;
+    Projection::load_as(t, None, None)
 }
 
 /// One tensor per sequence joined into a batch.
@@ -269,12 +275,32 @@ impl GatedResidual {
         dtype: DType,
         injects: bool,
     ) -> Result<Self> {
-        let linear = |name: &str| w.linear(&format!("{prefix}.{name}.weight"), dtype, None);
+        Self::load_on(w, prefix, cfg, count, dtype, injects, w.device())
+    }
+
+    pub(super) fn load_on(
+        w: &Weights,
+        prefix: &str,
+        cfg: &Qwen35Config,
+        count: usize,
+        dtype: DType,
+        injects: bool,
+        device: &Device,
+    ) -> Result<Self> {
+        let linear = |name: &str| {
+            let key = format!("{prefix}.{name}.weight");
+            if device.same_device(w.device()) {
+                w.linear(&key, dtype, None)
+            } else {
+                dense_linear_on(w, &key, dtype, device)
+            }
+        };
         Ok(Self {
-            norm: norm_weight(
+            norm: norm_weight_on(
                 w,
                 format!("{prefix}.hc_norm.weight"),
                 &[count, cfg.hidden_size as usize],
+                device,
             )?,
             down: linear("input_mix_weight_down")?,
             up: linear("input_mix_weight_up")?,
@@ -306,12 +332,9 @@ impl GatedResidual {
         Ok(self.mix_normed(streams)?.0)
     }
 
-    /// Run `block` on the streams' mix and add its output back to every stream.
-    fn around(
-        &self,
-        streams: &Tensor,
-        block: impl FnOnce(&Tensor) -> Result<Tensor>,
-    ) -> Result<Tensor> {
+    /// Compute the block input `mixed` and write-back `inject` weights before running a block
+    /// (shared by single-device [`around`](Self::around) and TP=2 layer execution).
+    pub(super) fn prepare_around(&self, streams: &Tensor) -> Result<(Tensor, Tensor)> {
         let (mixed, normed) = self.mix_normed(streams)?;
         let inject = self
             .inject
@@ -321,9 +344,29 @@ impl GatedResidual {
         let inject = inject.forward(&normed)?;
         drop(normed);
         drop(timed);
-        let out = block(&mixed)?;
+        Ok((mixed, inject))
+    }
+
+    /// Inject a completed (and, under TP=2, all-reduced) block output back into every stream.
+    pub(super) fn finish_around(
+        &self,
+        streams: &Tensor,
+        out: &Tensor,
+        inject: &Tensor,
+    ) -> Result<Tensor> {
         let _timed = part("residual write-back", streams.device());
-        stream_inject(streams, &out, &inject)
+        stream_inject(streams, out, inject)
+    }
+
+    /// Run `block` on the streams' mix and add its output back to every stream.
+    fn around(
+        &self,
+        streams: &Tensor,
+        block: impl FnOnce(&Tensor) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        let (mixed, inject) = self.prepare_around(streams)?;
+        let out = block(&mixed)?;
+        self.finish_around(streams, &out, &inject)
     }
 }
 
@@ -390,9 +433,9 @@ fn stream_inject_reference(streams: &Tensor, block: &Tensor, inject: &Tensor) ->
 
 /// The part of a decoder layer that a Qwen3.5 layer does not have.
 pub(super) struct LayerStreams {
-    attention: GatedResidual,
-    mlp: GatedResidual,
-    lookup: Option<Lookup>,
+    pub(super) attention: GatedResidual,
+    pub(super) mlp: GatedResidual,
+    pub(super) lookup: Option<Lookup>,
     /// On attention layers only.
     pub(super) index: Option<GroupIndex>,
 }
@@ -409,20 +452,34 @@ impl LayerStreams {
         qwen4: &Qwen4Moe,
         dtype: DType,
     ) -> Result<Self> {
+        Self::load_on(w, layer, lookup, attends, cfg, qwen4, dtype, w.device())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_on(
+        w: &Weights,
+        layer: &str,
+        lookup: bool,
+        attends: bool,
+        cfg: &Qwen35Config,
+        qwen4: &Qwen4Moe,
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Self> {
         let count = qwen4.residual_streams.count;
         let residual = |name: &str| {
-            GatedResidual::load(w, &format!("{layer}.{name}"), cfg, count, dtype, true)
+            GatedResidual::load_on(w, &format!("{layer}.{name}"), cfg, count, dtype, true, device)
         };
         Ok(Self {
             attention: residual("attn_hyper_connection")?,
             mlp: residual("mlp_hyper_connection")?,
             lookup: lookup
-                .then(|| Lookup::load(w, &format!("{layer}.ple"), cfg, qwen4, dtype))
+                .then(|| Lookup::load_on(w, &format!("{layer}.ple"), cfg, qwen4, dtype, device))
                 .transpose()?,
             index: attends
                 .then(|| {
                     let prefix = format!("{layer}.self_attn.indexer");
-                    GroupIndex::load(w, &prefix, cfg, qwen4.sparse_attention, dtype)
+                    GroupIndex::load_on(w, &prefix, cfg, qwen4.sparse_attention, dtype, device)
                 })
                 .transpose()?,
         })
@@ -472,22 +529,33 @@ pub(super) struct Lookup {
 }
 
 impl Lookup {
-    fn load(
+    fn load_on(
         w: &Weights,
         prefix: &str,
         cfg: &Qwen35Config,
         qwen4: &Qwen4Moe,
         dtype: DType,
+        device: &Device,
     ) -> Result<Self> {
         let count = qwen4.residual_streams.count;
         let hidden = cfg.hidden_size as usize;
         let taps = qwen4.ngram.conv_kernel;
         let key = |name: &str| format!("{prefix}.{name}.weight");
-        let norm = |name: &str| norm_weight(w, key(name), &[count, hidden]);
-        let conv = dense_weight(w, &key("conv1d"), DType::F32)?.reshape((count * hidden, taps))?;
+        let norm = |name: &str| norm_weight_on(w, key(name), &[count, hidden], device);
+        let conv = dense_weight(w, &key("conv1d"), DType::F32)?
+            .to_device(device)?
+            .reshape((count * hidden, taps))?;
+        let linear = |name: &str| {
+            let k = key(name);
+            if device.same_device(w.device()) {
+                w.linear(&k, dtype, None)
+            } else {
+                dense_linear_on(w, &k, dtype, device)
+            }
+        };
         Ok(Self {
-            key: w.linear(&key("key_proj"), dtype, None)?,
-            value: w.linear(&key("value_proj"), dtype, None)?,
+            key: linear("key_proj")?,
+            value: linear("value_proj")?,
             norm_key: norm("norm_key")?,
             norm_query: norm("norm_query")?,
             norm_conv: norm("norm_conv")?,
@@ -602,17 +670,24 @@ pub(super) struct GroupIndex {
 }
 
 impl GroupIndex {
-    fn load(
+    fn load_on(
         w: &Weights,
         prefix: &str,
         cfg: &Qwen35Config,
         sparse: SparseAttention,
         dtype: DType,
+        device: &Device,
     ) -> Result<Self> {
         let norm =
-            |name: &str| norm_weight(w, format!("{prefix}.{name}.weight"), &[sparse.head_dim]);
+            |name: &str| norm_weight_on(w, format!("{prefix}.{name}.weight"), &[sparse.head_dim], device);
+        let qk_key = format!("{prefix}.index_qk_proj.weight");
+        let qk = if device.same_device(w.device()) {
+            w.linear(&qk_key, dtype, None)?
+        } else {
+            dense_linear_on(w, &qk_key, dtype, device)?
+        };
         Ok(Self {
-            qk: w.linear(&format!("{prefix}.index_qk_proj.weight"), dtype, None)?,
+            qk,
             q_norm: norm("q_layernorm")?,
             k_norm: norm("k_layernorm")?,
             heads: sparse.heads,
@@ -1829,7 +1904,7 @@ impl Head {
         let count = qwen4.residual_streams.count;
         let hidden = cfg.hidden_size as usize;
         let norm = |name: &str, shape: &[usize]| {
-            norm_weight(w, format!("mtp.pre_fc_norm_{name}.weight"), shape)
+            norm_weight_on(w, format!("mtp.pre_fc_norm_{name}.weight"), shape, w.device())
         };
         Ok(Self {
             embedding: projection("mtp.fc_embedding.weight")?,
