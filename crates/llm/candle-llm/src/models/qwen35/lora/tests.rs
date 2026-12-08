@@ -270,10 +270,19 @@ fn runtime(
         assert_eq!(tokens, cold[i], "{label} MTP lane {i}");
         assert_eq!(record.proposer, core_llm::ProposerKind::Mtp);
         assert!(record.proposed_tokens > 0);
-        assert!(
-            record.target_forwards
-                >= record.prefill_forwards + record.verify_steps + record.proposed_tokens
-        );
+        if provider.adapter_identity().is_some() {
+            assert!(
+                record.target_forwards
+                    >= record.prefill_forwards + record.verify_steps + record.proposed_tokens,
+                "{label} MTP lane {i}: adapted Qwen4 must serialize target verify rows"
+            );
+        } else {
+            assert!(
+                record.target_forwards
+                    < record.prefill_forwards + record.verify_steps + record.proposed_tokens,
+                "{label} MTP lane {i}: unadapted Qwen4 must verify batched"
+            );
+        }
         eprintln!("{label} MTP lane {i}: {} target forwards, {} verify steps, {} proposed, {} accepted, {} replay forwards",
             record.target_forwards, record.verify_steps, record.proposed_tokens, record.accepted_tokens, record.replay_forwards);
         accepted += record.accepted_tokens;

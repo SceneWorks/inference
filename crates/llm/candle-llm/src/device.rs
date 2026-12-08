@@ -150,29 +150,99 @@ fn select_device_on(stream: fn() -> Result<CudaStreamKind>) -> Result<Device> {
     Ok(dev)
 }
 
-/// CUDA device 0 on the stream `kind` names.
+/// Select `tp_size` compute devices (`1`: [`select_device`]; `2`: CUDA ordinals `0` and `1`
+/// on the resolved [`CudaStreamKind`]).
+///
+/// Opening `tp_size > 1` fails closed unless this is a `cuda` build, `CANDLE_LLM_DEVICE` is not
+/// forced to `cpu`, and at least `tp_size` visible CUDA devices exist. Every CUDA device is
+/// opened here (behind the CUDA test lock under `#[cfg(test)]`) so the single-owner stream and
+/// capture invariants hold across all ranks (`SW-7362`).
+pub fn select_cuda_devices(tp_size: usize) -> Result<Vec<Device>> {
+    match tp_size {
+        1 => Ok(vec![select_device()?]),
+        2 => {
+            if cpu_forced() {
+                return Err(Error::Unsupported(
+                    "tensor_parallel=2 requires CUDA devices, but CANDLE_LLM_DEVICE=cpu".into(),
+                ));
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                Err(Error::Unsupported(
+                    "tensor_parallel=2 requires a `cuda` build of candle-llm".into(),
+                ))
+            }
+            #[cfg(feature = "cuda")]
+            {
+                #[cfg(test)]
+                crate::decode::graph::hold_cuda_test_lock();
+                let available = cuda_device_count();
+                if available < tp_size {
+                    return Err(Error::Unsupported(format!(
+                        "tensor_parallel={tp_size} requires at least {tp_size} visible CUDA \
+                         devices, found {available}"
+                    )));
+                }
+                let kind = CudaStreamKind::from_env()?;
+                let mut devices = Vec::with_capacity(tp_size);
+                for ordinal in 0..tp_size {
+                    devices.push(cuda_device_ordinal(ordinal, kind)?);
+                }
+                Ok(devices)
+            }
+        }
+        other => Err(Error::Unsupported(format!(
+            "unsupported tensor_parallel={other}; expected 1 or 2"
+        ))),
+    }
+}
+
+/// Number of visible CUDA devices (`0` in non-CUDA builds or when driver initialization fails).
+pub fn cuda_device_count() -> usize {
+    #[cfg(not(feature = "cuda"))]
+    {
+        0
+    }
+    #[cfg(feature = "cuda")]
+    {
+        use candle_core::cuda_backend::cudarc::driver::result;
+        result::init()
+            .and_then(|()| result::device::get_count())
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0)
+    }
+}
+
+/// CUDA device `ordinal` on the stream `kind` names.
 ///
 /// On the own stream cudarc's per-slice event tracking is switched off. While it is on, cudarc
 /// records two CUDA events per allocation and makes a stream wait on them once a second stream
 /// exists, and a wait on an event recorded before a capture invalidates the capture. Switching
 /// it off is the `unsafe` contract: nothing orders this stream against any other stream any
-/// more, so every tensor the model's kernels touch must be issued through this one device.
-/// That holds because each provider calls [`select_device`] once, at load, and hands that
-/// device to everything it builds (StarVector's request pixels included), and because a
-/// `flash-attn` build — whose kernels launch on stream 0 — never gets the own stream. candle
-/// does not enforce it: its per-op device check compares the GPU ordinal only.
+/// more, so every tensor the model's kernels touch must be issued through this one device (and
+/// cross-rank dependencies in TP=2 are explicitly ordered by [`crate::tp::TpGroup`]).
+/// That holds because each provider calls [`select_device`] / [`select_cuda_devices`] once, at
+/// load, and hands those devices to everything it builds (StarVector's request pixels included),
+/// and because a `flash-attn` build — whose kernels launch on stream 0 — never gets the own
+/// stream. candle does not enforce it: its per-op device check compares the GPU ordinal only.
 #[cfg(feature = "cuda")]
 fn cuda_device(kind: CudaStreamKind) -> Result<Device> {
+    cuda_device_ordinal(0, kind)
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_device_ordinal(ordinal: usize, kind: CudaStreamKind) -> Result<Device> {
     Ok(match kind {
         CudaStreamKind::Own => {
-            let dev = Device::new_cuda_with_stream(0)?;
+            let dev = Device::new_cuda_with_stream(ordinal)?;
             if let Device::Cuda(cuda) = &dev {
-                // SAFETY: the single-device contract above.
+                // SAFETY: the per-rank own-stream contract above.
                 unsafe { cuda.disable_event_tracking() };
             }
             dev
         }
-        CudaStreamKind::Legacy => Device::new_cuda(0)?,
+        CudaStreamKind::Legacy => Device::new_cuda(ordinal)?,
     })
 }
 
@@ -403,6 +473,26 @@ mod tests {
             direct.iter().all(|site| site.starts_with("device.rs:")),
             "open CUDA devices in tests through `new_cuda_for_test` or `select_device`: {direct:?}"
         );
+    }
+
+    #[test]
+    fn select_cuda_devices_validates_world_size_and_backend() {
+        for bad in [0usize, 3, 4] {
+            let err = select_cuda_devices(bad).unwrap_err();
+            assert!(
+                matches!(err, Error::Unsupported(_)),
+                "tp={bad} should return Unsupported, got {err:?}"
+            );
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            assert_eq!(cuda_device_count(), 0);
+            let err = select_cuda_devices(2).unwrap_err();
+            assert!(
+                matches!(err, Error::Unsupported(_)),
+                "non-CUDA tp=2 should return Unsupported, got {err:?}"
+            );
+        }
     }
 }
 

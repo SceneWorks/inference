@@ -2347,6 +2347,11 @@ impl LlamaProvider {
     fn load_inner(spec: &LoadSpec, materialize_campaign_weights: bool) -> CoreResult<Self> {
         let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
         spec.verify_source_pins()?;
+        if spec.validate_tensor_parallel()? > 1 {
+            return Err(CoreError::Unsupported(
+                "tensor_parallel > 1 is not supported on MLX (Candle/CUDA only)".into(),
+            ));
+        }
         if spec.layer_residency.is_sequential() {
             if spec.adapter.is_some() {
                 return Err(CoreError::Unsupported(

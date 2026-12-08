@@ -914,6 +914,11 @@ impl<'m, M: StepModel> GraphRunner<'m, M> {
         if let Some(reason) = stream_capture_refusal(self.model.device()) {
             return Some(reason);
         }
+        for dev in self.model.extra_graph_devices() {
+            if let Some(reason) = stream_capture_refusal(dev) {
+                return Some(reason);
+            }
+        }
         // The cache's declaration first: it names the state a cache change lifts (a
         // ring-less DeltaNet cache's replaced state, a growing KV), the gate ahead of the
         // model's own (positions).
@@ -986,6 +991,10 @@ impl<M: StepModel> StepModel for GraphRunner<'_, M> {
 
     fn device(&self) -> &Device {
         self.model.device()
+    }
+
+    fn extra_graph_devices(&self) -> &[Device] {
+        self.model.extra_graph_devices()
     }
 
     fn vocab_size(&self) -> usize {
@@ -1127,10 +1136,13 @@ pub fn census_step<M: StepModel + ?Sized>(
     };
     let base = cache.len();
     model.stage_step(cache, &request.tokens)?;
+    let extra_cuda = cuda::extra_cuda_devices(model.extra_graph_devices());
     // Recorded as the runner records: under the parameter-cache guard (a warmed step finds its
     // layout parameters cached; a miss fails the recording).
-    let htod = dev.enable_cuda_graph_htod_cache();
-    let recorded = cuda::capture(dev, || model.forward_step(cache, request).map(|_| ()));
+    let htod = cuda::enable_htod_caches(dev, &extra_cuda);
+    let recorded = cuda::capture_with_extras(dev, &extra_cuda, || {
+        model.forward_step(cache, request).map(|_| ())
+    });
     drop(htod);
     let census = match recorded {
         Ok((recorded, ())) => Some(recorded.census()),
@@ -1145,6 +1157,7 @@ pub fn census_step<M: StepModel + ?Sized>(
     if let Err(e) = stream.context().check_err() {
         eprintln!("[cuda-graph] census: drained a recorded driver error after the rollback: {e:?}");
     }
+    cuda::drain_extra_errors(&extra_cuda, "census rollback");
     Ok(census)
 }
 
@@ -1214,12 +1227,57 @@ pub(crate) mod cuda {
         }
     }
 
+    /// Extract all CUDA devices from `extra` (e.g. rank 1 under TP=2).
+    pub(crate) fn extra_cuda_devices(extra: &[Device]) -> Vec<CudaDevice> {
+        extra
+            .iter()
+            .filter_map(|d| match d {
+                Device::Cuda(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Hold `enable_cuda_graph_htod_cache` guards across primary and all extra rank devices.
+    pub(crate) fn enable_htod_caches(
+        primary: &CudaDevice,
+        extra: &[CudaDevice],
+    ) -> impl Sized {
+        let mut guards = Vec::with_capacity(1 + extra.len());
+        guards.push(primary.enable_cuda_graph_htod_cache());
+        for dev in extra {
+            guards.push(dev.enable_cuda_graph_htod_cache());
+        }
+        guards
+    }
+
+    /// Drain recorded driver errors on every extra rank context after an abandoned capture.
+    pub(crate) fn drain_extra_errors(extra: &[CudaDevice], after: &str) {
+        for dev in extra {
+            if let Err(e) = dev.cuda_stream().context().check_err() {
+                eprintln!(
+                    "[cuda-graph] drained a recorded driver error on extra device after `{after}`: {e:?}"
+                );
+            }
+        }
+    }
+
+    /// Sum `reserved_graph_mem` across primary and all extra rank devices.
+    pub(super) fn reserved_graph_mem_all(primary: &CudaDevice, extra: &[CudaDevice]) -> u64 {
+        let mut total = reserved_graph_mem(primary).unwrap_or(0);
+        for dev in extra {
+            total = total.saturating_add(reserved_graph_mem(dev).unwrap_or(0));
+        }
+        total
+    }
+
     /// A graph as `cuStreamEndCapture` returned it: recorded, not yet instantiated. Destroyed on
     /// drop unless [`instantiate`](Self::instantiate) took it.
     pub(crate) struct Recorded {
         graph: sys::CUgraph,
         stream: Arc<CudaStream>,
         device: CudaDevice,
+        extra_devices: Vec<CudaDevice>,
     }
 
     impl Drop for Recorded {
@@ -1350,6 +1408,7 @@ pub(crate) mod cuda {
                 exec,
                 stream: self.stream.clone(),
                 device: self.device.clone(),
+                extra_devices: std::mem::take(&mut self.extra_devices),
             };
             // SAFETY: `graph.exec` was just instantiated successfully and `graph` owns it; the
             // stream is the live stream the graph was captured on. A failed upload drops `graph`,
@@ -1372,6 +1431,7 @@ pub(crate) mod cuda {
         exec: sys::CUgraphExec,
         stream: Arc<CudaStream>,
         device: CudaDevice,
+        extra_devices: Vec<CudaDevice>,
     }
 
     // SAFETY: `CUgraph` and `CUgraphExec` handles belong to the CUDA context of `self.stream`,
@@ -1439,6 +1499,27 @@ pub(crate) mod cuda {
             if status != sys::CUresult::CUDA_SUCCESS {
                 tracing::warn!(?status, "Could not trim unused CUDA graph memory");
             }
+            // Trim unused graph-pool memory on every extra rank device (e.g. GPU 1 under TP=2)
+            // after synchronizing it so dropping a multi-GPU graph never leaks peer pool memory.
+            for extra in &self.extra_devices {
+                let extra_stream = extra.cuda_stream();
+                if extra_stream.context().bind_to_thread().is_err() {
+                    continue;
+                }
+                if let Err(error) =
+                    ExecPolicy::synchronize(&CandleExecPolicy::new(Device::Cuda(extra.clone())))
+                {
+                    tracing::warn!(%error, "Could not synchronize extra CUDA device for graph cleanup");
+                    continue;
+                }
+                // SAFETY: `extra`'s context is bound and synchronized above; trim releases only
+                // unused graph memory on that device.
+                let status = unsafe { sys::cuDeviceGraphMemTrim(extra_stream.context().cu_device()) };
+                if status != sys::CUresult::CUDA_SUCCESS {
+                    tracing::warn!(?status, "Could not trim unused CUDA graph memory on extra device");
+                }
+            }
+            let _ = self.stream.context().bind_to_thread();
         }
     }
 
@@ -1703,6 +1784,14 @@ pub(crate) mod cuda {
         dev: &CudaDevice,
         f: impl FnOnce() -> Result<T>,
     ) -> std::result::Result<(Recorded, T), Abandoned> {
+        capture_with_extras(dev, &[], f)
+    }
+
+    pub(crate) fn capture_with_extras<T>(
+        dev: &CudaDevice,
+        extra_devices: &[CudaDevice],
+        f: impl FnOnce() -> Result<T>,
+    ) -> std::result::Result<(Recorded, T), Abandoned> {
         let stream = dev.cuda_stream();
         let ctx = stream.context();
         let session = CaptureSession::begin(&stream)?;
@@ -1713,11 +1802,19 @@ pub(crate) mod cuda {
         // inside the capture is recorded on cudarc's context and would resurface on the next
         // call, so it is drained here.
         let (ended, graph) = session.end();
-        let recorded_err = ctx.check_err().err();
+        let mut recorded_err = ctx.check_err().err();
+        for extra in extra_devices {
+            if let Err(err) = extra.cuda_stream().context().check_err() {
+                if recorded_err.is_none() {
+                    recorded_err = Some(err);
+                }
+            }
+        }
         let recorded = Recorded {
             graph,
             stream: stream.clone(),
             device: dev.clone(),
+            extra_devices: extra_devices.to_vec(),
         };
         let value = match outcome {
             Ok(v) => v,
@@ -1841,6 +1938,8 @@ pub(crate) mod cuda {
                 eprintln!("[cuda-graph] drained a recorded driver error after `{reason}`: {e:?}");
             }
         }
+        let extra_cuda = extra_cuda_devices(runner.model.extra_graph_devices());
+        drain_extra_errors(&extra_cuda, reason);
         let out = runner.model.forward_step(cache, request)?;
         note_eager(Some(reason));
         Ok(out)
@@ -1918,6 +2017,7 @@ pub(crate) mod cuda {
             return runner.model.forward_step(cache, request);
         };
         let dev = dev.clone();
+        let extra_cuda = extra_cuda_devices(runner.model.extra_graph_devices());
         let device = Device::Cuda(dev.clone());
         let model = runner.model;
         enum Plan {
@@ -1970,7 +2070,7 @@ pub(crate) mod cuda {
                     let request = guarded_request(&request, &ids);
                     // Under the parameter-cache guard: every layout parameter this shape's step uploads
                     // lands in the cache the capture step then reuses (see the module docs).
-                    let htod = dev.enable_cuda_graph_htod_cache();
+                    let htod = enable_htod_caches(&dev, &extra_cuda);
                     let timed = event("graph: eager step before recording", key.tokens);
                     let out = model.forward_step(cache, request)?;
                     drop(timed);
@@ -2001,10 +2101,10 @@ pub(crate) mod cuda {
                     let request = guarded_request(&request, &staging.ids);
                     // The recording must find every layout parameter cached (a miss fails the step,
                     // never records an upload).
-                    let htod = dev.enable_cuda_graph_htod_cache();
-                    let reserved_before = reserved_graph_mem(&dev).unwrap_or(0);
+                    let htod = enable_htod_caches(&dev, &extra_cuda);
+                    let reserved_before = reserved_graph_mem_all(&dev, &extra_cuda);
                     let timed = event("graph: record", key.tokens);
-                    let captured = capture(&dev, || {
+                    let captured = capture_with_extras(&dev, &extra_cuda, || {
                         let out = model.forward_step(cache, request.clone())?;
                         stage_outputs(&staging.logits, staging.hidden.as_ref(), out)
                     });
@@ -2050,7 +2150,7 @@ pub(crate) mod cuda {
                     let what = format!("the capture check of the {}-token step", key.tokens);
                     let (eager, same) = check(runner, cache, request, base, &launched, &what)?;
                     if same {
-                        let reserved_after = reserved_graph_mem(&dev).unwrap_or(reserved_before);
+                        let reserved_after = reserved_graph_mem_all(&dev, &extra_cuda);
                         let mut inner = runner.inner.borrow_mut();
                         inner.cuda.graph_reserved_bytes =
                             inner.cuda.graph_reserved_bytes.saturating_add(
@@ -2261,6 +2361,8 @@ pub(crate) mod cuda {
                 );
             }
         }
+        let extra_cuda = extra_cuda_devices(runner.model.extra_graph_devices());
+        drain_extra_errors(&extra_cuda, reason);
         let out = runner.model.forward_tree(cache, tree)?;
         note_eager(Some(REASON_TREE_VERIFY));
         Ok(out)
@@ -2316,6 +2418,7 @@ pub(crate) mod cuda {
             return runner.model.forward_tree(cache, tree);
         };
         let dev = dev.clone();
+        let extra_cuda = extra_cuda_devices(runner.model.extra_graph_devices());
         let model = runner.model;
         let active_rows = tree.tree.rows();
         let key = TreeShapeKey {
@@ -2345,7 +2448,7 @@ pub(crate) mod cuda {
         match plan {
             Plan::WarmUp => {
                 model.stage_tree_verify(cache, tree, bucket)?;
-                let _htod = dev.enable_cuda_graph_htod_cache();
+                let _htod = enable_htod_caches(&dev, &extra_cuda);
                 let out = model.forward_tree_bucket(cache, bucket, tree.want_hidden)?;
                 model.attach_tree_replay(cache, tree, bucket, false)?;
                 note_eager(None);
@@ -2359,7 +2462,7 @@ pub(crate) mod cuda {
             }
             Plan::Capture => {
                 model.stage_tree_verify(cache, tree, bucket)?;
-                let htod = dev.enable_cuda_graph_htod_cache();
+                let htod = enable_htod_caches(&dev, &extra_cuda);
                 let eager_padded = model.forward_tree_bucket(cache, bucket, tree.want_hidden)?;
                 cache.abort_tree(base)?;
                 note_eager(None);
@@ -2380,8 +2483,8 @@ pub(crate) mod cuda {
                         return fall_back_tree(runner, cache, tree, base, REASON_STAGING_FAILED);
                     }
                 };
-                let reserved_before = reserved_graph_mem(&dev).unwrap_or(0);
-                let captured = capture(&dev, || {
+                let reserved_before = reserved_graph_mem_all(&dev, &extra_cuda);
+                let captured = capture_with_extras(&dev, &extra_cuda, || {
                     let out = model.forward_tree_bucket(cache, bucket, tree.want_hidden)?;
                     stage_outputs(&logits, hidden.as_ref(), out.step)
                 });
@@ -2428,7 +2531,7 @@ pub(crate) mod cuda {
                 let out = model.forward_tree_bucket(cache, bucket, tree.want_hidden)?;
                 model.attach_tree_replay(cache, tree, bucket, false)?;
                 note_eager(None);
-                let reserved_after = reserved_graph_mem(&dev).unwrap_or(reserved_before);
+                let reserved_after = reserved_graph_mem_all(&dev, &extra_cuda);
                 let mut inner = runner.inner.borrow_mut();
                 inner.cuda.graph_reserved_bytes = inner
                     .cuda

@@ -675,4 +675,63 @@ impl Decoder {
         fixed.fresh = true;
         Ok(())
     }
+
+    /// Stage a TP=2 step onto both `state0` (rank 0) and `state1` (rank 1) with a single disk read
+    /// of the n-gram table rows (`SW-7362`).
+    pub(in super::super) fn stage_pair(
+        &self,
+        state0: &mut State,
+        state1: &mut State,
+        ids: &[u32],
+        embed: impl Fn(&[u32]) -> Result<Tensor>,
+        dtype: DType,
+        devices: &[Device; 2],
+    ) -> Result<()> {
+        let at = state0.len;
+        let current = |fixed: &Fixed| matches!(&fixed.staged, Some((p, i)) if *p == at && i == ids);
+        let needs_write = match (&state0.fixed, &state1.fixed) {
+            (None, _) | (_, None) => {
+                return Err(unsupported("a step at fixed addresses on this cache"))
+            }
+            (Some(f0), Some(f1)) if f0.held() && f1.held() && current(f0) && current(f1) => false,
+            _ if capturing() => return Err(state0.not_staged(ids.len())),
+            _ => true,
+        };
+        let inputs = if needs_write {
+            let embeds0 = embed(ids)?;
+            let embeds1 = embeds0.to_device(&devices[1])?;
+            let rows0 = self.table_rows(&[&*state0], &[ids], dtype, &devices[0])?;
+            let rows1 = rows0
+                .iter()
+                .map(|t| Ok(t.to_device(&devices[1])?))
+                .collect::<Result<Vec<_>>>()?;
+            Some(((embeds0, rows0), (embeds1, rows1)))
+        } else {
+            None
+        };
+        let apply = |state: &mut State, data: Option<&(Tensor, Vec<Tensor>)>| -> Result<()> {
+            let State {
+                fixed: Some(fixed),
+                tails,
+                indexes,
+                ..
+            } = state
+            else {
+                return Ok(());
+            };
+            if !fixed.held() {
+                fixed.hold(tails, indexes, at)?;
+                tails.fill_with(Trail::default);
+                indexes.fill_with(IndexState::default);
+            }
+            if let Some((embeds, rows)) = data {
+                fixed.write(at, ids, embeds, rows)?;
+            }
+            fixed.fresh = true;
+            Ok(())
+        };
+        apply(state0, inputs.as_ref().map(|(r0, _)| r0))?;
+        apply(state1, inputs.as_ref().map(|(_, r1)| r1))?;
+        Ok(())
+    }
 }

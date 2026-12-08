@@ -52,6 +52,7 @@ mod lora;
 mod mhc;
 use crate::primitives::lora::LinearAdapters;
 pub(crate) mod qwen4;
+mod tp;
 use crate::primitives::kv_cache::{storage_address, KvCacheKind, StaticKvCache};
 use crate::primitives::moe::{MoeRouting, MoeWorkspace, SparseMoe, SwiGlu};
 use crate::primitives::nn::{embed, rms_norm, rms_norm_residual, sigmoid_round_once, swiglu};
@@ -2840,6 +2841,8 @@ pub struct Qwen35Cache {
     tree_workspace: Option<TreeGraphWorkspace>,
     /// What a Qwen4 decoder keeps beside its layers' slots.
     qwen4: Option<qwen4::State>,
+    /// Mirrored rank-1 cache shard under TP=2 (`None` for single-device models; `SW-7362`).
+    tp_rank1: Option<Box<Qwen35Cache>>,
 }
 
 impl Qwen35Cache {
@@ -2876,6 +2879,12 @@ impl Qwen35Cache {
                 .as_ref()
                 .map(qwen4::State::try_clone)
                 .transpose()?,
+            tp_rank1: self
+                .tp_rank1
+                .as_deref()
+                .map(Self::try_clone)
+                .transpose()?
+                .map(Box::new),
         })
     }
 
@@ -2884,6 +2893,11 @@ impl Qwen35Cache {
         self.tree_workspace
             .as_ref()
             .map_or(0, TreeGraphWorkspace::bytes)
+            .saturating_add(
+                self.tp_rank1
+                    .as_deref()
+                    .map_or(0, Self::tree_graph_workspace_bytes),
+            )
     }
 
     /// The staged device positions, when this cache keeps them (sc-24441).
@@ -2907,6 +2921,9 @@ impl Qwen35Cache {
     /// state — `reset` and `rollback_to` leave it alone.
     pub fn set_rope_delta(&mut self, delta: i32) {
         self.rope_delta = delta;
+        if let Some(rank1) = &mut self.tp_rank1 {
+            rank1.set_rope_delta(delta);
+        }
     }
 
     /// Say on the host which tokens the next forward feeds, placeholders of a multimodal prompt
@@ -2916,6 +2933,9 @@ impl Qwen35Cache {
     pub fn set_prompt_ids(&mut self, ids: &[i32]) {
         if let Some(qwen4) = &mut self.qwen4 {
             qwen4.set_prompt_ids(ids);
+        }
+        if let Some(rank1) = &mut self.tp_rank1 {
+            rank1.set_prompt_ids(ids);
         }
     }
 
@@ -2968,6 +2988,9 @@ impl Qwen35Cache {
         }
         if let Some(qwen4) = &mut self.qwen4 {
             qwen4.reset();
+        }
+        if let Some(rank1) = &mut self.tp_rank1 {
+            rank1.reset();
         }
     }
 
@@ -3041,6 +3064,9 @@ impl Qwen35Cache {
                 c.preallocate()?;
             }
         }
+        if let Some(rank1) = &mut self.tp_rank1 {
+            rank1.preallocate_recurrent()?;
+        }
         Ok(())
     }
 
@@ -3058,6 +3084,9 @@ impl Qwen35Cache {
                     capacity,
                 });
             }
+        }
+        if let Some(rank1) = &self.tp_rank1 {
+            rank1.begin_forward(steps)?;
         }
         Ok(())
     }
@@ -3083,7 +3112,11 @@ impl Qwen35Cache {
             return Ok(());
         }
         let spec = (max > 0).then(|| self.recurrent_shape.ring_spec(max));
-        self.replace_rings(max, &mut |_| spec.clone())
+        self.replace_rings(max, &mut |_| spec.clone())?;
+        if let Some(rank1) = &mut self.tp_rank1 {
+            rank1.set_max_checkpoints(max)?;
+        }
+        Ok(())
     }
 
     /// Rebuild every linear layer's ring with `spec_for(i)` (`i` counts the linear layers) and
@@ -3119,13 +3152,16 @@ impl Qwen35Cache {
     /// attention KV is excluded — this is the term admission prices as `recurrent_bytes`
     /// ([`Qwen35Model::recurrent_state_bytes`]).
     pub fn recurrent_bytes(&self) -> usize {
-        self.layers.iter().fold(0usize, |acc, l| match l {
-            Qwen35LayerCache::Delta(c) => {
-                let (live, checkpoint) = c.memory_bytes();
-                acc.saturating_add(live).saturating_add(checkpoint)
-            }
-            Qwen35LayerCache::Attn(_) | Qwen35LayerCache::StaticAttn(_) => acc,
-        })
+        self.layers
+            .iter()
+            .fold(0usize, |acc, l| match l {
+                Qwen35LayerCache::Delta(c) => {
+                    let (live, checkpoint) = c.memory_bytes();
+                    acc.saturating_add(live).saturating_add(checkpoint)
+                }
+                Qwen35LayerCache::Attn(_) | Qwen35LayerCache::StaticAttn(_) => acc,
+            })
+            .saturating_add(self.tp_rank1.as_deref().map_or(0, Self::recurrent_bytes))
     }
 
     /// The positions [`rollback_to`](Self::rollback_to) can currently return to, ascending
@@ -3160,7 +3196,11 @@ impl Qwen35Cache {
         // `offset` is the first attention layer's.
         let level =
             |l: &Qwen35LayerCache| !matches!(l, Qwen35LayerCache::Delta(c) if c.offset() != n);
-        if n == cur && self.layers.iter().all(level) {
+        let rank1_level = self
+            .tp_rank1
+            .as_deref()
+            .is_none_or(|r| r.offset() == n && r.layers.iter().all(level));
+        if n == cur && self.layers.iter().all(level) && rank1_level {
             return Ok(());
         }
         if n == 0 {
@@ -3187,6 +3227,26 @@ impl Qwen35Cache {
                 });
             }
         }
+        if let Some(rank1) = &self.tp_rank1 {
+            for l in &rank1.layers {
+                if let Qwen35LayerCache::Delta(c) = l {
+                    if !c.can_rollback_to(n) {
+                        return Err(Error::RollbackUnavailable {
+                            n,
+                            have: c.restorable(),
+                        });
+                    }
+                }
+            }
+            if let Some(qwen4) = &rank1.qwen4 {
+                if !qwen4.can_rollback_to(n as usize) {
+                    return Err(Error::RollbackUnavailable {
+                        n,
+                        have: Vec::new(),
+                    });
+                }
+            }
+        }
         for l in &mut self.layers {
             match l {
                 Qwen35LayerCache::Delta(c) => c.rollback_to(n)?,
@@ -3200,6 +3260,9 @@ impl Qwen35Cache {
         }
         if let Some(qwen4) = &mut self.qwen4 {
             qwen4.rollback_to(n as usize)?;
+        }
+        if let Some(rank1) = &mut self.tp_rank1 {
+            rank1.rollback_to(n)?;
         }
         Ok(())
     }
@@ -3226,11 +3289,19 @@ impl Qwen35Cache {
                     .as_ref()
                     .map_or(0, PagedKvCache::reserved_bytes),
             )
-            .saturating_add(self.tree_graph_workspace_bytes())
+            .saturating_add(self.tree_workspace.as_ref().map_or(0, TreeGraphWorkspace::bytes))
             .saturating_add(self.qwen4.as_ref().map_or(0, qwen4::State::bytes));
+        let rank1_mem = self
+            .tp_rank1
+            .as_deref()
+            .map(Self::memory)
+            .unwrap_or(CacheMemory {
+                live_bytes: 0,
+                checkpoint_bytes: 0,
+            });
         CacheMemory {
-            live_bytes,
-            checkpoint_bytes,
+            live_bytes: live_bytes.saturating_add(rank1_mem.live_bytes),
+            checkpoint_bytes: checkpoint_bytes.saturating_add(rank1_mem.checkpoint_bytes),
         }
     }
 }
@@ -3244,6 +3315,7 @@ pub struct Qwen35PrefixState {
     owner: std::sync::Arc<[usize]>,
     layers: Vec<Qwen35PrefixLayer>,
     qwen4: Option<std::sync::Arc<qwen4::State>>,
+    tp_rank1: Option<Box<Qwen35PrefixState>>,
     len: usize,
 }
 
@@ -3262,6 +3334,7 @@ impl Qwen35PrefixState {
             owner: std::sync::Arc::new([0]),
             layers: vec![Qwen35PrefixLayer::Attn(Some((t.clone(), t)))],
             qwen4: None,
+            tp_rank1: None,
             len,
         }
     }
@@ -3301,15 +3374,18 @@ impl Qwen35PrefixState {
     /// Bytes the held tensors occupy.
     pub fn bytes(&self) -> usize {
         let qwen4 = self.qwen4.as_deref().map_or(0, qwen4::State::bytes);
-        self.layers.iter().fold(qwen4, |acc, l| {
-            let (Qwen35PrefixLayer::Attn(Some((a, b))) | Qwen35PrefixLayer::Delta(Some((a, b)))) =
-                l
-            else {
-                return acc;
-            };
-            acc.saturating_add(tensor_bytes(a))
-                .saturating_add(tensor_bytes(b))
-        })
+        self.layers
+            .iter()
+            .fold(qwen4, |acc, l| {
+                let (Qwen35PrefixLayer::Attn(Some((a, b)))
+                | Qwen35PrefixLayer::Delta(Some((a, b)))) = l
+                else {
+                    return acc;
+                };
+                acc.saturating_add(tensor_bytes(a))
+                    .saturating_add(tensor_bytes(b))
+            })
+            .saturating_add(self.tp_rank1.as_deref().map_or(0, Self::bytes))
     }
 }
 
@@ -3343,6 +3419,9 @@ impl Qwen35Cache {
         if let Some(qwen4) = &mut self.qwen4 {
             qwen4.capture(positions);
         }
+        if let Some(rank1) = &mut self.tp_rank1 {
+            rank1.capture_boundaries(positions);
+        }
     }
 
     /// Drop every linear layer's pending [`capture_boundary`](Self::capture_boundary) — after a
@@ -3355,6 +3434,9 @@ impl Qwen35Cache {
         }
         if let Some(qwen4) = &mut self.qwen4 {
             qwen4.clear_capture();
+        }
+        if let Some(rank1) = &mut self.tp_rank1 {
+            rank1.clear_boundary_capture();
         }
     }
 
@@ -3428,6 +3510,12 @@ impl Qwen35Cache {
                 .as_ref()
                 .map(|q| q.at(len).map(std::sync::Arc::new))
                 .transpose()?,
+            tp_rank1: self
+                .tp_rank1
+                .as_deref()
+                .map(|r1| r1.prefix_snapshot_at(len))
+                .transpose()?
+                .map(Box::new),
             len,
         })
     }
@@ -3478,7 +3566,8 @@ impl Qwen35Cache {
                     ) => len == 0 || state.is_some(),
                     _ => false,
                 })
-                && self.qwen4.is_some() == state.qwen4.is_some();
+                && self.qwen4.is_some() == state.qwen4.is_some()
+                && self.tp_rank1.is_some() == state.tp_rank1.is_some();
         if !compatible {
             return Err(Error::Config(
                 "Qwen35Cache: prefix layer schedule or state differs from the cache".into(),
@@ -3511,6 +3600,9 @@ impl Qwen35Cache {
         }
         if let (Some(live), Some(stored)) = (&mut self.qwen4, &state.qwen4) {
             live.restore(stored)?;
+        }
+        if let (Some(live), Some(stored)) = (&mut self.tp_rank1, &state.tp_rank1) {
+            live.restore_prefix(stored)?;
         }
         Ok(())
     }
@@ -3600,6 +3692,9 @@ impl DecodeCache for Qwen35Cache {
         if self.positions.is_none() {
             return Err("positions_host_scalar");
         }
+        if let Some(rank1) = &self.tp_rank1 {
+            rank1.graph_support()?;
+        }
         Ok(())
     }
 
@@ -3625,6 +3720,9 @@ impl DecodeCache for Qwen35Cache {
         }
         if let Some(Ok(recorded)) = self.qwen4.as_ref().map(qwen4::State::recorded) {
             id = fold_graph_identity(id, recorded.into_iter().map(|part| (part, 0)));
+        }
+        if let Some(rank1) = &self.tp_rank1 {
+            id = fold_graph_identity(id, [(DecodeCache::graph_identity(rank1.as_ref()), 0)]);
         }
         id
     }
@@ -3652,15 +3750,21 @@ impl DecodeCache for Qwen35Cache {
                 }
             }
         }
+        if let Some(rank1) = &self.tp_rank1 {
+            id = fold_graph_identity(id, [(DecodeCache::tree_graph_identity(rank1.as_ref()), 0)]);
+        }
         id
     }
 
     /// Stage the next step's start, RoPE positions (offset + delta) and ring slots on the device.
     fn stage_positions(&mut self) -> Result<()> {
-        match &self.positions {
-            Some(p) => p.stage(self.offset(), self.rope_delta, self.ring_slots()),
-            None => Ok(()),
+        if let Some(p) = &self.positions {
+            p.stage(self.offset(), self.rope_delta, self.ring_slots())?;
         }
+        if let Some(rank1) = &mut self.tp_rank1 {
+            rank1.stage_positions()?;
+        }
+        Ok(())
     }
 
     /// A replayed `n`-token step's host side (sc-24441): the capacity check, every static
@@ -3700,6 +3804,9 @@ impl DecodeCache for Qwen35Cache {
                     ))
                 }
             }
+        }
+        if let Some(rank1) = &mut self.tp_rank1 {
+            rank1.replay_advance(n)?;
         }
         Ok(())
     }
@@ -3750,6 +3857,9 @@ impl Qwen35Cache {
                 }
             }
         }
+        if let Some(rank1) = &mut self.tp_rank1 {
+            rank1.commit_tree(base, path)?;
+        }
         Ok(())
     }
 
@@ -3775,23 +3885,45 @@ impl Qwen35Cache {
                 Qwen35LayerCache::StaticAttn(s) => s.truncate(base.min(s.offset()))?,
             }
         }
+        if let Some(rank1) = &mut self.tp_rank1 {
+            rank1.abort_tree(base)?;
+        }
         Ok(())
     }
 
     /// Bytes a pending tree forward's per-row recurrent states and conv inputs hold.
     pub fn tree_bytes(&self) -> usize {
-        self.layers.iter().fold(0usize, |acc, l| match l {
-            Qwen35LayerCache::Delta(c) => acc.saturating_add(c.tree_bytes()),
-            Qwen35LayerCache::Attn(_) | Qwen35LayerCache::StaticAttn(_) => acc,
-        })
+        self.layers
+            .iter()
+            .fold(0usize, |acc, l| match l {
+                Qwen35LayerCache::Delta(c) => acc.saturating_add(c.tree_bytes()),
+                Qwen35LayerCache::Attn(_) | Qwen35LayerCache::StaticAttn(_) => acc,
+            })
+            .saturating_add(self.tp_rank1.as_deref().map_or(0, Self::tree_bytes))
     }
 }
 
-/// Decoder layer residency for [`Qwen35Model`]: either all layers held resident on device or
-/// streamed in bounded windows from a re-openable safetensors source (`SW-7428` / `OPT-1`).
+enum StackSource {
+    Resident,
+    Sequential {
+        source: crate::residency::StreamedWeightsSource,
+        window_size: usize,
+        modelopt: bool,
+        prism_loader: Option<crate::prism_checkpoint::PrismMlxLayerLoader>,
+    },
+    Tp2 {
+        group: std::sync::Arc<crate::tp::TpGroup>,
+        source: Option<crate::residency::StreamedWeightsSource>,
+    },
+}
+
+/// Decoder layer residency for [`Qwen35Model`]: either all layers held resident on device,
+/// streamed in bounded windows from a re-openable safetensors source (`SW-7428` / `OPT-1`), or
+/// sharded across two devices under TP=2 (`SW-7362`).
 enum Qwen35Stack {
     Resident(Vec<DecoderLayer>),
     Sequential(Box<Qwen35SequentialStack>),
+    Tp2(Box<tp::Qwen35Tp2Stack>),
 }
 
 struct Qwen35SequentialStack {
@@ -3863,6 +3995,10 @@ impl Qwen35Stack {
         matches!(self, Self::Sequential(_))
     }
 
+    fn is_tp2(&self) -> bool {
+        matches!(self, Self::Tp2(_))
+    }
+
     fn run_visits(
         &self,
         visits: &[usize],
@@ -3897,6 +4033,9 @@ impl Qwen35Stack {
                 stream.observation().record_pass(visits.len());
                 Ok(())
             }
+            Self::Tp2(_) => Err(Error::Unsupported(
+                "Qwen35Stack::run_visits is single-device only; use paired TP=2 execution".into(),
+            )),
         }
     }
 }
@@ -5340,12 +5479,59 @@ impl Qwen35Model {
         if let Some(qwen4) = &self.qwen4 {
             qwen4.mixer.record(&mut census);
         }
-        if let Qwen35Stack::Resident(layers) = &self.stack {
-            for layer in layers {
-                layer.record(&mut census);
+        match &self.stack {
+            Qwen35Stack::Resident(layers) => {
+                for layer in layers {
+                    layer.record(&mut census);
+                }
             }
+            Qwen35Stack::Sequential(_) => {}
+            Qwen35Stack::Tp2(tp) => tp.record(&mut census),
         }
         census
+    }
+
+    /// Tensor-parallel world size (`1` for single-device, `2` for TP=2).
+    pub fn tp_size(&self) -> usize {
+        if self.stack.is_tp2() {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Active collective transport when running under TP=2, or `None` for single-device.
+    pub fn tp_transport(&self) -> Option<crate::tp::TpTransport> {
+        match &self.stack {
+            Qwen35Stack::Tp2(tp) => Some(tp.group.transport()),
+            Qwen35Stack::Resident(_) | Qwen35Stack::Sequential(_) => None,
+        }
+    }
+
+    /// All devices backing this decoder (`[dev0]` for TP=1, `[dev0, dev1]` for TP=2).
+    pub fn devices(&self) -> Vec<Device> {
+        match &self.stack {
+            Qwen35Stack::Tp2(tp) => tp.group.devices().to_vec(),
+            Qwen35Stack::Resident(_) | Qwen35Stack::Sequential(_) => vec![self.device.clone()],
+        }
+    }
+
+    /// Whether Qwen4 CUDA prefill and speculative verification must serialize token rows one at a
+    /// time. Shared by [`Self::streams_hidden`] (`exact_prefill`) and [`StepModel::single_row_target`]
+    /// so unadapted Qwen4 never regresses to single-row verification on TP=1 or TP=2.
+    pub(crate) fn should_serialize_qwen4_rows(
+        exact_qwen4_rows: bool,
+        has_qwen4_adapter: bool,
+    ) -> bool {
+        exact_qwen4_rows && has_qwen4_adapter
+    }
+
+    /// Whether any resident decoder layer currently carries an installed Qwen4 LoRA adapter.
+    pub(crate) fn has_qwen4_adapter(&self) -> bool {
+        match &self.stack {
+            Qwen35Stack::Resident(layers) => layers.iter().any(DecoderLayer::has_qwen4_adapter),
+            Qwen35Stack::Sequential(_) | Qwen35Stack::Tp2(_) => false,
+        }
     }
 
     /// The streaming loader's observation record, or `None` when decoder layers are held resident.
@@ -5353,7 +5539,7 @@ impl Qwen35Model {
         &self,
     ) -> Option<&std::sync::Arc<crate::residency::StreamObservation>> {
         match &self.stack {
-            Qwen35Stack::Resident(_) => None,
+            Qwen35Stack::Resident(_) | Qwen35Stack::Tp2(_) => None,
             Qwen35Stack::Sequential(s) => Some(s.observation()),
         }
     }
@@ -5366,7 +5552,7 @@ impl Qwen35Model {
     /// The streaming window size when loaded under sequential residency, or `None` when resident.
     pub fn stream_window_size(&self) -> Option<usize> {
         match &self.stack {
-            Qwen35Stack::Resident(_) => None,
+            Qwen35Stack::Resident(_) | Qwen35Stack::Tp2(_) => None,
             Qwen35Stack::Sequential(s) => Some(s.window_size()),
         }
     }
@@ -5383,8 +5569,8 @@ impl Qwen35Model {
     fn resident_layers(&self) -> &[DecoderLayer] {
         match &self.stack {
             Qwen35Stack::Resident(layers) => layers,
-            Qwen35Stack::Sequential(_) => {
-                panic!("resident_layers called on sequential Qwen35Model")
+            Qwen35Stack::Sequential(_) | Qwen35Stack::Tp2(_) => {
+                panic!("resident_layers called on non-single-device-resident Qwen35Model")
             }
         }
     }
@@ -5393,8 +5579,8 @@ impl Qwen35Model {
     fn resident_layers_mut(&mut self) -> &mut [DecoderLayer] {
         match &mut self.stack {
             Qwen35Stack::Resident(layers) => layers,
-            Qwen35Stack::Sequential(_) => {
-                panic!("resident_layers_mut called on sequential Qwen35Model")
+            Qwen35Stack::Sequential(_) | Qwen35Stack::Tp2(_) => {
+                panic!("resident_layers_mut called on non-single-device-resident Qwen35Model")
             }
         }
     }
@@ -5519,7 +5705,7 @@ impl Qwen35Model {
             Qwen35Stack::Resident(layers) => {
                 layers.get(layer_idx)?.projection_ref(layer_idx, projection)
             }
-            Qwen35Stack::Sequential(_) => None,
+            Qwen35Stack::Sequential(_) | Qwen35Stack::Tp2(_) => None,
         }
     }
 
@@ -5532,6 +5718,11 @@ impl Qwen35Model {
         validated: &ValidatedLlmAdapter,
         adapter_weights: &Weights,
     ) -> Result<()> {
+        if self.stack.is_tp2() {
+            return Err(Error::Unsupported(
+                "LoRA adapters are unsupported under tensor_parallel=2".into(),
+            ));
+        }
         if self.cfg.qwen4.is_some() {
             return self.apply_qwen4_adapter(validated, adapter_weights);
         }
@@ -5667,31 +5858,36 @@ impl Qwen35Model {
         self.new_cache_with_checkpoints(REFERENCE_MAX_CHECKPOINTS)
     }
 
-    /// The shape of one linear layer's recurrent state (batch 1) in this model's compute dtype.
-    fn recurrent_shape(&self) -> RecurrentShape {
+    /// The shape of one linear layer's recurrent state (batch 1) in this model's compute dtype on
+    /// `device` (halved per rank under TP=2).
+    fn recurrent_shape_on(&self, device: &Device) -> RecurrentShape {
         let c = &self.cfg;
-        let key_dim = (c.linear_key_head_dim * c.linear_num_key_heads).max(0) as usize;
-        let value_dim = (c.linear_value_head_dim * c.linear_num_value_heads).max(0) as usize;
+        let tp = self.tp_size();
+        let num_k_heads = (c.linear_num_key_heads.max(0) as usize) / tp;
+        let num_v_heads = (c.linear_num_value_heads.max(0) as usize) / tp;
+        let key_dim = (c.linear_key_head_dim.max(0) as usize) * num_k_heads;
+        let value_dim = (c.linear_value_head_dim.max(0) as usize) * num_v_heads;
         let conv_dim = key_dim * 2 + value_dim;
         RecurrentShape {
             conv_dims: (1, c.linear_conv_kernel_dim.max(1) as usize - 1, conv_dim),
             conv_dtype: self.dtype,
             ssm_dims: (
                 1,
-                c.linear_num_value_heads.max(0) as usize,
+                num_v_heads,
                 c.linear_value_head_dim.max(0) as usize,
                 c.linear_key_head_dim.max(0) as usize,
             ),
-            device: self.device.clone(),
+            device: device.clone(),
         }
     }
 
-    /// Bytes of recurrent (Gated DeltaNet) state a cache holding `states` states per linear layer
-    /// occupies: the live state alone for a ring-less cache (`1`), a ring of `depth + 1` slots for
-    /// a cache that can roll back `depth` positions — exactly what
-    /// [`Qwen35Cache::recurrent_bytes`] reports for such a cache, and the term admission prices
-    /// (E6). Saturating.
-    pub fn recurrent_state_bytes(&self, states: usize) -> usize {
+    /// The shape of one linear layer's recurrent state (batch 1) on rank 0 (`&self.device`).
+    fn recurrent_shape(&self) -> RecurrentShape {
+        self.recurrent_shape_on(&self.device)
+    }
+
+    /// Per-device bytes of recurrent (Gated DeltaNet) state for `states` states per linear layer.
+    pub fn per_rank_recurrent_state_bytes(&self, states: usize) -> usize {
         let linear_layers = self
             .visits
             .iter()
@@ -5702,6 +5898,16 @@ impl Qwen35Model {
             .ring_spec(states.max(1) - 1)
             .bytes()
             .saturating_mul(linear_layers)
+    }
+
+    /// Bytes of recurrent (Gated DeltaNet) state a cache holding `states` states per linear layer
+    /// occupies across all ranks: the live state alone for a ring-less cache (`1`), a ring of
+    /// `depth + 1` slots for a cache that can roll back `depth` positions — exactly what
+    /// [`Qwen35Cache::recurrent_bytes`] reports for such a cache, and the term admission prices
+    /// (E6). Saturating.
+    pub fn recurrent_state_bytes(&self, states: usize) -> usize {
+        self.per_rank_recurrent_state_bytes(states)
+            .saturating_mul(self.tp_size())
     }
 
     /// Bytes held by compact rank-1 tree replay metadata across all linear layers for `tree_rows`
@@ -5800,7 +6006,7 @@ impl Qwen35Model {
 
     /// Whether this hybrid decoder supports continuous batched decoding across `B >= 1` slots.
     pub fn is_continuous_capable(&self) -> bool {
-        self.cfg.sensenova_loop.is_none() && self.lm_head.is_some()
+        self.cfg.sensenova_loop.is_none() && self.lm_head.is_some() && !self.stack.is_tp2()
     }
 
     /// A fresh cache for continuous batching whose linear layers keep no checkpoint ring and
@@ -5841,15 +6047,16 @@ impl Qwen35Model {
             paged_kv: Some(PagedKvCache::with_pool(pool, full_layers)),
             tree_workspace: None,
             qwen4: self.qwen4_state(),
+            tp_rank1: None,
         }
     }
 
-    /// A fresh cache whose linear layers can roll back `max_checkpoints` positions (see
-    /// [`Qwen35Cache::rollback_to`]): each keeps a ring of `max_checkpoints + 1` recurrent states
-    /// (`0`: no ring). The rings are allocated by the first forward, or eagerly by
-    /// [`Qwen35Cache::preallocate_recurrent`] (which [`StepModel::new_cache_for`] calls).
-    pub fn new_cache_with_checkpoints(&self, max_checkpoints: usize) -> Qwen35Cache {
-        let shape = self.recurrent_shape();
+    fn build_growing_rank_cache(
+        &self,
+        device: &Device,
+        max_checkpoints: usize,
+    ) -> Qwen35Cache {
+        let shape = self.recurrent_shape_on(device);
         let layers = self
             .visits
             .iter()
@@ -5872,7 +6079,21 @@ impl Qwen35Model {
             paged_kv: None,
             tree_workspace: None,
             qwen4: self.qwen4_state(),
+            tp_rank1: None,
         }
+    }
+
+    /// A fresh cache whose linear layers can roll back `max_checkpoints` positions (see
+    /// [`Qwen35Cache::rollback_to`]): each keeps a ring of `max_checkpoints + 1` recurrent states
+    /// (`0`: no ring). The rings are allocated by the first forward, or eagerly by
+    /// [`Qwen35Cache::preallocate_recurrent`] (which [`StepModel::new_cache_for`] calls).
+    pub fn new_cache_with_checkpoints(&self, max_checkpoints: usize) -> Qwen35Cache {
+        let mut cache = self.build_growing_rank_cache(&self.device, max_checkpoints);
+        if let Qwen35Stack::Tp2(tp) = &self.stack {
+            let dev1 = &tp.group.devices()[1];
+            cache.tp_rank1 = Some(Box::new(self.build_growing_rank_cache(dev1, max_checkpoints)));
+        }
+        cache
     }
 
     /// An upper bound of the bytes a Qwen4 cache keeps for `tokens` positions beside its KV and
@@ -5961,6 +6182,59 @@ impl Qwen35Model {
     /// [`Error::Msg`] (nothing could ever be written); one past the model's
     /// `max_position_embeddings` is [`Error::KvCapacityExceeded`]. Both are refused before
     /// anything is allocated.
+    fn build_static_rank_cache(
+        &self,
+        device: &Device,
+        capacity: usize,
+        max_checkpoints: usize,
+    ) -> Result<Qwen35Cache> {
+        let tp = self.tp_size();
+        let (kv_heads, head_dim) = (
+            (self.cfg.num_kv_heads.max(0) as usize) / tp,
+            self.cfg.head_dim.max(0) as usize,
+        );
+        let shape = self.recurrent_shape_on(device);
+        let mut layers = Vec::with_capacity(self.visits.len());
+        for &i in self.visits.iter() {
+            layers.push(if self.cfg.is_linear(i) {
+                Qwen35LayerCache::Delta(Box::new(Self::delta_slot(&shape, max_checkpoints)))
+            } else {
+                Qwen35LayerCache::StaticAttn(StaticKvCache::new(
+                    1,
+                    1,
+                    kv_heads,
+                    head_dim,
+                    capacity,
+                    self.dtype,
+                    device,
+                )?)
+            });
+        }
+        let positions = self
+            .device_positions_active()
+            .then(|| DevicePositions::new(device))
+            .transpose()?;
+        let qwen4 = match (
+            self.qwen4_state(),
+            self.qwen4_size(capacity, max_checkpoints),
+        ) {
+            (Some(state), Some(size)) => Some(state.with_fixed(size, device)?),
+            (state, _) => state,
+        };
+        Ok(Qwen35Cache {
+            owner: self.visits.clone(),
+            layers,
+            max_checkpoints,
+            recurrent_shape: shape,
+            rope_delta: 0,
+            positions,
+            paged_kv: None,
+            tree_workspace: None,
+            qwen4,
+            tp_rank1: None,
+        })
+    }
+
     pub fn new_static_cache(&self, capacity: usize, max_checkpoints: usize) -> Result<Qwen35Cache> {
         if capacity == 0 {
             return Err(Error::Msg(
@@ -5974,68 +6248,37 @@ impl Qwen35Model {
                 capacity: max_positions,
             });
         }
-        let (kv_heads, head_dim) = (
-            self.cfg.num_kv_heads.max(0) as usize,
-            self.cfg.head_dim.max(0) as usize,
-        );
-        let shape = self.recurrent_shape();
-        let mut layers = Vec::with_capacity(self.visits.len());
-        for &i in self.visits.iter() {
-            layers.push(if self.cfg.is_linear(i) {
-                Qwen35LayerCache::Delta(Box::new(Self::delta_slot(&shape, max_checkpoints)))
-            } else {
-                Qwen35LayerCache::StaticAttn(StaticKvCache::new(
-                    1,
-                    1,
-                    kv_heads,
-                    head_dim,
-                    capacity,
-                    self.dtype,
-                    &self.device,
-                )?)
-            });
+        let mut cache = self.build_static_rank_cache(&self.device, capacity, max_checkpoints)?;
+        if let Qwen35Stack::Tp2(tp) = &self.stack {
+            let dev1 = &tp.group.devices()[1];
+            cache.tp_rank1 = Some(Box::new(self.build_static_rank_cache(
+                dev1,
+                capacity,
+                max_checkpoints,
+            )?));
         }
-        let positions = self
-            .device_positions_active()
-            .then(|| DevicePositions::new(&self.device))
-            .transpose()?;
-        let qwen4 = match (
-            self.qwen4_state(),
-            self.qwen4_size(capacity, max_checkpoints),
-        ) {
-            (Some(state), Some(size)) => Some(state.with_fixed(size, &self.device)?),
-            (state, _) => state,
-        };
-        Ok(Qwen35Cache {
-            owner: self.visits.clone(),
-            layers,
-            max_checkpoints,
-            recurrent_shape: shape,
-            rope_delta: 0,
-            positions,
-            paged_kv: None,
-            tree_workspace: None,
-            qwen4,
-        })
+        Ok(cache)
     }
 
-    /// Peak scratch across layers and their sequential mixer and expert phases.
+    /// Peak scratch across layers and their sequential mixer and expert phases (per rank under TP=2).
     pub(crate) fn moe_workspace(&self) -> MoeWorkspace {
-        match &self.stack {
-            Qwen35Stack::Resident(layers) => {
-                let mut peak = MoeWorkspace::default();
-                for layer in layers {
-                    let Ffn::Moe(moe) = &layer.ffn else { continue };
-                    let mixer = match &layer.mixer {
-                        Mixer::Delta(d) => d.adapters.workspace_per_row(),
-                        Mixer::Attn(a) => a.adapters.workspace_per_row(),
-                    };
-                    let expert = moe.workspace();
-                    peak.routed_per_row = peak.routed_per_row.max(mixer).max(expert.routed_per_row);
-                    peak.gathered_per_row = peak.gathered_per_row.max(expert.gathered_per_row);
-                }
-                peak
+        let scan = |layers: &[DecoderLayer]| {
+            let mut peak = MoeWorkspace::default();
+            for layer in layers {
+                let Ffn::Moe(moe) = &layer.ffn else { continue };
+                let mixer = match &layer.mixer {
+                    Mixer::Delta(d) => d.adapters.workspace_per_row(),
+                    Mixer::Attn(a) => a.adapters.workspace_per_row(),
+                };
+                let expert = moe.workspace();
+                peak.routed_per_row = peak.routed_per_row.max(mixer).max(expert.routed_per_row);
+                peak.gathered_per_row = peak.gathered_per_row.max(expert.gathered_per_row);
             }
+            peak
+        };
+        match &self.stack {
+            Qwen35Stack::Resident(layers) => scan(layers),
+            Qwen35Stack::Tp2(tp) => scan(&tp.ranks[0]),
             Qwen35Stack::Sequential(_) => match self.cfg.moe {
                 Some(moe) => {
                     let hidden = self.cfg.hidden_size.max(0) as u64;
@@ -6074,16 +6317,15 @@ impl Qwen35Model {
             self.cfg.qwen4.as_ref()?,
             self.dtype,
             [prompt, positions, keep],
-            u64::try_from(self.recurrent_state_bytes(1 + keep)).ok()?,
+            u64::try_from(self.per_rank_recurrent_state_bytes(1 + keep)).ok()?,
             head,
             |rows| self.moe_forward_bytes(rows),
         )
     }
 
-    /// Bytes [`new_static_cache`](Self::new_static_cache) preallocates for `capacity` positions:
-    /// K and V for every full-attention layer in the compute dtype — the term admission charges
-    /// for the preallocation (E6). Saturating.
-    pub fn static_kv_bytes(&self, capacity: usize) -> usize {
+    /// Per-device bytes [`new_static_cache`](Self::new_static_cache) preallocates for `capacity`
+    /// positions on one rank (`1 / tp_size` of total KV heads).
+    pub fn per_rank_static_kv_bytes(&self, capacity: usize) -> usize {
         let attention_layers = self
             .visits
             .iter()
@@ -6093,11 +6335,64 @@ impl Qwen35Model {
         StaticKvCache::buffer_bytes(
             attention_layers,
             1,
-            self.cfg.num_kv_heads.max(0) as usize,
+            (self.cfg.num_kv_heads.max(0) as usize) / self.tp_size(),
             self.cfg.head_dim.max(0) as usize,
             capacity,
             self.dtype,
         )
+    }
+
+    /// Bytes [`new_static_cache`](Self::new_static_cache) preallocates for `capacity` positions:
+    /// K and V for every full-attention layer in the compute dtype across all ranks — the term
+    /// admission charges for the preallocation (E6). Saturating.
+    pub fn static_kv_bytes(&self, capacity: usize) -> usize {
+        self.per_rank_static_kv_bytes(capacity)
+            .saturating_mul(self.tp_size())
+    }
+
+    /// Per-device resident bytes allocated by `TreeGraphWorkspace` on one rank.
+    pub fn per_rank_tree_graph_workspace_estimate_bytes(&self, kv_capacity: usize) -> usize {
+        let max_rows = 1 + *TREE_GRAPH_BUCKETS.last().unwrap_or(&16);
+        let conv_elem = self.dtype.size_in_bytes();
+        let c = &self.cfg;
+        let tp = self.tp_size();
+        let conv_kernel = c.linear_conv_kernel_dim.max(1) as usize;
+        let num_k_heads = (c.linear_num_key_heads.max(0) as usize) / tp;
+        let head_k_dim = c.linear_key_head_dim.max(0) as usize;
+        let num_v_heads = (c.linear_num_value_heads.max(0) as usize) / tp;
+        let head_v_dim = c.linear_value_head_dim.max(0) as usize;
+        let conv_dim = num_k_heads * head_k_dim * 2 + num_v_heads * head_v_dim;
+        let replay = DeltaTreeWorkspace::compact_tree_replay_bytes(
+            conv_kernel.saturating_sub(1),
+            conv_dim,
+            self.dtype,
+            num_k_heads,
+            head_k_dim,
+            num_v_heads,
+            head_v_dim,
+            max_rows,
+        );
+        let conv_out = max_rows.saturating_mul(conv_dim).saturating_mul(conv_elem);
+        let linear_layers = self
+            .visits
+            .iter()
+            .copied()
+            .filter(|&physical| self.cfg.is_linear(physical))
+            .count();
+        let delta_bytes = replay
+            .saturating_add(conv_out)
+            .saturating_mul(linear_layers);
+        let attn_mask_bytes = max_rows
+            .saturating_mul(kv_capacity)
+            .saturating_mul(conv_elem);
+        let u32_bytes = DType::U32.size_in_bytes();
+        let staging_bytes = max_rows
+            .saturating_mul(5usize.saturating_add(max_rows))
+            .saturating_add(4)
+            .saturating_mul(u32_bytes);
+        delta_bytes
+            .saturating_add(attn_mask_bytes)
+            .saturating_add(staging_bytes)
     }
 
     /// Select which KV cache [`StepModel::new_cache_for`] builds: [`KvCacheKind::Static`] (the
@@ -6165,6 +6460,11 @@ impl Qwen35Model {
         if candle_quant_kernels::decode_attention::available(&self.device).is_err() {
             return Err("decode_attention_unavailable");
         }
+        if let Qwen35Stack::Tp2(tp) = &self.stack {
+            if candle_quant_kernels::decode_attention::available(&tp.group.devices()[1]).is_err() {
+                return Err("decode_attention_unavailable");
+            }
+        }
         Ok(())
     }
 
@@ -6198,7 +6498,21 @@ impl Qwen35Model {
         self.embed_tokens.device(&self.device)
     }
 
-    fn validate_cache(&self, cache: &Qwen35Cache) -> Result<()> {
+    fn run_tp2_scoped<T>(
+        group: &crate::tp::TpGroup,
+        body: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        group.fork_from_rank0()?;
+        let out = body();
+        let join = group.join_to_rank0();
+        match (out, join) {
+            (Ok(v), Ok(())) => Ok(v),
+            (Err(e), _) => Err(e),
+            (Ok(_), Err(e)) => Err(e),
+        }
+    }
+
+    fn validate_cache_rank(&self, cache: &Qwen35Cache) -> Result<()> {
         if !std::sync::Arc::ptr_eq(&self.visits, &cache.owner)
             || cache.layers.len() != self.visits.len()
         {
@@ -6227,6 +6541,20 @@ impl Qwen35Model {
             ));
         }
         Ok(())
+    }
+
+    fn validate_cache(&self, cache: &Qwen35Cache) -> Result<()> {
+        self.validate_cache_rank(cache)?;
+        match (&self.stack, &cache.tp_rank1) {
+            (Qwen35Stack::Tp2(_), Some(rank1)) => self.validate_cache_rank(rank1),
+            (Qwen35Stack::Tp2(_), None) => Err(Error::Config(
+                "Qwen35Cache: TP=2 decoder requires a TP=2 cache with rank-1 state".into(),
+            )),
+            (_, Some(_)) => Err(Error::Config(
+                "Qwen35Cache: TP=2 cache cannot be used with a single-device decoder".into(),
+            )),
+            (_, None) => Ok(()),
+        }
     }
 
     /// Run the decoder stack over `input_ids` `[B, S]` at sequence `offset`, returning the final
@@ -6300,6 +6628,51 @@ impl Qwen35Model {
         if cache.steps_on_device(s, offset) {
             cache.stage_positions()?;
             cache.begin_forward(s)?;
+            if let Qwen35Stack::Tp2(tp) = &self.stack {
+                let Qwen35Cache {
+                    layers: layers0,
+                    positions: pos0,
+                    tp_rank1,
+                    ..
+                } = cache;
+                let pos0 = pos0.as_ref().expect("checked above");
+                let rank1 = tp_rank1.as_deref_mut().expect("validated TP=2 cache");
+                let pos1 = rank1.positions.as_ref().expect("TP=2 rank1 device positions");
+                let (cos0, sin0) = self
+                    .device_rope
+                    .cos_sin(&pos0.rope_positions(s)?, self.dtype)?;
+                return Self::run_tp2_scoped(&tp.group, || {
+                    let (cos1, sin1) = tp
+                        .rank1_device_rope
+                        .cos_sin(&pos1.rope_positions(s)?, self.dtype)?;
+                    let mut h0 = h;
+                    let mut h1 = tp.group.broadcast_from_rank0(&h0)?;
+                    for (i, &physical) in self.visits.iter().enumerate() {
+                        check(&h0)?;
+                        (h0, h1) = tp::forward_tp2_norms_layer(
+                            &tp.group,
+                            &tp.ranks[0][physical],
+                            &tp.ranks[1][physical],
+                            &h0,
+                            &h1,
+                            &cos0,
+                            &sin0,
+                            &cos1,
+                            &sin1,
+                            &mut layers0[i],
+                            &mut rank1.layers[i],
+                            self.attn_formulation,
+                            Some(pos0),
+                            Some(pos1),
+                            None,
+                            None,
+                        )?;
+                        check(&h0)?;
+                        tap(i, &h0)?;
+                    }
+                    Ok(h0)
+                });
+            }
             let Qwen35Cache {
                 layers, positions, ..
             } = cache;
@@ -6351,11 +6724,8 @@ impl Qwen35Model {
     ) -> Result<(Tensor, Option<Tensor>)> {
         self.validate_cache(cache)?;
         // Continuous text/vision prefill enters here directly, outside a StepRequest.
-        let exact_prefill = self.exact_qwen4_rows
-            && matches!(
-                &self.stack,
-                Qwen35Stack::Resident(layers) if layers.iter().any(DecoderLayer::has_qwen4_adapter)
-            );
+        let exact_prefill =
+            Self::should_serialize_qwen4_rows(self.exact_qwen4_rows, self.has_qwen4_adapter());
         let _prefill =
             (exact_prefill && cache.offset() == 0).then(|| crate::primitives::prefill_scope(true));
         cache.begin_forward(ids.len())?;
@@ -6364,10 +6734,16 @@ impl Qwen35Model {
             layers,
             paged_kv,
             qwen4: state,
+            tp_rank1,
             ..
         } = cache;
         let state = state.as_mut().ok_or_else(DecoderLayer::mismatch)?;
         state.settle()?;
+        if let Some(rank1) = tp_rank1.as_deref_mut() {
+            if let Some(state1) = rank1.qwen4.as_mut() {
+                state1.settle()?;
+            }
+        }
         let (mut mixed, mut rows) = (None, None);
         let (total, mut at) = (ids.len(), 0);
         let keep_rows = match kept {
@@ -6394,9 +6770,6 @@ impl Qwen35Model {
                     .iter()
                     .map(slice)
                     .collect::<candle_core::Result<Vec<_>>>()?;
-                let mut step =
-                    qwen4::Decoder::step_from_rows(vec![&mut *state], &[ids], keep, rows_in);
-                let mut h = qwen4::widen(&embeds, qwen4.streams)?;
                 let mut taps = match kept {
                     KeptRows::Taps(layers, keep) => {
                         let from = total - keep.map_or(total, |k| k.min(total));
@@ -6405,28 +6778,75 @@ impl Qwen35Model {
                     }
                     _ => None,
                 };
-                let mut attn_idx = 0;
-                self.stack
-                    .run_visits(&self.visits, &self.cfg, |i, physical, layer| {
-                        let mut paged = None;
-                        if !self.cfg.is_linear(physical) {
-                            paged = paged_kv.as_mut().map(|kv| (kv, attn_idx));
-                            attn_idx += 1;
+                let h = if let Qwen35Stack::Tp2(tp) = &self.stack {
+                    let dev1 = &tp.group.devices()[1];
+                    let rank1 = tp_rank1.as_deref_mut().expect("validated TP=2 cache");
+                    let state1 = rank1.qwen4.as_mut().ok_or_else(DecoderLayer::mismatch)?;
+                    let embeds1 = embeds.to_device(dev1)?;
+                    let cos1 = cos.to_device(dev1)?;
+                    let sin1 = sin.to_device(dev1)?;
+                    let rows_in1 = rows_in
+                        .iter()
+                        .map(|t| t.to_device(dev1))
+                        .collect::<candle_core::Result<Vec<_>>>()?;
+                    let mut step0 =
+                        qwen4::Decoder::step_from_rows(vec![&mut *state], &[ids], keep, rows_in);
+                    let mut step1 =
+                        qwen4::Decoder::step_from_rows(vec![&mut *state1], &[ids], keep, rows_in1);
+                    Self::run_tp2_scoped(&tp.group, || {
+                        let mut h0 = qwen4::widen(&embeds, qwen4.streams)?;
+                        let mut h1 = qwen4::widen(&embeds1, qwen4.streams)?;
+                        for (i, &physical) in self.visits.iter().enumerate() {
+                            let mut tap = |x: &Tensor| take_input(&mut taps, i, x);
+                            check(&h0)?;
+                            (h0, h1) = tp::forward_tp2_streams_one_layer(
+                                &tp.group,
+                                &tp.ranks[0][physical],
+                                &tp.ranks[1][physical],
+                                &h0,
+                                &h1,
+                                &cos,
+                                &sin,
+                                &cos1,
+                                &sin1,
+                                &mut layers[i],
+                                &mut rank1.layers[i],
+                                &mut step0,
+                                &mut step1,
+                                &mut tap,
+                            )?;
+                            check(&h0)?;
                         }
-                        let mut tap = |x: &Tensor| take_input(&mut taps, i, x);
-                        check(&h)?;
-                        h = layer.forward_streams_one(
-                            &h,
-                            &cos,
-                            &sin,
-                            &mut layers[i],
-                            paged,
-                            &mut step,
-                            &mut tap,
-                        )?;
-                        check(&h)?;
-                        Ok(())
-                    })?;
+                        Ok(h0)
+                    })?
+                } else {
+                    let mut step =
+                        qwen4::Decoder::step_from_rows(vec![&mut *state], &[ids], keep, rows_in);
+                    let mut h = qwen4::widen(&embeds, qwen4.streams)?;
+                    let mut attn_idx = 0;
+                    self.stack
+                        .run_visits(&self.visits, &self.cfg, |i, physical, layer| {
+                            let mut paged = None;
+                            if !self.cfg.is_linear(physical) {
+                                paged = paged_kv.as_mut().map(|kv| (kv, attn_idx));
+                                attn_idx += 1;
+                            }
+                            let mut tap = |x: &Tensor| take_input(&mut taps, i, x);
+                            check(&h)?;
+                            h = layer.forward_streams_one(
+                                &h,
+                                &cos,
+                                &sin,
+                                &mut layers[i],
+                                paged,
+                                &mut step,
+                                &mut tap,
+                            )?;
+                            check(&h)?;
+                            Ok(())
+                        })?;
+                    h
+                };
                 store_prefill_rows(&mut mixed, qwen4.mixer.mix(&h)?, total, at)?;
                 let retained = match (kept, taps) {
                     (KeptRows::Streams, _) => Some(h),
@@ -6455,11 +6875,31 @@ impl Qwen35Model {
         ids: &[u32],
     ) -> Result<()> {
         cache.stage_positions()?;
-        let state = cache.qwen4.as_mut().ok_or_else(DecoderLayer::mismatch)?;
         let embed = |ids: &[u32]| {
             let _timed = part("token embeddings", &self.device);
             self.embed_host_ids(ids, 1)
         };
+        if let Qwen35Stack::Tp2(tp) = &self.stack {
+            let Qwen35Cache {
+                qwen4: state0,
+                tp_rank1,
+                ..
+            } = cache;
+            let state0 = state0.as_mut().ok_or_else(DecoderLayer::mismatch)?;
+            let state1 = tp_rank1
+                .as_deref_mut()
+                .and_then(|r| r.qwen4.as_mut())
+                .ok_or_else(DecoderLayer::mismatch)?;
+            return qwen4.stage_pair(
+                state0,
+                state1,
+                ids,
+                embed,
+                self.dtype,
+                tp.group.devices(),
+            );
+        }
+        let state = cache.qwen4.as_mut().ok_or_else(DecoderLayer::mismatch)?;
         qwen4.stage(state, ids, embed, self.dtype, &self.device)
     }
 
@@ -6475,6 +6915,83 @@ impl Qwen35Model {
     ) -> Result<(Tensor, Option<Tensor>)> {
         let s = input_ids.dim(1)?;
         cache.begin_forward(s)?;
+        if let Qwen35Stack::Tp2(tp) = &self.stack {
+            let Qwen35Cache {
+                layers: layers0,
+                positions: Some(pos0),
+                qwen4: Some(state0),
+                tp_rank1: Some(rank1),
+                ..
+            } = cache
+            else {
+                return Err(DecoderLayer::mismatch());
+            };
+            let Qwen35Cache {
+                layers: layers1,
+                positions: Some(pos1),
+                qwen4: Some(state1),
+                ..
+            } = rank1.as_mut()
+            else {
+                return Err(DecoderLayer::mismatch());
+            };
+            let fixed0 = state0.staged(s).ok_or_else(|| state0.not_staged(s))?;
+            let fixed1 = state1.staged(s).ok_or_else(|| state1.not_staged(s))?;
+            let mut taps = match kept {
+                KeptRows::Taps(layers, keep) => Some(Taps::new(layers, keep)),
+                _ => None,
+            };
+            let h0 = Self::run_tp2_scoped(&tp.group, || {
+                let timed = part("RoPE tables", &self.device);
+                let (cos0, sin0) = self
+                    .device_rope
+                    .cos_sin(&pos0.rope_positions(s)?, self.dtype)?;
+                let (cos1, sin1) = tp
+                    .rank1_device_rope
+                    .cos_sin(&pos1.rope_positions(s)?, self.dtype)?;
+                let mut h0 = qwen4::widen(&fixed0.embeds(s)?, qwen4.streams)?;
+                let mut h1 = qwen4::widen(&fixed1.embeds(s)?, qwen4.streams)?;
+                drop(timed);
+                let vis0 = fixed0.visible(s)?;
+                let vis1 = fixed1.visible(s)?;
+                let mut at = [0, 0];
+                for (i, &physical) in self.visits.iter().enumerate() {
+                    let mut tap = |x: &Tensor| take_input(&mut taps, i, x);
+                    check(&h0)?;
+                    (h0, h1) = tp::forward_tp2_streams_at_layer(
+                        &tp.group,
+                        &tp.ranks[0][physical],
+                        &tp.ranks[1][physical],
+                        &h0,
+                        &h1,
+                        &cos0,
+                        &sin0,
+                        &cos1,
+                        &sin1,
+                        &mut layers0[i],
+                        &mut layers1[i],
+                        pos0,
+                        pos1,
+                        fixed0,
+                        fixed1,
+                        vis0.as_ref(),
+                        vis1.as_ref(),
+                        &mut at,
+                        &mut tap,
+                    )?;
+                    check(&h0)?;
+                }
+                Ok(h0)
+            })?;
+            let mixed = qwen4.mixer.mix(&h0)?;
+            state0.advance(s)?;
+            state1.advance(s)?;
+            let rows = match (kept, taps) {
+                (KeptRows::Streams, _) => Some(h0),
+                (_, taps) => taps.map(|t| t.finish(self.cfg.num_layers)).transpose()?,
+            };
+            return Ok((mixed, rows));
+        }
         let Qwen35Cache {
             layers,
             positions: Some(positions),
@@ -6657,6 +7174,49 @@ impl Qwen35Model {
         check(embeds)?;
         let decode_start = self.decode_start(cache, embeds.dim(1)?)?;
         cache.begin_forward(embeds.dim(1)?)?;
+        if let Qwen35Stack::Tp2(tp) = &self.stack {
+            let dev1 = &tp.group.devices()[1];
+            let cos1 = cos.to_device(dev1)?;
+            let sin1 = sin.to_device(dev1)?;
+            let start1 = decode_start
+                .as_ref()
+                .map(|s| s.to_device(dev1))
+                .transpose()?;
+            let Qwen35Cache {
+                layers: layers0,
+                tp_rank1,
+                ..
+            } = cache;
+            let rank1 = tp_rank1.as_deref_mut().expect("validated TP=2 cache");
+            return Self::run_tp2_scoped(&tp.group, || {
+                let mut h0 = embeds.clone();
+                let mut h1 = tp.group.broadcast_from_rank0(&h0)?;
+                for (i, &physical) in self.visits.iter().enumerate() {
+                    check(&h0)?;
+                    (h0, h1) = tp::forward_tp2_norms_layer(
+                        &tp.group,
+                        &tp.ranks[0][physical],
+                        &tp.ranks[1][physical],
+                        &h0,
+                        &h1,
+                        cos,
+                        sin,
+                        &cos1,
+                        &sin1,
+                        &mut layers0[i],
+                        &mut rank1.layers[i],
+                        self.attn_formulation,
+                        None,
+                        None,
+                        decode_start.as_ref(),
+                        start1.as_ref(),
+                    )?;
+                    check(&h0)?;
+                    tap(i, &h0)?;
+                }
+                Ok(h0)
+            });
+        }
         let mut h = embeds.clone();
         let Qwen35Cache {
             layers, paged_kv, ..
@@ -7367,26 +7927,23 @@ impl Qwen35Model {
                         self.dtype,
                         &self.device,
                     )?;
-                    let mut h = h0.narrow(1, start, len)?;
+                    let h_in = h0.narrow(1, start, len)?;
                     let n = end.saturating_sub(from).min(len);
                     let mut piece_taps = (n > 0).then(|| Taps::new(layers, Some(n)));
-                    self.stack
-                        .run_visits(&self.visits, &self.cfg, |i, _physical, layer| {
-                            h = layer.forward(
-                                &h,
-                                &cos,
-                                &sin,
-                                &mut cache.layers[i],
-                                self.attn_formulation,
-                            )?;
-                            if let Some(feature) = deepstack_piece.get(i) {
-                                h = deepstack::add_visual_features(&h, mask_piece, feature)?;
-                            }
+                    let h = self.run_norms_deepstack_pass(
+                        &h_in,
+                        &cos,
+                        &sin,
+                        cache,
+                        mask_piece,
+                        &deepstack_piece,
+                        &mut |i, x| {
                             if let Some(t) = piece_taps.as_mut() {
-                                t.take(i, &h)?;
+                                t.take(i, x)?;
                             }
                             Ok(())
-                        })?;
+                        },
+                    )?;
                     if let Some(t) = piece_taps {
                         tap_pieces.push(t.finish(self.cfg.num_layers)?);
                     }
@@ -7410,19 +7967,107 @@ impl Qwen35Model {
             self.dtype,
             &self.device,
         )?;
-        let mut h = h0;
-        cache.begin_forward(h.dim(1)?)?;
+        cache.begin_forward(h0.dim(1)?)?;
         let mut taps = Taps::new(layers, keep);
+        let h = self.run_norms_deepstack_pass(
+            &h0,
+            &cos,
+            &sin,
+            cache,
+            visual_pos_mask,
+            deepstack,
+            &mut |i, x| taps.take(i, x),
+        )?;
+        Ok((self.project_last(&h)?, taps.finish(self.cfg.num_layers)?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_norms_deepstack_pass(
+        &self,
+        embeds: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        cache: &mut Qwen35Cache,
+        visual_pos_mask: &[bool],
+        deepstack: &[Tensor],
+        tap: &mut dyn FnMut(usize, &Tensor) -> Result<()>,
+    ) -> Result<Tensor> {
+        if let Qwen35Stack::Tp2(tp) = &self.stack {
+            let dev1 = &tp.group.devices()[1];
+            let cos1 = cos.to_device(dev1)?;
+            let sin1 = sin.to_device(dev1)?;
+            let deepstack1: Vec<Tensor> = deepstack
+                .iter()
+                .map(|f| f.to_device(dev1))
+                .collect::<candle_core::Result<Vec<_>>>()?;
+            let Qwen35Cache {
+                layers: layers0,
+                tp_rank1,
+                ..
+            } = cache;
+            let rank1 = tp_rank1.as_deref_mut().expect("validated TP=2 cache");
+            return Self::run_tp2_scoped(&tp.group, || {
+                let mut h0 = embeds.clone();
+                let mut h1 = tp.group.broadcast_from_rank0(&h0)?;
+                for (i, &physical) in self.visits.iter().enumerate() {
+                    (h0, h1) = tp::forward_tp2_norms_layer(
+                        &tp.group,
+                        &tp.ranks[0][physical],
+                        &tp.ranks[1][physical],
+                        &h0,
+                        &h1,
+                        cos,
+                        sin,
+                        &cos1,
+                        &sin1,
+                        &mut layers0[i],
+                        &mut rank1.layers[i],
+                        self.attn_formulation,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )?;
+                    if let Some(feature) = deepstack.get(i) {
+                        h0 = deepstack::add_visual_features(&h0, visual_pos_mask, feature)?;
+                        h1 = deepstack::add_visual_features(&h1, visual_pos_mask, &deepstack1[i])?;
+                    }
+                    tap(i, &h0)?;
+                }
+                Ok(h0)
+            });
+        }
+        let Qwen35Cache {
+            layers, paged_kv, ..
+        } = cache;
+        let mut attn_idx = 0usize;
+        let mut h = embeds.clone();
         self.stack
-            .run_visits(&self.visits, &self.cfg, |i, _physical, layer| {
-                h = layer.forward(&h, &cos, &sin, &mut cache.layers[i], self.attn_formulation)?;
+            .run_visits(&self.visits, &self.cfg, |i, physical, layer| {
+                let paged = if !self.cfg.is_linear(physical) {
+                    let idx = attn_idx;
+                    attn_idx += 1;
+                    paged_kv.as_mut().map(|p| (p, idx))
+                } else {
+                    None
+                };
+                h = layer.forward_with_paged(
+                    &h,
+                    cos,
+                    sin,
+                    &mut layers[i],
+                    self.attn_formulation,
+                    None,
+                    None,
+                    paged,
+                )?;
                 if let Some(feature) = deepstack.get(i) {
                     h = deepstack::add_visual_features(&h, visual_pos_mask, feature)?;
                 }
-                taps.take(i, &h)?;
+                tap(i, &h)?;
                 Ok(())
             })?;
-        Ok((self.project_last(&h)?, taps.finish(self.cfg.num_layers)?))
+        Ok(h)
     }
 
     /// [`StepModel::forward_tree`] with **hidden-state taps** (SW-7198): every row's logits and
@@ -7456,19 +8101,60 @@ impl Qwen35Model {
         let mask_bytes = tensor_bytes(&mask);
         let positions = tree.positions(base + cache.rope_delta());
         let (cos, sin) = self.rope.cos_sin_at(&positions, self.dtype, &self.device)?;
-        let mut h = self
+        let h_embed = self
             .embed_tokens
             .forward(&tree.ids(&self.device)?)?
             .to_dtype(self.dtype)?;
         let mut taps = layers.map(|layers| Taps::new(layers, None));
-        self.stack
-            .run_visits(&self.visits, &self.cfg, |i, _physical, layer| {
-                h = layer.forward_tree(&h, &cos, &sin, &mut cache.layers[i], &plan, &mask)?;
-                if let Some(taps) = taps.as_mut() {
-                    taps.take(i, &h)?;
+        let h = if let Qwen35Stack::Tp2(tp) = &self.stack {
+            let dev1 = &tp.group.devices()[1];
+            let cos1 = cos.to_device(dev1)?;
+            let sin1 = sin.to_device(dev1)?;
+            let mask1 = mask.to_device(dev1)?;
+            let Qwen35Cache {
+                layers: layers0,
+                tp_rank1,
+                ..
+            } = cache;
+            let rank1 = tp_rank1.as_deref_mut().expect("validated TP=2 cache");
+            Self::run_tp2_scoped(&tp.group, || {
+                let mut h0 = h_embed;
+                let mut h1 = tp.group.broadcast_from_rank0(&h0)?;
+                for (i, &physical) in self.visits.iter().enumerate() {
+                    (h0, h1) = tp::forward_tp2_tree_layer(
+                        &tp.group,
+                        &tp.ranks[0][physical],
+                        &tp.ranks[1][physical],
+                        &h0,
+                        &h1,
+                        &cos,
+                        &sin,
+                        &cos1,
+                        &sin1,
+                        &mut layers0[i],
+                        &mut rank1.layers[i],
+                        &plan,
+                        &mask,
+                        &mask1,
+                    )?;
+                    if let Some(taps) = taps.as_mut() {
+                        taps.take(i, &h0)?;
+                    }
                 }
-                Ok(())
-            })?;
+                Ok(h0)
+            })?
+        } else {
+            let mut h = h_embed;
+            self.stack
+                .run_visits(&self.visits, &self.cfg, |i, _physical, layer| {
+                    h = layer.forward_tree(&h, &cos, &sin, &mut cache.layers[i], &plan, &mask)?;
+                    if let Some(taps) = taps.as_mut() {
+                        taps.take(i, &h)?;
+                    }
+                    Ok(())
+                })?;
+            h
+        };
         let normalized = self.normalize(&h)?;
         let logits = self.project_normalized(&normalized)?;
         let hidden = match taps {
@@ -7489,6 +8175,34 @@ impl Qwen35Model {
         layers: &[usize],
     ) -> Result<TreeOutput> {
         self.forward_tree_bucket_internal(cache, bucket, true, Some(layers))
+    }
+
+    fn tree_graph_bucket_check_rank(
+        &self,
+        model_layers: &[DecoderLayer],
+        cache_layers: &[Qwen35LayerCache],
+        device: &Device,
+        padded_rows: usize,
+    ) -> Result<bool> {
+        for (&physical, slot) in self.visits.iter().zip(cache_layers.iter()) {
+            let layer = &model_layers[physical];
+            if layer.norms()?.routers.is_some() {
+                return Ok(false);
+            }
+            match (&layer.mixer, slot) {
+                (Mixer::Delta(d), Qwen35LayerCache::Delta(c)) => {
+                    if d.f32_gate.is_some()
+                        || c.ring_spec().is_none()
+                        || !tree_verify_serves_layer(device, d.conv_kernel, d.head_k_dim, padded_rows)
+                    {
+                        return Ok(false);
+                    }
+                }
+                (Mixer::Attn(_), Qwen35LayerCache::StaticAttn(_)) => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     fn tree_graph_bucket_impl(
@@ -7518,37 +8232,49 @@ impl Qwen35Model {
         if (base as usize).saturating_add(padded_rows) > kv_cap {
             return Ok(None);
         }
-        let Qwen35Stack::Resident(model_layers) = &self.stack else {
-            return Ok(None);
-        };
-        for (&physical, slot) in self.visits.iter().zip(cache.layers.iter()) {
-            let layer = &model_layers[physical];
-            if layer.norms()?.routers.is_some() {
-                return Ok(None);
-            }
-            match (&layer.mixer, slot) {
-                (Mixer::Delta(d), Qwen35LayerCache::Delta(c)) => {
-                    if d.f32_gate.is_some()
-                        || c.ring_spec().is_none()
-                        || !tree_verify_serves_layer(
-                            &self.device,
-                            d.conv_kernel,
-                            d.head_k_dim,
-                            padded_rows,
-                        )
-                    {
-                        return Ok(None);
-                    }
+        match &self.stack {
+            Qwen35Stack::Resident(model_layers) => {
+                if !self.tree_graph_bucket_check_rank(
+                    model_layers,
+                    &cache.layers,
+                    &self.device,
+                    padded_rows,
+                )? {
+                    return Ok(None);
                 }
-                (Mixer::Attn(_), Qwen35LayerCache::StaticAttn(_)) => {}
-                _ => return Ok(None),
             }
+            Qwen35Stack::Tp2(tp) => {
+                let Some(rank1) = cache.tp_rank1.as_deref() else {
+                    return Ok(None);
+                };
+                if rank1.positions.is_none()
+                    || !self.tree_graph_bucket_check_rank(
+                        &tp.ranks[0],
+                        &cache.layers,
+                        &tp.group.devices()[0],
+                        padded_rows,
+                    )?
+                    || !self.tree_graph_bucket_check_rank(
+                        &tp.ranks[1],
+                        &rank1.layers,
+                        &tp.group.devices()[1],
+                        padded_rows,
+                    )?
+                {
+                    return Ok(None);
+                }
+            }
+            Qwen35Stack::Sequential(_) => return Ok(None),
         }
         Ok(Some(bucket))
     }
 
-    fn prepare_tree_workspace_impl(&self, cache: &mut Qwen35Cache) -> Result<()> {
-        self.validate_cache(cache)?;
+    fn prepare_tree_workspace_rank(
+        &self,
+        model_layers: &[DecoderLayer],
+        cache: &mut Qwen35Cache,
+        device: &Device,
+    ) -> Result<()> {
         if cache.tree_workspace.is_some() {
             return Ok(());
         }
@@ -7558,13 +8284,8 @@ impl Qwen35Model {
                 "Qwen35Model::prepare_tree_workspace: requires static KV cache".into(),
             )
         })?;
-        let shared = BucketWorkspace::new(max_rows, kv_capacity, self.dtype, &self.device)?;
+        let shared = BucketWorkspace::new(max_rows, kv_capacity, self.dtype, device)?;
         let mut delta = Vec::new();
-        let Qwen35Stack::Resident(model_layers) = &self.stack else {
-            return Err(Error::Unsupported(
-                "Qwen35Model::prepare_tree_workspace: requires resident layer stack".into(),
-            ));
-        };
         for &physical in self.visits.iter() {
             if let Mixer::Delta(d) = &model_layers[physical].mixer {
                 delta.push(DeltaTreeWorkspace::new(
@@ -7576,12 +8297,29 @@ impl Qwen35Model {
                     d.num_v_heads,
                     d.head_v_dim,
                     max_rows,
-                    &self.device,
+                    device,
                 )?);
             }
         }
         cache.tree_workspace = Some(TreeGraphWorkspace { shared, delta });
         Ok(())
+    }
+
+    fn prepare_tree_workspace_impl(&self, cache: &mut Qwen35Cache) -> Result<()> {
+        self.validate_cache(cache)?;
+        match &self.stack {
+            Qwen35Stack::Resident(model_layers) => {
+                self.prepare_tree_workspace_rank(model_layers, cache, &self.device)
+            }
+            Qwen35Stack::Tp2(tp) => {
+                self.prepare_tree_workspace_rank(&tp.ranks[0], cache, &tp.group.devices()[0])?;
+                let rank1 = cache.tp_rank1.as_deref_mut().expect("validated TP=2 cache");
+                self.prepare_tree_workspace_rank(&tp.ranks[1], rank1, &tp.group.devices()[1])
+            }
+            Qwen35Stack::Sequential(_) => Err(Error::Unsupported(
+                "Qwen35Model::prepare_tree_workspace: requires resident layer stack".into(),
+            )),
+        }
     }
 
     fn stage_tree_verify_impl(
@@ -7602,7 +8340,16 @@ impl Qwen35Model {
         let ws = cache.tree_workspace.as_ref().ok_or_else(|| {
             Error::Msg("Qwen35Model::stage_tree_verify: tree workspace not prepared".into())
         })?;
-        ws.shared.stage(base, rope_delta, tree, bucket + 1)
+        ws.shared.stage(base, rope_delta, tree, bucket + 1)?;
+        if let Some(rank1) = cache.tp_rank1.as_deref() {
+            let ws1 = rank1.tree_workspace.as_ref().ok_or_else(|| {
+                Error::Msg(
+                    "Qwen35Model::stage_tree_verify: rank1 tree workspace not prepared".into(),
+                )
+            })?;
+            ws1.shared.stage(base, rope_delta, tree, bucket + 1)?;
+        }
+        Ok(())
     }
 
     fn forward_tree_bucket_internal(
@@ -7624,6 +8371,7 @@ impl Qwen35Model {
             layers: cache_layers,
             positions,
             tree_workspace,
+            tp_rank1,
             ..
         } = cache;
         let positions = positions.as_ref().ok_or_else(|| {
@@ -7635,52 +8383,129 @@ impl Qwen35Model {
         let (ids, rope_pos, parents, vis, mask_view) = ws.shared.views(padded_rows)?;
         let mask_bytes = tensor_bytes(&mask_view);
         let start = positions.start()?;
-        candle_quant_kernels::gdn_tree_attn_mask(&vis, &start, &mask_view)?;
-        let (cos, sin) = self.device_rope.cos_sin(&rope_pos, self.dtype)?;
-        let mut h = self.embed_tokens.forward(&ids)?.to_dtype(self.dtype)?;
+        let h_embed = self.embed_tokens.forward(&ids)?.to_dtype(self.dtype)?;
         let mut taps = layers.map(|l| Taps::new(l, None));
-        let Qwen35Stack::Resident(model_layers) = &self.stack else {
-            return Err(Error::Unsupported(
-                "Qwen35Model::forward_tree_bucket: requires resident layer stack".into(),
-            ));
-        };
-        let mut delta_idx = 0usize;
-        for (i, (&physical, slot)) in self.visits.iter().zip(cache_layers.iter_mut()).enumerate() {
-            let layer = &model_layers[physical];
-            let norms = layer.norms()?;
-            if norms.routers.is_some() {
-                return Err(Error::Unsupported(SENSENOVA_TREE_UNSUPPORTED.into()));
-            }
-            let normed = rms_norm(&h, &norms.input_ln, layer.eps)?;
-            let r =
-                match (&layer.mixer, slot) {
-                    (Mixer::Delta(d), Qwen35LayerCache::Delta(c)) => {
-                        let dws = ws.delta.get(delta_idx).ok_or_else(|| {
-                            Error::Msg(
-                                "Qwen35Model::forward_tree_bucket: delta workspace index mismatch"
-                                    .into(),
-                            )
-                        })?;
-                        delta_idx += 1;
-                        d.forward_tree_bucket(&normed, c, positions, &parents, dws, padded_rows)?
+        let h = match &self.stack {
+            Qwen35Stack::Resident(model_layers) => {
+                candle_quant_kernels::gdn_tree_attn_mask(&vis, &start, &mask_view)?;
+                let (cos, sin) = self.device_rope.cos_sin(&rope_pos, self.dtype)?;
+                let mut h = h_embed;
+                let mut delta_idx = 0usize;
+                for (i, (&physical, slot)) in
+                    self.visits.iter().zip(cache_layers.iter_mut()).enumerate()
+                {
+                    let layer = &model_layers[physical];
+                    let norms = layer.norms()?;
+                    if norms.routers.is_some() {
+                        return Err(Error::Unsupported(SENSENOVA_TREE_UNSUPPORTED.into()));
                     }
-                    (Mixer::Attn(a), Qwen35LayerCache::StaticAttn(s)) => a.forward(
-                        &normed,
-                        &cos,
-                        &sin,
-                        KvSlot::IndexedTree(s, &start, &mask_view),
-                        AttnFormulation::Gqa,
-                    )?,
-                    _ => return Err(Error::Msg(
-                        "Qwen35Model::forward_tree_bucket: requires static KV and DeltaNet slots"
-                            .into(),
-                    )),
-                };
-            h = layer.finish(&h, &r)?;
-            if let Some(taps) = taps.as_mut() {
-                taps.take(i, &h)?;
+                    let normed = rms_norm(&h, &norms.input_ln, layer.eps)?;
+                    let r = match (&layer.mixer, slot) {
+                        (Mixer::Delta(d), Qwen35LayerCache::Delta(c)) => {
+                            let dws = ws.delta.get(delta_idx).ok_or_else(|| {
+                                Error::Msg(
+                                    "Qwen35Model::forward_tree_bucket: delta workspace index mismatch"
+                                        .into(),
+                                )
+                            })?;
+                            delta_idx += 1;
+                            d.forward_tree_bucket(&normed, c, positions, &parents, dws, padded_rows)?
+                        }
+                        (Mixer::Attn(a), Qwen35LayerCache::StaticAttn(s)) => a.forward(
+                            &normed,
+                            &cos,
+                            &sin,
+                            KvSlot::IndexedTree(s, &start, &mask_view),
+                            AttnFormulation::Gqa,
+                        )?,
+                        _ => {
+                            return Err(Error::Msg(
+                                "Qwen35Model::forward_tree_bucket: requires static KV and DeltaNet slots"
+                                    .into(),
+                            ))
+                        }
+                    };
+                    h = layer.finish(&h, &r)?;
+                    if let Some(taps) = taps.as_mut() {
+                        taps.take(i, &h)?;
+                    }
+                }
+                h
             }
-        }
+            Qwen35Stack::Tp2(tp) => {
+                let rank1 = tp_rank1.as_deref_mut().expect("validated TP=2 cache");
+                let pos1 = rank1.positions.as_ref().ok_or_else(|| {
+                    Error::Unsupported(
+                        "Qwen35Model::forward_tree_bucket: rank1 requires device positions".into(),
+                    )
+                })?;
+                let ws1 = rank1.tree_workspace.as_ref().ok_or_else(|| {
+                    Error::Msg(
+                        "Qwen35Model::forward_tree_bucket: rank1 tree workspace not prepared"
+                            .into(),
+                    )
+                })?;
+                let (_ids1, rope_pos1, parents1, vis1, mask_view1) =
+                    ws1.shared.views(padded_rows)?;
+                let start1 = pos1.start()?;
+                Self::run_tp2_scoped(&tp.group, || {
+                    candle_quant_kernels::gdn_tree_attn_mask(&vis, &start, &mask_view)?;
+                    candle_quant_kernels::gdn_tree_attn_mask(&vis1, &start1, &mask_view1)?;
+                    let (cos0, sin0) = self.device_rope.cos_sin(&rope_pos, self.dtype)?;
+                    let (cos1, sin1) = tp.rank1_device_rope.cos_sin(&rope_pos1, self.dtype)?;
+                    let mut h0 = h_embed;
+                    let mut h1 = tp.group.broadcast_from_rank0(&h0)?;
+                    let mut delta_idx = 0usize;
+                    for (i, &physical) in self.visits.iter().enumerate() {
+                        let layer0 = &tp.ranks[0][physical];
+                        let layer1 = &tp.ranks[1][physical];
+                        if layer0.norms()?.routers.is_some() {
+                            return Err(Error::Unsupported(SENSENOVA_TREE_UNSUPPORTED.into()));
+                        }
+                        let (dws0, dws1) = if matches!(layer0.mixer, Mixer::Delta(_)) {
+                            let idx = delta_idx;
+                            delta_idx += 1;
+                            (ws.delta.get(idx), ws1.delta.get(idx))
+                        } else {
+                            (None, None)
+                        };
+                        (h0, h1) = tp::forward_tp2_tree_bucket_layer(
+                            &tp.group,
+                            layer0,
+                            layer1,
+                            &h0,
+                            &h1,
+                            &cos0,
+                            &sin0,
+                            &cos1,
+                            &sin1,
+                            &mut cache_layers[i],
+                            &mut rank1.layers[i],
+                            positions,
+                            pos1,
+                            &start,
+                            &start1,
+                            &parents,
+                            &parents1,
+                            &mask_view,
+                            &mask_view1,
+                            dws0,
+                            dws1,
+                            padded_rows,
+                        )?;
+                        if let Some(taps) = taps.as_mut() {
+                            taps.take(i, &h0)?;
+                        }
+                    }
+                    Ok(h0)
+                })?
+            }
+            Qwen35Stack::Sequential(_) => {
+                return Err(Error::Unsupported(
+                    "Qwen35Model::forward_tree_bucket: requires resident layer stack".into(),
+                ))
+            }
+        };
         let normalized = self.normalize(&h)?;
         let logits = self.project_normalized(&normalized)?;
         let hidden = match taps {
@@ -7693,15 +8518,12 @@ impl Qwen35Model {
         })
     }
 
-    fn attach_tree_replay_impl(
-        &self,
+    fn attach_tree_replay_rank(
         cache: &mut Qwen35Cache,
-        tree: &TreeVerify<'_>,
-        bucket: usize,
+        plan: &TreePlan,
+        padded_rows: usize,
         is_graph_replay: bool,
     ) -> Result<()> {
-        let padded_rows = bucket + 1;
-        let plan = TreePlan::new(tree.tree);
         let Qwen35Cache {
             layers,
             tree_workspace,
@@ -7721,7 +8543,7 @@ impl Qwen35Model {
                         )
                     })?;
                     delta_idx += 1;
-                    let windows = tree_conv_windows(&plan, dws.conv_kernel());
+                    let windows = tree_conv_windows(plan, dws.conv_kernel());
                     c.attach_tree_replay(dws, windows)?;
                 }
                 Qwen35LayerCache::StaticAttn(s) => {
@@ -7736,6 +8558,22 @@ impl Qwen35Model {
                     ));
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn attach_tree_replay_impl(
+        &self,
+        cache: &mut Qwen35Cache,
+        tree: &TreeVerify<'_>,
+        bucket: usize,
+        is_graph_replay: bool,
+    ) -> Result<()> {
+        let padded_rows = bucket + 1;
+        let plan = TreePlan::new(tree.tree);
+        Self::attach_tree_replay_rank(cache, &plan, padded_rows, is_graph_replay)?;
+        if let Some(rank1) = cache.tp_rank1.as_deref_mut() {
+            Self::attach_tree_replay_rank(rank1, &plan, padded_rows, is_graph_replay)?;
         }
         Ok(())
     }
@@ -8180,36 +9018,15 @@ impl Qwen35Model {
                         &self.device,
                     )?;
                     let h_piece_in = h0.narrow(1, start, len)?;
-                    let Qwen35Cache {
-                        layers, paged_kv, ..
-                    } = cache;
-                    let mut attn_idx = 0usize;
-                    let mut h_piece = h_piece_in;
-                    self.stack
-                        .run_visits(&self.visits, &self.cfg, |i, physical, layer| {
-                            let paged = if !self.cfg.is_linear(physical) {
-                                let idx = attn_idx;
-                                attn_idx += 1;
-                                paged_kv.as_mut().map(|p| (p, idx))
-                            } else {
-                                None
-                            };
-                            h_piece = layer.forward_with_paged(
-                                &h_piece,
-                                &cos,
-                                &sin,
-                                &mut layers[i],
-                                self.attn_formulation,
-                                None,
-                                None,
-                                paged,
-                            )?;
-                            if let Some(feature) = deepstack_piece.get(i) {
-                                h_piece =
-                                    deepstack::add_visual_features(&h_piece, mask_piece, feature)?;
-                            }
-                            Ok(())
-                        })?;
+                    let h_piece = self.run_norms_deepstack_pass(
+                        &h_piece_in,
+                        &cos,
+                        &sin,
+                        cache,
+                        mask_piece,
+                        &deepstack_piece,
+                        &mut |_, _| Ok(()),
+                    )?;
                     if keep_all || end == s {
                         pieces.push(h_piece);
                     }
@@ -8229,35 +9046,15 @@ impl Qwen35Model {
             &self.device,
         )?;
         cache.begin_forward(s)?;
-        let Qwen35Cache {
-            layers, paged_kv, ..
-        } = cache;
-        let mut attn_idx = 0usize;
-        let mut h = h0;
-        self.stack
-            .run_visits(&self.visits, &self.cfg, |i, physical, layer| {
-                let paged = if !self.cfg.is_linear(physical) {
-                    let idx = attn_idx;
-                    attn_idx += 1;
-                    paged_kv.as_mut().map(|p| (p, idx))
-                } else {
-                    None
-                };
-                h = layer.forward_with_paged(
-                    &h,
-                    &cos,
-                    &sin,
-                    &mut layers[i],
-                    self.attn_formulation,
-                    None,
-                    None,
-                    paged,
-                )?;
-                if let Some(feature) = deepstack.get(i) {
-                    h = deepstack::add_visual_features(&h, visual_pos_mask, feature)?;
-                }
-                Ok(())
-            })?;
+        let h = self.run_norms_deepstack_pass(
+            &h0,
+            &cos,
+            &sin,
+            cache,
+            visual_pos_mask,
+            deepstack,
+            &mut |_, _| Ok(()),
+        )?;
         Ok((h, None))
     }
 
@@ -8321,6 +9118,68 @@ impl Qwen35Model {
         Ok((self.project_normalized_last(&normed)?, hidden))
     }
 
+    /// Build a TP=2 tensor-parallel Qwen3.5 / Qwen3.8 / Qwen4 decoder streaming each layer from
+    /// `source` onto host CPU, sharding weights directly onto `devices = [dev0, dev1]` before
+    /// horizontal fusion, and dropping each layer's CPU tensors before reading the next (`SW-7362`).
+    ///
+    /// `trunk` must hold the non-layer tensors (`embed_tokens`, `norm` / Qwen4 `hyper_connection_mixer`,
+    /// `lm_head`) on `devices[0]`.
+    pub fn from_source_tp2(
+        trunk: &mut Weights,
+        source: crate::residency::StreamedWeightsSource,
+        prefix: &str,
+        cfg: Qwen35Config,
+        format: Option<&ProjectionFormat>,
+        devices: [Device; 2],
+    ) -> Result<Self> {
+        let dtype = compute_dtype(&devices[0]);
+        let _plan = crate::tp::validate_qwen35_tp2(&cfg, format)?;
+        let group = std::sync::Arc::new(crate::tp::TpGroup::new_cuda(
+            devices,
+            cfg.hidden_size.max(0) as usize,
+            dtype,
+        )?);
+        Self::from_weights_dtype_impl(
+            WeightsAccess::Consuming(trunk),
+            prefix,
+            cfg,
+            format,
+            dtype,
+            None,
+            StackSource::Tp2 {
+                group,
+                source: Some(source),
+            },
+            true,
+        )
+    }
+
+    /// Build a TP=2 tensor-parallel decoder directly from an in-memory [`Weights`] map using a
+    /// pre-built [`TpGroup`](crate::tp::TpGroup) (supports CUDA P2P/NCCL/PinnedHost and CPU loopback).
+    pub fn from_weights_tp2(
+        w: &Weights,
+        prefix: &str,
+        cfg: Qwen35Config,
+        format: Option<&ProjectionFormat>,
+        dtype: DType,
+        group: std::sync::Arc<crate::tp::TpGroup>,
+    ) -> Result<Self> {
+        let _plan = crate::tp::validate_qwen35_tp2(&cfg, format)?;
+        Self::from_weights_dtype_impl(
+            WeightsAccess::Shared(w),
+            prefix,
+            cfg,
+            format,
+            dtype,
+            None,
+            StackSource::Tp2 {
+                group,
+                source: None,
+            },
+            true,
+        )
+    }
+
     /// Build from a loaded checkpoint (dense). See [`Qwen35Model::from_weights_dtype`].
     pub fn from_weights(w: &Weights, prefix: &str, cfg: Qwen35Config) -> Result<Self> {
         Self::from_weights_with(w, prefix, cfg, None)
@@ -8338,7 +9197,7 @@ impl Qwen35Model {
             None,
             dtype,
             None,
-            None,
+            StackSource::Resident,
             false,
         )
     }
@@ -8370,7 +9229,7 @@ impl Qwen35Model {
             format,
             dtype,
             None,
-            None,
+            StackSource::Resident,
             true,
         )
     }
@@ -8397,7 +9256,12 @@ impl Qwen35Model {
             format,
             dtype,
             None,
-            Some((source, window_size, modelopt, None)),
+            StackSource::Sequential {
+                source,
+                window_size,
+                modelopt,
+                prism_loader: None,
+            },
             true,
         )
     }
@@ -8421,7 +9285,12 @@ impl Qwen35Model {
             None,
             dtype,
             Some(trunk_registry),
-            Some((source, window_size, false, Some(layer_loader))),
+            StackSource::Sequential {
+                source,
+                window_size,
+                modelopt: false,
+                prism_loader: Some(layer_loader),
+            },
             true,
         )
     }
@@ -8443,7 +9312,7 @@ impl Qwen35Model {
             format,
             dtype,
             None,
-            None,
+            StackSource::Resident,
             true,
         )
     }
@@ -8471,7 +9340,7 @@ impl Qwen35Model {
             format.as_ref(),
             dtype,
             None,
-            None,
+            StackSource::Resident,
             true,
         )
     }
@@ -8492,7 +9361,7 @@ impl Qwen35Model {
             None,
             dtype,
             Some(prism),
-            None,
+            StackSource::Resident,
             true,
         )
     }
@@ -8505,12 +9374,7 @@ impl Qwen35Model {
         format: Option<&ProjectionFormat>,
         dtype: DType,
         prism: Option<&PrismRegistry>,
-        stream: Option<(
-            crate::residency::StreamedWeightsSource,
-            usize,
-            bool,
-            Option<crate::prism_checkpoint::PrismMlxLayerLoader>,
-        )>,
+        stack_source: StackSource,
         with_lm_head: bool,
     ) -> Result<Self> {
         let device = w_access.as_ref().device().clone();
@@ -8522,7 +9386,10 @@ impl Qwen35Model {
                 format!("{prefix}.{s}")
             }
         };
-        let stream_modelopt = stream.as_ref().is_some_and(|(_, _, m, _)| *m);
+        let stream_modelopt = matches!(
+            stack_source,
+            StackSource::Sequential { modelopt: true, .. }
+        );
         let modelopt =
             stream_modelopt || crate::modelopt::is_modelopt_checkpoint(w_access.as_ref());
         let dense_format = scale_less_format(modelopt, format);
@@ -8667,8 +9534,22 @@ impl Qwen35Model {
             w.release_blocks();
         }
 
-        let stack = match stream {
-            Some((source, window_size, _, prism_loader)) => {
+        let (visits, rope) = if let Some(plan) = cfg.sensenova_loop {
+            let (freq, scale) = plan.yarn_frequencies();
+            (plan.visits().collect(), Rope::scaled_neox(freq, scale))
+        } else {
+            (
+                (0..cfg.num_layers).collect(),
+                Rope::partial(cfg.rotary_dim(), cfg.rope_theta, false),
+            )
+        };
+        let stack = match stack_source {
+            StackSource::Sequential {
+                source,
+                window_size,
+                prism_loader,
+                ..
+            } => {
                 let shard_plan = source.resolve_shard_plan()?;
                 Qwen35Stack::Sequential(Box::new(Qwen35SequentialStack {
                     shard_plan,
@@ -8682,7 +9563,57 @@ impl Qwen35Model {
                     observation: std::sync::Arc::new(crate::residency::StreamObservation::default()),
                 }))
             }
-            None => {
+            StackSource::Tp2 { group, source } => {
+                let plan = crate::tp::validate_qwen35_tp2(&cfg, format)?;
+                let dev0 = &group.devices()[0];
+                let dev1 = &group.devices()[1];
+                let mut rank0 = Vec::with_capacity(cfg.num_layers);
+                let mut rank1 = Vec::with_capacity(cfg.num_layers);
+                match source {
+                    Some(src) => {
+                        let shard_plan = src.resolve_shard_plan()?;
+                        for i in 0..cfg.num_layers {
+                            let layer_w = shard_plan.open_for_layer(i, &Device::Cpu)?;
+                            let [l0, l1] = tp::build_tp2_decoder_layer_pair(
+                                &layer_w,
+                                prefix,
+                                &cfg,
+                                &plan,
+                                format,
+                                dtype,
+                                [dev0, dev1],
+                                i,
+                            )?;
+                            drop(layer_w);
+                            rank0.push(l0);
+                            rank1.push(l1);
+                        }
+                    }
+                    None => {
+                        for i in 0..cfg.num_layers {
+                            let [l0, l1] = tp::build_tp2_decoder_layer_pair(
+                                w_access.as_ref(),
+                                prefix,
+                                &cfg,
+                                &plan,
+                                format,
+                                dtype,
+                                [dev0, dev1],
+                                i,
+                            )?;
+                            rank0.push(l0);
+                            rank1.push(l1);
+                        }
+                    }
+                }
+                let rank1_device_rope = DeviceRope::new(&rope, dev1)?;
+                Qwen35Stack::Tp2(Box::new(tp::Qwen35Tp2Stack {
+                    group,
+                    ranks: [rank0, rank1],
+                    rank1_device_rope,
+                }))
+            }
+            StackSource::Resident => {
                 let mut layers = Vec::with_capacity(cfg.num_layers);
                 for i in 0..cfg.num_layers {
                     let layer = build_decoder_layer(
@@ -8700,16 +9631,6 @@ impl Qwen35Model {
                 }
                 Qwen35Stack::Resident(layers)
             }
-        };
-
-        let (visits, rope) = if let Some(plan) = cfg.sensenova_loop {
-            let (freq, scale) = plan.yarn_frequencies();
-            (plan.visits().collect(), Rope::scaled_neox(freq, scale))
-        } else {
-            (
-                (0..cfg.num_layers).collect(),
-                Rope::partial(cfg.rotary_dim(), cfg.rope_theta, false),
-            )
         };
         let device_rope = DeviceRope::new(&rope, &device)?;
         let device_positions = if stack.is_sequential() {
@@ -9017,7 +9938,10 @@ impl StepModel for Qwen35Model {
     type Cache = Qwen35Cache;
 
     fn single_row_target(&self) -> bool {
-        self.exact_qwen4_rows
+        // Match `exact_prefill` (`streams_hidden`): serialize speculative verify rows only when
+        // a Qwen4 LoRA adapter is actually installed, restoring batched verify speed for
+        // unadapted Qwen4 on both TP=1 and TP=2.
+        Self::should_serialize_qwen4_rows(self.exact_qwen4_rows, self.has_qwen4_adapter())
     }
 
     /// A cache that can roll back [`STEP_MAX_CHECKPOINTS`] positions (its rings are allocated by
@@ -9072,14 +9996,21 @@ impl StepModel for Qwen35Model {
     /// (`positions_host_scalar`); and a model the device path does not serve says why
     /// ([`Qwen35Model::device_positions_support`]).
     fn graph_support(&self) -> std::result::Result<(), &'static str> {
-        let Qwen35Stack::Resident(layers) = &self.stack else {
-            return Err("sequential_layer_residency");
-        };
-        if let Some(reason) = layers.iter().find_map(|l| match &l.ffn {
-            Ffn::Moe(m) => m.graph_refusal(),
-            Ffn::Dense(_) => None,
-        }) {
-            return Err(reason);
+        match &self.stack {
+            Qwen35Stack::Resident(layers) => {
+                if let Some(reason) = layers.iter().find_map(|l| match &l.ffn {
+                    Ffn::Moe(m) => m.graph_refusal(),
+                    Ffn::Dense(_) => None,
+                }) {
+                    return Err(reason);
+                }
+            }
+            Qwen35Stack::Tp2(tp) => {
+                tp.graph_support()?;
+            }
+            Qwen35Stack::Sequential(_) => {
+                return Err("sequential_layer_residency");
+            }
         }
         if !self.device_positions {
             return Err("positions_host_scalar");
@@ -9089,6 +10020,13 @@ impl StepModel for Qwen35Model {
 
     fn device(&self) -> &Device {
         &self.device
+    }
+
+    fn extra_graph_devices(&self) -> &[Device] {
+        match &self.stack {
+            Qwen35Stack::Tp2(tp) => tp.group.extra_devices(),
+            Qwen35Stack::Resident(_) | Qwen35Stack::Sequential(_) => &[],
+        }
     }
 
     fn vocab_size(&self) -> usize {
@@ -13517,5 +14455,15 @@ pub(crate) mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::tests::horizontal_fused_matches_unfused_across_dense_quantized_lora_and_tree_verify");
+    }
+
+    #[test]
+    fn qwen4_single_row_target_requires_installed_adapter() {
+        assert!(!Qwen35Model::should_serialize_qwen4_rows(false, false));
+        assert!(!Qwen35Model::should_serialize_qwen4_rows(false, true));
+        // Unadapted Qwen4 on CUDA BF16 must stay batched (`single_row_target == false`).
+        assert!(!Qwen35Model::should_serialize_qwen4_rows(true, false));
+        // Adapted Qwen4 on CUDA BF16 serializes verify rows to match exact prefill.
+        assert!(Qwen35Model::should_serialize_qwen4_rows(true, true));
     }
 }

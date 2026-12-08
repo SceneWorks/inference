@@ -1136,7 +1136,7 @@ impl LlamaProvider {
             }
             Ok::<_, CoreError>((plan, items))
         };
-        let available = request_available_memory(self.model.device())?;
+        let available = request_available_memory_for_devices(&self.model.all_devices())?;
         // An on-demand vision encoder is freed right after visual encoding whenever sequential
         // residency is active (`SW-7429`) or a short request cannot keep it beside the decode.
         let sequential_release = self.offload_policy.is_sequential();
@@ -3701,7 +3701,7 @@ impl LlamaProvider {
         }
         let mut results = Vec::new();
         let mut admitted: Vec<(usize, bool, Vec<i32>)> = Vec::new();
-        let available = match request_available_memory(self.model.device()) {
+        let available = match request_available_memory_for_devices(&self.model.all_devices()) {
             Ok(bytes) => bytes,
             Err(error) => {
                 for &i in indices {
@@ -3995,7 +3995,7 @@ impl LlamaProvider {
             embeds: Tensor,
             block_ids: Vec<i32>,
         }
-        let available = match request_available_memory(self.model.device()) {
+        let available = match request_available_memory_for_devices(&self.model.all_devices()) {
             Ok(bytes) => bytes,
             Err(error) => {
                 for &i in indices {
@@ -4738,7 +4738,7 @@ impl LlamaProvider {
         if prepared.len() < 2 {
             return results;
         }
-        let available = match request_available_memory(self.model.device()) {
+        let available = match request_available_memory_for_devices(&self.model.all_devices()) {
             Ok(bytes) => bytes,
             Err(error) => {
                 for p in &prepared {

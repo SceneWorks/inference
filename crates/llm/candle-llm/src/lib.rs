@@ -62,6 +62,7 @@ mod sensenova_loop;
 pub mod starvector;
 pub mod starvector_8b;
 mod starvector_common;
+pub mod tp;
 
 // Re-export the contract and shared Candle layer spine crates so consumers can reach them as
 // `candle_llm::core_llm::…` and `candle_llm::candle_layers::…`.

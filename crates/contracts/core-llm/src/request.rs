@@ -1390,6 +1390,14 @@ pub struct LoadSpec {
     /// [`offload_policy`](Self::offload_policy), so callers can enable vision-tower staging alone
     /// or combine it with decoder layer streaming.
     pub layer_residency: crate::source::LayerResidency,
+    /// Optional tensor-parallel world size (`SW-7362` / `E4`).
+    ///
+    /// `None` or `Some(1)` loads on a single device (the default). `Some(2)` shards eligible
+    /// decoder layers across two CUDA GPUs (Candle/CUDA `Qwen35Model`, covering both dense
+    /// Qwen3.5/3.8 and Qwen4 MoE checkpoints). Unsupported values (`Some(0)`, `Some(n > 2)`),
+    /// backends, architectures, or incompatible options (`Sequential` residency, LoRA adapters)
+    /// fail closed with [`Error::Unsupported`](crate::Error::Unsupported) before allocating weights.
+    pub tensor_parallel: Option<usize>,
 }
 
 /// Load-time quantization request.
@@ -1649,5 +1657,61 @@ impl LoadSpec {
     pub fn with_adapter_spec(mut self, spec: crate::adapter::LlmAdapterSpec) -> Self {
         self.adapter = Some(spec);
         self
+    }
+
+    /// Request a tensor-parallel world size (`1` for single device, `2` for dual-GPU TP=2;
+    /// `SW-7362`).
+    pub fn with_tensor_parallel(mut self, tp_size: usize) -> Self {
+        self.tensor_parallel = Some(tp_size);
+        self
+    }
+
+    /// Effective tensor-parallel world size (`1` when [`tensor_parallel`](Self::tensor_parallel)
+    /// is unset).
+    pub fn effective_tensor_parallel(&self) -> usize {
+        self.tensor_parallel.unwrap_or(1)
+    }
+
+    /// Validate [`tensor_parallel`](Self::tensor_parallel), returning the resolved world size
+    /// (`1` or `2`) or [`Error::Unsupported`](crate::Error::Unsupported) for any other value.
+    pub fn validate_tensor_parallel(&self) -> crate::Result<usize> {
+        match self.effective_tensor_parallel() {
+            1 => Ok(1),
+            2 => Ok(2),
+            other => Err(crate::Error::Unsupported(format!(
+                "unsupported tensor_parallel={other}; expected 1 or 2"
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod load_spec_tp_tests {
+    use super::*;
+
+    #[test]
+    fn tensor_parallel_defaults_to_one_and_validates_bounds() {
+        let default_spec = LoadSpec::dense("model");
+        assert_eq!(default_spec.tensor_parallel, None);
+        assert_eq!(default_spec.effective_tensor_parallel(), 1);
+        assert_eq!(default_spec.validate_tensor_parallel().unwrap(), 1);
+
+        let tp1 = LoadSpec::dense("model").with_tensor_parallel(1);
+        assert_eq!(tp1.validate_tensor_parallel().unwrap(), 1);
+
+        let tp2 = LoadSpec::dense("model").with_tensor_parallel(2);
+        assert_eq!(tp2.effective_tensor_parallel(), 2);
+        assert_eq!(tp2.validate_tensor_parallel().unwrap(), 2);
+
+        for bad in [0usize, 3, 4, 8] {
+            let err = LoadSpec::dense("model")
+                .with_tensor_parallel(bad)
+                .validate_tensor_parallel()
+                .unwrap_err();
+            assert!(
+                matches!(err, crate::Error::Unsupported(_)),
+                "expected Unsupported for tp={bad}, got {err:?}"
+            );
+        }
     }
 }

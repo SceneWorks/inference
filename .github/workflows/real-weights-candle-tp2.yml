@@ -1,0 +1,80 @@
+name: Real-weight validation (Candle/CUDA TP=2 proof)
+
+# Dedicated 2-GPU CUDA real-weight proof for `Qwen35Model` TP=2 (`SW-7362` / `E4`), called by
+# `real-weights.yml`'s `candle-tp2-proof` job after its `validate-selection` barrier.
+# Dispatch-only on its own profile (`candle-tp2-proof`), never `all`, never PR/push CI.
+# Reuses `qwen4_request` as its JSON request carrier so `real-weights.yml` stays within GitHub's
+# 25-input cap. No `concurrency` here: the caller's group already serializes the physical host.
+
+on:
+  workflow_call:
+    inputs:
+      profile:
+        description: The caller's dispatched real-weight profile
+        type: string
+        required: true
+      request_json:
+        description: JSON request specifying snapshot paths and proof options (`scripts/release/candle_tp2_proof.py`)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target
+
+jobs:
+  candle-tp2-proof:
+    name: Qwen35 TP=2 2-GPU proof (Candle/CUDA)
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'candle-tp2-proof'
+    runs-on: [self-hosted, windows, cuda, real-weights]
+    timeout-minutes: 240
+    env:
+      CANDLE_TP2_REQUEST: ${{ inputs.request_json }}
+      CANDLE_TP2_OUT: ${{ runner.temp }}/candle-tp2-proof-${{ github.run_id }}-${{ github.run_attempt }}
+      CANDLE_TP2_DEFAULT_QWEN38_27B_SNAPSHOT: ${{ vars.CANDLE_BONSAI_QWEN38_SNAPSHOT }}
+      MODEL_PROOF_HUB_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      CUDA_VISIBLE_DEVICES: "0,1"
+      CUDA_COMPUTE_CAP: "80"
+      CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
+      VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - name: Install pinned uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.12.3"
+          enable-cache: false
+      - name: Install reviewed CPython 3.12
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
+      # `dtolnay/rust-toolchain` runs its steps with `shell: bash`; on this runner a bare `bash` is
+      # WSL's `C:\Windows\System32\bash.exe`, which has no distribution (sc-24446).
+      - name: Select Git Bash
+        shell: cmd
+        run: |
+          if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
+          echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable branch
+        with:
+          toolchain: 1.96.0
+      # The runner service exports RUSTC_WRAPPER=sccache, whose daemon resets mid-build on heavy
+      # Candle/CUDA graphs; clear it for this job only.
+      - name: Disable unstable sccache wrapper for the heavy Candle lane
+        shell: powershell
+        run: |
+          Add-Content -Path $env:GITHUB_ENV -Value 'RUSTC_WRAPPER='
+          Remove-Item Env:RUSTC_WRAPPER -ErrorAction SilentlyContinue
+      - name: Build and run 2-GPU TP=2 real-weight proof
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-tp2-proof\build-and-run.cmd
+      - name: Keep the 2-GPU TP=2 proof evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: candle-tp2-proof-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candle-tp2-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 30
