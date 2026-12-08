@@ -3744,5 +3744,141 @@ class Opt3ShadowLmHeadAndAutoTreeTests(unittest.TestCase):
             self.assertEqual(graphs_decision["pairs"], 0)
 
 
+class Sw7360LookupCascadeMatrixTest(unittest.TestCase):
+    """SW-7360 AC3: paired condense and prompt_edit real-weight bench matrices plan cleanly."""
+
+    def test_condense_and_prompt_edit_matrices_plan_for_qwen38_and_qwen4(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = {campaign.HUB_ROOT_ENV: str(Path(td) / "hub")}
+            qwen38_bf16 = "hub:huihui-ai/Huihui-Qwen3.8-27B-abliterated@739e3c5b89849f6c238ce1e5b70008612ae42cdd"
+            qwen38_mlx_q8 = "hub:SceneWorks/qwen3.8-27b-abliterated-mlx@310a42a672353c6465a69a243a2b8339320ec991/q8-full"
+            qwen38_dflash2 = "hub:SceneWorks/qwen3.8-27b-dflash2@9030fabfb5e3ca0c5c180f84927af86aa9f9a2e9"
+            qwen4_bf16 = "hub:Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920"
+            qwen4_dflash2 = "hub:RadixArk/Qwen4-35B-A3B-Dflash2@cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"
+
+            mlx_matrix = {
+                "runner": "cv-validation",
+                "rows": [
+                    {
+                        "id": "mlx-qwen38-q8-condense",
+                        "snapshot": qwen38_mlx_q8,
+                        "draft": qwen38_dflash2,
+                        "format": "bf16",
+                        "runs": ["epic"],
+                        "process_repeats": 2,
+                        "prompt_set": "condense",
+                        "thinking": "off",
+                        "sampling": {"temperature": 0.4, "top_p": 0.9},
+                        "options": ["off", "auto", REC_BLOCK],
+                        "memory_cap_gib": 48,
+                    },
+                    {
+                        "id": "mlx-qwen38-q8-prompt-edit",
+                        "snapshot": qwen38_mlx_q8,
+                        "draft": qwen38_dflash2,
+                        "format": "bf16",
+                        "runs": ["epic"],
+                        "process_repeats": 2,
+                        "prompt_set": "prompt_edit",
+                        "thinking": "off",
+                        "sampling": {"temperature": 0.4, "top_p": 0.9},
+                        "options": ["off", "auto", REC_BLOCK],
+                        "memory_cap_gib": 48,
+                    },
+                    {
+                        "id": "mlx-qwen4-bf16-condense",
+                        "snapshot": qwen4_bf16,
+                        "draft": qwen4_dflash2,
+                        "format": "bf16",
+                        "runs": ["epic"],
+                        "process_repeats": 2,
+                        "prompt_set": "condense",
+                        "thinking": "off",
+                        "sampling": {"temperature": 0.4, "top_p": 0.9},
+                        "options": ["off", "auto", REC_BLOCK],
+                        "memory_cap_gib": 96,
+                    },
+                    {
+                        "id": "mlx-qwen4-bf16-prompt-edit",
+                        "snapshot": qwen4_bf16,
+                        "draft": qwen4_dflash2,
+                        "format": "bf16",
+                        "runs": ["epic"],
+                        "process_repeats": 2,
+                        "prompt_set": "prompt_edit",
+                        "thinking": "off",
+                        "sampling": {"temperature": 0.4, "top_p": 0.9},
+                        "options": ["off", "auto", REC_BLOCK],
+                        "memory_cap_gib": 96,
+                    },
+                ],
+            }
+            mlx_plan = plan(mlx_matrix, env, "mlx")
+            self.assertEqual(len(mlx_plan["rows"]), 4)
+            self.assertEqual(mlx_plan["rows"][1]["env"]["SPECULATIVE_BENCH_PROMPT_SET"], "prompt_edit")
+            self.assertEqual(mlx_plan["rows"][3]["env"]["SPECULATIVE_BENCH_PROMPT_SET"], "prompt_edit")
+
+            cuda_matrix = {
+                "rows": [
+                    {
+                        "id": "cuda-qwen38-bf16-condense",
+                        "snapshot": qwen38_bf16,
+                        "draft": qwen38_dflash2,
+                        "format": "bf16",
+                        "runs": ["epic"],
+                        "process_repeats": 2,
+                        "prompt_set": "condense",
+                        "thinking": "off",
+                        "sampling": {"temperature": 0.4, "top_p": 0.9},
+                        "options": ["off", "auto", REC_BLOCK],
+                        "switches": {"CANDLE_LLM_CUDA_GRAPHS": "1"},
+                    },
+                    {
+                        "id": "cuda-qwen38-bf16-prompt-edit",
+                        "snapshot": qwen38_bf16,
+                        "draft": qwen38_dflash2,
+                        "format": "bf16",
+                        "runs": ["epic"],
+                        "process_repeats": 2,
+                        "prompt_set": "prompt_edit",
+                        "thinking": "off",
+                        "sampling": {"temperature": 0.4, "top_p": 0.9},
+                        "options": ["off", "auto", REC_BLOCK],
+                        "switches": {"CANDLE_LLM_CUDA_GRAPHS": "1"},
+                    },
+                    {
+                        "id": "cuda-qwen4-bf16-condense",
+                        "snapshot": qwen4_bf16,
+                        "draft": qwen4_dflash2,
+                        "format": "bf16",
+                        "runs": ["epic"],
+                        "process_repeats": 2,
+                        "prompt_set": "condense",
+                        "thinking": "off",
+                        "sampling": {"temperature": 0.4, "top_p": 0.9},
+                        "options": ["off", "auto", REC_BLOCK],
+                        "switches": {"CANDLE_LLM_CUDA_GRAPHS": "1"},
+                    },
+                    {
+                        "id": "cuda-qwen4-bf16-prompt-edit",
+                        "snapshot": qwen4_bf16,
+                        "draft": qwen4_dflash2,
+                        "format": "bf16",
+                        "runs": ["epic"],
+                        "process_repeats": 2,
+                        "prompt_set": "prompt_edit",
+                        "thinking": "off",
+                        "sampling": {"temperature": 0.4, "top_p": 0.9},
+                        "options": ["off", "auto", REC_BLOCK],
+                        "switches": {"CANDLE_LLM_CUDA_GRAPHS": "1"},
+                    },
+                ]
+            }
+            cuda_plan = plan(cuda_matrix, env, "cuda")
+            self.assertEqual(len(cuda_plan["rows"]), 4)
+            self.assertEqual(cuda_plan["rows"][1]["env"]["SPECULATIVE_BENCH_PROMPT_SET"], "prompt_edit")
+            self.assertEqual(cuda_plan["rows"][3]["env"]["SPECULATIVE_BENCH_PROMPT_SET"], "prompt_edit")
+
+
 
 

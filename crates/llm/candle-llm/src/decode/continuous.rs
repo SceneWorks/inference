@@ -106,6 +106,7 @@ pub(crate) enum HybridSlotProposer<'a> {
         proposer: Box<BlockDraftProposer<'a>>,
         tap_layers: Vec<usize>,
         depth: usize,
+        lookup_cascade: Option<core_llm::SuffixAutomaton>,
     },
 }
 
@@ -225,6 +226,8 @@ pub(crate) struct HybridContinuousOutput {
     pub accepted_tokens: u64,
     pub verify_steps: u64,
     pub draft_time: Option<DraftTime>,
+    pub lookup_cascade_steps: u64,
+    pub lookup_cascade_accepted: u64,
 }
 
 /// Per-sequence host state for one in-flight slot, alongside its backend cache.
@@ -727,6 +730,8 @@ struct Qwen35Driver<'a> {
     accepted_tokens: Vec<u64>,
     verify_steps: Vec<u64>,
     draft_times: Vec<Option<DraftTime>>,
+    lookup_cascade_steps: Vec<u64>,
+    lookup_cascade_accepted: Vec<u64>,
     lane_proposers: Vec<HybridSlotProposer<'a>>,
     lane_last_hidden: Vec<Option<Tensor>>,
     lane_draft_rngs: Vec<SplitMix64>,
@@ -740,6 +745,7 @@ struct SlotDraftProposal {
     drafts: Vec<i32>,
     dists: Vec<Vec<(i32, f32)>>,
     proposed: bool,
+    lookup_cascade: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -906,8 +912,38 @@ impl<'a> Qwen35Driver<'a> {
                     drafts: Vec::new(),
                     dists: Vec::new(),
                     proposed: false,
+                    lookup_cascade: false,
                 });
                 continue;
+            }
+
+            if let HybridSlotProposer::BlockDraft {
+                lookup_cascade: Some(sam),
+                ..
+            } = proposer
+            {
+                if let Some(drafts) = crate::decode::engine::propose_lookup_cascade(
+                    sam,
+                    &lane.history,
+                    max_drafts,
+                    1,
+                    &self.lane_stop_tokens[ri],
+                    lane.constraint.as_deref_mut(),
+                ) {
+                    let dists = if lane.params.temperature <= 0.0 {
+                        Vec::new()
+                    } else {
+                        drafts.iter().map(|&d| vec![(d, 1.0)]).collect()
+                    };
+                    self.proposed_tokens[ri] += drafts.len() as u64;
+                    proposals.push(SlotDraftProposal {
+                        drafts,
+                        dists,
+                        proposed: true,
+                        lookup_cascade: true,
+                    });
+                    continue;
+                }
             }
 
             let pos = lane.cache.offset() + lane.position_delta;
@@ -999,6 +1035,7 @@ impl<'a> Qwen35Driver<'a> {
                 drafts,
                 dists,
                 proposed: true,
+                lookup_cascade: false,
             });
         }
 
@@ -1148,6 +1185,10 @@ impl<'a> Qwen35Driver<'a> {
             let accepted_tokens = commit.accepted_tokens;
             let accepted_count = accepted_tokens.len();
             self.accepted_tokens[ri] += accepted_count as u64;
+            if prop.lookup_cascade {
+                self.lookup_cascade_steps[ri] += 1;
+                self.lookup_cascade_accepted[ri] += accepted_count as u64;
+            }
 
             if commit.status != SpeculativeLaneStatus::Continue {
                 self.retire_lane(lane)?;
@@ -1491,6 +1532,7 @@ pub fn generate_continuous_qwen35_speculative(
                             proposer: Box::new(proposer),
                             tap_layers,
                             depth,
+                            lookup_cascade: None,
                         },
                     })
                 }),
@@ -1566,6 +1608,8 @@ pub(crate) fn generate_continuous_qwen35_slots<'a>(
         accepted_tokens: vec![0; n],
         verify_steps: vec![0; n],
         draft_times: vec![None; n],
+        lookup_cascade_steps: vec![0; n],
+        lookup_cascade_accepted: vec![0; n],
         lane_proposers: (0..n).map(|_| HybridSlotProposer::None).collect(),
         lane_last_hidden: vec![None; n],
         lane_draft_rngs: vec![SplitMix64::new(0); n],
@@ -1599,6 +1643,8 @@ pub(crate) fn generate_continuous_qwen35_slots<'a>(
                 accepted_tokens: driver.accepted_tokens[ri],
                 verify_steps: driver.verify_steps[ri],
                 draft_time: driver.draft_times[ri],
+                lookup_cascade_steps: driver.lookup_cascade_steps[ri],
+                lookup_cascade_accepted: driver.lookup_cascade_accepted[ri],
             })
         })
         .collect())

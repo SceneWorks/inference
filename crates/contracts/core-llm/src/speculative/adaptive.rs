@@ -658,6 +658,13 @@ pub struct AdaptiveSpeculativeReport {
     pub plain_reason: Option<String>,
     /// Aggregate cost summary across measured steps, if timed.
     pub cost: Option<AdaptiveCostSummary>,
+    /// Steps served by the zero-latency per-step prompt-lookup cascade ahead of `BlockDraft`
+    /// (SW-7360).
+    #[serde(default)]
+    pub lookup_cascade_steps: u64,
+    /// Draft tokens accepted on prompt-lookup cascade steps (SW-7360).
+    #[serde(default)]
+    pub lookup_cascade_accepted: u64,
 }
 
 impl AdaptiveSpeculativeReport {
@@ -709,6 +716,8 @@ impl AdaptiveSpeculativeReport {
             plain_reason: (proposer == ProposerKind::None)
                 .then_some(plain_reason.unwrap_or_else(|| "speculative: off".into())),
             cost,
+            lookup_cascade_steps: 0,
+            lookup_cascade_accepted: 0,
         }
     }
 
@@ -741,6 +750,8 @@ impl AdaptiveSpeculativeReport {
             }],
             plain_reason: Some(reason),
             cost: None,
+            lookup_cascade_steps: 0,
+            lookup_cascade_accepted: 0,
         }
     }
 
@@ -756,6 +767,8 @@ impl AdaptiveSpeculativeReport {
             "final_depth": self.final_depth,
             "depth_changes": self.depth_changes,
             "proposer_switches": self.proposer_switches,
+            "lookup_cascade_steps": self.lookup_cascade_steps,
+            "lookup_cascade_accepted": self.lookup_cascade_accepted,
             "plain_reason": self.plain_reason,
             "events": self.events.iter().map(|e| serde_json::json!({
                 "token_offset": e.token_offset,
@@ -928,6 +941,9 @@ pub struct AdaptiveSpeculativeController {
     prev_tree_baseline: Option<(u32, f64)>,
     pending_tree_rows: Option<usize>,
     pending_untimed: bool,
+    pending_lookup_cascade: bool,
+    lookup_cascade_steps: u64,
+    lookup_cascade_accepted: u64,
 
     probe_steps: u32,
     plain_ns: Vec<u64>,
@@ -1065,6 +1081,9 @@ impl AdaptiveSpeculativeController {
                 prev_tree_baseline: None,
                 pending_tree_rows: None,
                 pending_untimed: false,
+                pending_lookup_cascade: false,
+                lookup_cascade_steps: 0,
+                lookup_cascade_accepted: 0,
                 probe_steps: 0,
                 plain_ns: Vec::new(),
                 shapes: Vec::new(),
@@ -1167,6 +1186,9 @@ impl AdaptiveSpeculativeController {
                 prev_tree_baseline: None,
                 pending_tree_rows: None,
                 pending_untimed: false,
+                pending_lookup_cascade: false,
+                lookup_cascade_steps: 0,
+                lookup_cascade_accepted: 0,
                 probe_steps: 0,
                 plain_ns: Vec::new(),
                 shapes: Vec::new(),
@@ -1257,6 +1279,9 @@ impl AdaptiveSpeculativeController {
             prev_tree_baseline: None,
             pending_tree_rows: None,
             pending_untimed: false,
+            pending_lookup_cascade: false,
+            lookup_cascade_steps: 0,
+            lookup_cascade_accepted: 0,
             probe_steps: 0,
             plain_ns: Vec::new(),
             shapes: Vec::new(),
@@ -1372,6 +1397,38 @@ impl AdaptiveSpeculativeController {
     /// ([`SHAPE_WARMUP_STEPS`]).
     pub fn note_step_untimed(&mut self) {
         self.pending_untimed = true;
+    }
+
+    /// Notify the controller that the upcoming [`observe_step`](Self::observe_step) was served by
+    /// the zero-latency per-step prompt-lookup cascade ahead of `BlockDraft` (SW-7360).
+    pub fn note_step_lookup_cascade(&mut self) {
+        self.pending_lookup_cascade = true;
+    }
+
+    /// Whether the zero-latency per-step prompt-lookup cascade ahead of `BlockDraft` is active
+    /// for the next step (SW-7360): `Auto` mode, `BlockDraft` actively drafting (not probing plain,
+    /// not paused, not mid-probe), and `PromptLookup` is an eligible candidate.
+    pub fn lookup_cascade_enabled(&self) -> bool {
+        self.adaptive
+            && !self.demoted
+            && self.pause.is_none()
+            && self.active_probe.is_none()
+            && !self.probing_plain()
+            && self.active_proposer == ProposerKind::BlockDraft
+            && self
+                .candidates
+                .iter()
+                .any(|c| c.proposer == ProposerKind::PromptLookup)
+    }
+
+    /// Steps served by the prompt-lookup cascade so far.
+    pub fn lookup_cascade_steps(&self) -> u64 {
+        self.lookup_cascade_steps
+    }
+
+    /// Draft tokens accepted on prompt-lookup cascade steps so far.
+    pub fn lookup_cascade_accepted(&self) -> u64 {
+        self.lookup_cascade_accepted
     }
 
     /// Provisioned tree candidate bound (`0` when tree verification is disabled).
@@ -1508,6 +1565,8 @@ impl AdaptiveSpeculativeController {
             events: self.events.clone(),
             plain_reason: self.plain_reason.clone(),
             cost: self.has_timed_cost.then_some(self.cost),
+            lookup_cascade_steps: self.lookup_cascade_steps,
+            lookup_cascade_accepted: self.lookup_cascade_accepted,
         }
     }
 
@@ -1523,6 +1582,19 @@ impl AdaptiveSpeculativeController {
         }
         let pending_tree = self.pending_tree_rows.take();
         let untimed = std::mem::take(&mut self.pending_untimed);
+        let lookup_cascade = std::mem::take(&mut self.pending_lookup_cascade);
+        if lookup_cascade {
+            self.lookup_cascade_steps = self.lookup_cascade_steps.saturating_add(1);
+            self.lookup_cascade_accepted = self
+                .lookup_cascade_accepted
+                .saturating_add(input.accepted as u64);
+            self.total_verifies += 1;
+            // Cascade steps have 0 ms draft forward cost and variable verify width; keep them out
+            // of BlockDraft's shape warmup table, step_ns cost curve, depth_steps histogram, and
+            // rolling demotion window so they neither bias depth adaptation nor trigger false
+            // demotion.
+            return AdaptiveAction::Continue;
+        }
         if !self.adaptive || self.demoted {
             return AdaptiveAction::Continue;
         }
@@ -2412,6 +2484,7 @@ impl AdaptiveSpeculativeController {
         let have_baseline =
             self.incumbent_ns_per_token.is_some() || (!self.timed && self.total_verifies >= 4);
         let (probe_proposer, reason, is_dry_recovery) = if is_gpu_proposer(self.active_proposer)
+            && !self.lookup_cascade_enabled()
             && self.lookup_match_streak >= ADAPTIVE_LOOKUP_TRIGGER_MATCHES
             && self.can_switch_to(ProposerKind::PromptLookup)
             && (have_baseline || self.window_verifies >= ADAPTIVE_LOOKUP_MIN_INCUMBENT_VERIFIES)
@@ -4014,6 +4087,8 @@ mod tests {
             }],
             plain_reason: None,
             cost: Some(summary),
+            lookup_cascade_steps: 4,
+            lookup_cascade_accepted: 18,
         };
         let json = serde_json::to_string(&report).expect("serialize");
         let parsed: AdaptiveSpeculativeReport = serde_json::from_str(&json).expect("deserialize");
@@ -5206,6 +5281,8 @@ mod tests {
                 host_syncs: 8,
                 committed_tokens: 32,
             }),
+            lookup_cascade_steps: 3,
+            lookup_cascade_accepted: 11,
         };
 
         let wire = report.to_wire_json();
@@ -5595,5 +5672,135 @@ mod tests {
         }
         assert_eq!(ctrl.active_tree_rows(), 12);
         assert_eq!(ctrl.tree_resizes(), 0);
+    }
+
+    #[test]
+    fn lookup_cascade_gates_and_accounting_do_not_corrupt_block_draft_state() {
+        let plan = AutoSpeculativePlan {
+            candidates: vec![
+                AutoCandidate {
+                    proposer: ProposerKind::BlockDraft,
+                    recommended_depth: 7,
+                    max_depth: 7,
+                },
+                AutoCandidate {
+                    proposer: ProposerKind::PromptLookup,
+                    recommended_depth: 4,
+                    max_depth: 8,
+                },
+                AutoCandidate::plain(),
+            ],
+            fallbacks: Vec::new(),
+        };
+        let mut ctrl = AdaptiveSpeculativeController::for_request(
+            crate::Speculative::Auto,
+            plan.clone(),
+            vec![
+                ProposerKind::BlockDraft,
+                ProposerKind::PromptLookup,
+                ProposerKind::None,
+            ],
+            PlainDecode::Candle,
+            true,
+            7,
+            ProposerKind::BlockDraft,
+            7,
+            None,
+        );
+
+        // Disabled during initial plain probe.
+        assert!(ctrl.probing_plain());
+        assert!(!ctrl.lookup_cascade_enabled());
+        for step in 0..PLAIN_PROBE_MAX_STEPS {
+            ctrl.observe_step(AdaptiveStepInput {
+                accepted: 0,
+                drafts: 0,
+                committed: 1,
+                generated_tokens: (step + 1) as u64,
+                cost: StepCost::from_total(10_000_000),
+                lookup_peek_len: 0,
+            });
+        }
+
+        // Enabled immediately once BlockDraft is active.
+        assert!(!ctrl.probing_plain());
+        assert!(ctrl.lookup_cascade_enabled());
+
+        // Interleave many cascade steps (including 0-accept and variable widths) and verify they
+        // never corrupt BlockDraft's shapes, step_ns, depth_steps, or trigger false demotion.
+        let mut gen = PLAIN_PROBE_MAX_STEPS as u64;
+        for step in 0..32u64 {
+            let drafts = if step % 2 == 0 { 7 } else { 4 };
+            let accepted = if step % 3 == 0 { 0 } else { drafts };
+            let committed = 1 + accepted;
+            gen += committed as u64;
+            ctrl.note_step_lookup_cascade();
+            let action = ctrl.observe_step(AdaptiveStepInput {
+                accepted,
+                drafts,
+                committed,
+                generated_tokens: gen,
+                cost: StepCost {
+                    proposal_ns: 0,
+                    verify_ns: 11_000_000,
+                    rollback_ns: 0,
+                    sync_ns: 500_000,
+                    switch_overhead_ns: 0,
+                    total_ns: 11_500_000,
+                    host_syncs: 1,
+                },
+                lookup_peek_len: 0,
+            });
+            assert_eq!(action, AdaptiveAction::Continue);
+        }
+
+        assert!(ctrl.lookup_cascade_enabled());
+        assert_eq!(ctrl.lookup_cascade_steps(), 32);
+        assert!(ctrl.lookup_cascade_accepted() > 0);
+        assert!(ctrl.depth_steps.is_empty(), "cascade must not pollute depth_steps");
+        assert!(ctrl.step_ns.is_empty(), "cascade must not pollute step_ns");
+        assert!(
+            ctrl.shapes.iter().all(|(p, _, _)| *p != ProposerKind::BlockDraft),
+            "cascade must not bump BlockDraft shapes"
+        );
+        assert_eq!(ctrl.window_verifies, 0, "cascade must not pollute BlockDraft window");
+
+        let report = ctrl.report();
+        assert_eq!(report.lookup_cascade_steps, 32);
+        assert_eq!(report.lookup_cascade_accepted, ctrl.lookup_cascade_accepted());
+        let wire = report.to_wire_json();
+        assert_eq!(wire["lookup_cascade_steps"], 32);
+        assert_eq!(wire["lookup_cascade_accepted"], report.lookup_cascade_accepted);
+        assert!(report.cost.is_some(), "aggregate cost summary still recorded");
+
+        // Disabled for explicit BlockDraft mode and when PromptLookup is absent from candidates.
+        let explicit = AdaptiveSpeculativeController::for_request(
+            crate::Speculative::Proposer {
+                proposer: crate::SpeculativeProposer::BlockDraft,
+                depth: 7,
+            },
+            plan,
+            vec![ProposerKind::BlockDraft],
+            PlainDecode::Candle,
+            false,
+            7,
+            ProposerKind::BlockDraft,
+            7,
+            None,
+        );
+        assert!(!explicit.lookup_cascade_enabled());
+
+        let no_lookup = AdaptiveSpeculativeController::for_request(
+            crate::Speculative::Auto,
+            AutoSpeculativePlan::single(ProposerKind::BlockDraft, 7, 7),
+            vec![ProposerKind::BlockDraft, ProposerKind::None],
+            PlainDecode::Candle,
+            false,
+            7,
+            ProposerKind::BlockDraft,
+            7,
+            None,
+        );
+        assert!(!no_lookup.lookup_cascade_enabled());
     }
 }

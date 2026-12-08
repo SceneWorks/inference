@@ -113,6 +113,21 @@ use crate::primitives::switch::{ProcessSwitch, SwitchGuard};
 /// device's default ([`cuda_graphs_default_for`]).
 pub const CUDA_GRAPHS_ENV: &str = "CANDLE_LLM_CUDA_GRAPHS";
 
+/// Maximum token shortfall (`wider - actual`) for which [`GraphRunner`] pads a shorter verify
+/// step onto an already-captured wider CUDA graph without triggering eager warm-up or capture.
+pub(crate) const GRAPH_PAD_TOKENS: usize = 3;
+
+/// Minimum lookup-cascade draft count that stays inside the active verify width's CUDA-graph pad
+/// window (`[active_depth - GRAPH_PAD_TOKENS, active_depth]`), preventing cold un-paddable verify
+/// graph captures when `graphs_enabled` is true (SW-7360).
+pub(crate) fn lookup_cascade_min_drafts(active_depth: usize, graphs_enabled: bool) -> usize {
+    if graphs_enabled {
+        active_depth.saturating_sub(GRAPH_PAD_TOKENS).max(1)
+    } else {
+        1
+    }
+}
+
 /// **The Candle CUDA-graph default** (epic sc-24432 E5): whether the runner captures when neither
 /// [`CUDA_GRAPHS_ENV`], [`set_cuda_graphs`] nor a load's `LoadSpec::cuda_graphs` says otherwise —
 /// read from the per-backend defaults table ([`core_llm::defaults::CANDLE_CUDA`]), where the
@@ -1492,7 +1507,7 @@ pub(crate) mod cuda {
     /// token more costs a step of Qwen4 about 1.5 ms, a graph of its own 150 ms: the wider graph costs
     /// as much after a hundred steps that are one token short, and after thirty that are three.
     pub(super) const PADDED_STEPS: u32 = 32;
-    const PADDED_TOKENS: usize = 3;
+    const PADDED_TOKENS: usize = super::GRAPH_PAD_TOKENS;
 
     pub(super) struct CapturedTree {
         graph: Graph,
