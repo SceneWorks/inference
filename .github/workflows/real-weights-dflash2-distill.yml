@@ -1,0 +1,94 @@
+name: Real-weight validation (DFlash2 domain distillation)
+
+# SW-7361: domain-adapted DFlash2 LoRA distillation, strict BlockDraftConfig Q8/Q4 verification,
+# optional public Hub publication under SceneWorks/, and paired base-vs-distilled speculative_bench
+# comparison on `describer_json` and `h3_expand`.
+#
+# Runs on `[self-hosted, windows, cuda, real-weights]` (RTX PRO 6000 96 GiB) against Apache-2.0
+# `huihui-ai/Huihui-Qwen3.8-27B-abliterated` and `SceneWorks/qwen3.8-27b-dflash2` (or from-scratch
+# against Apache-2.0 `aimeri/Qwen4-35B-A3B-heretic`). Zero MiniMax-H3-Image-PE contamination.
+#
+# Called by `real-weights.yml`'s `dflash2-distill` job after `validate-selection`. Reuses the
+# `qwen4_request` JSON carrier because `real-weights.yml` is at GitHub's 25-input cap. No
+# `concurrency` here: the caller's group serializes against the physical host.
+
+on:
+  workflow_call:
+    inputs:
+      profile:
+        description: The caller's dispatched real-weight profile
+        type: string
+        required: true
+      dflash2_distill_request:
+        description: The caller's dispatched DFlash2 distillation / paired bench request (JSON)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target
+
+jobs:
+  candle-dflash2-distill:
+    name: DFlash2 domain distillation and paired bench (Candle/CUDA)
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'dflash2-distill'
+    runs-on: [self-hosted, windows, cuda, real-weights]
+    timeout-minutes: 480
+    env:
+      DFLASH2_DISTILL_REQUEST: ${{ inputs.dflash2_distill_request }}
+      MODEL_PROOF_HUB_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
+      HF_HUB_DISABLE_XET: "1"
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+      # Bottom rung of the arch ladder, not the hardware; see `same-l-cuda`.
+      CUDA_COMPUTE_CAP: "80"
+      CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
+      VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - name: Install pinned uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.12.3"
+          enable-cache: false
+      - name: Install reviewed CPython 3.12
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
+      - name: Validate the request and initialize the evidence directory
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-dflash2-distill\validate-request.cmd
+      - name: Stage the pinned Hub snapshots
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-dflash2-distill\stage-snapshots.cmd
+      # `dtolnay/rust-toolchain` runs its steps with `shell: bash`; on this runner a bare `bash` is
+      # WSL's, which has no distribution (sc-24446).
+      - name: Select Git Bash
+        shell: cmd
+        run: |
+          if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
+          echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable branch
+        with:
+          toolchain: 1.96.0
+      # Clear the runner-global sccache wrapper for heavy Candle/CUDA compilation only.
+      - name: Disable unstable sccache wrapper for the heavy Candle lane
+        shell: powershell
+        run: |
+          Add-Content -Path $env:GITHUB_ENV -Value 'RUSTC_WRAPPER='
+          Remove-Item Env:RUSTC_WRAPPER -ErrorAction SilentlyContinue
+      - name: Run DFlash2 distillation, verification, optional publication, and paired benchmark
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-dflash2-distill\run-distill-and-bench.cmd
+      - name: Remove scratch distillation weights left by this run
+        if: always()
+        shell: cmd
+        run: if exist "%DFLASH2_SCRATCH%" rmdir /s /q "%DFLASH2_SCRATCH%"
+      - name: Keep the DFlash2 distillation evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dflash2-distill-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dflash2-distill-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 30

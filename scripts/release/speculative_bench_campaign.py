@@ -3847,6 +3847,231 @@ def command_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _doc_prompt_rows(document: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Split a ``speculative_bench`` document into ``off`` and active block-draft rows by prompt."""
+    offs: dict[str, dict[str, Any]] = {}
+    drafts: dict[str, dict[str, Any]] = {}
+    for row in document.get("rows") or []:
+        pid = row.get("prompt_id")
+        if not pid:
+            continue
+        req = row.get("requested")
+        if req == "off":
+            offs[pid] = row
+        elif (
+            (isinstance(req, dict) and req.get("proposer") == "block_draft")
+            or isinstance(row.get("draft"), dict)
+        ):
+            drafts[pid] = row
+    return offs, drafts
+
+
+def _row_metrics(row: dict[str, Any]) -> dict[str, Any]:
+    """Extract cold-context summary metrics from one ``speculative_bench`` row."""
+    measured = path_measurement(row, "cold") or path_measurement(row, "reused")
+    if measured is not None:
+        return measured
+    samples = row.get("samples") or []
+    decode_vals = [v for v in (_number(s.get("decode_tok_s")) for s in samples) if v is not None]
+    wall_vals = [v for v in (_number(s.get("wall_ms")) for s in samples) if v is not None]
+    verify_steps = _number(row.get("verify_steps"))
+    generated = _number(row.get("generated_tokens"))
+    draft_time = row.get("draft_time") or {}
+    return {
+        "samples": len(samples),
+        "wall_ms": _mean(wall_vals),
+        "decode_tok_s": _mean(decode_vals),
+        "accepted_per_pass": _number(row.get("mean_accepted_length")),
+        "tokens_per_pass": generated / verify_steps if generated and verify_steps else None,
+        "draft_ms_per_pass": _number(draft_time.get("per_call_ms")),
+    }
+
+
+def compare_draft_documents(
+    *,
+    base_path: Path,
+    candidate_path: Path,
+    base_label: str = "base",
+    candidate_label: str = "distilled",
+) -> dict[str, Any]:
+    """Compare paired base-vs-distilled ``speculative_bench`` documents (SW-7361)."""
+    base_doc = json.loads(Path(base_path).read_text(encoding="utf-8"))
+    cand_doc = json.loads(Path(candidate_path).read_text(encoding="utf-8"))
+
+    base_offs, base_drafts = _doc_prompt_rows(base_doc)
+    cand_offs, cand_drafts = _doc_prompt_rows(cand_doc)
+    shared_prompts = sorted(set(base_drafts) & set(cand_drafts))
+    if not shared_prompts:
+        raise ValueError(
+            f"no shared block_draft prompt rows between {base_path} and {candidate_path}"
+        )
+
+    is_greedy = base_doc.get("sampling") == "greedy" and cand_doc.get("sampling") == "greedy"
+    prompt_rows: list[dict[str, Any]] = []
+    decode_ratios: list[float] = []
+    wall_speedups: list[float] = []
+    base_acc_list: list[float] = []
+    cand_acc_list: list[float] = []
+    all_greedy_ok: bool | None = True if is_greedy else None
+
+    for pid in shared_prompts:
+        b_row = base_drafts[pid]
+        c_row = cand_drafts[pid]
+        b_m = _row_metrics(b_row)
+        c_m = _row_metrics(c_row)
+        b_off_m = _row_metrics(base_offs[pid]) if pid in base_offs else None
+        c_off_m = _row_metrics(cand_offs[pid]) if pid in cand_offs else None
+
+        b_acc = b_m.get("accepted_per_pass")
+        c_acc = c_m.get("accepted_per_pass")
+        acc_delta = (c_acc - b_acc) if (b_acc is not None and c_acc is not None) else None
+        acc_pct = (
+            (100.0 * (c_acc - b_acc) / b_acc)
+            if (b_acc is not None and c_acc is not None and b_acc > 0)
+            else None
+        )
+        if b_acc is not None:
+            base_acc_list.append(b_acc)
+        if c_acc is not None:
+            cand_acc_list.append(c_acc)
+
+        b_tok_s = b_m.get("decode_tok_s")
+        c_tok_s = c_m.get("decode_tok_s")
+        tok_s_ratio = (c_tok_s / b_tok_s) if (b_tok_s and c_tok_s) else None
+        if tok_s_ratio is not None:
+            decode_ratios.append(tok_s_ratio)
+
+        b_wall = b_m.get("wall_ms")
+        c_wall = c_m.get("wall_ms")
+        wall_speedup = (b_wall / c_wall) if (b_wall and c_wall) else None
+        if wall_speedup is not None:
+            wall_speedups.append(wall_speedup)
+
+        b_off_tok_s = b_off_m.get("decode_tok_s") if b_off_m else None
+        c_off_tok_s = c_off_m.get("decode_tok_s") if c_off_m else None
+        b_vs_off = (b_tok_s / b_off_tok_s) if (b_tok_s and b_off_tok_s) else None
+        c_vs_off = (c_tok_s / c_off_tok_s) if (c_tok_s and c_off_tok_s) else None
+
+        greedy_identical: bool | None = None
+        if is_greedy:
+            b_toks = b_row.get("output_tokens")
+            c_toks = c_row.get("output_tokens")
+            off_toks = base_offs[pid].get("output_tokens") if pid in base_offs else None
+            greedy_identical = (b_toks == c_toks) and (off_toks is None or c_toks == off_toks)
+            if not greedy_identical:
+                all_greedy_ok = False
+
+        prompt_rows.append(
+            {
+                "prompt_id": pid,
+                "base_accepted_per_pass": b_acc,
+                "candidate_accepted_per_pass": c_acc,
+                "accepted_delta": acc_delta,
+                "accepted_pct_change": acc_pct,
+                "base_tokens_per_pass": b_m.get("tokens_per_pass"),
+                "candidate_tokens_per_pass": c_m.get("tokens_per_pass"),
+                "base_decode_tok_s": b_tok_s,
+                "candidate_decode_tok_s": c_tok_s,
+                "decode_tok_s_ratio": tok_s_ratio,
+                "base_vs_off_ratio": b_vs_off,
+                "candidate_vs_off_ratio": c_vs_off,
+                "base_wall_ms": b_wall,
+                "candidate_wall_ms": c_wall,
+                "wall_ms_speedup": wall_speedup,
+                "base_draft_ms_per_pass": b_m.get("draft_ms_per_pass"),
+                "candidate_draft_ms_per_pass": c_m.get("draft_ms_per_pass"),
+                "greedy_tokens_identical": greedy_identical,
+            }
+        )
+
+    mean_base_acc = _mean(base_acc_list)
+    mean_cand_acc = _mean(cand_acc_list)
+    return {
+        "base_label": base_label,
+        "candidate_label": candidate_label,
+        "base_document": str(base_path),
+        "candidate_document": str(candidate_path),
+        "backend": cand_doc.get("backend") or base_doc.get("backend"),
+        "prompt_set": cand_doc.get("prompt_set") or base_doc.get("prompt_set"),
+        "sampling": cand_doc.get("sampling") or base_doc.get("sampling"),
+        "prompts": prompt_rows,
+        "aggregate": {
+            "prompt_count": len(prompt_rows),
+            "mean_accepted_base": mean_base_acc,
+            "mean_accepted_candidate": mean_cand_acc,
+            "mean_accepted_delta": (
+                (mean_cand_acc - mean_base_acc)
+                if (mean_base_acc is not None and mean_cand_acc is not None)
+                else None
+            ),
+            "geomean_decode_tok_s_ratio": _geomean(decode_ratios),
+            "geomean_wall_ms_speedup": _geomean(wall_speedups),
+            "all_greedy_identical": all_greedy_ok,
+        },
+    }
+
+
+def format_draft_comparison_markdown(report: dict[str, Any]) -> str:
+    """Format a paired base-vs-distilled draft report as GitHub-flavored Markdown."""
+    def _fmt(val: float | None, spec: str = ".2f", suffix: str = "") -> str:
+        return f"{val:{spec}}{suffix}" if val is not None else "n/a"
+
+    lines = [
+        f"# Paired DFlash2 Draft Comparison ({report['base_label']} vs {report['candidate_label']})",
+        "",
+        f"- Backend: `{report.get('backend')}`",
+        f"- Prompt set: `{report.get('prompt_set')}`",
+        f"- Sampling: `{report.get('sampling')}`",
+        "",
+        "| Prompt | Base Acc | Distilled Acc | Delta | Base tok/s | Distilled tok/s | Ratio | Wall Speedup |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for row in report["prompts"]:
+        lines.append(
+            "| "
+            + " | ".join(
+                [
+                    f"`{row['prompt_id']}`",
+                    _fmt(row["base_accepted_per_pass"]),
+                    _fmt(row["candidate_accepted_per_pass"]),
+                    _fmt(row["accepted_delta"], "+.2f"),
+                    _fmt(row["base_decode_tok_s"], ".1f"),
+                    _fmt(row["candidate_decode_tok_s"], ".1f"),
+                    _fmt(row["decode_tok_s_ratio"], ".3f", "x"),
+                    _fmt(row["wall_ms_speedup"], ".3f", "x"),
+                ]
+            )
+            + " |"
+        )
+    agg = report["aggregate"]
+    lines.extend(
+        [
+            "",
+            "## Aggregate",
+            f"- Mean accepted/pass: {_fmt(agg['mean_accepted_base'])} -> "
+            f"{_fmt(agg['mean_accepted_candidate'])} ({_fmt(agg['mean_accepted_delta'], '+.2f')})",
+            f"- Geomean decode tok/s ratio: {_fmt(agg['geomean_decode_tok_s_ratio'], '.3f', 'x')}",
+            f"- Geomean wall speedup: {_fmt(agg['geomean_wall_ms_speedup'], '.3f', 'x')}",
+            f"- Greedy token identity (E1): `{agg['all_greedy_identical']}`",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def command_compare_drafts(args: argparse.Namespace) -> int:
+    report = compare_draft_documents(
+        base_path=Path(args.base),
+        candidate_path=Path(args.candidate),
+        base_label=args.base_label,
+        candidate_label=args.candidate_label,
+    )
+    Path(args.json).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    Path(args.markdown).write_text(format_draft_comparison_markdown(report), encoding="utf-8")
+    print(json.dumps(report["aggregate"], indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -3920,6 +4145,16 @@ def main(argv: list[str] | None = None) -> int:
     paths.add_argument("--json", required=True, help="report path (must not exist)")
     paths.add_argument("--markdown", required=True, help="report path (must not exist)")
 
+    cd = commands.add_parser(
+        "compare-drafts", help="paired base-vs-distilled draft comparison (SW-7361)"
+    )
+    cd.add_argument("--base", required=True, help="base-draft speculative_bench JSON")
+    cd.add_argument("--candidate", required=True, help="distilled-draft speculative_bench JSON")
+    cd.add_argument("--base-label", default="base")
+    cd.add_argument("--candidate-label", default="distilled")
+    cd.add_argument("--json", required=True, help="output JSON report path")
+    cd.add_argument("--markdown", required=True, help="output Markdown report path")
+
     args = parser.parse_args(argv)
     return {
         "plan": command_plan,
@@ -3927,6 +4162,7 @@ def main(argv: list[str] | None = None) -> int:
         "local": command_local,
         "paths": command_paths,
         "compare": command_compare,
+        "compare-drafts": command_compare_drafts,
     }[args.command](args)
 
 
