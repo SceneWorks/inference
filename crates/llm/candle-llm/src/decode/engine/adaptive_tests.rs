@@ -2539,7 +2539,8 @@ fn a_paused_proposer_drafts_again_with_the_plain_output() {
                 adaptive
                     .events
                     .iter()
-                    .any(|e| e.to_proposer == ProposerKind::PromptLookup),
+                    .any(|e| e.to_proposer == ProposerKind::PromptLookup)
+                    || adaptive.lookup_cascade_steps > 0,
                 "{case}"
             );
             assert!(
@@ -2635,5 +2636,562 @@ fn a_paused_lookup_drafts_again_once_the_text_repeats() {
         run.stats.verify_steps < sequence.len() - 60,
         "{:?}",
         run.stats
+    );
+}
+
+/// SW-7360 AC1: zero-latency per-step suffix-automaton lookup cascade ahead of `BlockDraft`
+/// triggers immediately on prompt/history matches >= 4 tokens with 0 ms draft forward cost,
+/// skips matches < 4 tokens, falls straight through to `BlockDraft` on misses, keeps
+/// `BlockDraft`'s hidden-row context 100% synced without rollback/catch-up, and matches plain
+/// greedy decoding token-for-token.
+#[test]
+fn lookup_cascade_triggers_immediately_ahead_of_block_draft_and_falls_through_on_misses() {
+    let mut prompt: Vec<i32> = (10..34).collect();
+    prompt.extend([99, 98, 97]);
+
+    let mut sequence = Vec::new();
+    sequence.extend(10..34); // verbatim prompt copy
+    sequence.extend(100..118); // novel span (cascade miss -> BlockDraft)
+    sequence.extend(14..34); // verbatim prompt copy (cascade hit)
+
+    let vocab = 256;
+    let clock = Rc::new(FakeClock::default());
+    let target = ScriptedTarget::new(vocab, prompt.len(), sequence.clone(), clock.clone());
+
+    let plain = generate_speculative_adaptive(
+        &target,
+        &mut NoProposer,
+        SpeculativePrompt::Tokens(&prompt),
+        &greedy_config(sequence.len()),
+        0,
+        &CancelFlag::new(),
+        &mut |_| {},
+        None,
+        None,
+        None,
+        Speculative::Off,
+        0,
+        AdaptiveEngineConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(plain.output.tokens, sequence);
+
+    let plan = AutoSpeculativePlan {
+        candidates: vec![
+            AutoCandidate {
+                proposer: ProposerKind::BlockDraft,
+                recommended_depth: 6,
+                max_depth: 6,
+            },
+            AutoCandidate {
+                proposer: ProposerKind::PromptLookup,
+                recommended_depth: 4,
+                max_depth: 6,
+            },
+            AutoCandidate::plain(),
+        ],
+        fallbacks: Vec::new(),
+    };
+
+    let mut proposer = StatefulProposer {
+        kind: ProposerKind::BlockDraft,
+        vocab,
+        prompt_len: prompt.len(),
+        expected: sequence.clone(),
+        right: std::iter::once(0..sequence.len()).collect(),
+        fed: Vec::new(),
+        proposed: false,
+        steps: Vec::new(),
+        largest: 0,
+    };
+    let run = with_decode_clock(None, || {
+        generate_speculative_adaptive(
+            &target,
+            &mut proposer,
+            SpeculativePrompt::Tokens(&prompt),
+            &greedy_config(sequence.len()),
+            6,
+            &CancelFlag::new(),
+            &mut |_| {},
+            None,
+            None,
+            None,
+            Speculative::Auto,
+            0,
+            AdaptiveEngineConfig {
+                adaptive_plan: Some(plan.clone()),
+                provisioned_max_depth: Some(6),
+                plain_reason: None,
+                plain_start: 0,
+            },
+        )
+    })
+    .unwrap();
+
+    assert_eq!(run.output.tokens, plain.output.tokens);
+    let adaptive = run
+        .record
+        .adaptive_speculative
+        .as_ref()
+        .expect("adaptive report");
+    assert!(
+        adaptive.lookup_cascade_steps >= 4,
+        "expected immediate lookup cascade steps on verbatim spans: {adaptive:?}"
+    );
+    assert!(
+        adaptive.lookup_cascade_accepted >= 16,
+        "expected cascade accepted tokens: {adaptive:?}"
+    );
+    assert!(
+        !proposer.steps.is_empty(),
+        "expected BlockDraft fallback on misses / <4-token matches"
+    );
+    assert!(
+        (proposer.steps.len() as u64) < run.record.verify_steps,
+        "BlockDraft propose() must be bypassed on cascade steps (proposes={}, verifies={})",
+        proposer.steps.len(),
+        run.record.verify_steps
+    );
+    assert!(
+        adaptive
+            .events
+            .iter()
+            .all(|e| e.to_proposer != ProposerKind::PromptLookup),
+        "zero-latency cascade should not need a mid-request probe/switch to PromptLookup: {:?}",
+        adaptive.events
+    );
+    assert_eq!(adaptive.final_proposer, ProposerKind::BlockDraft);
+
+    // Verify <4-token matches alone never trigger the cascade.
+    let short_prompt = vec![10, 11, 12, 50, 51, 52];
+    let short_seq = vec![10, 11, 12, 60, 61, 62, 10, 11, 12, 70, 71, 72];
+    let short_target =
+        ScriptedTarget::new(vocab, short_prompt.len(), short_seq.clone(), clock.clone());
+    let mut short_prop = MockPrimaryProposer::new(
+        ProposerKind::BlockDraft,
+        vocab,
+        short_prompt.len(),
+        short_seq.clone(),
+        clock,
+        Duration::from_millis(2),
+        std::iter::once(0..short_seq.len()).collect(),
+    );
+    let short_run = with_decode_clock(None, || {
+        generate_speculative_adaptive(
+            &short_target,
+            &mut short_prop,
+            SpeculativePrompt::Tokens(&short_prompt),
+            &greedy_config(short_seq.len()),
+            4,
+            &CancelFlag::new(),
+            &mut |_| {},
+            None,
+            None,
+            None,
+            Speculative::Auto,
+            0,
+            AdaptiveEngineConfig {
+                adaptive_plan: Some(plan),
+                provisioned_max_depth: Some(4),
+                plain_reason: None,
+                plain_start: 0,
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(short_run.output.tokens, short_seq);
+    let short_adaptive = short_run.record.adaptive_speculative.unwrap();
+    assert_eq!(
+        short_adaptive.lookup_cascade_steps, 0,
+        "matches < 4 tokens must not trigger lookup cascade"
+    );
+    assert!(!short_prop.propose_depths.is_empty());
+}
+
+/// SW-7360 AC2 / E1: greedy + JSON-constrained, sampled + JSON-constrained, partial rollback,
+/// constraint-mismatch fallthrough, and stop-token boundary parity under lookup cascade on Candle.
+#[test]
+fn lookup_cascade_greedy_and_sampled_constrained_json_stop_and_rollback_parity() {
+    let json = core_llm::Constraint::JsonSchema(
+        core_llm::JsonSchema::compile(&serde_json::json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "string"},
+                "b": {"type": "string"}
+            },
+            "required": ["a", "b"],
+            "additionalProperties": false
+        }))
+        .unwrap(),
+    );
+    let table = core_llm::ConstraintDecodeTable::new(
+        vec![
+            "{".into(),
+            "\"a\":\"".into(),
+            "x".into(),
+            "y".into(),
+            "z".into(),
+            "w".into(),
+            "\",\"b\":\"".into(),
+            "\"}".into(),
+            String::new(),
+        ],
+        std::collections::HashSet::from([8u32]),
+    );
+    let vocab = table.pieces.len();
+    let stop_tok = 8i32;
+
+    let prompt = vec![
+        2, 3, 4, 5, 2, 3, 4, 5, 2, 3, // repeating string body
+        0, 1, // separator
+        5, 2, 3, 4, 7, 8, 2, 3, // stop-ending pattern
+    ];
+    let sequence = vec![
+        0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 2, 2, // diverges -> rollback!
+        6, 5, 2, 3, 4, 7, 8, // hits stop-ending cascade and finishes on stop token 8!
+    ];
+    let clock = Rc::new(FakeClock::default());
+    let target = ScriptedTarget::new(vocab, prompt.len(), sequence.clone(), clock.clone());
+    let plan = AutoSpeculativePlan {
+        candidates: vec![
+            AutoCandidate {
+                proposer: ProposerKind::BlockDraft,
+                recommended_depth: 5,
+                max_depth: 5,
+            },
+            AutoCandidate {
+                proposer: ProposerKind::PromptLookup,
+                recommended_depth: 4,
+                max_depth: 5,
+            },
+            AutoCandidate::plain(),
+        ],
+        fallbacks: Vec::new(),
+    };
+    let make_mask = || crate::decode::engine::tests::RewindableJson::new(&json, &table, stop_tok as u32);
+
+    // 1. Greedy + JSON constraint + stop token + partial rollback parity.
+    let greedy_cfg = GenerationConfig {
+        max_new_tokens: 32,
+        sampling: SamplingParams::default(),
+        seed: Some(0),
+        stop_tokens: vec![stop_tok],
+    };
+    let mut plain_mask = make_mask();
+    let plain_run = generate_speculative_adaptive(
+        &target,
+        &mut NoProposer,
+        SpeculativePrompt::Tokens(&prompt),
+        &greedy_cfg,
+        0,
+        &CancelFlag::new(),
+        &mut |_| {},
+        Some(&mut plain_mask),
+        None,
+        None,
+        Speculative::Off,
+        0,
+        AdaptiveEngineConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(plain_run.output.finish_reason, FinishReason::StopToken);
+
+    let mut cascade_mask = make_mask();
+    let mut proposer = StatefulProposer {
+        kind: ProposerKind::BlockDraft,
+        vocab,
+        prompt_len: prompt.len(),
+        expected: sequence.clone(),
+        right: std::iter::once(0..sequence.len()).collect(),
+        fed: Vec::new(),
+        proposed: false,
+        steps: Vec::new(),
+        largest: 0,
+    };
+    let cascade_run = with_decode_clock(None, || {
+        generate_speculative_adaptive(
+            &target,
+            &mut proposer,
+            SpeculativePrompt::Tokens(&prompt),
+            &greedy_cfg,
+            5,
+            &CancelFlag::new(),
+            &mut |_| {},
+            Some(&mut cascade_mask),
+            None,
+            None,
+            Speculative::Auto,
+            0,
+            AdaptiveEngineConfig {
+                adaptive_plan: Some(plan.clone()),
+                provisioned_max_depth: Some(5),
+                plain_reason: None,
+                plain_start: 0,
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(cascade_run.output.tokens, plain_run.output.tokens);
+    assert_eq!(cascade_run.output.finish_reason, FinishReason::StopToken);
+    let adaptive = cascade_run.record.adaptive_speculative.unwrap();
+    assert!(
+        adaptive.lookup_cascade_steps > 0,
+        "expected lookup cascade to fire on constrained JSON span: {adaptive:?}"
+    );
+    let text: String = cascade_run
+        .output
+        .tokens
+        .iter()
+        .map(|&t| table.pieces[t as usize].as_str())
+        .collect();
+    let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid JSON output");
+    assert!(parsed["a"].is_string() && parsed["b"].is_string());
+
+    // 2. Sampled (temperature > 0) + JSON constraint + stop token parity across seeds.
+    let mut sampled_cascade_steps = 0u64;
+    for seed in 1u64..=8 {
+        let sampled_cfg = GenerationConfig {
+            max_new_tokens: 24,
+            sampling: SamplingParams {
+                temperature: 0.7,
+                top_p: 0.95,
+                ..SamplingParams::default()
+            },
+            seed: Some(seed),
+            stop_tokens: vec![stop_tok],
+        };
+        let mut smask = make_mask();
+        let mut sprop = MockPrimaryProposer::new(
+            ProposerKind::BlockDraft,
+            vocab,
+            prompt.len(),
+            sequence.clone(),
+            clock.clone(),
+            Duration::from_millis(1),
+            std::iter::once(0..sequence.len()).collect(),
+        );
+        sprop.emit_stochastic_dists = true;
+        let srun = with_decode_clock(None, || {
+            generate_speculative_adaptive(
+                &target,
+                &mut sprop,
+                SpeculativePrompt::Tokens(&prompt),
+                &sampled_cfg,
+                5,
+                &CancelFlag::new(),
+                &mut |_| {},
+                Some(&mut smask),
+                None,
+                None,
+                Speculative::Auto,
+                0,
+                AdaptiveEngineConfig {
+                    adaptive_plan: Some(plan.clone()),
+                    provisioned_max_depth: Some(5),
+                    plain_reason: None,
+                    plain_start: 0,
+                },
+            )
+        })
+        .unwrap();
+        assert!(!srun.output.tokens.contains(&stop_tok));
+        let stext: String = srun
+            .output
+            .tokens
+            .iter()
+            .map(|&t| table.pieces[t as usize].as_str())
+            .collect();
+        if srun.output.finish_reason == FinishReason::StopToken {
+            let v: serde_json::Value =
+                serde_json::from_str(&stext).expect("sampled constrained output must be valid JSON");
+            assert!(v["a"].is_string() && v["b"].is_string());
+        }
+        sampled_cascade_steps += srun
+            .record
+            .adaptive_speculative
+            .as_ref()
+            .unwrap()
+            .lookup_cascade_steps;
+    }
+    assert!(
+        sampled_cascade_steps > 0,
+        "expected cascade activity across sampled JSON runs"
+    );
+
+    // 2b. Exact stochastic distribution check under lookup cascade.
+    let dist_prompt = vec![2, 3, 4, 5, 2, 3, 4, 5, 0, 2, 3, 4];
+    let dist_seq = vec![5, 4, 4, 4];
+    let dist_target = ScriptedTarget::new(vocab, dist_prompt.len(), dist_seq.clone(), clock.clone());
+    let mut plain_tok1_is_4 = 0usize;
+    let mut cascade_tok1_is_4 = 0usize;
+    let mut cascade_fired = 0usize;
+    for seed in 0u64..40 {
+        let cfg = GenerationConfig {
+            max_new_tokens: 4,
+            sampling: SamplingParams {
+                temperature: 0.9,
+                ..SamplingParams::default()
+            },
+            seed: Some(100 + seed),
+            stop_tokens: vec![stop_tok],
+        };
+        let p_run = generate_speculative_adaptive(
+            &dist_target,
+            &mut NoProposer,
+            SpeculativePrompt::Tokens(&dist_prompt),
+            &cfg,
+            0,
+            &CancelFlag::new(),
+            &mut |_| {},
+            None,
+            None,
+            None,
+            Speculative::Off,
+            0,
+            AdaptiveEngineConfig::default(),
+        )
+        .unwrap();
+        if p_run.output.tokens.get(1) == Some(&4) {
+            plain_tok1_is_4 += 1;
+        }
+        let mut prop = MockPrimaryProposer::new(
+            ProposerKind::BlockDraft,
+            vocab,
+            dist_prompt.len(),
+            dist_seq.clone(),
+            clock.clone(),
+            Duration::from_millis(1),
+            std::iter::once(0..dist_seq.len()).collect(),
+        );
+        let c_run = with_decode_clock(None, || {
+            generate_speculative_adaptive(
+                &dist_target,
+                &mut prop,
+                SpeculativePrompt::Tokens(&dist_prompt),
+                &cfg,
+                4,
+                &CancelFlag::new(),
+                &mut |_| {},
+                None,
+                None,
+                None,
+                Speculative::Auto,
+                0,
+                AdaptiveEngineConfig {
+                    adaptive_plan: Some(plan.clone()),
+                    provisioned_max_depth: Some(4),
+                    plain_reason: None,
+                    plain_start: 0,
+                },
+            )
+        })
+        .unwrap();
+        if c_run.output.tokens.get(1) == Some(&4) {
+            cascade_tok1_is_4 += 1;
+        }
+        if c_run
+            .record
+            .adaptive_speculative
+            .as_ref()
+            .unwrap()
+            .lookup_cascade_steps
+            > 0
+        {
+            cascade_fired += 1;
+        }
+    }
+    assert!(
+        cascade_fired >= 25,
+        "expected cascade to fire whenever first token == 5: {cascade_fired}/40"
+    );
+    assert!(
+        cascade_tok1_is_4 >= 20 && (plain_tok1_is_4 as isize - cascade_tok1_is_4 as isize).abs() <= 10,
+        "rejection sampling must preserve target distribution (plain={plain_tok1_is_4}/40, cascade={cascade_tok1_is_4}/40)"
+    );
+
+    // 3. Direct helper check: constraint rejects invalid continuation, rewinds cleanly, and
+    //    returns `None` so engine falls straight through to BlockDraftProposer.
+    let mut sam = core_llm::SuffixAutomaton::from_tokens(&[2, 3, 4, 5, 0, 1, 9, 2, 3, 4, 5]);
+    let mut m = make_mask();
+    m.accept(0);
+    m.accept(1);
+    m.accept(2);
+    m.accept(6);
+    m.accept(2);
+    m.accept(7); // only EOS (8) allowed now; token 0 ("{") is forbidden.
+    let cp_before = m.checkpoint();
+    let res = propose_lookup_cascade(
+        &mut sam,
+        &[2, 3, 4, 5, 0, 1, 9, 2, 3, 4, 5],
+        4,
+        1,
+        &[stop_tok],
+        Some(&mut m),
+    );
+    assert_eq!(res, None, "invalid constrained continuation must fall through");
+    assert_eq!(m.checkpoint(), cp_before, "constraint must be rewound on miss");
+}
+
+/// SW-7360: Candle/CUDA graph shape discipline — when CUDA graphs are enabled, lookup cascade
+/// proposals must fit inside the active verify width's pad window (`[k - 3, k]`) so variable-width
+/// lookup hits never thrash cold verify graph captures; shorter matches fall through cleanly to
+/// `BlockDraftProposer`.
+#[test]
+fn lookup_cascade_respects_cuda_graph_pad_window() {
+    use crate::decode::graph::lookup_cascade_min_drafts;
+
+    // Graphs disabled: any >= 1 continuation token is accepted.
+    for depth in 1..=8 {
+        assert_eq!(lookup_cascade_min_drafts(depth, false), 1);
+    }
+    // Graphs enabled: enforce `[depth - 3, depth]` pad window.
+    assert_eq!(lookup_cascade_min_drafts(1, true), 1);
+    assert_eq!(lookup_cascade_min_drafts(3, true), 1);
+    assert_eq!(lookup_cascade_min_drafts(4, true), 1);
+    assert_eq!(lookup_cascade_min_drafts(5, true), 2);
+    assert_eq!(lookup_cascade_min_drafts(6, true), 3);
+    assert_eq!(lookup_cascade_min_drafts(7, true), 4); // DFlash2 width 8 pads widths 5..=8
+    assert_eq!(lookup_cascade_min_drafts(8, true), 5); // DSpine width 9 pads widths 6..=9
+
+    // A 4-token match with only 2 available continuation tokens is accepted when `min_drafts == 1`
+    // (graphs off) but skipped when `min_drafts == 4` (graphs on at depth 7).
+    let history = [10, 11, 12, 13, 99, 98, 10, 11, 12, 13];
+    // Wait: continuation after index 3 is `[99, 98, 10, 11, 12, 13]` (6 tokens).
+    // Construct a history where the rightmost match is near the tail with only 2 continuation
+    // tokens: `[10, 11, 12, 13, 50, 51]` -> repeat `[10, 11, 12, 13]` after only 2 tokens:
+    // `[..., 10, 11, 12, 13, 50, 51]` has length 6; suffix `[10, 11, 12, 13]` ends at index 9 ->
+    // `from = 4`, available = 6 tokens. Instead use period-2 repeat `[1, 2, 1, 2, 1, 2]`:
+    // match length 4 (`[1, 2, 1, 2]`), earlier end index 3, `from = 4`, available = 2 (`[1, 2]`).
+    let short_avail = [1, 2, 1, 2, 1, 2];
+    let mut sam = core_llm::SuffixAutomaton::from_tokens(&short_avail);
+    assert_eq!(
+        propose_lookup_cascade(&mut sam, &short_avail, 7, 1, &[], None),
+        Some(vec![1, 2])
+    );
+    assert_eq!(
+        propose_lookup_cascade(
+            &mut sam,
+            &short_avail,
+            7,
+            lookup_cascade_min_drafts(7, true),
+            &[],
+            None,
+        ),
+        None,
+        "2-token continuation at depth 7 with CUDA graphs on must fall through to BlockDraft"
+    );
+
+    // 6-token continuation fits well inside `[4, 7]` and triggers cleanly!
+    let mut sam2 = core_llm::SuffixAutomaton::from_tokens(&history);
+    assert_eq!(
+        propose_lookup_cascade(
+            &mut sam2,
+            &history,
+            7,
+            lookup_cascade_min_drafts(7, true),
+            &[],
+            None,
+        ),
+        Some(vec![99, 98, 10, 11, 12, 13])
     );
 }

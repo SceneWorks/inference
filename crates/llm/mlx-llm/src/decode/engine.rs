@@ -2344,6 +2344,8 @@ where
     // plain decoding (pipelined when eligible). Explicit `off` / `{proposer, depth}` run
     // authoritatively without resizing or switching.
     let mut lookup_proposer = crate::decode::proposers::NgramProposer::default();
+    let mut lookup_cascade_sam = (kind == ProposerKind::BlockDraft && controller.is_adaptive())
+        .then(|| core_llm::SuffixAutomaton::from_tokens(&history));
     let mut probed: Vec<(i32, Option<Array>)> = Vec::new();
     let mut probe_position = 0i32;
     let demoted = controller.is_demoted();
@@ -2451,6 +2453,31 @@ where
             forced.truncate(stop + 1);
         }
         let forced_jump = !forced.is_empty();
+        // Zero-latency per-step suffix-automaton prompt-lookup cascade ahead of `BlockDraft`
+        // (SW-7360): triggers on prompt/history matches >= 4 tokens with 0 ms draft forward cost
+        // and falls straight through to `BlockDraftProposer` on misses.
+        let cascade_drafts = if jump_cap > 0
+            && !forced_jump
+            && use_primary
+            && controller.lookup_cascade_enabled()
+        {
+            lookup_cascade_sam
+                .as_mut()
+                .and_then(|sam| {
+                    propose_lookup_cascade(
+                        sam,
+                        &history,
+                        jump_cap,
+                        1,
+                        &config.stop_tokens,
+                        constraint.as_deref_mut(),
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let lookup_cascade = !cascade_drafts.is_empty();
         // A block draft is committed every step it is not paused for; the others once they propose.
         let proposer_needs_steps = match kind {
             ProposerKind::BlockDraft => !paused,
@@ -2513,6 +2540,23 @@ where
                 .draft_time
                 .get_or_insert_with(core_llm::DraftTime::default)
                 .record(draft_started.elapsed(), true);
+            proposed
+        } else if lookup_cascade {
+            let prop_clock = clock.as_ref().map(|c| c.now());
+            let dists = if config.sampling.temperature <= 0.0 {
+                Vec::new()
+            } else {
+                cascade_drafts.iter().map(|&d| vec![(d, 1.0)]).collect()
+            };
+            let proposed = (
+                Proposal {
+                    drafts: Drafts::Host(cascade_drafts),
+                    dists,
+                    device_draft_logits: Vec::new(),
+                },
+                None,
+            );
+            proposal_ns = proposal_ns.saturating_add(elapsed_ns(prop_clock));
             proposed
         } else {
             let ctx = ProposeContext {
@@ -2921,6 +2965,7 @@ where
         let lookup_peek_len = if controller.is_adaptive()
             && !demoted
             && !probing
+            && !controller.lookup_cascade_enabled()
             && step_plan.proposer != ProposerKind::PromptLookup
             && controller.can_switch_to(ProposerKind::PromptLookup)
         {
@@ -2940,6 +2985,9 @@ where
             0
         };
         controller.note_step_tree_rows(verified_tree_rows);
+        if lookup_cascade {
+            controller.note_step_lookup_cascade();
+        }
         controller.observe_step(AdaptiveStepInput {
             accepted,
             drafts: num_drafts,
@@ -3010,6 +3058,54 @@ where
     );
     run.report.fallbacks.extend(tree_fallback);
     Ok(run)
+}
+
+/// Try the zero-latency per-step suffix-automaton prompt-lookup cascade (SW-7360).
+///
+/// Synchronizes `sam` with `history`, proposes up to `max_drafts` continuation tokens when the
+/// trailing suffix matches an earlier span of `>= PROMPT_LOOKUP_CASCADE_MIN_MATCH` tokens,
+/// truncates at the first stop token (inclusive), filters to the valid prefix under `constraint`
+/// (rewinding `constraint` back to its checkpoint before returning), and returns `Some(drafts)`
+/// when at least `min_drafts` valid tokens remain. Returns `None` on miss so callers fall straight
+/// through to `BlockDraftProposer::propose()`.
+pub(crate) fn propose_lookup_cascade(
+    sam: &mut core_llm::SuffixAutomaton,
+    history: &[i32],
+    max_drafts: usize,
+    min_drafts: usize,
+    stop_tokens: &[i32],
+    constraint: Option<&mut (dyn RewindableConstraintMask + '_)>,
+) -> Option<Vec<i32>> {
+    if max_drafts == 0 || min_drafts == 0 {
+        return None;
+    }
+    sam.sync_to(history);
+    let mut cand = sam.propose(core_llm::PROMPT_LOOKUP_CASCADE_MIN_MATCH, max_drafts)?;
+    if let Some(stop) = cand.iter().position(|t| stop_tokens.contains(t)) {
+        cand.truncate(stop + 1);
+    }
+    if let Some(c) = constraint {
+        let cp = c.checkpoint();
+        let mut valid_len = 0usize;
+        for &tok in &cand {
+            let allow = c.allowed();
+            let allowed = usize::try_from(tok)
+                .ok()
+                .and_then(|idx| allow.get(idx).copied())
+                .unwrap_or(false);
+            if !allowed {
+                break;
+            }
+            valid_len += 1;
+            if stop_tokens.contains(&tok) {
+                break;
+            }
+            c.accept(tok);
+        }
+        c.rewind(cp);
+        cand.truncate(valid_len);
+    }
+    (cand.len() >= min_drafts).then_some(cand)
 }
 
 fn clock_elapsed_ns(clock: Option<&dyn DecodeClock>, started: Option<std::time::Duration>) -> u64 {

@@ -181,6 +181,7 @@ PROMPT_SETS = (
     "qwen38_production",
     "describer_json",
     "condense",
+    "prompt_edit",
     "h3_expand",
 )
 CONSTRAINTS = ("none", "json", "describer_schema", "h3_expand_schema")
