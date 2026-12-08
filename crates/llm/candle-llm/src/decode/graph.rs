@@ -669,6 +669,10 @@ pub struct GraphCensus {
     pub memcpy_from_host: usize,
     /// Memcpy nodes writing host memory: device->host reads the step made.
     pub memcpy_to_host: usize,
+    /// Memcpy nodes targeting permanent portable pinned-host collective buffers owned by the model
+    /// (e.g. TP=2 [`PinnedHost`](crate::tp::TpTransport::PinnedHost) staging). Replay-safe; does
+    /// not trigger [`refusal`](Self::refusal).
+    pub memcpy_pinned_collective: usize,
     /// Memset nodes (`zeros`).
     pub memsets: usize,
     /// Stream-ordered allocations (candle's temporaries).
@@ -697,8 +701,13 @@ impl GraphCensus {
 
     /// One line for logs and evidence.
     pub fn describe(&self) -> String {
+        let pinned = if self.memcpy_pinned_collective > 0 {
+            format!(", pinned_collective={}", self.memcpy_pinned_collective)
+        } else {
+            String::new()
+        };
         format!(
-            "nodes={} kernels={} memcpy(dtod={}, htod={}, dtoh={}) memset={} alloc={} free={} escaped={} other={}",
+            "nodes={} kernels={} memcpy(dtod={}, htod={}, dtoh={}{pinned}) memset={} alloc={} free={} escaped={} other={}",
             self.nodes,
             self.kernels,
             self.memcpy_device,
@@ -711,6 +720,28 @@ impl GraphCensus {
             self.other
         )
     }
+}
+
+/// Whether a captured host memcpy targeting `[ptr, ptr + bytes)` lies completely within one of
+/// `ranges` (`[r_start, r_end)` permanent portable pinned-host collective buffers owned by the
+/// model). Returns `false` for null pointers, address arithmetic overflow, empty ranges, or any
+/// out-of-bounds access.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn host_ptr_in_ranges(
+    ptr: *const std::ffi::c_void,
+    bytes: usize,
+    ranges: &[(usize, usize)],
+) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    let start = ptr as usize;
+    let Some(end) = start.checked_add(bytes) else {
+        return false;
+    };
+    ranges
+        .iter()
+        .any(|&(r_start, r_end)| r_start < r_end && start >= r_start && end <= r_end)
 }
 
 /// One step shape: the graph key.
@@ -1012,6 +1043,10 @@ impl<M: StepModel> StepModel for GraphRunner<'_, M> {
         self.model.extra_graph_devices()
     }
 
+    fn graph_allowed_host_ranges(&self) -> Vec<(usize, usize)> {
+        self.model.graph_allowed_host_ranges()
+    }
+
     fn vocab_size(&self) -> usize {
         self.model.vocab_size()
     }
@@ -1159,8 +1194,9 @@ pub fn census_step<M: StepModel + ?Sized>(
         model.forward_step(cache, request).map(|_| ())
     });
     drop(htod);
+    let allowed_host_ranges = model.graph_allowed_host_ranges();
     let census = match recorded {
-        Ok((recorded, ())) => Some(recorded.census()),
+        Ok((recorded, ())) => Some(recorded.census_with_allowed_host_ranges(&allowed_host_ranges)),
         Err(cuda::Abandoned(reason)) => {
             eprintln!("[cuda-graph] census: the recording was abandoned ({reason})");
             None
@@ -1309,6 +1345,16 @@ pub(crate) mod cuda {
     impl Recorded {
         /// Count the graph's nodes by kind (see [`GraphCensus`]).
         pub(crate) fn census(&self) -> GraphCensus {
+            self.census_with_allowed_host_ranges(&[])
+        }
+
+        /// Count the graph's nodes by kind (see [`GraphCensus`]), classifying host memcpy nodes
+        /// whose host pointer and byte span fall entirely within `allowed_host_ranges` as
+        /// [`GraphCensus::memcpy_pinned_collective`] rather than transient host uploads/reads.
+        pub(crate) fn census_with_allowed_host_ranges(
+            &self,
+            allowed_host_ranges: &[(usize, usize)],
+        ) -> GraphCensus {
             let mut c = GraphCensus::default();
             let mut count = 0usize;
             // SAFETY: `self.graph` is the live recorded graph this wrapper owns; a null node
@@ -1354,11 +1400,27 @@ pub(crate) mod cuda {
                             // SAFETY: the query returned CUDA_SUCCESS, so the driver filled
                             // every field of `params`.
                             let params = unsafe { params.assume_init() };
+                            let bytes = params
+                                .WidthInBytes
+                                .saturating_mul(params.Height.max(1))
+                                .saturating_mul(params.Depth.max(1));
                             let host = sys::CUmemorytype::CU_MEMORYTYPE_HOST;
                             if params.srcMemoryType == host {
-                                c.memcpy_from_host += 1;
+                                if host_ptr_in_ranges(params.srcHost, bytes, allowed_host_ranges) {
+                                    c.memcpy_pinned_collective += 1;
+                                } else {
+                                    c.memcpy_from_host += 1;
+                                }
                             } else if params.dstMemoryType == host {
-                                c.memcpy_to_host += 1;
+                                if host_ptr_in_ranges(
+                                    params.dstHost.cast_const(),
+                                    bytes,
+                                    allowed_host_ranges,
+                                ) {
+                                    c.memcpy_pinned_collective += 1;
+                                } else {
+                                    c.memcpy_to_host += 1;
+                                }
                             } else {
                                 c.memcpy_device += 1;
                             }
@@ -2134,7 +2196,8 @@ pub(crate) mod cuda {
                             return fall_back(runner, cache, request, base, reason)
                         }
                     };
-                    let census = recorded.census();
+                    let allowed_host_ranges = model.graph_allowed_host_ranges();
+                    let census = recorded.census_with_allowed_host_ranges(&allowed_host_ranges);
                     runner.inner.borrow_mut().last_census = Some(census);
                     if let Some(reason) = census.refusal() {
                         eprintln!(
@@ -2510,7 +2573,8 @@ pub(crate) mod cuda {
                         return fall_back_tree(runner, cache, tree, base, reason);
                     }
                 };
-                let census = recorded.census();
+                let allowed_host_ranges = model.graph_allowed_host_ranges();
+                let census = recorded.census_with_allowed_host_ranges(&allowed_host_ranges);
                 runner.inner.borrow_mut().last_census = Some(census);
                 if let Some(reason) = census.refusal() {
                     eprintln!(
@@ -2948,6 +3012,69 @@ mod tests {
             graph_reserved_bytes: 1,
         };
         assert_eq!(workspace.total_bytes(), usize::MAX);
+    }
+
+    #[test]
+    fn host_ptr_in_ranges_validates_bounds_and_overflow() {
+        let ranges = [(0x1000usize, 0x1040usize), (0x4000usize, 0x4100usize)];
+        // Exact full range and interior slice match.
+        assert!(host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 0x40, &ranges));
+        assert!(host_ptr_in_ranges(0x1010 as *const std::ffi::c_void, 0x10, &ranges));
+        assert!(host_ptr_in_ranges(0x40f0 as *const std::ffi::c_void, 0x10, &ranges));
+        // Out-of-bounds (1 byte before start or 1 byte past end) rejected.
+        assert!(!host_ptr_in_ranges(0x0fff as *const std::ffi::c_void, 0x10, &ranges));
+        assert!(!host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 0x41, &ranges));
+        assert!(!host_ptr_in_ranges(0x1030 as *const std::ffi::c_void, 0x11, &ranges));
+        assert!(!host_ptr_in_ranges(0x2000 as *const std::ffi::c_void, 0x10, &ranges));
+        // Overflow, null pointer, empty ranges, and degenerate ranges rejected.
+        assert!(!host_ptr_in_ranges(
+            usize::MAX as *const std::ffi::c_void,
+            16,
+            &[(0, usize::MAX)],
+        ));
+        assert!(!host_ptr_in_ranges(std::ptr::null(), 0, &[(0, 64)]));
+        assert!(!host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 16, &[]));
+        assert!(!host_ptr_in_ranges(
+            0x1000 as *const std::ffi::c_void,
+            0,
+            &[(0x1000, 0x1000)],
+        ));
+    }
+
+    #[test]
+    fn census_permits_whitelisted_pinned_collective_memcpys() {
+        let pinned_ok = GraphCensus {
+            nodes: 10,
+            kernels: 4,
+            memcpy_device: 2,
+            memcpy_pinned_collective: 4,
+            ..Default::default()
+        };
+        assert_eq!(pinned_ok.refusal(), None);
+        assert!(pinned_ok.describe().contains("pinned_collective=4"));
+
+        // Non-whitelisted host uploads/reads still refuse even when pinned collectives exist.
+        let bad_upload = GraphCensus {
+            memcpy_pinned_collective: 4,
+            memcpy_from_host: 1,
+            ..Default::default()
+        };
+        assert_eq!(bad_upload.refusal(), Some(REASON_HOST_UPLOAD_IN_CAPTURE));
+
+        let bad_read = GraphCensus {
+            memcpy_pinned_collective: 4,
+            memcpy_to_host: 1,
+            ..Default::default()
+        };
+        assert_eq!(bad_read.refusal(), Some(REASON_HOST_READ_IN_CAPTURE));
+
+        // Plain census without pinned collectives omits the extra field in `describe()`.
+        let plain = GraphCensus {
+            nodes: 2,
+            kernels: 2,
+            ..Default::default()
+        };
+        assert!(!plain.describe().contains("pinned_collective="));
     }
 
     /// Off (the default), and on a non-CUDA model: the runner is a pass-through that names why,

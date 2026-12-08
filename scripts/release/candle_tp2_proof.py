@@ -45,7 +45,7 @@ DEFAULT_QWEN38_DRAFT_SNAPSHOT = (
     "hub:SceneWorks/qwen3.8-27b-dflash2@9030fabfb5e3ca0c5c180f84927af86aa9f9a2e9"
 )
 DEFAULT_QWEN4_SNAPSHOT = (
-    "hub:SceneWorks/qwen4-35b-a3b-heretic-candle@9a1d3dffbce02341d25fde2cd36f4ce930945864"
+    "hub:SceneWorks/qwen4-35b-a3b-heretic-candle@9a1d3dffbce02341d25fde2cd36f4ce930945864/bf16"
 )
 DEFAULT_QWEN4_DRAFT_SNAPSHOT = (
     "hub:RadixArk/Qwen4-35B-A3B-Dflash2@cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"
@@ -62,12 +62,17 @@ ALLOWED_KEYS = {
     "run_qwen4",
     "tp_transport",
     "gpu_wait_seconds",
+    "min_free_mib",
 }
 
 ALLOWED_TRANSPORTS = frozenset({"auto", "p2p", "pinned", "nccl"})
 
 DEFAULT_GPU_WAIT_SECONDS = 3600.0
 DEFAULT_GPU_POLL_SECONDS = 15.0
+# Minimum free VRAM (high_card_mib, low_card_mib) required before starting a 2-GPU TP=2 proof so
+# transient desktop workloads on WDDM cannot force shared-RAM paging during TP=1 or TP=2 phases.
+DEFAULT_QWEN38_MIN_FREE_MIB = (66 * 1024, 38 * 1024)
+DEFAULT_QWEN4_MIN_FREE_MIB = (80 * 1024, 48 * 1024)
 
 
 class RequestError(ValueError):
@@ -171,6 +176,17 @@ def build_plan(environ: dict[str, str]) -> dict[str, Any]:
         if type(val) not in (int, float) or val <= 0:
             raise RequestError("gpu_wait_seconds must be a positive number")
         options["gpu_wait_seconds"] = float(val)
+    if "min_free_mib" in req:
+        val = req["min_free_mib"]
+        if (
+            not isinstance(val, list)
+            or len(val) != 2
+            or any(type(v) is not int or v < 0 for v in val)
+        ):
+            raise RequestError(
+                "min_free_mib must be a 2-element array of non-negative integers [high_mib, low_mib]"
+            )
+        options["min_free_mib"] = [max(val[0], val[1]), min(val[0], val[1])]
 
     snapshots: dict[str, str] = {}
     hub_snapshots: dict[str, dict[str, str]] = {}
@@ -275,6 +291,7 @@ def claim_two_gpus(
     *,
     wait_seconds: float = DEFAULT_GPU_WAIT_SECONDS,
     poll_seconds: float = DEFAULT_GPU_POLL_SECONDS,
+    min_free_mib: tuple[int, int] | None = None,
     lock_dir: Path | None = None,
     inventory_fn: Callable[[Path | None, str, float | None], tuple[list[dict], list[list[str]]]]
     | None = None,
@@ -283,7 +300,8 @@ def claim_two_gpus(
     is_windows: bool | None = None,
 ):
     """Acquire host-global per-card UUID locks for BOTH physical GPUs in deterministic ascending
-    ``(uuid, index)`` order, with bounded wait/retry and atomic rollback on partial contention.
+    ``(uuid, index)`` order, with bounded wait/retry, atomic rollback on partial contention, and
+    optional free-VRAM admission gating.
 
     Uses the exact same ``%PUBLIC%\\SceneWorks\\gpu-locks\\<UUID>.lock`` 1-byte OS lock as
     ``scripts/release/veda_cuda_guard.py`` so single-GPU jobs on ``MICHAEL-TRX50`` cannot collide
@@ -294,6 +312,10 @@ def claim_two_gpus(
     reader = inventory_fn or veda_cuda_guard.inventory
     deadline = monotonic() + wait_seconds
     attempt = 0
+    required_free: tuple[int, int] | None = None
+    if min_free_mib is not None:
+        a, b = int(min_free_mib[0]), int(min_free_mib[1])
+        required_free = (max(a, b), min(a, b))
 
     while True:
         attempt += 1
@@ -356,7 +378,32 @@ def claim_two_gpus(
             sleep(poll_seconds)
             continue
 
-        claim = {
+        if required_free is not None:
+            need_high, need_low = required_free
+            sorted_free = sorted((int(d.get("free_mib") or 0) for d in selected), reverse=True)
+            if sorted_free[0] < need_high or sorted_free[1] < need_low:
+                # Release both locks immediately while waiting for transient desktop VRAM to clear.
+                _release_locks(acquired, is_windows=is_windows)
+                actual = ", ".join(
+                    f"gpu{d['index']}={d.get('free_mib')} MiB" for d in selected
+                )
+                if monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out after {wait_seconds:.0f}s waiting for dual-GPU free VRAM "
+                        f"(have {actual}; required >= ({need_high}, {need_low}) MiB)"
+                    )
+                print(
+                    f"waiting for dual-GPU free VRAM (have {actual}; "
+                    f"required >= ({need_high}, {need_low}) MiB; attempt {attempt})",
+                    flush=True,
+                )
+                sleep(poll_seconds)
+                continue
+            # Ensure visible CUDA ordinal 0 has >= need_high free VRAM for the TP=1 reference phase.
+            if int(selected[0].get("free_mib") or 0) < need_high:
+                selected = [selected[1], selected[0]]
+
+        claim: dict[str, Any] = {
             "mechanism": "existing PUBLIC/SceneWorks/gpu-locks UUID lock (dual-GPU ascending order)",
             "lock_dir": str(locks_root),
             "lock_order_uuids": [str(d["uuid"]) for d in ordered],
@@ -373,6 +420,8 @@ def claim_two_gpus(
             "processes_at_claim": processes,
             "attempts": attempt,
         }
+        if required_free is not None:
+            claim["min_free_mib"] = list(required_free)
         (out_dir / "tp2-gpu-claim.json").write_text(
             json.dumps(claim, indent=2) + "\n", encoding="utf-8"
         )
@@ -452,13 +501,20 @@ def cmd_run(out_dir: Path, environ: dict[str, str]) -> int:
     plan_snapshots: dict[str, str] = plan_doc.get("snapshots", {})
     options: dict[str, Any] = plan_doc.get("options", {})
     wait_seconds = float(options.get("gpu_wait_seconds", DEFAULT_GPU_WAIT_SECONDS))
+    if "min_free_mib" in options:
+        raw_min = options["min_free_mib"]
+        min_free_mib = (int(raw_min[0]), int(raw_min[1]))
+    else:
+        min_free_mib = DEFAULT_QWEN4_MIN_FREE_MIB if run_qwen4 else DEFAULT_QWEN38_MIN_FREE_MIB
 
     verified_snapshots = {
         env_name: _verify_snapshot_dir(env_name, path, environ)
         for env_name, path in plan_snapshots.items()
     }
 
-    with claim_two_gpus(out_dir, environ, wait_seconds=wait_seconds) as claim:
+    with claim_two_gpus(
+        out_dir, environ, wait_seconds=wait_seconds, min_free_mib=min_free_mib
+    ) as claim:
         visible = ",".join(str(gpu["index"]) for gpu in claim["selected_gpus"])
         base_env = environ.copy()
         base_env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"

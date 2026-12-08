@@ -12,9 +12,15 @@
 //!    single CUDA graph and passes [`GraphCensus`](crate::decode::graph::GraphCensus) with zero
 //!    host memcpy nodes.
 //! 3. **Pinned host staging** (`#[cfg(feature = "cuda")]` fallback when P2P is unavailable, e.g.
-//!    Windows WDDM without peer DMA) — uses `cuMemHostAlloc(..., CU_MEMHOSTALLOC_PORTABLE)`,
-//!    reduces deterministically in identical operand order (`rank0 + rank1`), and cleanly declines
-//!    CUDA-graph capture (`tp_pinned_host_no_p2p`) rather than crashing or hanging.
+//!    Windows WDDM without peer DMA) — uses preallocated permanent `cuMemHostAlloc(...,
+//!    CU_MEMHOSTALLOC_PORTABLE)` staging buffers, fixed per-rank device receive buffers, and
+//!    cross-stream `cuEventRecord` / `cuStreamWaitEvent` + `cuMemcpyDtoHAsync_v2` /
+//!    `cuMemcpyHtoDAsync_v2` + GPU addition in identical operand order (`rank0 + rank1`). Because
+//!    the fast path performs zero `cuStreamSynchronize` calls, zero host CPU reductions, and
+//!    targets only permanently-owned pinned host buffers whitelisted in
+//!    [`GraphCensus`](crate::decode::graph::GraphCensus), it captures cleanly into a single
+//!    multi-GPU CUDA graph. Oversized prefills fall back to dynamically grown overflow buffers
+//!    outside graph capture.
 //! 4. **CPU loopback** — deterministic single-host simulation for geometry and sharding unit tests.
 
 use candle_core::{DType, Device, Tensor};
@@ -27,7 +33,8 @@ use crate::primitives::projection::ProjectionFormat;
 /// or `nccl`.
 pub const TP_TRANSPORT_ENV: &str = "CANDLE_LLM_TP_TRANSPORT";
 
-/// Graph-capture refusal reason when TP=2 falls back to pinned-host staging (no CUDA P2P).
+/// Legacy graph-capture refusal reason retained for public API compatibility (pinned-host TP=2
+/// staging is now async and CUDA-graph capturable).
 pub const REASON_TP_PINNED_HOST_NO_P2P: &str = "tp_pinned_host_no_p2p";
 
 /// Maximum tokens covered by the preallocated fixed-address peer staging buffers (covers decode
@@ -42,8 +49,8 @@ pub enum TpTransport {
     /// Cross-platform CUDA peer-to-peer DMA (`cuMemcpyPeerAsync` + cross-stream events).
     /// Graph-capturable on Windows and Linux.
     CudaP2p,
-    /// Portable pinned-host staging fallback (`cuMemHostAlloc` + `CU_MEMHOSTALLOC_PORTABLE`).
-    /// Not graph-capturable.
+    /// Portable pinned-host async staging (`cuMemHostAlloc` + `CU_MEMHOSTALLOC_PORTABLE` +
+    /// cross-stream events + GPU add). Graph-capturable on Windows WDDM and Linux.
     PinnedHost,
     /// In-process CPU loopback for deterministic math/sharding verification.
     CpuLoopback,
@@ -62,7 +69,7 @@ impl TpTransport {
 
     /// Whether this transport can participate in a single multi-GPU CUDA graph capture.
     pub const fn supports_cuda_graph(self) -> bool {
-        matches!(self, Self::Nccl | Self::CudaP2p)
+        matches!(self, Self::Nccl | Self::CudaP2p | Self::PinnedHost)
     }
 }
 
@@ -441,18 +448,18 @@ impl TpGroup {
                 None => {
                     tracing::warn!(
                         "Bidirectional CUDA P2P unavailable between GPU 0 and GPU 1; \
-                         falling back to portable pinned-host staging (CUDA graphs disabled)"
+                         falling back to graph-capturable async portable pinned-host staging"
                     );
                 }
             }
         }
 
-        let pinned = cuda::PinnedHostBackend::new(c0, c1, staging_elems * dtype.size_in_bytes())?;
+        let pinned = cuda::PinnedHostBackend::new(c0, c1, &devices, staging_elems, dtype)?;
         tracing::info!(
             transport = "pinned_host",
             hidden_size,
             staging_elems,
-            "Initialized CUDA TP=2 collective via portable pinned-host staging"
+            "Initialized CUDA TP=2 collective via graph-capturable portable pinned-host staging"
         );
         Ok(Self {
             devices,
@@ -489,13 +496,22 @@ impl TpGroup {
         self.staging_elems.saturating_mul(self.staging_dtype.size_in_bytes())
     }
 
-    /// Whether this collective supports CUDA-graph capture (`Ok(())` for `Nccl` / `CudaP2p`,
-    /// `Err(reason)` otherwise).
+    /// Whether this collective supports CUDA-graph capture (`Ok(())` for `Nccl`, `CudaP2p`, and
+    /// `PinnedHost`; `Err(reason)` otherwise).
     pub fn graph_support(&self) -> std::result::Result<(), &'static str> {
         match self.transport {
-            TpTransport::Nccl | TpTransport::CudaP2p => Ok(()),
-            TpTransport::PinnedHost => Err(REASON_TP_PINNED_HOST_NO_P2P),
+            TpTransport::Nccl | TpTransport::CudaP2p | TpTransport::PinnedHost => Ok(()),
             TpTransport::CpuLoopback => Err("not_cuda"),
+        }
+    }
+
+    /// Permanent portable pinned-host address ranges `[start, end)` owned by this collective that
+    /// [`GraphCensus`](crate::decode::graph::GraphCensus) permits inside captured CUDA graphs.
+    pub fn graph_allowed_host_ranges(&self) -> Vec<(usize, usize)> {
+        match &self.backend {
+            #[cfg(feature = "cuda")]
+            TpBackend::PinnedHost(pinned) => pinned.allowed_host_ranges(),
+            _ => Vec::new(),
         }
     }
 
@@ -507,7 +523,7 @@ impl TpGroup {
             #[cfg(feature = "cuda")]
             TpBackend::CudaP2p(p2p) => p2p.fork_from_rank0(),
             #[cfg(feature = "cuda")]
-            TpBackend::PinnedHost(_) => Ok(()),
+            TpBackend::PinnedHost(pinned) => pinned.fork_from_rank0(),
             #[cfg(all(target_os = "linux", feature = "nccl"))]
             TpBackend::Nccl(nccl) => nccl.fork_from_rank0(),
         }
@@ -521,7 +537,7 @@ impl TpGroup {
             #[cfg(feature = "cuda")]
             TpBackend::CudaP2p(p2p) => p2p.join_to_rank0(),
             #[cfg(feature = "cuda")]
-            TpBackend::PinnedHost(_) => Ok(()),
+            TpBackend::PinnedHost(pinned) => pinned.join_to_rank0(),
             #[cfg(all(target_os = "linux", feature = "nccl"))]
             TpBackend::Nccl(nccl) => nccl.join_to_rank0(),
         }
@@ -1033,9 +1049,14 @@ mod cuda {
         ctx: Arc<CudaContext>,
     }
 
-    // SAFETY: host pointer owned exclusively by `PinnedBuf`, guarded by `Mutex` in
-    // `PinnedHostBackend`.
+    // SAFETY: `ptr` is exclusively owned by `PinnedBuf` and allocated with
+    // `CU_MEMHOSTALLOC_PORTABLE`, so it is valid across host threads and CUDA contexts.
     unsafe impl Send for PinnedBuf {}
+    // SAFETY: Fixed `host_staging` buffers in `PinnedHostBackend` are never reallocated and are
+    // accessed exclusively by GPU async DMA operations whose ordering is serialized by the
+    // `LlamaProvider` decode lock and cross-stream CUDA events (`ev0_ready`/`ev1_ready`/
+    // `ev0_done`/`ev1_done`); dynamically grown `overflow_buffers` are guarded by `Mutex`.
+    unsafe impl Sync for PinnedBuf {}
 
     impl PinnedBuf {
         fn new(ctx: &Arc<CudaContext>, bytes: usize) -> Result<Self> {
@@ -1053,6 +1074,11 @@ mod cuda {
                 cap_bytes,
                 ctx: ctx.clone(),
             })
+        }
+
+        fn range(&self) -> (usize, usize) {
+            let start = self.ptr as usize;
+            (start, start.saturating_add(self.cap_bytes))
         }
 
         fn ensure_capacity(&mut self, bytes: usize) -> Result<()> {
@@ -1075,36 +1101,168 @@ mod cuda {
         }
     }
 
-    /// Portable pinned-host staging fallback when CUDA P2P is unavailable.
+    /// Graph-capturable async portable pinned-host collective backend (Windows WDDM & Linux when
+    /// bidirectional CUDA P2P is unavailable).
+    ///
+    /// Uses permanent preallocated portable pinned buffers (`host_staging`) and fixed per-rank
+    /// device receive buffers (`recv_staging`) with cross-stream CUDA events so decode/verify
+    /// steps execute and capture with zero `cuStreamSynchronize` calls, zero host CPU reductions,
+    /// and zero `Mutex` locks. Non-captured oversized prefills (`elems > staging_elems || dtype !=
+    /// staging_dtype`) fall back to `overflow_buffers`.
     pub(super) struct PinnedHostBackend {
         streams: [Arc<CudaStream>; 2],
-        buffers: Mutex<[PinnedBuf; 2]>,
+        /// Fixed preallocated portable pinned buffers (`>= staging_elems * staging_dtype.size_in_bytes()`).
+        /// NEVER reallocated so captured CUDA graph memcpy nodes keep valid addresses for the
+        /// lifetime of the owning `TpGroup` / model (which strictly outlives `GraphRunner<'m, M>`).
+        host_staging: [PinnedBuf; 2],
+        /// Fixed preallocated device receive buffers (`[staging_elems]`, `staging_dtype`) on each
+        /// rank so capturable steps never dynamically allocate receive targets.
+        recv_staging: [Tensor; 2],
+        staging_elems: usize,
+        staging_dtype: DType,
+        ev_fork: OwnedEvent,
+        ev_join: OwnedEvent,
+        ev0_ready: OwnedEvent,
+        ev1_ready: OwnedEvent,
+        ev0_done: OwnedEvent,
+        ev1_done: OwnedEvent,
+        /// Small initial portable pinned buffers grown dynamically ONLY for non-captured oversized
+        /// prefills (`elems > staging_elems || dtype != staging_dtype`).
+        overflow_buffers: Mutex<[PinnedBuf; 2]>,
     }
 
     impl PinnedHostBackend {
-        pub(super) fn new(c0: &CudaDevice, c1: &CudaDevice, initial_bytes: usize) -> Result<Self> {
+        pub(super) fn new(
+            c0: &CudaDevice,
+            c1: &CudaDevice,
+            devices: &[Device; 2],
+            staging_elems: usize,
+            dtype: DType,
+        ) -> Result<Self> {
             let s0 = c0.cuda_stream();
             let s1 = c1.cuda_stream();
-            let b0 = PinnedBuf::new(s0.context(), initial_bytes)?;
-            let b1 = PinnedBuf::new(s0.context(), initial_bytes)?;
-            bind_ctx(s0.context(), "pinned init restore")?;
+            let ctx0 = s0.context();
+            let ctx1 = s1.context();
+            let staging_bytes = staging_elems
+                .checked_mul(dtype.size_in_bytes())
+                .ok_or_else(|| Error::Config("TP=2 pinned staging byte size overflow".into()))?;
+            let h0 = PinnedBuf::new(ctx0, staging_bytes)?;
+            let h1 = PinnedBuf::new(ctx1, staging_bytes)?;
+            let recv0 = Tensor::zeros(staging_elems, dtype, &devices[0])?;
+            let recv1 = Tensor::zeros(staging_elems, dtype, &devices[1])?;
+            let ev_fork = OwnedEvent::new(ctx0)?;
+            let ev_join = OwnedEvent::new(ctx1)?;
+            let ev0_ready = OwnedEvent::new(ctx0)?;
+            let ev1_ready = OwnedEvent::new(ctx1)?;
+            let ev0_done = OwnedEvent::new(ctx0)?;
+            let ev1_done = OwnedEvent::new(ctx1)?;
+            let ov0 = PinnedBuf::new(ctx0, 64)?;
+            let ov1 = PinnedBuf::new(ctx1, 64)?;
+            bind_ctx(ctx0, "pinned init restore")?;
             Ok(Self {
                 streams: [s0, s1],
-                buffers: Mutex::new([b0, b1]),
+                host_staging: [h0, h1],
+                recv_staging: [recv0, recv1],
+                staging_elems,
+                staging_dtype: dtype,
+                ev_fork,
+                ev_join,
+                ev0_ready,
+                ev1_ready,
+                ev0_done,
+                ev1_done,
+                overflow_buffers: Mutex::new([ov0, ov1]),
             })
+        }
+
+        pub(super) fn allowed_host_ranges(&self) -> Vec<(usize, usize)> {
+            vec![self.host_staging[0].range(), self.host_staging[1].range()]
+        }
+
+        pub(super) fn fork_from_rank0(&self) -> Result<()> {
+            self.ev_fork.record(&self.streams[0])?;
+            self.ev_fork.wait_on(&self.streams[1])?;
+            bind_ctx(self.streams[0].context(), "pinned fork_from_rank0 restore")
+        }
+
+        pub(super) fn join_to_rank0(&self) -> Result<()> {
+            self.ev_join.record(&self.streams[1])?;
+            self.ev_join.wait_on(&self.streams[0])?;
+            bind_ctx(self.streams[0].context(), "pinned join_to_rank0 restore")
         }
 
         pub(super) fn broadcast_from_rank0(&self, t0: &Tensor, dev1: &Device) -> Result<Tensor> {
             let t0 = t0.contiguous()?;
-            let bytes = t0.elem_count() * t0.dtype().size_in_bytes();
+            let elems = t0.elem_count();
+            let dtype = t0.dtype();
+            let bytes = elems * dtype.size_in_bytes();
             let src_ptr = tensor_device_ptr(&t0)?;
-            let out1 = Tensor::zeros(t0.shape(), t0.dtype(), dev1)?;
+            let ctx0 = self.streams[0].context();
+            let ctx1 = self.streams[1].context();
+
+            if elems <= self.staging_elems && dtype == self.staging_dtype {
+                // Graph-capturable async fast path using permanent `host_staging[0]` and
+                // `recv_staging[1]`: zero `cuStreamSynchronize` calls and zero Mutex locks.
+                let recv1 = self.recv_staging[1]
+                    .narrow(0, 0, elems)?
+                    .reshape(t0.shape())?;
+                let recv1_ptr = tensor_device_ptr(&recv1)?;
+                let h0 = self.host_staging[0].ptr.cast::<c_void>();
+
+                // Ensure rank 1 finished any prior read of `host_staging[0]` / `recv_staging[1]`.
+                self.ev1_ready.record(&self.streams[1])?;
+                self.ev1_ready.wait_on(&self.streams[0])?;
+
+                bind_ctx(ctx0, "pinned broadcast async dtoh")?;
+                // SAFETY: `h0` holds `>= bytes` permanent portable pinned bytes, `src_ptr` holds
+                // `bytes` valid device bytes in `ctx0`, and `stream0` waited on `ev1_ready`.
+                cu_ok(
+                    unsafe {
+                        sys::cuMemcpyDtoHAsync_v2(
+                            h0,
+                            src_ptr,
+                            bytes,
+                            self.streams[0].cu_stream(),
+                        )
+                    },
+                    "pinned broadcast async dtoh",
+                )?;
+                self.ev0_done.record(&self.streams[0])?;
+                self.ev0_done.wait_on(&self.streams[1])?;
+
+                bind_ctx(ctx1, "pinned broadcast async htod")?;
+                // SAFETY: `recv1_ptr` holds `bytes` valid device bytes in `ctx1`, `h0` holds
+                // `bytes` portable pinned bytes written before `ev0_done`, and `stream1` waited on
+                // `ev0_done`.
+                cu_ok(
+                    unsafe {
+                        sys::cuMemcpyHtoDAsync_v2(
+                            recv1_ptr,
+                            h0.cast_const(),
+                            bytes,
+                            self.streams[1].cu_stream(),
+                        )
+                    },
+                    "pinned broadcast async htod",
+                )?;
+                // Copy out of fixed `recv_staging[1]` so the returned tensor never aliases it
+                // across subsequent layer all-reduces or broadcasts.
+                let out1 = recv1.copy()?;
+                bind_ctx(ctx0, "pinned broadcast async restore")?;
+                return Ok(out1);
+            }
+
+            // Oversized / non-staging-dtype fallback (non-captured prefill path).
+            let out1 = Tensor::zeros(t0.shape(), dtype, dev1)?;
             let dst_ptr = tensor_device_ptr(&out1)?;
-            let mut bufs = self.buffers.lock().expect("TP pinned mutex poisoned");
+            let mut bufs = self
+                .overflow_buffers
+                .lock()
+                .expect("TP pinned overflow mutex poisoned");
             bufs[0].ensure_capacity(bytes)?;
             let host_ptr = bufs[0].ptr.cast::<c_void>();
 
-            bind_ctx(self.streams[0].context(), "pinned broadcast dtoh")?;
+            bind_ctx(ctx0, "pinned broadcast dtoh")?;
             // SAFETY: `host_ptr` has `>= bytes` pinned portable bytes and `src_ptr` has `bytes`.
             cu_ok(
                 unsafe {
@@ -1123,7 +1281,7 @@ mod cuda {
                 "pinned broadcast sync rank0",
             )?;
 
-            bind_ctx(self.streams[1].context(), "pinned broadcast htod")?;
+            bind_ctx(ctx1, "pinned broadcast htod")?;
             // SAFETY: `host_ptr` is populated and synchronized; `dst_ptr` has `bytes` bytes.
             cu_ok(
                 unsafe {
@@ -1136,13 +1294,13 @@ mod cuda {
                 },
                 "pinned broadcast cuMemcpyHtoDAsync_v2",
             )?;
-            // SAFETY: synchronize before dropping the pinned buffer lock so the DMA finishes
+            // SAFETY: synchronize before dropping the overflow buffer lock so the DMA finishes
             // reading `host_ptr` before any later call overwrites it.
             cu_ok(
                 unsafe { sys::cuStreamSynchronize(self.streams[1].cu_stream()) },
                 "pinned broadcast sync rank1",
             )?;
-            bind_ctx(self.streams[0].context(), "pinned broadcast restore")?;
+            bind_ctx(ctx0, "pinned broadcast restore")?;
             Ok(out1)
         }
 
@@ -1159,19 +1317,129 @@ mod cuda {
             let bytes = elems * dtype.size_in_bytes();
             let ptr0 = tensor_device_ptr(&t0)?;
             let ptr1 = tensor_device_ptr(&t1)?;
+            let ctx0 = self.streams[0].context();
+            let ctx1 = self.streams[1].context();
+
+            if elems <= self.staging_elems && dtype == self.staging_dtype {
+                // Graph-capturable async fast path: ZERO `cuStreamSynchronize`, ZERO host CPU
+                // loop, ZERO Mutex locks.
+                let recv0 = self.recv_staging[0]
+                    .narrow(0, 0, elems)?
+                    .reshape(t0.shape())?;
+                let recv1 = self.recv_staging[1]
+                    .narrow(0, 0, elems)?
+                    .reshape(t1.shape())?;
+                let recv0_ptr = tensor_device_ptr(&recv0)?;
+                let recv1_ptr = tensor_device_ptr(&recv1)?;
+                let h0 = self.host_staging[0].ptr.cast::<c_void>();
+                let h1 = self.host_staging[1].ptr.cast::<c_void>();
+
+                // Step 1: Both streams signal that prior reads of `host_staging` and
+                // `recv_staging` completed before either stream overwrites them.
+                self.ev0_ready.record(&self.streams[0])?;
+                self.ev1_ready.record(&self.streams[1])?;
+                self.ev1_ready.wait_on(&self.streams[0])?;
+                self.ev0_ready.wait_on(&self.streams[1])?;
+
+                // Step 2: Concurrent async DtoH from both GPUs into their fixed portable pinned
+                // host staging buffers.
+                bind_ctx(ctx0, "pinned all_reduce async dtoh0")?;
+                // SAFETY: `h0` holds `>= bytes` permanent portable pinned bytes, `ptr0` holds
+                // `bytes` device bytes in `ctx0`, and `stream0` waited on `ev1_ready` so rank 1
+                // finished reading `h0` from any earlier collective.
+                cu_ok(
+                    unsafe {
+                        sys::cuMemcpyDtoHAsync_v2(
+                            h0,
+                            ptr0,
+                            bytes,
+                            self.streams[0].cu_stream(),
+                        )
+                    },
+                    "pinned all_reduce async dtoh0",
+                )?;
+                self.ev0_done.record(&self.streams[0])?;
+
+                bind_ctx(ctx1, "pinned all_reduce async dtoh1")?;
+                // SAFETY: `h1` holds `>= bytes` permanent portable pinned bytes, `ptr1` holds
+                // `bytes` device bytes in `ctx1`, and `stream1` waited on `ev0_ready` so rank 0
+                // finished reading `h1` from any earlier collective.
+                cu_ok(
+                    unsafe {
+                        sys::cuMemcpyDtoHAsync_v2(
+                            h1,
+                            ptr1,
+                            bytes,
+                            self.streams[1].cu_stream(),
+                        )
+                    },
+                    "pinned all_reduce async dtoh1",
+                )?;
+                self.ev1_done.record(&self.streams[1])?;
+
+                // Step 3: Cross-stream waits ensure each rank observes the peer's completed host
+                // staging buffer.
+                self.ev1_done.wait_on(&self.streams[0])?;
+                self.ev0_done.wait_on(&self.streams[1])?;
+
+                // Step 4: Concurrent async HtoD into fixed device receive buffers, then GPU add in
+                // IDENTICAL operand order `(t0 + t1)` on both ranks so rank 0 and rank 1 remain
+                // bit-identical.
+                bind_ctx(ctx0, "pinned all_reduce async htod0")?;
+                // SAFETY: `recv0_ptr` holds `bytes` device bytes in `ctx0`, `h1` holds `bytes`
+                // portable pinned bytes written before `ev1_done`, and `stream0` waited on
+                // `ev1_done`.
+                cu_ok(
+                    unsafe {
+                        sys::cuMemcpyHtoDAsync_v2(
+                            recv0_ptr,
+                            h1.cast_const(),
+                            bytes,
+                            self.streams[0].cu_stream(),
+                        )
+                    },
+                    "pinned all_reduce async htod0",
+                )?;
+                let out0 = (&t0 + &recv0)?;
+
+                bind_ctx(ctx1, "pinned all_reduce async htod1")?;
+                // SAFETY: `recv1_ptr` holds `bytes` device bytes in `ctx1`, `h0` holds `bytes`
+                // portable pinned bytes written before `ev0_done`, and `stream1` waited on
+                // `ev0_done`.
+                cu_ok(
+                    unsafe {
+                        sys::cuMemcpyHtoDAsync_v2(
+                            recv1_ptr,
+                            h0.cast_const(),
+                            bytes,
+                            self.streams[1].cu_stream(),
+                        )
+                    },
+                    "pinned all_reduce async htod1",
+                )?;
+                let out1 = (&recv1 + &t1)?;
+
+                bind_ctx(ctx0, "pinned all_reduce async restore")?;
+                return Ok((out0, out1));
+            }
+
+            // Oversized / non-staging-dtype fallback (non-captured prefill path).
             let out0 = Tensor::zeros(t0.shape(), dtype, &devices[0])?;
             let out1 = Tensor::zeros(t1.shape(), dtype, &devices[1])?;
             let out0_ptr = tensor_device_ptr(&out0)?;
             let out1_ptr = tensor_device_ptr(&out1)?;
 
-            let mut bufs = self.buffers.lock().expect("TP pinned mutex poisoned");
+            let mut bufs = self
+                .overflow_buffers
+                .lock()
+                .expect("TP pinned overflow mutex poisoned");
             bufs[0].ensure_capacity(bytes)?;
             bufs[1].ensure_capacity(bytes)?;
             let h0 = bufs[0].ptr;
             let h1 = bufs[1].ptr;
 
             // Async DtoH from both GPUs concurrently.
-            bind_ctx(self.streams[0].context(), "pinned all_reduce dtoh0")?;
+            bind_ctx(ctx0, "pinned all_reduce dtoh0")?;
             // SAFETY: `h0` holds `>= bytes` portable pinned bytes; `ptr0` holds `bytes` bytes.
             cu_ok(
                 unsafe {
@@ -1184,7 +1452,7 @@ mod cuda {
                 },
                 "pinned all_reduce dtoh0",
             )?;
-            bind_ctx(self.streams[1].context(), "pinned all_reduce dtoh1")?;
+            bind_ctx(ctx1, "pinned all_reduce dtoh1")?;
             // SAFETY: `h1` holds `>= bytes` portable pinned bytes; `ptr1` holds `bytes` bytes.
             cu_ok(
                 unsafe {
@@ -1198,13 +1466,13 @@ mod cuda {
                 "pinned all_reduce dtoh1",
             )?;
 
-            bind_ctx(self.streams[0].context(), "pinned all_reduce sync0")?;
+            bind_ctx(ctx0, "pinned all_reduce sync0")?;
             // SAFETY: `self.streams[0]` is live with its context bound.
             cu_ok(
                 unsafe { sys::cuStreamSynchronize(self.streams[0].cu_stream()) },
                 "pinned all_reduce sync0",
             )?;
-            bind_ctx(self.streams[1].context(), "pinned all_reduce sync1")?;
+            bind_ctx(ctx1, "pinned all_reduce sync1")?;
             // SAFETY: `self.streams[1]` is live with its context bound.
             cu_ok(
                 unsafe { sys::cuStreamSynchronize(self.streams[1].cu_stream()) },
@@ -1246,7 +1514,7 @@ mod cuda {
             }
 
             // Broadcast reduced result back to both GPUs concurrently.
-            bind_ctx(self.streams[0].context(), "pinned all_reduce htod0")?;
+            bind_ctx(ctx0, "pinned all_reduce htod0")?;
             // SAFETY: `h0` holds the reduced `bytes` bytes; `out0_ptr` holds `bytes` bytes.
             cu_ok(
                 unsafe {
@@ -1259,7 +1527,7 @@ mod cuda {
                 },
                 "pinned all_reduce htod0",
             )?;
-            bind_ctx(self.streams[1].context(), "pinned all_reduce htod1")?;
+            bind_ctx(ctx1, "pinned all_reduce htod1")?;
             // SAFETY: `h0` holds the reduced `bytes` bytes; `out1_ptr` holds `bytes` bytes.
             cu_ok(
                 unsafe {
@@ -1272,20 +1540,20 @@ mod cuda {
                 },
                 "pinned all_reduce htod1",
             )?;
-            // Synchronize both streams before releasing the pinned buffer lock.
-            bind_ctx(self.streams[0].context(), "pinned all_reduce final sync0")?;
+            // Synchronize both streams before releasing the overflow buffer lock.
+            bind_ctx(ctx0, "pinned all_reduce final sync0")?;
             // SAFETY: live stream, bound context.
             cu_ok(
                 unsafe { sys::cuStreamSynchronize(self.streams[0].cu_stream()) },
                 "pinned all_reduce final sync0",
             )?;
-            bind_ctx(self.streams[1].context(), "pinned all_reduce final sync1")?;
+            bind_ctx(ctx1, "pinned all_reduce final sync1")?;
             // SAFETY: live stream, bound context.
             cu_ok(
                 unsafe { sys::cuStreamSynchronize(self.streams[1].cu_stream()) },
                 "pinned all_reduce final sync1",
             )?;
-            bind_ctx(self.streams[0].context(), "pinned all_reduce restore")?;
+            bind_ctx(ctx0, "pinned all_reduce restore")?;
             Ok((out0, out1))
         }
     }
@@ -1633,11 +1901,13 @@ mod tests {
 
         assert!(TpTransport::CudaP2p.supports_cuda_graph());
         assert!(TpTransport::Nccl.supports_cuda_graph());
-        assert!(!TpTransport::PinnedHost.supports_cuda_graph());
+        assert!(TpTransport::PinnedHost.supports_cuda_graph());
+        assert!(!TpTransport::CpuLoopback.supports_cuda_graph());
 
         let tp = TpGroup::new_cpu_loopback(8, DType::F32);
         assert_eq!(tp.world_size(), 2);
         assert_eq!(tp.transport(), TpTransport::CpuLoopback);
+        assert!(tp.graph_allowed_host_ranges().is_empty());
         let a = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (1, 1, 4), &Device::Cpu).unwrap();
         let b = Tensor::from_vec(vec![10.0f32, 20.0, 30.0, 40.0], (1, 1, 4), &Device::Cpu).unwrap();
         let (r0, r1) = tp.all_reduce_sum(&a, &b).unwrap();

@@ -394,6 +394,14 @@ pub trait StepModel {
         &[]
     }
 
+    /// Permanent portable pinned-host address ranges `[start, end)` owned by the model (e.g.
+    /// TP=2 [`PinnedHost`](crate::tp::TpTransport::PinnedHost) collective staging) that
+    /// [`GraphCensus`](crate::decode::graph::GraphCensus) may accept inside captured CUDA graphs
+    /// without refusing them as transient host uploads or reads.
+    fn graph_allowed_host_ranges(&self) -> Vec<(usize, usize)> {
+        Vec::new()
+    }
+
     /// Logit width.
     fn vocab_size(&self) -> usize;
 

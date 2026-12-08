@@ -105,6 +105,10 @@ impl StepModel for TappedQwen35<'_> {
         self.model.extra_graph_devices()
     }
 
+    fn graph_allowed_host_ranges(&self) -> Vec<(usize, usize)> {
+        self.model.graph_allowed_host_ranges()
+    }
+
     fn vocab_size(&self) -> usize {
         StepModel::vocab_size(self.model)
     }
@@ -226,6 +230,14 @@ impl StepModel for TappedCausalLm<'_> {
 
     fn device(&self) -> &candle_core::Device {
         StepModel::device(self.model)
+    }
+
+    fn extra_graph_devices(&self) -> &[candle_core::Device] {
+        StepModel::extra_graph_devices(self.model)
+    }
+
+    fn graph_allowed_host_ranges(&self) -> Vec<(usize, usize)> {
+        StepModel::graph_allowed_host_ranges(self.model)
     }
 
     fn vocab_size(&self) -> usize {

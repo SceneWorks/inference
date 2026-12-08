@@ -81,7 +81,7 @@ class CandleTp2ProofPlanTests(unittest.TestCase):
                     "CANDLE_TP2_QWEN4_SNAPSHOT": {
                         "repository": "SceneWorks/qwen4-35b-a3b-heretic-candle",
                         "revision": "9a1d3dffbce02341d25fde2cd36f4ce930945864",
-                        "subfolder": "",
+                        "subfolder": "bf16",
                     },
                     "CANDLE_TP2_QWEN4_DRAFT_SNAPSHOT": {
                         "repository": "RadixArk/Qwen4-35B-A3B-Dflash2",
@@ -99,6 +99,7 @@ class CandleTp2ProofPlanTests(unittest.TestCase):
                     "draft_snapshot": "",
                     "decode_tokens": 32,
                     "min_scaling": 1.65,
+                    "min_free_mib": [38912, 67584],
                 }
             )
         }
@@ -109,7 +110,10 @@ class CandleTp2ProofPlanTests(unittest.TestCase):
             plan["snapshots"],
             {"CANDLE_TP2_QWEN38_27B_SNAPSHOT": "/opt/models/qwen38"},
         )
-        self.assertEqual(plan["options"], {"decode_tokens": 32, "min_scaling": 1.65})
+        self.assertEqual(
+            plan["options"],
+            {"decode_tokens": 32, "min_scaling": 1.65, "min_free_mib": [67584, 38912]},
+        )
 
     def test_rejects_invalid_requests(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -123,6 +127,9 @@ class CandleTp2ProofPlanTests(unittest.TestCase):
                 '{"decode_tokens": 0}',
                 '{"min_scaling": -1}',
                 '{"run_qwen38_27b": "yes"}',
+                '{"min_free_mib": [67584]}',
+                '{"min_free_mib": [-1, 38912]}',
+                '{"min_free_mib": [true, 38912]}',
             ]
             for raw in bad_requests:
                 with self.subTest(raw=raw), self.assertRaises(tp2.RequestError):
@@ -153,22 +160,29 @@ class CandleTp2ProofPlanTests(unittest.TestCase):
             plan_path = out_dir / "plan.json"
             self.assertTrue(plan_path.is_file())
 
-            # Pre-create a tiny fake file per pinned repo so stage() authenticates without network.
+            # Pre-create a tiny fake file per pinned repo (under subfolder when set) so stage()
+            # verifies without network.
             plan = json.loads(plan_path.read_text(encoding="utf-8"))
             self.assertEqual(plan["asset_setup"], "hub-snapshots")
             self.assertEqual(len(plan["hub_snapshots"]), 4)
+            repo_subfolders: dict[tuple[str, str], str] = {}
             for pin in plan["hub_snapshots"].values():
+                sub = pin.get("subfolder", "")
+                repo_subfolders[(pin["repository"], pin["revision"])] = sub
                 snap = stage_pinned_hub_snapshots.snapshot_dir(
                     hub.resolve(), pin["repository"], pin["revision"]
                 )
-                snap.mkdir(parents=True, exist_ok=True)
-                (snap / "config.json").write_text("{}", encoding="utf-8")
+                target_dir = snap / sub if sub else snap
+                target_dir.mkdir(parents=True, exist_ok=True)
+                (target_dir / "config.json").write_text("{}", encoding="utf-8")
 
             def fake_manifest(repo: str, rev: str):
+                sub = repo_subfolders.get((repo, rev), "")
+                rel = f"{sub}/config.json" if sub else "config.json"
                 return (
                     repo,
                     rev,
-                    {"config.json": {"size": 2, "blobId": "a" * 40}},
+                    {rel: {"size": 2, "blobId": "a" * 40}},
                 )
 
             def fake_verify(repo: str, rev: str, base: Path, members):
@@ -398,6 +412,154 @@ class CandleTp2ProofGpuLockTests(unittest.TestCase):
             self.assertIn("--features", captured_cmd)
             feat_idx = captured_cmd.index("--features")
             self.assertEqual(captured_cmd[feat_idx + 1], "cuda,model-inference-proof")
+
+    def test_low_vram_releases_locks_retries_and_orders_high_vram_card_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            public_dir = root / "Public"
+            locks_root = public_dir / "SceneWorks" / "gpu-locks"
+            out_dir = root / "out"
+            out_dir.mkdir()
+
+            snapshots = [
+                # Attempt 1: desktop workload holds VRAM on both GPUs (reproduces run 48118479294).
+                (
+                    [
+                        {
+                            "index": 0,
+                            "uuid": "GPU-ffffffff-0000-0000-0000-000000000000",
+                            "name": "RTX PRO 6000",
+                            "total_mib": 98304,
+                            "free_mib": 8935,
+                        },
+                        {
+                            "index": 1,
+                            "uuid": "GPU-11111111-0000-0000-0000-000000000000",
+                            "name": "RTX PRO 6000",
+                            "total_mib": 98304,
+                            "free_mib": 30273,
+                        },
+                    ],
+                    [["1234", "desktop.exe", "88000"]],
+                ),
+                # Attempt 2: VRAM freed; GPU 1 has >= 66 GiB, GPU 0 has >= 38 GiB.
+                (
+                    [
+                        {
+                            "index": 0,
+                            "uuid": "GPU-ffffffff-0000-0000-0000-000000000000",
+                            "name": "RTX PRO 6000",
+                            "total_mib": 98304,
+                            "free_mib": 42000,
+                        },
+                        {
+                            "index": 1,
+                            "uuid": "GPU-11111111-0000-0000-0000-000000000000",
+                            "name": "RTX PRO 6000",
+                            "total_mib": 98304,
+                            "free_mib": 88000,
+                        },
+                    ],
+                    [],
+                ),
+            ]
+            call_count = [0]
+            locks_free_during_sleep: list[bool] = []
+            now = [0.0]
+
+            def fake_inventory(*_args):
+                idx = min(call_count[0], len(snapshots) - 1)
+                call_count[0] += 1
+                return snapshots[idx]
+
+            def fake_sleep(dt: float) -> None:
+                now[0] += dt
+                # Both GPU locks MUST be released while waiting for VRAM to clear.
+                for name in (
+                    "GPU-11111111-0000-0000-0000-000000000000.lock",
+                    "GPU-ffffffff-0000-0000-0000-000000000000.lock",
+                ):
+                    with (locks_root / name).open("a+b") as probe:
+                        got = file_lock.try_lock_handle(probe)
+                        locks_free_during_sleep.append(got)
+                        if got:
+                            file_lock.unlock_handle(probe)
+
+            with tp2.claim_two_gpus(
+                out_dir,
+                {"PUBLIC": str(public_dir)},
+                wait_seconds=60,
+                poll_seconds=5,
+                min_free_mib=tp2.DEFAULT_QWEN38_MIN_FREE_MIB,
+                inventory_fn=fake_inventory,
+                monotonic=lambda: now[0],
+                sleep=fake_sleep,
+            ) as claim:
+                self.assertEqual(claim["attempts"], 2)
+                self.assertEqual(claim["min_free_mib"], list(tp2.DEFAULT_QWEN38_MIN_FREE_MIB))
+                # GPU 1 (88000 MiB) must be placed first so visible CUDA ordinal 0 fits TP=1.
+                self.assertEqual([g["index"] for g in claim["selected_gpus"]], [1, 0])
+
+            self.assertEqual(locks_free_during_sleep, [True, True])
+
+    def test_low_vram_times_out_and_releases_locks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            public_dir = root / "Public"
+            locks_root = public_dir / "SceneWorks" / "gpu-locks"
+            out_dir = root / "out"
+            out_dir.mkdir()
+            now = [0.0]
+
+            def low_vram_inventory(*_args):
+                return (
+                    [
+                        {
+                            "index": 0,
+                            "uuid": "GPU-ffffffff-0000-0000-0000-000000000000",
+                            "name": "RTX PRO 6000",
+                            "total_mib": 98304,
+                            "free_mib": 8935,
+                        },
+                        {
+                            "index": 1,
+                            "uuid": "GPU-11111111-0000-0000-0000-000000000000",
+                            "name": "RTX PRO 6000",
+                            "total_mib": 98304,
+                            "free_mib": 30273,
+                        },
+                    ],
+                    [],
+                )
+
+            def fake_sleep(dt: float) -> None:
+                now[0] += dt
+
+            with self.assertRaises(TimeoutError) as ctx:
+                with tp2.claim_two_gpus(
+                    out_dir,
+                    {"PUBLIC": str(public_dir)},
+                    wait_seconds=10,
+                    poll_seconds=6,
+                    min_free_mib=tp2.DEFAULT_QWEN38_MIN_FREE_MIB,
+                    inventory_fn=low_vram_inventory,
+                    monotonic=lambda: now[0],
+                    sleep=fake_sleep,
+                ):
+                    pass
+
+            msg = str(ctx.exception)
+            self.assertIn("8935", msg)
+            self.assertIn("30273", msg)
+            self.assertIn(str(66 * 1024), msg)
+            # Both locks must be released after timeout.
+            for name in (
+                "GPU-11111111-0000-0000-0000-000000000000.lock",
+                "GPU-ffffffff-0000-0000-0000-000000000000.lock",
+            ):
+                with (locks_root / name).open("a+b") as probe:
+                    self.assertTrue(file_lock.try_lock_handle(probe))
+                    file_lock.unlock_handle(probe)
 
 
 if __name__ == "__main__":

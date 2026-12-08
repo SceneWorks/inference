@@ -8,14 +8,14 @@
 //! 1. **Qwen3.8-27B BF16 (`Ffn::Dense`)**:
 //!    - Loads cleanly across 2 CUDA GPUs (~27.5–30 GB/GPU weights) with per-device admission.
 //!    - Exact greedy token parity against the single-device BF16 reference (`E1`).
-//!    - CUDA-graph capture & replay (`replays > 0` on `CudaP2p` / `Nccl`) with zero cross-device
-//!      deadlocks or leaks.
+//!    - CUDA-graph capture & replay (`replays > 0` on `CudaP2p` / `Nccl` / `PinnedHost`) with zero
+//!      cross-device deadlocks or leaks.
 //!    - Linear and tree speculative verification greedy parity.
 //!    - `>= 1.6×` raw single-stream BF16 decode throughput scaling (`TP=2 / TP=1`).
 //! 2. **Qwen4-35B-A3B BF16 (`Ffn::Moe` + `Residual::Streams`)**:
 //!    - Loads cleanly across 2 CUDA GPUs (~38 GB/GPU weights).
 //!    - Exact greedy token parity against the single-device BF16 reference.
-//!    - CUDA-graph capture & replay (`replays > 0` on `CudaP2p` / `Nccl`).
+//!    - CUDA-graph capture & replay (`replays > 0` on `CudaP2p` / `Nccl` / `PinnedHost`).
 //!    - Batched linear speculative verification (confirming unadapted Qwen4 `single_row_target()`
 //!      stays batched on both TP=1 and TP=2) and clean tree-verify refusal.
 
@@ -232,7 +232,10 @@ fn qwen38_27b_bf16_tp2_parity_speculative_and_scaling() {
         "Qwen3.8-27B BF16 TP=2 greedy output diverged from TP=1 reference"
     );
     assert_eq!(tp2_plain.tokens, tp1_plain.tokens);
-    if matches!(transport, TpTransport::CudaP2p | TpTransport::Nccl) {
+    if matches!(
+        transport,
+        TpTransport::CudaP2p | TpTransport::Nccl | TpTransport::PinnedHost
+    ) {
         assert!(
             tp2_plain.graph_replays > 0,
             "TP=2 on {transport:?} must capture and replay CUDA graphs (graph_path={}, fallback={:?})",
@@ -262,11 +265,11 @@ fn qwen38_27b_bf16_tp2_parity_speculative_and_scaling() {
     let linear_rep = linear_out.decode.expect("linear decode report");
     assert!(linear_rep.verify_steps > 0);
 
-    // 3. Tree speculative verification parity on TP=2 (uses draft model if configured, else
-    // PromptLookup with explicit tree verify).
+    // 3. Tree speculative verification parity on TP=2 (uses BlockDraft/DFlash2 when a draft
+    // checkpoint is configured, else PromptLookup with explicit tree verify).
     tp2.clear_prefix_cache();
     let tree_proposer = if draft.is_some() {
-        SpeculativeProposer::DraftModel
+        SpeculativeProposer::BlockDraft
     } else {
         SpeculativeProposer::PromptLookup
     };
@@ -288,6 +291,16 @@ fn qwen38_27b_bf16_tp2_parity_speculative_and_scaling() {
     );
     let tree_rep = tree_out.decode.expect("tree decode report");
     assert!(tree_rep.verify_steps > 0);
+    if draft.is_some() {
+        assert!(
+            tree_rep.proposed_tokens > 0,
+            "TP=2 tree speculative verify with draft checkpoint must propose tokens \
+             (proposer={}, verify_steps={}, fallbacks={:?})",
+            tree_proposer.label(),
+            tree_rep.verify_steps,
+            tree_rep.fallbacks,
+        );
+    }
 
     let scaling_ratio = if tp1_plain.tok_per_sec > 0.0 {
         tp2_plain.tok_per_sec / tp1_plain.tok_per_sec
@@ -386,7 +399,10 @@ fn qwen4_35b_a3b_bf16_tp2_parity_speculative_and_graphs() {
         "Qwen4-35B-A3B BF16 TP=2 greedy output diverged from TP=1 reference"
     );
     assert_eq!(tp2_plain.tokens, tp1_plain.tokens);
-    if matches!(transport, TpTransport::CudaP2p | TpTransport::Nccl) {
+    if matches!(
+        transport,
+        TpTransport::CudaP2p | TpTransport::Nccl | TpTransport::PinnedHost
+    ) {
         assert!(
             tp2_plain.graph_replays > 0,
             "Qwen4 TP=2 on {transport:?} must capture and replay CUDA graphs (graph_path={}, fallback={:?})",

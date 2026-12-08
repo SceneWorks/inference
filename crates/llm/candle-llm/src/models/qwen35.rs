@@ -10029,6 +10029,13 @@ impl StepModel for Qwen35Model {
         }
     }
 
+    fn graph_allowed_host_ranges(&self) -> Vec<(usize, usize)> {
+        match &self.stack {
+            Qwen35Stack::Tp2(tp) => tp.group.graph_allowed_host_ranges(),
+            Qwen35Stack::Resident(_) | Qwen35Stack::Sequential(_) => Vec::new(),
+        }
+    }
+
     fn vocab_size(&self) -> usize {
         self.cfg.vocab_size as usize
     }
