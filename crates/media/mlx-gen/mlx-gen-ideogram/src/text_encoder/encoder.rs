@@ -129,7 +129,8 @@ impl Ideogram4TextEncoder {
     pub fn prompt_embeds(&self, input_ids: &Array, attention_mask: &Array) -> Result<Array> {
         let sh = input_ids.shape();
         let (b, s) = (sh[0], sh[1]);
-        let mask = build_mask(attention_mask, b, s)?;
+        // MLX SDPA requires the additive mask to promote to the query dtype.
+        let mask = build_mask(attention_mask, b, s)?.as_dtype(self.lm.compute_dtype())?;
         self.lm
             .encode_taps(input_ids, AttnMask::Additive(&mask), &self.policy)
             .map_err(from_llm)?
