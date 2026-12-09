@@ -1,7 +1,7 @@
 //! Native Dev LoRA training over the same VAE, Qwen taps and split-QKV DiT as the renderer.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use candle_gen::candle_core::{backprop::GradStore, DType, Device, Tensor};
 use candle_gen::codecs::AutoencoderKl2d;
@@ -43,7 +43,10 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 use rand_distr::{Distribution, StandardNormal};
 
 use crate::config::Ideogram4DitConfig;
-use crate::memory_strategy::IdeogramLoadReceipt;
+use crate::memory_strategy::{
+    dev_weights::{selected_tier, ComponentFiles, DevTier, DevWeights},
+    IdeogramLoadReceipt,
+};
 use crate::pipeline::{self, dev};
 use crate::transformer::Ideogram4Transformer;
 
@@ -69,7 +72,6 @@ fn validate_resume_cursor(resume: ResumeMeta, file_step: u32, cfg: &TrainingConf
 
 pub struct Ideogram46Trainer {
     descriptor: TrainerDescriptor,
-    root: PathBuf,
     spec: LoadSpec,
     device: Device,
     receipt: IdeogramLoadReceipt,
@@ -89,12 +91,12 @@ pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
 
 impl Ideogram46Trainer {
     pub fn load(spec: &LoadSpec) -> Result<Self> {
-        let WeightsSource::Dir(root) = &spec.weights else {
+        let WeightsSource::Dir(_) = &spec.weights else {
             return Err(error("requires the official BF16 snapshot directory"));
         };
         if spec.precision != Precision::Bf16
             || spec.allow_quantized_base
-            || spec.quantize.is_some()
+            || selected_tier(spec)? != DevTier::Bf16
             || !spec.adapters.is_empty()
             || spec.control.is_some()
             || !spec.extra_controls.is_empty()
@@ -109,11 +111,17 @@ impl Ideogram46Trainer {
         let device = candle_gen::default_device()?;
         Ok(Self {
             descriptor: descriptor(),
-            root: root.clone(),
             spec: prepared,
             device,
             receipt,
         })
+    }
+
+    fn weights(&self) -> Result<&DevWeights> {
+        self.receipt
+            .dev
+            .as_ref()
+            .ok_or_else(|| error("requires a sealed Dev weight selection"))
     }
 
     fn plan(&self, req: &TrainingRequest) -> Result<TrainingPlan> {
@@ -296,8 +304,10 @@ impl Ideogram46Trainer {
     ) -> Result<(Vec<CachedExample>, Tensor, Option<AutoencoderKl2d>)> {
         let device = &self.device;
         let cfg = &req.config;
-        let tokenizer = pipeline::build_tokenizer(&self.root)?;
-        let text = dev::load_text(&self.root, device)?;
+        let tokenizer = self
+            .receipt
+            .read_dev_tokenizer(|path| pipeline::build_tokenizer_file(path).map_err(Into::into))?;
+        let text = dev::load_text(self.weights()?, device)?;
         let empty_tokens = dev::tokenize_dev(&tokenizer, "", false)?;
         plan.recipe.conditioning_padding(empty_tokens.len(), 0)?;
         let empty =
@@ -318,7 +328,7 @@ impl Ideogram46Trainer {
         }
         crate::synchronized_release(text, || device.synchronize())?;
 
-        let vae = dev::load_vae(&self.root, device, true, false)?;
+        let vae = dev::load_vae(self.weights()?, device, true, false)?;
         for (index, (item, entry)) in req.items.iter().zip(&mut entries).enumerate() {
             candle_gen::check_cancel(&req.cancel)?;
             if let Some(path) = item.reference_image_paths.first() {
@@ -378,28 +388,26 @@ impl Ideogram46Trainer {
         } else {
             48 * shapes.num_layers as u64
         });
-        let dit_bytes = crate::loader::dev_transformer_shards(&self.root.join("transformer"))?
-            .iter()
-            .try_fold(0u64, |bytes, shard| {
-                Ok::<_, CandleError>(
-                    bytes.saturating_add(
-                        std::fs::metadata(&shard.canonical_path)
-                            .map_err(error)?
-                            .len(),
-                    ),
-                )
-            })?;
+        let weights = self.weights()?;
+        let component_bytes = |files: &ComponentFiles| {
+            files
+                .lexical_paths()
+                .into_iter()
+                .try_fold(0_u64, |total, path| {
+                    let file = weights.expected.get(&path).ok_or_else(|| {
+                        error(format!(
+                            "selected file {} is missing its pinned size",
+                            path.display()
+                        ))
+                    })?;
+                    Ok::<_, CandleError>(total.saturating_add(file.bytes))
+                })
+        };
+        let dit_bytes = component_bytes(&weights.transformer)?;
         let vae_bytes = if cfg.cache_latents {
             0
         } else {
-            crate::loader::DEV_VAE
-                .files(&self.root)?
-                .iter()
-                .try_fold(0u64, |bytes, file| {
-                    Ok::<_, CandleError>(
-                        bytes.saturating_add(std::fs::metadata(file).map_err(error)?.len()),
-                    )
-                })?
+            component_bytes(&weights.vae)?
         };
         let estimate = dit_bytes
             .saturating_add(vae_bytes)
@@ -664,8 +672,12 @@ impl Ideogram46Trainer {
         on_progress(TrainingProgress::LoadingModel);
         let (cache, empty, mut live_vae) = self.cache(req, &plan, on_progress)?;
         candle_gen::check_cancel(&req.cancel)?;
-        let mut dit =
-            dev::load_transformer(&self.root, &self.device, &[], GenerationMemory::default())?;
+        let mut dit = dev::load_transformer(
+            self.weights()?,
+            &self.device,
+            &[],
+            GenerationMemory::default(),
+        )?;
         let set = build_adapt_peft_lora_targets(
             &mut TargetHost {
                 dit: &mut dit,
@@ -841,7 +853,7 @@ impl Ideogram46Trainer {
                 }
                 self.receipt.ensure_unchanged()?;
                 dit = dev::load_transformer(
-                    &self.root,
+                    self.weights()?,
                     &self.device,
                     &[],
                     GenerationMemory::default(),
@@ -851,7 +863,7 @@ impl Ideogram46Trainer {
                     targets: &plan.targets,
                 })?;
                 if !cfg.cache_latents {
-                    live_vae = Some(dev::load_vae(&self.root, &self.device, true, false)?);
+                    live_vae = Some(dev::load_vae(self.weights()?, &self.device, true, false)?);
                 }
             }
         }
