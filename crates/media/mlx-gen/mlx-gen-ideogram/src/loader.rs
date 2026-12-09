@@ -66,6 +66,7 @@ pub(crate) struct DevSnapshot {
 }
 
 impl DevSnapshot {
+    #[cfg(test)]
     pub(crate) fn resolve(root: &Path) -> Result<Self> {
         let roots = snapshot_shard_roots(root)?;
         let snapshot = &roots[0];
@@ -111,7 +112,31 @@ impl DevSnapshot {
         }
         let Some(quant) = spec.quantize else {
             control::reject_unknown_components(spec, &[], MODEL_ID)?;
-            let mut snapshot = Self::resolve(root)?;
+            let roots = snapshot_shard_roots(root)?;
+            let snapshot = &roots[0];
+            let text = AffineComponent::TextEncoder;
+            let transformer = AffineComponent::Transformer;
+            let index = bind_bf16_file(
+                spec,
+                root,
+                "transformer/diffusion_pytorch_model.safetensors.index.json",
+            )?;
+            let mut snapshot = Self::with_sources(
+                &roots,
+                ComponentSource::single_dev(
+                    component_dir(snapshot, text.id())?,
+                    text.stem(),
+                    &roots,
+                )?,
+                index.read_unchanged(|_| {
+                    ComponentSource::dev(snapshot, transformer.id(), transformer.stem(), &roots)
+                })?,
+                ComponentSource::single_dev(
+                    component_dir(snapshot, "vae")?,
+                    "diffusion_pytorch_model",
+                    &roots,
+                )?,
+            )?;
             snapshot
                 .text
                 .bind_dense(spec, root, &["text_encoder/config.json"])?;
