@@ -459,23 +459,46 @@ fn qwen4_35b_a3b_bf16_tp2_parity_speculative_and_graphs() {
     };
 
     // --- Phase 1: Single-device Qwen4 BF16 reference (TP=1) ---
+    eprintln!("[tp2-proof] loading Qwen4-35B-A3B BF16 TP=1 reference...");
     let tp1 = LlamaProvider::load(&build_spec(1))
         .expect("load Qwen4-35B-A3B BF16 TP=1 reference");
     assert_eq!(tp1.tp_size(), 1);
     let tp1_plain = run_warmed_plain_decode(&tp1, PROMPT, max_new_tokens);
     let tp1_vram = sample_gpu_vram_mib();
+    eprintln!(
+        "[tp2-proof] Qwen4 TP=1 plain done: steady={:.2} tok/s, wall={:.2} tok/s (graph={}, replays={}, vram={tp1_vram:?})",
+        tp1_plain.steady_tok_per_sec,
+        tp1_plain.tok_per_sec,
+        tp1_plain.graph_path,
+        tp1_plain.graph_replays
+    );
     let tp1_devices = tp1.devices().to_vec();
     drop(tp1);
     candle_llm::tp::trim_cuda_mem_pools(&tp1_devices);
 
     // --- Phase 2: Dual-GPU Qwen4 BF16 TP=2 ---
+    eprintln!("[tp2-proof] loading Qwen4-35B-A3B BF16 TP=2...");
     let tp2 = LlamaProvider::load(&build_spec(2)).expect("load Qwen4-35B-A3B BF16 TP=2");
     assert_eq!(tp2.tp_size(), 2);
     assert_eq!(tp2.devices().len(), 2);
     let transport = tp2.tp_transport().expect("TP=2 transport");
     let tp2_vram = sample_gpu_vram_mib();
+    eprintln!("[tp2-proof] Qwen4 TP=2 loaded (transport={transport:?}, vram={tp2_vram:?})");
 
     let tp2_plain = run_warmed_plain_decode(&tp2, PROMPT, max_new_tokens);
+    eprintln!(
+        "[tp2-proof] Qwen4 TP=2 plain done: steady={:.2} tok/s (scaling={:.3}x), wall={:.2} tok/s (graph={}, replays={}, fallback={:?})",
+        tp2_plain.steady_tok_per_sec,
+        if tp1_plain.steady_tok_per_sec > 0.0 {
+            tp2_plain.steady_tok_per_sec / tp1_plain.steady_tok_per_sec
+        } else {
+            0.0
+        },
+        tp2_plain.tok_per_sec,
+        tp2_plain.graph_path,
+        tp2_plain.graph_replays,
+        tp2_plain.graph_fallback
+    );
     assert_eq!(
         tp2_plain.text, tp1_plain.text,
         "Qwen4-35B-A3B BF16 TP=2 greedy output diverged from TP=1 reference"

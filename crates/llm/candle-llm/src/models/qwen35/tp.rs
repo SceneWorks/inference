@@ -60,6 +60,9 @@ fn require_dense_source(w: &Weights, key: &str, dtype: DType) -> Result<Tensor> 
             )));
         }
     }
+    if let Some(dense) = w.encoded_dense(key, dtype, Some(&Device::Cpu))? {
+        return Ok(dense);
+    }
     dense_weight(w, key, dtype)
 }
 
@@ -392,8 +395,13 @@ fn build_tp2_ffn_pair(
         .expect("moe plan has moe_intermediate_size_per_rank");
     let hidden = cfg.hidden_size as usize;
 
-    let mut rank_experts: [Vec<SwiGlu>; 2] = [Vec::with_capacity(ne), Vec::with_capacity(ne)];
-    if w.contains(&lp("mlp.experts.0.gate_proj.weight")) {
+    enum RankExperts {
+        PerExpert([Vec<SwiGlu>; 2]),
+        DenseStacks([crate::primitives::moe::ExpertBank; 2]),
+    }
+
+    let rank_experts = if w.contains(&lp("mlp.experts.0.gate_proj.weight")) {
+        let mut per_rank: [Vec<SwiGlu>; 2] = [Vec::with_capacity(ne), Vec::with_capacity(ne)];
         for e in 0..ne {
             let gk = lp(&format!("mlp.experts.{e}.gate_proj.weight"));
             let uk = lp(&format!("mlp.experts.{e}.up_proj.weight"));
@@ -421,9 +429,10 @@ fn build_tp2_ffn_pair(
                     None,
                     d_fmt.as_ref(),
                 )?;
-                rank_experts[rank].push(SwiGlu { gate, up, down });
+                per_rank[rank].push(SwiGlu { gate, up, down });
             }
         }
+        RankExperts::PerExpert(per_rank)
     } else {
         let gu_key = lp("mlp.experts.gate_up_proj");
         let down_key = lp("mlp.experts.down_proj");
@@ -444,31 +453,57 @@ fn build_tp2_ffn_pair(
         }
         let gu_fmt = cfg.tensor_format(&gu_key, format);
         let d_fmt = cfg.tensor_format(&down_key, format);
-        for e in 0..ne {
-            let gu_e = gu_full.narrow(0, e, 1)?.squeeze(0)?;
-            let d_e = down_full.narrow(0, e, 1)?.squeeze(0)?;
-            for rank in 0..2 {
-                let dev = devices[rank];
-                let gate_r = gu_e
-                    .narrow(0, rank * half_mi, half_mi)?
-                    .contiguous()?
-                    .to_device(dev)?;
-                let up_r = gu_e
-                    .narrow(0, mi + rank * half_mi, half_mi)?
-                    .contiguous()?
-                    .to_device(dev)?;
-                let down_r = d_e
+        if gu_fmt.is_none() && d_fmt.is_none() {
+            // Slice dense 3D expert stacks on CPU and upload only 3 contiguous stacks per rank,
+            // avoiding 3*ne tiny GPU uploads + transient GPU `Tensor::stack` pool bloat.
+            let mut banks = Vec::with_capacity(2);
+            for (rank, dev) in devices.iter().copied().enumerate() {
+                let gate = gu_full
                     .narrow(1, rank * half_mi, half_mi)?
                     .contiguous()?
                     .to_device(dev)?;
-                rank_experts[rank].push(SwiGlu {
-                    gate: Projection::load_eligible(gate_r, None, gu_fmt.as_ref())?,
-                    up: Projection::load_eligible(up_r, None, gu_fmt.as_ref())?,
-                    down: Projection::load_eligible(down_r, None, d_fmt.as_ref())?,
-                });
+                let up = gu_full
+                    .narrow(1, mi + rank * half_mi, half_mi)?
+                    .contiguous()?
+                    .to_device(dev)?;
+                let down = down_full
+                    .narrow(2, rank * half_mi, half_mi)?
+                    .contiguous()?
+                    .to_device(dev)?;
+                banks.push(crate::primitives::moe::ExpertBank::from_dense_stacks(
+                    gate, up, down,
+                )?);
             }
+            RankExperts::DenseStacks(banks.try_into().unwrap_or_else(|_| unreachable!()))
+        } else {
+            let mut per_rank: [Vec<SwiGlu>; 2] = [Vec::with_capacity(ne), Vec::with_capacity(ne)];
+            for e in 0..ne {
+                let gu_e = gu_full.narrow(0, e, 1)?.squeeze(0)?;
+                let d_e = down_full.narrow(0, e, 1)?.squeeze(0)?;
+                for rank in 0..2 {
+                    let dev = devices[rank];
+                    let gate_r = gu_e
+                        .narrow(0, rank * half_mi, half_mi)?
+                        .contiguous()?
+                        .to_device(dev)?;
+                    let up_r = gu_e
+                        .narrow(0, mi + rank * half_mi, half_mi)?
+                        .contiguous()?
+                        .to_device(dev)?;
+                    let down_r = d_e
+                        .narrow(1, rank * half_mi, half_mi)?
+                        .contiguous()?
+                        .to_device(dev)?;
+                    per_rank[rank].push(SwiGlu {
+                        gate: Projection::load_eligible(gate_r, None, gu_fmt.as_ref())?,
+                        up: Projection::load_eligible(up_r, None, gu_fmt.as_ref())?,
+                        down: Projection::load_eligible(down_r, None, d_fmt.as_ref())?,
+                    });
+                }
+            }
+            RankExperts::PerExpert(per_rank)
         }
-    }
+    };
 
     let router_full = require_dense_source(w, &lp("mlp.gate.weight"), dtype)?;
     let shared_gate_full = require_dense_source(w, &lp("mlp.shared_expert_gate.weight"), dtype)?;
@@ -482,9 +517,15 @@ fn build_tp2_ffn_pair(
     let sh_u_fmt = cfg.tensor_format(&sh_uk, format);
     let sh_d_fmt = cfg.tensor_format(&sh_dk, format);
 
-    let [experts0, experts1] = rank_experts;
     let mut built = Vec::with_capacity(2);
-    for (rank, experts) in [experts0, experts1].into_iter().enumerate() {
+    let banks: [crate::primitives::moe::ExpertBank; 2] = match rank_experts {
+        RankExperts::DenseStacks(b) => b,
+        RankExperts::PerExpert([e0, e1]) => [
+            crate::primitives::moe::ExpertBank::new(e0)?,
+            crate::primitives::moe::ExpertBank::new(e1)?,
+        ],
+    };
+    for (rank, bank) in banks.into_iter().enumerate() {
         let dev = devices[rank];
         let router = Projection::load_as(router_full.to_device(dev)?, None, None)?;
         let shared_gate = Projection::load_as(shared_gate_full.to_device(dev)?, None, None)?;
@@ -505,10 +546,11 @@ fn build_tp2_ffn_pair(
                 sh_d_fmt.as_ref(),
             )?,
         };
-        let block = SparseMoe::from_projections(
+        let block = SparseMoe::from_bank(
             router,
             dtype,
-            experts,
+            ne,
+            bank,
             shared,
             Some(shared_gate),
             MoeRouting {
