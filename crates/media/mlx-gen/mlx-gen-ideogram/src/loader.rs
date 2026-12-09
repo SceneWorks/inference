@@ -150,6 +150,18 @@ impl DevSnapshot {
         authorized_file(&dir.join("config.json"), &roots)
     }
 
+    /// Magic Prompt adapts the original BF16 Qwen model. Text conditioning may use an
+    /// explicitly installed affine pack from another component root.
+    pub(crate) fn magic_prompt_text(&self) -> Result<ComponentSource> {
+        let roots = snapshot_shard_roots(&self.root)?;
+        if roots[0] != self.root {
+            return Err(Error::Msg(
+                "Ideogram 4.6 snapshot changed after resolution".into(),
+            ));
+        }
+        ComponentSource::single_dev(component_dir(&self.root, "text_encoder")?, "model", &roots)
+    }
+
     pub(crate) fn load_tokenizer(&self) -> Result<TextTokenizer> {
         if std::fs::canonicalize(&self.tokenizer)? != self.tokenizer {
             return Err(Error::Msg(

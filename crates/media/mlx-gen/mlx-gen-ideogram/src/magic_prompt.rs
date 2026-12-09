@@ -81,7 +81,7 @@ impl MagicPromptModel {
         .map_err(llm_error)?;
         core_llm::admit_load_memory(required, available).map_err(llm_error)?;
 
-        let mut base = snapshot.text.open_cancelable(cancel)?;
+        let mut base = snapshot.magic_prompt_text()?.open_cancelable(cancel)?;
         let adapter = Weights::from_file_cancelable(adapter_path, cancel)?;
         let factors = bind_factors(&base, &adapter, assets.adapter)?;
         // Both files are separate proof inputs. Materialize their accessed handles through
