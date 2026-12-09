@@ -98,24 +98,42 @@ fn change_core(output: &[u8], reference: &[u8], width: usize, height: usize) -> 
         {
             *d = sample;
         }
+        if width == 1 {
+            filtered.copy_from_slice(&row);
+            continue;
+        }
         padded[radius..radius + width].copy_from_slice(&row);
         for i in 0..radius {
             padded[i] = row[reflect101(i as isize - radius as isize, width)];
             padded[width + radius + i] = row[reflect101((width + i) as isize, width)];
         }
-        for (weight, offset) in weights.iter().zip(0..) {
+        // Match OpenCV 5.1's float32 RowVec_32f on the FMA path. The accumulation order and
+        // fused rounding matter because the next stage classifies exactly at a threshold.
+        for (&weight, offset) in weights.iter().zip(0..) {
             for (a, &d) in filtered.iter_mut().zip(&padded[offset..offset + width]) {
-                *a += weight * d;
+                *a = d.mul_add(weight, *a);
             }
         }
     }
+    // GaussianBlur skips the corresponding pass when one image dimension is one.
+    if height == 1 {
+        return horizontal.into_iter().map(|d| d >= THRESHOLD).collect();
+    }
     let mut core = Vec::with_capacity(width * height);
-    for y in 0..height {
-        row.fill(0.0);
-        for (weight, i) in weights.iter().zip(0..) {
-            let source_y = reflect101((y + i) as isize - radius as isize, height);
-            for (a, &d) in row.iter_mut().zip(&horizontal[source_y * width..][..width]) {
-                *a += weight * d;
+    for (y, center) in horizontal.chunks_exact(width).enumerate() {
+        for (a, &d) in row.iter_mut().zip(center) {
+            *a = weights[radius] * d;
+        }
+        // OpenCV's SymmColumnVec_32f starts at the center, then folds symmetric pairs
+        // from the nearest taps outward. Each pair is rounded before its fused multiply-add.
+        for (offset, &weight) in weights[radius + 1..].iter().enumerate() {
+            let offset = offset + 1;
+            let above_y = reflect101(y as isize - offset as isize, height);
+            let below_y = reflect101((y + offset) as isize, height);
+            let above = &horizontal[above_y * width..][..width];
+            let below = &horizontal[below_y * width..][..width];
+            for ((a, &top), &bottom) in row.iter_mut().zip(above).zip(below) {
+                *a = (top + bottom).mul_add(weight, *a);
             }
         }
         core.extend(row.iter().map(|&d| d >= THRESHOLD));
@@ -415,6 +433,48 @@ mod tests {
                 assert!(
                     actual.abs_diff(expected) <= 1,
                     "({x}, {y}): {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn near_threshold_stripes_match_opencv_change_core_and_composite() {
+        let (width, height) = (256, 256);
+        let reference = Image {
+            width,
+            height,
+            pixels: vec![110; (width * height * 3) as usize],
+        };
+        let mut output = reference.clone();
+        for (pixel, rgb) in output.pixels.chunks_exact_mut(3).enumerate() {
+            rgb[0] = [194, 116, 65][(pixel % width as usize) % 3];
+        }
+        let core = change_core(
+            &output.pixels,
+            &reference.pixels,
+            width as usize,
+            height as usize,
+        );
+        // In OpenCV 5.1.0 the interior of the third stripe in each repeating triplet
+        // lands two float32 ULPs below the threshold, despite initially averaging 15.
+        let expected: Vec<_> = (0..width)
+            .map(|x| ((34..224).contains(&x) && x % 3 == 1) || (x >= 224 && x != 225))
+            .collect();
+        for row in core.chunks_exact(width as usize) {
+            assert_eq!(row, expected);
+        }
+        restore(&mut output, &reference);
+        for (x, expected) in [
+            (49, [88, 107, 110]),
+            (100, [88, 107, 110]),
+            (101, [0, 106, 110]),
+        ] {
+            let start = x * 3;
+            for (&actual, expected) in output.pixels[start..start + 3].iter().zip(expected) {
+                assert!(
+                    actual.abs_diff(expected) <= 1,
+                    "x={x}: {actual} vs {expected}"
                 );
             }
         }
