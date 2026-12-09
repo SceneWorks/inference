@@ -779,7 +779,7 @@ impl Flux2 {
                     .emit(mlx_gen::gen_core::PromptEnhancementReport::absent(
                         &req.prompt,
                     ))
-            });
+            })?;
             return Ok(req.prompt.clone());
         }
         if !self.variant.is_dev() {
@@ -790,7 +790,7 @@ impl Flux2 {
                         &req.prompt,
                         "unsupported_variant",
                     ))
-            });
+            })?;
             return Ok(req.prompt.clone());
         }
         match self
