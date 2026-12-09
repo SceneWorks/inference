@@ -151,6 +151,14 @@ pub fn ideogram_dev_weight_plan() -> WeightPlan {
     )
 }
 
+pub(crate) fn dev_component_load_plan(component_id: &str) -> WeightPlan {
+    let mut plan = ideogram_dev_weight_plan();
+    plan.plan_id = format!("ideogram_4_6_dev_{component_id}_candle");
+    plan.components
+        .retain(|component| component.component_id == component_id);
+    plan
+}
+
 pub fn component_load_plan(sub: &str) -> WeightPlan {
     let comp = match sub {
         "text_encoder" => ideogram_text_encoder_component_plan(),

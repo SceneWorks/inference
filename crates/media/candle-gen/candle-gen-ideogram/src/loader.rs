@@ -29,9 +29,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use candle_gen::candle_core::{DType, Device, Error, Result, Tensor};
-use candle_gen::candle_nn::{Embedding, Linear};
+use candle_gen::candle_nn::{Embedding, Linear, VarBuilder};
 use candle_gen::gen_core::safetensors_shards::{
-    resolve_indexed_safetensors_shards, snapshot_shard_roots, ResolvedShardPath,
+    resolve_indexed_safetensors_shards, resolve_safetensors_shards, snapshot_shard_roots,
+    ResolvedShardPath,
 };
 use candle_gen::loader::MappedWeights;
 use candle_gen::quant::{PackedConfig, MLX_GROUP_SIZE};
@@ -50,6 +51,59 @@ pub(crate) fn dev_transformer_shards(
             dir.join(DEV_DIT_INDEX).display()
         ))
     })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DevComponent {
+    pub directory: &'static str,
+    pub stem: &'static str,
+}
+
+pub(crate) const DEV_TEXT: DevComponent = DevComponent {
+    directory: "text_encoder",
+    stem: "model",
+};
+
+pub(crate) const DEV_VAE: DevComponent = DevComponent {
+    directory: "vae",
+    stem: "diffusion_pytorch_model",
+};
+
+impl DevComponent {
+    pub(crate) fn files(self, root: &Path) -> candle_gen::gen_core::Result<Vec<PathBuf>> {
+        resolve_safetensors_shards(
+            &root.join(self.directory),
+            self.stem,
+            &snapshot_shard_roots(root)?,
+        )
+    }
+
+    pub(crate) fn var_builder(
+        self,
+        root: &Path,
+        device: &Device,
+    ) -> candle_gen::Result<VarBuilder<'static>> {
+        let dir = root.join(self.directory);
+        let files = self.files(root)?;
+        let plan = crate::weight_plan::dev_component_load_plan(self.directory);
+        candle_gen::weight_plan::execute_candle_weight_lifecycle_for_paths(
+            &plan,
+            self.directory,
+            &dir,
+            &files,
+            None,
+            None,
+            &candle_gen::gen_core::CancelFlag::default(),
+            &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+            |_compiled| candle_gen::loader::mmap_var_builder(&files, DType::BF16, device),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |vb, _receipt| Ok(vb),
+        )
+    }
 }
 
 /// An mmaped component-directory of `.safetensors`, loading tensors at a fixed compute dtype. The DiT's
@@ -310,6 +364,30 @@ mod tests {
             let cfg = serde_json::json!({ "quantization": { "bits": 4, "group_size": gs } });
             std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
         }
+    }
+
+    #[test]
+    fn dev_auxiliary_builders_map_only_the_published_stems() -> candle_gen::Result<()> {
+        let root = tempfile::tempdir().unwrap();
+        for component in [DEV_TEXT, DEV_VAE] {
+            let dir = root.path().join(component.directory);
+            std::fs::create_dir(&dir).unwrap();
+            let weight = |value| {
+                HashMap::from([(
+                    "example.weight".to_owned(),
+                    Tensor::from_slice(&[value], 1, &Device::Cpu).unwrap(),
+                )])
+            };
+            safetensors::save(
+                &weight(1_f32),
+                dir.join(format!("{}.safetensors", component.stem)),
+            )?;
+            safetensors::save(&weight(9_f32), dir.join("stale.safetensors"))?;
+            let vb = component.var_builder(root.path(), &Device::Cpu)?;
+            let actual = vb.get(1, "example.weight")?.to_dtype(DType::F32)?;
+            assert_eq!(actual.to_vec1::<f32>()?, [1.0]);
+        }
+        Ok(())
     }
 
     #[test]

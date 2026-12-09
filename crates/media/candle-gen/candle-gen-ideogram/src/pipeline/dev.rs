@@ -11,6 +11,7 @@ use gen_core_family::ideogram_4_6::{
 };
 
 use super::*;
+use crate::loader::{DEV_TEXT, DEV_VAE};
 
 pub(crate) const DRIVER_ID: &str = "candle_ideogram_euler_4_6_dev";
 
@@ -36,7 +37,7 @@ fn load_text(root: &Path, device: &Device) -> CResult<Ideogram4TextEncoder> {
     Ok(Ideogram4TextEncoder::load(
         &Ideogram4TextEncoderConfig::qwen3_vl_8b(),
         &QWEN3_VL_ACTIVATION_LAYERS,
-        component_vb(root, "text_encoder", DType::BF16, device)?,
+        DEV_TEXT.var_builder(root, device)?,
         ComputePrecision::BF16,
     )?)
 }
@@ -53,7 +54,7 @@ fn load_vae(
         .with_latent_space(None);
     cfg.patchify_2x2 = false;
     cfg.batch_norm_stats = false;
-    AutoencoderKl2d::from_var_builder(&component_vb(root, "vae", DType::BF16, device)?, cfg)
+    AutoencoderKl2d::from_var_builder(&DEV_VAE.var_builder(root, device)?, cfg)
 }
 
 fn load_transformer(

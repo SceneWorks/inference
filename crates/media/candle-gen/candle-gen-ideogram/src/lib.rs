@@ -575,14 +575,28 @@ pub(crate) fn route_dev() -> gen_core::RouteRecord {
     // The upstream channel order and statistics are specific to this route.
     route.structure.latent_codec.output_latent_space = None;
     route.structure.upsamplers = Default::default();
-    route.structure.residency.lifetime_graph.insert(
-        1,
+    route.structure.residency.lifetime_graph = vec![
+        gen_core::ResidencyPhaseNode::new(
+            gen_core::ResidencyPhaseKind::PromptEncode,
+            ["qwen3_vl"],
+            true,
+        ),
         gen_core::ResidencyPhaseNode::new(
             gen_core::ResidencyPhaseKind::ConditioningEncode,
             ["ideogram_4_6_reference_encoder"],
             true,
         ),
-    );
+        gen_core::ResidencyPhaseNode::new(
+            gen_core::ResidencyPhaseKind::Denoise,
+            ["ideogram_4_6_dit"],
+            true,
+        ),
+        gen_core::ResidencyPhaseNode::new(
+            gen_core::ResidencyPhaseKind::Decode,
+            ["ideogram_4_6_vae_decoder"],
+            false,
+        ),
+    ];
     route.structure.weight_plan.supported_quants = &[];
     route.structure.weight_plan.plan = Some(crate::weight_plan::ideogram_dev_weight_plan());
     let mut memory = memory_strategy::memory_contract_spec();
@@ -595,6 +609,7 @@ pub(crate) fn route_dev() -> gen_core::RouteRecord {
     };
     route.defaults.steps = Some(gen_core_family::ideogram_4_6::DEFAULT_STEPS);
     route.defaults.guidance = None;
+    route.defaults.dimensions = None;
     route.bindings = gen_core::RouteBindings::generator(descriptor_dev, load_dev)
         .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
         .with_memory_runtime_facts(|provider_id, spec| {
@@ -992,6 +1007,7 @@ mod tests {
         let route = registry.route_record(MODEL_ID_DEV).unwrap();
         let descriptor = route.compute_descriptor();
         assert_eq!(route.defaults.steps, Some(12));
+        assert_eq!(route.defaults.dimensions, None);
         assert!(descriptor.capabilities.accepts(ConditioningKind::Reference));
         assert!(descriptor
             .capabilities

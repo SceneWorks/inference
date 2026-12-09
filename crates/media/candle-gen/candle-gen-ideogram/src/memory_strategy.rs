@@ -32,11 +32,11 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{Ideogram4DitConfig, MODEL_ID, MODEL_ID_TURBO, TURBO_LORA_FILE};
 use candle_gen::gen_core::Conditioning;
-use gen_core_family::ideogram_4_6::{plan_request, MODEL_ID as MODEL_ID_DEV};
+use gen_core_family::ideogram_4_6::{plan_request, validate_output_size, MODEL_ID as MODEL_ID_DEV};
 
 pub const DEV_REPOSITORY: &str = "Ideogram-4.6-dev";
 pub const DEV_REVISION: &str = "3293483fef40536b15b2edbb9696ecb870432493";
-use crate::loader::{dev_transformer_shards, DEV_DIT_INDEX};
+use crate::loader::{dev_transformer_shards, DEV_DIT_INDEX, DEV_TEXT, DEV_VAE};
 
 pub const PACKED_REPOSITORY: &str = "ideogram-4-mlx";
 pub const PACKED_REVISION: &str = "a3095855b8819dc0d6b067cb1354aaa7da189ff8";
@@ -197,7 +197,7 @@ impl IdeogramLoadReceipt {
         if provider_id == MODEL_ID_DEV {
             validate_dev_inventory(&lexical_root, &inventory_paths)?;
             crate::weight_plan::compile_ideogram_component(
-                &crate::weight_plan::ideogram_dev_weight_plan(),
+                &crate::weight_plan::dev_component_load_plan("transformer"),
                 "transformer",
                 &WeightsSource::Dir(lexical_root.join("transformer")),
                 None,
@@ -520,7 +520,14 @@ fn recursive_loader_inventory(root: &Path, provider_id: &str) -> gen_core::Resul
         let exact_tokenizer = relative == Path::new("tokenizer/tokenizer.json");
         let exact_config = relative == Path::new("transformer/config.json")
             || relative == Path::new("unconditional_transformer/config.json")
-            || (dev && relative == Path::new("transformer").join(DEV_DIT_INDEX));
+            || (dev
+                && (relative == Path::new("transformer").join(DEV_DIT_INDEX)
+                    || [DEV_TEXT, DEV_VAE].into_iter().any(|component| {
+                        let dir = Path::new(component.directory);
+                        relative == dir.join(format!("{}.safetensors.index.json", component.stem))
+                            || relative == dir.join("config.json")
+                            || relative == dir.join("quantize_config.json")
+                    })));
         (direct_component && path.extension().and_then(|ext| ext.to_str()) == Some("safetensors"))
             || exact_root
             || exact_tokenizer
@@ -537,8 +544,8 @@ fn recursive_loader_inventory(root: &Path, provider_id: &str) -> gen_core::Resul
 fn validate_dev_inventory(root: &Path, inventory: &[PathBuf]) -> gen_core::Result<()> {
     use gen_core::safetensors_shards::snapshot_shard_roots;
 
-    // Keep the direct-child mmap loader and the publisher's selected shard set in exact agreement.
-    // The index resolver also restricts repository symlinks to the component or its own blobs/.
+    // Keep the receipt's direct-child inventory and the weights actually opened in agreement.
+    // The shared resolver also restricts repository symlinks to authorized roots.
     let transformer = root.join("transformer");
     let shards = dev_transformer_shards(&transformer)?;
     let indexed: BTreeSet<_> = shards.into_iter().map(|entry| entry.loader_path).collect();
@@ -550,6 +557,21 @@ fn validate_dev_inventory(root: &Path, inventory: &[PathBuf]) -> gen_core::Resul
             "Ideogram 4.6 Dev: transformer shards differ from the published index".into(),
         ));
     }
+    for component in [DEV_TEXT, DEV_VAE] {
+        let mut selected = component.files(root)?;
+        selected.sort();
+        let mut enumerated = direct_safetensors_inventory(&root.join(component.directory))?
+            .into_iter()
+            .map(std::fs::canonicalize)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        enumerated.sort();
+        if selected != enumerated {
+            return Err(gen_core::Error::Unsupported(format!(
+                "Ideogram 4.6 Dev: {} contains weights outside the published {} checkpoint",
+                component.directory, component.stem,
+            )));
+        }
+    }
     let allowed = snapshot_shard_roots(root)?;
     for file in inventory {
         let target = std::fs::canonicalize(file)?;
@@ -560,16 +582,10 @@ fn validate_dev_inventory(root: &Path, inventory: &[PathBuf]) -> gen_core::Resul
             )));
         }
     }
-    for required in [
-        "text_encoder/model.safetensors",
-        "vae/diffusion_pytorch_model.safetensors",
-        "tokenizer/tokenizer.json",
-    ] {
-        if !inventory.iter().any(|file| file == &root.join(required)) {
-            return Err(gen_core::Error::Msg(format!(
-                "Ideogram 4.6 Dev needs {required}"
-            )));
-        }
+    if !inventory.contains(&root.join("tokenizer/tokenizer.json")) {
+        return Err(gen_core::Error::Msg(
+            "Ideogram 4.6 Dev needs tokenizer/tokenizer.json".into(),
+        ));
     }
     Ok(())
 }
@@ -1594,13 +1610,7 @@ fn validate_route(
     let dev = provider_id == MODEL_ID_DEV;
     let valid_dev_mode = matches!((&context.mode, refs), (MemoryMode::TextToImage, 0))
         || matches!(context.mode, MemoryMode::Edit | MemoryMode::ImageToImage) && refs > 0;
-    let valid_dev_geometry = !dev
-        || plan_request(&GenerationRequest {
-            width,
-            height,
-            ..Default::default()
-        })
-        .is_ok();
+    let valid_dev_geometry = !dev || validate_output_size(width, height).is_ok();
     if dev
         && (!valid_dev_mode
             || context.has_reference != (refs > 0)
@@ -2125,18 +2135,21 @@ pub(crate) fn prepare_bound_execution(
     context: &MemoryRunContext,
     admission: AdmissionRegistry,
 ) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
-    let lifetimes = gen_core::ComponentLifetimes::from_residency_surface(
-        &crate::route_quality().structure.residency,
-    );
-    let blocks = Ideogram4DitConfig::v4().num_layers;
     let plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
         provider_id,
         device.clone(),
         contract,
         context,
-    )?
-    .with_component_lifetimes(Some(lifetimes))
-    .with_transformer_blocks(blocks)?;
+    )?;
+    let mut residency = route_for_id(provider_id)?.structure.residency;
+    if provider_id == MODEL_ID_DEV && plan.execution.stage_residency() {
+        // This execution has admitted per-request staging, independent of the route's load policy.
+        residency.unconditionally_engages_staged_residency = true;
+    }
+    let lifetimes = gen_core::ComponentLifetimes::from_residency_surface(&residency);
+    let plan = plan
+        .with_component_lifetimes(Some(lifetimes))
+        .with_transformer_blocks(Ideogram4DitConfig::v4().num_layers)?;
     let token = admission.begin_execution(contract, context)?;
     let admission_for_apply = admission.clone();
     let admission_for_cleanup = admission;
@@ -2576,18 +2589,43 @@ mod tests {
         let index = root.join("transformer").join(DEV_DIT_INDEX);
         std::fs::write(
             index,
-            br#"{"weight_map":{"a":"part-00001.safetensors","b":"part-00002.safetensors"}}"#,
+            br#"{"weight_map":{
+              "ref_latent_proj.weight":"part-00001.safetensors",
+              "ref_latent_proj.bias":"part-00002.safetensors",
+              "reference_latent_indicator.weight":"part-00002.safetensors"
+            }}"#,
         )
         .unwrap();
-        for path in [
-            "transformer/part-00001.safetensors",
-            "transformer/part-00002.safetensors",
-            "text_encoder/model.safetensors",
-            "tokenizer/tokenizer.json",
-            "vae/diffusion_pytorch_model.safetensors",
-        ] {
-            std::fs::write(root.join(path), b"metadata-only path fixture").unwrap();
-        }
+        write_safetensors(
+            &root.join("transformer/part-00001.safetensors"),
+            &[(
+                "ref_latent_proj.weight",
+                "BF16",
+                &[4608, 512],
+                4608 * 512 * 2,
+            )],
+        );
+        write_safetensors(
+            &root.join("transformer/part-00002.safetensors"),
+            &[
+                ("ref_latent_proj.bias", "BF16", &[4608], 4608 * 2),
+                (
+                    "reference_latent_indicator.weight",
+                    "BF16",
+                    &[2, 4608],
+                    2 * 4608 * 2,
+                ),
+            ],
+        );
+        write_safetensors(
+            &root.join("text_encoder/model.safetensors"),
+            &[("language_model.embed_tokens.weight", "BF16", &[2, 2], 8)],
+        );
+        write_safetensors(
+            &root.join("vae/diffusion_pytorch_model.safetensors"),
+            &[("decoder.conv_in.weight", "BF16", &[2, 2, 1, 1], 8)],
+        );
+        std::fs::write(root.join("tokenizer/tokenizer.json"), b"{}").unwrap();
 
         let route = route_identity(MODEL_ID_DEV, &root).unwrap();
         assert!(validate_snapshot_binding(&root, route).is_ok());
@@ -2595,10 +2633,22 @@ mod tests {
         assert!(validate_snapshot_path(&root.join("q4"), route).is_err());
         let inventory = recursive_loader_inventory(&root, MODEL_ID_DEV).unwrap();
         validate_dev_inventory(&root, &inventory).unwrap();
+        let receipt =
+            IdeogramLoadReceipt::capture(MODEL_ID_DEV, &spec(root.clone(), MODEL_ID_DEV)).unwrap();
+        assert_eq!(receipt.transformer.len(), 2);
+        assert_eq!(receipt.text_encoder.len(), 1);
+        assert_eq!(receipt.vae.len(), 1);
 
-        std::fs::write(root.join("transformer/extra.safetensors"), b"extra").unwrap();
-        let inventory = recursive_loader_inventory(&root, MODEL_ID_DEV).unwrap();
-        assert!(validate_dev_inventory(&root, &inventory).is_err());
+        for component in ["transformer", DEV_TEXT.directory, DEV_VAE.directory] {
+            let extra = root.join(component).join("extra.safetensors");
+            std::fs::write(&extra, b"stale checkpoint").unwrap();
+            let inventory = recursive_loader_inventory(&root, MODEL_ID_DEV).unwrap();
+            assert!(
+                validate_dev_inventory(&root, &inventory).is_err(),
+                "{component}"
+            );
+            std::fs::remove_file(extra).unwrap();
+        }
     }
 
     /// The shipped co-located layout resolves for both registry ids: quality prices the
@@ -3138,6 +3188,43 @@ mod tests {
         };
         crossed.memory = contract.generation_memory(&context.selection);
         assert!(handle.apply_to_request(&mut crossed).is_err());
+    }
+
+    #[test]
+    fn dev_staged_execution_includes_the_reference_encoder() {
+        use gen_core::{ComponentResidencyPolicy, ResidencyPhaseKind};
+
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
+        let contract = weights_free_contract(MODEL_ID_DEV, &spec).unwrap();
+        let mut context = context(&contract, MemoryMode::Edit, 2, None, false);
+        context.selection.tier.quant = None;
+        let admission = AdmissionRegistry::new(MODEL_ID_DEV);
+        admission.approve(&context).unwrap();
+        let handle =
+            prepare_bound_execution(MODEL_ID_DEV, Device::Cpu, &contract, &context, admission)
+                .unwrap()
+                .unwrap();
+        let lifetimes = handle.execution().effective_component_lifetimes().unwrap();
+        let phases = lifetimes
+            .edges
+            .iter()
+            .map(|edge| edge.phase)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            phases,
+            [
+                ResidencyPhaseKind::PromptEncode,
+                ResidencyPhaseKind::ConditioningEncode,
+                ResidencyPhaseKind::Denoise,
+                ResidencyPhaseKind::Decode,
+            ]
+        );
+        let reference = &lifetimes.edges[1];
+        assert_eq!(reference.component_id, "ideogram_4_6_reference_encoder");
+        assert_eq!(
+            reference.policy,
+            ComponentResidencyPolicy::DropAfterPhase(ResidencyPhaseKind::ConditioningEncode),
+        );
     }
 
     #[test]

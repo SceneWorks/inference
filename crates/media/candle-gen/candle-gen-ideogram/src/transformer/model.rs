@@ -344,6 +344,11 @@ impl Ideogram4Transformer {
         } else {
             None
         };
+        let make_rope = if dev {
+            Ideogram4MRoPE::for_dev
+        } else {
+            Ideogram4MRoPE::new
+        };
         Ok(Self {
             input_proj: linear_detect(w, "input_proj", true)?,
             llm_cond_norm: w.get("llm_cond_norm.weight")?,
@@ -353,12 +358,7 @@ impl Ideogram4Transformer {
             adaln_proj: linear_detect(w, "adaln_proj", true)?,
             embed_image_indicator: embedding_detect(w, "embed_image_indicator")?,
             reference,
-            rotary_emb: Ideogram4MRoPE::new(
-                head_dim,
-                cfg.rope_theta,
-                cfg.mrope_section,
-                w.device(),
-            )?,
+            rotary_emb: make_rope(head_dim, cfg.rope_theta, cfg.mrope_section, w.device())?,
             layers,
             final_adaln: linear_detect(w, "final_layer.adaln_modulation", true)?,
             final_linear: linear_detect(w, "final_layer.linear", true)?,
