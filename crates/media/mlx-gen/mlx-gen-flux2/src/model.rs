@@ -807,7 +807,7 @@ impl Flux2 {
                     req.prompt_enhancement.emit(
                         mlx_gen::gen_core::PromptEnhancementReport::enhanced(&req.prompt, &p),
                     )
-                });
+                })?;
                 Ok(p)
             }
             Ok(Err(reason)) => {
@@ -817,7 +817,7 @@ impl Flux2 {
                     req.prompt_enhancement.emit(
                         mlx_gen::gen_core::PromptEnhancementReport::fallback(&req.prompt, reason),
                     )
-                });
+                })?;
                 Ok(req.prompt.clone())
             }
             Err(Error::Canceled) => Err(Error::Canceled),
@@ -839,7 +839,7 @@ impl Flux2 {
                             "enhancer_error",
                         ),
                     )
-                });
+                })?;
                 Ok(req.prompt.clone())
             }
         }
