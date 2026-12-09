@@ -307,17 +307,6 @@ impl Ideogram4Generator {
         self.descriptor
             .capabilities
             .validate_request(self.descriptor.id, req)?;
-        if req.prompt.is_empty() {
-            return Err(gen_core::Error::Msg(
-                "Ideogram 4.6 Dev prompt must not be empty".into(),
-            ));
-        }
-        if req.use_pid() || req.scheduler_shift.is_some() {
-            return Err(gen_core::Error::Unsupported(
-                "Ideogram 4.6 Dev uses its native decoder and ideogram_4_6.mu/std/alpha schedule controls"
-                    .into(),
-            ));
-        }
         let plan = plan_request(req)?;
         let tokenizer = self.dev_tokenizer.as_ref().ok_or_else(|| {
             gen_core::Error::Msg("Ideogram 4.6 Dev tokenizer was not loaded".into())

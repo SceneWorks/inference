@@ -27,6 +27,11 @@ pub const QWEN3_VL_ACTIVATION_LAYERS: [usize; 13] =
     [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35];
 const MAX_ASPECT_RATIO: u32 = 6;
 
+/// Official 4.6 evaluates a positive power in F32 before taking its reciprocal.
+pub fn rope_inverse_frequency(theta: f32, exponent: f32) -> f32 {
+    theta.powf(exponent).recip()
+}
+
 type Size = (u32, u32);
 
 /// The original RGB input together with the snapped size used by the reference VAE (width, height).
@@ -112,6 +117,24 @@ impl Plan<'_> {
 pub fn plan_request(req: &GenerationRequest) -> Result<Plan<'_>> {
     if let Some((field, _)) = req.first_nonfinite_float() {
         return Err(Error::Msg(format!("{MODEL_ID}: {field} must be finite")));
+    }
+    if req.prompt.trim().is_empty() {
+        return Err(Error::Msg(format!("{MODEL_ID}: specify a prompt")));
+    }
+    if req.steps == Some(0) {
+        return Err(Error::Msg(format!(
+            "{MODEL_ID}: use at least one sampling step"
+        )));
+    }
+    if req.scheduler_shift.is_some() {
+        return Err(Error::Unsupported(format!(
+            "{MODEL_ID}: use ideogram_4_6.mu, std and alpha instead of scheduler_shift"
+        )));
+    }
+    if req.use_pid() {
+        return Err(Error::Unsupported(format!(
+            "{MODEL_ID}: use its native VAE decoder"
+        )));
     }
     if req.source_image.is_some() || req.strength.is_some_and(|strength| strength != 1.0) {
         return Err(Error::Unsupported(format!(
@@ -301,6 +324,37 @@ pub fn reference_position_ids(references: &[Reference<'_>], num_text: usize) -> 
 
 #[cfg(test)]
 mod tests {
+    fn request() -> GenerationRequest {
+        GenerationRequest {
+            prompt: "A red ceramic vase.".into(),
+            ..GenerationRequest::default()
+        }
+    }
+
+    #[test]
+    fn empty_prompts_and_wrong_scheduler_controls_are_refused() {
+        let mut req = request();
+        req.prompt = "  ".into();
+        assert!(plan_request(&req)
+            .unwrap_err()
+            .to_string()
+            .contains("specify a prompt"));
+
+        let mut req = request();
+        req.scheduler_shift = Some(1.0);
+        assert!(plan_request(&req)
+            .unwrap_err()
+            .to_string()
+            .contains("scheduler_shift"));
+
+        let mut req = request();
+        req.steps = Some(0);
+        assert!(plan_request(&req)
+            .unwrap_err()
+            .to_string()
+            .contains("sampling step"));
+    }
+
     use super::*;
     use gen_core::{Capabilities, FamilyExtensionKind, Ideogram46Extension, SizeFloor};
 
@@ -330,7 +384,7 @@ mod tests {
                     images: vec![rgb(256, 320, 12), rgb(320, 256, 25)],
                 },
             ],
-            ..GenerationRequest::default()
+            ..request()
         };
         let plan = plan_request(&req).unwrap();
         assert_eq!(plan.generation_size, (992, 736));
@@ -387,7 +441,7 @@ mod tests {
 
     #[test]
     fn output_and_reference_validation_enforce_the_upstream_envelope() {
-        let mut req = GenerationRequest::default();
+        let mut req = request();
         for (width, height, reason) in [
             (0, 0, "no reference images"),
             (0, 256, "specify both"),
@@ -438,7 +492,7 @@ mod tests {
             width: 0,
             height: 0,
             conditioning: vec![reference(275, 269, 100), reference(256, 256, 113)],
-            ..GenerationRequest::default()
+            ..request()
         };
         let raw = rgb(256, 256, 102);
         let plan = plan_request(&req).unwrap();
@@ -465,7 +519,7 @@ mod tests {
         let req = GenerationRequest {
             width: 1536,
             height: 1024,
-            ..GenerationRequest::default()
+            ..request()
         };
         let plan = plan_request(&req).unwrap();
         let want: [f64; 13] = [
@@ -543,7 +597,7 @@ mod tests {
         let mut req = GenerationRequest {
             width: 256,
             height: 256,
-            ..GenerationRequest::default()
+            ..request()
         };
         req.extensions.ideogram_4_6 = Some(patch);
         assert!(!plan_request(&req).unwrap().snapback);

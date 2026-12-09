@@ -38,7 +38,7 @@ impl Ideogram4MRoPE {
             // 4.6 computes the reciprocal of a rounded F32 power. Small frequency
             // differences matter for the output region's large absolute positions.
             inv[d] = if reciprocal {
-                1.0 / theta.powf(exponent)
+                gen_core_family::ideogram_4_6::rope_inverse_frequency(theta, exponent)
             } else {
                 theta.powf(-exponent)
             };

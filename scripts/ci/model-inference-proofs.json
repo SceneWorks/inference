@@ -44249,6 +44249,7 @@
     "output_contract": "Registered provider runs text generation, single, ordered and reordered multi-reference editing, same-size Snapback and explicit resized editing. Preserve reference/output PNGs and pixel restoration counts.",
     "output_artifacts": [
       "generation.png",
+      "structured-generation.png",
       "reference-1.png",
       "reference-2.png",
       "single-reference.png",
@@ -193350,6 +193351,7 @@
     "output_contract": "Registered provider runs text generation, single, ordered and reordered multi-reference editing, same-size Snapback and explicit resized editing. Preserve reference/output PNGs and pixel restoration counts.",
     "output_artifacts": [
       "generation.png",
+      "structured-generation.png",
       "reference-1.png",
       "reference-2.png",
       "single-reference.png",

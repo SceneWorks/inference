@@ -9,6 +9,19 @@ use gen_core::{
 
 const STEPS: u32 = 12;
 const SEED: u64 = 42;
+const CAPTION: &str = r##"{
+    "high_level_description": "A red ceramic vase on an ochre tabletop.",
+    "style_description": {
+        "aesthetics": "minimal and warm",
+        "lighting": "soft daylight",
+        "medium": "photograph",
+        "color_palette": ["#96372A", "#BC923F", "#F3ECDC"]
+    },
+    "compositional_deconstruction": {
+        "background": "Ochre tabletop against a light wall.",
+        "elements": [{"type": "obj", "bbox": [300, 200, 675, 825], "desc": "A red ceramic vase."}]
+    }
+}"##;
 
 pub fn run(generator: &dyn Generator, output: &Path) {
     assert_eq!(generator.descriptor().id, "ideogram_4_6_dev");
@@ -24,6 +37,32 @@ pub fn run(generator: &dyn Generator, output: &Path) {
         "generation.png",
         render(generator, &base, (288, 256)),
     );
+
+    let structured = GenerationRequest {
+        prompt: CAPTION.into(),
+        ..base.clone()
+    };
+    save(
+        output,
+        "structured-generation.png",
+        render(generator, &structured, (288, 256)),
+    );
+    let invalid_geometry = GenerationRequest {
+        width: 289,
+        ..base.clone()
+    };
+    assert!(generator.validate(&invalid_geometry).is_err());
+    let invalid_tokens = GenerationRequest {
+        prompt: " ordinary".repeat(3_000),
+        ..base.clone()
+    };
+    let error = generator.validate(&invalid_tokens).unwrap_err();
+    assert!(error.to_string().contains("2048"), "{error}");
+    let invalid_shift = GenerationRequest {
+        scheduler_shift: Some(1.0),
+        ..base.clone()
+    };
+    assert!(generator.validate(&invalid_shift).is_err());
 
     let first = reference(300, 264, false);
     let second = reference(300, 264, true);
@@ -92,11 +131,17 @@ pub fn run(generator: &dyn Generator, output: &Path) {
         height: 256,
         ..snapback
     };
-    save(
-        output,
-        "resized-edit.png",
-        render(generator, &explicit, (288, 256)),
+    let explicit_raw = GenerationRequest {
+        extensions: edit.extensions,
+        ..explicit.clone()
+    };
+    let resized = render(generator, &explicit, (288, 256));
+    assert_eq!(
+        resized,
+        render(generator, &explicit_raw, (288, 256)),
+        "Snapback must not affect a differently sized output"
     );
+    save(output, "resized-edit.png", resized);
 
     let metrics = serde_json::json!({
         "model": generator.descriptor().id,

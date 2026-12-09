@@ -162,11 +162,6 @@ impl Ideogram46 {
         self.descriptor
             .capabilities
             .validate_request(MODEL_ID, req)?;
-        if req.steps == Some(0) || req.prompt.trim().is_empty() {
-            return Err(Error::Msg(format!(
-                "{MODEL_ID} requires a prompt and at least one step"
-            )));
-        }
         let plan = plan_request(req)?;
         let tokens = self.tokenizer.encode_ids(
             &format_prompt(&req.prompt, !plan.references.is_empty()),
