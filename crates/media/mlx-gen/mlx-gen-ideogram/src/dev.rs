@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gen_core_family::ideogram_4_6::magic_prompt::{
-    plan_prompt, resolve_prompt, MagicPromptAssets, PromptPlan, MAX_NEW_TOKENS,
+    plan_prompt, resolve_prompt, MagicPromptAssets, MagicPromptStage, PromptPlan, MAX_NEW_TOKENS,
 };
 use gen_core_family::ideogram_4_6::{
     format_prompt, plan_request, reference_latent_norm, reference_position_ids,
@@ -214,28 +214,33 @@ impl Ideogram46 {
         let assets = MagicPromptAssets::load(self.snapshot.root())?;
         let mut model = None;
         let prompt = resolve_prompt(req, plan, mode, Some(&assets), |turn, sampling| {
-            let model = match model {
-                Some(ref model) => model,
-                None => model.insert(MagicPromptModel::load(
-                    &self.snapshot,
-                    &text_config,
-                    &assets,
-                    sampling.stop_tokens,
-                    &req.cancel,
-                )?),
+            let final_turn = turn.stage != MagicPromptStage::TextToImageBrief;
+            let active = match model {
+                Some(ref active) => active,
+                None => model.insert(
+                    MagicPromptModel::load(
+                        &self.snapshot,
+                        &text_config,
+                        &assets,
+                        sampling.stop_tokens,
+                        &req.cancel,
+                    )
+                    .inspect_err(|_| {
+                        // A failed cold load can leave allocator buffers even without a model.
+                        mlx_gen::residency::drain_allocator_cache();
+                    })?,
+                ),
             };
-            model
-                .generate(turn, sampling, &req.cancel, progress)
-                .map_err(Into::into)
+            let response = active.generate(turn, sampling, &req.cancel, progress)?;
+            if final_turn {
+                // The resolver can call the consumer as soon as it receives the last response.
+                model.take().map_or(Ok(()), MagicPromptModel::release)?;
+            }
+            Ok(response)
         });
-        let fence = model
-            .as_ref()
-            .map(MagicPromptModel::synchronize)
-            .transpose();
-        drop(model);
-        mlx_gen::residency::drain_allocator_cache();
+        let release = model.map_or(Ok(()), MagicPromptModel::release);
         let prompt = prompt?;
-        fence?;
+        release?;
         req.cancel.check_or(|| Error::Canceled)?;
         let tokens = self.tokenize(&prompt, plan)?;
         progress(Progress::PromptUpsamplingComplete);

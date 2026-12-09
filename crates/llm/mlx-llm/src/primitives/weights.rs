@@ -22,6 +22,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use core_llm::CancelFlag;
 use mlx_rs::Array;
 
 use crate::error::{Error, Result};
@@ -432,6 +433,14 @@ impl Weights {
     /// Only the *accessed* set is touched, for the same reason [`Weights::materialize_accessed`]
     /// restricts itself: evaluating the rest of a checkpoint would defeat bounded residency.
     pub fn verify_accessed_gpu_view(&self) -> Result<()> {
+        self.verify_accessed_gpu_view_with_cancel(None)
+    }
+
+    pub(crate) fn verify_accessed_gpu_view_with_cancel(
+        &self,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<()> {
+        check_cancel(cancel)?;
         let accessed = self.accessed.borrow();
         let mut keys: Vec<&str> = accessed.iter().map(String::as_str).collect();
         keys.sort_unstable();
@@ -444,32 +453,36 @@ impl Weights {
             bytes = bytes.saturating_add(array.nbytes());
             batch.push((key, array));
             if bytes >= Self::VERIFY_BATCH_BYTES {
-                Self::verify_batch(&batch)?;
+                Self::verify_batch(&batch, cancel)?;
                 batch.clear();
                 bytes = 0;
             }
         }
         if !batch.is_empty() {
-            Self::verify_batch(&batch)?;
+            Self::verify_batch(&batch, cancel)?;
         }
         for key in accessed.iter() {
+            check_cancel(cancel)?;
             if let Some(array) = self.tensors.get(key) {
                 self.source_reads.materialized(key, array)?;
             }
         }
-        Ok(())
+        check_cancel(cancel)
     }
 
     /// Upper bound on the bytes one [`Weights::verify_accessed_gpu_view`] batch evaluates at once.
     pub const VERIFY_BATCH_BYTES: usize = 512 * 1024 * 1024;
 
-    fn verify_batch(batch: &[(&str, &Array)]) -> Result<()> {
+    fn verify_batch(batch: &[(&str, &Array)], cancel: Option<&CancelFlag>) -> Result<()> {
+        check_cancel(cancel)?;
         {
             use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
             mlx_layers::exec_policy::MlxExecPolicy::new()
                 .materialize_all(batch.iter().map(|(_, a)| *a))?;
         }
-        crate::primitives::coherence::verify_gpu_view(batch.iter().copied())
+        check_cancel(cancel)?;
+        crate::primitives::coherence::verify_gpu_view(batch.iter().copied())?;
+        check_cancel(cancel)
     }
 
     /// Materialize a freshly built model **group by group**, releasing each group's consumed
@@ -597,13 +610,13 @@ impl Weights {
             bytes = bytes.saturating_add(array.nbytes());
             batch.push((key, array));
             if bytes >= Self::VERIFY_BATCH_BYTES {
-                Self::verify_batch(&batch)?;
+                Self::verify_batch(&batch, None)?;
                 batch.clear();
                 bytes = 0;
             }
         }
         if !batch.is_empty() {
-            Self::verify_batch(&batch)?;
+            Self::verify_batch(&batch, None)?;
         }
         for key in &pending {
             self.source_reads.materialized(key, &self.tensors[key])?;
@@ -682,11 +695,27 @@ pub(crate) fn is_available(a: &Array) -> bool {
 /// so a forward never builds one — and never reads a source — inside its command stream
 /// (sc-24446, sc-24245).
 pub(crate) fn eval_groups(groups: &[Vec<Array>]) -> Result<()> {
+    eval_groups_with_cancel(groups, None)
+}
+
+pub(crate) fn eval_groups_with_cancel(
+    groups: &[Vec<Array>],
+    cancel: Option<&CancelFlag>,
+) -> Result<()> {
     use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+    check_cancel(cancel)?;
     let policy = mlx_layers::exec_policy::MlxExecPolicy::new();
     for group in groups.iter().filter(|g| !g.is_empty()) {
         policy.materialize_all(group.iter())?;
         mlx_rs::memory::clear_cache();
+        check_cancel(cancel)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_cancel(cancel: Option<&CancelFlag>) -> Result<()> {
+    if let Some(cancel) = cancel {
+        cancel.check_or(|| Error::Canceled)?;
     }
     Ok(())
 }
@@ -720,6 +749,21 @@ impl mlx_layers::MlxWeightSource for Weights {
 mod tests {
     use super::*;
     use crate::test_fixture::{assert_fixture_is_self_removing, Fixture};
+
+    #[test]
+    fn caller_owned_load_checks_cancel_without_native_work() {
+        let cancel = CancelFlag::new();
+        cancel.cancel();
+        let weights = Weights::default();
+        assert!(matches!(
+            weights.verify_accessed_gpu_view_with_cancel(Some(&cancel)),
+            Err(Error::Canceled)
+        ));
+        assert!(matches!(
+            eval_groups_with_cancel(&[], Some(&cancel)),
+            Err(Error::Canceled)
+        ));
+    }
 
     #[test]
     fn require_and_get_on_in_memory_map() {

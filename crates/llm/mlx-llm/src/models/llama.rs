@@ -566,6 +566,20 @@ impl CausalLm {
         quant: Option<QuantSpec>,
         options: &EncoderLoadOptions,
     ) -> Result<Self> {
+        Self::from_weights_with_options_and_cancel(w, prefix, cfg, quant, options, None)
+    }
+
+    /// Construct and materialize the same caller-owned weight map with cooperative cancellation.
+    pub fn from_weights_with_options_and_cancel(
+        w: &Weights,
+        prefix: &str,
+        cfg: ModelConfig,
+        quant: Option<QuantSpec>,
+        options: &EncoderLoadOptions,
+        cancel: Option<&core_llm::CancelFlag>,
+    ) -> Result<Self> {
+        use crate::primitives::weights::{check_cancel, eval_groups_with_cancel};
+        check_cancel(cancel)?;
         let (weight_dtype, compute_dtype) = resolve_mlx_dtypes(options.compute_precision);
         let model = Self::build_with_options(
             w,
@@ -580,8 +594,8 @@ impl CausalLm {
         // The caller-owned-map load boundary: every source verified resident (sc-22414), then
         // every derived array evaluated (sc-24446), so no forward reads a weight or builds one
         // inside its command stream (sc-24245).
-        w.verify_accessed_gpu_view()?;
-        crate::primitives::weights::eval_groups(&model.param_groups())?;
+        w.verify_accessed_gpu_view_with_cancel(cancel)?;
+        eval_groups_with_cancel(&model.param_groups(), cancel)?;
         Ok(model)
     }
 

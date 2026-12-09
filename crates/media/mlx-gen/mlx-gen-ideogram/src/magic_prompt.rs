@@ -107,16 +107,26 @@ impl MagicPromptModel {
         let options = EncoderLoadOptions::full()
             .with_weight_prefix(LANGUAGE_PREFIX)
             .with_compute_precision(ComputePrecision::BF16);
-        let language =
-            CausalLm::from_weights_with_options(&weights, LANGUAGE_PREFIX, config, None, &options)
-                .map_err(mlx_llm_error)?;
+        let language = CausalLm::from_weights_with_options_and_cancel(
+            &weights,
+            LANGUAGE_PREFIX,
+            config,
+            None,
+            &options,
+            Some(cancel),
+        )
+        .map_err(mlx_llm_error)?;
         cancel.check_or(|| Error::Canceled)?;
         // The decoder retains its own handles. Drain its verified source rows so the
         // vision constructor verifies only the newly bound vision weights.
         weights.remove_accessed();
-        let vision =
-            Qwen35VisionModel::from_hf_bf16_weights(&weights, VISION_PREFIX, vision_config)
-                .map_err(mlx_llm_error)?;
+        let vision = Qwen35VisionModel::from_hf_bf16_weights(
+            &weights,
+            VISION_PREFIX,
+            vision_config,
+            Some(cancel),
+        )
+        .map_err(mlx_llm_error)?;
         weights.verify_peft_lora_bound().map_err(mlx_llm_error)?;
         cancel.check_or(|| Error::Canceled)?;
         let model = LlamaProvider::from_qwen3_vl_parts(
@@ -209,8 +219,11 @@ impl MagicPromptModel {
         }
     }
 
-    pub(crate) fn synchronize(&self) -> Result<()> {
-        self.model.synchronize_before_release().map_err(llm_error)
+    pub(crate) fn release(self) -> Result<()> {
+        let fence = self.model.synchronize_before_release().map_err(llm_error);
+        drop(self);
+        mlx_gen::residency::drain_allocator_cache();
+        fence
     }
 }
 
