@@ -1,4 +1,5 @@
-//! Original E4M3FN and NF4 codes remain resident. Decode bounded tiles for Candle's floating GEMM.
+//! Original E4M3FN and NF4 codes remain resident. Decode bounded tiles for floating GEMM,
+//! and match bitsandbytes' direct arithmetic for NF4 single-vector calls.
 use candle_core::{DType, Device, Result, Tensor};
 use gen_core::checkpoint_codec::{Nf4SourceDtype, WeightOnlyDialect};
 
@@ -95,10 +96,21 @@ impl WeightOnlyLinear {
             candle_core::bail!("invalid floating activation dtype");
         }
         let tokens = x.elem_count() / cols;
-        // F.linear applies bias to the accumulator. The bitsandbytes single-vector GEMV
-        // returns its activation-typed result before the dispatcher adds bias.
-        let bias_after_cast = self.source.is_some() && tokens == 1;
-        let accum_dtype = if bias.is_some() && !bias_after_cast {
+        let mut shape = x.dims().to_vec();
+        *shape.last_mut().expect("validated input rank") = rows;
+        if self.source.is_some() && tokens == 1 {
+            let product = self.nf4_gemv(&x.reshape(cols)?.contiguous()?)?;
+            // bitsandbytes returns the activation-typed GEMV before its dispatcher adds bias.
+            let result = if let Some(bias) = bias {
+                product.broadcast_add(&bias.to_dtype(x.dtype())?)?
+            } else {
+                product
+            };
+            return result.reshape(shape.as_slice());
+        }
+
+        // The batched F.linear applies bias to the accumulator.
+        let accum_dtype = if bias.is_some() {
             DType::F32
         } else {
             x.dtype()
@@ -115,9 +127,7 @@ impl WeightOnlyLinear {
         let mut output = Vec::with_capacity(rows.div_ceil(tile_rows));
         for first in (0..rows).step_by(tile_rows) {
             let length = tile_rows.min(rows - first);
-            let tile = self
-                .tile(first, length, x.dtype(), tokens == 1)?
-                .to_dtype(accum_dtype)?;
+            let tile = self.tile(first, length, x.dtype())?.to_dtype(accum_dtype)?;
             let product = input.matmul(&tile.t()?)?;
             let result = if let Some(bias) = &bias {
                 product.broadcast_add(&bias.narrow(0, first, length)?)?
@@ -126,18 +136,88 @@ impl WeightOnlyLinear {
             };
             output.push(result.to_dtype(x.dtype())?);
         }
-        let mut shape = x.dims().to_vec();
-        *shape.last_mut().expect("validated input rank") = rows;
         Tensor::cat(&output, 1)?.reshape(shape.as_slice())
     }
 
     #[cfg(not(feature = "cuda"))]
-    fn tile(&self, _: usize, _: usize, _: DType, _: bool) -> Result<Tensor> {
+    fn nf4_gemv(&self, _: &Tensor) -> Result<Tensor> {
+        candle_core::bail!("packed weight-only execution requires CUDA")
+    }
+
+    #[cfg(feature = "cuda")]
+    fn nf4_gemv(&self, input: &Tensor) -> Result<Tensor> {
+        use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle_core::{op::BackpropOp, CudaStorage, Storage};
+
+        let Device::Cuda(dev) = self.device() else {
+            candle_core::bail!("expected CUDA weights");
+        };
+        let codebook = self.codebook.as_ref().expect("validated NF4 codebook");
+        let (xg, xl) = input.storage_and_layout();
+        let (cg, cl) = self.codes.storage_and_layout();
+        let (sg, sl) = self.scales.storage_and_layout();
+        let (tg, tl) = codebook.storage_and_layout();
+        let (Storage::Cuda(x), Storage::Cuda(c), Storage::Cuda(s), Storage::Cuda(t)) =
+            (&*xg, &*cg, &*sg, &*tg)
+        else {
+            candle_core::bail!("expected CUDA NF4 operands");
+        };
+        let codes = c.as_cuda_slice::<u8>()?.slice(cl.start_offset()..);
+        let scales = s.as_cuda_slice::<f32>()?.slice(sl.start_offset()..);
+        let table = t.as_cuda_slice::<f32>()?.slice(tl.start_offset()..);
+        let rows = u32::try_from(self.dims.0).map_err(candle_core::Error::wrap)?;
+        let cols = u32::try_from(self.dims.1).map_err(candle_core::Error::wrap)?;
+        let kernel = NF4_SOURCE
+            .compiled(dev)
+            .and_then(|module| module.function("publisher_nf4_gemv"))
+            .map_err(candle_core::Error::wrap)?;
+        let stream = dev.cuda_stream();
+        const THREADS: u32 = 128;
+        let config = LaunchConfig {
+            grid_dim: (rows.div_ceil(THREADS / 32), 1, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        macro_rules! run {
+            ($ty:ty, $dtype:expr) => {{
+                let dtype: u32 = $dtype;
+                let x = x.as_cuda_slice::<$ty>()?.slice(xl.start_offset()..);
+                let mut out = unsafe { dev.alloc::<$ty>(rows as usize) }?;
+                let mut launch = stream.launch_builder(&kernel);
+                launch
+                    .arg(&x)
+                    .arg(&codes)
+                    .arg(&scales)
+                    .arg(&table)
+                    .arg(&mut out)
+                    .arg(&rows)
+                    .arg(&cols)
+                    .arg(&dtype);
+                unsafe { launch.launch(config) }.map_err(candle_core::Error::wrap)?;
+                CudaStorage::wrap_cuda_slice(out, dev.clone())
+            }};
+        }
+        let out = match input.dtype() {
+            DType::F32 => run!(f32, 0),
+            DType::BF16 => run!(half::bf16, 1),
+            DType::F16 => run!(half::f16, 2),
+            _ => candle_core::bail!("unsupported NF4 GEMV dtype"),
+        };
+        Ok(Tensor::from_storage(
+            Storage::Cuda(out),
+            self.dims.0,
+            BackpropOp::none(),
+            false,
+        ))
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    fn tile(&self, _: usize, _: usize, _: DType) -> Result<Tensor> {
         let _ = self.source;
         candle_core::bail!("packed weight-only execution requires CUDA")
     }
     #[cfg(feature = "cuda")]
-    fn tile(&self, first: usize, len: usize, dtype: DType, single: bool) -> Result<Tensor> {
+    fn tile(&self, first: usize, len: usize, dtype: DType) -> Result<Tensor> {
         use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
         use candle_core::{op::BackpropOp, CudaStorage, Storage};
         let Device::Cuda(dev) = self.device() else {
@@ -154,13 +234,7 @@ impl WeightOnlyLinear {
             Some(Nf4SourceDtype::F16) => 2,
             _ => 0,
         };
-        let mode = if self.source.is_none() {
-            0u32
-        } else if single {
-            2
-        } else {
-            1
-        };
+        let mode = u32::from(self.source.is_some());
         let (cg, cl) = self.codes.storage_and_layout();
         let (sg, sl) = self.scales.storage_and_layout();
         let (Storage::Cuda(c), Storage::Cuda(s)) = (&*cg, &*sg) else {

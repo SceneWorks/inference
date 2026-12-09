@@ -235,12 +235,24 @@ extern "C" __global__ void mxfp8_activation(const float* x, unsigned char* codes
 #endif
 
 // Complete rows from a packed matrix feed the ordinary floating GEMM.
-// mode: 0 E4M3FN W8A16, 1 NF4 batched, 2 NF4 GEMV coefficient rounding.
+// mode: 0 E4M3FN W8A16, 1 NF4 batched.
 __device__ __forceinline__ float publisher_round(float value, unsigned dtype) {
     if (dtype == 0) return value;
     if (dtype == 1) return __uint_as_float((unsigned)round_to_16<true>(value) << 16);
     return f16_bits_to_f32(round_to_16<false>(value));
 }
+
+__device__ __forceinline__ unsigned publisher_nf4_code(const unsigned char* codes, unsigned long long pos) {
+    const unsigned byte = codes[pos / 2];
+    return (pos & 1) ? (byte & 15) : (byte >> 4);
+}
+
+__device__ __forceinline__ void publisher_store(void* output, unsigned index, float value, unsigned dtype) {
+    if (dtype == 0) static_cast<float*>(output)[index] = value;
+    else static_cast<unsigned short*>(output)[index] = dtype == 1
+        ? round_to_16<true>(value) : round_to_16<false>(value);
+}
+
 extern "C" __global__ void publisher_weight_tile(const unsigned char* codes, const float* scales,
     const float* codebook, void* output, unsigned long long start, unsigned count, unsigned cols,
     unsigned mode, unsigned source_dtype, unsigned output_dtype) {
@@ -258,13 +270,58 @@ extern "C" __global__ void publisher_weight_tile(const unsigned char* codes, con
         return;
 #endif
     } else {
-        const unsigned byte = codes[pos / 2];
-        const float c = codebook[(pos & 1) ? (byte & 15) : (byte >> 4)];
-        const float scale = scales[pos / 64];
-        value = mode == 2 ? publisher_round(c, output_dtype) * publisher_round(scale, output_dtype)
-                          : publisher_round(c * scale, source_dtype);
+        const float c = codebook[publisher_nf4_code(codes, pos)];
+        value = publisher_round(c * scales[pos / 64], source_dtype);
     }
-    if (output_dtype == 0) static_cast<float*>(output)[i] = value;
-    else static_cast<unsigned short*>(output)[i] = output_dtype == 1
-        ? round_to_16<true>(value) : round_to_16<false>(value);
+    publisher_store(output, i, value, output_dtype);
 }
+
+#if defined(SCENEWORKS_NF4_ONLY)
+
+__device__ __forceinline__ float publisher_activation(const void* input, unsigned col, unsigned dtype) {
+    if (dtype == 0) return static_cast<const float*>(input)[col];
+    const unsigned short bits = static_cast<const unsigned short*>(input)[col];
+    if (dtype == 1) return __uint_as_float((unsigned)bits << 16);
+    return f16_bits_to_f32(bits);
+}
+
+// bitsandbytes 0.49.2 (f0e6ca31), kgemm_4bit_inference_naive:
+// one warp per output, 32 consecutive coefficients per lane per iteration.
+// For the low-precision types, both multiplications round to the activation
+// dtype before the CUB-style F32 reduction. K is a multiple of the NF4 block
+// width (64), so each lane's chunk uses one scale and has no partial tail.
+__device__ __forceinline__ float publisher_nf4_lane_sum(const void* input, const unsigned char* codes,
+    const float* scales, const float* codebook, unsigned long long row_start,
+    unsigned cols, unsigned lane, unsigned dtype) {
+    float sum = 0.0f;
+    for (unsigned long long first = lane * 32; first < cols; first += 32 * 32) {
+        const float scale = publisher_round(scales[(row_start + first) / 64], dtype);
+        for (unsigned j = 0; j < 32; ++j) {
+            const unsigned col = (unsigned)first + j;
+            const float code = publisher_round(codebook[publisher_nf4_code(codes, row_start + col)], dtype);
+            const float weight = publisher_round(code * scale, dtype);
+            const float activation = publisher_activation(input, col, dtype);
+            sum = dtype == 0 ? fmaf(activation, weight, sum)
+                             : sum + publisher_round(activation * weight, dtype);
+        }
+    }
+    return sum;
+}
+
+extern "C" __global__ void publisher_nf4_gemv(const void* input, const unsigned char* codes,
+    const float* scales, const float* codebook, void* output, unsigned rows, unsigned cols,
+    unsigned dtype) {
+    const unsigned row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (row >= rows) return;
+    const unsigned lane = threadIdx.x % 32;
+    float sum = publisher_nf4_lane_sum(input, codes, scales, codebook,
+        (unsigned long long)row * cols, cols, lane, dtype);
+    // CUB WarpReduce<float> combines lane pairs in ascending shuffle distance.
+    for (unsigned offset = 1; offset < 32; offset *= 2) {
+        const float right = __shfl_down_sync(0xffffffff, sum, offset);
+        if (lane + offset < 32) sum += right;
+    }
+    if (lane == 0) publisher_store(output, row, sum, dtype);
+}
+
+#endif
