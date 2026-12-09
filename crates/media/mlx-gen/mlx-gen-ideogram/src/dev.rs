@@ -19,7 +19,7 @@ use mlx_gen::gen_core::{self, BoundaryState, FamilyDriverSpec, ModelBinding, Pre
 use mlx_gen::tokenizer::TextTokenizer;
 use mlx_gen::{
     default_seed, CancelFlag, Error, GenerationOutput, GenerationRequest, Generator, Image,
-    LoadSpec, ModelDescriptor, Precision, Progress, Residency, Result, TilingConfig,
+    LoadSpec, ModelDescriptor, Progress, Residency, Result, TilingConfig,
 };
 use mlx_rs::ops::{add, concatenate_axis, divide, multiply, subtract};
 use mlx_rs::{random, Array};
