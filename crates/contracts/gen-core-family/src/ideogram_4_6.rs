@@ -200,13 +200,7 @@ pub fn plan_request(req: &GenerationRequest) -> Result<Plan<'_>> {
             )));
         }
         size => {
-            if !size.0.is_multiple_of(OUTPUT_GRID) || !size.1.is_multiple_of(OUTPUT_GRID) {
-                return Err(Error::Msg(format!(
-                    "{MODEL_ID}: output width and height must be multiples of {OUTPUT_GRID}, got {}×{}",
-                    size.0, size.1
-                )));
-            }
-            check_image_size(size, "output image")?;
+            validate_output_size(size.0, size.1)?;
             (size, size)
         }
     };
@@ -246,6 +240,16 @@ fn validate_rgb(image: &Image, label: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Validate an explicit generation canvas without needing a prompt or decoding a reference.
+pub fn validate_output_size(width: u32, height: u32) -> Result<()> {
+    if !width.is_multiple_of(OUTPUT_GRID) || !height.is_multiple_of(OUTPUT_GRID) {
+        return Err(Error::Msg(format!(
+            "{MODEL_ID}: output width and height must be multiples of {OUTPUT_GRID}, got {width}×{height}"
+        )));
+    }
+    check_image_size((width, height), "output image")
 }
 
 fn check_image_size((width, height): Size, label: &str) -> Result<()> {
