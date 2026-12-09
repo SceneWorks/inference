@@ -458,7 +458,7 @@ impl Ideogram4Transformer {
                         0,
                         &self.layers,
                         &BlockStackConfig::resident_default(),
-                        &default_cancel,
+                        attention_plan.cancel.unwrap_or(&default_cancel),
                         h,
                         &mut hooks,
                         |layer, hidden, _kv, _ctx| {

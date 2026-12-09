@@ -528,9 +528,16 @@ pub fn load_text_encoder(root: &Path) -> Result<Ideogram4TextEncoder> {
 pub(crate) fn load_text_encoder_component(
     source: &ComponentSource,
 ) -> Result<Ideogram4TextEncoder> {
+    load_text_encoder_cancelable(source, &mlx_gen::CancelFlag::new())
+}
+
+pub(crate) fn load_text_encoder_cancelable(
+    source: &ComponentSource,
+    cancel: &mlx_gen::CancelFlag,
+) -> Result<Ideogram4TextEncoder> {
     let ideogram_46 = source.is_dev();
     let plan = crate::weight_plan::ideogram_text_encoder_plan_for(ideogram_46);
-    load_component(source, &plan, "text_encoder", |w| {
+    load_component(source, &plan, "text_encoder", cancel, |w| {
         let precision = if ideogram_46 {
             mlx_llm::core_llm::ComputePrecision::BF16
         } else {
@@ -548,7 +555,7 @@ pub(crate) fn load_text_encoder_component(
             precision,
         )?;
         // Materialize the tape before the first Metal forward; cold reads can hit its watchdog.
-        w.materialize_accessed()?;
+        w.materialize_accessed_cancelable(cancel)?;
         Ok(encoder)
     })
 }
@@ -562,7 +569,12 @@ pub fn load_transformer(root: &Path) -> Result<Ideogram4Transformer> {
 /// window-by-window block streaming through [`mlx_gen::block_stack::MlxBlockStack`] (OPT-10).
 pub(crate) fn load_transformer_with(root: &Path, streamed: bool) -> Result<Ideogram4Transformer> {
     let source = ComponentSource::Legacy(WeightsSource::Dir(root.join("transformer")));
-    load_dit_component(&source, "transformer", streamed)
+    load_dit_component(
+        &source,
+        "transformer",
+        streamed,
+        &mlx_gen::CancelFlag::new(),
+    )
 }
 
 /// Load the unconditional DiT (`unconditional_transformer` component) — the asymmetric-CFG
@@ -579,24 +591,38 @@ pub(crate) fn load_unconditional_transformer_with(
 ) -> Result<Ideogram4Transformer> {
     let source =
         ComponentSource::Legacy(WeightsSource::Dir(root.join("unconditional_transformer")));
-    load_dit_component(&source, "unconditional_transformer", streamed)
+    load_dit_component(
+        &source,
+        "unconditional_transformer",
+        streamed,
+        &mlx_gen::CancelFlag::new(),
+    )
 }
 
 pub(crate) fn load_46_transformer(
     source: &ComponentSource,
     streamed: bool,
 ) -> Result<Ideogram4Transformer> {
-    load_dit_component(source, "transformer", streamed)
+    load_46_transformer_cancelable(source, streamed, &mlx_gen::CancelFlag::new())
+}
+
+pub(crate) fn load_46_transformer_cancelable(
+    source: &ComponentSource,
+    streamed: bool,
+    cancel: &mlx_gen::CancelFlag,
+) -> Result<Ideogram4Transformer> {
+    load_dit_component(source, "transformer", streamed, cancel)
 }
 
 fn load_dit_component(
     source: &ComponentSource,
     component_id: &str,
     streamed: bool,
+    cancel: &mlx_gen::CancelFlag,
 ) -> Result<Ideogram4Transformer> {
     let ideogram_46 = source.is_dev();
     let plan = crate::weight_plan::ideogram_transformer_plan_for(component_id, ideogram_46);
-    load_component(source, &plan, component_id, |w| {
+    load_component(source, &plan, component_id, cancel, |w| {
         let dit = Ideogram4Transformer::from_layout(
             &w,
             streamed.then(|| source.clone()),
@@ -605,7 +631,7 @@ fn load_dit_component(
             ideogram_46,
         )?;
         // Deferred mode accesses only the small trunk; its DiT layer windows stay lazy.
-        w.materialize_accessed()?;
+        w.materialize_accessed_cancelable(cancel)?;
         Ok(dit)
     })
 }
@@ -615,11 +641,18 @@ fn load_dit_component(
 /// conv weights transposed `[O,I,H,W]→[O,H,W,I]` at construction).
 pub fn load_vae(root: &Path) -> Result<Flux2Vae> {
     let source = ComponentSource::Legacy(WeightsSource::Dir(root.join("vae")));
-    load_vae_with(&source, Flux2Vae::from_weights)
+    load_vae_with(&source, &mlx_gen::CancelFlag::new(), Flux2Vae::from_weights)
 }
 
 pub(crate) fn load_46_vae(source: &ComponentSource) -> Result<AutoencoderKl2d> {
-    load_vae_with(source, |weights| {
+    load_46_vae_cancelable(source, &mlx_gen::CancelFlag::new())
+}
+
+pub(crate) fn load_46_vae_cancelable(
+    source: &ComponentSource,
+    cancel: &mlx_gen::CancelFlag,
+) -> Result<AutoencoderKl2d> {
+    load_vae_with(source, cancel, |weights| {
         // Official Dev checkpoints store Flux2's BatchNorm buffers, while the reference
         // release uses explicit patch-major shift/scale constants outside the VAE.
         let mut config = Kl2dConfig::flux2(true, [128, 256, 512, 512]);
@@ -633,12 +666,13 @@ pub(crate) fn load_46_vae(source: &ComponentSource) -> Result<AutoencoderKl2d> {
 
 fn load_vae_with<V>(
     source: &ComponentSource,
+    cancel: &mlx_gen::CancelFlag,
     build: impl FnOnce(&Weights) -> Result<V>,
 ) -> Result<V> {
     let plan = crate::weight_plan::ideogram_vae_plan();
-    load_component(source, &plan, "vae", |w| {
+    load_component(source, &plan, "vae", cancel, |w| {
         let vae = build(&w)?;
-        w.materialize_accessed()?;
+        w.materialize_accessed_cancelable(cancel)?;
         Ok(vae)
     })
 }
@@ -648,9 +682,10 @@ fn load_component<T>(
     component: &ComponentSource,
     plan: &WeightPlan,
     component_id: &str,
+    cancel: &mlx_gen::CancelFlag,
     bind: impl FnOnce(Weights) -> Result<T>,
 ) -> Result<T> {
-    let cancel = mlx_gen::CancelFlag::new();
+    cancel.check_or(|| Error::Canceled)?;
     let mut hooks = NoopLifecycleHooks;
     let bind = |_: &CompiledWeightPlan, weights| bind(weights);
     match component {
@@ -671,9 +706,9 @@ fn load_component<T>(
                 component.config(),
                 affine.as_ref().map(|source| source.tier),
                 None,
-                &cancel,
+                cancel,
                 &mut hooks,
-                |_| component.open(),
+                |_| component.open_cancelable(cancel),
                 |_, weights| Ok(weights),
                 |_, weights| Ok(weights),
                 |_, weights| Ok(weights),
@@ -688,9 +723,9 @@ fn load_component<T>(
             source,
             None,
             None,
-            &cancel,
+            cancel,
             &mut hooks,
-            |_| component.open(),
+            |_| component.open_cancelable(cancel),
             |_, weights| Ok(weights),
             |_, weights| Ok(weights),
             |_, weights| Ok(weights),

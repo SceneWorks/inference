@@ -324,12 +324,7 @@ pub fn device_budget() -> MemoryBudget {
 
 /// A budget of `total_bytes` with the engine's headroom reserved.
 pub fn budget_of(total_bytes: u64) -> MemoryBudget {
-    MemoryBudget {
-        total_bytes,
-        committed_bytes: 0,
-        reclaimable_bytes: 0,
-        reserved_headroom_bytes: (total_bytes as f64 * (1.0 - mlx_gen::memory::SAFE_FRAC)) as u64,
-    }
+    mlx_gen::memory::training_budget(total_bytes)
 }
 
 fn gib(bytes: u64) -> f64 {

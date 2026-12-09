@@ -140,7 +140,7 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
         )));
     }
     let snapshot = Arc::new(DevSnapshot::from_spec(spec)?);
-    let adapters = crate::adapters::dev_adapters(&spec.adapters)?;
+    let adapters = crate::adapters::dev_adapters(spec)?;
     let tokenizer = snapshot.load_tokenizer()?;
     let route = route();
     let mode = gen_core::RouteMemoryDerivationMode::Production;
@@ -150,6 +150,11 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
         mode,
         memory_strategy::dev_runtime_facts(spec, &snapshot)?,
     )?;
+    if memory.asset_facts.overlay_bytes < adapters.resident_bytes() {
+        return Err(Error::Unsupported(
+            "Dev adapter file changed between validation and memory admission".into(),
+        ));
+    }
     let text = Arc::clone(&snapshot);
     let render = Arc::clone(&snapshot);
     let residency = Residency::request_scoped_from_policy(

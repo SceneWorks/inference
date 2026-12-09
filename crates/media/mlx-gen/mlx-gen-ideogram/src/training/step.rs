@@ -18,6 +18,11 @@ pub(super) struct Slots {
     layers: Vec<Vec<Slot>>,
 }
 
+pub(super) fn block_leaf(target: &contract::Target) -> Option<(usize, &str)> {
+    let (index, leaf) = target.path.strip_prefix("layers.")?.split_once('.')?;
+    Some((index.parse().ok()?, leaf))
+}
+
 impl Slots {
     pub(super) fn install_all(
         &self,
@@ -48,10 +53,9 @@ impl Slots {
         };
         for target in targets {
             let mut path = target.path.as_str();
-            let group = if let Some(rest) = path.strip_prefix("layers.") {
-                let (i, leaf) = rest.split_once('.').expect("validated Dev block");
+            let group = if let Some((i, leaf)) = block_leaf(target) {
                 path = leaf;
-                &mut slots.layers[i.parse::<usize>().expect("validated Dev block index")]
+                &mut slots.layers[i]
             } else {
                 &mut slots.global
             };
@@ -115,6 +119,7 @@ impl Checkpoint<'_> {
             let (cos, sin, scale, cancel) =
                 (cos.clone(), sin.clone(), self.scale, self.cancel.clone());
             let mut segment = checkpoint(move |inputs: &[Array]| -> MlxResult<Vec<Array>> {
+                cancel.check_or(|| Exception::custom(Error::Canceled.to_string()))?;
                 let _composable = mlx_gen::OpModeGuard::enter(mlx_gen::OpMode::Composable);
                 for (slot, pair) in slots.iter().zip(inputs[2..].chunks_exact(2)) {
                     install(&mut layer, &slot.path, &pair[0], &pair[1], scale)?;
@@ -192,7 +197,8 @@ pub(super) fn loss_and_grads(
         .subtract(&sigma)?;
     let noisy = draw.clean.multiply(&time)?.add(noise.multiply(&sigma)?)?;
     let target = draw.clean.subtract(&noise)?.as_dtype(Dtype::Float32)?;
-    let plan = crate::dev::dit_attention_plan(AttentionPlan::UNBOUNDED, ids.len(), cancel);
+    let plan = crate::dev::dit_attention_plan(AttentionPlan::UNBOUNDED, ids.len(), cancel)
+        .with_cancel(cancel);
     let scale = cfg.alpha / cfg.rank as f32;
     let loss_fn = |p: LoraParams, _: i32| -> MlxResult<Vec<Array>> {
         for slot in &slots.global {
@@ -239,7 +245,9 @@ pub(super) fn loss_and_grads(
             .mean(None)?])
     };
     let mut vg = keyed_value_and_grad(loss_fn);
-    let (loss, grads) = vg(params.clone(), 0)?;
+    let result = vg(params.clone(), 0);
+    cancel.check_or(|| Error::Canceled)?;
+    let (loss, grads) = result?;
     // Materialize this item before a second microbatch can retain another forward/backward graph.
     mlx_rs::transforms::eval(loss.iter().chain(grads.values()))?;
     Ok((loss[0].item::<f32>(), grads))

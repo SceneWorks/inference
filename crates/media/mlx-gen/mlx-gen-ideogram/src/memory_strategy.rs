@@ -593,10 +593,40 @@ pub(crate) fn dev_runtime_facts(
     } else {
         None
     };
-    Ok(runtime_facts_for_components(
-        snapshot.footprint()?,
-        calibration,
-    ))
+    dev_overlay_facts(
+        spec,
+        runtime_facts_for_components(snapshot.footprint()?, calibration),
+    )
+}
+
+fn dev_overlay_facts(
+    spec: &LoadSpec,
+    mut facts: RouteMemoryRuntimeFacts,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    use mlx_gen::gen_core::{
+        adapter_stack_upcast_resident_bytes, AdapterResidencyMode, MemoryComponentKind,
+        MemoryComponentResidency, MemoryResidentComponent, UpcastLoraCopy,
+    };
+    // Block streaming stages the base weights, while every installed FP32 factor stays resident.
+    let bytes = adapter_stack_upcast_resident_bytes(
+        &spec.adapters,
+        AdapterResidencyMode::Additive,
+        4,
+        UpcastLoraCopy::PerForward,
+    )
+    .ok_or_else(|| CoreError::Unsupported("cannot size the requested Dev LoRA stack".into()))?;
+    if bytes > 0 {
+        facts.asset_facts.overlay_bytes = bytes;
+        facts.include_overlay_variable = Some(true);
+        facts.resident_components.push(MemoryResidentComponent {
+            id: "ideogram_4_6_dev_lora".into(),
+            kind: MemoryComponentKind::AdapterStack,
+            resident_bytes: bytes,
+            bounded_by: None,
+            residency: MemoryComponentResidency::WholeRender,
+        });
+    }
+    Ok(facts)
 }
 
 fn runtime_facts_for_components(
@@ -914,6 +944,58 @@ mod tests {
         std::fs::create_dir_all(root.join("tokenizer")).unwrap();
         std::fs::write(root.join("tokenizer/tokenizer.json"), b"{}").unwrap();
         (temp, root)
+    }
+
+    #[test]
+    fn dev_overlay_prices_the_installed_fp32_factors_even_when_streaming_the_base() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let adapter = root.join("adapter.safetensors");
+        write_safetensors(
+            &adapter,
+            &[
+                (
+                    "transformer.final_layer.linear.lora_A.weight",
+                    "BF16",
+                    &[4, 4608],
+                ),
+                (
+                    "transformer.final_layer.linear.lora_B.weight",
+                    "BF16",
+                    &[128, 4],
+                ),
+            ],
+        );
+        let spec = spec_for(root, None).with_adapters(vec![AdapterSpec::new(
+            adapter,
+            1.0,
+            AdapterKind::Lora,
+        )]);
+        for load in [
+            spec.clone(),
+            spec.with_offload_policy(OffloadPolicy::Sequential)
+                .with_load_shape(LoadShape::DeferredMaterialization),
+        ] {
+            let facts = dev_overlay_facts(
+                &load,
+                runtime_facts_for_components(Default::default(), None),
+            )
+            .unwrap();
+            let contract = crate::dev::route()
+                .derive_memory_contract_with_overrides(
+                    &load,
+                    RouteMemoryDerivationMode::Production,
+                    facts,
+                )
+                .unwrap();
+            let bytes = (4608 + 128) * 4 * 4;
+            assert_eq!(contract.asset_facts.overlay_bytes, bytes);
+            assert!(contract.formula.uses(MemoryFormulaVariable::OverlayBytes));
+            assert!(contract
+                .resident_components()
+                .iter()
+                .any(|c| c.resident_bytes == bytes && c.bounded_by.is_none()));
+        }
     }
 
     fn spec_for(root: &std::path::Path, quant: Option<Quant>) -> LoadSpec {

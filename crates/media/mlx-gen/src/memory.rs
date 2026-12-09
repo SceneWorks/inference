@@ -21,6 +21,17 @@ const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 /// processes / MLX backpressure). Matches the seedvr2 `SAFE_FRAC` / wan `× 0.85` convention.
 pub const SAFE_FRAC: f64 = 0.85;
 
+/// An aggregate training working-set budget. A Metal per-buffer limit bounds a single tensor,
+/// while all simultaneously live weights, gradients and activations count toward this budget.
+pub fn training_budget(total_bytes: u64) -> gen_core::MemoryBudget {
+    gen_core::MemoryBudget {
+        total_bytes,
+        reserved_headroom_bytes: (total_bytes as f64 * (1.0 - SAFE_FRAC)) as u64,
+        committed_bytes: 0,
+        reclaimable_bytes: 0,
+    }
+}
+
 /// Fallback budget (≈ a small Apple-Silicon tier) when the MLX limit is unset/unknown — conservative
 /// so the sizer tiles more rather than risking an OOM on an unknown machine.
 const UNKNOWN_BUDGET_GIB: f64 = 8.0;

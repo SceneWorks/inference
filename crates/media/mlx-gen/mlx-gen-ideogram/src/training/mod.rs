@@ -1,9 +1,13 @@
 //! Native Ideogram 4.6 Dev DreamBooth LoRA, for captioned images and instruction/reference pairs.
+mod admission;
 pub(crate) mod step;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    loader::{load_46_transformer, load_46_vae, load_text_encoder_component, DevSnapshot},
+    loader::{
+        load_46_transformer_cancelable, load_46_vae_cancelable, load_text_encoder_cancelable,
+        DevSnapshot,
+    },
     pipeline::encode_prompt,
     Ideogram4Transformer,
 };
@@ -44,11 +48,6 @@ pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
         ));
     }
     let snapshot = DevSnapshot::from_spec(spec)?;
-    if !snapshot.is_dense_bf16() {
-        return Err(Error::Unsupported(
-            "Dev LoRA training requires the BF16 transformer and text encoder".into(),
-        ));
-    }
     Ok(Box::new(DevTrainer {
         snapshot,
         desc: descriptor(),
@@ -79,7 +78,14 @@ impl Trainer for DevTrainer {
         req: &TrainingRequest,
         on: &mut dyn FnMut(TrainingProgress),
     ) -> gen_core::Result<TrainingReport> {
-        Ok(self.run(req, on)?)
+        self.run(req, on).map_err(|error| {
+            // MLX transforms carry only Exception, including the backward recompute callback.
+            if req.cancel.is_cancelled() {
+                gen_core::Error::Canceled
+            } else {
+                error.into()
+            }
+        })
     }
 }
 
@@ -126,24 +132,20 @@ impl DevTrainer {
         std::fs::create_dir_all(&req.output_dir)?;
         let stem = mlx_gen::train::output_stem(&req.file_name)?;
         let is_edit = plan.mode == adapters::TrainingMode::Edit;
-        on(TrainingProgress::LoadingModel);
         let tokenizer = self.snapshot.load_tokenizer()?;
-        let tower = load_text_encoder_component(&self.snapshot.text)?;
-        let encode = |prompt: &str, edit: bool| -> Result<Array> {
+        let tokenize = |prompt: &str, edit: bool| -> Result<Vec<i32>> {
             check()?;
             let ids = tokenizer.encode_ids(&format_prompt(prompt, edit), false)?;
             plan.recipe.conditioning_padding(ids.len(), 0)?;
-            let embedded = encode_prompt(&tower, &ids)?;
-            embedded.eval()?;
-            Ok(embedded)
+            Ok(ids)
         };
-        let empty = encode("", false)?;
-        let texts = req
+        let empty_ids = tokenize("", false)?;
+        let text_ids = req
             .items
             .iter()
-            .map(|item| encode(&item.caption, is_edit))
+            .map(|item| tokenize(&item.caption, is_edit))
             .collect::<Result<Vec<_>>>()?;
-        let previews = cfg
+        let preview_ids = cfg
             .sample_prompts
             .iter()
             .take(if cfg.sample_every > 0 {
@@ -151,11 +153,36 @@ impl DevTrainer {
             } else {
                 0
             })
-            .map(|prompt| Ok((prompt.clone(), encode(prompt, is_edit)?)))
+            .map(|prompt| Ok((prompt.clone(), tokenize(prompt, is_edit)?)))
+            .collect::<Result<Vec<_>>>()?;
+        admission::check(
+            &self.snapshot,
+            req,
+            &plan,
+            &text_ids,
+            &preview_ids,
+            empty_ids.len(),
+        )?;
+        on(TrainingProgress::LoadingModel);
+        let tower = load_text_encoder_cancelable(&self.snapshot.text, &req.cancel)?;
+        let encode = |ids: &[i32]| -> Result<Array> {
+            check()?;
+            let embedded = encode_prompt(&tower, ids)?;
+            embedded.eval()?;
+            Ok(embedded)
+        };
+        let empty = encode(&empty_ids)?;
+        let texts = text_ids
+            .iter()
+            .map(|ids| encode(ids))
+            .collect::<Result<Vec<_>>>()?;
+        let previews = preview_ids
+            .into_iter()
+            .map(|(prompt, ids)| Ok((prompt, encode(&ids)?)))
             .collect::<Result<Vec<_>>>()?;
         drop(tower);
         check()?;
-        let vae = load_46_vae(&self.snapshot.vae)?;
+        let vae = load_46_vae_cancelable(&self.snapshot.vae, &req.cancel)?;
         let mut samples = Vec::with_capacity(req.items.len());
         for (i, (text, item)) in texts.into_iter().zip(&req.items).enumerate() {
             check()?;
@@ -192,7 +219,8 @@ impl DevTrainer {
         }
         let uncached_vae = (!cfg.cache_latents).then_some(vae);
         check()?;
-        let mut dit = load_46_transformer(&self.snapshot.transformer, false)?;
+        let mut dit =
+            load_46_transformer_cancelable(&self.snapshot.transformer, false, &req.cancel)?;
         let target_paths: Vec<_> = plan.targets.iter().map(|t| t.path.clone()).collect();
         let (.., params) = build_lora_targets_with_std(
             &mut dit,
@@ -505,7 +533,7 @@ impl TrainLoopFamily for Runner<'_> {
         let vae = match &self.uncached_vae {
             Some(vae) => vae,
             None => {
-                loaded = load_46_vae(&self.snapshot.vae)?;
+                loaded = load_46_vae_cancelable(&self.snapshot.vae, &self.req.cancel)?;
                 &loaded
             }
         };
@@ -546,7 +574,7 @@ impl TrainLoopFamily for Runner<'_> {
                     &self.dit,
                     vae,
                     &req,
-                    plan,
+                    &plan,
                     (
                         text,
                         (cfg.sample_guidance_scale > 1.).then_some(&self.empty),
