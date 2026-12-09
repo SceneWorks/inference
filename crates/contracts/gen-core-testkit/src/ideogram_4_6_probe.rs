@@ -14,6 +14,7 @@ const CAPTION: &str = r##"{
     "style_description": {
         "aesthetics": "minimal and warm",
         "lighting": "soft daylight",
+        "photo": "eye-level perspective, shallow depth of field",
         "medium": "photograph",
         "color_palette": ["#96372A", "#BC923F", "#F3ECDC"]
     },
