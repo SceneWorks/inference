@@ -1,0 +1,422 @@
+{
+  "source_commit": "8d4685de27e2ba222dee8c757842c923f4cbb67d",
+  "cases": [
+    {
+      "name": "text-pass-through",
+      "op": "authored",
+      "inputs": [
+        "  An owl with café lettering.\n"
+      ],
+      "diagnostic": null
+    },
+    {
+      "name": "fenced-authored-not-unwrapped",
+      "op": "authored",
+      "inputs": [
+        " ```json\n{}\n```  "
+      ],
+      "diagnostic": null
+    },
+    {
+      "name": "array-not-treated-as-authored-json",
+      "op": "authored",
+      "inputs": [
+        " [\"bold letters\"]"
+      ],
+      "diagnostic": null
+    },
+    {
+      "name": "quoted-string-not-treated-as-authored-json",
+      "op": "authored",
+      "inputs": [
+        "\"{traces}\""
+      ],
+      "diagnostic": null
+    },
+    {
+      "name": "brace-embedded-in-text",
+      "op": "authored",
+      "inputs": [
+        "Draw {brushwork}"
+      ],
+      "diagnostic": null
+    },
+    {
+      "name": "smallest-authored-t2i",
+      "op": "authored",
+      "inputs": [
+        " \t{\"compositional_deconstruction\":{\"background\":\"A café\",\"elements\":[]}}"
+      ],
+      "diagnostic": null
+    },
+    {
+      "name": "authored-edit",
+      "op": "authored",
+      "inputs": [
+        "{\"instruction_caption\":{\"high_level_instruction\":\"Keep image 2’s style while changing image 1.\",\"content_change_instructions\":[{\"type\":\"object_add\",\"desc\":\"A red café sign.\"}],\"content_that_stay_the_same\":[],\"style_change_instructions\":[],\"style_that_stay_the_same\":[{\"type\":\"style_reference\",\"desc\":\"Keep image 2’s style.\"}]}}"
+      ],
+      "diagnostic": null
+    },
+    {
+      "name": "authored-edit-target-canvas-is-unknown",
+      "op": "authored",
+      "inputs": [
+        "{\"target_canvas\":{\"aspect_ratio\":\"2:3\"},\"instruction_caption\":{\"high_level_instruction\":\"Keep image 2’s style while changing image 1.\",\"content_change_instructions\":[{\"type\":\"object_add\",\"desc\":\"A red café sign.\"}],\"content_that_stay_the_same\":[],\"style_change_instructions\":[],\"style_that_stay_the_same\":[{\"type\":\"style_reference\",\"desc\":\"Keep image 2’s style.\"}]}}"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\nroot: unknown keys ['target_canvas'] (not in schema)"
+    },
+    {
+      "name": "batch-strict-and-warn-index",
+      "op": "authored",
+      "inputs": [
+        "natural text",
+        "{}",
+        "{\"compositional_deconstruction\":{\"background\":\"A café\",\"elements\":[]}}",
+        "  {"
+      ],
+      "diagnostic": "caption verifier flagged prompt[1]:\nroot: 'compositional_deconstruction' must exist\ncaption verifier flagged prompt[3]:\ninvalid JSON:"
+    },
+    {
+      "name": "prefixed-brace-invalid-json",
+      "op": "authored",
+      "inputs": [
+        " \n{hello world!"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\ninvalid JSON:"
+    },
+    {
+      "name": "literal-nonascii-suppresses-escape-warning",
+      "op": "authored",
+      "inputs": [
+        "{\"high_level_description\":\"é \\u00e9\",\"compositional_deconstruction\":{\"background\":\"x\",\"elements\":[]}}"
+      ],
+      "diagnostic": null
+    },
+    {
+      "name": "ensure-ascii-warning-alone-still-triggers-strict",
+      "op": "authored",
+      "inputs": [
+        "{\"high_level_description\":\"\\u00e9 \\u00e9 \\u03b1 \\u00aA \\u0080 \\u007f\",\"compositional_deconstruction\":{\"background\":\"x\",\"elements\":[]}}"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\nraw text: found 5 non-ASCII unicode escape(s) (e.g. \\u0080, \\u00aA, \\u00e9, ...) and no literal non-ASCII characters. This usually means the file was saved with ensure_ascii=True; please re-save with json.dump(..., ensure_ascii=False) so non-ASCII characters are stored as literal UTF-8. Note: this is a warning, not an error, because the escapes could have been written intentionally — we cannot tell from the file alone."
+    },
+    {
+      "name": "ensure-ascii-warning-precedes-syntax-issue",
+      "op": "authored",
+      "inputs": [
+        "{\"a\":\"\\u00e9\""
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\nraw text: found 1 non-ASCII unicode escape(s) (e.g. \\u00e9) and no literal non-ASCII characters. This usually means the file was saved with ensure_ascii=True; please re-save with json.dump(..., ensure_ascii=False) so non-ASCII characters are stored as literal UTF-8. Note: this is a warning, not an error, because the escapes could have been written intentionally — we cannot tell from the file alone.\ninvalid JSON:"
+    },
+    {
+      "name": "style-photo-and-palettes",
+      "op": "authored",
+      "inputs": [
+        "{\"high_level_description\":\"A window\",\"style_description\":{\"aesthetics\":\"warm\",\"lighting\":\"day\",\"photo\":\"taken outside\",\"medium\":\"digital\",\"color_palette\":[\"#ABCDEF\"]},\"compositional_deconstruction\":{\"background\":\"A café\",\"elements\":[{\"type\":\"text\",\"bbox\":[0,12,990,1000],\"text\":\"CAFÉ\",\"desc\":\"sign\",\"color_palette\":[\"#000000\",\"#00FF00\"]}]}}"
+      ],
+      "diagnostic": null
+    },
+    {
+      "name": "style-art-values-not-type-checked",
+      "op": "authored",
+      "inputs": [
+        "{\"style_description\":{\"aesthetics\":null,\"lighting\":3,\"medium\":{},\"art_style\":[],\"color_palette\":[]},\"compositional_deconstruction\":{\"background\":\"A café\",\"elements\":[]}}"
+      ],
+      "diagnostic": null
+    },
+    {
+      "name": "top-level-known-key-order-unconstrained",
+      "op": "authored",
+      "inputs": [
+        "{\"compositional_deconstruction\":{\"background\":\"x\",\"elements\":[]},\"high_level_description\":\"y\"}"
+      ],
+      "diagnostic": null
+    },
+    {
+      "name": "style-order-and-unknown-fields",
+      "op": "authored",
+      "inputs": [
+        "{\"style_description\":{\"medium\":\"paper\",\"aesthetics\":\"warm\",\"foreign\":0,\"lighting\":\"soft\",\"art_style\":\"ink\"},\"compositional_deconstruction\":{\"background\":\"A café\",\"elements\":[]}}"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\nstyle_description: unknown keys ['foreign'] (not in schema)\nstyle_description: key order is ('medium', 'aesthetics', 'lighting', 'art_style'), expected ('aesthetics', 'lighting', 'medium', 'art_style')\nstyle_description: keys ['foreign'] are not allowed in this context"
+    },
+    {
+      "name": "style-mutual-exclusion",
+      "op": "authored",
+      "inputs": [
+        "{\"style_description\":{\"photo\":\"\",\"art_style\":\"\"},\"compositional_deconstruction\":{\"background\":\"A café\",\"elements\":[]}}"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\nstyle_description: contains both 'photo' and 'art_style'; expected exactly one"
+    },
+    {
+      "name": "style-choice-required",
+      "op": "authored",
+      "inputs": [
+        "{\"style_description\":{\"aesthetics\":\"warm\"},\"compositional_deconstruction\":{\"background\":\"A café\",\"elements\":[]}}"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\nstyle_description: expected one of 'photo' (for photo captions) or 'art_style' (for non-photo captions)"
+    },
+    {
+      "name": "style-key-required-and-style-palette-limited",
+      "op": "authored",
+      "inputs": [
+        "{\"style_description\":{\"aesthetics\":\"warm\",\"lighting\":\"soft\",\"art_style\":\"ink\",\"color_palette\":[\"#FF5500\",\"#FF5500\",\"#FF5500\",\"#FF5500\",\"#FF5500\",\"#FF5500\",\"#FF5500\",\"#FF5500\",\"#FF5500\",\"#FF5500\",\"#FF5500\",\"#FF5500\",\"#FF5500\",\"#FF5500\",\"#FF5500\",\"#FF5500\",\"#FF5500\"]},\"compositional_deconstruction\":{\"background\":\"A café\",\"elements\":[]}}"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\nstyle_description: key order is ('aesthetics', 'lighting', 'art_style', 'color_palette'), expected ('aesthetics', 'lighting', 'medium', 'art_style', 'color_palette')\nstyle_description.color_palette: too many colors (17), expected at most 16"
+    },
+    {
+      "name": "unknown-root-and-description-type",
+      "op": "authored",
+      "inputs": [
+        "{\"aspect_ratio\":\"1:1\",\"high_level_description\":false}"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\nroot: unknown keys ['aspect_ratio'] (not in schema)\nhigh_level_description: expected a string, got bool\nroot: 'compositional_deconstruction' must exist"
+    },
+    {
+      "name": "composition-short-circuits-on-background",
+      "op": "authored",
+      "inputs": [
+        "{\"compositional_deconstruction\":{\"background\":7,\"unexpected\":[],\"elements\":0}}"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\ncompositional_deconstruction.background: expected a string, got int"
+    },
+    {
+      "name": "composition-order-and-array-type",
+      "op": "authored",
+      "inputs": [
+        "{\"compositional_deconstruction\":{\"elements\":0,\"background\":\"\",\"unexpected\":7}}"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\ncompositional_deconstruction: key order is ('elements', 'background'), expected ('background', 'elements')\ncompositional_deconstruction: keys ['unexpected'] are not allowed in this context\ncompositional_deconstruction.elements: expected a list"
+    },
+    {
+      "name": "element-field-order",
+      "op": "authored",
+      "inputs": [
+        "{\"compositional_deconstruction\":{\"background\":\"A café\",\"elements\":[{\"type\":\"text\",\"desc\":\"a sign\",\"text\":\"CAFÉ\"}]}}"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\nelements[0]: key order is ('type', 'desc', 'text'), expected ('type', 'text', 'desc')"
+    },
+    {
+      "name": "element-unknown-and-context-extra",
+      "op": "authored",
+      "inputs": [
+        "{\"compositional_deconstruction\":{\"background\":\"A café\",\"elements\":[{\"type\":\"obj\",\"text\":\"ignored\",\"desc\":\"a sign\",\"extra\":{}}]}}"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\nelements[0]: unknown keys ['extra'] (not in schema)\nelements[0]: keys ['text', 'extra'] are not allowed in this context"
+    },
+    {
+      "name": "element-missing-type-and-desc",
+      "op": "authored",
+      "inputs": [
+        "{\"compositional_deconstruction\":{\"background\":\"A café\",\"elements\":[{},{\"type\":\"obj\"}]}}"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\nelements[0]: 'type' must exist\nelements[1]: key order is ('type',), expected ('type', 'desc')"
+    },
+    {
+      "name": "element-invalid-kind",
+      "op": "authored",
+      "inputs": [
+        "{\"compositional_deconstruction\":{\"background\":\"A café\",\"elements\":[{\"type\":\"object\"},{\"type\":null}]}}"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\nelements[0]: 'type' must be one of frozenset({'obj', 'text'})\nelements[1]: 'type' must be one of frozenset({'obj', 'text'})"
+    },
+    {
+      "name": "bbox-shape-type-range-and-order",
+      "op": "authored",
+      "inputs": [
+        "{\"compositional_deconstruction\":{\"background\":\"A café\",\"elements\":[{\"type\":\"obj\",\"bbox\":[0,0,0],\"desc\":\"one\"},{\"type\":\"obj\",\"bbox\":[0.0,0,9,9],\"desc\":\"two\"},{\"type\":\"obj\",\"bbox\":[1001,8,-1,6],\"desc\":\"three\"},{\"type\":\"obj\",\"bbox\":[true,false,false,true],\"desc\":\"four\"}]}}"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\nelements[0].bbox: expected [ymin, xmin, ymax, xmax]\nelements[1].bbox: all values must be int\nelements[2].bbox: values must be in [0, 1000], got [1001, 8, -1, 6]\nelements[2].bbox: ymin (1001) > ymax (-1)\nelements[2].bbox: xmin (8) > xmax (6)\nelements[3].bbox: ymin (True) > ymax (False)"
+    },
+    {
+      "name": "palette-shape-case-and-length",
+      "op": "authored",
+      "inputs": [
+        "{\"compositional_deconstruction\":{\"background\":\"A café\",\"elements\":[{\"type\":\"obj\",\"desc\":\"one\",\"color_palette\":\"#010203\"},{\"type\":\"obj\",\"desc\":\"two\",\"color_palette\":[\"#ABCDEF\",\"#ABCDEF\",\"#ABCDEF\",\"#ABCDEF\",\"#ABCDEF\",\"#ABCDEF\"]},{\"type\":\"obj\",\"desc\":\"three\",\"color_palette\":[\"#aa0011\",\"#AABBCC\",\"#1\",null,4]}]}}"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\nelements[0].color_palette: expected a list\nelements[1].color_palette: too many colors (6), expected at most 5\nelements[2].color_palette[0]: '#aa0011' is not a valid #RRGGBB hex color\nelements[2].color_palette[2]: '#1' is not a valid #RRGGBB hex color\nelements[2].color_palette[3]: 'None' is not a valid #RRGGBB hex color\nelements[2].color_palette[4]: '4' is not a valid #RRGGBB hex color"
+    },
+    {
+      "name": "element-content-fields-not-type-checked",
+      "op": "authored",
+      "inputs": [
+        "{\"compositional_deconstruction\":{\"background\":\"A café\",\"elements\":[{\"type\":\"text\",\"text\":false,\"desc\":[]}]}}"
+      ],
+      "diagnostic": null
+    },
+    {
+      "name": "duplicate-keys-use-last-value-first-position",
+      "op": "authored",
+      "inputs": [
+        "{\"compositional_deconstruction\":{\"background\":7,\"elements\":[],\"background\":\"x\"}}"
+      ],
+      "diagnostic": null
+    },
+    {
+      "name": "edit-rejects-missing-instruction-key-before-nested-checks",
+      "op": "authored",
+      "inputs": [
+        "{\"instruction_caption\":{\"high_level_instruction\":7}}"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\ninstruction_caption: keys ['content_change_instructions', 'content_that_stay_the_same', 'style_change_instructions', 'style_that_stay_the_same'] must exist"
+    },
+    {
+      "name": "edit-entry-type-extra-and-order-warnings",
+      "op": "authored",
+      "inputs": [
+        "{\"instruction_caption\":{\"high_level_instruction\":false,\"content_change_instructions\":[{\"desc\":\"change\",\"type\":\"obj\"},{\"type\":\"obj\",\"desc\":7,\"bbox\":[0,0,1,1]},{\"type\":\"obj\"},false],\"content_that_stay_the_same\":[],\"style_change_instructions\":\"5\",\"style_that_stay_the_same\":[{\"type\":\"style_reference\",\"desc\":\"Keep image 2’s style.\"}]}}"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\ninstruction_caption.high_level_instruction: expected a string, got bool\ninstruction_caption.content_change_instructions[0]: key order is ('desc', 'type'), expected ('type', 'desc')\ninstruction_caption.content_change_instructions[1]: keys ['bbox'] are not allowed in this context\ninstruction_caption.content_change_instructions[1].desc: expected a string, got int\ninstruction_caption.content_change_instructions[2]: keys ['desc'] must exist\ninstruction_caption.content_change_instructions[3]: expected a dict\ninstruction_caption.style_change_instructions: expected a list"
+    },
+    {
+      "name": "edit-instruction-order",
+      "op": "authored",
+      "inputs": [
+        "{\"instruction_caption\":{\"style_that_stay_the_same\":[{\"type\":\"style_reference\",\"desc\":\"Keep image 2’s style.\"}],\"style_change_instructions\":[],\"content_that_stay_the_same\":[],\"content_change_instructions\":[{\"type\":\"object_add\",\"desc\":\"A red café sign.\"}],\"high_level_instruction\":\"Keep image 2’s style while changing image 1.\"}}"
+      ],
+      "diagnostic": "caption verifier flagged prompt[0]:\ninstruction_caption: key order is ('style_that_stay_the_same', 'style_change_instructions', 'content_that_stay_the_same', 'content_change_instructions', 'high_level_instruction'), expected ('high_level_instruction', 'content_change_instructions', 'content_that_stay_the_same', 'style_change_instructions', 'style_that_stay_the_same')"
+    },
+    {
+      "name": "brief-fence-and-exact-whitespace",
+      "op": "brief",
+      "input": " ```json\r\n{\"aspect_ratio\":\"2:1\",\"prompt\":\"  A café\\nA dog. \\n\",\"other\":true}\r\n```  ",
+      "output": "  A café\nA dog. \n"
+    },
+    {
+      "name": "brief-empty",
+      "op": "brief",
+      "input": "{\"prompt\":\"   \"}",
+      "error": "missing-brief"
+    },
+    {
+      "name": "brief-malformed",
+      "op": "brief",
+      "input": "bad",
+      "error": "missing-brief"
+    },
+    {
+      "name": "brief-wrong-value-type",
+      "op": "brief",
+      "input": "{\"prompt\":4}",
+      "error": "missing-brief"
+    },
+    {
+      "name": "brief-missing-prompt",
+      "op": "brief",
+      "input": "{\"aspect_ratio\":\"2:1\"}",
+      "error": "missing-brief"
+    },
+    {
+      "name": "brief-open-fence",
+      "op": "brief",
+      "input": " ```json\n{\"prompt\":\"prompt\"}\n",
+      "output": "prompt"
+    },
+    {
+      "name": "t2i-normalizes-bboxes-and-only-reorders-elements",
+      "op": "final",
+      "input": " ```json\n{\"aspect_ratio\":\"4:3\",\"high_level_description\":\"A café.\",\"compositional_deconstruction\":{\"background\":\"City street\",\"elements\":[{\"desc\":\"A sign\",\"text\":\"CAFÉ\",\"type\":\"text\",\"bbox\":[0,0,100,100]},{\"color_palette\":[\"#010203\"],\"desc\":\"Tile\",\"type\":\"obj\",\"bbox\":[1,0,21,100]}]}}\n```  ",
+      "output": "{\"high_level_description\":\"A café.\",\"compositional_deconstruction\":{\"background\":\"City street\",\"elements\":[{\"type\":\"text\",\"text\":\"CAFÉ\",\"desc\":\"A sign\"},{\"type\":\"obj\",\"desc\":\"Tile\",\"color_palette\":[\"#010203\"]}]}}",
+      "issues": []
+    },
+    {
+      "name": "t2i-keeps-extras-and-other-map-order",
+      "op": "final",
+      "input": "{\"compositional_deconstruction\":{\"elements\":[false,{\"extra\":4,\"desc\":\"Paw\",\"bbox\":null,\"type\":\"obj\",\"excess\":[1]}],\"background\":\"Sand\",\"bbox\":[5,10,90,92]},\"other_top\":{\"bbox\":14,\"z\":2,\"a\":1},\"style_description\":{\"medium\":\"ink\",\"art_style\":\"raster\",\"bbox\":{}},\"bbox\":6}",
+      "output": "{\"compositional_deconstruction\":{\"elements\":[false,{\"type\":\"obj\",\"desc\":\"Paw\",\"extra\":4,\"excess\":[1]}],\"background\":\"Sand\",\"bbox\":[5,10,90,92]},\"other_top\":{\"bbox\":14,\"z\":2,\"a\":1},\"style_description\":{\"medium\":\"ink\",\"art_style\":\"raster\",\"bbox\":{}},\"bbox\":6}",
+      "issues": [
+        "root: unknown keys ['other_top', 'bbox'] (not in schema)",
+        "style_description: unknown keys ['bbox'] (not in schema)",
+        "style_description: key order is ('medium', 'art_style'), expected ('aesthetics', 'lighting', 'medium', 'art_style')",
+        "style_description: keys ['bbox'] are not allowed in this context",
+        "compositional_deconstruction: key order is ('elements', 'background'), expected ('background', 'elements')",
+        "compositional_deconstruction: keys ['bbox'] are not allowed in this context",
+        "elements[0]: expected a dict",
+        "elements[1]: unknown keys ['extra', 'excess'] (not in schema)",
+        "elements[1]: keys ['extra', 'excess'] are not allowed in this context"
+      ]
+    },
+    {
+      "name": "t2i-missing-composition-stays-for-verifier",
+      "op": "final",
+      "input": "{\"aspect_ratio\":\"1:1\"}",
+      "output": "{}",
+      "issues": [
+        "root: 'compositional_deconstruction' must exist"
+      ]
+    },
+    {
+      "name": "t2i-iterable-wrong-element-types-stay-for-verifier",
+      "op": "final",
+      "input": "{\"compositional_deconstruction\":{\"background\":\"\",\"elements\":{\"bbox\":3}}}",
+      "output": "{\"compositional_deconstruction\":{\"background\":\"\",\"elements\":{\"bbox\":3}}}",
+      "issues": [
+        "compositional_deconstruction.elements: expected a list"
+      ]
+    },
+    {
+      "name": "t2i-malformed-composition",
+      "op": "final",
+      "input": "{\"compositional_deconstruction\":null}",
+      "error": "invalid-generated-composition"
+    },
+    {
+      "name": "t2i-malformed-elements",
+      "op": "final",
+      "input": "{\"compositional_deconstruction\":{\"background\":\"sand\",\"elements\":42}}",
+      "error": "invalid-generated-elements"
+    },
+    {
+      "name": "t2i-array-not-caption",
+      "op": "final",
+      "input": "[{\"prompt\":\"x\"}]",
+      "error": "missing-t2i-caption"
+    },
+    {
+      "name": "t2i-non-json",
+      "op": "final",
+      "input": "Here is your caption",
+      "error": "missing-t2i-caption"
+    },
+    {
+      "name": "edit-orders-and-projects-fields",
+      "op": "edit",
+      "input": " ```json\r{\"target_canvas\":{\"aspect_ratio\":\"2:1\"},\"instruction_caption\":{\"unofficial\":\"ignore\",\"style_that_stay_the_same\":[{\"type\":\"style_reference\",\"desc\":\"Keep image 2’s style.\"}],\"style_change_instructions\":[],\"content_that_stay_the_same\":[],\"content_change_instructions\":[{\"bbox\":[10,20,30,40],\"desc\":\"Ajouter un café.\",\"type\":\"object_add\"}],\"high_level_instruction\":\"Keep image 2’s style while changing image 1.\"},\"unofficial\":true}\r```  ",
+      "output": "{\"instruction_caption\":{\"high_level_instruction\":\"Keep image 2’s style while changing image 1.\",\"content_change_instructions\":[{\"type\":\"object_add\",\"desc\":\"Ajouter un café.\"}],\"content_that_stay_the_same\":[],\"style_change_instructions\":[],\"style_that_stay_the_same\":[{\"type\":\"style_reference\",\"desc\":\"Keep image 2’s style.\"}]}}",
+      "issues": []
+    },
+    {
+      "name": "edit-malformed-fields-kept-for-verifier",
+      "op": "edit",
+      "input": "{\"instruction_caption\":{\"high_level_instruction\":[{\"unexpected\":1,\"desc\":\"wrong type\",\"type\":\"obj\"}],\"content_change_instructions\":[{\"desc\":false,\"other\":true},4],\"content_that_stay_the_same\":false,\"style_change_instructions\":[],\"style_that_stay_the_same\":[{\"type\":\"style_reference\",\"desc\":\"Keep image 2’s style.\"}]}}",
+      "output": "{\"instruction_caption\":{\"high_level_instruction\":[{\"type\":\"obj\",\"desc\":\"wrong type\"}],\"content_change_instructions\":[{\"desc\":false},4],\"content_that_stay_the_same\":false,\"style_change_instructions\":[],\"style_that_stay_the_same\":[{\"type\":\"style_reference\",\"desc\":\"Keep image 2’s style.\"}]}}",
+      "issues": [
+        "instruction_caption.high_level_instruction: expected a string, got list",
+        "instruction_caption.content_change_instructions[0]: keys ['type'] must exist",
+        "instruction_caption.content_change_instructions[1]: expected a dict",
+        "instruction_caption.content_that_stay_the_same: expected a list"
+      ]
+    },
+    {
+      "name": "edit-missing-required-fields-kept-for-verifier",
+      "op": "edit",
+      "input": "{\"instruction_caption\":{\"high_level_instruction\":\"x\"}}",
+      "output": "{\"instruction_caption\":{\"high_level_instruction\":\"x\"}}",
+      "issues": [
+        "instruction_caption: keys ['content_change_instructions', 'content_that_stay_the_same', 'style_change_instructions', 'style_that_stay_the_same'] must exist"
+      ]
+    },
+    {
+      "name": "edit-instruction-envelope-required",
+      "op": "edit",
+      "input": "{\"target_canvas\":{},\"instruction_caption\":null}",
+      "error": "missing-instruction-caption"
+    },
+    {
+      "name": "edit-malformed-json",
+      "op": "edit",
+      "input": "{",
+      "error": "invalid-magic-prompt-json"
+    }
+  ]
+}

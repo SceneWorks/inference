@@ -4071,6 +4071,7 @@ dependencies = [
 name = "sceneworks-gen-core-family"
 version = "0.1.0"
 dependencies = [
+ "image",
  "sceneworks-gen-core",
  "serde",
  "serde_json",

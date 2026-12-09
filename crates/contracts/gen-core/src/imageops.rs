@@ -77,18 +77,24 @@ fn precompute_coeffs(
     support_radius: f64,
     filter: &dyn Fn(f64) -> f64,
 ) -> Vec<(usize, Vec<f64>)> {
-    precompute_coeffs_window(in_size, out_size, 0, out_size, support_radius, filter)
+    precompute_coeffs_scaled(
+        in_size,
+        in_size as f64 / out_size as f64,
+        0,
+        out_size,
+        support_radius,
+        filter,
+    )
 }
 
-fn precompute_coeffs_window(
+fn precompute_coeffs_scaled(
     in_size: usize,
-    out_size: usize,
+    scale: f64,
     start: usize,
     count: usize,
     support_radius: f64,
     filter: &dyn Fn(f64) -> f64,
 ) -> Vec<(usize, Vec<f64>)> {
-    let scale = in_size as f64 / out_size as f64;
     let filterscale = scale.max(1.0);
     let support = support_radius * filterscale;
     let mut out = Vec::with_capacity(count);
@@ -194,6 +200,29 @@ fn resize_u8_window<T: From<u8> + Clone, const VERTICAL_FIRST: bool>(
     support_radius: f64,
     filter: &dyn Fn(f64) -> f64,
 ) -> crate::Result<Vec<T>> {
+    resize_u8_window_scaled::<_, VERTICAL_FIRST>(
+        src,
+        input,
+        resized,
+        region,
+        c,
+        (support_radius, filter),
+        (
+            input.0 as f64 / resized.0 as f64,
+            input.1 as f64 / resized.1 as f64,
+        ),
+    )
+}
+
+fn resize_u8_window_scaled<T: From<u8> + Clone, const VERTICAL_FIRST: bool>(
+    src: &[u8],
+    input: (usize, usize),
+    resized: (usize, usize),
+    region: [usize; 4],
+    c: usize,
+    kernel: (f64, &dyn Fn(f64) -> f64),
+    scales: (f64, f64),
+) -> crate::Result<Vec<T>> {
     let (in_w, in_h) = input;
     let (full_w, full_h) = resized;
     let [left, top, right, bottom] = region;
@@ -230,21 +259,11 @@ fn resize_u8_window<T: From<u8> + Clone, const VERTICAL_FIRST: bool>(
     }
     let output_len = image_len(out_w, out_h)?;
 
-    let hcoeffs = quantize_coeffs(&precompute_coeffs_window(
-        in_w,
-        full_w,
-        left,
-        out_w,
-        support_radius,
-        filter,
+    let hcoeffs = quantize_coeffs(&precompute_coeffs_scaled(
+        in_w, scales.0, left, out_w, kernel.0, kernel.1,
     ));
-    let vcoeffs = quantize_coeffs(&precompute_coeffs_window(
-        in_h,
-        full_h,
-        top,
-        out_h,
-        support_radius,
-        filter,
+    let vcoeffs = quantize_coeffs(&precompute_coeffs_scaled(
+        in_h, scales.1, top, out_h, kernel.0, kernel.1,
     ));
     if VERTICAL_FIRST {
         let mut vertical = vec![0u8; image_len(in_w, out_h)?];
@@ -339,17 +358,79 @@ pub fn resize_bicubic_rgb8(
     input: (usize, usize),
     output: (usize, usize),
 ) -> crate::Result<Vec<u8>> {
+    resize_bicubic_rgb8_scaled(src, input, output, (input.0 as f64, input.1 as f64))
+}
+
+fn resize_bicubic_rgb8_scaled(
+    src: &[u8],
+    input: (usize, usize),
+    output: (usize, usize),
+    spans: (f64, f64),
+) -> crate::Result<Vec<u8>> {
     let (out_w, out_h) = output;
     let region = [0, 0, out_w, out_h];
+    let scales = (spans.0 / out_w as f64, spans.1 / out_h as f64);
     // Pillow 13's ImagingResampleInner filters vertically first when height shrinks
     // by more than twice the width reduction. Clipping the intermediate makes order observable.
     let width_reduction = input.0.saturating_sub(out_w);
     let height_reduction = input.1.saturating_sub(out_h);
     if height_reduction > width_reduction.saturating_mul(2) {
-        resize_u8_window::<_, true>(src, input, output, region, 3, 2.0, &cubic)
+        resize_u8_window_scaled::<_, true>(src, input, output, region, 3, (2.0, &cubic), scales)
     } else {
-        resize_u8_window::<_, false>(src, input, output, region, 3, 2.0, &cubic)
+        resize_u8_window_scaled::<_, false>(src, input, output, region, 3, (2.0, &cubic), scales)
     }
+}
+
+/// RGB8 bicubic resize with Pillow thumbnail's default reducing gap of two. First
+/// average integer blocks when the shrink ratio permits it, then resample the
+/// fractional source extent so partial edge blocks retain the original geometry.
+pub fn resize_bicubic_rgb8_reducing_gap_2(
+    src: &[u8],
+    input: (usize, usize),
+    output: (usize, usize),
+) -> crate::Result<Vec<u8>> {
+    let (width, height) = input;
+    let (out_w, out_h) = output;
+    if width == 0 || height == 0 || out_w == 0 || out_h == 0 {
+        return Err(Error::Msg(
+            "RGB8 thumbnail: dimensions must be positive".into(),
+        ));
+    }
+    let (factor_x, factor_y) = ((width / out_w / 2).max(1), (height / out_h / 2).max(1));
+    if factor_x == 1 && factor_y == 1 {
+        return resize_bicubic_rgb8(src, input, output);
+    }
+    let channels = 3;
+    let input_len = checked_image_buffer_len(width, height, channels)
+        .filter(|&len| len <= src.len())
+        .ok_or_else(|| Error::Msg("RGB8 thumbnail: invalid input buffer".into()))?;
+    let size = (width.div_ceil(factor_x), height.div_ceil(factor_y));
+    let mut reduced = Vec::with_capacity(size.0 * size.1 * channels);
+    let stride = width * channels;
+    let rows = &src[..input_len];
+    for first_y in (0..height).step_by(factor_y) {
+        let end_y = first_y.saturating_add(factor_y).min(height);
+        for first_x in (0..width).step_by(factor_x) {
+            let end_x = first_x.saturating_add(factor_x).min(width);
+            let area = ((end_x - first_x) * (end_y - first_y)) as u64;
+            let mut sums = [area / 2; 3];
+            for row in rows[first_y * stride..end_y * stride].chunks_exact(stride) {
+                for pixel in row[first_x * channels..end_x * channels].chunks_exact(channels) {
+                    for (sum, &channel) in sums.iter_mut().zip(pixel) {
+                        *sum += u64::from(channel);
+                    }
+                }
+            }
+            // Pillow's 8-bit reduction uses a float32 reciprocal with 24 fraction bits.
+            let multiplier = (16_777_216.0_f32 / area as f32) as u64;
+            reduced.extend(sums.map(|sum| ((sum * multiplier) >> 24) as u8));
+        }
+    }
+    let source_spans = (
+        f64::from((width as f64 / factor_x as f64) as f32),
+        f64::from((height as f64 / factor_y as f64) as f32),
+    );
+    resize_bicubic_rgb8_scaled(&reduced, size, output, source_spans)
 }
 
 /// PIL `box_filter` (`-0.5 < x ≤ 0.5`), support 0.5.

@@ -22,8 +22,10 @@ model-inference-proof = ["sceneworks-gen-core/model-inference-proof"]
 # never depends on them (sc-27316). Tensor-free, like gen-core.
 sceneworks-gen-core = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# Ideogram 4.6 captions preserve and validate the source object's key order.
+serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror = { workspace = true }
+image = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
