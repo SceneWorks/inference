@@ -592,6 +592,8 @@ pub(crate) fn render(
             None => vae.decode_nhwc(&raw, &decode_hooks)?,
         };
         let image = crate::model::array_to_image(&decoded_rgb8(&decoded)?)?;
+        #[cfg(feature = "model-inference-proof")]
+        crate::model_inference_device::record_model_inference_device();
         req.cancel.check_or(|| Error::Canceled)?;
         let image = plan.finish(image)?;
         req.cancel.check_or(|| Error::Canceled)?;

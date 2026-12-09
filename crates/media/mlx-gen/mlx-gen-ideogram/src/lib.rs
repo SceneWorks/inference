@@ -136,5 +136,5 @@ mod explicit_registry_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "model-inference-proof"))]
 pub(crate) mod model_inference_device;
