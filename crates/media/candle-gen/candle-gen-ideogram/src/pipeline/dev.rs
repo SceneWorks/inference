@@ -1,7 +1,7 @@
 //! Ideogram 4.6 Dev conditioning and phase residency. The text encoder, transformer trunk, Euler
 //! driver, image codec, noise, previews, and execution collector are shared with the older routes.
 
-use candle_gen::codecs::{AutoencoderKl2d, Kl2dComputeDtype, Kl2dConfig, NoopKl2dHooks};
+use candle_gen::codecs::{AutoencoderKl2d, Kl2dComputeDtype, Kl2dConfig, Kl2dHooks};
 use candle_gen::gen_core::tiling::TilingConfig;
 use candle_llm::core_llm::ComputePrecision;
 use gen_core_family::ideogram_4_6::{
@@ -107,12 +107,31 @@ fn encode_text(
     candle_gen::gen_core::with_prompt_encoding(on_progress, || encode_prompt_ids(te, ids, device))
 }
 
+fn attention_score_budget(memory: gen_core::GenerationMemory) -> usize {
+    if memory.chunk_attention {
+        memory
+            .attention_chunk_size
+            .unwrap_or(crate::memory_strategy::ATTENTION_CHUNK_SIZE) as usize
+    } else {
+        candle_gen::ATTN_SCORES_BUDGET
+    }
+}
+
+struct VaeAttentionBudget(usize);
+
+impl Kl2dHooks for VaeAttentionBudget {
+    fn attention_budget(&self) -> usize {
+        self.0
+    }
+}
+
 fn encode_references(
     vae: &AutoencoderKl2d,
     plan: &Plan<'_>,
-    cancel: &CancelFlag,
+    req: &GenerationRequest,
     device: &Device,
 ) -> CResult<Tensor> {
+    let hooks = VaeAttentionBudget(attention_score_budget(req.memory.unwrap_or_default()));
     let (shift, scale) = reference_latent_norm();
     let patch = REFERENCE_PATCH_SIZE;
     let dims = (1, 1, patch * patch * crate::config::LATENT_CHANNELS);
@@ -120,7 +139,7 @@ fn encode_references(
     let scale = Tensor::from_slice(&scale, dims, device)?;
     let mut packed_references = Vec::with_capacity(plan.references.len());
     for reference in &plan.references {
-        candle_gen::check_cancel(cancel)?;
+        candle_gen::check_cancel(&req.cancel)?;
         let image = reference.prepare()?;
         let height = image.height as usize;
         let width = image.width as usize;
@@ -133,7 +152,7 @@ fn encode_references(
             .permute((0, 3, 1, 2))?
             .contiguous()?
             .to_dtype(DType::BF16)?;
-        let z = vae.encode_mean_unpacked_nchw(&nchw, &NoopKl2dHooks)?;
+        let z = vae.encode_mean_unpacked_nchw(&nchw, &hooks)?;
         crate::observe_component_precision("vae_encoder", z.device(), z.dtype());
         let z = pack_reference(&z.to_dtype(DType::F32)?, patch)?;
         packed_references.push(z.broadcast_sub(&shift)?.broadcast_div(&scale)?);
@@ -187,14 +206,7 @@ fn denoise_dev(
     )?;
     drop(prepared_input);
 
-    let memory = req.memory.unwrap_or_default();
-    let attention_budget = if memory.chunk_attention {
-        memory
-            .attention_chunk_size
-            .unwrap_or(crate::memory_strategy::ATTENTION_CHUNK_SIZE) as usize
-    } else {
-        candle_gen::ATTN_SCORES_BUDGET
-    };
+    let attention_budget = attention_score_budget(req.memory.unwrap_or_default());
     let steps = req.steps.unwrap_or(DEV_STEPS) as usize;
     let times = plan.sampling_times(steps);
     candle_gen::execution::schedule_f64(
@@ -286,6 +298,7 @@ fn decode_dev(
     let (std, mean) = latent_stats(z.device())?;
     let raw = raw_latent_with_stats(&std, &mean, z, grid_h, grid_w)?.to_dtype(DType::BF16)?;
     let memory = req.memory.unwrap_or_default();
+    let hooks = VaeAttentionBudget(attention_score_budget(memory));
     let decoded = if memory.tile_vae_decode {
         let edge = memory
             .decode_tile_edge
@@ -297,10 +310,10 @@ fn decode_dev(
             &raw,
             &TilingConfig::spatial_only(edge as i32, overlap as i32),
             Some(&req.cancel),
-            &NoopKl2dHooks,
+            &hooks,
         )?
     } else {
-        vae.decode_unpacked_nchw(&raw, &NoopKl2dHooks)?
+        vae.decode_unpacked_nchw(&raw, &hooks)?
     };
     crate::observe_component_precision("vae", decoded.device(), decoded.dtype());
     let image = plan.finish(to_image(&decoded.to_dtype(DType::F32)?)?)?;
@@ -321,12 +334,7 @@ pub(crate) fn render(
     let references = if plan.references.is_empty() {
         None
     } else {
-        Some(encode_references(
-            &components.vae,
-            plan,
-            &req.cancel,
-            device,
-        )?)
+        Some(encode_references(&components.vae, plan, req, device)?)
     };
     let base_seed = req.seed.unwrap_or_else(gen_core::default_seed);
     candle_gen::for_each_image_seed(base_seed, req.count, |seed| {
@@ -370,7 +378,7 @@ pub(crate) fn render_staged(
             device.clone(),
             "Ideogram 4.6 Dev reference encoder",
         );
-        let references = encode_references(&encode_phase, plan, &req.cancel, device)?;
+        let references = encode_references(&encode_phase, plan, req, device)?;
         encode_phase.release()?;
         Some(references)
     };
@@ -417,6 +425,55 @@ pub(crate) fn render_staged(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vae_hooks_follow_the_same_attention_budget_as_the_transformer() {
+        use crate::memory_strategy::ATTENTION_CHUNK_SIZE;
+        use gen_core::GenerationMemory;
+
+        for (memory, expected) in [
+            (GenerationMemory::default(), candle_gen::ATTN_SCORES_BUDGET),
+            (
+                GenerationMemory {
+                    attention_chunk_size: Some(ATTENTION_CHUNK_SIZE),
+                    ..Default::default()
+                },
+                candle_gen::ATTN_SCORES_BUDGET,
+            ),
+            (
+                GenerationMemory {
+                    chunk_attention: true,
+                    ..Default::default()
+                },
+                ATTENTION_CHUNK_SIZE as usize,
+            ),
+            (
+                GenerationMemory {
+                    chunk_attention: true,
+                    attention_chunk_size: Some(ATTENTION_CHUNK_SIZE / 2),
+                    tile_vae_decode: true,
+                    ..Default::default()
+                },
+                ATTENTION_CHUNK_SIZE as usize / 2,
+            ),
+        ] {
+            let hooks = VaeAttentionBudget(attention_score_budget(memory));
+            assert_eq!(hooks.attention_budget(), expected);
+            let budget =
+                candle_gen::attention::attention_budget_from_usize(hooks.attention_budget());
+            // The real-weight proof uses a 288×256 VAE canvas.
+            let small = (288 * 256 / crate::config::AE_SCALE.pow(2)) as u64;
+            assert_eq!(budget.query_block_rows(small, small), small);
+        }
+
+        let capped = VaeAttentionBudget(attention_score_budget(GenerationMemory {
+            chunk_attention: true,
+            ..Default::default()
+        }));
+        let budget = candle_gen::attention::attention_budget_from_usize(capped.attention_budget());
+        let large = (4096 / crate::config::AE_SCALE).pow(2) as u64;
+        assert_eq!(budget.query_block_rows(large, large), 256);
+    }
 
     #[test]
     fn references_pack_by_patch_row_then_column_then_channel() -> candle_gen::candle_core::Result<()>
