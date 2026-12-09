@@ -2120,3 +2120,54 @@ fn native_w4a8_projections_delegate_cleanly_and_refuse_conflicts_or_malformed_op
         "malformed W4A8 descriptor must fail closed, got {err:?}"
     );
 }
+
+#[test]
+fn selected_checkpoint_configuration_never_discovers_unsealed_siblings() {
+    let temp = tempfile::tempdir().unwrap();
+    let weights = temp.path().join("weights.safetensors");
+    write_safetensors_fixture(
+        &weights,
+        &[("w", safetensors::Dtype::BF16, vec![1], vec![0, 0])],
+    );
+    std::fs::write(
+        temp.path().join("quantize_config.json"),
+        b"unrelated invalid config",
+    )
+    .unwrap();
+    let paths = [weights];
+    let cancel = CancelFlag::default();
+    let selected = serde_json::json!({"quantization": {"bits": 4, "group_size": 64}});
+    let inventory = ComponentHeaderInventory::inspect_selected_safetensors_paths(
+        "test",
+        &paths,
+        Some(&selected),
+        None,
+        &cancel,
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(inventory.component_config, Some(selected));
+    assert_eq!(inventory.dialect, SourceDialect::SplitTier);
+    let absent = ComponentHeaderInventory::inspect_selected_safetensors_paths(
+        "test",
+        &paths,
+        None,
+        None,
+        &cancel,
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(absent.component_config, None);
+    assert!(
+        ComponentHeaderInventory::inspect_safetensors_dir_paths_cancelable(
+            "test",
+            temp.path(),
+            &paths,
+            None,
+            false,
+            &cancel,
+            |_| Ok(()),
+        )
+        .is_err()
+    );
+}

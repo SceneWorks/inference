@@ -314,21 +314,48 @@ impl ComponentHeaderInventory {
             on_file_checked,
         )?
         .with_optional_sibling_config(dir, cancel)?;
-        let has_quant_marker = inventory
+        inventory.classify_safetensors_dir(paths.len());
+        Ok(inventory)
+    }
+
+    /// Inspect selected shards with caller-authorized configuration. No sibling is discovered.
+    pub(crate) fn inspect_selected_safetensors_paths(
+        component_id: &str,
+        paths: &[PathBuf],
+        config: Option<&serde_json::Value>,
+        prepared_pins: Option<&PreparedFilePins>,
+        cancel: &CancelFlag,
+        on_file_checked: impl FnMut(&Path) -> Result<(), WeightPlanError>,
+    ) -> Result<Self, WeightPlanError> {
+        let mut inventory = Self::inspect_safetensors_paths_cancelable(
+            component_id,
+            SourceDialect::Diffusers,
+            paths,
+            prepared_pins,
+            false,
+            cancel,
+            on_file_checked,
+        )?;
+        inventory.component_config = config.cloned();
+        inventory.classify_safetensors_dir(paths.len());
+        Ok(inventory)
+    }
+
+    fn classify_safetensors_dir(&mut self, file_count: usize) {
+        let has_quant_marker = self
             .component_config
             .as_ref()
             .is_some_and(|cfg| cfg.get("quantization").is_some());
-        let has_packed_headers = inventory.headers.iter().any(|h| {
+        let has_packed_headers = self.headers.iter().any(|h| {
             h.is_stored_ggml_block() || h.name.ends_with(".scales") || h.name.ends_with(".biases")
         });
-        inventory.dialect = if has_quant_marker || has_packed_headers {
+        self.dialect = if has_quant_marker || has_packed_headers {
             SourceDialect::SplitTier
-        } else if inventory.component_config.is_none() && paths.len() > 1 {
+        } else if self.component_config.is_none() && file_count > 1 {
             SourceDialect::ShardedSafetensors
         } else {
             SourceDialect::Diffusers
         };
-        Ok(inventory)
     }
 
     /// Inspect a single file **header-only**, dispatching its dialect strictly from its **lexical**

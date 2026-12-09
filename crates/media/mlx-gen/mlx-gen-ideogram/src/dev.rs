@@ -19,7 +19,7 @@ use mlx_gen::gen_core::{self, BoundaryState, FamilyDriverSpec, ModelBinding, Pre
 use mlx_gen::tokenizer::TextTokenizer;
 use mlx_gen::{
     default_seed, CancelFlag, Error, GenerationOutput, GenerationRequest, Generator, Image,
-    LoadSpec, ModelDescriptor, Progress, Residency, Result, TilingConfig,
+    LoadSpec, ModelDescriptor, Progress, Residency, Result, TilingConfig, WeightsSource,
 };
 use mlx_rs::ops::{add, concatenate_axis, divide, multiply, subtract};
 use mlx_rs::{random, Array};
@@ -211,6 +211,11 @@ impl Ideogram46 {
             return Ok(tokens);
         }
 
+        let WeightsSource::Dir(root) = &self.spec.weights else {
+            unreachable!("validated Dev snapshot")
+        };
+        let pins =
+            gen_core_family::ideogram_4_6::artifacts::bind_magic_prompt_files(&self.spec, root)?;
         let text_config = self.snapshot.text_encoder_config()?;
         let assets = MagicPromptAssets::load(self.snapshot.root())?;
         let mut model = None;
@@ -243,6 +248,9 @@ impl Ideogram46 {
         let prompt = prompt?;
         release?;
         req.cancel.check_or(|| Error::Canceled)?;
+        for pin in &pins {
+            pin.verify_unchanged()?;
+        }
         let tokens = self.tokenize(&prompt, plan)?;
         progress(Progress::PromptUpsamplingComplete);
         Ok(tokens)
@@ -255,6 +263,7 @@ impl Ideogram46 {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         req.cancel.check_or(|| Error::Canceled)?;
+        self.snapshot.verify_components()?;
         let (plan, mode, tokens) = self.validated(req)?;
         // Evict any warm render pair within the shared stage driver before the private
         // adapted Qwen instance loads. The prepare phase drops it before stock encoding.
@@ -271,7 +280,8 @@ impl Ideogram46 {
             block_window: window,
         };
         let lifetimes = memory_strategy::component_lifetimes(MODEL_ID)?;
-        self.residency
+        let output = self
+            .residency
             .stage_driver(execution, lifetimes, stage, window.is_some())?
             .run_two_phase_with_prepare(
                 &req.cancel,
@@ -286,7 +296,9 @@ impl Ideogram46 {
                     Ok(())
                 },
                 |render, embeds, progress| render.generate(req, &plan, &embeds, options, progress),
-            )
+            )?;
+        self.snapshot.verify_components()?;
+        Ok(output)
     }
 }
 

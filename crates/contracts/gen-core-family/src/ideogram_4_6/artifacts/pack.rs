@@ -151,6 +151,120 @@ pub fn verify_dev_pack(root: &Path, tier: AffineTier) -> Result<()> {
     )
 }
 
+/// A runtime pack ties the two selected components and their agreement sidecars to one
+/// admitted manifest. It permits authenticated Hub members linked to the same repo's blobs.
+pub struct RuntimeAffinePack {
+    pub root: PathBuf,
+    pub pins: BTreeMap<PathBuf, ArtifactSeal>,
+}
+
+pub fn bind_runtime_pack(
+    spec: &gen_core::LoadSpec,
+    dit: &Path,
+    text: &Path,
+    tier: AffineTier,
+) -> Result<RuntimeAffinePack> {
+    let dit = std::path::absolute(dit)?;
+    let text = std::path::absolute(text)?;
+    let dit_suffix = tier.component_subdir(AffineComponent::Transformer);
+    let text_suffix = tier.component_subdir(AffineComponent::TextEncoder);
+    let invalid =
+        || Error::Msg("Ideogram 4.6 affine components must use one canonical pack tier".into());
+    let root = dit.parent().and_then(Path::parent).ok_or_else(invalid)?;
+    if dit != root.join(&dit_suffix) || text != root.join(&text_suffix) {
+        return Err(invalid());
+    }
+    let canonical = fs::canonicalize(root)?;
+    if fs::canonicalize(&dit)? != canonical.join(&dit_suffix)
+        || fs::canonicalize(&text)? != canonical.join(&text_suffix)
+    {
+        return Err(invalid());
+    }
+    let mut pins = BTreeMap::new();
+    let manifest_path = root.join(PACK_MANIFEST);
+    let roots = gen_core::safetensors_shards::snapshot_shard_roots(root)?;
+    authorized_metadata(&manifest_path, &roots)?;
+    authorized_metadata(&root.join(NOTICE_FILE), &roots)?;
+    let manifest_pin = super::bind_file(spec, root, &manifest_path)?;
+    let mut manifest = manifest_pin.read_unchanged(|path| {
+        if fs::metadata(path)?.len() > 2 * 1024 * 1024 {
+            return Err(Error::Msg(
+                "Ideogram 4.6 affine manifest exceeds 2 MiB".into(),
+            ));
+        }
+        read_json(path)
+    })?;
+    let records = manifest
+        .as_object_mut()
+        .and_then(|value| value.remove("files"))
+        .ok_or_else(|| Error::Msg("Ideogram 4.6 affine pack has no file inventory".into()))?;
+    if manifest != pack_identity(tier) {
+        return Err(Error::Msg(
+            "Ideogram 4.6 affine pack identity differs from the requested tier".into(),
+        ));
+    }
+    let agreement = super::bind_bf16_file(spec, root, LICENSE_FILE)?;
+    let notice = super::bind_file(spec, root, &root.join(NOTICE_FILE))?;
+    let mut selected = BTreeSet::from([LICENSE_FILE.to_owned(), NOTICE_FILE.to_owned()]);
+    for (component, dir) in [
+        (AffineComponent::Transformer, dit.as_path()),
+        (AffineComponent::TextEncoder, text.as_path()),
+    ] {
+        for member in validate_component(tier, component, dir)? {
+            selected.insert(relative_path(root, &member.loader_path)?);
+        }
+        for member in ["config.json", component.index_name()] {
+            selected.insert(relative_path(root, &dir.join(member))?);
+        }
+    }
+    let inventory = records
+        .as_object()
+        .ok_or_else(|| Error::Msg("Invalid Ideogram 4.6 affine file inventory".into()))?;
+    if inventory.len() != selected.len()
+        || selected.iter().any(|name| !inventory.contains_key(name))
+    {
+        return Err(Error::Msg(
+            "Ideogram 4.6 affine manifest differs from the selected file closure".into(),
+        ));
+    }
+    let agreement_text =
+        agreement.read_unchanged(|path| Ok::<_, Error>(fs::read_to_string(path)?))?;
+    let expected_notice = render_notice(
+        &agreement_text,
+        tier,
+        selected
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !matches!(*name, NOTICE_FILE | LICENSE_FILE)),
+    )?;
+    if notice.read_unchanged(|path| Ok::<_, Error>(fs::read_to_string(path)?))? != expected_notice {
+        return Err(Error::Msg(
+            "Ideogram 4.6 affine pack attribution or modification notice differs".into(),
+        ));
+    }
+    pins.insert(manifest_path, manifest_pin);
+    for name in selected {
+        let path = root.join(&name);
+        let pin = match name.as_str() {
+            LICENSE_FILE => agreement.clone(),
+            NOTICE_FILE => notice.clone(),
+            _ => super::bind_file(spec, root, &path)?,
+        };
+        let entry = &inventory[&name];
+        let (Some(size), Some(digest)) = (entry["size"].as_u64(), entry["sha256"].as_str()) else {
+            return Err(Error::Msg(format!(
+                "Ideogram 4.6 affine manifest lacks a file identity for {name}"
+            )));
+        };
+        super::verify_file_identity(&pin, size, digest)?;
+        pins.insert(path, pin);
+    }
+    Ok(RuntimeAffinePack {
+        root: root.to_owned(),
+        pins,
+    })
+}
+
 fn verify_pack(root: &Path, tier: AffineTier, agreement: &Value) -> Result<()> {
     let invalid = |detail: &str| Error::Msg(format!("Ideogram 4.6 affine pack {detail}"));
     let root = fs::canonicalize(root)?;

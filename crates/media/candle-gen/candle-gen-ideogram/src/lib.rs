@@ -340,6 +340,12 @@ impl Ideogram4Generator {
         ids: Option<Vec<i32>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<Vec<i32>> {
+        let magic_pins = if mode.needs_magic() {
+            let source = LoadSpec::new(WeightsSource::Dir(self.root.clone()));
+            gen_core_family::ideogram_4_6::artifacts::bind_magic_prompt_files(&source, &self.root)?
+        } else {
+            Vec::new()
+        };
         let assets = mode
             .needs_magic()
             .then(|| MagicPromptAssets::load(&self.root))
@@ -391,6 +397,9 @@ impl Ideogram4Generator {
             Ok(result)
         })?;
         req.cancel.check()?;
+        for pin in magic_pins {
+            pin.verify_unchanged()?;
+        }
         let ids = ids.map_or_else(|| self.tokenize_dev_prompt(plan, &prompt), Ok)?;
         if mode.needs_magic() {
             on_progress(Progress::PromptUpsamplingComplete);
@@ -478,7 +487,11 @@ impl Ideogram4Generator {
         candle_gen::execution::policy("ideogram/lib/memory", format!("{memory:?}").into());
         let images = if let Some((plan, mode, ids)) = dev_request {
             let ids = self.resolve_dev_prompt(req, &plan, mode, ids, on_progress)?;
-            self.render_dev(req, &plan, &ids, on_progress)?
+            let images = self.render_dev(req, &plan, &ids, on_progress)?;
+            if let Some(receipt) = &self.load_receipt {
+                receipt.ensure_unchanged()?;
+            }
+            images
         } else if memory.stage_residency {
             if let Some(warm) = candle_gen::lock_recover(&self.components).take() {
                 synchronized_release(warm, || {

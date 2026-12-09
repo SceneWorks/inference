@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use gen_core::runtime::ArtifactSeal;
 use gen_core::safetensors_shards::snapshot_shard_roots;
-use gen_core::{Error, Result};
+use gen_core::{Error, LoadSpec, Result};
 
 use super::{BF16_SOURCE_REPO, BF16_SOURCE_REVISION};
 
@@ -157,6 +157,84 @@ pub const MAGIC_PROMPT_SOURCE_FILES: &[PinnedSourceFile] = &[
     },
 ];
 
+/// Retain the admitted file token and reject paths outside the selected snapshot or its own
+/// Hub blobs. A direct library load without a prepared inventory still pins the local file.
+pub fn bind_file(spec: &LoadSpec, root: &Path, path: &Path) -> Result<ArtifactSeal> {
+    let path = std::path::absolute(path)?;
+    let roots = snapshot_shard_roots(root)?;
+    let target = std::fs::canonicalize(&path)?;
+    if !target.is_file() || !roots.iter().any(|root| target.starts_with(root)) {
+        return Err(Error::Msg(format!(
+            "Ideogram 4.6 asset {} escapes its snapshot",
+            path.display()
+        )));
+    }
+    let from_inventory = spec
+        .source_inventory()
+        .map(|inventory| inventory.member_pin(&path))
+        .transpose()?
+        .flatten();
+    let pin = if let Some(pin) = from_inventory.or_else(|| spec.prepared_file_pins().get(&path)) {
+        pin.clone()
+    } else if spec.source_inventory().is_some() || spec.prepared_file_pins().is_prepared() {
+        return Err(Error::Msg(format!(
+            "Ideogram 4.6 asset {} is missing from the admitted source inventory",
+            path.display()
+        )));
+    } else {
+        ArtifactSeal::pin(&path)?
+    };
+    if pin.canonical_target_path() != target {
+        return Err(Error::Msg(format!(
+            "Ideogram 4.6 asset {} moved during binding",
+            path.display()
+        )));
+    }
+    pin.verify_unchanged()?;
+    Ok(pin)
+}
+
+/// The exact published record for one of the source files the runtime selects.
+pub fn pinned_bf16_file(relative: &str) -> Result<PinnedSourceFile> {
+    CONVERSION_SOURCE_FILES
+        .iter()
+        .chain(SHARED_SOURCE_FILES)
+        .chain(MAGIC_PROMPT_SOURCE_FILES)
+        .find(|file| file.path == relative)
+        .copied()
+        .ok_or_else(|| {
+            Error::Msg(format!(
+                "Undeclared Ideogram 4.6 BF16 source member {relative}"
+            ))
+        })
+}
+
+pub fn verify_file_identity(pin: &ArtifactSeal, bytes: u64, sha256: &str) -> Result<()> {
+    let size = pin.read_unchanged(|path| Ok::<_, Error>(std::fs::metadata(path)?.len()))?;
+    if size != bytes || pin.content_sha256_hex().as_deref() != Some(sha256) {
+        return Err(Error::Msg(format!(
+            "Ideogram 4.6 asset {} differs from its exact published identity",
+            pin.loader_path().display()
+        )));
+    }
+    Ok(())
+}
+
+pub fn bind_bf16_file(spec: &LoadSpec, root: &Path, relative: &str) -> Result<ArtifactSeal> {
+    let expected = pinned_bf16_file(relative)?;
+    let pin = bind_file(spec, root, &root.join(expected.path))?;
+    verify_file_identity(&pin, expected.size, expected.sha256)?;
+    Ok(pin)
+}
+
+/// Bind the optional publisher BF16 encoder and Magic Prompt only when enhancement is requested.
+pub fn bind_magic_prompt_files(spec: &LoadSpec, root: &Path) -> Result<Vec<ArtifactSeal>> {
+    MAGIC_PROMPT_SOURCE_FILES
+        .iter()
+        .map(|file| bind_bf16_file(spec, root, file.path))
+        .collect()
+}
+
 /// Seal a one-off conversion input against the exact publisher bytes before packing.
 pub fn verify_source_files(
     root: &Path,
@@ -203,4 +281,53 @@ pub(super) fn seal_source_files(
         verified.insert(file.path, seal);
     }
     Ok(verified)
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+    use gen_core::WeightsSource;
+
+    #[test]
+    fn selected_file_retains_a_replacement_sensitive_identity() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("app-pinned-revision");
+        std::fs::create_dir(&root)?;
+        let source = root.join("license-original");
+        let member = root.join("license");
+        std::fs::write(&source, b"same bytes")?;
+        std::fs::hard_link(&source, &member)?;
+        let spec = LoadSpec::new(WeightsSource::Dir(root.clone()));
+        let pin = bind_file(&spec, &root, &member)?;
+        let digest = pin.content_sha256_hex().expect("retained digest");
+        verify_file_identity(&pin, 10, &digest)?;
+        assert!(verify_file_identity(&pin, 10, &"0".repeat(64)).is_err());
+        std::fs::remove_file(&member)?;
+        std::fs::write(&member, b"same bytes")?;
+        assert!(pin.verify_unchanged().is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hub_blob_links_stay_in_the_selected_repository() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("models--vendor--model");
+        let root = repo.join("snapshots").join(BF16_SOURCE_REVISION);
+        let blobs = repo.join("blobs");
+        std::fs::create_dir_all(&root)?;
+        std::fs::create_dir(&blobs)?;
+        std::fs::write(blobs.join("digest"), b"authorized blob")?;
+        let outside = temp.path().join("outside-blob");
+        std::fs::write(&outside, b"authorized blob")?;
+        let member = root.join("member");
+        symlink(blobs.join("digest"), &member)?;
+        let spec = LoadSpec::new(WeightsSource::Dir(root.clone()));
+        assert!(bind_file(&spec, &root, &member).is_ok());
+        std::fs::remove_file(&member)?;
+        symlink(outside, &member)?;
+        assert!(bind_file(&spec, &root, &member).is_err());
+        Ok(())
+    }
 }

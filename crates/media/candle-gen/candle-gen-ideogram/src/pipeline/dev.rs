@@ -38,17 +38,21 @@ pub(crate) fn load_resident(
 }
 
 fn load_text(weights: &DevWeights, device: &Device) -> CResult<Ideogram4TextEncoder> {
-    Ok(Ideogram4TextEncoder::load(
-        &Ideogram4TextEncoderConfig::qwen3_vl_8b(),
-        &QWEN3_VL_ACTIVATION_LAYERS,
-        DEV_TEXT.var_builder_for_paths(
-            &weights.text_encoder.dir,
-            &weights.text_encoder.canonical_paths(),
-            device,
-            weights.tier.dialect(),
-        )?,
-        ComputePrecision::BF16,
-    )?)
+    let text = &weights.text_encoder;
+    text.read_verified(|| {
+        Ok(Ideogram4TextEncoder::load(
+            &Ideogram4TextEncoderConfig::qwen3_vl_8b(),
+            &QWEN3_VL_ACTIVATION_LAYERS,
+            DEV_TEXT.var_builder_for_paths(
+                &text.dir,
+                &text.canonical_paths(),
+                text.config.as_ref(),
+                device,
+                weights.tier.dialect(),
+            )?,
+            ComputePrecision::BF16,
+        )?)
+    })
 }
 
 fn load_vae(
@@ -70,10 +74,18 @@ fn load_vae(
             .with_attention_variant(Kl2dAttentionVariant::BflFlat);
     }
     let vae = &weights.vae;
-    AutoencoderKl2d::from_var_builder(
-        &DEV_VAE.var_builder_for_paths(&vae.dir, &vae.canonical_paths(), device, None)?,
-        cfg,
-    )
+    vae.read_verified(|| {
+        AutoencoderKl2d::from_var_builder(
+            &DEV_VAE.var_builder_for_paths(
+                &vae.dir,
+                &vae.canonical_paths(),
+                vae.config.as_ref(),
+                device,
+                None,
+            )?,
+            cfg,
+        )
+    })
 }
 
 fn load_transformer(
@@ -84,31 +96,35 @@ fn load_transformer(
 ) -> CResult<Ideogram4Transformer> {
     let dit = Ideogram4DitConfig::v4();
     let transformer = &weights.transformer;
-    let weights = crate::loader::Weights::from_dev_files(
-        &transformer.dir,
-        &transformer.canonical_paths(),
-        device,
-        DIT_DTYPE,
-        weights.tier.dialect(),
-    )?;
-    if memory.stream_transformer_blocks {
-        let window = memory
-            .transformer_window_size
-            .unwrap_or(crate::memory_strategy::TRANSFORMER_WINDOW_SIZE);
-        return Ok(Ideogram4Transformer::load_streamed_variant(
-            weights,
-            &dit,
-            window as usize,
-            None,
+    transformer.read_verified(|| {
+        let weights = crate::loader::Weights::from_dev_files(
+            &transformer.canonical_paths(),
+            device,
+            DIT_DTYPE,
+            weights.tier.dialect(),
+        )?;
+        if memory.stream_transformer_blocks {
+            let window = memory
+                .transformer_window_size
+                .unwrap_or(crate::memory_strategy::TRANSFORMER_WINDOW_SIZE);
+            return Ok(Ideogram4Transformer::load_streamed_variant(
+                weights,
+                &dit,
+                window as usize,
+                None,
+                adapters,
+                true,
+            )?);
+        }
+        let mut transformer = Ideogram4Transformer::load_resident(&weights, &dit, true)?;
+        candle_gen::quant::install_dotted_adapters(
+            "ideogram 4.6 dev",
             adapters,
-            true,
-        )?);
-    }
-    let mut transformer = Ideogram4Transformer::load_resident(&weights, &dit, true)?;
-    candle_gen::quant::install_dotted_adapters("ideogram 4.6 dev", adapters, device, |visitor| {
-        transformer.visit_adaptable_mut(visitor)
-    })?;
-    Ok(transformer)
+            device,
+            |visitor| transformer.visit_adaptable_mut(visitor),
+        )?;
+        Ok(transformer)
+    })
 }
 
 pub(crate) fn tokenize_dev(

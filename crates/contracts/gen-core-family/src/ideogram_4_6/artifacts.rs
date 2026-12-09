@@ -22,8 +22,9 @@ pub const MODIFIED_NOTICE: &str =
 
 mod pack;
 mod source;
-pub use pack::{pack_dev_snapshot, verify_dev_pack};
+pub use pack::{bind_runtime_pack, pack_dev_snapshot, verify_dev_pack, RuntimeAffinePack};
 pub use source::{
+    bind_bf16_file, bind_file, bind_magic_prompt_files, pinned_bf16_file, verify_file_identity,
     verify_source_files, PinnedSourceFile, CONVERSION_SOURCE_FILES, MAGIC_PROMPT_SOURCE_FILES,
     SHARED_SOURCE_FILES,
 };

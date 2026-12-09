@@ -36,7 +36,9 @@ use gen_core_family::ideogram_4_6::{plan_request, validate_output_size, MODEL_ID
 
 pub const DEV_REPOSITORY: &str = "Ideogram-4.6-dev";
 pub const DEV_REVISION: &str = "3293483fef40536b15b2edbb9696ecb870432493";
-use crate::loader::{dev_transformer_shards, DEV_DIT_INDEX, DEV_TEXT, DEV_VAE};
+#[cfg(test)]
+use crate::loader::dev_transformer_shards;
+use crate::loader::{DEV_DIT_INDEX, DEV_TEXT, DEV_VAE};
 
 pub(crate) mod dev_weights;
 use dev_weights::{selected_tier, DevTier, DevWeights};
@@ -224,7 +226,7 @@ impl IdeogramLoadReceipt {
         let mut route = validate_snapshot_binding(root, route_identity(provider_id, root)?)?;
         let lexical_root = std::path::absolute(root)?;
         let canonical_root = std::fs::canonicalize(&lexical_root)?;
-        let dev = if provider_id == MODEL_ID_DEV {
+        let mut dev = if provider_id == MODEL_ID_DEV {
             let tier = selected_tier(spec)?;
             route.tier = tier.affine_quant();
             Some(DevWeights::resolve(spec, &lexical_root, tier)?)
@@ -232,53 +234,40 @@ impl IdeogramLoadReceipt {
             None
         };
         let inventory_paths = if let Some(selection) = &dev {
-            if selection.tier == DevTier::Bf16 {
-                let original_inventory = recursive_loader_inventory(&lexical_root, provider_id)?;
-                validate_dev_inventory(&lexical_root, &original_inventory)?;
-                crate::weight_plan::compile_ideogram_component(
-                    &crate::weight_plan::dev_component_load_plan("transformer"),
-                    "transformer",
-                    &WeightsSource::Dir(lexical_root.join("transformer")),
-                    None,
-                    Some(spec.prepared_file_pins()),
-                    &gen_core::CancelFlag::default(),
-                    &mut gen_core::weight_plan::NoopLifecycleHooks,
-                )?;
-                original_inventory
-            } else {
-                let mut files = selection.files();
-                files.sort();
-                files
-            }
+            let mut files = selection.files();
+            files.sort();
+            files
         } else {
             recursive_loader_inventory(&lexical_root, provider_id)?
         };
         let mut inventory = Vec::with_capacity(inventory_paths.len());
         for path in inventory_paths {
-            let pin = match dev.as_ref().and_then(|dev| dev.pack_pins.get(&path)) {
-                Some(pin) => pin.clone(),
-                None => prepared_or_current_pin(spec, &path)?,
-            };
             let expected = dev.as_ref().and_then(|dev| dev.expected.get(&path));
+            let pin = match (
+                dev.as_ref().and_then(|dev| dev.pack_pins.get(&path)),
+                expected,
+            ) {
+                (Some(pin), _) => pin.clone(),
+                (None, Some(expected)) => gen_core_family::ideogram_4_6::artifacts::bind_file(
+                    spec,
+                    &expected.root,
+                    &path,
+                )?,
+                (None, None) => prepared_or_current_pin(spec, &path)?,
+            };
             if let Some(expected) = expected {
-                let bytes = pin.read_unchanged(|stable| -> gen_core::Result<u64> {
-                    Ok(std::fs::metadata(stable)?.len())
-                })?;
-                if expected.bytes != bytes {
-                    return Err(gen_core::Error::Unsupported(format!(
-                        "Ideogram 4.6 path {} differs from its selected artifact size",
-                        path.display()
-                    )));
-                }
+                gen_core_family::ideogram_4_6::artifacts::verify_file_identity(
+                    &pin,
+                    expected.bytes,
+                    &expected.sha256,
+                )?;
             }
             let digest = sealed_digest(&pin)?;
-            if expected.is_some_and(|expected| expected.sha256 != hex_lower(&digest)) {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "Ideogram 4.6 path {} differs from its selected artifact SHA-256",
-                    path.display()
-                )));
-            }
             inventory.push((path, pin, digest));
+        }
+
+        if let Some(selection) = &mut dev {
+            selection.attach_inventory(&inventory)?;
         }
 
         let (transformer_paths, text_paths, vae_paths) = match &dev {
@@ -425,11 +414,7 @@ impl IdeogramLoadReceipt {
     }
 
     pub(crate) fn ensure_unchanged(&self) -> gen_core::Result<()> {
-        if self
-            .dev
-            .as_ref()
-            .is_none_or(|dev| dev.tier == DevTier::Bf16)
-        {
+        if self.dev.is_none() {
             let mut current =
                 recursive_loader_inventory(&self.canonical_root, self.route.provider)?
                     .into_iter()
@@ -672,6 +657,7 @@ fn recursive_loader_inventory(root: &Path, provider_id: &str) -> gen_core::Resul
     Ok(files)
 }
 
+#[cfg(test)]
 fn validate_dev_inventory(root: &Path, inventory: &[PathBuf]) -> gen_core::Result<()> {
     use gen_core::safetensors_shards::snapshot_shard_roots;
 
@@ -2844,11 +2830,10 @@ mod tests {
         assert!(validate_snapshot_path(&root.join("q4"), route).is_err());
         let inventory = recursive_loader_inventory(&root, MODEL_ID_DEV).unwrap();
         validate_dev_inventory(&root, &inventory).unwrap();
-        let receipt =
-            IdeogramLoadReceipt::capture(MODEL_ID_DEV, &spec(root.clone(), MODEL_ID_DEV)).unwrap();
-        assert_eq!(receipt.transformer.len(), 2);
-        assert_eq!(receipt.text_encoder.len(), 1);
-        assert_eq!(receipt.vae.len(), 1);
+        assert!(
+            IdeogramLoadReceipt::capture(MODEL_ID_DEV, &spec(root.clone(), MODEL_ID_DEV)).is_err(),
+            "a synthetic checkpoint below a correct revision directory must refuse at runtime"
+        );
 
         for component in ["transformer", DEV_TEXT.directory, DEV_VAE.directory] {
             let extra = root.join(component).join("extra.safetensors");

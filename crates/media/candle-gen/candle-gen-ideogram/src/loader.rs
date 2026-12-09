@@ -31,10 +31,11 @@ use std::path::{Path, PathBuf};
 use candle_gen::candle_core::{DType, Device, Error, Result, Tensor};
 use candle_gen::candle_nn::{Embedding, Linear, VarBuilder};
 use candle_gen::gen_core::checkpoint_codec::WeightOnlyDialect;
+#[cfg(test)]
 use candle_gen::gen_core::safetensors_shards::{
-    resolve_indexed_safetensors_shards, resolve_safetensors_shards, snapshot_shard_roots,
-    ResolvedShardPath,
+    resolve_indexed_safetensors_shards, ResolvedShardPath,
 };
+use candle_gen::gen_core::safetensors_shards::{resolve_safetensors_shards, snapshot_shard_roots};
 use candle_gen::loader::MappedWeights;
 use candle_gen::quant::{PackedConfig, MLX_GROUP_SIZE};
 
@@ -42,6 +43,7 @@ use crate::quant::{QEmbedding, QLinear};
 
 pub(crate) const DEV_DIT_INDEX: &str = "diffusion_pytorch_model.safetensors.index.json";
 
+#[cfg(test)]
 pub(crate) fn dev_transformer_shards(
     dir: &Path,
 ) -> candle_gen::gen_core::Result<Vec<ResolvedShardPath>> {
@@ -86,13 +88,14 @@ impl DevComponent {
     ) -> candle_gen::Result<VarBuilder<'static>> {
         let dir = root.join(self.directory);
         let files = self.files(root)?;
-        self.var_builder_for_paths(&dir, &files, device, None)
+        self.var_builder_for_paths(&dir, &files, None, device, None)
     }
 
     pub(crate) fn var_builder_for_paths(
         self,
         dir: &Path,
         files: &[PathBuf],
+        config: Option<&serde_json::Value>,
         device: &Device,
         dialect: Option<WeightOnlyDialect>,
     ) -> candle_gen::Result<VarBuilder<'static>> {
@@ -101,11 +104,13 @@ impl DevComponent {
             plan.weight_only_components
                 .insert(self.directory.to_owned(), dialect);
         }
-        candle_gen::weight_plan::execute_candle_weight_lifecycle_for_paths(
+        candle_gen::gen_core::weight_plan::execute_weight_lifecycle_for_selected_paths(
+            candle_gen::gen_core::weight_plan::WeightPlanBackend::Candle,
             &plan,
             self.directory,
             dir,
             files,
+            config,
             None,
             None,
             &candle_gen::gen_core::CancelFlag::default(),
@@ -189,7 +194,6 @@ impl Weights {
     }
 
     pub(crate) fn from_dev_files(
-        dir: &Path,
         files: &[PathBuf],
         device: &Device,
         dtype: DType,
@@ -206,7 +210,8 @@ impl Weights {
             },
             device: device.clone(),
             dtype,
-            packed_group_size: read_packed_group_size(dir),
+            // Dev selects the validated group-64 affine contract or a non-affine dialect.
+            packed_group_size: None,
         })
     }
 

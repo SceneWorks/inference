@@ -8,12 +8,11 @@ use candle_gen::gen_core::checkpoint_codec::WeightOnlyDialect;
 use candle_gen::gen_core::safetensors_shards::{snapshot_shard_roots, ResolvedShardPath};
 use candle_gen::gen_core::{Error, LoadSpec, PinnedWeightsFile, Quant, Result, WeightsSource};
 use gen_core_family::ideogram_4_6::artifacts::{
-    self, AffineComponent, AffineTier, BF16_SOURCE_REPO, BF16_SOURCE_REVISION, LICENSE_FILE,
-    NOTICE_FILE, PACK_MANIFEST, SHARED_SOURCE_FILES,
+    self, AffineComponent, AffineTier, LICENSE_FILE, NOTICE_FILE, PACK_MANIFEST,
 };
 use serde_json::Value;
 
-use super::{bind_snapshot_path, sealed_digest, validate_identity_components};
+use super::bind_snapshot_path;
 
 pub const FP8_SNAPSHOT: &str = "ideogram_4_6_fp8_snapshot";
 pub const NF4_SNAPSHOT: &str = "ideogram_4_6_nf4_snapshot";
@@ -108,9 +107,61 @@ pub(crate) fn selected_tier(spec: &LoadSpec) -> Result<DevTier> {
 pub(crate) struct ComponentFiles {
     pub(crate) dir: PathBuf,
     pub(crate) paths: Vec<ResolvedShardPath>,
+    pins: Vec<PinnedWeightsFile>,
+    pub(crate) config: Option<Value>,
 }
 
 impl ComponentFiles {
+    pub(crate) fn read_verified<T>(
+        &self,
+        read: impl FnOnce() -> candle_gen::Result<T>,
+    ) -> candle_gen::Result<T> {
+        if self.pins.is_empty() {
+            return Err(
+                Error::Msg("Ideogram 4.6 component has no selected file seals".into()).into(),
+            );
+        }
+        for pin in &self.pins {
+            pin.verify_unchanged()?;
+        }
+        let result = read();
+        for pin in &self.pins {
+            pin.verify_unchanged()?;
+        }
+        result
+    }
+
+    fn attach_inventory(
+        &mut self,
+        inventory: &[(PathBuf, PinnedWeightsFile, [u8; 32])],
+    ) -> Result<()> {
+        let selected = |lookup: &Path| {
+            inventory
+                .iter()
+                .find(|(path, _, _)| path == lookup)
+                .map(|(_, pin, _)| pin)
+        };
+        for member in &self.paths {
+            let pin = selected(&member.loader_path).ok_or_else(|| {
+                Error::Msg(format!(
+                    "Ideogram 4.6 selected file {} has no seal",
+                    member.loader_path.display()
+                ))
+            })?;
+            if pin.canonical_target_path() != member.canonical_path {
+                return Err(Error::Msg(
+                    "Ideogram 4.6 selected shard changed while sealing".into(),
+                ));
+            }
+            self.pins.push(pin.clone());
+        }
+        if let Some(pin) = selected(&self.dir.join("config.json")) {
+            self.config = Some(pin.read_unchanged(read_metadata)?);
+            self.pins.push(pin.clone());
+        }
+        Ok(())
+    }
+
     pub(crate) fn canonical_paths(&self) -> Vec<PathBuf> {
         self.paths
             .iter()
@@ -139,13 +190,15 @@ pub(crate) struct DevWeights {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FileIdentity {
+    pub(crate) root: PathBuf,
     pub(crate) bytes: u64,
     pub(crate) sha256: String,
 }
 
 impl FileIdentity {
-    fn new(bytes: u64, sha256: &str) -> Self {
+    fn new(root: &Path, bytes: u64, sha256: &str) -> Self {
         Self {
+            root: root.to_owned(),
             bytes,
             sha256: sha256.to_owned(),
         }
@@ -162,9 +215,9 @@ impl DevWeights {
         let tokenizer = "tokenizer/tokenizer.json";
         let companion_roots = snapshot_shard_roots(companion)?;
         metadata.push(bound_file(companion, tokenizer, &companion_roots)?.loader_path);
-        if tier != DevTier::Bf16 {
-            add_shared(&mut expected, companion, tokenizer)?;
-        }
+        add_bf16(&mut expected, companion, tokenizer)?;
+        metadata.push(bound_file(companion, LICENSE_FILE, &companion_roots)?.loader_path);
+        add_bf16(&mut expected, companion, LICENSE_FILE)?;
         let (transformer, text_encoder, vae) = match tier {
             DevTier::Bf16 => (
                 diffusers(
@@ -179,53 +232,22 @@ impl DevWeights {
             DevTier::Affine(affine) => {
                 let dit_dir = named_dir(spec, AffineComponent::Transformer.id())?;
                 let text_dir = named_dir(spec, AffineComponent::TextEncoder.id())?;
-                let pack_root = validate_affine_roots(dit_dir, text_dir, affine)?;
-                let manifest = bound_file(
-                    &pack_root,
-                    PACK_MANIFEST,
-                    &snapshot_shard_roots(&pack_root)?,
-                )?;
-                let seal = pin_pack_metadata(spec, &manifest)?;
-                let digest = sealed_digest(&seal)?;
-                let contents = seal.read_unchanged(read_metadata)?;
-                validate_manifest(&contents, affine)?;
-                expected.insert(
-                    manifest.loader_path.clone(),
-                    FileIdentity::new(
-                        std::fs::metadata(&manifest.canonical_path)?.len(),
-                        &super::hex_lower(&digest),
-                    ),
-                );
-                pack_pins.insert(manifest.loader_path.clone(), seal);
-                metadata.push(manifest.loader_path);
-                for relative in [NOTICE_FILE, LICENSE_FILE] {
-                    let bound =
-                        bound_file(&pack_root, relative, &snapshot_shard_roots(&pack_root)?)?;
-                    add_manifest_file(&pack_root, &contents, &bound.loader_path, &mut expected)?;
-                    pack_pins.insert(bound.loader_path.clone(), pin_pack_metadata(spec, &bound)?);
-                    metadata.push(bound.loader_path);
+                let pack = artifacts::bind_runtime_pack(spec, &dit_dir, &text_dir, affine)?;
+                for relative in [PACK_MANIFEST, NOTICE_FILE, LICENSE_FILE] {
+                    metadata.push(pack.root.join(relative));
                 }
-                let dit = affine_component(
-                    dit_dir,
-                    AffineComponent::Transformer,
-                    affine,
-                    &pack_root,
-                    &contents,
-                    &mut metadata,
-                    &mut expected,
-                )?;
+                let dit =
+                    affine_component(dit_dir, AffineComponent::Transformer, affine, &mut metadata)?;
                 let text = affine_component(
                     text_dir,
                     AffineComponent::TextEncoder,
                     affine,
-                    &pack_root,
-                    &contents,
                     &mut metadata,
-                    &mut expected,
                 )?;
+                pack_pins = pack.pins;
                 let vae = diffusers(companion, "vae", "diffusion_pytorch_model", &mut metadata)?;
                 for relative in ["vae/config.json", "vae/diffusion_pytorch_model.safetensors"] {
-                    add_shared(&mut expected, companion, relative)?;
+                    add_bf16(&mut expected, companion, relative)?;
                 }
                 (dit, text, vae)
             }
@@ -235,7 +257,10 @@ impl DevWeights {
                 let snapshot = snapshot.as_path();
                 bind_snapshot_path(snapshot, "ideogram-ai", repo, revision)?;
                 for (relative, bytes, sha256) in files {
-                    expected.insert(snapshot.join(relative), FileIdentity::new(*bytes, sha256));
+                    expected.insert(
+                        snapshot.join(relative),
+                        FileIdentity::new(snapshot, *bytes, sha256),
+                    );
                 }
                 if official == DevTier::ConvRot {
                     (
@@ -263,6 +288,14 @@ impl DevWeights {
                 }
             }
         };
+        if tier == DevTier::Bf16 {
+            for file in artifacts::CONVERSION_SOURCE_FILES {
+                add_bf16(&mut expected, companion, file.path)?;
+            }
+            for relative in ["vae/config.json", "vae/diffusion_pytorch_model.safetensors"] {
+                add_bf16(&mut expected, companion, relative)?;
+            }
+        }
         let weights = Self {
             tier,
             transformer,
@@ -273,17 +306,25 @@ impl DevWeights {
             pack_pins,
         };
         let files = weights.files();
-        if tier != DevTier::Bf16
-            && (files.len() != weights.expected.len()
-                || files
-                    .iter()
-                    .any(|path| !weights.expected.contains_key(path)))
+        if files.len() != weights.expected.len() + weights.pack_pins.len()
+            || files.iter().any(|path| {
+                !weights.expected.contains_key(path) && !weights.pack_pins.contains_key(path)
+            })
         {
             return Err(Error::Unsupported(
                 "Ideogram 4.6 selected files include an undeclared shard or metadata file".into(),
             ));
         }
         Ok(weights)
+    }
+
+    pub(crate) fn attach_inventory(
+        &mut self,
+        inventory: &[(PathBuf, PinnedWeightsFile, [u8; 32])],
+    ) -> Result<()> {
+        self.transformer.attach_inventory(inventory)?;
+        self.text_encoder.attach_inventory(inventory)?;
+        self.vae.attach_inventory(inventory)
     }
 
     pub(crate) fn files(&self) -> Vec<PathBuf> {
@@ -336,6 +377,8 @@ fn single_file(root: &Path, relative: &str) -> Result<ComponentFiles> {
     Ok(ComponentFiles {
         dir,
         paths: vec![bind],
+        pins: Vec::new(),
+        config: None,
     })
 }
 
@@ -374,73 +417,24 @@ fn diffusers(
             )))
         }
     };
-    Ok(ComponentFiles { dir, paths })
+    Ok(ComponentFiles {
+        dir,
+        paths,
+        pins: Vec::new(),
+        config: None,
+    })
 }
 
-fn add_shared(
+fn add_bf16(
     expected: &mut BTreeMap<PathBuf, FileIdentity>,
     root: &Path,
     relative: &str,
 ) -> Result<()> {
-    let file = SHARED_SOURCE_FILES
-        .iter()
-        .find(|file| file.path == relative)
-        .ok_or_else(|| {
-            Error::Msg(format!(
-                "unrecognized Ideogram 4.6 BF16 companion file {relative}"
-            ))
-        })?;
+    let file = artifacts::pinned_bf16_file(relative)?;
     expected.insert(
         root.join(relative),
-        FileIdentity::new(file.size, file.sha256),
+        FileIdentity::new(root, file.size, file.sha256),
     );
-    Ok(())
-}
-
-fn validate_affine_roots(dit: PathBuf, text: PathBuf, tier: AffineTier) -> Result<PathBuf> {
-    let leaf = |part| tier.component_subdir(part);
-    if !dit.ends_with(leaf(AffineComponent::Transformer))
-        || !text.ends_with(leaf(AffineComponent::TextEncoder))
-        || dit.parent() != text.parent()
-    {
-        return Err(Error::Unsupported(
-            "Ideogram 4.6 affine components must come from one selected tier directory".into(),
-        ));
-    }
-    let root = dit
-        .parent()
-        .and_then(Path::parent)
-        .ok_or_else(|| Error::Msg("Ideogram 4.6 affine component has no pack snapshot".into()))?;
-    for dir in [&dit, &text] {
-        validate_identity_components(dir, 3, gen_core_family::ideogram_4_6::MODEL_ID)?;
-    }
-    let canonical = std::fs::canonicalize(root)?;
-    if std::fs::canonicalize(&dit)? != canonical.join(leaf(AffineComponent::Transformer))
-        || std::fs::canonicalize(&text)? != canonical.join(leaf(AffineComponent::TextEncoder))
-    {
-        return Err(Error::Unsupported(
-            "Ideogram 4.6 affine tier must use canonical component directories".into(),
-        ));
-    }
-    Ok(root.to_owned())
-}
-
-fn validate_manifest(value: &Value, tier: AffineTier) -> Result<()> {
-    if value["schema"].as_u64() != Some(1)
-        || value["model"].as_str() != Some(gen_core_family::ideogram_4_6::MODEL_ID)
-        || value["codec"].as_str() != Some("mlx_affine")
-        || value["tier"].as_str() != Some(tier.label())
-        || value["bits"].as_u64() != Some(tier.bits() as u64)
-        || value["group_size"].as_u64() != Some(artifacts::AFFINE_GROUP_SIZE as u64)
-        || value["source"]["repo"].as_str() != Some(BF16_SOURCE_REPO)
-        || value["source"]["revision"].as_str() != Some(BF16_SOURCE_REVISION)
-        || value["source"]["gated"].as_bool() != Some(true)
-        || value["requires_license_acknowledgment"].as_bool() != Some(true)
-    {
-        return Err(Error::Unsupported(
-            "Ideogram 4.6 affine manifest disagrees with the selected tier or pinned source".into(),
-        ));
-    }
     Ok(())
 }
 
@@ -448,67 +442,18 @@ fn affine_component(
     dir: PathBuf,
     component: AffineComponent,
     tier: AffineTier,
-    root: &Path,
-    manifest: &Value,
     metadata: &mut Vec<PathBuf>,
-    expected: &mut BTreeMap<PathBuf, FileIdentity>,
 ) -> Result<ComponentFiles> {
     let paths = artifacts::validate_component(tier, component, &dir)?;
-    for path in &paths {
-        add_manifest_file(root, manifest, &path.loader_path, expected)?;
-    }
     for name in ["config.json", component.index_name()] {
-        let path = dir.join(name);
-        add_manifest_file(root, manifest, &path, expected)?;
-        metadata.push(path);
+        metadata.push(dir.join(name));
     }
-    Ok(ComponentFiles { dir, paths })
-}
-
-fn add_manifest_file(
-    root: &Path,
-    manifest: &Value,
-    path: &Path,
-    expected: &mut BTreeMap<PathBuf, FileIdentity>,
-) -> Result<()> {
-    let relative = path
-        .strip_prefix(root)
-        .map_err(|_| Error::Msg("Ideogram 4.6 affine member escapes the selected pack".into()))?
-        .to_string_lossy()
-        .replace('\\', "/");
-    let entry = &manifest["files"][relative];
-    let size = entry["size"].as_u64().filter(|size| *size > 0);
-    let sha = entry["sha256"]
-        .as_str()
-        .filter(|sha| sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    let (Some(size), Some(sha)) = (size, sha) else {
-        return Err(Error::Msg(format!(
-            "Ideogram 4.6 affine manifest lacks an exact file identity for {}",
-            path.display()
-        )));
-    };
-    expected.insert(path.to_owned(), FileIdentity::new(size, sha));
-    Ok(())
-}
-
-/// The manifest and notices are exact sidecars of the two explicitly selected component
-/// directories. They need their own tokens when the caller's inventory stops at those directories.
-fn pin_pack_metadata(spec: &LoadSpec, file: &ResolvedShardPath) -> Result<PinnedWeightsFile> {
-    let source_pin = match spec.source_inventory() {
-        Some(inventory) => inventory.member_pin(&file.loader_path)?,
-        None => None,
-    };
-    let pin = match source_pin.or_else(|| spec.prepared_file_pins().get(&file.loader_path)) {
-        Some(pin) => pin.clone(),
-        None => PinnedWeightsFile::pin(&file.loader_path)?,
-    };
-    if pin.canonical_target_path() != file.canonical_path.as_path() {
-        return Err(Error::Msg(format!(
-            "Ideogram 4.6 pack metadata moved during binding: {}",
-            file.loader_path.display()
-        )));
-    }
-    Ok(pin)
+    Ok(ComponentFiles {
+        dir,
+        paths,
+        pins: Vec::new(),
+        config: None,
+    })
 }
 
 fn read_metadata(path: &Path) -> Result<Value> {
@@ -729,6 +674,9 @@ mod tests {
         let companion = temp.path().join("companion");
         std::fs::create_dir_all(companion.join("tokenizer"))?;
         std::fs::write(companion.join("tokenizer/tokenizer.json"), b"{}")?;
+        let license = companion.join(LICENSE_FILE);
+        std::fs::create_dir_all(license.parent().unwrap())?;
+        std::fs::write(&license, b"fixture agreement")?;
         let (_, repo, revision, expected) = official_source(DevTier::ConvRot);
         let root = temp.path().join(repo).join(revision);
         for (path, _, _) in expected {
@@ -739,12 +687,10 @@ mod tests {
         let mut spec = LoadSpec::new(WeightsSource::Dir(companion.clone()))
             .with_component(CONVROT_SNAPSHOT, WeightsSource::Dir(root.clone()));
         let closure = DevWeights::resolve(&spec, &companion, selected_tier(&spec)?)?;
-        assert_eq!(closure.files().len(), 4);
-        assert!(closure
-            .files()
-            .iter()
-            .all(|path| path.starts_with(&root)
-                || path == &companion.join("tokenizer/tokenizer.json")));
+        assert_eq!(closure.files().len(), 5);
+        assert!(closure.files().iter().all(|path| path.starts_with(&root)
+            || path == &companion.join("tokenizer/tokenizer.json")
+            || path == &license));
         // Resolve requires no base DiT/TE. Capture will separately check the actual digests.
         assert!(!companion.join("transformer").exists());
         assert!(!companion.join("text_encoder").exists());

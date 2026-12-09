@@ -12,15 +12,18 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gen_core_family::ideogram_4_6::artifacts::{validate_component, AffineComponent, AffineTier};
+use gen_core_family::ideogram_4_6::artifacts::{
+    bind_bf16_file, bind_runtime_pack, validate_component, AffineComponent, AffineTier,
+    RuntimeAffinePack, LICENSE_FILE,
+};
 use gen_core_family::ideogram_4_6::MODEL_ID;
 use mlx_gen::codecs::kl2d::{AutoencoderKl2d, Kl2dComputeDtype, Kl2dConfig};
 use mlx_gen::gen_core::safetensors_shards::{
     resolve_indexed_safetensors_shards, snapshot_shard_roots, ResolvedShardPath,
 };
 use mlx_gen::gen_core::weight_plan::{
-    execute_weight_lifecycle_for_paths, CompiledWeightPlan, NoopLifecycleHooks, WeightPlan,
-    WeightPlanBackend,
+    execute_weight_lifecycle_for_selected_paths, CompiledWeightPlan, NoopLifecycleHooks,
+    WeightPlan, WeightPlanBackend,
 };
 use mlx_gen::gen_core::{control, PinnedWeightsFile};
 use mlx_gen::tokenizer::{ChatTemplate, TextTokenizer, TokenizerConfig};
@@ -28,7 +31,6 @@ use mlx_gen::weights::Weights;
 use mlx_gen::{Error, LoadSpec, Precision, Quant, Result, WeightsSource};
 
 use mlx_gen_flux2::Flux2Vae;
-use mlx_llm::core_llm::source::{stat_fingerprint, FileStatFingerprint};
 
 use crate::config::{Ideogram4DitConfig, Ideogram4TextEncoderConfig};
 use crate::text_encoder::Ideogram4TextEncoder;
@@ -56,6 +58,8 @@ fn prepare_text_weights(mut w: Weights) -> Result<Weights> {
 pub(crate) struct DevSnapshot {
     root: PathBuf,
     tokenizer: PathBuf,
+    tokenizer_pin: Option<PinnedWeightsFile>,
+    source_spec: Option<LoadSpec>,
     pub text: ComponentSource,
     pub transformer: ComponentSource,
     pub vae: ComponentSource,
@@ -86,6 +90,8 @@ impl DevSnapshot {
         Ok(Self {
             root: snapshot.clone(),
             tokenizer: authorized_file(&tokenizer_dir.join("tokenizer.json"), roots)?,
+            tokenizer_pin: None,
+            source_spec: None,
             text,
             transformer,
             vae,
@@ -105,7 +111,20 @@ impl DevSnapshot {
         }
         let Some(quant) = spec.quantize else {
             control::reject_unknown_components(spec, &[], MODEL_ID)?;
-            let snapshot = Self::resolve(root)?;
+            let mut snapshot = Self::resolve(root)?;
+            snapshot
+                .text
+                .bind_dense(spec, root, &["text_encoder/config.json"])?;
+            snapshot.transformer.bind_dense(
+                spec,
+                root,
+                &[
+                    "transformer/config.json",
+                    "transformer/diffusion_pytorch_model.safetensors.index.json",
+                ],
+            )?;
+            snapshot.vae.bind_dense(spec, root, &["vae/config.json"])?;
+            snapshot.bind_companion(spec, root)?;
             if !snapshot.is_dense_bf16() {
                 return Err(Error::Msg(format!(
                     "{MODEL_ID} BF16 requires the dense BF16 transformer and text encoder"
@@ -122,17 +141,41 @@ impl DevSnapshot {
         let text = AffineComponent::TextEncoder;
         let transformer = AffineComponent::Transformer;
         control::reject_unknown_components(spec, &[text.id(), transformer.id()], MODEL_ID)?;
+        let source_dir = |component: AffineComponent| -> Result<&Path> {
+            let WeightsSource::Dir(path) =
+                control::require_component(spec, component.id(), MODEL_ID, tier.label())?
+            else {
+                return Err(Error::Msg(format!(
+                    "{MODEL_ID}: {} needs a component directory",
+                    component.id()
+                )));
+            };
+            Ok(path)
+        };
+        let dit_dir = source_dir(transformer)?;
+        let text_dir = source_dir(text)?;
+        let pack = bind_runtime_pack(spec, dit_dir, text_dir, tier)?;
         let roots = snapshot_shard_roots(root)?;
-        Self::with_sources(
+        let mut snapshot = Self::with_sources(
             &roots,
-            ComponentSource::affine(spec, quant, tier, text)?,
-            ComponentSource::affine(spec, quant, tier, transformer)?,
+            ComponentSource::affine(&pack, text_dir, quant, tier, text)?,
+            ComponentSource::affine(&pack, dit_dir, quant, tier, transformer)?,
             ComponentSource::single_dev(
                 component_dir(&roots[0], "vae")?,
                 "diffusion_pytorch_model",
                 &roots,
             )?,
-        )
+        )?;
+        snapshot.vae.bind_dense(spec, root, &["vae/config.json"])?;
+        snapshot.bind_companion(spec, root)?;
+        Ok(snapshot)
+    }
+
+    fn bind_companion(&mut self, spec: &LoadSpec, root: &Path) -> Result<()> {
+        bind_bf16_file(spec, root, LICENSE_FILE)?;
+        self.tokenizer_pin = Some(bind_bf16_file(spec, root, "tokenizer/tokenizer.json")?);
+        self.source_spec = Some(spec.clone());
+        Ok(())
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -159,16 +202,40 @@ impl DevSnapshot {
                 "Ideogram 4.6 snapshot changed after resolution".into(),
             ));
         }
-        ComponentSource::single_dev(component_dir(&self.root, "text_encoder")?, "model", &roots)
+        let mut source = ComponentSource::single_dev(
+            component_dir(&self.root, "text_encoder")?,
+            "model",
+            &roots,
+        )?;
+        if let Some(spec) = &self.source_spec {
+            let WeightsSource::Dir(root) = &spec.weights else {
+                unreachable!("validated directory")
+            };
+            source.bind_dense(spec, root, &["text_encoder/config.json"])?;
+        }
+        Ok(source)
     }
 
     pub(crate) fn load_tokenizer(&self) -> Result<TextTokenizer> {
+        if let Some(pin) = &self.tokenizer_pin {
+            return pin.read_unchanged(load_tokenizer_file);
+        }
         if std::fs::canonicalize(&self.tokenizer)? != self.tokenizer {
             return Err(Error::Msg(
                 "Ideogram 4.6 tokenizer changed after snapshot resolution".into(),
             ));
         }
         load_tokenizer_file(&self.tokenizer)
+    }
+
+    pub(crate) fn verify_components(&self) -> Result<()> {
+        self.text.verify()?;
+        self.transformer.verify()?;
+        self.vae.verify()?;
+        if let Some(pin) = &self.tokenizer_pin {
+            pin.verify_unchanged()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn footprint(&self) -> Result<mlx_gen::PerComponentBytes> {
@@ -192,15 +259,29 @@ pub(crate) enum ComponentSource {
         dir: PathBuf,
         shards: Arc<[ResolvedShardPath]>,
         affine: Option<Arc<AffineSource>>,
+        dense: Option<Arc<DenseSource>>,
     },
 }
 
 #[derive(Clone)]
 pub(crate) struct AffineSource {
     tier: Quant,
-    metadata: [ResolvedShardPath; 2],
-    fingerprints: Arc<[(PathBuf, FileStatFingerprint)]>,
+    config: serde_json::Value,
     pins: Arc<[PinnedWeightsFile]>,
+}
+
+#[derive(Clone)]
+pub(crate) struct DenseSource {
+    config: serde_json::Value,
+    pins: Arc<[PinnedWeightsFile]>,
+}
+
+fn read_pinned_config(pin: &PinnedWeightsFile) -> Result<serde_json::Value> {
+    Ok(pin.read_unchanged(|path| {
+        let bytes = std::fs::read(path)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|error| mlx_gen::gen_core::Error::Msg(error.to_string()))
+    })?)
 }
 
 impl ComponentSource {
@@ -212,6 +293,7 @@ impl ComponentSource {
                 dir,
                 shards: shards.into(),
                 affine: None,
+                dense: None,
             }),
             None => Self::single_dev(dir, stem, roots),
         }
@@ -227,66 +309,109 @@ impl ComponentSource {
                 canonical_path,
             }]),
             affine: None,
+            dense: None,
         })
     }
 
     fn affine(
-        spec: &LoadSpec,
+        pack: &RuntimeAffinePack,
+        path: &Path,
         quant: Quant,
         tier: AffineTier,
         component: AffineComponent,
     ) -> Result<Self> {
-        let id = component.id();
-        let WeightsSource::Dir(path) =
-            control::require_component(spec, id, MODEL_ID, tier.label())?
-        else {
-            return Err(Error::Msg(format!(
-                "{MODEL_ID} {} requires a directory for the {id} component",
-                tier.label()
-            )));
-        };
-        let roots = snapshot_shard_roots(path)?;
-        let dir = &roots[0];
-        reject_affine_config_override(dir)?;
-        let shards = validate_component(tier, component, dir).map_err(|error| {
-            Error::Msg(format!(
-                "{MODEL_ID} {} {id} pack at {}: {error}. Install the matching native pack.",
-                tier.label(),
-                path.display()
-            ))
+        let path = std::path::absolute(path)?;
+        let dir = std::fs::canonicalize(&path)?;
+        let shards = validate_component(tier, component, &path)?;
+        let config = pack.pins.get(&path.join("config.json")).ok_or_else(|| {
+            Error::Msg(format!("{MODEL_ID}: selected component config has no seal"))
         })?;
-        let metadata_path = |name: &str| -> Result<ResolvedShardPath> {
-            let loader_path = dir.join(name);
-            let canonical_path = authorized_file(&loader_path, &roots)?;
-            Ok(ResolvedShardPath {
-                loader_path,
-                canonical_path,
-            })
-        };
-        let metadata = [
-            metadata_path("config.json")?,
-            metadata_path(component.index_name())?,
-        ];
-        let files = || shards.iter().chain(&metadata);
-        let pins = retained_affine_pins(spec, path, dir, files())?;
-        let fingerprints = files()
-            .map(|file| {
-                Ok((
-                    file.canonical_path.clone(),
-                    stat_fingerprint(&file.canonical_path, true)?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let pins = pack.pins.values().cloned().collect::<Vec<_>>();
         Ok(Self::Dev {
-            dir: dir.to_owned(),
+            dir,
             shards: shards.into(),
             affine: Some(Arc::new(AffineSource {
                 tier: quant,
-                metadata,
-                fingerprints: fingerprints.into(),
+                config: read_pinned_config(config)?,
                 pins: pins.into(),
             })),
+            dense: None,
         })
+    }
+
+    fn bind_dense(&mut self, spec: &LoadSpec, root: &Path, metadata: &[&str]) -> Result<()> {
+        let Self::Dev {
+            dir, shards, dense, ..
+        } = self
+        else {
+            unreachable!("only Dev components bind")
+        };
+        let canonical_root = std::fs::canonicalize(root)?;
+        let mut pins = Vec::new();
+        for relative in metadata {
+            pins.push(bind_bf16_file(spec, root, relative)?);
+        }
+        let config = read_pinned_config(&pins[0])?;
+        for file in shards.iter() {
+            let base = file
+                .loader_path
+                .strip_prefix(&canonical_root)
+                .map_err(|_| {
+                    Error::Msg(format!(
+                        "{MODEL_ID}: component {} escapes its snapshot",
+                        dir.display()
+                    ))
+                })?;
+            let relative = base.to_string_lossy().replace('\\', "/");
+            let pin = bind_bf16_file(spec, root, &relative)?;
+            if pin.canonical_target_path() != file.canonical_path {
+                return Err(Error::Msg(format!(
+                    "{MODEL_ID}: selected shard moved while sealing"
+                )));
+            }
+            pins.push(pin);
+        }
+        *dense = Some(Arc::new(DenseSource {
+            config,
+            pins: pins.into(),
+        }));
+        Ok(())
+    }
+
+    fn config(&self) -> Option<&serde_json::Value> {
+        match self {
+            Self::Dev {
+                affine: Some(source),
+                ..
+            } => Some(&source.config),
+            Self::Dev {
+                dense: Some(source),
+                ..
+            } => Some(&source.config),
+            _ => None,
+        }
+    }
+
+    fn verify(&self) -> Result<()> {
+        if let Self::Dev {
+            dir,
+            shards,
+            affine,
+            dense,
+        } = self
+        {
+            checked_loader_paths(dir, shards)?;
+            let pins = affine
+                .as_ref()
+                .map(|source| &source.pins)
+                .or_else(|| dense.as_ref().map(|source| &source.pins));
+            if let Some(pins) = pins {
+                for pin in pins.iter() {
+                    pin.verify_unchanged()?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn is_dev(&self) -> bool {
@@ -301,40 +426,23 @@ impl ComponentSource {
         match self {
             Self::Legacy(WeightsSource::Dir(dir)) => Weights::from_dir_cancelable(dir, cancel),
             Self::Legacy(WeightsSource::File(file)) => Weights::from_file_cancelable(file, cancel),
-            Self::Dev {
-                dir,
-                shards,
-                affine,
-            } => {
+            Self::Dev { dir, shards, .. } => {
+                self.verify()?;
                 let paths = checked_loader_paths(dir, shards)?;
-                if let Some(source) = affine {
-                    source.verify(dir)?;
-                }
                 let weights = Weights::from_paths_cancelable(&paths, dir, cancel);
-                if let Some(source) = affine {
-                    checked_loader_paths(dir, shards)?;
-                    source.verify(dir)?;
-                }
+                self.verify()?;
                 weights
             }
         }
     }
 
     pub(crate) fn file_bytes(&self) -> Result<u64> {
-        let Self::Dev {
-            dir,
-            shards,
-            affine,
-        } = self
-        else {
+        let Self::Dev { shards, .. } = self else {
             return Err(Error::Msg(
                 "Ideogram 4.6 snapshot resolution requires Dev weights".into(),
             ));
         };
-        checked_loader_paths(dir, shards)?;
-        if let Some(source) = affine {
-            source.verify(dir)?;
-        }
+        self.verify()?;
         shards.iter().try_fold(0u64, |bytes, shard| {
             Ok(bytes.saturating_add(std::fs::metadata(&shard.canonical_path)?.len()))
         })
@@ -354,77 +462,6 @@ impl ComponentSource {
             })
         })
     }
-}
-
-impl AffineSource {
-    fn verify(&self, dir: &Path) -> Result<()> {
-        reject_affine_config_override(dir)?;
-        checked_loader_paths(dir, &self.metadata)?;
-        for (path, expected) in self.fingerprints.iter() {
-            if stat_fingerprint(path, true)? != *expected {
-                return Err(Error::Msg(format!(
-                    "{MODEL_ID} affine asset {} changed after validation",
-                    path.display()
-                )));
-            }
-        }
-        for pin in self.pins.iter() {
-            pin.verify_unchanged()?;
-        }
-        Ok(())
-    }
-}
-
-// The generic weight planner gives this alternate config precedence. Affine Dev packs declare
-// their tier only in the validated config.json, so a sibling must not shadow it.
-fn reject_affine_config_override(dir: &Path) -> Result<()> {
-    let path = dir.join("quantize_config.json");
-    match std::fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-        Ok(_) => Err(Error::Msg(format!(
-            "{MODEL_ID} affine weights do not accept a separate quantization config at {}",
-            path.display()
-        ))),
-    }
-}
-
-fn retained_affine_pins<'a>(
-    spec: &LoadSpec,
-    component: &Path,
-    dir: &Path,
-    files: impl IntoIterator<Item = &'a ResolvedShardPath>,
-) -> Result<Vec<PinnedWeightsFile>> {
-    let inventory = spec.source_inventory();
-    let prepared = spec.prepared_file_pins();
-    if inventory.is_none() && prepared.is_empty() {
-        return Ok(Vec::new());
-    }
-    let component = std::path::absolute(component)?;
-    let mut pins = Vec::new();
-    for file in files {
-        let relative = file.loader_path.strip_prefix(dir).map_err(|_| {
-            Error::Msg(format!(
-                "{MODEL_ID} selected a file outside {}",
-                dir.display()
-            ))
-        })?;
-        let path = component.join(relative);
-        let pin = match inventory {
-            Some(inventory) => Some(inventory.member_pin(&path)?.ok_or_else(|| {
-                Error::Msg(format!(
-                    "{MODEL_ID} affine asset {} is absent from the prepared source inventory",
-                    path.display()
-                ))
-            })?),
-            None => prepared.get(&path),
-        };
-        if let Some(pin) = pin {
-            pin.verify_unchanged()?;
-            pins.push(pin.clone());
-        }
-    }
-    Ok(pins)
 }
 
 fn component_dir(snapshot: &Path, component: &str) -> Result<PathBuf> {
@@ -617,17 +654,17 @@ fn load_component<T>(
             dir,
             shards,
             affine,
+            ..
         } => {
+            component.verify()?;
             let paths = checked_loader_paths(dir, shards)?;
-            if let Some(source) = affine {
-                source.verify(dir)?;
-            }
-            execute_weight_lifecycle_for_paths(
+            execute_weight_lifecycle_for_selected_paths(
                 WeightPlanBackend::Mlx,
                 plan,
                 component_id,
                 dir,
                 &paths,
+                component.config(),
                 affine.as_ref().map(|source| source.tier),
                 None,
                 &cancel,
@@ -711,10 +748,7 @@ mod tests {
         .unwrap();
         let wrong = absent.with_component("text_encoder", WeightsSource::Dir(text.clone()));
         let error = DevSnapshot::from_spec(&wrong).err().unwrap().to_string();
-        assert!(
-            error.contains("requires the selected affine tier"),
-            "{error}"
-        );
+        assert!(error.contains("transformer"), "{error}");
         let error = DevSnapshot::from_spec(
             &LoadSpec::new(source).with_component("text_encoder", WeightsSource::Dir(text.clone())),
         )
@@ -728,7 +762,7 @@ mod tests {
 
         std::os::unix::fs::symlink("/outside-snapshot", text.join("quantize_config.json")).unwrap();
         let error = DevSnapshot::from_spec(&wrong).err().unwrap().to_string();
-        assert!(error.contains("separate quantization config"), "{error}");
+        assert!(error.contains("transformer"), "{error}");
     }
 
     #[test]
