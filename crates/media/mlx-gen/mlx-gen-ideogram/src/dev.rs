@@ -47,7 +47,7 @@ const LATENT_CHANNELS: i32 = 32;
 // alone. Reuse KL2D's halo tiling and global GroupNorm above the smaller canvas.
 const DENSE_VAE_MAX_PIXELS: u64 = 1024 * 1024;
 
-/// Register a single BF16 DiT plus the Qwen text tower and Flux2 codec.
+/// Register BF16 and stored affine DiT/Qwen weights with the canonical BF16 codec.
 pub fn route() -> gen_core::RouteRecord {
     let mut route = crate::model::route_turbo();
     route.route_id = MODEL_ID;
@@ -69,12 +69,11 @@ pub fn route() -> gen_core::RouteRecord {
     route.structure.upsamplers = Default::default();
     route.structure.adapters = Default::default();
     route.structure.residency.lifetime_graph[1].components = vec!["ideogram_4_6_dit", "flux2_ae"];
-    route.structure.weight_plan.supported_quants = &[];
+    route.structure.weight_plan.supported_quants = &[gen_core::Quant::Q4, gen_core::Quant::Q8];
     route.structure.weight_plan.plan = Some(crate::weight_plan::ideogram_46_weight_plan(MODEL_ID));
     route.structure.output.preview = PreviewSupport::Unsupported;
     route.structure.supported_family_extensions = vec![gen_core::FamilyExtensionKind::Ideogram46];
     let mut memory = memory_strategy::memory_contract_spec("ideogram-4-6-dev");
-    memory.surface_universe = gen_core::RouteMemorySurfaceUniverse::Bf16Only;
     memory.load_rules.validate_supported_quants_from_weight_plan = true;
     memory.load_rules.allow_adapters = false;
     memory.load_rules.allow_pid_when_clean_base = false;
@@ -132,21 +131,23 @@ struct Ideogram46 {
     residency: Residency<Ideogram4TextEncoder, RenderComponents>,
 }
 
-/// Load the official BF16 snapshot through the regular registry entry point.
+/// Load the official BF16 snapshot or an explicitly supplied pair of stored affine components.
 pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
-    if spec.precision != Precision::Bf16 || spec.quantize.is_some() {
-        return Err(Error::Unsupported(format!(
-            "{MODEL_ID} requires dense BF16 weights"
-        )));
-    }
-    if !memory_strategy::clean_base(spec) {
+    if !memory_strategy::clean_base_overlays(spec) {
         return Err(Error::Unsupported(format!(
             "{MODEL_ID} does not accept load overlays"
         )));
     }
     let snapshot = Arc::new(DevSnapshot::from_spec(spec)?);
     let tokenizer = snapshot.load_tokenizer()?;
-    let memory = memory_strategy::memory_strategy_contract(MODEL_ID, spec)?;
+    let route = route();
+    let mode = gen_core::RouteMemoryDerivationMode::Production;
+    route.validate_memory_load(spec, mode)?;
+    let memory = route.derive_memory_contract_with_overrides(
+        spec,
+        mode,
+        memory_strategy::dev_runtime_facts(spec, &snapshot)?,
+    )?;
     let text = Arc::clone(&snapshot);
     let render = Arc::clone(&snapshot);
     let residency = Residency::request_scoped_from_policy(
@@ -160,7 +161,7 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
         },
     )?;
     Ok(Box::new(Ideogram46 {
-        descriptor: descriptor(),
+        descriptor: route.compute_descriptor(),
         spec: spec.clone(),
         memory,
         tokenizer,
@@ -364,6 +365,7 @@ impl Generator for Ideogram46 {
                     "Ideogram46.precision",
                     &self.spec.precision,
                 );
+                mlx_gen::image_execution::policy_debug("Ideogram46.quantize", &self.spec.quantize);
                 let mut progress =
                     |event| mlx_gen::image_execution::without_capture(|| progress(event));
                 let output = self.run(req, execution, &mut progress)?;

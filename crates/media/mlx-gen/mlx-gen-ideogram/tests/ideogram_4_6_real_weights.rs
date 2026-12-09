@@ -2,8 +2,9 @@
 
 use std::path::PathBuf;
 
+use gen_core_family::ideogram_4_6::artifacts::AffineComponent;
 use mlx_gen::gen_core::{GenerationMemory, TransformerComponent};
-use mlx_gen::{LoadShape, LoadSpec, OffloadPolicy, WeightsSource};
+use mlx_gen::{LoadShape, LoadSpec, OffloadPolicy, Quant, WeightsSource};
 
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
@@ -78,4 +79,57 @@ fn verifies_registered_magic_prompt() {
     gen_core_testkit::ideogram_4_6_probe::run_magic_prompt(generator.as_ref(), &output, memory);
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_real_weights::verifies_registered_magic_prompt");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn verifies_registered_q4_generation_and_edit() {
+    run_affine(Quant::Q4);
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_real_weights::verifies_registered_q4_generation_and_edit");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn verifies_registered_q8_generation_and_edit() {
+    run_affine(Quant::Q8);
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_real_weights::verifies_registered_q8_generation_and_edit");
+}
+
+fn run_affine(quant: Quant) {
+    let component = |name| {
+        WeightsSource::Dir(PathBuf::from(
+            std::env::var_os(name).unwrap_or_else(|| panic!("missing pinned {name}")),
+        ))
+    };
+    let output =
+        PathBuf::from(std::env::var_os("MODEL_PROOF_OUTPUT_DIR").expect("proof output directory"));
+    let spec = LoadSpec::new(component("IDEOGRAM_4_6_SNAPSHOT"))
+        .with_quant(quant)
+        .with_component(
+            AffineComponent::Transformer.id(),
+            component("IDEOGRAM_4_6_AFFINE_TRANSFORMER"),
+        )
+        .with_component(
+            AffineComponent::TextEncoder.id(),
+            component("IDEOGRAM_4_6_AFFINE_TEXT_ENCODER"),
+        )
+        .with_offload_policy(OffloadPolicy::Sequential)
+        .with_load_shape(LoadShape::DeferredMaterialization);
+    let generator = mlx_gen_ideogram::provider_registry()
+        .expect("provider registry")
+        .load("ideogram_4_6_dev", &spec)
+        .expect("registered Ideogram 4.6 affine model");
+    gen_core_testkit::ideogram_4_6_probe::run_with_memory(
+        generator.as_ref(),
+        &output,
+        Some(GenerationMemory {
+            stage_residency: true,
+            stream_transformer_blocks: true,
+            transformer_window_size: Some(4),
+            transformer_window_component: Some(TransformerComponent::Dit),
+            ..Default::default()
+        }),
+    );
 }

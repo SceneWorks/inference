@@ -214,6 +214,11 @@ pub fn stages_residency(spec: &LoadSpec) -> bool {
 /// `spec.adapters` — so it is part of the turbo route's own identity rather than a user overlay, and
 /// the turbo cells stay publishable.
 pub(crate) fn clean_base(spec: &LoadSpec) -> bool {
+    clean_base_overlays(spec) && spec.components.is_empty()
+}
+
+/// The Dev snapshot validates its tier-specific named components independently.
+pub(crate) fn clean_base_overlays(spec: &LoadSpec) -> bool {
     spec.adapters.is_empty()
         && spec.pid.is_none()
         && spec.control.is_none()
@@ -221,7 +226,6 @@ pub(crate) fn clean_base(spec: &LoadSpec) -> bool {
         && spec.ip_adapter.is_none()
         && spec.identity.is_none()
         && spec.text_encoder.is_none()
-        && spec.components.is_empty()
 }
 
 /// The component subdirectories whose packed width proves the tier.
@@ -570,26 +574,37 @@ pub(crate) fn runtime_facts(
     spec: &LoadSpec,
 ) -> CoreResult<RouteMemoryRuntimeFacts> {
     validate_provider(provider_id)?;
-    let (footprint, calibration) = if provider_id == crate::dev::MODEL_ID {
+    if provider_id == crate::dev::MODEL_ID {
         let snapshot = crate::loader::DevSnapshot::from_spec(spec)?;
-        let identity = if clean_base(spec)
-            && spec.precision == Precision::Bf16
-            && spec.quantize.is_none()
-            && snapshot.is_dense_bf16()
-        {
-            production_calibration_fingerprint(provider_id, None)
-                .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape))
-        } else {
-            None
-        };
-        (snapshot.footprint()?, identity)
+        return dev_runtime_facts(spec, &snapshot);
+    }
+    Ok(runtime_facts_for_components(
+        crate::model::component_footprint(spec)?,
+        production_calibration_identity(provider_id, spec),
+    ))
+}
+
+pub(crate) fn dev_runtime_facts(
+    spec: &LoadSpec,
+    snapshot: &crate::loader::DevSnapshot,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    let calibration = if clean_base(spec) && spec.quantize.is_none() {
+        production_calibration_fingerprint(crate::dev::MODEL_ID, None)
+            .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape))
     } else {
-        (
-            crate::model::component_footprint(spec)?,
-            production_calibration_identity(provider_id, spec),
-        )
+        None
     };
-    Ok(RouteMemoryRuntimeFacts {
+    Ok(runtime_facts_for_components(
+        snapshot.footprint()?,
+        calibration,
+    ))
+}
+
+fn runtime_facts_for_components(
+    footprint: mlx_gen::PerComponentBytes,
+    calibration: Option<MemoryCalibrationIdentity>,
+) -> RouteMemoryRuntimeFacts {
+    RouteMemoryRuntimeFacts {
         asset_facts: mlx_gen::gen_core::MemoryAssetFacts {
             base_bytes: footprint
                 .text_encoder
@@ -602,7 +617,7 @@ pub(crate) fn runtime_facts(
         },
         calibration_override: Some(calibration),
         ..Default::default()
-    })
+    }
 }
 
 /// The production contract a LOADED Ideogram generator publishes.

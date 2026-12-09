@@ -7,6 +7,7 @@
 //! - `unconditional_transformer`: unconditional DiT for `ideogram_4` (`unconditional_transformer/`),
 //! - `vae`: FLUX.2 AutoencoderKL (`vae/`, dense floor + MLX `OIHW -> OHWI`).
 
+use gen_core_family::ideogram_4_6::artifacts::AffineComponent;
 use mlx_gen::gen_core::checkpoint_codec::WeightEncoding;
 use mlx_gen::gen_core::weight_plan::{
     AlignmentFallback, BlockLayout, ComponentPlan, ComponentTier, DtypeIsland, DtypePolicy,
@@ -156,15 +157,56 @@ fn bf16_tensor(key: impl Into<String>, shape: &[usize]) -> KeyExpectation {
         .with_encodings(vec![WeightEncoding::DenseBf16])
 }
 
+fn dev_tensor(component: AffineComponent, key: &str, shape: &[usize]) -> KeyExpectation {
+    let expectation = bf16_tensor(key, shape);
+    // The exact artifact inspector checks tier and byte layout. Also check the logical shape
+    // after the shared weight planner resolves a stored affine projection.
+    if key
+        .strip_suffix(".weight")
+        .is_some_and(|base| component.should_pack(base))
+    {
+        expectation.with_encodings(vec![WeightEncoding::DenseBf16, WeightEncoding::MlxAffine])
+    } else {
+        expectation
+    }
+}
+
 fn text_encoder_component_46() -> ComponentPlan {
     let mut component = text_encoder_component();
     component.dtype_policy.islands.clear();
     component.quant_predicate = QuantPredicate::disabled();
     let cfg = crate::config::Ideogram4TextEncoderConfig::qwen3_vl_8b();
-    component.expectations.required_keys = vec![bf16_tensor(
+    let hidden = cfg.hidden_size as usize;
+    let head = cfg.head_dim as usize;
+    let kv = cfg.num_kv_heads as usize * head;
+    let intermediate = cfg.intermediate_size as usize;
+    let block: [(&str, &[usize]); 11] = [
+        ("input_layernorm.weight", &[hidden]),
+        ("post_attention_layernorm.weight", &[hidden]),
+        ("self_attn.q_norm.weight", &[head]),
+        ("self_attn.k_norm.weight", &[head]),
+        ("self_attn.q_proj.weight", &[hidden, hidden]),
+        ("self_attn.k_proj.weight", &[kv, hidden]),
+        ("self_attn.v_proj.weight", &[kv, hidden]),
+        ("self_attn.o_proj.weight", &[hidden, hidden]),
+        ("mlp.gate_proj.weight", &[intermediate, hidden]),
+        ("mlp.up_proj.weight", &[intermediate, hidden]),
+        ("mlp.down_proj.weight", &[hidden, intermediate]),
+    ];
+    component.expectations.required_keys = std::iter::once(bf16_tensor(
         "language_model.embed_tokens.weight",
-        &[cfg.vocab_size as usize, cfg.hidden_size as usize],
-    )];
+        &[cfg.vocab_size as usize, hidden],
+    ))
+    .chain((0..cfg.num_layers).flat_map(|layer| {
+        block.into_iter().map(move |(key, shape)| {
+            dev_tensor(
+                AffineComponent::TextEncoder,
+                &format!("language_model.layers.{layer}.{key}"),
+                shape,
+            )
+        })
+    }))
+    .collect();
     component
 }
 
@@ -221,11 +263,15 @@ fn dit_component_46() -> ComponentPlan {
     ];
     component.expectations.required_keys = trunk
         .into_iter()
-        .map(|(key, shape)| bf16_tensor(key, shape))
+        .map(|(key, shape)| dev_tensor(AffineComponent::Transformer, key, shape))
         .chain((0..cfg.num_layers).flat_map(|i| {
-            block
-                .into_iter()
-                .map(move |(key, shape)| bf16_tensor(format!("layers.{i}.{key}"), shape))
+            block.into_iter().map(move |(key, shape)| {
+                dev_tensor(
+                    AffineComponent::Transformer,
+                    &format!("layers.{i}.{key}"),
+                    shape,
+                )
+            })
         }))
         .collect();
     component.expectations.require_all_indexed_blocks = true;
@@ -301,10 +347,11 @@ mod tests {
     }
 
     #[test]
-    fn quality_and_turbo_routes_carry_valid_weight_plans() {
+    fn registered_routes_carry_valid_weight_plans() {
         for (route, expected_components) in [
             (crate::model::route_quality(), 4),
             (crate::model::route_turbo(), 3),
+            (crate::dev::route(), 3),
         ] {
             let plan = route
                 .structure
@@ -315,6 +362,10 @@ mod tests {
             plan.validate_definition().unwrap();
             assert_eq!(plan.components.len(), expected_components);
             mlx_gen::gen_core::verify_route_conformance(&route).unwrap();
+            assert_eq!(
+                route.compute_descriptor().capabilities.supported_quants,
+                &[Quant::Q4, Quant::Q8]
+            );
         }
     }
 
@@ -361,6 +412,84 @@ mod tests {
             let index = wrong.iter().position(|entry| entry.name == name).unwrap();
             wrong[index] = hdr(name, dtype, shape);
             assert!(compile(wrong).is_err(), "{name} accepted invalid storage");
+        }
+    }
+
+    #[test]
+    fn dev_selected_affine_plans_bind_storage_and_preserve_dense_islands() {
+        use gen_core_family::ideogram_4_6::artifacts::{AffineTier, AFFINE_GROUP_SIZE};
+        use mlx_gen::gen_core::weight_plan::PlannedTensorCodec;
+
+        let codecs = CheckpointCodecRegistry::weight_plan_default();
+        for (tier, quant) in [(AffineTier::Q4, Quant::Q4), (AffineTier::Q8, Quant::Q8)] {
+            for component in [AffineComponent::TextEncoder, AffineComponent::Transformer] {
+                let plan = match component {
+                    AffineComponent::TextEncoder => ideogram_text_encoder_plan_for(true),
+                    AffineComponent::Transformer => {
+                        ideogram_transformer_plan_for("transformer", true)
+                    }
+                };
+                let mut headers = Vec::new();
+                let mut packed_count = 0;
+                for entry in &plan.components[0].expectations.required_keys {
+                    let key = &entry.logical_key;
+                    let shape = entry.expected_shape.as_ref().unwrap();
+                    if let Some(base) = key
+                        .strip_suffix(".weight")
+                        .filter(|base| component.should_pack(base))
+                    {
+                        let (codes, sides) = tier.packed_shapes(shape[0], shape[1]).unwrap();
+                        headers.push(hdr(key, StoredDtype::U32, codes.to_vec()));
+                        for companion in ["scales", "biases"] {
+                            headers.push(hdr(
+                                &format!("{base}.{companion}"),
+                                StoredDtype::BF16,
+                                sides.to_vec(),
+                            ));
+                        }
+                        packed_count += 1;
+                    } else {
+                        headers.push(hdr(key, StoredDtype::BF16, shape.clone()));
+                    }
+                }
+                let inv = HeaderInventory::new().with_component(
+                    ComponentHeaderInventory::from_headers(
+                        component.id(),
+                        SourceDialect::SplitTier,
+                        headers,
+                    )
+                    .with_config(serde_json::json!({
+                        "quantization": {"bits": tier.bits(), "group_size": AFFINE_GROUP_SIZE}
+                    })),
+                );
+                let compiled = compile_weight_plan(
+                    &plan,
+                    &inv,
+                    &codecs,
+                    WeightPlanCompileTarget::new(WeightPlanBackend::Mlx, Some(quant)),
+                )
+                .unwrap();
+                let tensors = &compiled.component(component.id()).unwrap().tensors;
+                assert_eq!(packed_count, component.packed_matrix_count());
+                assert_eq!(
+                    packed_count,
+                    tensors.iter().filter(|tensor| matches!(
+                        tensor.codec,
+                        PlannedTensorCodec::MlxAffine { bits, group_size: AFFINE_GROUP_SIZE, .. }
+                            if bits == tier.bits()
+                    )).count()
+                );
+                let island = match component {
+                    AffineComponent::TextEncoder => "language_model.embed_tokens.weight",
+                    AffineComponent::Transformer => "reference_latent_indicator.weight",
+                };
+                let entry = tensors
+                    .iter()
+                    .find(|tensor| tensor.logical_key == island)
+                    .unwrap();
+                assert!(matches!(entry.codec, PlannedTensorCodec::Dense));
+                assert_eq!(entry.planned_dtype, "bf16");
+            }
         }
     }
 
