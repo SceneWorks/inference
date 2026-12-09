@@ -21,6 +21,18 @@ fn verifies_registered_generation_and_edit() {
 
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
+fn verifies_registered_4096_generation() {
+    let generator = candle_gen_ideogram::provider_registry()
+        .expect("provider registry")
+        .load("ideogram_4_6_dev", &dev_spec())
+        .expect("registered Ideogram 4.6 model");
+    gen_core_testkit::ideogram_4_6_probe::run_4k(generator.as_ref(), &output());
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_4096_generation");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
 fn verifies_registered_magic_prompt() {
     let output = output();
     let generator = candle_gen_ideogram::provider_registry()

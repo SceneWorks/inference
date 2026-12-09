@@ -321263,5 +321263,87 @@
     },
     "required_cuda_physical_index": 1,
     "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_training_real::trains_edit_pair_and_reloads"
+  },
+  {
+    "package": "candle-gen-ideogram",
+    "target": "ideogram_4_6_real_weights",
+    "target_kind": "test",
+    "fqn": "verifies_registered_4096_generation",
+    "source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "ideogram_4_6_real_weights",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Official Ideogram 4.6 Dev BF16, raw prompt, seed 42, 4096\u00d74096 native output and default 12-step schedule.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_4096_generation and gen-core-testkit::ideogram_4_6_probe::run_4k",
+    "required_environment": [
+      "IDEOGRAM_4_6_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "IDEOGRAM_4_6_SNAPSHOT",
+        "pin": "ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493",
+        "gated": true
+      }
+    ],
+    "device_witness": "Selected device at the successful learned backend tensor boundary.",
+    "output_contract": "Complete the native schedule and save one non-uniform RGB image of exactly 4096\u00d74096.",
+    "output_artifacts": [
+      "generation-4096.png"
+    ],
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_4096_generation",
+      "requirements": [
+        {
+          "slot": "ideogram-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "ideogram-components",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::multi"
+          ],
+          "minimum_collections": 3,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "ideogram-transformer-index",
+          "role": "configuration",
+          "readers": [
+            "gen-core::safetensors_shards::resolve_indexed_safetensors_shards/index-present-used"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "required_cuda_physical_index": 1
   }
 ]

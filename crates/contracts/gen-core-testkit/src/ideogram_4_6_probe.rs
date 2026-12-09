@@ -30,6 +30,20 @@ pub fn run(generator: &dyn Generator, output: &Path) {
     run_with_memory(generator, output, None);
 }
 
+/// Verify one complete native 4K render through the registered production route.
+pub fn run_4k(generator: &dyn Generator, output: &Path) {
+    assert_eq!(generator.descriptor().id, "ideogram_4_6_dev");
+    let request = GenerationRequest {
+        prompt: "A blue ceramic vase beside a red book in a sunlit room.".into(),
+        width: 4096,
+        height: 4096,
+        seed: Some(SEED),
+        ..Default::default()
+    };
+    let image = render(generator, &request, (4096, 4096));
+    save(output, "generation-4096.png", image);
+}
+
 /// Run the same scenario and assertions with the proof case's source-fixed memory controls.
 pub fn run_with_memory(generator: &dyn Generator, output: &Path, memory: Option<GenerationMemory>) {
     assert_eq!(generator.descriptor().id, "ideogram_4_6_dev");
