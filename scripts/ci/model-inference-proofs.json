@@ -320827,5 +320827,441 @@
       ]
     },
     "required_cuda_physical_index": 1
+  },
+  {
+    "package": "mlx-gen-ideogram",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "ideogram_4_6_real_weights::trains_captioned_and_reloads",
+    "source": "crates/media/mlx-gen/mlx-gen-ideogram/tests/ideogram_4_6_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Official gated Ideogram 4.6 Dev BF16 snapshot with a procedurally generated target and caption. Four optimizer updates at native 256\u00d7256 on four independently targeted modules.",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::trains_captioned_and_reloads and gen-core-testkit::ideogram_4_6_training_probe",
+    "required_environment": [
+      "IDEOGRAM_4_6_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "IDEOGRAM_4_6_SNAPSHOT",
+        "pin": "ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493",
+        "gated": true
+      }
+    ],
+    "device_witness": "Selected device at the successful learned backend tensor boundary.",
+    "output_contract": "Compare base, raw LoRA, guided LoRA and EMA LoRA from fresh registered generators. Preserve synthetic inputs, output pixels, optimizer/checkpoint results and raw/EMA digests.",
+    "output_artifacts": [
+      "target.png",
+      "base.png",
+      "lora.png",
+      "guided.png",
+      "ema.png",
+      "metrics.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::trains_captioned_and_reloads",
+      "requirements": [
+        {
+          "slot": "ideogram-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "ideogram-components",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 3,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "ideogram-transformer-index",
+          "role": "configuration",
+          "readers": [
+            "gen-core::safetensors_shards::resolve_indexed_safetensors_shards/index-present-used"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "procedural-training-images",
+          "role": "reference",
+          "readers": [
+            "crates/media/mlx-gen/src/train/dataset.rs::decode_image/image::open"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "trained-raw-and-ema-adapters",
+          "role": "artifact-input",
+          "readers": [
+            "mlx-gen-ideogram::DevAdapters::install"
+          ],
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "mlx-gen-ideogram",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "ideogram_4_6_real_weights::trains_edit_pair_and_reloads",
+    "source": "crates/media/mlx-gen/mlx-gen-ideogram/tests/ideogram_4_6_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Official gated Ideogram 4.6 Dev BF16 snapshot with a procedurally generated ordered reference, target and edit instruction. Four optimizer updates at native 256\u00d7256 on four independently targeted modules.",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::trains_edit_pair_and_reloads and gen-core-testkit::ideogram_4_6_training_probe",
+    "required_environment": [
+      "IDEOGRAM_4_6_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "IDEOGRAM_4_6_SNAPSHOT",
+        "pin": "ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493",
+        "gated": true
+      }
+    ],
+    "device_witness": "Selected device at the successful learned backend tensor boundary.",
+    "output_contract": "Compare base, raw LoRA, guided LoRA and EMA LoRA from fresh registered generators. Preserve synthetic inputs, output pixels, optimizer/checkpoint results and raw/EMA digests.",
+    "output_artifacts": [
+      "target.png",
+      "base.png",
+      "lora.png",
+      "guided.png",
+      "ema.png",
+      "metrics.json",
+      "reference.png"
+    ],
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::trains_edit_pair_and_reloads",
+      "requirements": [
+        {
+          "slot": "ideogram-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "ideogram-components",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 3,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "ideogram-transformer-index",
+          "role": "configuration",
+          "readers": [
+            "gen-core::safetensors_shards::resolve_indexed_safetensors_shards/index-present-used"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "procedural-training-images",
+          "role": "reference",
+          "readers": [
+            "crates/media/mlx-gen/src/train/dataset.rs::decode_image/image::open"
+          ],
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "trained-raw-and-ema-adapters",
+          "role": "artifact-input",
+          "readers": [
+            "mlx-gen-ideogram::DevAdapters::install"
+          ],
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-gen-ideogram",
+    "target": "ideogram_4_6_training_real",
+    "target_kind": "test",
+    "fqn": "trains_captioned_and_reloads",
+    "source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs",
+    "cargo_target_metadata": {
+      "name": "ideogram_4_6_training_real",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Official gated Ideogram 4.6 Dev BF16 snapshot with a procedurally generated target and caption. Four optimizer updates at native 256\u00d7256 on four independently targeted modules.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs::trains_captioned_and_reloads and gen-core-testkit::ideogram_4_6_training_probe",
+    "required_environment": [
+      "IDEOGRAM_4_6_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "IDEOGRAM_4_6_SNAPSHOT",
+        "pin": "ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493",
+        "gated": true
+      }
+    ],
+    "device_witness": "Selected device at the successful learned backend tensor boundary.",
+    "output_contract": "Compare base, raw LoRA, guided LoRA and EMA LoRA from fresh registered generators. Preserve synthetic inputs, output pixels, optimizer/checkpoint results and raw/EMA digests.",
+    "output_artifacts": [
+      "target.png",
+      "base.png",
+      "lora.png",
+      "guided.png",
+      "ema.png",
+      "metrics.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs::trains_captioned_and_reloads",
+      "requirements": [
+        {
+          "slot": "ideogram-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "ideogram-components",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::multi"
+          ],
+          "minimum_collections": 3,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "ideogram-transformer-index",
+          "role": "configuration",
+          "readers": [
+            "gen-core::safetensors_shards::resolve_indexed_safetensors_shards/index-present-used"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "procedural-training-images",
+          "role": "reference",
+          "readers": [
+            "candle-gen::train::dataset::decode_rgb_oriented/ImageReader::open"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "trained-raw-and-ema-adapters",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen-ideogram::adapters_dev::open_adapter/File::open"
+          ],
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "required_cuda_physical_index": 1,
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_training_real::trains_captioned_and_reloads"
+  },
+  {
+    "package": "candle-gen-ideogram",
+    "target": "ideogram_4_6_training_real",
+    "target_kind": "test",
+    "fqn": "trains_edit_pair_and_reloads",
+    "source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs",
+    "cargo_target_metadata": {
+      "name": "ideogram_4_6_training_real",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Official gated Ideogram 4.6 Dev BF16 snapshot with a procedurally generated ordered reference, target and edit instruction. Four optimizer updates at native 256\u00d7256 on four independently targeted modules.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs::trains_edit_pair_and_reloads and gen-core-testkit::ideogram_4_6_training_probe",
+    "required_environment": [
+      "IDEOGRAM_4_6_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "IDEOGRAM_4_6_SNAPSHOT",
+        "pin": "ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493",
+        "gated": true
+      }
+    ],
+    "device_witness": "Selected device at the successful learned backend tensor boundary.",
+    "output_contract": "Compare base, raw LoRA, guided LoRA and EMA LoRA from fresh registered generators. Preserve synthetic inputs, output pixels, optimizer/checkpoint results and raw/EMA digests.",
+    "output_artifacts": [
+      "target.png",
+      "base.png",
+      "lora.png",
+      "guided.png",
+      "ema.png",
+      "metrics.json",
+      "reference.png"
+    ],
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs::trains_edit_pair_and_reloads",
+      "requirements": [
+        {
+          "slot": "ideogram-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "ideogram-components",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::multi"
+          ],
+          "minimum_collections": 3,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "ideogram-transformer-index",
+          "role": "configuration",
+          "readers": [
+            "gen-core::safetensors_shards::resolve_indexed_safetensors_shards/index-present-used"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "procedural-training-images",
+          "role": "reference",
+          "readers": [
+            "candle-gen::train::dataset::decode_rgb_oriented/ImageReader::open"
+          ],
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "trained-raw-and-ema-adapters",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen-ideogram::adapters_dev::open_adapter/File::open"
+          ],
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "required_cuda_physical_index": 1,
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_training_real::trains_edit_pair_and_reloads"
   }
 ]
