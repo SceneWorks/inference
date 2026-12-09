@@ -16,6 +16,8 @@ pub const TRANSFORMER_COMPONENT: &str = "transformer";
 pub const TEXT_ENCODER_COMPONENT: &str = "text_encoder";
 pub const LICENSE_FILE: &str = "model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL";
 pub const NOTICE_FILE: &str = "Notice";
+/// Optional LoadSpec directory slot for admitting pack-level metadata beside both components.
+pub const AFFINE_PACK_COMPONENT: &str = "ideogram_4_6_affine_pack";
 pub const PACK_MANIFEST: &str = "ideogram-affine-pack.json";
 pub const MODIFIED_NOTICE: &str =
     "SceneWorks modified this file for its Ideogram 4.6 Dev affine weight conversion.";

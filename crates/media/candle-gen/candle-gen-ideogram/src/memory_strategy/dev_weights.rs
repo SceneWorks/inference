@@ -81,7 +81,11 @@ pub(crate) fn selected_tier(spec: &LoadSpec) -> Result<DevTier> {
         let tier = AffineTier::from_quant(quant).ok_or_else(|| {
             Error::Unsupported("Ideogram 4.6 quantize selects Q4 or Q8 only".into())
         })?;
-        if keys.len() == 2
+        let has_pack_root = matches!(
+            keys.get(artifacts::AFFINE_PACK_COMPONENT),
+            Some(WeightsSource::Dir(_))
+        );
+        if keys.len() == 2 + usize::from(has_pack_root)
             && AffineComponent::ALL
                 .iter()
                 .all(|part| matches!(keys.get(part.id()), Some(WeightsSource::Dir(_))))
@@ -643,6 +647,20 @@ mod tests {
             selected_tier(&spec).unwrap(),
             DevTier::Affine(AffineTier::Q4)
         );
+        spec.components.insert(
+            artifacts::AFFINE_PACK_COMPONENT.into(),
+            WeightsSource::Dir("pack-root".into()),
+        );
+        assert_eq!(
+            selected_tier(&spec).unwrap(),
+            DevTier::Affine(AffineTier::Q4)
+        );
+        spec.components.insert(
+            artifacts::AFFINE_PACK_COMPONENT.into(),
+            WeightsSource::File("manifest".into()),
+        );
+        assert!(selected_tier(&spec).is_err());
+        spec.components.remove(artifacts::AFFINE_PACK_COMPONENT);
         spec.components
             .insert(FP8_SNAPSHOT.into(), WeightsSource::Dir("fp8".into()));
         assert!(selected_tier(&spec).is_err());

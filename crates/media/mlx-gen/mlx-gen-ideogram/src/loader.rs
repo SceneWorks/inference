@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use gen_core_family::ideogram_4_6::artifacts::{
     bind_bf16_file, bind_runtime_pack, validate_component, AffineComponent, AffineTier,
-    RuntimeAffinePack, LICENSE_FILE,
+    RuntimeAffinePack, AFFINE_PACK_COMPONENT, LICENSE_FILE,
 };
 use gen_core_family::ideogram_4_6::MODEL_ID;
 use mlx_gen::codecs::kl2d::{AutoencoderKl2d, Kl2dComputeDtype, Kl2dConfig};
@@ -140,7 +140,11 @@ impl DevSnapshot {
         })?;
         let text = AffineComponent::TextEncoder;
         let transformer = AffineComponent::Transformer;
-        control::reject_unknown_components(spec, &[text.id(), transformer.id()], MODEL_ID)?;
+        control::reject_unknown_components(
+            spec,
+            &[text.id(), transformer.id(), AFFINE_PACK_COMPONENT],
+            MODEL_ID,
+        )?;
         let source_dir = |component: AffineComponent| -> Result<&Path> {
             let WeightsSource::Dir(path) =
                 control::require_component(spec, component.id(), MODEL_ID, tier.label())?

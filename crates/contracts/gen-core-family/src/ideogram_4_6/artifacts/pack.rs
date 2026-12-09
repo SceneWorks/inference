@@ -174,6 +174,14 @@ pub fn bind_runtime_pack(
     if dit != root.join(&dit_suffix) || text != root.join(&text_suffix) {
         return Err(invalid());
     }
+    if let Some(source) = spec.components.get(super::AFFINE_PACK_COMPONENT) {
+        let gen_core::WeightsSource::Dir(path) = source else {
+            return Err(invalid());
+        };
+        if std::path::absolute(path)? != root {
+            return Err(invalid());
+        }
+    }
     let canonical = fs::canonicalize(root)?;
     if fs::canonicalize(&dit)? != canonical.join(&dit_suffix)
         || fs::canonicalize(&text)? != canonical.join(&text_suffix)
