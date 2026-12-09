@@ -335,6 +335,7 @@ pub fn validate_request(backend: &'static str, req: &TrainingRequest) -> Result<
         ));
     }
     if cfg.rank == 0
+        || i32::try_from(cfg.rank).is_err()
         || !cfg.alpha.is_finite()
         || !cfg.learning_rate.is_finite()
         || cfg.learning_rate <= 0.0
@@ -353,7 +354,9 @@ pub fn validate_request(backend: &'static str, req: &TrainingRequest) -> Result<
     } else {
         TrainingMode::Captioned
     };
+    let grid = u64::from(cfg.resolution / OUTPUT_GRID);
     if cfg.resolution == 0
+        || grid * grid + MAX_TEXT_TOKENS as u64 > i32::MAX as u64
         || !cfg.resolution.is_multiple_of(OUTPUT_GRID)
         || !cfg.aspect_ratio_buckets.is_empty()
     {
@@ -466,6 +469,8 @@ mod tests {
             // independently and charged to the conditioning budget after its dimensions are read.
             req.config.resolution = 2064;
             assert!(validate_request(backend, &req).is_ok());
+            req.config.resolution = u32::MAX - 15;
+            assert!(validate_request(backend, &req).is_err());
             req.config.resolution = 1033;
             assert!(validate_request(backend, &req).is_err());
             req.config.resolution = 1024;
