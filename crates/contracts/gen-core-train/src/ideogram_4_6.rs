@@ -437,11 +437,11 @@ mod tests {
             -0.5, 0., 0., 2., 3.5, 1., 1., 4.5, 1.5, 2., 2., 3., 4.5, 2., 2., 5.,
         ]);
         let rows = generated_rows(5, 3, 2).unwrap();
-        assert_eq!(
-            velocity_mse(&predicted[rows.start * 8..rows.end * 8], &clean, &noise).unwrap(),
-            1.3125
-        );
-        assert_eq!(velocity_mse(&[1.0078125], &[0.], &[0.]).unwrap(), 1.015686);
+        let generated_mse =
+            velocity_mse(&predicted[rows.start * 8..rows.end * 8], &clean, &noise).unwrap();
+        let small_mse = velocity_mse(&[1.0078125], &[0.], &[0.]).unwrap();
+        assert_eq!(generated_mse, 1.3125);
+        assert_eq!(small_mse, 1.015686);
         assert!(generated_rows(5, 2, 2).is_err());
         assert_eq!(TrainingStep { sigma: 0.25 }.noisy_latent(1.5, -1.), 0.875);
     }
