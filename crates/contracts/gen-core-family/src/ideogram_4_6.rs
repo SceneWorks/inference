@@ -63,6 +63,18 @@ pub struct Plan<'a> {
     schedule: LogitNormalSchedule,
 }
 
+/// Dimensions used to admit an ordered-reference request before decoding the source images.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GeometryPlan {
+    /// Internal canvas, in pixels.
+    pub generation_size: Size,
+    /// Dimensions delivered to the caller, in pixels.
+    pub output_size: Size,
+    /// Snapped dimensions of each reference in input order.
+    pub references: Vec<Size>,
+    pub reference_tokens: usize,
+}
+
 impl Plan<'_> {
     pub fn schedule(&self) -> LogitNormalSchedule {
         self.schedule
@@ -141,69 +153,42 @@ pub fn plan_request(req: &GenerationRequest) -> Result<Plan<'_>> {
             "{MODEL_ID}: use ordered image references without an img2img source or strength"
         )));
     }
-    let mut references = Vec::new();
-    let mut reference_tokens = 0;
+    let mut images = Vec::new();
     let unsupported_conditioning = || {
         Error::Unsupported(format!(
             "{MODEL_ID}: use ordered RGB image references with no per-reference strength"
         ))
     };
-    let mut append = |image| -> Result<()> {
-        let label = format!("reference {} (before resize)", references.len() + 1);
-        validate_rgb(image, &label)?;
-        let size = snap_reference_size(image.width, image.height);
-        check_image_size(
-            size,
-            &format!(
-                "reference {} ({}×{} before resize)",
-                references.len() + 1,
-                image.width,
-                image.height
-            ),
-        )?;
-        reference_tokens += (size.0 / REFERENCE_GRID * (size.1 / REFERENCE_GRID)) as usize;
-        if reference_tokens > MAX_REFERENCE_TOKENS {
-            return Err(Error::Msg(format!(
-                "{MODEL_ID}: adding reference {} requires {reference_tokens} reference tokens, exceeding the {MAX_REFERENCE_TOKENS} token limit",
-                references.len() + 1
-            )));
-        }
-        references.push(Reference { image, size });
-        Ok(())
-    };
     for condition in &req.conditioning {
         match condition {
             Conditioning::Reference { image, strength } if strength.is_none_or(|v| v == 1.0) => {
-                append(image)?;
+                images.push(image);
             }
-            Conditioning::MultiReference { images } if !images.is_empty() => {
-                for image in images {
-                    append(image)?;
-                }
+            Conditioning::MultiReference { images: ordered } if !ordered.is_empty() => {
+                images.extend(ordered);
             }
             _ => return Err(unsupported_conditioning()),
         }
     }
-
-    let (generation_size, output_size) = match (req.width, req.height) {
-        (0, 0) => {
-            let first = references.first().ok_or_else(|| {
-                Error::Msg(format!(
-                    "{MODEL_ID}: specify width and height when there are no reference images"
-                ))
-            })?;
-            (first.size, (first.image.width, first.image.height))
-        }
-        (0, _) | (_, 0) => {
-            return Err(Error::Msg(format!(
-                "{MODEL_ID}: specify both width and height or omit both"
-            )));
-        }
-        size => {
-            validate_output_size(size.0, size.1)?;
-            (size, size)
-        }
-    };
+    let original_sizes = images
+        .iter()
+        .enumerate()
+        .map(|(index, image)| {
+            validate_rgb(image, &format!("reference {} (before resize)", index + 1))?;
+            Ok((image.width, image.height))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let GeometryPlan {
+        generation_size,
+        output_size,
+        references: snapped,
+        ..
+    } = plan_geometry((req.width, req.height), &original_sizes)?;
+    let references = images
+        .into_iter()
+        .zip(snapped)
+        .map(|(image, size)| Reference { image, size })
+        .collect();
 
     let options = req.extensions.ideogram_4_6.unwrap_or_default();
     let std = options.std.unwrap_or(2.25);
@@ -224,6 +209,57 @@ pub fn plan_request(req: &GenerationRequest) -> Result<Plan<'_>> {
             f64::from(std),
             f64::from(options.alpha.unwrap_or(0.25)),
         ),
+    })
+}
+
+/// Compile the same dimensions and reference token limits used by the native renderer.
+pub fn plan_geometry(requested: Size, references: &[Size]) -> Result<GeometryPlan> {
+    let mut snapped = Vec::new();
+    let mut reference_tokens = 0;
+    for (index, &(width, height)) in references.iter().enumerate() {
+        let ordinal = index + 1;
+        if width == 0 || height == 0 {
+            return Err(Error::Msg(format!(
+                "{MODEL_ID}: reference {ordinal} must have nonzero width and height"
+            )));
+        }
+        let size = snap_reference_size(width, height);
+        check_image_size(
+            size,
+            &format!("reference {ordinal} ({width}×{height} before resize)"),
+        )?;
+        reference_tokens += (size.0 / REFERENCE_GRID * (size.1 / REFERENCE_GRID)) as usize;
+        if reference_tokens > MAX_REFERENCE_TOKENS {
+            return Err(Error::Msg(format!(
+                "{MODEL_ID}: adding reference {ordinal} requires {reference_tokens} reference tokens, exceeding the {MAX_REFERENCE_TOKENS} token limit"
+            )));
+        }
+        snapped.push(size);
+    }
+    let (generation_size, output_size) = match requested {
+        (0, 0) => {
+            let first = references.first().ok_or_else(|| {
+                Error::Msg(format!(
+                    "{MODEL_ID}: specify width and height when there are no reference images"
+                ))
+            })?;
+            (snapped[0], *first)
+        }
+        (0, _) | (_, 0) => {
+            return Err(Error::Msg(format!(
+                "{MODEL_ID}: specify both width and height or omit both"
+            )));
+        }
+        size => {
+            validate_output_size(size.0, size.1)?;
+            (size, size)
+        }
+    };
+    Ok(GeometryPlan {
+        generation_size,
+        output_size,
+        references: snapped,
+        reference_tokens,
     })
 }
 
@@ -427,6 +463,22 @@ mod tests {
         assert_eq!(explicit.output_size, explicit.generation_size);
         assert_eq!(snap_reference_size(10000, 10000), (4096, 4096));
         assert_eq!(snap_reference_size(6000, 4000), (4992, 3328));
+    }
+
+    #[test]
+    fn dimension_only_plan_keeps_original_output_and_counts_duplicate_slots() {
+        let sizes = [(300, 264), (320, 256), (300, 264)];
+        let plan = plan_geometry((0, 0), &sizes).unwrap();
+        assert_eq!(plan.generation_size, (288, 256));
+        assert_eq!(plan.output_size, (300, 264));
+        assert_eq!(plan.references, [(288, 256), (320, 256), (288, 256)]);
+        assert_eq!(plan.reference_tokens, 224);
+        assert!(plan_geometry((0, 256), &sizes).is_err());
+        assert!(plan_geometry((256, 256), &[(0, 256)]).is_err());
+        let error = plan_geometry((0, 0), &[(4096, 4096), (4096, 4096)]).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("adding reference 2 requires 32768"));
     }
 
     #[test]
