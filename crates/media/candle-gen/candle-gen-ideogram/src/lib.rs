@@ -30,6 +30,7 @@ const _: fn() = || {
 };
 
 pub mod adapters;
+mod adapters_dev;
 pub mod config;
 pub mod loader;
 mod memory_strategy;
@@ -38,6 +39,7 @@ pub mod preview;
 pub mod quant;
 pub mod scheduler;
 pub mod text_encoder;
+pub mod training;
 pub mod transformer;
 pub mod weight_plan;
 
@@ -785,6 +787,9 @@ fn build(
             descriptor.id
         )));
     }
+    if provider_id == MODEL_ID_DEV {
+        adapters_dev::validate_adapters(&spec.adapters)?;
+    }
     let device = candle_gen::default_device()?;
     if provider_id == MODEL_ID_DEV {
         memory_strategy::dev_weights::selected_tier(spec)?.validate_device(&device)?;
@@ -863,6 +868,7 @@ pub fn register_providers(
         .register_route(route_quality())
         .register_route(route_turbo())
         .register_route(route_dev())
+        .register_trainer(training::TRAINER_REGISTRATION)
 }
 
 fn quality_memory_contract(spec: &LoadSpec) -> gen_core::Result<gen_core::MemoryProviderContract> {

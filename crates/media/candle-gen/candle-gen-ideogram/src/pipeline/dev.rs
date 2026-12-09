@@ -37,7 +37,7 @@ pub(crate) fn load_resident(
     })
 }
 
-fn load_text(weights: &DevWeights, device: &Device) -> CResult<Ideogram4TextEncoder> {
+pub(crate) fn load_text(weights: &DevWeights, device: &Device) -> CResult<Ideogram4TextEncoder> {
     let text = &weights.text_encoder;
     text.read_verified(|| {
         Ok(Ideogram4TextEncoder::load(
@@ -55,7 +55,7 @@ fn load_text(weights: &DevWeights, device: &Device) -> CResult<Ideogram4TextEnco
     })
 }
 
-fn load_vae(
+pub(crate) fn load_vae(
     weights: &DevWeights,
     device: &Device,
     encoder: bool,
@@ -88,7 +88,7 @@ fn load_vae(
     })
 }
 
-fn load_transformer(
+pub(crate) fn load_transformer(
     weights: &DevWeights,
     device: &Device,
     adapters: &[AdapterSpec],
@@ -117,10 +117,10 @@ fn load_transformer(
             )?);
         }
         let mut transformer = Ideogram4Transformer::load_resident(&weights, &dit, true)?;
-        candle_gen::quant::install_dotted_adapters(
-            "ideogram 4.6 dev",
+        crate::adapters_dev::install(
             adapters,
             device,
+            |_| true,
             |visitor| transformer.visit_adaptable_mut(visitor),
         )?;
         Ok(transformer)
@@ -175,7 +175,7 @@ fn reference_encode_tile_edge(width: u32, height: u32, stage_residency: bool) ->
         .then_some(crate::memory_strategy::DECODE_TILE_EDGE as usize)
 }
 
-fn encode_references(
+pub(crate) fn encode_references(
     vae: &AutoencoderKl2d,
     plan: &Plan<'_>,
     req: &GenerationRequest,
@@ -235,6 +235,75 @@ fn pack_reference(latent: &Tensor, patch: usize) -> candle_gen::candle_core::Res
         .permute((0, 2, 4, 3, 5, 1))?
         .contiguous()?
         .reshape((batch, grid_h * grid_w, patch * patch * channels))
+}
+
+/// Frozen posterior-mode target, normalized in the same patch/channel order as Dev decoding.
+pub(crate) fn encode_training_target(
+    vae: &AutoencoderKl2d,
+    pixels: &Tensor,
+    cancel: &CancelFlag,
+) -> CResult<Tensor> {
+    let (_, _, height, width) = pixels.dims4()?;
+    let hooks = VaeAttentionBudget(candle_gen::ATTN_SCORES_BUDGET);
+    let pixels = pixels.to_dtype(DType::BF16)?;
+    let mean = if let Some(edge) = reference_encode_tile_edge(width as u32, height as u32, true) {
+        vae.encode_moments_nchw_tiled(&pixels, edge, Some(cancel), &hooks)?
+            .narrow(1, 0, crate::config::LATENT_CHANNELS)?
+            .contiguous()?
+    } else {
+        vae.encode_mean_unpacked_nchw(&pixels, &hooks)?
+    };
+    let packed = pack_reference(&mean.to_dtype(DType::F32)?, 2)?;
+    let (scale, shift) = latent_stats(pixels.device())?;
+    Ok(packed.broadcast_sub(&shift)?.broadcast_div(&scale)?)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn training_step(
+    transformer: &Ideogram4Transformer,
+    text: &Tensor,
+    references: Option<&Tensor>,
+    reference_positions: &[[i32; 3]],
+    edge: u32,
+    noisy: &Tensor,
+    model_time: f32,
+    target: &Tensor,
+    vars: &[candle_gen::candle_core::Var],
+    checkpointed: bool,
+    cancel: &CancelFlag,
+) -> CResult<(f32, candle_gen::candle_core::backprop::GradStore)> {
+    let grid = (edge / PATCH_AE) as usize;
+    let num_text = text.dim(1)?;
+    let num_cond = num_text + reference_positions.len();
+    let device = noisy.device();
+    // All retained rows share segment 1. The source's segment -1 left padding cannot
+    // participate in their attention or the generated-row loss, so omit it entirely.
+    let packing = Packing::with_references(num_text, reference_positions, grid, grid);
+    let positions = Tensor::from_vec(packing.position_ids, (1, num_cond + grid * grid, 3), device)?;
+    let padding = Tensor::zeros((1, num_cond, noisy.dim(2)?), noisy.dtype(), device)?;
+    let x = Tensor::cat(&[&padding, noisy], 1)?;
+    let time = Tensor::from_slice(&[model_time], 1, device)?;
+    transformer.training_loss_and_grads(
+        &x,
+        &time,
+        text,
+        references,
+        &packing.indicator,
+        &packing.segment_ids,
+        &positions,
+        target,
+        vars,
+        checkpointed,
+        cancel,
+    )
+}
+
+pub(crate) fn encode_training_text(
+    text: &Ideogram4TextEncoder,
+    ids: &[i32],
+    device: &Device,
+) -> CResult<Tensor> {
+    encode_prompt_ids(text, ids, device)
 }
 
 fn denoise_dev(

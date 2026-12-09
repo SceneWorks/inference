@@ -110,6 +110,7 @@ struct StreamedLayers {
     window_size: usize,
     turbo_adapter: Option<PathBuf>,
     user_adapters: Vec<AdapterSpec>,
+    dev: bool,
 }
 
 struct MaterializedWindow {
@@ -313,6 +314,7 @@ impl Ideogram4Transformer {
                 window_size,
                 turbo_adapter: turbo_adapter.map(Path::to_path_buf),
                 user_adapters: user_adapters.to_vec(),
+                dev,
             }),
             dev,
         )?;
@@ -388,6 +390,16 @@ impl Ideogram4Transformer {
         let TransformerLayers::Streamed(streamed) = &self.layers else {
             return Ok(());
         };
+        if streamed.dev {
+            let specs = streamed.user_adapters.clone();
+            return crate::adapters_dev::install(
+                &specs,
+                &self.device(),
+                |path| adapter_layer_index(path).is_none(),
+                |visitor| self.visit_top_adaptable_mut(visitor),
+            )
+            .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()));
+        }
         let turbo = streamed
             .turbo_adapter
             .as_ref()
@@ -644,34 +656,11 @@ impl Ideogram4Transformer {
             .request
             .validate(self.load_id, host, x, llm_features, position_ids)?;
         crate::observe_component_precision("dit", self.t_freqs.device(), self.dtype);
-        let img_mask = &prepared.img_mask;
         let cos = &prepared.cos;
         let sin = &prepared.sin;
         let seg_mask = &prepared.seg_mask;
 
-        let x = x.to_dtype(self.dtype)?.broadcast_mul(img_mask)?;
-        let x = self.input_proj.forward(&x)?.broadcast_mul(img_mask)?;
-
-        // The reference implementation casts time to the model dtype before constructing its
-        // sinusoid. Preserve the pre-existing 4.0 float32 time path.
-        let t_cast;
-        let t = if self.reference.is_some() {
-            t_cast = t.to_dtype(self.dtype)?;
-            &t_cast
-        } else {
-            t
-        };
-        let t_cond = self.t_embedding(t)?.unsqueeze(1)?; // [B,1,emb]
-        let adaln_input = self.adaln_proj.forward(&t_cond)?.silu()?; // [B,1,adaln]
-
-        let mut h = (&x + &prepared.llm)?;
-        if let Some(ref_features) = &prepared.ref_features {
-            h = (h + ref_features)?;
-        }
-        h = (h + &prepared.indicator_emb)?;
-        if let Some(ref_indicator) = &prepared.ref_indicator_emb {
-            h = (h + ref_indicator)?;
-        }
+        let (mut h, adaln_input) = self.input_hidden(x, t, prepared)?;
 
         match &self.layers {
             TransformerLayers::Resident(layers) => {
@@ -777,12 +766,132 @@ impl Ideogram4Transformer {
             }
         }
 
+        self.project_output(&h, &adaln_input)
+    }
+
+    fn input_hidden(
+        &self,
+        x: &Tensor,
+        t: &Tensor,
+        prepared: &PreparedConditioning,
+    ) -> Result<(Tensor, Tensor)> {
+        let img_mask = &prepared.img_mask;
+        let x = x.to_dtype(self.dtype)?.broadcast_mul(img_mask)?;
+        let x = self.input_proj.forward(&x)?.broadcast_mul(img_mask)?;
+
+        // The reference implementation casts time to the model dtype before constructing its
+        // sinusoid. Preserve the pre-existing 4.0 float32 time path.
+        let t_cast;
+        let t = if self.reference.is_some() {
+            t_cast = t.to_dtype(self.dtype)?;
+            &t_cast
+        } else {
+            t
+        };
+        let t_cond = self.t_embedding(t)?.unsqueeze(1)?; // [B,1,emb]
+        let adaln_input = self.adaln_proj.forward(&t_cond)?.silu()?; // [B,1,adaln]
+
+        let mut h = (&x + &prepared.llm)?;
+        if let Some(ref_features) = &prepared.ref_features {
+            h = (h + ref_features)?;
+        }
+        h = (h + &prepared.indicator_emb)?;
+        if let Some(ref_indicator) = &prepared.ref_indicator_emb {
+            h = (h + ref_indicator)?;
+        }
+
+        Ok((h, adaln_input))
+    }
+
+    fn project_output(&self, h: &Tensor, adaln_input: &Tensor) -> Result<Tensor> {
         // Final layer: scale = 1 + adaln(silu(c)); linear(layernorm_no_affine(h) · scale).
         let raw_scale = self.final_adaln.forward(&adaln_input.silu()?)?;
         let out = self
             .final_linear
-            .forward(&final_norm_scale(&h, &raw_scale)?)?;
+            .forward(&final_norm_scale(h, &raw_scale)?)?;
         out.to_dtype(DType::F32)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn training_loss_and_grads(
+        &self,
+        x: &Tensor,
+        t: &Tensor,
+        text: &Tensor,
+        references: Option<&Tensor>,
+        indicator: &[i64],
+        segment_ids: &[i64],
+        position_ids: &Tensor,
+        target: &Tensor,
+        vars: &[candle_gen::candle_core::Var],
+        checkpointed: bool,
+        cancel: &CancelFlag,
+    ) -> candle_gen::Result<(f32, candle_gen::candle_core::backprop::GradStore)> {
+        use candle_gen::train::gradient_checkpoint::{checkpointed_backward, Segment};
+        let TransformerLayers::Resident(layers) = &self.layers else {
+            return Err(candle_gen::CandleError::Unsupported(
+                "training requires a resident Dev DiT".into(),
+            ));
+        };
+        candle_gen::ensure_training_sdpa_hook();
+        let _op_mode = candle_gen::OpModeGuard::enter(candle_gen::OpMode::Composable);
+        let host = HostConditioningIdentity::new(indicator, segment_ids);
+        let prefix = text.dim(1)? + references.map(|r| r.dims()[1]).unwrap_or_default();
+        let rows = gen_core_train::ideogram_4_6::generated_rows(x.dim(1)?, prefix, target.dim(1)?)?;
+        let rotary = self.rotary_emb.forward(position_ids)?;
+        let mask = segment_mask(segment_ids, x.dim(0)?, x.dim(1)?, x.device())?;
+        let budget = candle_gen::ATTN_SCORES_BUDGET;
+        let check = || -> Result<()> {
+            cancel.check_or(|| {
+                candle_gen::candle_core::Error::Msg("Ideogram training canceled".into())
+            })
+        };
+        let input = |x: &Tensor, time: &Tensor| {
+            check()?;
+            let prepared = self.prepare_conditioning(
+                x,
+                text,
+                references,
+                indicator,
+                segment_ids,
+                position_ids,
+                host,
+            )?;
+            self.input_hidden(x, time, &prepared)
+        };
+        let block = |layer: &Ideogram4Block, x: &Tensor, modulation: &Tensor| {
+            check()?;
+            layer.forward(x, &rotary.0, &rotary.1, mask.as_ref(), modulation, budget)
+        };
+        let loss = |h: &Tensor, modulation: &Tensor| -> Result<Tensor> {
+            check()?;
+            let generated = h.narrow(1, rows.start, rows.len())?;
+            let prediction = self.project_output(&generated, modulation)?;
+            candle_gen::train::flow_match::velocity_loss(&prediction, target, false)
+        };
+
+        // The first segment recomputes trainable conditioning and time projections. Carry time
+        // modulation through each block's boundary so its full upstream gradient is retained.
+        if checkpointed {
+            let mut segments: Vec<Segment<'_>> = Vec::with_capacity(layers.len() + 2);
+            segments.push(Box::new(|state| {
+                let (h, modulation) = input(&state[0], &state[1])?;
+                Ok(vec![h, modulation])
+            }));
+            for layer in layers {
+                segments.push(Box::new(|state| {
+                    Ok(vec![block(layer, &state[0], &state[1])?, state[1].clone()])
+                }));
+            }
+            segments.push(Box::new(|state| Ok(vec![loss(&state[0], &state[1])?])));
+            return checkpointed_backward(&segments, &[x.clone(), t.clone()], vars);
+        }
+        let (mut h, modulation) = input(x, t)?;
+        for layer in layers {
+            h = block(layer, &h, &modulation)?;
+        }
+        let loss = loss(&h, &modulation)?;
+        Ok((loss.to_scalar::<f32>()?, loss.backward()?))
     }
 }
 
@@ -822,6 +931,23 @@ fn install_window_adapters(
     };
     let count = window.layers.len();
     let device = window.device.clone();
+    if streamed.dev {
+        return crate::adapters_dev::install(
+            &streamed.user_adapters,
+            &device,
+            |path| {
+                adapter_layer_index(path)
+                    .is_some_and(|index| (first..first + count).contains(&index))
+            },
+            |visitor| {
+                for (index, layer) in &mut window.layers {
+                    layer.visit_adaptable_mut(&format!("layers.{index}"), visitor)?;
+                }
+                Ok(())
+            },
+        )
+        .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()));
+    }
     if let Some(path) = streamed
         .turbo_adapter
         .as_ref()

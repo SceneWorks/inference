@@ -84,6 +84,26 @@ pub fn decode_rgb(path: &Path) -> Result<image::RgbImage> {
     .to_rgb8())
 }
 
+/// Decode the oriented RGB raster, matching PIL `exif_transpose` before dataset transforms.
+pub fn decode_rgb_oriented(path: &Path) -> Result<image::RgbImage> {
+    use image::ImageDecoder;
+
+    let reader = gen_core::__model_input_reader!(
+        image::ImageReader::open(path),
+        "candle-gen::train::dataset::decode_rgb_oriented/ImageReader::open",
+        Reference,
+        path,
+        |source| image::ImageReader::open(source)
+    )
+    .map_err(|error| CandleError::Msg(format!("open image {}: {error}", path.display())))?;
+    let error = |error| CandleError::Msg(format!("decode image {}: {error}", path.display()));
+    let mut decoder = reader.into_decoder().map_err(error)?;
+    let orientation = decoder.orientation().map_err(error)?;
+    let mut image = image::DynamicImage::from_decoder(decoder).map_err(error)?;
+    image.apply_orientation(orientation);
+    Ok(image.to_rgb8())
+}
+
 /// The training canvas of a decoded `image` at bucket `edge` for a family whose canvas sides are
 /// multiples of `stride` and at most `max_side` ([`gen_core_train::canvas::training_canvas`]).
 pub fn image_canvas(

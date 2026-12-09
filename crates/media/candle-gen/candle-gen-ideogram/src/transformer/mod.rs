@@ -16,5 +16,5 @@ use candle_gen::candle_core::{Result, Tensor};
 
 /// RMSNorm over the last dim with weight `w` (candle's fused op; eps as f32).
 pub(crate) fn rmsnorm(x: &Tensor, w: &Tensor, eps: f64) -> Result<Tensor> {
-    candle_gen::candle_nn::ops::rms_norm(&x.contiguous()?, w, eps as f32)
+    candle_gen::norm::rms_norm_with_dtype(x, w, eps, candle_gen::norm::NormDtype::Native)
 }

@@ -569,6 +569,8 @@ pub enum Adapter {
         /// [`AdaptLinear::set_trainable_frozen`]: read detached (storage-sharing) views of the
         /// leaves, so a preview render between optimizer steps builds no autograd graph.
         frozen: bool,
+        /// Compute and add the residual in FP32 before casting back to the base dtype.
+        peft: bool,
     },
     /// Training LoKr retains live `Var` leaves and reconstructs only its bounded structured factors
     /// inside the current forward graph. This is the LoKr twin of `TrainableLora`.
@@ -648,6 +650,7 @@ fn leaf(t: &Tensor, frozen: bool) -> Tensor {
 pub struct PreparedLora {
     pub by_dtype: Arc<Mutex<Vec<(DType, Tensor, Tensor)>>>,
     preserve_precision: bool,
+    peft: bool,
 }
 
 impl PreparedLora {
@@ -657,6 +660,7 @@ impl PreparedLora {
         Self {
             by_dtype: Arc::new(Mutex::new(Vec::new())),
             preserve_precision: true,
+            peft: false,
         }
     }
 
@@ -765,6 +769,24 @@ impl Adapter {
         self.default_scale() == 0.0
     }
 
+    fn peft_rounding(&self) -> bool {
+        match self {
+            Adapter::Lora { prepared, .. } => prepared.peft,
+            Adapter::TrainableLora { peft, .. } => *peft,
+            _ => false,
+        }
+    }
+
+    fn add_to(&self, x: &Tensor, base: Tensor, scale: f64) -> candle_core::Result<Tensor> {
+        let dtype = base.dtype();
+        let residual = self.residual_with_scale(x, scale)?;
+        if self.peft_rounding() {
+            (base.to_dtype(DType::F32)? + residual)?.to_dtype(dtype)
+        } else {
+            base + residual.to_dtype(dtype)?
+        }
+    }
+
     /// The residual this adapter contributes, in the activation dtype of `x`.
     pub fn residual(&self, x: &Tensor) -> candle_core::Result<Tensor> {
         self.residual_with_scale(x, self.default_scale())
@@ -779,17 +801,28 @@ impl Adapter {
         match self {
             Adapter::MatrixDelta(delta) => delta.forward_with_scale(x, override_scale),
             Adapter::Lora { a, b, prepared, .. } => {
-                let xd = x.dtype();
-                let (a, b) = prepared.factors(a, b, xd)?;
+                if prepared.peft {
+                    let (a, b) = prepared.factors(a, b, DType::F32)?;
+                    return scaled_lora(&x.to_dtype(DType::F32)?, &a, &b, 1.0)? * override_scale;
+                }
+                let (a, b) = prepared.factors(a, b, x.dtype())?;
                 scaled_lora(x, &a, &b, override_scale)
             }
             Adapter::TrainableLora {
-                down, up, frozen, ..
+                down,
+                up,
+                frozen,
+                peft,
+                ..
             } => {
-                let xd = x.dtype();
-                let down = leaf(down, *frozen).to_dtype(xd)?;
-                let up = leaf(up, *frozen).to_dtype(xd)?;
-                scaled_lora(x, &down.t()?, &up.t()?, override_scale)
+                let xd = if *peft { DType::F32 } else { x.dtype() };
+                let down = leaf(down, *frozen).to_dtype(xd)?.t()?;
+                let up = leaf(up, *frozen).to_dtype(xd)?.t()?;
+                if *peft {
+                    scaled_lora(&x.to_dtype(xd)?, &down, &up, 1.0)? * override_scale
+                } else {
+                    scaled_lora(x, &down, &up, override_scale)
+                }
             }
             Adapter::TrainableLokr {
                 w1,
@@ -1744,8 +1777,7 @@ impl AdaptLinear {
         for adapter in selected {
             let (adapter, scale) = adapter?;
             if scale != 0.0 {
-                let residual = adapter.residual_with_scale(x, scale)?.to_dtype(y.dtype())?;
-                y = (y + residual)?;
+                y = adapter.add_to(x, y, scale)?;
             }
         }
         Ok(y)
@@ -1785,8 +1817,7 @@ impl AdaptLinear {
             if eff_scale == 0.0 {
                 continue;
             }
-            let residual = ad.residual_with_scale(x, eff_scale)?.to_dtype(y.dtype())?;
-            y = (y + residual)?;
+            y = ad.add_to(x, y, eff_scale)?;
         }
         Ok(y)
     }
@@ -2085,6 +2116,19 @@ impl AdaptLinear {
         self.push_lora_with_prepared(a, b, scale, PreparedLora::preserving_precision())
     }
 
+    /// Install PEFT factors with FP32 residual computation and a single cast after the add.
+    /// The tensors use the shared transposed LoRA convention.
+    pub fn push_peft_lora(&mut self, a: Tensor, b: Tensor, scale: f64) -> Result<()> {
+        let mut prepared = PreparedLora::preserving_precision();
+        prepared.peft = true;
+        self.push_lora_with_prepared(
+            a.to_dtype(DType::F32)?,
+            b.to_dtype(DType::F32)?,
+            scale,
+            prepared,
+        )
+    }
+
     /// Pre-populate cached compute-dtype LoRA factor views so subsequent forwards and CUDA graph
     /// captures perform zero lazy dtype casts or preparation allocations.
     pub fn prepare_lora(&self, dtype: DType) -> candle_core::Result<()> {
@@ -2202,11 +2246,27 @@ impl AdaptLinear {
     /// [`Self::push_lora`], this deliberately performs the factor transposes during each forward so
     /// every loss graph terminates at the live factor leaves and observes optimizer updates.
     pub fn push_trainable_lora(&mut self, down: Tensor, up: Tensor, scale: f64) {
+        self.push_trainable_lora_with_precision(down, up, scale, false);
+    }
+
+    /// Attach trainable FP32 PEFT factors to a frozen base.
+    pub fn push_trainable_peft_lora(&mut self, down: Tensor, up: Tensor, scale: f64) {
+        self.push_trainable_lora_with_precision(down, up, scale, true);
+    }
+
+    fn push_trainable_lora_with_precision(
+        &mut self,
+        down: Tensor,
+        up: Tensor,
+        scale: f64,
+        peft: bool,
+    ) {
         self.adapters.push(Adapter::TrainableLora {
             down,
             up,
             scale,
             frozen: false,
+            peft,
         });
     }
 

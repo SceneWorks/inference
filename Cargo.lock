@@ -761,6 +761,7 @@ dependencies = [
  "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
  "sceneworks-gen-core-tokenizer",
+ "sceneworks-gen-core-train",
  "serde_json",
  "sha2",
  "tempfile",

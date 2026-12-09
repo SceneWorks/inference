@@ -296,7 +296,13 @@ impl LoraLinear {
                     up,
                     scale,
                     frozen: is_frozen,
+                    peft,
                 } => {
+                    if peft {
+                        return Err(CandleError::Unsupported(format!(
+                            "LoraLinear cannot preserve FP32 PEFT rounding at '{path}'"
+                        )));
+                    }
                     if adapter.is_some() {
                         return Err(CandleError::Msg(format!(
                             "LoraLinear::from_adapt_linear at '{path}' cannot represent multiple trainable adapters"
@@ -1324,6 +1330,39 @@ pub fn build_adapt_lora_targets(
     seed: u64,
     device: &Device,
 ) -> Result<LoraSet> {
+    build_adapt_lora(host, target_suffixes, rank, alpha, seed, device, None)
+}
+
+/// Install the PEFT Gaussian initialization `std = 1/rank` and FP32 residual math.
+pub fn build_adapt_peft_lora_targets(
+    host: &mut dyn AdaptLoraHost,
+    target_suffixes: &[String],
+    rank: u32,
+    alpha: f32,
+    seed: u64,
+    device: &Device,
+    initial_std: f32,
+) -> Result<LoraSet> {
+    build_adapt_lora(
+        host,
+        target_suffixes,
+        rank,
+        alpha,
+        seed,
+        device,
+        Some(initial_std),
+    )
+}
+
+fn build_adapt_lora(
+    host: &mut dyn AdaptLoraHost,
+    target_suffixes: &[String],
+    rank: u32,
+    alpha: f32,
+    seed: u64,
+    device: &Device,
+    peft_std: Option<f32>,
+) -> Result<LoraSet> {
     if rank == 0 {
         return Err(CandleError::Msg("lora rank must be >= 1".into()));
     }
@@ -1341,9 +1380,13 @@ pub fn build_adapt_lora_targets(
             return Ok(());
         }
         let (out_f, in_f) = lin.base_shape();
-        let down = gaussian_var(r, in_f, INIT_STD, &mut rng, device)?;
+        let down = gaussian_var(r, in_f, peft_std.unwrap_or(INIT_STD), &mut rng, device)?;
         let up = zero_var(out_f, r, device)?;
-        lin.push_trainable_lora(down.as_tensor().clone(), up.as_tensor().clone(), scale);
+        if peft_std.is_some() {
+            lin.push_trainable_peft_lora(down.as_tensor().clone(), up.as_tensor().clone(), scale);
+        } else {
+            lin.push_trainable_lora(down.as_tensor().clone(), up.as_tensor().clone(), scale);
+        }
         vars.push(down.clone());
         vars.push(up.clone());
         targets.push(AdapterTarget {
