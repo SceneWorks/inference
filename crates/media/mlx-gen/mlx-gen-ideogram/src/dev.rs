@@ -110,6 +110,22 @@ pub fn descriptor() -> ModelDescriptor {
     route().compute_descriptor()
 }
 
+/// Count the final raw or structured prompt with the exact selected tokenizer and chat framing.
+pub fn prompt_token_count(
+    spec: &LoadSpec,
+    prompt: &str,
+    has_references: bool,
+) -> gen_core::Result<usize> {
+    let tokenizer = DevSnapshot::from_spec(spec)?.load_tokenizer()?;
+    Ok(tokenize(&tokenizer, prompt, has_references)?.len())
+}
+
+fn tokenize(tokenizer: &TextTokenizer, prompt: &str, has_references: bool) -> Result<Vec<i32>> {
+    let tokens = tokenizer.encode_ids(&format_prompt(prompt, has_references), false)?;
+    validate_text_tokens(tokens.len())?;
+    Ok(tokens)
+}
+
 pub(crate) fn component_footprint(
     spec: &LoadSpec,
 ) -> gen_core::Result<gen_core::PerComponentBytes> {
@@ -195,17 +211,13 @@ impl Ideogram46 {
         let tokens = if mode.needs_magic() {
             None
         } else {
-            Some(self.tokenize(&req.prompt, &plan)?)
+            Some(tokenize(
+                &self.tokenizer,
+                &req.prompt,
+                !plan.references.is_empty(),
+            )?)
         };
         Ok((plan, mode, tokens))
-    }
-
-    fn tokenize(&self, prompt: &str, plan: &Plan<'_>) -> Result<Vec<i32>> {
-        let tokens = self
-            .tokenizer
-            .encode_ids(&format_prompt(prompt, !plan.references.is_empty()), false)?;
-        validate_text_tokens(tokens.len())?;
-        Ok(tokens)
     }
 
     fn prepare_prompt(
@@ -263,7 +275,7 @@ impl Ideogram46 {
         for pin in &pins {
             pin.verify_unchanged()?;
         }
-        let tokens = self.tokenize(&prompt, plan)?;
+        let tokens = tokenize(&self.tokenizer, &prompt, !plan.references.is_empty())?;
         progress(Progress::PromptUpsamplingComplete);
         Ok(tokens)
     }
@@ -301,6 +313,10 @@ impl Ideogram46 {
                 progress,
                 |progress| self.prepare_prompt(req, &plan, mode, tokens, progress),
                 |encoder, tokens| {
+                    mlx_gen::image_execution::policy(
+                        "ideogram_4_6_framed_prompt_tokens",
+                        serde_json::json!(tokens.len()),
+                    );
                     let conditional = encode_prompt(encoder, &tokens)?;
                     let empty = if req.guidance.is_some_and(|g| g > 1.) {
                         let empty = self
@@ -374,10 +390,20 @@ impl Generator for Ideogram46 {
 
     fn prepare_memory_execution(
         &self,
-        _request: &GenerationRequest,
+        request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
         _plan: Option<&gen_core::RenderPlan>,
     ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        if let Some(admitted) = &context.reference_resources {
+            let plan = plan_request(request)?;
+            if plan.reference_resources().as_ref() != Some(admitted)
+                || plan.generation_size != (context.geometry.width, context.geometry.height)
+            {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{MODEL_ID}: admitted canvas or ordered reference resources differ from the render request"
+                )));
+            }
+        }
         memory_strategy::prepare_execution(
             MODEL_ID,
             &self.memory,

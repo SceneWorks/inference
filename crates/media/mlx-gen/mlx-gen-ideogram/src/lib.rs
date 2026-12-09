@@ -48,9 +48,11 @@ pub use config::{
     DEFAULT_STEPS, DEFAULT_TURBO_STEPS, DEFAULT_WIDTH, EXTRACTED_LAYERS, IDEOGRAM_4_FP8_REPO,
     IDEOGRAM_4_ID, IDEOGRAM_4_TURBO_ID, RES_MULTIPLE, TURBO_LORA_FILE, TURBO_LORA_SCALE,
 };
+pub use dev::prompt_token_count;
 pub use loader::{
     load_text_encoder, load_tokenizer, load_transformer, load_unconditional_transformer, load_vae,
 };
+pub use memory_strategy::memory_admission_files;
 pub use model::{
     descriptor, descriptor_turbo, load, load_turbo, Ideogram4, MODEL_ID, MODEL_ID_TURBO,
 };

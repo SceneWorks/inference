@@ -61,6 +61,14 @@ use mlx_gen::{
 
 use crate::config::Ideogram4DitConfig;
 
+mod dev_assets;
+
+/// Enumerate the validated Dev source files the caller can seal before deriving admission facts.
+pub fn memory_admission_files(spec: &LoadSpec) -> CoreResult<Vec<std::path::PathBuf>> {
+    let snapshot = crate::loader::DevSnapshot::from_spec(spec)?;
+    dev_assets::files(spec, &snapshot)
+}
+
 /// Cross-backend bounded-decode tile edge (matches `candle-gen-ideogram`).
 pub const DECODE_TILE_EDGE: u32 = 512;
 /// Cross-backend bounded-decode overlap (matches `candle-gen-ideogram`).
@@ -593,10 +601,9 @@ pub(crate) fn dev_runtime_facts(
     } else {
         None
     };
-    dev_overlay_facts(
-        spec,
-        runtime_facts_for_components(snapshot.footprint()?, calibration),
-    )
+    let mut facts = dev_assets::runtime_facts(spec, snapshot)?;
+    facts.calibration_override = Some(calibration);
+    dev_overlay_facts(spec, facts)
 }
 
 fn dev_overlay_facts(
