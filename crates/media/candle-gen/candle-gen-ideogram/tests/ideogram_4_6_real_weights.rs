@@ -1,22 +1,18 @@
-//! Explicit registry proof using the pinned official Ideogram 4.6 BF16 checkpoint.
+//! Explicit registry proofs for pinned Ideogram 4.6 checkpoint variants.
 
 use std::path::PathBuf;
 
-use candle_gen::gen_core::{LoadSpec, WeightsSource};
+use candle_gen::gen_core::{LoadSpec, Quant, WeightsSource};
+use gen_core_family::ideogram_4_6::artifacts::AffineComponent;
 
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn verifies_registered_generation_and_edit() {
-    let snapshot =
-        PathBuf::from(std::env::var_os("IDEOGRAM_4_6_SNAPSHOT").expect("pinned BF16 snapshot"));
     let output =
         PathBuf::from(std::env::var_os("MODEL_PROOF_OUTPUT_DIR").expect("proof output directory"));
     let generator = candle_gen_ideogram::provider_registry()
         .expect("provider registry")
-        .load(
-            "ideogram_4_6_dev",
-            &LoadSpec::new(WeightsSource::Dir(snapshot)),
-        )
+        .load("ideogram_4_6_dev", &dev_spec())
         .expect("registered Ideogram 4.6 model");
     gen_core_testkit::ideogram_4_6_probe::run(generator.as_ref(), &output);
     #[cfg(feature = "model-inference-proof")]
@@ -28,11 +24,9 @@ fn verifies_registered_generation_and_edit() {
 fn verifies_registered_magic_prompt() {
     use candle_gen::gen_core::{GenerationMemory, LoadShape, OffloadPolicy, TransformerComponent};
 
-    let snapshot =
-        PathBuf::from(std::env::var_os("IDEOGRAM_4_6_SNAPSHOT").expect("pinned BF16 snapshot"));
     let output =
         PathBuf::from(std::env::var_os("MODEL_PROOF_OUTPUT_DIR").expect("proof output directory"));
-    let spec = LoadSpec::new(WeightsSource::Dir(snapshot))
+    let spec = dev_spec()
         .with_offload_policy(OffloadPolicy::Sequential)
         .with_load_shape(LoadShape::DeferredMaterialization);
     let generator = candle_gen_ideogram::provider_registry()
@@ -49,4 +43,114 @@ fn verifies_registered_magic_prompt() {
     gen_core_testkit::ideogram_4_6_probe::run_magic_prompt(generator.as_ref(), &output, memory);
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_magic_prompt");
+}
+
+fn snapshot(env: &str) -> WeightsSource {
+    WeightsSource::Dir(PathBuf::from(
+        std::env::var_os(env).unwrap_or_else(|| panic!("missing pinned {env}")),
+    ))
+}
+
+fn dev_spec() -> LoadSpec {
+    LoadSpec::new(snapshot("IDEOGRAM_4_6_SNAPSHOT")).with_resolved_route("ideogram_4_6_dev")
+}
+
+fn affine_spec(quant: Quant) -> LoadSpec {
+    dev_spec()
+        .with_quant(quant)
+        .with_component(
+            AffineComponent::Transformer.id(),
+            snapshot("IDEOGRAM_4_6_AFFINE_TRANSFORMER"),
+        )
+        .with_component(
+            AffineComponent::TextEncoder.id(),
+            snapshot("IDEOGRAM_4_6_AFFINE_TEXT_ENCODER"),
+        )
+}
+
+fn run_variant(spec: LoadSpec, tier: &str) {
+    let output =
+        PathBuf::from(std::env::var_os("MODEL_PROOF_OUTPUT_DIR").expect("proof output directory"));
+    let generator = candle_gen_ideogram::provider_registry()
+        .expect("provider registry")
+        .load("ideogram_4_6_dev", &spec)
+        .expect("registered Ideogram 4.6 variant");
+    let attempt = candle_gen::execution::Attempt::begin();
+    gen_core_testkit::ideogram_4_6_probe::run(generator.as_ref(), &output);
+    // Each successful render records the artifact used by its text encoder, transformer and VAE.
+    let observations = attempt.finish_probe_policies();
+    let selected = observations
+        .get("ideogram/weight_artifact")
+        .expect("selected artifact observation");
+    assert_eq!(
+        *selected,
+        serde_json::json!([{"value": {"tier": tier}, "repetitions": 8}])
+    );
+    std::fs::write(
+        output.join("weight-artifact.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "provider": generator.descriptor().id,
+            "ideogram/weight_artifact": selected,
+        }))
+        .expect("serialize observed variant"),
+    )
+    .expect("write weight artifact receipt");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn verifies_registered_q4_generation_and_edit() {
+    run_variant(affine_spec(Quant::Q4), "q4");
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_q4_generation_and_edit");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn verifies_registered_q8_generation_and_edit() {
+    run_variant(affine_spec(Quant::Q8), "q8");
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_q8_generation_and_edit");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn verifies_registered_fp8_generation_and_edit() {
+    run_variant(
+        dev_spec().with_component(
+            candle_gen_ideogram::FP8_SNAPSHOT,
+            snapshot("IDEOGRAM_4_6_FP8_SNAPSHOT"),
+        ),
+        "fp8",
+    );
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_fp8_generation_and_edit");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn verifies_registered_nf4_generation_and_edit() {
+    run_variant(
+        dev_spec().with_component(
+            candle_gen_ideogram::NF4_SNAPSHOT,
+            snapshot("IDEOGRAM_4_6_NF4_SNAPSHOT"),
+        ),
+        "nf4",
+    );
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_nf4_generation_and_edit");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn verifies_registered_convrot_generation_and_edit() {
+    run_variant(
+        dev_spec().with_component(
+            candle_gen_ideogram::CONVROT_SNAPSHOT,
+            snapshot("IDEOGRAM_4_6_CONVROT_SNAPSHOT"),
+        ),
+        "int8-convrot",
+    );
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_convrot_generation_and_edit");
 }
