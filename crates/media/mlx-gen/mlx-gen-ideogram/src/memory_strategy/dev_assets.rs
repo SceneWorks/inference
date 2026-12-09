@@ -87,6 +87,11 @@ struct SelectedHeaders {
     sealed: bool,
 }
 
+struct SelectedPaths<'a> {
+    directory: PathBuf,
+    shards: Vec<(PathBuf, &'a gen_core::safetensors_shards::ResolvedShardPath)>,
+}
+
 /// The selected consumer paths keep their safetensors extension even in a Hub cache.
 pub(super) fn files(spec: &LoadSpec, snapshot: &DevSnapshot) -> Result<Vec<PathBuf>> {
     let WeightsSource::Dir(root) = &spec.weights else {
@@ -108,7 +113,10 @@ pub(super) fn files(spec: &LoadSpec, snapshot: &DevSnapshot) -> Result<Vec<PathB
         ),
         ("vae", &snapshot.vae, None),
     ] {
-        let (declared, shards) = selected_paths(spec, component, source)?;
+        let SelectedPaths {
+            directory: declared,
+            shards,
+        } = selected_paths(spec, component, source)?;
         files.extend(shards.into_iter().map(|(path, _)| path));
         if let Some(affine) = affine.filter(|_| spec.quantize.is_some()) {
             files.push(declared.join("config.json"));
@@ -130,10 +138,7 @@ fn selected_paths<'a>(
     spec: &LoadSpec,
     component: &str,
     source: &'a ComponentSource,
-) -> Result<(
-    PathBuf,
-    Vec<(PathBuf, &'a gen_core::safetensors_shards::ResolvedShardPath)>,
-)> {
+) -> Result<SelectedPaths<'a>> {
     let ComponentSource::Dev { dir, shards, .. } = source else {
         return Err(Error::Msg(format!("missing selected Dev {component}")));
     };
@@ -160,7 +165,10 @@ fn selected_paths<'a>(
             Ok((declared.join(leaf), shard))
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok((declared, files))
+    Ok(SelectedPaths {
+        directory: declared,
+        shards: files,
+    })
 }
 
 fn read_selected(
@@ -169,12 +177,12 @@ fn read_selected(
     source: &ComponentSource,
     identity: &mut Vec<u8>,
 ) -> Result<SelectedHeaders> {
-    let (declared, files) = selected_paths(spec, component, source)?;
+    let SelectedPaths { directory, shards } = selected_paths(spec, component, source)?;
     let mut output = SelectedHeaders {
         rows: Vec::new(),
         sealed: true,
     };
-    for (path, shard) in files {
+    for (path, shard) in shards {
         let prepared = spec.prepared_file_pins().get(&path);
         let pin = if let Some(inventory) = spec.source_inventory() {
             inventory.member_pin(&path)?.or(prepared)
@@ -193,7 +201,7 @@ fn read_selected(
         let rows = safetensors_path_tensor_headers(&shard.canonical_path)?;
         if let Some(pin) = pin {
             pin.verify_unchanged()?;
-            let leaf = path.strip_prefix(&declared).expect("declared shard");
+            let leaf = path.strip_prefix(&directory).expect("declared shard");
             // This identifies the selected seals. A producer-identity seal does not attest the
             // bytes' SHA-256. Neither path hashes any checkpoint payload at admission.
             for part in [
@@ -286,4 +294,60 @@ fn byte_total(bytes: impl IntoIterator<Item = u64>) -> Result<u64> {
             .checked_add(bytes)
             .ok_or_else(|| Error::Msg("selected Dev weight byte total overflow".into()))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gen_core::weightsmeta::Dtype;
+
+    fn header(name: &str, dtype: Dtype, data_bytes: u64) -> SafetensorsTensorHeader {
+        SafetensorsTensorHeader {
+            name: name.into(),
+            dtype,
+            shape: vec![usize::try_from(data_bytes).unwrap() / dtype.size()],
+            data_bytes,
+        }
+    }
+
+    #[test]
+    fn exact_payload_verifies_affine_companions_and_ignores_unused_tensors() {
+        let mut plan = crate::weight_plan::ideogram_transformer_plan_for("transformer", true);
+        plan.components[0]
+            .expectations
+            .required_keys
+            .retain(|key| key.logical_key == "ref_latent_proj.weight");
+        assert_eq!(plan.components[0].expectations.required_keys.len(), 1);
+        let rows = [
+            header("ref_latent_proj.weight", Dtype::U32, 8),
+            header("ref_latent_proj.scales", Dtype::BF16, 6),
+            header("ref_latent_proj.biases", Dtype::F32, 12),
+            header("unused.weight", Dtype::BF16, 100),
+        ];
+        let selected = select_plan_payload(&rows, &plan).unwrap();
+        assert_eq!(
+            byte_total(selected.iter().map(|row| row.resident_bytes)).unwrap(),
+            26,
+        );
+        assert!(select_plan_payload(&rows[..2], &plan).is_err());
+    }
+
+    #[test]
+    fn codec_payload_separates_halves_without_counting_unused_batch_norm() {
+        let rows = [
+            header("encoder.conv_in.weight", Dtype::BF16, 14),
+            header("quant_conv.weight", Dtype::BF16, 22),
+            header("decoder.conv_in.weight", Dtype::BF16, 32),
+            header("post_quant_conv.weight", Dtype::BF16, 8),
+            header("bn.running_mean", Dtype::F32, 20),
+        ];
+        assert_eq!(
+            vae_payload(&rows).unwrap(),
+            AutoencoderWeightFacts {
+                encoder_bytes: 36,
+                decoder_bytes: 40,
+            },
+        );
+        assert!(vae_payload(&rows[..2]).is_err());
+    }
 }

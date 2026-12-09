@@ -117,8 +117,10 @@ pub fn prompt_token_count(
     prompt: &str,
     has_references: bool,
 ) -> gen_core::Result<usize> {
-    let tokenizer = DevSnapshot::from_spec(spec)?.load_tokenizer()?;
-    Ok(tokenize(&tokenizer, prompt, has_references)?.len())
+    spec.read_prepared_files_unchanged(|| {
+        let tokenizer = DevSnapshot::from_spec(spec)?.load_tokenizer()?;
+        Ok(tokenize(&tokenizer, prompt, has_references)?.len())
+    })
 }
 
 fn tokenize(tokenizer: &TextTokenizer, prompt: &str, has_references: bool) -> Result<Vec<i32>> {
@@ -917,7 +919,7 @@ mod tests {
         let large = reference_encoder_workspace((4096, 4096));
         assert!(large > tiled);
         assert!(large < 32 * 1024 * 1024 * 1024);
-        // This aspect ratio has the same area but a narrower, differently rounded tile lattice.
+        // At the same area with both axes above the tile edge, the workspace stays equal.
         assert_eq!(large, reference_encoder_workspace((8192, 2048)));
     }
 
