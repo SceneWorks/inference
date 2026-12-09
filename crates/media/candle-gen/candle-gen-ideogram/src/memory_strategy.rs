@@ -878,7 +878,7 @@ fn vendor_snapshot_suffix(
     let components = path_components(root);
     let hf = format!("models--{owner}--{repository}");
     let app = format!("{owner}__{repository}");
-    [
+    let suffix = [
         [hf.as_str(), "snapshots", revision].as_slice(),
         [app.as_str(), revision].as_slice(),
         [repository, revision].as_slice(),
@@ -888,8 +888,8 @@ fn vendor_snapshot_suffix(
         components.len() >= suffix.len()
             && components[components.len() - suffix.len()..] == **suffix
     })
-    .map(|suffix| suffix.len())
-    .ok_or_else(|| {
+    .map(|suffix| suffix.len());
+    suffix.ok_or_else(|| {
         gen_core::Error::Unsupported(format!(
             "Ideogram 4.6 weights path {} must point to {owner}/{repository}@{revision}",
             root.display()

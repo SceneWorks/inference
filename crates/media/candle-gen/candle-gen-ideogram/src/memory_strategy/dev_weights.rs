@@ -232,6 +232,7 @@ impl DevWeights {
             official => {
                 let (id, repo, revision, files) = official_source(official);
                 let snapshot = named_dir(spec, id)?;
+                let snapshot = snapshot.as_path();
                 bind_snapshot_path(snapshot, "ideogram-ai", repo, revision)?;
                 for (relative, bytes, sha256) in files {
                     expected.insert(snapshot.join(relative), FileIdentity::new(*bytes, sha256));

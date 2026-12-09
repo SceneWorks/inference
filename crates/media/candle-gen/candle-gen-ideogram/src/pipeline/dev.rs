@@ -1,7 +1,10 @@
 //! Ideogram 4.6 Dev conditioning and phase residency. The text encoder, transformer trunk, Euler
 //! driver, image codec, noise, previews, and execution collector are shared with the older routes.
 
-use candle_gen::codecs::{AutoencoderKl2d, Kl2dComputeDtype, Kl2dConfig, Kl2dHooks};
+use candle_gen::codecs::{
+    AutoencoderKl2d, Kl2dAttentionOp, Kl2dAttentionVariant, Kl2dComputeDtype, Kl2dConfig,
+    Kl2dHooks, Kl2dKeyDialect,
+};
 use candle_gen::gen_core::tiling::TilingConfig;
 use candle_llm::core_llm::ComputePrecision;
 use gen_core_family::ideogram_4_6::{
