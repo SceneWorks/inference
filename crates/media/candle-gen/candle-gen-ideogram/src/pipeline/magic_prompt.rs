@@ -363,7 +363,7 @@ impl Runtime {
                         &self.device,
                     )
                     .map_err(llm_error)?;
-                if prepared_grid.as_slice() != &[*grid] {
+                if prepared_grid.as_slice() != std::slice::from_ref(grid) {
                     return Err(error("prepared reference geometry changed"));
                 }
                 features.push(
