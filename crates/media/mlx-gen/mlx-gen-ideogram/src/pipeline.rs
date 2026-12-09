@@ -168,12 +168,17 @@ impl<F: IdeogramVelocityForward> IdeogramEulerDriver<F> {
     }
 
     /// Use the model's already rounded sampler times, in execution order.
-    pub(crate) fn new_sampled(driver_id: &'static str, times: Vec<f32>, forward: F) -> Self {
+    pub(crate) fn new_sampled(
+        driver_id: &'static str,
+        times: Vec<f32>,
+        guidance: f32,
+        forward: F,
+    ) -> Self {
         Self {
             num_run: times.len() - 1,
             run_from: 0,
             time_grid: EulerTimeGrid::Sampled(times),
-            guidance: 0.0,
+            guidance,
             forward,
             support: Self::build_support(driver_id),
         }
@@ -257,7 +262,9 @@ impl<F: IdeogramVelocityForward> FamilyDriver<Array> for IdeogramEulerDriver<F> 
                     // Per-step asymmetric CFG (`PIPE-8`): `v = gw·pos_v + (1−gw)·neg_v`. The
                     // reference drops to POLISH_GUIDANCE for the final POLISH_STEPS low-noise steps
                     // (`i ∈ {0, 1, 2}`); base `guidance` drives the main steps.
-                    let gw_i = if i < POLISH_STEPS {
+                    let gw_i = if matches!(self.time_grid, EulerTimeGrid::Scheduled { .. })
+                        && i < POLISH_STEPS
+                    {
                         POLISH_GUIDANCE
                     } else {
                         self.guidance

@@ -7,7 +7,7 @@
 //!
 //! This module streams **one tensor at a time**:
 //! - [`SafetensorsStreamReader`] parses only the JSON header(s) through `gen_core`'s validated
-//!   header reader ([`gen_core::weightsmeta::safetensors_file_tensor_locations`]), then reads
+//!   header reader ([`gen_core::weightsmeta::safetensors_reader_tensor_locations`]), then reads
 //!   individual tensor payloads on demand via seek+read.
 //! - [`SafetensorsStreamWriter`] precomputes a deterministic, sorted, 8-byte-padded safetensors
 //!   header up front and streams each tensor's bytes sequentially to a sibling temp file,
@@ -190,13 +190,22 @@ impl SafetensorsStreamReader {
         let mut tensors = BTreeMap::new();
         let mut metadata = BTreeMap::new();
         for (file_index, path) in paths.iter().enumerate() {
-            let layout = gen_core::weightsmeta::safetensors_file_tensor_locations(path)?;
+            let mut file = File::open(path).map_err(|e| {
+                Error::Msg(format!("safetensors stream: open {}: {e}", path.display()))
+            })?;
+            let len = file.metadata()?.len();
+            let activity = gen_core::load_activity::reader::SourceProgress::new_with_phase(
+                path,
+                Some(len),
+                gen_core::load_activity::LoadActivityPhase::Checking,
+            );
+            let mut header = activity.reader(&mut file)?;
+            header.begin();
+            let layout =
+                gen_core::weightsmeta::safetensors_reader_tensor_locations(header, len, path)?;
             let shard_meta =
                 gen_core::weightsmeta::safetensors_metadata_from_json(path, &layout.header_json)?;
             metadata.extend(shard_meta);
-            let file = File::open(path).map_err(|e| {
-                Error::Msg(format!("safetensors stream: open {}: {e}", path.display()))
-            })?;
             handles.push(file);
             for loc in layout.tensors {
                 let info = StreamTensorInfo {

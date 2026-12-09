@@ -67,7 +67,8 @@ pub fn route() -> gen_core::RouteRecord {
         gen_core::LatentNormalizationStats::from_vectors(MODEL_ID, &LATENT_SHIFT, &LATENT_SCALE),
     ));
     route.structure.upsamplers = Default::default();
-    route.structure.adapters = Default::default();
+    route.structure.adapters =
+        gen_core::AdapterSurface::lora_only(gen_core::AdapterInstallPolicy::ForwardResidual);
     route.structure.residency.lifetime_graph[1].components = vec!["ideogram_4_6_dit", "flux2_ae"];
     route.structure.weight_plan.supported_quants = &[gen_core::Quant::Q4, gen_core::Quant::Q8];
     route.structure.weight_plan.plan = Some(crate::weight_plan::ideogram_46_weight_plan(MODEL_ID));
@@ -75,7 +76,7 @@ pub fn route() -> gen_core::RouteRecord {
     route.structure.supported_family_extensions = vec![gen_core::FamilyExtensionKind::Ideogram46];
     let mut memory = memory_strategy::memory_contract_spec("ideogram-4-6-dev");
     memory.load_rules.validate_supported_quants_from_weight_plan = true;
-    memory.load_rules.allow_adapters = false;
+    memory.load_rules.allow_adapters = true;
     memory.load_rules.allow_pid_when_clean_base = false;
     route.structure.memory_contract = Some(memory);
     route.limits.min_size = gen_core_family::ideogram_4_6::MIN_IMAGE_SIDE;
@@ -133,12 +134,13 @@ struct Ideogram46 {
 
 /// Load the official BF16 snapshot or an explicitly supplied pair of stored affine components.
 pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
-    if !memory_strategy::clean_base_overlays(spec) {
+    if !memory_strategy::dev_overlays_supported(spec) {
         return Err(Error::Unsupported(format!(
-            "{MODEL_ID} does not accept load overlays"
+            "{MODEL_ID} only accepts Dev transformer LoRA overlays"
         )));
     }
     let snapshot = Arc::new(DevSnapshot::from_spec(spec)?);
+    let adapters = crate::adapters::dev_adapters(&spec.adapters)?;
     let tokenizer = snapshot.load_tokenizer()?;
     let route = route();
     let mode = gen_core::RouteMemoryDerivationMode::Production;
@@ -154,14 +156,19 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
         spec.offload_policy,
         move |_| load_text_encoder_component(&text.text),
         move |_, streamed| {
+            let mut dit = load_46_transformer(&render.transformer, streamed)?;
+            adapters.install(&mut dit)?;
+            dit.compact_streamed_adapters();
             Ok(RenderComponents {
-                dit: load_46_transformer(&render.transformer, streamed)?,
+                dit,
                 vae: load_46_vae(&render.vae)?,
             })
         },
     )?;
+    let mut descriptor = route.compute_descriptor();
+    descriptor.capabilities.supports_guidance = !spec.adapters.is_empty();
     Ok(Box::new(Ideogram46 {
-        descriptor: route.compute_descriptor(),
+        descriptor,
         spec: spec.clone(),
         memory,
         tokenizer,
@@ -288,14 +295,38 @@ impl Ideogram46 {
                 false,
                 progress,
                 |progress| self.prepare_prompt(req, &plan, mode, tokens, progress),
-                |encoder, tokens| encode_prompt(encoder, &tokens),
-                |embeds| {
-                    if let Some(embeds) = embeds {
-                        mlx_gen::exec_policy::materialize(embeds)?;
+                |encoder, tokens| {
+                    let conditional = encode_prompt(encoder, &tokens)?;
+                    let empty = if req.guidance.is_some_and(|g| g > 1.) {
+                        let empty = self
+                            .tokenizer
+                            .encode_ids(&format_prompt("", false), false)?;
+                        Some(encode_prompt(encoder, &empty)?)
+                    } else {
+                        None
+                    };
+                    Ok((conditional, empty))
+                },
+                |bundle| {
+                    if let Some((conditional, empty)) = bundle {
+                        mlx_gen::exec_policy::materialize(conditional)?;
+                        if let Some(empty) = empty {
+                            mlx_gen::exec_policy::materialize(empty)?;
+                        }
                     }
                     Ok(())
                 },
-                |render, embeds, progress| render.generate(req, &plan, &embeds, options, progress),
+                |components, (conditional, empty), progress| {
+                    render(
+                        &components.dit,
+                        &components.vae,
+                        req,
+                        &plan,
+                        (&conditional, empty.as_ref()),
+                        options,
+                        progress,
+                    )
+                },
             )?;
         self.snapshot.verify_components()?;
         Ok(output)
@@ -387,170 +418,197 @@ impl Generator for Ideogram46 {
     }
 }
 
-impl RenderComponents {
-    fn generate(
-        &self,
-        req: &GenerationRequest,
-        plan: &Plan<'_>,
-        text: &Array,
-        options: IdeogramRunOptions<'_>,
-        progress: &mut dyn FnMut(Progress),
-    ) -> Result<GenerationOutput> {
-        let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
-        let (width, height) = plan.generation_size;
-        let (grid_h, grid_w) = (
-            (height / OUTPUT_STRIDE) as i32,
-            (width / OUTPUT_STRIDE) as i32,
-        );
-        let num_text = text.shape()[1] as usize;
-        let positions = packed_position_ids(plan, num_text, grid_h, grid_w);
-        let attention_plan =
-            dit_attention_plan(options.attention_plan, positions.len(), &req.cancel);
-        let position_ids =
-            Array::from_slice(positions.as_flattened(), &[1, positions.len() as i32, 3]);
-        let mut references = Vec::with_capacity(plan.references.len());
-        for reference in &plan.references {
-            req.cancel.check_or(|| Error::Canceled)?;
-            let image = reference.prepare()?;
-            req.cancel.check_or(|| Error::Canceled)?;
-            let tokens = self.encode_reference(&image, &req.cancel)?;
-            mlx_gen::exec_policy::materialize(&tokens)?;
-            references.push(tokens);
-        }
-        let reference_tokens = match references.as_slice() {
-            [] => None,
-            [tokens] => Some(tokens.clone()),
-            _ => Some(concatenate_axis(&references.iter().collect::<Vec<_>>(), 1)?),
-        };
-        let image_tokens = grid_h * grid_w;
-        let prep =
-            self.dit
-                .prepare_46(text, reference_tokens.as_ref(), &position_ids, image_tokens)?;
-        let forward = DevForward {
-            dit: &self.dit,
-            prep: &prep,
-            options: IdeogramRunOptions {
-                attention_plan,
-                ..options
-            },
-            cancel: &req.cancel,
-        };
-        let steps = req.steps.unwrap_or(DEFAULT_STEPS) as usize;
-        let times = plan.sampling_times(steps);
-        let driver = IdeogramEulerDriver::new_sampled(DRIVER_ID, times.clone(), forward);
-        let base_seed = req.seed.unwrap_or_else(default_seed);
-        let mut images = Vec::with_capacity(req.count as usize);
-        let decode_hooks = VaeAttention::new(width, height, &req.cancel);
-        let default_tiling =
-            (options.decode_tiling.is_none() && needs_vae_conv_tiling(width, height)).then(|| {
-                TilingConfig::spatial_only(
-                    memory_strategy::DECODE_TILE_EDGE as i32,
-                    memory_strategy::DECODE_OVERLAP as i32,
-                )
-            });
-        let decode_tiling = options.decode_tiling.or(default_tiling.as_ref());
-        for index in 0..req.count {
-            req.cancel.check_or(|| Error::Canceled)?;
-            let seed = base_seed.wrapping_add(index as u64);
-            let key = random::key(seed)?;
-            let noise = random::normal::<f32>(
-                &[1, image_tokens, LATENT_SHIFT.len() as i32],
-                None,
-                None,
-                Some(&key),
-            )?;
-            let mut materialize_step = |_: &_, latent: &Array| {
-                mlx_gen::exec_policy::materialize(latent).map_err(gen_core::Error::from)
-            };
-            let mut hooks = StepHooks::new(progress);
-            hooks.on_materialize = Some(&mut materialize_step);
-            let slice = SliceSpec {
-                geometry: Some((width, height)),
-                ..SliceSpec::full(steps)
-            };
-            let output = run_mlx_driver_slices(
-                &driver,
-                [slice],
-                BoundaryState::XSigma(noise),
-                steps,
-                seed,
-                &req.cancel,
-                None,
-                &mut DriverRunState::new(),
-                &mut hooks,
-                |_, out, _| Ok(out),
-            )?;
-            let latent = match output {
-                BoundaryState::XSigma(latent)
-                | BoundaryState::CleanEstimate { latent, .. }
-                | BoundaryState::RouteSpecific { state: latent, .. } => latent,
-            };
-            mlx_gen::image_execution::sampled_native_with_rng(
-                DRIVER_ID,
-                "clean-fraction",
-                latent.dtype(),
-                &times,
-                seed,
-                "mlx-keyed-normal-f32-v1;initial=output-seed;no-step-draws",
-            );
-            mlx_gen::memory_probe::clear_cache();
-            req.cancel.check_or(|| Error::Canceled)?;
-            progress(Progress::Decoding);
-            let latent = add(
-                &multiply(&latent, Array::from_slice(&LATENT_SCALE, &[1, 1, 128]))?,
-                Array::from_slice(&LATENT_SHIFT, &[1, 1, 128]),
-            )?;
-            let raw = unpatchify_nhwc_patch_first(&latent, grid_h, grid_w)?;
-            let decoded = match decode_tiling {
-                Some(tiling) => {
-                    self.vae
-                        .decode_nhwc_tiled(&raw, tiling, Some(&req.cancel), &decode_hooks)?
-                }
-                None => self.vae.decode_nhwc(&raw, &decode_hooks)?,
-            };
-            let image = crate::model::array_to_image(&decoded_rgb8(&decoded)?)?;
-            req.cancel.check_or(|| Error::Canceled)?;
-            let image = plan.finish(image)?;
-            req.cancel.check_or(|| Error::Canceled)?;
-            images.push(image);
-        }
+pub(crate) fn render(
+    dit: &Ideogram4Transformer,
+    vae: &AutoencoderKl2d,
+    req: &GenerationRequest,
+    plan: &Plan<'_>,
+    text: (&Array, Option<&Array>),
+    options: IdeogramRunOptions<'_>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<GenerationOutput> {
+    let (text, empty) = text;
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
+    let (width, height) = plan.generation_size;
+    let (grid_h, grid_w) = (
+        (height / OUTPUT_STRIDE) as i32,
+        (width / OUTPUT_STRIDE) as i32,
+    );
+    let num_text = text.shape()[1] as usize;
+    let positions = packed_position_ids(plan, num_text, grid_h, grid_w);
+    let attention_plan = dit_attention_plan(options.attention_plan, positions.len(), &req.cancel);
+    let position_ids = Array::from_slice(positions.as_flattened(), &[1, positions.len() as i32, 3]);
+    let mut references = Vec::with_capacity(plan.references.len());
+    for reference in &plan.references {
         req.cancel.check_or(|| Error::Canceled)?;
-        Ok(GenerationOutput::Images(images))
+        let image = reference.prepare()?;
+        req.cancel.check_or(|| Error::Canceled)?;
+        let tokens = encode_latent(vae, &image, true, &req.cancel)?;
+        mlx_gen::exec_policy::materialize(&tokens)?;
+        references.push(tokens);
     }
-
-    fn encode_reference(&self, image: &Image, cancel: &CancelFlag) -> Result<Array> {
-        let size = [1, image.height as i32, image.width as i32, 3];
-        let pixels: Vec<f32> = image
-            .pixels
-            .iter()
-            .map(|&v| f32::from(v) / 127.5 - 1.0)
-            .collect();
-        let input = Array::from_slice(&pixels, &size);
-        let hooks = VaeAttention::new(image.width, image.height, cancel);
-        let mean = if needs_vae_conv_tiling(image.width, image.height) {
-            self.vae.encode_mean_nhwc_tiled(
-                &input,
+    let reference_tokens = match references.as_slice() {
+        [] => None,
+        [tokens] => Some(tokens.clone()),
+        _ => Some(concatenate_axis(&references.iter().collect::<Vec<_>>(), 1)?),
+    };
+    let image_tokens = grid_h * grid_w;
+    let prep = dit.prepare_46(text, reference_tokens.as_ref(), &position_ids, image_tokens)?;
+    let uncond = empty
+        .map(|empty| {
+            let positions =
+                crate::dev::position_ids(vec![], empty.shape()[1] as usize, grid_h, grid_w);
+            let ids = Array::from_slice(positions.as_flattened(), &[1, positions.len() as i32, 3]);
+            dit.prepare_46(empty, None, &ids, image_tokens)
+        })
+        .transpose()?;
+    let forward = DevForward {
+        dit,
+        uncond: uncond.as_ref(),
+        prep: &prep,
+        options: IdeogramRunOptions {
+            attention_plan,
+            ..options
+        },
+        cancel: &req.cancel,
+    };
+    let steps = req.steps.unwrap_or(DEFAULT_STEPS) as usize;
+    let times = plan.sampling_times(steps);
+    let driver = IdeogramEulerDriver::new_sampled(
+        DRIVER_ID,
+        times.clone(),
+        req.guidance.unwrap_or(1.),
+        forward,
+    );
+    let base_seed = req.seed.unwrap_or_else(default_seed);
+    let mut images = Vec::with_capacity(req.count as usize);
+    let decode_hooks = VaeAttention::new(width, height, &req.cancel);
+    let default_tiling = (options.decode_tiling.is_none() && needs_vae_conv_tiling(width, height))
+        .then(|| {
+            TilingConfig::spatial_only(
                 memory_strategy::DECODE_TILE_EDGE as i32,
-                Some(cancel),
-                false,
-                &hooks,
-            )?
-        } else {
-            self.vae.encode_mean_nhwc(&input, false, &hooks)?
+                memory_strategy::DECODE_OVERLAP as i32,
+            )
+        });
+    let decode_tiling = options.decode_tiling.or(default_tiling.as_ref());
+    for index in 0..req.count {
+        req.cancel.check_or(|| Error::Canceled)?;
+        let seed = base_seed.wrapping_add(index as u64);
+        let key = random::key(seed)?;
+        let noise = random::normal::<f32>(
+            &[1, image_tokens, LATENT_SHIFT.len() as i32],
+            None,
+            None,
+            Some(&key),
+        )?;
+        let mut materialize_step = |_: &_, latent: &Array| {
+            mlx_gen::exec_policy::materialize(latent).map_err(gen_core::Error::from)
         };
-        let tokens = patchify_reference(&mean)?;
-        let (shift, scale) = reference_latent_norm();
-        let shape = [1, 1, shift.len() as i32];
-        Ok(divide(
-            &subtract(&tokens, Array::from_slice(&shift, &shape))?,
-            Array::from_slice(&scale, &shape),
-        )?)
+        let mut hooks = StepHooks::new(progress);
+        hooks.on_materialize = Some(&mut materialize_step);
+        let slice = SliceSpec {
+            geometry: Some((width, height)),
+            ..SliceSpec::full(steps)
+        };
+        let output = run_mlx_driver_slices(
+            &driver,
+            [slice],
+            BoundaryState::XSigma(noise),
+            steps,
+            seed,
+            &req.cancel,
+            None,
+            &mut DriverRunState::new(),
+            &mut hooks,
+            |_, out, _| Ok(out),
+        )?;
+        let latent = match output {
+            BoundaryState::XSigma(latent)
+            | BoundaryState::CleanEstimate { latent, .. }
+            | BoundaryState::RouteSpecific { state: latent, .. } => latent,
+        };
+        mlx_gen::image_execution::sampled_native_with_rng(
+            DRIVER_ID,
+            "clean-fraction",
+            latent.dtype(),
+            &times,
+            seed,
+            "mlx-keyed-normal-f32-v1;initial=output-seed;no-step-draws",
+        );
+        mlx_gen::memory_probe::clear_cache();
+        req.cancel.check_or(|| Error::Canceled)?;
+        progress(Progress::Decoding);
+        let latent = add(
+            &multiply(&latent, Array::from_slice(&LATENT_SCALE, &[1, 1, 128]))?,
+            Array::from_slice(&LATENT_SHIFT, &[1, 1, 128]),
+        )?;
+        let raw = unpatchify_nhwc_patch_first(&latent, grid_h, grid_w)?;
+        let decoded = match decode_tiling {
+            Some(tiling) => {
+                vae.decode_nhwc_tiled(&raw, tiling, Some(&req.cancel), &decode_hooks)?
+            }
+            None => vae.decode_nhwc(&raw, &decode_hooks)?,
+        };
+        let image = crate::model::array_to_image(&decoded_rgb8(&decoded)?)?;
+        req.cancel.check_or(|| Error::Canceled)?;
+        let image = plan.finish(image)?;
+        req.cancel.check_or(|| Error::Canceled)?;
+        images.push(image);
     }
+    req.cancel.check_or(|| Error::Canceled)?;
+    Ok(GenerationOutput::Images(images))
+}
+
+pub(crate) fn encode_latent(
+    vae: &AutoencoderKl2d,
+    image: &Image,
+    reference: bool,
+    cancel: &CancelFlag,
+) -> Result<Array> {
+    let size = [1, image.height as i32, image.width as i32, 3];
+    let pixels: Vec<f32> = image
+        .pixels
+        .iter()
+        .map(|&v| f32::from(v) / 127.5 - 1.0)
+        .collect();
+    let input = Array::from_slice(&pixels, &size);
+    let hooks = VaeAttention::new(image.width, image.height, cancel);
+    let mean = if needs_vae_conv_tiling(image.width, image.height) {
+        vae.encode_mean_nhwc_tiled(
+            &input,
+            memory_strategy::DECODE_TILE_EDGE as i32,
+            Some(cancel),
+            false,
+            &hooks,
+        )?
+    } else {
+        vae.encode_mean_nhwc(&input, false, &hooks)?
+    };
+    let tokens = patchify(
+        &mean,
+        if reference {
+            REFERENCE_PATCH_SIZE as i32
+        } else {
+            2
+        },
+    )?;
+    let (ref_shift, ref_scale);
+    let (shift, scale): (&[f32], &[f32]) = if reference {
+        (ref_shift, ref_scale) = reference_latent_norm();
+        (&ref_shift, &ref_scale)
+    } else {
+        (&LATENT_SHIFT, &LATENT_SCALE)
+    };
+    let shape = [1, 1, shift.len() as i32];
+    Ok(divide(
+        &subtract(&tokens, Array::from_slice(shift, &shape))?,
+        Array::from_slice(scale, &shape),
+    )?)
 }
 
 /// Metal materializes scores for long head-width 256 attention. Only chunk when the
 /// packed query/keys need it or the caller already selected an explicit attention plan.
-fn dit_attention_plan<'a>(
+pub(crate) fn dit_attention_plan<'a>(
     requested: AttentionPlan<'a>,
     packed_tokens: usize,
     cancel: &'a CancelFlag,
@@ -596,6 +654,7 @@ impl Kl2dHooks for VaeAttention<'_> {
 struct DevForward<'a> {
     dit: &'a Ideogram4Transformer,
     prep: &'a PreparedConditioning,
+    uncond: Option<&'a PreparedConditioning>,
     options: IdeogramRunOptions<'a>,
     cancel: &'a gen_core::CancelFlag,
 }
@@ -615,13 +674,23 @@ impl IdeogramVelocityForward for DevForward<'_> {
         )
     }
 
-    fn predict_uncond(&self, _z: &Array, _t: f32, _step: usize) -> Result<Option<Array>> {
-        Ok(None)
+    fn predict_uncond(&self, z: &Array, t: f32, _step: usize) -> Result<Option<Array>> {
+        self.uncond
+            .map(|prep| {
+                self.dit.forward_prepared_with_options(
+                    z,
+                    &Array::from_slice(&[t], &[1]),
+                    prep,
+                    None,
+                    self.options.attention_plan,
+                    self.options.block_window.map(|n| (n, self.cancel)),
+                )
+            })
+            .transpose()
     }
 }
 
-fn patchify_reference(mean: &Array) -> Result<Array> {
-    let patch = REFERENCE_PATCH_SIZE as i32;
+fn patchify(mean: &Array, patch: i32) -> Result<Array> {
     let (rows, cols) = (mean.shape()[1] / patch, mean.shape()[2] / patch);
     Ok(mean
         .reshape(&[1, rows, patch, cols, patch, LATENT_CHANNELS])?
@@ -630,8 +699,21 @@ fn patchify_reference(mean: &Array) -> Result<Array> {
 }
 
 fn packed_position_ids(plan: &Plan<'_>, text_len: usize, rows: i32, cols: i32) -> Vec<[i32; 3]> {
+    position_ids(
+        reference_position_ids(&plan.references, text_len),
+        text_len,
+        rows,
+        cols,
+    )
+}
+pub(crate) fn position_ids(
+    reference: Vec<[i32; 3]>,
+    text_len: usize,
+    rows: i32,
+    cols: i32,
+) -> Vec<[i32; 3]> {
     let mut positions: Vec<_> = (0..text_len as i32).map(|i| [i; 3]).collect();
-    positions.extend(reference_position_ids(&plan.references, text_len));
+    positions.extend(reference);
     for row in 0..rows {
         for col in 0..cols {
             positions.push([
@@ -729,7 +811,7 @@ mod tests {
         mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
             let pixels: Vec<f32> = (0..4 * 8 * 32).map(|i| i as f32).collect();
             let mean = Array::from_slice(&pixels, &[1, 4, 8, 32]);
-            let tokens = patchify_reference(&mean).unwrap();
+            let tokens = patchify(&mean, REFERENCE_PATCH_SIZE as i32).unwrap();
             assert_eq!(tokens.shape(), &[1, 2, 512]);
             // Upstream reshapes CHW to (C, row, patch-row, col, patch-col) and permutes
             // to (row, col, patch-row, patch-col, C), yielding these flattened NHWC indices.

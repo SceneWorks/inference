@@ -35,6 +35,7 @@ pub mod pipeline;
 mod residency;
 pub mod scheduler;
 pub mod text_encoder;
+mod training;
 pub mod transformer;
 pub mod weight_plan;
 
@@ -66,6 +67,7 @@ pub fn register_providers(
         .register_route(model::route_quality())
         .register_route(model::route_turbo())
         .register_route(dev::route())
+        .register_trainer(training::TRAINER_REGISTRATION)
 }
 
 /// Build the complete explicit MLX Ideogram provider catalog.
@@ -97,6 +99,10 @@ mod explicit_registry_tests {
             })
             .collect();
         assert_eq!(enhanced, [(dev::MODEL_ID, Some(4096))]);
+        let trainers: Vec<_> = registry.trainers().map(|reg| (reg.descriptor)()).collect();
+        assert_eq!(trainers.len(), 1);
+        assert_eq!(trainers[0].id, dev::MODEL_ID);
+        assert_eq!(trainers[0].max_reference_images, 1);
         let preview_ids: Vec<_> = registry
             .generators()
             .filter_map(|registration| {

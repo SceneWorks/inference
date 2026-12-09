@@ -18,6 +18,7 @@ use mlx_gen::Result;
 use super::{join, lin};
 
 // ── Attention ────────────────────────────────────────────────────────────────────────────
+#[derive(Clone)]
 pub struct Ideogram4Attention {
     qkv: AttentionProjections,
     o: AdaptableLinear,
@@ -29,6 +30,7 @@ pub struct Ideogram4Attention {
     eps: f32,
 }
 
+#[derive(Clone)]
 enum AttentionProjections {
     Fused(Box<AdaptableLinear>),
     Split(Box<[AdaptableLinear; 3]>),
@@ -184,6 +186,7 @@ impl AdaptableHost for Ideogram4Attention {
 // the identical `x·cos + rotate_half(x)·sin` expression over a full-width table.
 
 // ── SwiGLU MLP ───────────────────────────────────────────────────────────────────────────
+#[derive(Clone)]
 pub struct Ideogram4Mlp(mlx_gen::mlp::SwiGluMlp);
 
 impl Ideogram4Mlp {
@@ -221,6 +224,7 @@ impl AdaptableHost for Ideogram4Mlp {
 }
 
 // ── Block ────────────────────────────────────────────────────────────────────────────────
+#[derive(Clone)]
 pub struct Ideogram4Block {
     attention: Ideogram4Attention,
     feed_forward: Ideogram4Mlp,

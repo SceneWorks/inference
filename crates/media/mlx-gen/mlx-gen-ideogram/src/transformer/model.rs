@@ -378,6 +378,21 @@ impl Ideogram4Transformer {
         attention_plan: AttentionPlan<'_>,
         block_window: Option<(usize, &CancelFlag)>,
     ) -> Result<Array> {
+        self.forward_with_training(x, t, prep, mask, attention_plan, block_window, None)
+    }
+
+    // Keep the established forward inputs intact for both autograd and inference.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_with_training(
+        &self,
+        x: &Array,
+        t: &Array,
+        prep: &PreparedConditioning,
+        mask: Option<&Array>,
+        attention_plan: AttentionPlan<'_>,
+        block_window: Option<(usize, &CancelFlag)>,
+        checkpoint: Option<&crate::training::step::Checkpoint<'_>>,
+    ) -> Result<Array> {
         let (x, t) = match &prep.image_input {
             ImageInput::Masked(mask) => {
                 let masked = multiply(x, mask)?;
@@ -413,7 +428,16 @@ impl Ideogram4Transformer {
         }
 
         let stack_layout = self.block_stack_layout();
-        if stack_layout.total_blocks() > 0 {
+        if let Some(train) = checkpoint {
+            h = train.blocks(
+                &self.layers,
+                h,
+                &adaln_input,
+                &prep.cos,
+                &prep.sin,
+                attention_plan.budget,
+            )?;
+        } else if stack_layout.total_blocks() > 0 {
             let stack = MlxBlockStack::new(stack_layout)?;
             let default_cancel = CancelFlag::default();
             // A deferred/streamed transformer whose caller passes `block_window = None` defaults

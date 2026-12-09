@@ -214,13 +214,12 @@ pub fn stages_residency(spec: &LoadSpec) -> bool {
 /// `spec.adapters` — so it is part of the turbo route's own identity rather than a user overlay, and
 /// the turbo cells stay publishable.
 pub(crate) fn clean_base(spec: &LoadSpec) -> bool {
-    clean_base_overlays(spec) && spec.components.is_empty()
+    spec.adapters.is_empty() && spec.components.is_empty() && dev_overlays_supported(spec)
 }
 
-/// The Dev snapshot validates its tier-specific named components independently.
-pub(crate) fn clean_base_overlays(spec: &LoadSpec) -> bool {
-    spec.adapters.is_empty()
-        && spec.pid.is_none()
+/// DevSnapshot independently authenticates tier-specific named components.
+pub(crate) fn dev_overlays_supported(spec: &LoadSpec) -> bool {
+    spec.pid.is_none()
         && spec.control.is_none()
         && spec.extra_controls.is_empty()
         && spec.ip_adapter.is_none()
