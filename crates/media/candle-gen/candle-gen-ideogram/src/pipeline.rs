@@ -300,8 +300,12 @@ fn encode_prompt_ids(text: &Ideogram4TextEncoder, ids: &[i32], device: &Device) 
 /// Build the Ideogram tokenizer from `root/tokenizer/tokenizer.json` **once** (sc-8991 / F-011).
 /// Byte-identical [`TokenizerConfig`] to the old per-encode load, so the cached ids match.
 pub(crate) fn build_tokenizer(root: &Path) -> CResult<TextTokenizer> {
+    build_tokenizer_file(&root.join("tokenizer/tokenizer.json"))
+}
+
+pub(crate) fn build_tokenizer_file(path: &Path) -> CResult<TextTokenizer> {
     TextTokenizer::from_file(
-        root.join("tokenizer/tokenizer.json"),
+        path,
         TokenizerConfig {
             max_length: MAX_TEXT_TOKENS,
             pad_token_id: PAD_TOKEN_ID,

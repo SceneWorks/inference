@@ -38,6 +38,9 @@ pub const DEV_REPOSITORY: &str = "Ideogram-4.6-dev";
 pub const DEV_REVISION: &str = "3293483fef40536b15b2edbb9696ecb870432493";
 use crate::loader::{dev_transformer_shards, DEV_DIT_INDEX, DEV_TEXT, DEV_VAE};
 
+pub(crate) mod dev_weights;
+use dev_weights::{selected_tier, DevTier, DevWeights};
+
 pub const PACKED_REPOSITORY: &str = "ideogram-4-mlx";
 pub const PACKED_REVISION: &str = "a3095855b8819dc0d6b067cb1354aaa7da189ff8";
 pub const BF16_REPOSITORY: &str = "ideogram-4";
@@ -97,6 +100,36 @@ impl FileReceipt {
         projection: impl Fn(&gen_core::weightsmeta::SafetensorsTensorHeader) -> gen_core::Result<u64>,
     ) -> gen_core::Result<Self> {
         let pin = prepared_or_current_pin(spec, path)?;
+        let digest = sealed_digest(&pin)?;
+        let receipt = Self::from_pin(pin, digest, projection)?;
+        receipt.ensure_unchanged()?;
+        Ok(receipt)
+    }
+
+    fn capture_bound(
+        spec: &LoadSpec,
+        path: &Path,
+        inventory: &[(PathBuf, gen_core::PinnedWeightsFile, [u8; 32])],
+        projection: impl Fn(&gen_core::weightsmeta::SafetensorsTensorHeader) -> gen_core::Result<u64>,
+    ) -> gen_core::Result<Self> {
+        if let Some((_, pin, digest)) = inventory.iter().find(|(selected, _, _)| selected == path) {
+            return Self::from_pin(pin.clone(), *digest, projection);
+        }
+        if !inventory.is_empty() {
+            return Err(gen_core::Error::Msg(format!(
+                "unsealed Ideogram 4.6 shard {}",
+                path.display()
+            )));
+        }
+        Self::capture(spec, path, projection)
+    }
+
+    fn from_pin(
+        pin: gen_core::PinnedWeightsFile,
+        sha256: [u8; 32],
+        projection: impl Fn(&gen_core::weightsmeta::SafetensorsTensorHeader) -> gen_core::Result<u64>,
+    ) -> gen_core::Result<Self> {
+        let path = pin.loader_path();
         let headers = pin.read_unchanged(|stable| {
             gen_core::weightsmeta::safetensors_path_tensor_headers(stable)
         })?;
@@ -117,17 +150,14 @@ impl FileReceipt {
                 path.display()
             )));
         }
-        let sha256 = sealed_digest(&pin)?;
-        let receipt = Self {
+        Ok(Self {
             lexical_path: pin.loader_path().to_path_buf(),
             canonical_path: pin.canonical_target_path().to_path_buf(),
             sha256,
             tensor_count: headers.len(),
             projected_resident_bytes,
             pin,
-        };
-        receipt.ensure_unchanged()?;
-        Ok(receipt)
+        })
     }
 
     fn ensure_unchanged(&self) -> gen_core::Result<()> {
@@ -171,6 +201,7 @@ pub(crate) struct ComponentBytes {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IdeogramLoadReceipt {
     pub route: RouteIdentity,
+    pub dev: Option<DevWeights>,
     pub lexical_root: PathBuf,
     pub canonical_root: PathBuf,
     inventory: Vec<(PathBuf, gen_core::PinnedWeightsFile, [u8; 32])>,
@@ -190,32 +221,78 @@ impl IdeogramLoadReceipt {
         let WeightsSource::Dir(root) = &spec.weights else {
             unreachable!("validated directory above")
         };
-        let route = validate_snapshot_binding(root, route_identity(provider_id, root)?)?;
+        let mut route = validate_snapshot_binding(root, route_identity(provider_id, root)?)?;
         let lexical_root = std::path::absolute(root)?;
         let canonical_root = std::fs::canonicalize(&lexical_root)?;
-        let inventory_paths = recursive_loader_inventory(&lexical_root, provider_id)?;
-        if provider_id == MODEL_ID_DEV {
-            validate_dev_inventory(&lexical_root, &inventory_paths)?;
-            crate::weight_plan::compile_ideogram_component(
-                &crate::weight_plan::dev_component_load_plan("transformer"),
-                "transformer",
-                &WeightsSource::Dir(lexical_root.join("transformer")),
-                None,
-                Some(spec.prepared_file_pins()),
-                &gen_core::CancelFlag::default(),
-                &mut gen_core::weight_plan::NoopLifecycleHooks,
-            )?;
-        }
+        let dev = if provider_id == MODEL_ID_DEV {
+            let tier = selected_tier(spec)?;
+            route.tier = tier.affine_quant();
+            Some(DevWeights::resolve(spec, &lexical_root, tier)?)
+        } else {
+            None
+        };
+        let inventory_paths = if let Some(selection) = &dev {
+            if selection.tier == DevTier::Bf16 {
+                let original_inventory = recursive_loader_inventory(&lexical_root, provider_id)?;
+                validate_dev_inventory(&lexical_root, &original_inventory)?;
+                crate::weight_plan::compile_ideogram_component(
+                    &crate::weight_plan::dev_component_load_plan("transformer"),
+                    "transformer",
+                    &WeightsSource::Dir(lexical_root.join("transformer")),
+                    None,
+                    Some(spec.prepared_file_pins()),
+                    &gen_core::CancelFlag::default(),
+                    &mut gen_core::weight_plan::NoopLifecycleHooks,
+                )?;
+                original_inventory
+            } else {
+                let mut files = selection.files();
+                files.sort();
+                files
+            }
+        } else {
+            recursive_loader_inventory(&lexical_root, provider_id)?
+        };
         let mut inventory = Vec::with_capacity(inventory_paths.len());
         for path in inventory_paths {
-            let pin = prepared_or_current_pin(spec, &path)?;
+            let pin = match dev.as_ref().and_then(|dev| dev.pack_pins.get(&path)) {
+                Some(pin) => pin.clone(),
+                None => prepared_or_current_pin(spec, &path)?,
+            };
+            let expected = dev.as_ref().and_then(|dev| dev.expected.get(&path));
+            if let Some(expected) = expected {
+                let bytes = pin.read_unchanged(|stable| -> gen_core::Result<u64> {
+                    Ok(std::fs::metadata(stable)?.len())
+                })?;
+                if expected.bytes != bytes {
+                    return Err(gen_core::Error::Unsupported(format!(
+                        "Ideogram 4.6 path {} differs from its selected artifact size",
+                        path.display()
+                    )));
+                }
+            }
             let digest = sealed_digest(&pin)?;
+            if expected.is_some_and(|expected| expected.sha256 != hex_lower(&digest)) {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "Ideogram 4.6 path {} differs from its selected artifact SHA-256",
+                    path.display()
+                )));
+            }
             inventory.push((path, pin, digest));
         }
 
-        let transformer_paths = direct_safetensors_inventory(&root.join("transformer"))?;
-        let text_paths = direct_safetensors_inventory(&root.join("text_encoder"))?;
-        let vae_paths = direct_safetensors_inventory(&root.join("vae"))?;
+        let (transformer_paths, text_paths, vae_paths) = match &dev {
+            Some(selection) => (
+                selection.transformer.lexical_paths(),
+                selection.text_encoder.lexical_paths(),
+                selection.vae.lexical_paths(),
+            ),
+            None => (
+                direct_safetensors_inventory(&root.join("transformer"))?,
+                direct_safetensors_inventory(&root.join("text_encoder"))?,
+                direct_safetensors_inventory(&root.join("vae"))?,
+            ),
+        };
         // Every pinned tier ships `turbo_lora.safetensors` and `unconditional_transformer/` side by
         // side under one root, and both registry ids resolve to that root. The turbo loader never
         // opens the unconditional DiT, so turbo prices nothing for it and its files stay out of the
@@ -236,33 +313,39 @@ impl IdeogramLoadReceipt {
             }
         }
 
-        let transformer_tier = inspect_component_tier(&transformer_paths, "transformer")?;
-        let text_tier = inspect_component_tier(&text_paths, "text_encoder")?;
-        let uncond_tier = if uncond_paths.is_empty() {
-            None
-        } else {
-            Some(inspect_component_tier(
-                &uncond_paths,
-                "unconditional_transformer",
-            )?)
-        };
-        if transformer_tier != route.tier
-            || text_tier != route.tier
-            || uncond_tier.is_some_and(|tier| tier != route.tier)
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{provider_id}: physical component tiers cross the sealed {:?} route",
-                route.tier
-            )));
+        let dev_format = dev.as_ref().map(|dev| dev.tier);
+        if matches!(dev_format, None | Some(DevTier::Bf16)) {
+            let transformer_tier = inspect_component_tier(&transformer_paths, "transformer")?;
+            let text_tier = inspect_component_tier(&text_paths, "text_encoder")?;
+            let uncond_tier = if uncond_paths.is_empty() {
+                None
+            } else {
+                Some(inspect_component_tier(
+                    &uncond_paths,
+                    "unconditional_transformer",
+                )?)
+            };
+            if transformer_tier != route.tier
+                || text_tier != route.tier
+                || uncond_tier.is_some_and(|tier| tier != route.tier)
+            {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{provider_id}: physical component tiers cross the sealed {:?} route",
+                    route.tier
+                )));
+            }
         }
-        let transformer = capture_component(spec, &transformer_paths, route.tier, None)?;
-        let unconditional_transformer = capture_component(spec, &uncond_paths, route.tier, None)?;
-        let text_encoder = capture_component(spec, &text_paths, route.tier, Some(provider_id))?;
+        let capture = |paths: &[PathBuf], text_route: Option<&str>| {
+            capture_bound_component(spec, paths, route.tier, text_route, dev_format, &inventory)
+        };
+        let transformer = capture(&transformer_paths, None)?;
+        let unconditional_transformer = capture(&uncond_paths, None)?;
+        let text_encoder = capture(&text_paths, Some(provider_id))?;
         let vae = vae_paths
             .iter()
             .map(|path| {
                 if provider_id == MODEL_ID_DEV {
-                    FileReceipt::capture(spec, path, |header| {
+                    FileReceipt::capture_bound(spec, path, &inventory, |header| {
                         if header.name.starts_with("bn.") {
                             return Ok(0);
                         }
@@ -307,6 +390,7 @@ impl IdeogramLoadReceipt {
         }
         let receipt = Self {
             route,
+            dev,
             lexical_root,
             canonical_root,
             inventory,
@@ -323,22 +407,66 @@ impl IdeogramLoadReceipt {
         Ok(receipt)
     }
 
-    pub(crate) fn ensure_unchanged(&self) -> gen_core::Result<()> {
-        let mut current = recursive_loader_inventory(&self.canonical_root, self.route.provider)?
-            .into_iter()
-            .map(std::fs::canonicalize)
-            .collect::<std::io::Result<Vec<_>>>()?;
-        let mut expected = self
+    pub(crate) fn read_dev_tokenizer(
+        &self,
+        read: impl FnOnce(&Path) -> gen_core::Result<gen_core_tokenizer::TextTokenizer>,
+    ) -> gen_core::Result<gen_core_tokenizer::TextTokenizer> {
+        let path = self.lexical_root.join("tokenizer/tokenizer.json");
+        let (_, pin, _) = self
             .inventory
             .iter()
-            .map(|(path, _, _)| std::fs::canonicalize(path))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        current.sort();
-        expected.sort();
-        if current != expected {
-            return Err(gen_core::Error::Unsupported(format!(
-                "ideogram: load-exact artifact inventory changed after sealing: expected {expected:?}, current {current:?}"
-            )));
+            .find(|(selected, _, _)| *selected == path)
+            .ok_or_else(|| {
+                gen_core::Error::Msg(
+                    "Ideogram 4.6 tokenizer is missing from the sealed inventory".into(),
+                )
+            })?;
+        pin.read_unchanged(read)
+    }
+
+    pub(crate) fn ensure_unchanged(&self) -> gen_core::Result<()> {
+        if self
+            .dev
+            .as_ref()
+            .is_none_or(|dev| dev.tier == DevTier::Bf16)
+        {
+            let mut current =
+                recursive_loader_inventory(&self.canonical_root, self.route.provider)?
+                    .into_iter()
+                    .map(std::fs::canonicalize)
+                    .collect::<std::io::Result<Vec<_>>>()?;
+            let mut expected = self
+                .inventory
+                .iter()
+                .map(|(path, _, _)| std::fs::canonicalize(path))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            current.sort();
+            expected.sort();
+            if current != expected {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "ideogram: load-exact artifact inventory changed after sealing: expected {expected:?}, current {current:?}"
+                )));
+            }
+        } else if std::fs::canonicalize(&self.lexical_root)? != self.canonical_root {
+            return Err(gen_core::Error::Unsupported(
+                "Ideogram 4.6 companion snapshot moved after sealing".into(),
+            ));
+        }
+        if let Some(dev) = &self.dev {
+            for shard in dev
+                .transformer
+                .paths
+                .iter()
+                .chain(&dev.text_encoder.paths)
+                .chain(&dev.vae.paths)
+            {
+                if std::fs::canonicalize(&shard.loader_path)? != shard.canonical_path {
+                    return Err(gen_core::Error::Unsupported(format!(
+                        "Ideogram 4.6 selected shard moved after binding: {}",
+                        shard.loader_path.display()
+                    )));
+                }
+            }
         }
         for (_, pin, digest) in &self.inventory {
             pin.ensure_unchanged()?;
@@ -435,13 +563,11 @@ impl IdeogramLoadReceipt {
             update_framed(digest, self.route.revision.as_bytes());
             update_framed(
                 digest,
-                match self.route.tier {
-                    Some(Quant::Q4) => b"q4",
-                    Some(Quant::Q8) => b"q8",
-                    Some(Quant::Nvfp4) => b"nvfp4",
-                    Some(Quant::Fp8Rowwise) => b"fp8r",
-                    None => b"bf16",
-                },
+                self.dev
+                    .as_ref()
+                    .map(|dev| dev.tier.label())
+                    .unwrap_or_else(|| self.route.tier.map_or("bf16", |tier| tier.key()))
+                    .as_bytes(),
             );
             for (path, _, sha256) in &self.inventory {
                 let relative = path.strip_prefix(&self.lexical_root).unwrap_or(path);
@@ -470,6 +596,11 @@ fn prepared_or_current_pin(
     spec: &LoadSpec,
     path: &Path,
 ) -> gen_core::Result<gen_core::PinnedWeightsFile> {
+    if let Some(inventory) = spec.source_inventory() {
+        if let Some(pin) = inventory.member_pin(path)? {
+            return Ok(pin.clone());
+        }
+    }
     if spec.prepared_file_pins().is_prepared() {
         let absolute = std::path::absolute(path)?;
         spec.prepared_file_pins()
@@ -716,27 +847,10 @@ fn validate_snapshot_path(
 ) -> gen_core::Result<SceneWorksSnapshot> {
     let components = path_components(root);
     let (source, identity_depth) = if route.provider == MODEL_ID_DEV {
-        let hf = format!("models--ideogram-ai--{DEV_REPOSITORY}");
-        let app = format!("ideogram-ai__{DEV_REPOSITORY}");
-        let depth = [
-            [hf.as_str(), "snapshots", DEV_REVISION].as_slice(),
-            [app.as_str(), DEV_REVISION].as_slice(),
-            [DEV_REPOSITORY, DEV_REVISION].as_slice(),
-        ]
-        .into_iter()
-        .find(|suffix| {
-            components.len() >= suffix.len()
-                && components[components.len() - suffix.len()..] == **suffix
-        })
-        .map(|suffix| suffix.len())
-        .ok_or_else(|| {
-            gen_core::Error::Unsupported(format!(
-                "{}: weights path {} must point to ideogram-ai/{DEV_REPOSITORY}@{DEV_REVISION}",
-                route.provider,
-                root.display()
-            ))
-        })?;
-        (route.sources.primary, depth)
+        (
+            route.sources.primary,
+            vendor_snapshot_suffix(root, "ideogram-ai", route.repository, route.revision)?,
+        )
     } else {
         let tier = root
             .file_name()
@@ -751,6 +865,56 @@ fn validate_snapshot_path(
             ))
         })?
     };
+    validate_identity_components(root, identity_depth, route.provider)?;
+    Ok(source)
+}
+
+fn vendor_snapshot_suffix(
+    root: &Path,
+    owner: &str,
+    repository: &str,
+    revision: &str,
+) -> gen_core::Result<usize> {
+    let components = path_components(root);
+    let hf = format!("models--{owner}--{repository}");
+    let app = format!("{owner}__{repository}");
+    [
+        [hf.as_str(), "snapshots", revision].as_slice(),
+        [app.as_str(), revision].as_slice(),
+        [repository, revision].as_slice(),
+    ]
+    .into_iter()
+    .find(|suffix| {
+        components.len() >= suffix.len()
+            && components[components.len() - suffix.len()..] == **suffix
+    })
+    .map(|suffix| suffix.len())
+    .ok_or_else(|| {
+        gen_core::Error::Unsupported(format!(
+            "Ideogram 4.6 weights path {} must point to {owner}/{repository}@{revision}",
+            root.display()
+        ))
+    })
+}
+
+fn bind_snapshot_path(
+    root: &Path,
+    owner: &str,
+    repository: &str,
+    revision: &str,
+) -> gen_core::Result<()> {
+    let depth = vendor_snapshot_suffix(root, owner, repository, revision)?;
+    validate_identity_components(root, depth, MODEL_ID_DEV)?;
+    let canonical = std::fs::canonicalize(root)?;
+    let depth = vendor_snapshot_suffix(&canonical, owner, repository, revision)?;
+    validate_identity_components(&canonical, depth, MODEL_ID_DEV)
+}
+
+fn validate_identity_components(
+    root: &Path,
+    identity_depth: usize,
+    provider: &str,
+) -> gen_core::Result<()> {
     let mut identity_component = root;
     for _ in 0..identity_depth {
         if std::fs::symlink_metadata(identity_component)
@@ -759,24 +923,24 @@ fn validate_snapshot_path(
         {
             return Err(gen_core::Error::Unsupported(format!(
                 "{}: snapshot identity component {} is a symlink; exact repository/revision/tier provenance must be canonical",
-                route.provider,
+                provider,
                 identity_component.display()
             )));
         }
         identity_component = identity_component.parent().unwrap_or(identity_component);
     }
-    Ok(source)
+    Ok(())
 }
 
 fn validate_load_shape(provider_id: &str, spec: &LoadSpec) -> gen_core::Result<()> {
     if !matches!(provider_id, MODEL_ID | MODEL_ID_TURBO | MODEL_ID_DEV)
         || spec.resolved_route.as_deref() != Some(provider_id)
         || spec.precision != Precision::Bf16
-        || spec.quantize.is_some()
+        || provider_id != MODEL_ID_DEV && spec.quantize.is_some()
         || !matches!(spec.weights, WeightsSource::Dir(_))
     {
         return Err(gen_core::Error::Unsupported(format!(
-            "{provider_id}: exact Ideogram directory route requires precision=Bf16 and quantize=None"
+            "{provider_id}: requires the resolved Ideogram directory route and BF16 compute"
         )));
     }
     if provider_id == MODEL_ID_DEV && spec.pid.is_some()
@@ -785,7 +949,7 @@ fn validate_load_shape(provider_id: &str, spec: &LoadSpec) -> gen_core::Result<(
         || spec.ip_adapter.is_some()
         || spec.identity.is_some()
         || spec.text_encoder.is_some()
-        || !spec.components.is_empty()
+        || provider_id != MODEL_ID_DEV && !spec.components.is_empty()
     {
         return Err(gen_core::Error::Unsupported(format!(
             "{provider_id}: unsupported control, identity, or external-component composition"
@@ -931,11 +1095,13 @@ fn inspect_component_tier(paths: &[PathBuf], component: &str) -> gen_core::Resul
     }))
 }
 
-fn capture_component(
+fn capture_bound_component(
     spec: &LoadSpec,
     paths: &[PathBuf],
     tier: Option<Quant>,
     text_encoder_route: Option<&str>,
+    dev_format: Option<DevTier>,
+    inventory: &[(PathBuf, gen_core::PinnedWeightsFile, [u8; 32])],
 ) -> gen_core::Result<Vec<FileReceipt>> {
     if paths.is_empty() {
         return Ok(Vec::new());
@@ -953,62 +1119,102 @@ fn capture_component(
     paths
         .iter()
         .map(|path| {
-            FileReceipt::capture(spec, path, |header| {
-                if text_encoder_route == Some(MODEL_ID_DEV)
-                    && (!header.name.starts_with("language_model.")
-                        || header.name.starts_with("language_model.norm."))
-                {
-                    return Ok(0);
-                }
-                if header
-                    .name
-                    .strip_suffix(".scales")
-                    .or_else(|| header.name.strip_suffix(".biases"))
-                    .is_some_and(|base| packed.contains(base))
-                {
-                    return Ok(0);
-                }
-                if let Some(base) = header
-                    .name
-                    .strip_suffix(".weight")
-                    .filter(|base| packed.contains(*base))
-                {
-                    let scales = all.get(&format!("{base}.scales")).ok_or_else(|| {
-                        gen_core::Error::Unsupported("ideogram: missing packed scales".into())
-                    })?;
-                    let biases = all.get(&format!("{base}.biases")).ok_or_else(|| {
-                        gen_core::Error::Unsupported("ideogram: missing packed biases".into())
-                    })?;
-                    return candle_gen::quant::mlx_packed_qtensor_resident_bytes(
-                        header,
-                        scales,
-                        biases,
-                        candle_gen::quant::MLX_GROUP_SIZE,
-                    );
-                }
-                // A stored GGML block (SW-7285) is built as published: its stored bytes are
-                // resident (never a float width).
-                if tier.is_some() && header.is_stored_ggml_block() {
-                    return Ok(header.data_bytes);
-                }
-                if tier.is_some() && header.dtype == gen_core::weightsmeta::Dtype::U32 {
-                    return Err(gen_core::Error::Unsupported(
-                        "ideogram: unrecognized packed U32 tensor".into(),
-                    ));
-                }
-                let f32_normalization = text_encoder_route.is_some_and(|id| id != MODEL_ID_DEV)
-                    && [
-                        "input_layernorm.weight",
-                        "post_attention_layernorm.weight",
-                        "q_norm.weight",
-                        "k_norm.weight",
-                    ]
-                    .iter()
-                    .any(|suffix| header.name.ends_with(suffix));
-                header.materialized_bytes(if f32_normalization { 4 } else { 2 })
-            })
+            FileReceipt::capture_bound(
+                spec,
+                path,
+                if dev_format.is_some() { inventory } else { &[] },
+                |header| {
+                    if text_encoder_route == Some(MODEL_ID_DEV)
+                        && !dev_text_parameter(&header.name, dev_format)
+                    {
+                        return Ok(0);
+                    }
+                    if matches!(
+                        dev_format,
+                        Some(DevTier::Fp8 | DevTier::Nf4 | DevTier::ConvRot)
+                    ) {
+                        return dev_official_resident_bytes(header, dev_format);
+                    }
+                    if header
+                        .name
+                        .strip_suffix(".scales")
+                        .or_else(|| header.name.strip_suffix(".biases"))
+                        .is_some_and(|base| packed.contains(base))
+                    {
+                        return Ok(0);
+                    }
+                    if let Some(base) = header
+                        .name
+                        .strip_suffix(".weight")
+                        .filter(|base| packed.contains(*base))
+                    {
+                        let scales = all.get(&format!("{base}.scales")).ok_or_else(|| {
+                            gen_core::Error::Unsupported("ideogram: missing packed scales".into())
+                        })?;
+                        let biases = all.get(&format!("{base}.biases")).ok_or_else(|| {
+                            gen_core::Error::Unsupported("ideogram: missing packed biases".into())
+                        })?;
+                        return candle_gen::quant::mlx_packed_qtensor_resident_bytes(
+                            header,
+                            scales,
+                            biases,
+                            candle_gen::quant::MLX_GROUP_SIZE,
+                        );
+                    }
+                    // A stored GGML block (SW-7285) is built as published: its stored bytes are
+                    // resident (never a float width).
+                    if tier.is_some() && header.is_stored_ggml_block() {
+                        return Ok(header.data_bytes);
+                    }
+                    if tier.is_some() && header.dtype == gen_core::weightsmeta::Dtype::U32 {
+                        return Err(gen_core::Error::Unsupported(
+                            "ideogram: unrecognized packed U32 tensor".into(),
+                        ));
+                    }
+                    let f32_normalization = text_encoder_route.is_some_and(|id| id != MODEL_ID_DEV)
+                        && [
+                            "input_layernorm.weight",
+                            "post_attention_layernorm.weight",
+                            "q_norm.weight",
+                            "k_norm.weight",
+                        ]
+                        .iter()
+                        .any(|suffix| header.name.ends_with(suffix));
+                    header.materialized_bytes(if f32_normalization { 4 } else { 2 })
+                },
+            )
         })
         .collect()
+}
+
+fn dev_text_parameter(name: &str, format: Option<DevTier>) -> bool {
+    if format == Some(DevTier::ConvRot) {
+        name.starts_with("model.layers.") || name.starts_with("model.embed_tokens.")
+    } else {
+        name.starts_with("language_model.") && !name.starts_with("language_model.norm.")
+    }
+}
+
+fn dev_official_resident_bytes(
+    header: &gen_core::weightsmeta::SafetensorsTensorHeader,
+    format: Option<DevTier>,
+) -> gen_core::Result<u64> {
+    use gen_core::weightsmeta::Dtype;
+    let name = &header.name;
+    if name.contains(".quant_state.") || name.ends_with(".comfy_quant") {
+        return Ok(0);
+    }
+    if header.dtype == Dtype::F32
+        && (name.ends_with(".weight_scale")
+            || name.ends_with(".scale_weight")
+            || name.ends_with(".absmax")
+            || name.ends_with(".quant_map")
+            || format == Some(DevTier::ConvRot) && name.ends_with(".bias"))
+        || matches!(header.dtype, Dtype::F8_E4M3 | Dtype::U8 | Dtype::I8)
+    {
+        return Ok(header.data_bytes);
+    }
+    header.materialized_bytes(2)
 }
 
 fn f32_projection(
@@ -1791,6 +1997,11 @@ fn declared_load_shape(contract: &MemoryProviderContract) -> gen_core::LoadShape
 }
 
 fn physical_tier_hint(spec: &LoadSpec) -> Option<Quant> {
+    if spec.resolved_route.as_deref() == Some(MODEL_ID_DEV) {
+        return spec.quantize.and_then(|quant| {
+            gen_core_family::ideogram_4_6::artifacts::AffineTier::from_quant(quant).map(|_| quant)
+        });
+    }
     match &spec.weights {
         WeightsSource::Dir(root) => match root.file_name().and_then(|name| name.to_str()) {
             Some("q4") => Some(Quant::Q4),

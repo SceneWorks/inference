@@ -12,6 +12,7 @@ use gen_core_family::ideogram_4_6::{
 
 use super::*;
 use crate::loader::{DEV_TEXT, DEV_VAE};
+use crate::memory_strategy::dev_weights::{DevTier, DevWeights};
 
 pub(crate) const DRIVER_ID: &str = "candle_ideogram_euler_4_6_dev";
 
@@ -22,28 +23,33 @@ pub(crate) struct DevComponents {
 }
 
 pub(crate) fn load_resident(
-    root: &Path,
+    weights: &DevWeights,
     device: &Device,
     adapters: &[AdapterSpec],
 ) -> CResult<DevComponents> {
     Ok(DevComponents {
-        text: load_text(root, device)?,
-        vae: load_vae(root, device, true, true)?,
-        transformer: load_transformer(root, device, adapters, Default::default())?,
+        text: load_text(weights, device)?,
+        vae: load_vae(weights, device, true, true)?,
+        transformer: load_transformer(weights, device, adapters, Default::default())?,
     })
 }
 
-fn load_text(root: &Path, device: &Device) -> CResult<Ideogram4TextEncoder> {
+fn load_text(weights: &DevWeights, device: &Device) -> CResult<Ideogram4TextEncoder> {
     Ok(Ideogram4TextEncoder::load(
         &Ideogram4TextEncoderConfig::qwen3_vl_8b(),
         &QWEN3_VL_ACTIVATION_LAYERS,
-        DEV_TEXT.var_builder(root, device)?,
+        DEV_TEXT.var_builder_for_paths(
+            &weights.text_encoder.dir,
+            &weights.text_encoder.canonical_paths(),
+            device,
+            weights.tier.dialect(),
+        )?,
         ComputePrecision::BF16,
     )?)
 }
 
 fn load_vae(
-    root: &Path,
+    weights: &DevWeights,
     device: &Device,
     encoder: bool,
     decoder: bool,
@@ -54,18 +60,34 @@ fn load_vae(
         .with_latent_space(None);
     cfg.patchify_2x2 = false;
     cfg.batch_norm_stats = false;
-    AutoencoderKl2d::from_var_builder(&DEV_VAE.var_builder(root, device)?, cfg)
+    if weights.tier == DevTier::ConvRot {
+        cfg = cfg
+            .with_key_dialect(Kl2dKeyDialect::BflNative)
+            .with_attention_op(Kl2dAttentionOp::Conv1x1)
+            .with_attention_variant(Kl2dAttentionVariant::BflFlat);
+    }
+    let vae = &weights.vae;
+    AutoencoderKl2d::from_var_builder(
+        &DEV_VAE.var_builder_for_paths(&vae.dir, &vae.canonical_paths(), device, None)?,
+        cfg,
+    )
 }
 
 fn load_transformer(
-    root: &Path,
+    weights: &DevWeights,
     device: &Device,
     adapters: &[AdapterSpec],
     memory: gen_core::GenerationMemory,
 ) -> CResult<Ideogram4Transformer> {
     let dit = Ideogram4DitConfig::v4();
-    let weights =
-        crate::loader::Weights::from_dev_dir(&root.join("transformer"), device, DIT_DTYPE)?;
+    let transformer = &weights.transformer;
+    let weights = crate::loader::Weights::from_dev_files(
+        &transformer.dir,
+        &transformer.canonical_paths(),
+        device,
+        DIT_DTYPE,
+        weights.tier.dialect(),
+    )?;
     if memory.stream_transformer_blocks {
         let window = memory
             .transformer_window_size
@@ -379,7 +401,7 @@ pub(crate) fn render(
 }
 
 pub(crate) fn render_staged(
-    root: &Path,
+    weights: &DevWeights,
     adapters: &[AdapterSpec],
     plan: &Plan<'_>,
     ids: &[i32],
@@ -389,7 +411,7 @@ pub(crate) fn render_staged(
 ) -> CResult<Vec<Image>> {
     candle_gen::check_cancel(&req.cancel)?;
     let text_phase = SynchronizedPhase::new(
-        load_text(root, device)?,
+        load_text(weights, device)?,
         device.clone(),
         "Ideogram 4.6 Dev text encoder",
     );
@@ -400,7 +422,7 @@ pub(crate) fn render_staged(
         None
     } else {
         let encode_phase = SynchronizedPhase::new(
-            load_vae(root, device, true, false)?,
+            load_vae(weights, device, true, false)?,
             device.clone(),
             "Ideogram 4.6 Dev reference encoder",
         );
@@ -410,7 +432,7 @@ pub(crate) fn render_staged(
     };
     candle_gen::check_cancel(&req.cancel)?;
     let dit = SynchronizedPhase::new(
-        load_transformer(root, device, adapters, req.memory.unwrap_or_default())?,
+        load_transformer(weights, device, adapters, req.memory.unwrap_or_default())?,
         device.clone(),
         "Ideogram 4.6 Dev transformer",
     );
@@ -434,7 +456,7 @@ pub(crate) fn render_staged(
     drop((text, references));
     candle_gen::check_cancel(&req.cancel)?;
     let decode_phase = SynchronizedPhase::new(
-        load_vae(root, device, false, true)?,
+        load_vae(weights, device, false, true)?,
         device.clone(),
         "Ideogram 4.6 Dev decoder",
     );

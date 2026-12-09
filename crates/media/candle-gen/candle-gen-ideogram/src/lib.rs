@@ -58,6 +58,7 @@ pub use adapters::TurboLoraReport;
 /// Ideogram image bucket to `candle_gen_ideogram::SIZE_MULTIPLE` (sc-12612) instead of a hand-copied
 /// literal.
 pub use config::{MODEL_ID_DEV, SIZE_MULTIPLE};
+pub use memory_strategy::dev_weights::{CONVROT_SNAPSHOT, FP8_SNAPSHOT, NF4_SNAPSHOT};
 pub use pipeline::{IdeogramEulerDriver, IdeogramVelocityForward};
 
 pub(crate) fn observe_component_precision(component: &str, device: &Device, dtype: DType) {
@@ -416,11 +417,22 @@ impl Ideogram4Generator {
         ids: &[i32],
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<Vec<gen_core::Image>> {
+        let weights = self
+            .load_receipt
+            .as_ref()
+            .and_then(|receipt| receipt.dev.as_ref())
+            .ok_or_else(|| {
+                gen_core::Error::Msg("Ideogram 4.6 requires a sealed weight selection".into())
+            })?;
+        candle_gen::execution::policy(
+            "ideogram/weight_artifact",
+            serde_json::json!({ "tier": weights.tier.label() }),
+        );
         let memory = req.memory.unwrap_or_default();
         if memory.stage_residency {
             self.release_dev_components()?;
             return Ok(pipeline::dev::render_staged(
-                &self.root,
+                weights,
                 &self.adapters,
                 plan,
                 ids,
@@ -431,7 +443,7 @@ impl Ideogram4Generator {
         }
         let components = candle_gen::cached(&self.dev_components, || {
             Ok::<_, candle_gen::CandleError>(Arc::new(pipeline::dev::load_resident(
-                &self.root,
+                weights,
                 &self.device,
                 &self.adapters,
             )?))
@@ -688,10 +700,10 @@ pub(crate) fn route_dev() -> gen_core::RouteRecord {
             false,
         ),
     ];
-    route.structure.weight_plan.supported_quants = &[];
+    route.structure.weight_plan.supported_quants = &[Quant::Q4, Quant::Q8];
     route.structure.weight_plan.plan = Some(crate::weight_plan::ideogram_dev_weight_plan());
     let mut memory = memory_strategy::memory_contract_spec();
-    memory.surface_universe = gen_core::RouteMemorySurfaceUniverse::Bf16Only;
+    memory.load_rules.validate_supported_quants_from_weight_plan = true;
     memory.load_rules.allow_pid_when_clean_base = false;
     route.structure.memory_contract = Some(memory);
     route.limits.max_size = gen_core_family::ideogram_4_6::MAX_IMAGE_SIDE;
@@ -761,6 +773,9 @@ fn build(
         )));
     }
     let device = candle_gen::default_device()?;
+    if provider_id == MODEL_ID_DEV {
+        memory_strategy::dev_weights::selected_tier(spec)?.validate_device(&device)?;
+    }
     let (load_receipt, memory_contract) =
         match memory_strategy::IdeogramLoadReceipt::capture(provider_id, spec) {
             Ok(receipt) => {
@@ -779,7 +794,14 @@ fn build(
             Err(error) => return Err(error),
         };
     let dev_tokenizer = (provider_id == MODEL_ID_DEV)
-        .then(|| pipeline::build_tokenizer(&root))
+        .then(|| {
+            load_receipt
+                .as_ref()
+                .ok_or_else(|| {
+                    gen_core::Error::Msg("Ideogram 4.6 requires a sealed tokenizer".into())
+                })?
+                .read_dev_tokenizer(|path| pipeline::build_tokenizer_file(path).map_err(Into::into))
+        })
         .transpose()?;
     Ok(Box::new(Ideogram4Generator {
         descriptor,
@@ -813,7 +835,7 @@ pub fn load_turbo(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
     build(spec, descriptor_turbo(), true)
 }
 
-/// Load the pinned official Ideogram 4.6 Dev BF16 snapshot.
+/// Load an exact Ideogram 4.6 Dev artifact selection and its pinned BF16 companion.
 pub fn load_dev(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
     build(spec, descriptor_dev(), false)
 }
