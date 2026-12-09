@@ -22,14 +22,23 @@
 //!
 //! A request whose admitted selection stages or streams (`GenerationMemory::stage_residency` /
 //! `stream_transformer_blocks`) always runs those phases. A **resident** request (no request
-//! memory, or one that neither stages nor streams) keeps the three components warm instead when
-//! they fit together on the device: the conditioner, the DiT after its AdaLN precompute-and-evict,
-//! and the VAE decode half stay in [`MiniMaxH3Image`] between requests, so the next render reuses
-//! them rather than re-reading them from disk. "Fit" is the header-derived
-//! `admission::warm_estimate` (every phase plus the other components' warm weights) plus a 2 GiB
-//! reserve against the device's free memory plus what is already held warm. A resident request
-//! whose warm set does not fit (bf16 on a 96 GB card: ~126 GB) releases any warm components and
-//! runs staged, exactly as before — which is why rung 0 is admitted at the staged price.
+//! memory, or one that neither stages nor streams) keeps components warm instead when they fit
+//! on the device: the conditioner, the DiT after its AdaLN precompute-and-evict, and the VAE
+//! decode half stay in [`MiniMaxH3Image`] between requests, so the next render reuses them rather
+//! than re-reading them from disk. "Fit" is the header-derived `admission::warm_estimate` plus a
+//! 2 GiB reserve against the device's free memory plus what is already held warm, priced for what
+//! the request will actually run (`admission::WarmPlan`): a held DiT that already serves the
+//! request's timesteps and reference presence is denoised from, so its phase carries no cold-load
+//! constructor or precompute peak. The generator tries, in order:
+//!
+//! 1. **full** — the conditioner, DiT and decoder all stay warm;
+//! 2. **conditioner-transient** — the DiT and decoder stay warm, and the conditioner is released
+//!    once conditioning is done, so a cold DiT load never coexists with it (the cold q8 load's
+//!    source map and derived weights alone are ~70 GB); the next request, with the DiT now
+//!    prepared, can usually take the full set;
+//! 3. **staged** — any warm components are released and the request runs staged, exactly as
+//!    before (bf16 on a 96 GB card: ~126 GB warm), which is why rung 0 is admitted at the staged
+//!    price.
 //!
 //! # Reference slots
 //!
@@ -311,6 +320,24 @@ fn keeps_components_warm(req: &GenerationRequest, load_policy: OffloadPolicy) ->
     match req.memory {
         Some(_) => crate::warm::keeps_components_warm(req),
         None => load_policy != OffloadPolicy::Sequential,
+    }
+}
+
+/// How one request treats the generator's warm components ([`MiniMaxH3Image::warm_mode_now`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WarmMode {
+    /// Every phase maps and releases its component; nothing is held afterwards.
+    Staged,
+    /// The conditioner, the prepared DiT and the VAE decoder stay warm.
+    Full,
+    /// The prepared DiT and the VAE decoder stay warm; the conditioner is released once
+    /// conditioning is done, so the DiT phase never coexists with it.
+    ConditionerTransient,
+}
+
+impl WarmMode {
+    fn keeps_any(self) -> bool {
+        self != Self::Staged
     }
 }
 
@@ -615,21 +642,32 @@ impl MiniMaxH3Image {
         &self.device
     }
 
-    /// Whether this request's warm set fits the device now (see the module docs), logging the
-    /// figures the decision used. `false` when the sources' headers could not be read.
-    fn warm_set_fits_now(&self, req: &GenerationRequest, warm: &mut WarmComponents) -> bool {
+    /// How this request treats the warm components (see the module docs), logging the figures
+    /// the decision used. Each plan is priced against what the request will actually run: a held
+    /// DiT that already serves `timesteps` and this reference presence is denoised from, not
+    /// reloaded, so its phase carries no constructor or precompute peak. When the full warm set
+    /// does not fit, the generator still keeps the DiT and the decoder warm if they fit with the
+    /// conditioner released before the DiT phase; only when that does not fit either does it
+    /// stage. [`WarmMode::Staged`] when the sources' headers could not be read. The flag is
+    /// whether the plan priced the denoise phase at a prepared (warm, serving) DiT.
+    fn warm_mode_now(
+        &self,
+        req: &GenerationRequest,
+        warm: &mut WarmComponents,
+        timesteps: &[f32],
+    ) -> (WarmMode, bool) {
         use crate::image_memory_strategy::admission::{
-            ladder, warm_estimate, warm_weights, ImageRequestShape,
+            ladder, warm_estimate, warm_weights, ImageRequestShape, WarmPlan,
         };
         let Some(facts) = self.memory_facts.as_ref() else {
-            return false;
+            return (WarmMode::Staged, false);
         };
         let tier = candle_gen::gen_core::MemoryNumericTier {
             precision: self.spec.precision,
             quant: self.spec.quantize,
             component_precision_floors: &[],
         };
-        let plan = ImageRequestShape::from_request(req).and_then(|shape| {
+        let priced = ImageRequestShape::from_request(req).and_then(|shape| {
             let selection = ladder(&self.contract, tier)
                 .into_iter()
                 .find(|s| s.strategy == candle_gen::gen_core::MemoryStrategy::Resident)
@@ -638,27 +676,76 @@ impl MiniMaxH3Image {
                         "{IMAGE_MODEL_ID}: the contract offers no resident rung"
                     ))
                 })?;
-            let plan = warm_estimate(&self.contract, facts, &shape, &selection)?;
-            Ok((plan, shape.has_slots()))
+            let has_slots = shape.has_slots();
+            let dit_prepared = warm
+                .dit
+                .as_ref()
+                .is_some_and(|dit| dit.serves(timesteps, has_slots));
+            let peak = |conditioner_transient| {
+                let plan = WarmPlan {
+                    dit_prepared,
+                    conditioner_transient,
+                };
+                warm_estimate(&self.contract, facts, &shape, &selection, plan)
+                    .map(|estimate| estimate.peak_device_bytes())
+            };
+            Ok((peak(false)?, peak(true)?, has_slots, dit_prepared))
         });
-        let (plan, has_slots) = match plan {
-            Ok(plan) => plan,
+        let (full_peak, transient_peak, has_slots, dit_prepared) = match priced {
+            Ok(priced) => priced,
             Err(error) => {
                 tracing::info!(%error, "minimax-h3-image: no warm estimate; staging this request");
-                return false;
+                return (WarmMode::Staged, false);
             }
         };
         let weights = warm_weights(facts, has_slots);
         let held = warm.held_bytes(&weights);
-        let decision =
-            crate::warm::WarmDecision::decide(plan.peak_device_bytes(), held, &self.device);
-        warm.priced = decision.keep_warm.then_some(weights);
-        decision.log(
-            "minimax_h3_image_warm_decision",
-            "minimax-h3-image",
-            "text encoder, DiT and VAE decoder",
+        let full = crate::warm::WarmDecision::decide(full_peak, held, &self.device);
+        let mode = if full.keep_warm {
+            full.log(
+                "minimax_h3_image_warm_decision",
+                "minimax-h3-image",
+                "text encoder, DiT and VAE decoder",
+            );
+            WarmMode::Full
+        } else {
+            let transient = crate::warm::WarmDecision {
+                keep_warm: crate::warm::warm_set_fits(
+                    transient_peak,
+                    held,
+                    full.free,
+                    full.admitted,
+                ),
+                need: transient_peak,
+                ..full
+            };
+            if transient.keep_warm {
+                transient.log(
+                    "minimax_h3_image_warm_decision",
+                    "minimax-h3-image",
+                    "DiT and VAE decoder (the text encoder only for conditioning)",
+                );
+                WarmMode::ConditionerTransient
+            } else {
+                full.log(
+                    "minimax_h3_image_warm_decision",
+                    "minimax-h3-image",
+                    "text encoder, DiT and VAE decoder",
+                );
+                WarmMode::Staged
+            }
+        };
+        tracing::info!(
+            event = "minimax_h3_image_warm_mode",
+            mode = ?mode,
+            dit_prepared,
+            full_warm_peak_gb = crate::image_memory_strategy::admission::decimal_gb(full_peak),
+            transient_warm_peak_gb =
+                crate::image_memory_strategy::admission::decimal_gb(transient_peak),
+            "minimax-h3-image: warm mode"
         );
-        decision.keep_warm
+        warm.priced = mode.keeps_any().then_some(weights);
+        (mode, dit_prepared)
     }
 
     fn generate_impl(
@@ -726,9 +813,14 @@ impl MiniMaxH3Image {
         // Resident requests whose warm set fits reuse (and leave behind) the warm components; any
         // other request releases them first, so its staged phases have the device to themselves.
         let mut warm = candle_gen::lock_recover(&self.warm);
-        let resident = keeps_components_warm(req, self.spec.offload_policy)
+        let (mode, planned_prepared_dit) = if keeps_components_warm(req, self.spec.offload_policy)
             && crate::residency::current().is_none()
-            && self.warm_set_fits_now(req, &mut warm);
+        {
+            self.warm_mode_now(req, &mut warm, schedule.timesteps())
+        } else {
+            (WarmMode::Staged, false)
+        };
+        let resident = mode.keeps_any();
         candle_gen::execution::policy(
             "h3_image_residency",
             serde_json::json!({
@@ -787,6 +879,12 @@ impl MiniMaxH3Image {
             return Err(CandleError::Canceled);
         }
 
+        // A conditioner-transient request priced its DiT phase without the conditioner.
+        if mode == WarmMode::ConditionerTransient && warm.conditioner.take().is_some() {
+            crate::dit::release_device_memory(&self.device)?;
+            tracing::info!("minimax-h3-image: released the text encoder before the DiT phase");
+        }
+
         // --- 2. denoise --------------------------------------------------------------------
         let has_slots = !slot_latents.clean.is_empty();
         let timesteps = schedule.timesteps();
@@ -800,6 +898,15 @@ impl MiniMaxH3Image {
         let prepared = match warm_dit {
             Some(prepared) => prepared,
             None => {
+                // The plan priced a warm, serving DiT; a cold load was never priced beside the
+                // conditioner, so release it first rather than run past the estimate.
+                if planned_prepared_dit && warm.conditioner.take().is_some() {
+                    crate::dit::release_device_memory(&self.device)?;
+                    tracing::warn!(
+                        "minimax-h3-image: the warm DiT did not serve this request as \
+                         planned; released the text encoder before reloading it"
+                    );
+                }
                 let phase = PhaseLog::start("dit_load");
                 // Streamed (rung 4): the stack is built on the host in runtime format and only the
                 // root modules (projections, refiner, the six heads) move to the device; each block

@@ -179,15 +179,20 @@ class BlockDraftContractTests(unittest.TestCase):
 
 
 class LicenseAndPromptGuardTests(unittest.TestCase):
-    def test_license_guard_allows_apache2_and_blocks_minimax_and_radixark(self) -> None:
+    def test_license_guard_allows_apache2_and_blocks_minimax_and_unlicensed_radixark(self) -> None:
         mod.validate_source_license(mod.DEFAULT_QWEN38_TEACHER_REPO, "Apache-2.0", role="teacher")
         mod.validate_source_license(mod.DEFAULT_QWEN38_DRAFT_REPO, "Apache-2.0", role="base draft")
         mod.validate_source_license(mod.DEFAULT_QWEN4_TEACHER_REPO, "Apache-2.0", role="teacher")
+        mod.validate_source_license(
+            f"{mod.DEFAULT_QWEN4_DRAFT_REPO}@{mod.DEFAULT_QWEN4_DRAFT_REV}",
+            "Apache-2.0",
+            role="base draft",
+        )
 
         for forbidden in (
             "MiniMaxAI/MiniMax-H3-Image-PE",
             "/weights/minimax-h3-image/prompt/t2i/system_prompt.txt",
-            "RadixArk/Qwen4-35B-A3B-Dflash2",
+            f"RadixArk/Qwen4-35B-A3B-Dflash2@{mod.UNLICENSED_QWEN4_DRAFT_REV}",
         ):
             with self.assertRaises(mod.LicenseComplianceError):
                 mod.validate_source_license(forbidden, "Apache-2.0", role="test")
@@ -203,6 +208,15 @@ class LicenseAndPromptGuardTests(unittest.TestCase):
             (bad_dir / "NO-LICENSE-DECLARED.txt").write_text("none\n", encoding="utf-8")
             with self.assertRaises(mod.LicenseComplianceError):
                 mod.validate_source_license(bad_dir, "Apache-2.0", role="base draft")
+
+            # A local RadixArk snapshot directory without an Apache-2.0 LICENSE file is refused,
+            # while one carrying Apache-2.0 LICENSE is accepted.
+            radix_dir = Path(tmp) / "models--RadixArk--Qwen4-35B-A3B-Dflash2"
+            radix_dir.mkdir()
+            with self.assertRaises(mod.LicenseComplianceError):
+                mod.validate_source_license(radix_dir, "Apache-2.0", role="base draft")
+            (radix_dir / "LICENSE").write_text(mod.apache2_license_text(), encoding="utf-8")
+            mod.validate_source_license(radix_dir, "Apache-2.0", role="base draft")
 
             mm_dir = Path(tmp) / "mm"
             (mm_dir / "prompt" / "t2i").mkdir(parents=True)
@@ -464,7 +478,21 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
             self.assertIsNone(q4_plan["base_draft"])
             self.assertEqual(q4_plan["asset_setup"], "hub-snapshots")
 
-            # Fine-tuning from RadixArk's undeclared-license Qwen4 draft is strictly refused.
+            # Default Qwen4 LoRA plan uses Apache-2.0 qwen4-heretic-bf16 + RadixArk@162f0a55c.
+            q4_lora = mod.plan_workflow_request(
+                {
+                    "mode": "distill",
+                    "target_family": "qwen4",
+                }
+            )
+            self.assertFalse(q4_lora["from_scratch"])
+            self.assertEqual(q4_lora["teacher"]["repository"], mod.DEFAULT_QWEN4_BF16_REPO)
+            self.assertEqual(q4_lora["teacher"]["subfolder"], "bf16")
+            self.assertEqual(q4_lora["base_draft"]["repository"], mod.DEFAULT_QWEN4_DRAFT_REPO)
+            self.assertEqual(q4_lora["base_draft"]["revision"], mod.DEFAULT_QWEN4_DRAFT_REV)
+            self.assertEqual(q4_lora["publish_repo"], "SceneWorks/qwen4-35b-a3b-dflash2-domain")
+
+            # Fine-tuning from RadixArk's old unlicensed revision cb9d9b2187 is strictly refused.
             with self.assertRaises(mod.LicenseComplianceError):
                 mod.plan_workflow_request(
                     {
@@ -472,7 +500,9 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
                         "target_family": "qwen4",
                         "from_scratch": False,
                         "teacher": f"hub:{mod.DEFAULT_QWEN4_TEACHER_REPO}@{'a' * 40}",
-                        "init_from_draft": f"hub:RadixArk/Qwen4-35B-A3B-Dflash2@{'b' * 40}",
+                        "init_from_draft": (
+                            f"hub:RadixArk/Qwen4-35B-A3B-Dflash2@{mod.UNLICENSED_QWEN4_DRAFT_REV}"
+                        ),
                     }
                 )
 
@@ -863,7 +893,10 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
 
     def test_teacher_tap_hook_selection_for_qwen35_and_qwen4(self) -> None:
         dummy_layers = [
-            SimpleNamespace(idx=i, input_layernorm=SimpleNamespace(layer_idx=i, kind="ln"))
+            SimpleNamespace(
+                idx=i,
+                attn_hyper_connection=SimpleNamespace(layer_idx=i, kind="hc"),
+            )
             for i in range(40)
         ]
         q35_hooks = mod._select_teacher_tap_hooks(
@@ -880,15 +913,15 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
         self.assertEqual(
             [(tid, m.layer_idx, m.kind, kind) for tid, m, kind in q4_hooks],
             [
-                (19, 20, "ln", "pre"),
-                (23, 24, "ln", "pre"),
-                (27, 28, "ln", "pre"),
-                (31, 32, "ln", "pre"),
-                (35, 36, "ln", "pre"),
+                (19, 20, "hc", "post_collapsed"),
+                (23, 24, "hc", "post_collapsed"),
+                (27, 28, "hc", "post_collapsed"),
+                (31, 32, "hc", "post_collapsed"),
+                (35, 36, "hc", "post_collapsed"),
             ],
         )
 
-        # Missing input_layernorm on Qwen4 fails loudly.
+        # Missing attn_hyper_connection on Qwen4 fails loudly.
         broken_layers = [SimpleNamespace(idx=i) for i in range(40)]
         with self.assertRaises(mod.ContractValidationError):
             mod._select_teacher_tap_hooks(
@@ -1113,16 +1146,29 @@ class TorchDFlash2DistillTests(unittest.TestCase):
         import torch
         import torch.nn as nn
 
+        class _FakeGatedResidual(nn.Module):
+            def __init__(self, hc_count: int = 4, hidden_size: int = 16) -> None:
+                super().__init__()
+                self.hc_count = hc_count
+                self.hidden_size = hidden_size
+
+            def forward(
+                self, hyper_input: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                # Mirrors transformers Qwen4MoeTextGatedResidual: returns
+                # (mixed_input [B, T, H], hyper_input [B, T, 4*H], injection_weights [B, T, 4]).
+                mixed = hyper_input.unflatten(-1, (self.hc_count, self.hidden_size)).mean(dim=-2)
+                inj = torch.ones(hyper_input.shape[0], hyper_input.shape[1], self.hc_count)
+                return mixed, hyper_input, inj
+
         class _FakeQwen4Layer(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                self.input_layernorm = nn.Identity()
+                self.attn_hyper_connection = _FakeGatedResidual()
 
-            def forward(self, streams_4d: torch.Tensor) -> torch.Tensor:
-                # Collapse [B, T, 4, H] -> [B, T, H] before input_layernorm, mirroring Qwen4 hyper-connections.
-                collapsed = streams_4d.mean(dim=2)
-                _ = self.input_layernorm(collapsed)
-                return streams_4d
+            def forward(self, hyper_input: torch.Tensor) -> torch.Tensor:
+                _mixed, hyper_out, _inj = self.attn_hyper_connection(hyper_input)
+                return hyper_out
 
         layers = nn.ModuleList([_FakeQwen4Layer() for _ in range(4)])
         captured: dict[int, torch.Tensor] = {}
@@ -1130,7 +1176,8 @@ class TorchDFlash2DistillTests(unittest.TestCase):
             layers, target_family="qwen4", target_layer_ids=(0, 2), captured=captured
         )
         try:
-            streams = torch.randn(1, 5, 4, 16)
+            streams = torch.randn(1, 5, 4 * 16)
+            expected = streams.unflatten(-1, (4, 16)).mean(dim=-2).to(torch.bfloat16)
             for layer in layers:
                 streams = layer(streams)
         finally:
@@ -1141,6 +1188,7 @@ class TorchDFlash2DistillTests(unittest.TestCase):
         for tid in (0, 2):
             self.assertEqual(tuple(captured[tid].shape), (1, 5, 16))
             self.assertEqual(captured[tid].dtype, torch.bfloat16)
+            torch.testing.assert_close(captured[tid], expected)
 
     def test_torch_lora_inject_merge_exactness_and_export(self) -> None:
         import torch
@@ -1247,14 +1295,27 @@ class TorchDFlash2DistillTests(unittest.TestCase):
                 metadata={"format": "pt"},
             )
             seq_len = 24
-            save_file(
-                {
-                    "input_ids": torch.randint(0, 200, (seq_len,), dtype=torch.int64),
-                    "taps": torch.randn(seq_len, cfg.tap_width, dtype=torch.bfloat16),
-                },
-                str(ds_dir / "samples" / "s0.safetensors"),
-                metadata={"format": "pt"},
-            )
+            manifest_samples = []
+            for s_idx in range(2):
+                s_name = f"s{s_idx}"
+                save_file(
+                    {
+                        "input_ids": torch.randint(0, 200, (seq_len,), dtype=torch.int64),
+                        "taps": torch.randn(seq_len, cfg.tap_width, dtype=torch.bfloat16),
+                    },
+                    str(ds_dir / "samples" / f"{s_name}.safetensors"),
+                    metadata={"format": "pt"},
+                )
+                manifest_samples.append(
+                    {
+                        "id": s_name,
+                        "domain": "describer_json",
+                        "file": f"samples/{s_name}.safetensors",
+                        "prompt_len": 6,
+                        "seq_len": seq_len,
+                        "completion_len": seq_len - 6,
+                    }
+                )
             manifest = {
                 "target_family": "qwen4",
                 "target_layer_ids": [0, 2],
@@ -1263,16 +1324,7 @@ class TorchDFlash2DistillTests(unittest.TestCase):
                 "teacher_revision": q4_rev,
                 "teacher_license": "Apache-2.0",
                 "target_io": "target_io.safetensors",
-                "samples": [
-                    {
-                        "id": "s0",
-                        "domain": "describer_json",
-                        "file": "samples/s0.safetensors",
-                        "prompt_len": 6,
-                        "seq_len": seq_len,
-                        "completion_len": seq_len - 6,
-                    }
-                ],
+                "samples": manifest_samples,
             }
             (ds_dir / "dataset_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
@@ -1785,10 +1837,20 @@ class ReviewHardeningTests(unittest.TestCase):
                 {
                     "mode": "bench-only",
                     "target_family": "qwen4",
+                    "from_scratch": True,
                     "teacher": "/tmp/qwen4-teacher",
                     "distilled_draft": "/tmp/qwen4-distilled",
                 }
             )
+
+    def test_resolve_teacher_tokenizer_dir_prefers_tokenizer_compat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(mod._resolve_teacher_tokenizer_dir(root), root)
+            compat = root / "tokenizer-compat"
+            compat.mkdir()
+            (compat / "tokenizer.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(mod._resolve_teacher_tokenizer_dir(root), compat)
 
     def test_from_scratch_with_publish_rejected_at_plan_time(self):
         with self.assertRaisesRegex(mod.DistillError, "from_scratch"):
