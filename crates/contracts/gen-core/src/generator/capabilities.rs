@@ -816,6 +816,17 @@ impl Capabilities {
                 )));
             }
         }
+        if req
+            .extensions
+            .ideogram_4_6
+            .as_ref()
+            .is_some_and(|options| !options.is_empty())
+            && !self.supports_family_extension(FamilyExtensionKind::Ideogram46)
+        {
+            return Err(Error::Unsupported(format!(
+                "{id}: Ideogram 4.6 controls require an Ideogram 4.6 provider"
+            )));
+        }
         // Footgun guard (F-084): a descriptor that enables a capability but leaves max_count/max_size
         // at the `Default` 0 would reject EVERY request with a confusing "out of range 0..=0". A real
         // model always sets non-zero bounds, so catch the descriptor mistake in debug/test builds.

@@ -120,16 +120,8 @@ const PRECISION_BITS: u32 = 32 - 8 - 2;
 /// PIL `clip8` for the resample accumulator (which already carries the `1<<(PRECISION_BITS-1)`
 /// rounding bias): shift down by `PRECISION_BITS` and clamp to `[0,255]`.
 #[inline]
-fn clip8(acc: i64) -> f32 {
-    if acc <= 0 {
-        return 0.0;
-    }
-    let v = acc >> PRECISION_BITS;
-    if v >= 255 {
-        255.0
-    } else {
-        v as f32
-    }
+fn clip8(acc: i64) -> u8 {
+    (acc >> PRECISION_BITS).clamp(0, 255) as u8
 }
 
 /// Quantize PIL float coefficients to fixed-point integers — `normalize_coeffs_8bpc`: round half
@@ -193,7 +185,7 @@ fn resize_u8(
 
 // Resample only the kept rectangle of a virtual resize. Cover/crop must not allocate an
 // arbitrarily wide/tall intermediate for a narrow input fitted to a landscape output.
-fn resize_u8_window(
+fn resize_u8_window<T: From<u8> + Clone>(
     src: &[u8],
     input: (usize, usize),
     resized: (usize, usize),
@@ -201,7 +193,7 @@ fn resize_u8_window(
     c: usize,
     support_radius: f64,
     filter: &dyn Fn(f64) -> f64,
-) -> crate::Result<Vec<f32>> {
+) -> crate::Result<Vec<T>> {
     let (in_w, in_h) = input;
     let (full_w, full_h) = resized;
     let [left, top, right, bottom] = region;
@@ -257,7 +249,7 @@ fn resize_u8_window(
         .map(|(y, weights)| y + weights.len())
         .max()
         .unwrap_or(0);
-    let mut horiz = vec![0f32; (end_row - first_row) * out_w * c];
+    let mut horiz = vec![0u8; (end_row - first_row) * out_w * c];
     for y in first_row..end_row {
         for (xx, (xmin, w)) in hcoeffs.iter().enumerate() {
             for ch in 0..c {
@@ -271,7 +263,7 @@ fn resize_u8_window(
     }
 
     // Vertical pass: (in_h, out_w) -> (out_h, out_w). Reads the integer-valued horiz samples.
-    let mut out = vec![0f32; out_h * out_w * c];
+    let mut out = vec![T::from(0); out_h * out_w * c];
     for (yy, (ymin, w)) in vcoeffs.iter().enumerate() {
         for x in 0..out_w {
             for ch in 0..c {
@@ -279,7 +271,7 @@ fn resize_u8_window(
                 for (k, &wk) in w.iter().enumerate() {
                     acc += horiz[((ymin + k - first_row) * out_w + x) * c + ch] as i64 * wk;
                 }
-                out[(yy * out_w + x) * c + ch] = clip8(acc);
+                out[(yy * out_w + x) * c + ch] = T::from(clip8(acc));
             }
         }
     }
@@ -296,6 +288,16 @@ pub fn resize_bicubic_u8(
     out_w: usize,
 ) -> crate::Result<Vec<f32>> {
     resize_u8(src, in_h, in_w, out_h, out_w, 3, 2.0, &cubic)
+}
+
+/// PIL bicubic resize of an RGB8 image, retaining byte storage throughout both passes.
+pub fn resize_bicubic_rgb8(
+    src: &[u8],
+    input: (usize, usize),
+    output: (usize, usize),
+) -> crate::Result<Vec<u8>> {
+    let (out_w, out_h) = output;
+    resize_u8_window(src, input, output, [0, 0, out_w, out_h], 3, 2.0, &cubic)
 }
 
 /// PIL `box_filter` (`-0.5 < x ≤ 0.5`), support 0.5.
