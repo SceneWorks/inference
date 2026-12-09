@@ -123,6 +123,19 @@ impl ConvRotLinear {
             ))
         }
     }
+    /// Invert the stored regular Hadamard basis on the requested token rows only.
+    #[cfg(feature = "cuda")]
+    pub fn embedding_lookup(&self, ids: &Tensor, dtype: DType) -> Result<Tensor> {
+        if !ids.device().same_device(&self.device) {
+            candle_core::bail!("ConvRot embedding ids must be on the weight device");
+        }
+        let rows = self.linear.gather_kitchen_rows(ids)?;
+        let mut shape = ids.dims().to_vec();
+        shape.push(self.descriptor.in_features);
+        crate::convrot::convrot_rotate(&rows, &self.rotation)?
+            .to_dtype(dtype)?
+            .reshape(shape)
+    }
     pub fn device(&self) -> &Device {
         &self.device
     }

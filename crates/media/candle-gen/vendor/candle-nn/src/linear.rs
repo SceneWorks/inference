@@ -29,6 +29,13 @@ pub type PreparedInput = Arc<dyn std::any::Any + Send + Sync>;
 pub trait NativeLinearWeight: Send + Sync {
     fn forward(&self, x: &Tensor, bias: Option<&Tensor>) -> Result<Tensor>;
     fn dense_weight(&self) -> Result<Tensor>;
+    /// Whether this operand implements row lookup directly in its stored representation.
+    fn supports_embedding_lookup(&self) -> bool {
+        false
+    }
+    fn embedding_lookup(&self, _ids: &Tensor, _dtype: candle::DType) -> Result<Tensor> {
+        candle::bail!("{} has no bounded embedding lookup", self.format_id())
+    }
     /// `x` in this operand's own input form (for example rotated and quantized), which every
     /// operand accepting it in [`Self::forward_prepared`] can reuse. `None`: no separable step.
     fn prepare_input(&self, _x: &Tensor) -> Result<Option<PreparedInput>> {

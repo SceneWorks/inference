@@ -594,7 +594,8 @@ pub fn compile_logical_weight_plan_with_metadata(
                         consume_companion(companion_header, role, &header.name, retained);
                     }
                 }
-                TensorCodecSpec::RowwiseFp8 { scale }
+                TensorCodecSpec::WeightOnly { scale, .. }
+                | TensorCodecSpec::RowwiseFp8 { scale }
                 | TensorCodecSpec::Mxfp8 { scale, .. }
                 | TensorCodecSpec::ConvRotInt8 { scale, .. }
                 | TensorCodecSpec::Int8PerRow { scale, .. } => {

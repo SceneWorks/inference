@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 
 use candle_gen::candle_core::{DType, Device, Error, Result, Tensor};
 use candle_gen::candle_nn::{Embedding, Linear, VarBuilder};
+use candle_gen::gen_core::checkpoint_codec::WeightOnlyDialect;
 use candle_gen::gen_core::safetensors_shards::{
     resolve_indexed_safetensors_shards, resolve_safetensors_shards, snapshot_shard_roots,
     ResolvedShardPath,
@@ -85,17 +86,46 @@ impl DevComponent {
     ) -> candle_gen::Result<VarBuilder<'static>> {
         let dir = root.join(self.directory);
         let files = self.files(root)?;
-        let plan = crate::weight_plan::dev_component_load_plan(self.directory);
+        self.var_builder_for_paths(&dir, &files, device, None)
+    }
+
+    pub(crate) fn var_builder_for_paths(
+        self,
+        dir: &Path,
+        files: &[PathBuf],
+        device: &Device,
+        dialect: Option<WeightOnlyDialect>,
+    ) -> candle_gen::Result<VarBuilder<'static>> {
+        let mut plan = crate::weight_plan::dev_component_load_plan(self.directory);
+        if let Some(dialect) = dialect {
+            plan.weight_only_components
+                .insert(self.directory.to_owned(), dialect);
+        }
         candle_gen::weight_plan::execute_candle_weight_lifecycle_for_paths(
             &plan,
             self.directory,
-            &dir,
-            &files,
+            dir,
+            files,
             None,
             None,
             &candle_gen::gen_core::CancelFlag::default(),
             &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
-            |_compiled| candle_gen::loader::mmap_var_builder(&files, DType::BF16, device),
+            |_compiled| {
+                if let Some(dialect) = dialect {
+                    validate_unique_tensor_names(files)?;
+                    let st = candle_gen::mmap_safetensors_multi(files)?;
+                    Ok(
+                        MappedWeights::new_weight_only(st, files, device, dialect, |key| {
+                            key.starts_with("language_model.")
+                                || key.starts_with("model.layers.")
+                                || key == "model.embed_tokens.weight"
+                        })?
+                        .into_var_builder(DType::BF16, device),
+                    )
+                } else {
+                    candle_gen::loader::mmap_var_builder(files, DType::BF16, device)
+                }
+            },
             |_compiled, vb| Ok(vb),
             |_compiled, vb| Ok(vb),
             |_compiled, vb| Ok(vb),
@@ -155,10 +185,25 @@ impl Weights {
     }
 
     fn from_paths(dir: &Path, files: &[PathBuf], device: &Device, dtype: DType) -> Result<Self> {
+        Self::from_dev_files(dir, files, device, dtype, None)
+    }
+
+    pub(crate) fn from_dev_files(
+        dir: &Path,
+        files: &[PathBuf],
+        device: &Device,
+        dtype: DType,
+        dialect: Option<WeightOnlyDialect>,
+    ) -> Result<Self> {
         validate_unique_tensor_names(files)?;
         let st = candle_gen::mmap_safetensors_multi(files)?;
         Ok(Self {
-            st: MappedWeights::new(st, files, device)?,
+            st: match dialect {
+                Some(dialect) => {
+                    MappedWeights::new_weight_only(st, files, device, dialect, |_| true)?
+                }
+                None => MappedWeights::new(st, files, device)?,
+            },
             device: device.clone(),
             dtype,
             packed_group_size: read_packed_group_size(dir),

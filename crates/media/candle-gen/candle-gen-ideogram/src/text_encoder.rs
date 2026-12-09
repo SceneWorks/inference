@@ -47,10 +47,12 @@ fn collect_vb_weight(
 ) -> Result<()> {
     let w_rel = format!("{rel_base}.weight");
     let w_full = format!("{full_base}.weight");
-    if allow_native {
+    if allow_native || vb.contains_tensor(&format!("{rel_base}.comfy_quant")) {
         if let Some(op) = vb.native_linear_weight(&w_rel)? {
-            native.insert(w_full, op);
-            return Ok(());
+            if allow_native || op.supports_embedding_lookup() {
+                native.insert(w_full, op);
+                return Ok(());
+            }
         }
     }
     if candle_gen::candle_layers::stored_ggml::stored_ggml_vb(vb, rel_base)?.is_some() {
@@ -160,7 +162,15 @@ impl Ideogram4TextEncoder {
             .with_prefer_dequant_forward(true);
         let layers_to_load = options.max_layers.unwrap_or(cfg.num_layers);
 
-        let model = vb.pp("language_model");
+        let model = if vb.contains_tensor("language_model.embed_tokens.weight") {
+            vb.pp("language_model")
+        } else if vb.contains_tensor("model.embed_tokens.weight") {
+            vb.pp("model")
+        } else {
+            return Err(CandleCoreError::Msg(
+                "Ideogram Qwen text encoder lacks token embeddings".into(),
+            ));
+        };
         let mut tensors = HashMap::new();
         let mut native = HashMap::new();
         collect_vb_weight(

@@ -1,3 +1,4 @@
+#if __CUDA_ARCH__ >= 890 && !defined(SCENEWORKS_NF4_ONLY)
 // E4M3FN saturating round-to-nearest-even, available on sm_89 and later.
 extern "C" __global__ void scalar_fp8_quantize(const float* x, unsigned char* codes,
                                                 float scale, unsigned int len) {
@@ -65,6 +66,8 @@ __device__ __forceinline__ unsigned fp8_pair_to_f16(unsigned short codes, unsign
     return value;
 }
 
+#endif
+
 __device__ __forceinline__ float f16_bits_to_f32(unsigned short bits) {
     float value;
     asm("cvt.f32.f16 %0, %1;" : "=f"(value) : "h"(bits));
@@ -82,6 +85,7 @@ __device__ __forceinline__ unsigned short round_to_16(float value) {
     return bits;
 }
 
+#if __CUDA_ARCH__ >= 890 && !defined(SCENEWORKS_NF4_ONLY)
 template <bool BF16>
 __device__ __forceinline__ unsigned weight_pair_16(const unsigned char* codes, float scale,
                                                    unsigned e5m2) {
@@ -226,4 +230,41 @@ extern "C" __global__ void mxfp8_activation(const float* x, unsigned char* codes
         const unsigned atom = (row / 128) * ((blocks + 3) / 4) + col_block / 4;
         scales[atom*512 + (row%32)*16 + ((row%128)/32)*4 + col_block%4] = amax == 0.f ? 0 : (unsigned char)exp;
     }
+}
+
+#endif
+
+// Complete rows from a packed matrix feed the ordinary floating GEMM.
+// mode: 0 E4M3FN W8A16, 1 NF4 batched, 2 NF4 GEMV coefficient rounding.
+__device__ __forceinline__ float publisher_round(float value, unsigned dtype) {
+    if (dtype == 0) return value;
+    if (dtype == 1) return __uint_as_float((unsigned)round_to_16<true>(value) << 16);
+    return f16_bits_to_f32(round_to_16<false>(value));
+}
+extern "C" __global__ void publisher_weight_tile(const unsigned char* codes, const float* scales,
+    const float* codebook, void* output, unsigned long long start, unsigned count, unsigned cols,
+    unsigned mode, unsigned source_dtype, unsigned output_dtype) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const unsigned long long pos = start + i;
+    float value;
+    if (mode == 0) {
+#if __CUDA_ARCH__ >= 890 && !defined(SCENEWORKS_NF4_ONLY)
+        const unsigned pair = fp8_pair_to_f16(codes[pos], 0);
+        value = f16_bits_to_f32((unsigned short)pair) * publisher_round(scales[pos / cols], output_dtype);
+#else
+        // The host only selects the E4M3 mode when the device supports it.
+        asm volatile("trap;");
+        return;
+#endif
+    } else {
+        const unsigned byte = codes[pos / 2];
+        const float c = codebook[(pos & 1) ? (byte & 15) : (byte >> 4)];
+        const float scale = scales[pos / 64];
+        value = mode == 2 ? publisher_round(c, output_dtype) * publisher_round(scale, output_dtype)
+                          : publisher_round(c * scale, source_dtype);
+    }
+    if (output_dtype == 0) static_cast<float*>(output)[i] = value;
+    else static_cast<unsigned short*>(output)[i] = output_dtype == 1
+        ? round_to_16<true>(value) : round_to_16<false>(value);
 }

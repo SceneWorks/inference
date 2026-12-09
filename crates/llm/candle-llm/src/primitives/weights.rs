@@ -513,6 +513,30 @@ impl Weights {
         self.encoded.get(key).map(|r| &r.device)
     }
 
+    pub(crate) fn native_embedding_weight(
+        &self,
+        key: &str,
+        dtype: DType,
+    ) -> Result<Option<std::sync::Arc<dyn candle_nn::linear::NativeLinearWeight>>> {
+        if let Some(op) = self.native_weights.get(key) {
+            return Ok(op.supports_embedding_lookup().then(|| op.clone()));
+        }
+        let Some(row) = self.encoded.get(key) else {
+            return Ok(None);
+        };
+        let source = self.source.as_ref().expect("encoded row belongs to source");
+        if !source.reader().supports_embedding_lookup(&row.key) {
+            return Ok(None);
+        }
+        use candle_nn::var_builder::SimpleBackend;
+        Ok(source.native_linear_weight(
+            &row.key,
+            row.model_shape.map(|[n, k]| (n, k)),
+            dtype,
+            &row.device,
+        )?)
+    }
+
     pub(crate) fn has_native_projection(&self, key: &str) -> bool {
         self.encoded.contains_key(key) || self.native_weights.contains_key(key)
     }

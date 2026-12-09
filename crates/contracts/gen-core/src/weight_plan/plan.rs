@@ -748,6 +748,10 @@ pub struct WeightPlan {
     pub schema_version: u32,
     pub components: Vec<ComponentPlan>,
     pub tier_integrity: TierIntegrityPolicy,
+    /// Explicit publisher dialect for components with weights and unquantized activations.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub weight_only_components:
+        std::collections::BTreeMap<String, crate::checkpoint_codec::WeightOnlyDialect>,
 }
 
 impl WeightPlan {
@@ -757,6 +761,7 @@ impl WeightPlan {
             schema_version: WEIGHT_PLAN_SCHEMA_VERSION,
             components,
             tier_integrity: TierIntegrityPolicy::default(),
+            weight_only_components: Default::default(),
         }
     }
 
@@ -868,6 +873,13 @@ impl WeightPlan {
                         ),
                     });
                 }
+            }
+        }
+        for id in self.weight_only_components.keys() {
+            if !seen_ids.contains(id.as_str()) {
+                return Err(WeightPlanError::InvalidPlanDefinition {
+                    detail: format!("weight-only source references undeclared component '{id}'"),
+                });
             }
         }
         Ok(())

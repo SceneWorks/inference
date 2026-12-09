@@ -625,7 +625,7 @@ mod tests {
         // the other refuses with nothing comparing them.
         assert_eq!(
             BASELINE_CODECS,
-            gen_core::checkpoint_codec::BASELINE_CHECKPOINT_CODECS
+            gen_core::checkpoint_codec::CANDLE_CHECKPOINT_CODECS
         );
     }
 

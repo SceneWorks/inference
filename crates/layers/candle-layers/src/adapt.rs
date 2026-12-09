@@ -418,6 +418,7 @@ impl Base {
         if let Base::Packed(q) = self {
             use gen_core::checkpoint_codec::{
                 FP8_E4M3_ROWWISE_CODEC, FP8_E4M3_SCALAR_CODEC, FP8_E5M2_SCALAR_CODEC, MXFP8_CODEC,
+                ROW_SCALED_W8A16_CODEC,
             };
             return q.native_format_id().is_some_and(|id| {
                 [
@@ -425,6 +426,7 @@ impl Base {
                     FP8_E5M2_SCALAR_CODEC,
                     MXFP8_CODEC,
                     FP8_E4M3_ROWWISE_CODEC,
+                    ROW_SCALED_W8A16_CODEC,
                 ]
                 .iter()
                 .any(|codec| codec.codec_id == id)
