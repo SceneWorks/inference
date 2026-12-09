@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use gen_core::quant_affine::{pack_word, quantize_group};
 use gen_core::runtime::ArtifactSeal;
+use gen_core::safetensors_shards::ResolvedShardPath;
 use gen_core::safetensors_stream::{PlannedTensor, SafetensorsSource, SafetensorsStreamWriter};
 use gen_core::snapshot_inventory::{hex_lower, sha256_file_counted};
 use gen_core::{Error, Result};
@@ -12,10 +13,10 @@ use serde_json::{json, Value};
 
 use super::source::seal_source_files;
 use super::{
-    authorized_metadata, read_json, validate_component, AffineComponent, AffineTier,
-    AFFINE_GROUP_SIZE, BF16_SOURCE_REPO, BF16_SOURCE_REVISION, CONVERSION_SOURCE_FILES,
-    LICENSE_FILE, MAGIC_PROMPT_SOURCE_FILES, MODIFIED_NOTICE, NOTICE_FILE, PACK_MANIFEST,
-    SHARED_SOURCE_FILES,
+    authorized_metadata, read_json, validate_component, validate_component_with_pins,
+    AffineComponent, AffineTier, AFFINE_GROUP_SIZE, BF16_SOURCE_REPO, BF16_SOURCE_REVISION,
+    CONVERSION_SOURCE_FILES, LICENSE_FILE, MAGIC_PROMPT_SOURCE_FILES, MODIFIED_NOTICE, NOTICE_FILE,
+    PACK_MANIFEST, SHARED_SOURCE_FILES,
 };
 use crate::ideogram_4_6::MODEL_ID;
 
@@ -156,6 +157,8 @@ pub fn verify_dev_pack(root: &Path, tier: AffineTier) -> Result<()> {
 pub struct RuntimeAffinePack {
     pub root: PathBuf,
     pub pins: BTreeMap<PathBuf, ArtifactSeal>,
+    pub transformer_shards: Vec<ResolvedShardPath>,
+    pub text_encoder_shards: Vec<ResolvedShardPath>,
 }
 
 pub fn bind_runtime_pack(
@@ -188,7 +191,6 @@ pub fn bind_runtime_pack(
     {
         return Err(invalid());
     }
-    let mut pins = BTreeMap::new();
     let manifest_path = root.join(PACK_MANIFEST);
     let roots = gen_core::safetensors_shards::snapshot_shard_roots(root)?;
     authorized_metadata(&manifest_path, &roots)?;
@@ -211,26 +213,51 @@ pub fn bind_runtime_pack(
             "Ideogram 4.6 affine pack identity differs from the requested tier".into(),
         ));
     }
-    let agreement = super::bind_bf16_file(spec, root, LICENSE_FILE)?;
-    let notice = super::bind_file(spec, root, &root.join(NOTICE_FILE))?;
-    let mut selected = BTreeSet::from([LICENSE_FILE.to_owned(), NOTICE_FILE.to_owned()]);
-    for (component, dir) in [
-        (AffineComponent::Transformer, dit.as_path()),
-        (AffineComponent::TextEncoder, text.as_path()),
-    ] {
-        for member in validate_component(tier, component, dir)? {
-            selected.insert(relative_path(root, &member.loader_path)?);
-        }
-        for member in ["config.json", component.index_name()] {
-            selected.insert(relative_path(root, &dir.join(member))?);
-        }
-    }
     let inventory = records
         .as_object()
         .ok_or_else(|| Error::Msg("Invalid Ideogram 4.6 affine file inventory".into()))?;
-    if inventory.len() != selected.len()
-        || selected.iter().any(|name| !inventory.contains_key(name))
-    {
+    let mut pins = BTreeMap::<PathBuf, ArtifactSeal>::new();
+    let mut selected = BTreeSet::<String>::new();
+    let mut bind_member = |path: &Path| -> Result<ArtifactSeal> {
+        if let Some(pin) = pins.get(path) {
+            return Ok(pin.clone());
+        }
+        let name = relative_path(root, path)?;
+        let entry = inventory.get(&name).ok_or_else(|| {
+            Error::Msg(format!(
+                "Ideogram 4.6 affine manifest does not admit {name}"
+            ))
+        })?;
+        let (Some(size), Some(digest)) = (entry["size"].as_u64(), entry["sha256"].as_str()) else {
+            return Err(Error::Msg(format!(
+                "Ideogram 4.6 affine manifest lacks a file identity for {name}"
+            )));
+        };
+        let pin = if name == LICENSE_FILE {
+            super::bind_bf16_file(spec, root, LICENSE_FILE)?
+        } else {
+            super::bind_file(spec, root, path)?
+        };
+        super::verify_file_identity(&pin, size, digest)?;
+        pins.insert(path.to_owned(), pin.clone());
+        selected.insert(name);
+        Ok(pin)
+    };
+    let agreement = bind_member(&root.join(LICENSE_FILE))?;
+    let notice = bind_member(&root.join(NOTICE_FILE))?;
+    let transformer_shards = validate_component_with_pins(
+        tier,
+        AffineComponent::Transformer,
+        &dit,
+        Some(&mut bind_member),
+    )?;
+    let text_encoder_shards = validate_component_with_pins(
+        tier,
+        AffineComponent::TextEncoder,
+        &text,
+        Some(&mut bind_member),
+    )?;
+    if inventory.len() != selected.len() {
         return Err(Error::Msg(
             "Ideogram 4.6 affine manifest differs from the selected file closure".into(),
         ));
@@ -251,25 +278,11 @@ pub fn bind_runtime_pack(
         ));
     }
     pins.insert(manifest_path, manifest_pin);
-    for name in selected {
-        let path = root.join(&name);
-        let pin = match name.as_str() {
-            LICENSE_FILE => agreement.clone(),
-            NOTICE_FILE => notice.clone(),
-            _ => super::bind_file(spec, root, &path)?,
-        };
-        let entry = &inventory[&name];
-        let (Some(size), Some(digest)) = (entry["size"].as_u64(), entry["sha256"].as_str()) else {
-            return Err(Error::Msg(format!(
-                "Ideogram 4.6 affine manifest lacks a file identity for {name}"
-            )));
-        };
-        super::verify_file_identity(&pin, size, digest)?;
-        pins.insert(path, pin);
-    }
     Ok(RuntimeAffinePack {
         root: root.to_owned(),
         pins,
+        transformer_shards,
+        text_encoder_shards,
     })
 }
 
@@ -802,6 +815,45 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("agreement"));
+
+            let spec = gen_core::LoadSpec::new(gen_core::WeightsSource::Dir(first.clone()));
+            let dit_dir = tier.component_subdir(AffineComponent::Transformer);
+            let text_dir = tier.component_subdir(AffineComponent::TextEncoder);
+            let dit = first.join(&dit_dir);
+            let text = first.join(&text_dir);
+            let runtime_error = |result: Result<RuntimeAffinePack>| {
+                result
+                    .err()
+                    .expect("runtime binding must reject the pack")
+                    .to_string()
+            };
+            assert!(
+                runtime_error(bind_runtime_pack(&spec, &dit, &text, wrong_tier))
+                    .contains("canonical pack tier")
+            );
+            assert!(
+                runtime_error(bind_runtime_pack(&spec, &dit, &second.join(text_dir), tier))
+                    .contains("canonical pack tier")
+            );
+            assert!(
+                runtime_error(bind_runtime_pack(&spec, &dit, &text, tier)).contains(LICENSE_FILE)
+            );
+
+            let mut reject_shard = |path: &Path| {
+                if path.extension().is_some_and(|ext| ext == "safetensors") {
+                    return Err(Error::Msg("unadmitted shard".into()));
+                }
+                super::super::bind_file(&spec, &first, path)
+            };
+            assert!(validate_component_with_pins(
+                tier,
+                AffineComponent::TextEncoder,
+                &text,
+                Some(&mut reject_shard),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("unadmitted shard"));
 
             let relative = tier
                 .component_subdir(AffineComponent::TextEncoder)

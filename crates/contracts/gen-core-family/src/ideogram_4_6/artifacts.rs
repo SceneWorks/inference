@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use gen_core::runtime::ArtifactSeal;
 use gen_core::safetensors_shards::{
     resolve_indexed_safetensors_shards, snapshot_shard_roots, ResolvedShardPath,
 };
@@ -207,8 +208,25 @@ pub fn validate_component(
     component: AffineComponent,
     dir: &Path,
 ) -> Result<Vec<ResolvedShardPath>> {
+    validate_component_with_pins(tier, component, dir, None)
+}
+
+type MemberPin<'a> = dyn FnMut(&Path) -> Result<ArtifactSeal> + 'a;
+
+fn validate_component_with_pins(
+    tier: AffineTier,
+    component: AffineComponent,
+    dir: &Path,
+    mut pin_member: Option<&mut MemberPin<'_>>,
+) -> Result<Vec<ResolvedShardPath>> {
     let roots = snapshot_shard_roots(dir)?;
-    let config = read_json(&authorized_metadata(&dir.join("config.json"), &roots)?)?;
+    let config_path = dir.join("config.json");
+    let config = read_selected_member(
+        &mut pin_member,
+        &config_path,
+        &authorized_metadata(&config_path, &roots)?,
+        read_json,
+    )?;
     let marker = &config["quantization"];
     if marker["bits"].as_u64() != Some(tier.bits() as u64)
         || marker["group_size"].as_u64() != Some(AFFINE_GROUP_SIZE as u64)
@@ -218,18 +236,19 @@ pub fn validate_component(
             tier.label(), component.id()
         )));
     }
-    let shards = resolve_indexed_safetensors_shards(dir, component.index_name(), &roots)?
-        .ok_or_else(|| {
-            Error::Msg(format!(
-                "Ideogram 4.6 {} lacks {}",
-                component.id(),
-                component.index_name()
-            ))
-        })?;
-    let index = read_json(&authorized_metadata(
-        &dir.join(component.index_name()),
-        &roots,
-    )?)?;
+    let index_path = dir.join(component.index_name());
+    let index_target = authorized_metadata(&index_path, &roots)?;
+    let shards = read_selected_member(&mut pin_member, &index_path, &index_target, |_| {
+        resolve_indexed_safetensors_shards(dir, component.index_name(), &roots)
+    })?
+    .ok_or_else(|| {
+        Error::Msg(format!(
+            "Ideogram 4.6 {} lacks {}",
+            component.id(),
+            component.index_name()
+        ))
+    })?;
+    let index = read_selected_member(&mut pin_member, &index_path, &index_target, read_json)?;
     let weights = index["weight_map"].as_object().ok_or_else(|| {
         Error::Msg(format!(
             "Ideogram 4.6 {} index lacks weight_map",
@@ -244,7 +263,12 @@ pub fn validate_component(
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| Error::Msg("Ideogram 4.6 shard has no UTF-8 basename".into()))?;
-        for header in safetensors_path_tensor_headers(&shard.canonical_path)? {
+        for header in read_selected_member(
+            &mut pin_member,
+            &shard.loader_path,
+            &shard.canonical_path,
+            |path| safetensors_path_tensor_headers(path),
+        )? {
             if weights.get(&header.name).and_then(|entry| entry.as_str()) != Some(name) {
                 return Err(Error::Msg(format!(
                     "Ideogram 4.6 {} not indexed in {name}",
@@ -361,6 +385,26 @@ fn companion<'a>(
 fn read_json(path: &Path) -> Result<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(path)?)
         .map_err(|error| Error::Msg(format!("{}: {error}", path.display())))
+}
+
+fn read_selected_member<T>(
+    pin_member: &mut Option<&mut MemberPin<'_>>,
+    loader_path: &Path,
+    canonical_path: &Path,
+    read: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    if let Some(pin_member) = pin_member {
+        let pin = pin_member(loader_path)?;
+        if pin.canonical_target_path() != canonical_path {
+            return Err(Error::Msg(format!(
+                "Ideogram 4.6 pack member {} moved during binding",
+                loader_path.display()
+            )));
+        }
+        pin.read_unchanged(read)
+    } else {
+        read(canonical_path)
+    }
 }
 
 fn authorized_metadata(path: &Path, roots: &[PathBuf]) -> Result<PathBuf> {

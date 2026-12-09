@@ -222,16 +222,42 @@ impl DevWeights {
         add_bf16(&mut expected, companion, tokenizer)?;
         metadata.push(bound_file(companion, LICENSE_FILE, &companion_roots)?.loader_path);
         add_bf16(&mut expected, companion, LICENSE_FILE)?;
+        if matches!(tier, DevTier::Bf16 | DevTier::Affine(_)) {
+            for relative in ["vae/config.json", "vae/diffusion_pytorch_model.safetensors"] {
+                add_bf16(&mut expected, companion, relative)?;
+            }
+        }
+        if tier == DevTier::Bf16 {
+            for file in artifacts::CONVERSION_SOURCE_FILES {
+                add_bf16(&mut expected, companion, file.path)?;
+            }
+        }
         let (transformer, text_encoder, vae) = match tier {
             DevTier::Bf16 => (
                 diffusers(
+                    spec,
                     companion,
                     "transformer",
                     "diffusion_pytorch_model",
+                    &expected,
                     &mut metadata,
                 )?,
-                diffusers(companion, "text_encoder", "model", &mut metadata)?,
-                diffusers(companion, "vae", "diffusion_pytorch_model", &mut metadata)?,
+                diffusers(
+                    spec,
+                    companion,
+                    "text_encoder",
+                    "model",
+                    &expected,
+                    &mut metadata,
+                )?,
+                diffusers(
+                    spec,
+                    companion,
+                    "vae",
+                    "diffusion_pytorch_model",
+                    &expected,
+                    &mut metadata,
+                )?,
             ),
             DevTier::Affine(affine) => {
                 let dit_dir = named_dir(spec, AffineComponent::Transformer.id())?;
@@ -240,19 +266,27 @@ impl DevWeights {
                 for relative in [PACK_MANIFEST, NOTICE_FILE, LICENSE_FILE] {
                     metadata.push(pack.root.join(relative));
                 }
-                let dit =
-                    affine_component(dit_dir, AffineComponent::Transformer, affine, &mut metadata)?;
+                let dit = affine_component(
+                    dit_dir,
+                    AffineComponent::Transformer,
+                    pack.transformer_shards,
+                    &mut metadata,
+                );
                 let text = affine_component(
                     text_dir,
                     AffineComponent::TextEncoder,
-                    affine,
+                    pack.text_encoder_shards,
+                    &mut metadata,
+                );
+                pack_pins = pack.pins;
+                let vae = diffusers(
+                    spec,
+                    companion,
+                    "vae",
+                    "diffusion_pytorch_model",
+                    &expected,
                     &mut metadata,
                 )?;
-                pack_pins = pack.pins;
-                let vae = diffusers(companion, "vae", "diffusion_pytorch_model", &mut metadata)?;
-                for relative in ["vae/config.json", "vae/diffusion_pytorch_model.safetensors"] {
-                    add_bf16(&mut expected, companion, relative)?;
-                }
                 (dit, text, vae)
             }
             official => {
@@ -281,25 +315,33 @@ impl DevWeights {
                 } else {
                     (
                         diffusers(
+                            spec,
                             snapshot,
                             "transformer",
                             "diffusion_pytorch_model",
+                            &expected,
                             &mut metadata,
                         )?,
-                        diffusers(snapshot, "text_encoder", "model", &mut metadata)?,
-                        diffusers(snapshot, "vae", "diffusion_pytorch_model", &mut metadata)?,
+                        diffusers(
+                            spec,
+                            snapshot,
+                            "text_encoder",
+                            "model",
+                            &expected,
+                            &mut metadata,
+                        )?,
+                        diffusers(
+                            spec,
+                            snapshot,
+                            "vae",
+                            "diffusion_pytorch_model",
+                            &expected,
+                            &mut metadata,
+                        )?,
                     )
                 }
             }
         };
-        if tier == DevTier::Bf16 {
-            for file in artifacts::CONVERSION_SOURCE_FILES {
-                add_bf16(&mut expected, companion, file.path)?;
-            }
-            for relative in ["vae/config.json", "vae/diffusion_pytorch_model.safetensors"] {
-                add_bf16(&mut expected, companion, relative)?;
-            }
-        }
         let weights = Self {
             tier,
             transformer,
@@ -387,39 +429,45 @@ fn single_file(root: &Path, relative: &str) -> Result<ComponentFiles> {
 }
 
 fn diffusers(
+    spec: &LoadSpec,
     root: &Path,
     component: &str,
     stem: &str,
+    expected: &BTreeMap<PathBuf, FileIdentity>,
     metadata: &mut Vec<PathBuf>,
 ) -> Result<ComponentFiles> {
     let roots = snapshot_shard_roots(root)?;
     let dir = root.join(component);
     let config_name = format!("{component}/config.json");
-    if root.join(&config_name).try_exists()? {
+    if expected.contains_key(&root.join(&config_name)) {
         metadata.push(bound_file(root, &config_name, &roots)?.loader_path);
     }
     let index = format!("{stem}.safetensors.index.json");
-    let paths = match candle_gen::gen_core::safetensors_shards::resolve_indexed_safetensors_shards(
-        &dir, &index, &roots,
-    )? {
-        Some(shards) => {
-            metadata.push(bound_file(root, &format!("{component}/{index}"), &roots)?.loader_path);
-            shards
-        }
-        None if component != "transformer" => {
-            vec![bound_file(
-                root,
-                &format!("{component}/{stem}.safetensors"),
-                &roots,
-            )?]
-        }
-        None => {
-            return Err(Error::Msg(format!(
-                "Ideogram 4.6 requires {} in {}",
-                index,
-                dir.display()
-            )))
-        }
+    let index_path = dir.join(&index);
+    let paths = if let Some(identity) = expected.get(&index_path) {
+        let pin = artifacts::bind_file(spec, root, &index_path)?;
+        artifacts::verify_file_identity(&pin, identity.bytes, &identity.sha256)?;
+        let shards = pin
+            .read_unchanged(|_| {
+                candle_gen::gen_core::safetensors_shards::resolve_indexed_safetensors_shards(
+                    &dir, &index, &roots,
+                )
+            })?
+            .ok_or_else(|| {
+                Error::Msg(format!(
+                    "Ideogram 4.6 requires {} in {}",
+                    index,
+                    dir.display()
+                ))
+            })?;
+        metadata.push(index_path);
+        shards
+    } else {
+        vec![bound_file(
+            root,
+            &format!("{component}/{stem}.safetensors"),
+            &roots,
+        )?]
     };
     Ok(ComponentFiles {
         dir,
@@ -445,19 +493,18 @@ fn add_bf16(
 fn affine_component(
     dir: PathBuf,
     component: AffineComponent,
-    tier: AffineTier,
+    paths: Vec<ResolvedShardPath>,
     metadata: &mut Vec<PathBuf>,
-) -> Result<ComponentFiles> {
-    let paths = artifacts::validate_component(tier, component, &dir)?;
+) -> ComponentFiles {
     for name in ["config.json", component.index_name()] {
         metadata.push(dir.join(name));
     }
-    Ok(ComponentFiles {
+    ComponentFiles {
         dir,
         paths,
         pins: Vec::new(),
         config: None,
-    })
+    }
 }
 
 fn read_metadata(path: &Path) -> Result<Value> {
