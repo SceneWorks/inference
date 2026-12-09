@@ -6505,10 +6505,12 @@ impl Qwen35Model {
         group.fork_from_rank0()?;
         let out = body();
         let join = group.join_to_rank0();
-        match (out, join) {
-            (Ok(v), Ok(())) => Ok(v),
-            (Err(e), _) => Err(e),
-            (Ok(_), Err(e)) => Err(e),
+        let watchdog = group.check_collective_error();
+        match (out, join, watchdog) {
+            (Ok(v), Ok(()), Ok(())) => Ok(v),
+            (Err(e), _, _) => Err(e),
+            (Ok(_), Err(e), _) => Err(e),
+            (Ok(_), Ok(()), Err(e)) => Err(e),
         }
     }
 
@@ -9606,7 +9608,6 @@ impl Qwen35Model {
                         }
                     }
                 }
-                crate::tp::trim_cuda_mem_pools(&[dev0.clone(), dev1.clone()]);
                 let rank1_device_rope = DeviceRope::new(&rope, dev1)?;
                 Qwen35Stack::Tp2(Box::new(tp::Qwen35Tp2Stack {
                     group,
@@ -10044,6 +10045,13 @@ impl StepModel for Qwen35Model {
         match &self.stack {
             Qwen35Stack::Tp2(tp) => tp.group.uses_independent_rank_graphs(),
             Qwen35Stack::Resident(_) | Qwen35Stack::Sequential(_) => false,
+        }
+    }
+
+    fn check_collective_error(&self) -> Result<()> {
+        match &self.stack {
+            Qwen35Stack::Tp2(tp) => tp.group.check_collective_error(),
+            Qwen35Stack::Resident(_) | Qwen35Stack::Sequential(_) => Ok(()),
         }
     }
 

@@ -722,26 +722,87 @@ impl GraphCensus {
     }
 }
 
-/// Whether a captured host memcpy targeting `[ptr, ptr + bytes)` lies completely within one of
-/// `ranges` (`[r_start, r_end)` permanent portable pinned-host collective buffers owned by the
-/// model). Returns `false` for null pointers, address arithmetic overflow, empty ranges, or any
-/// out-of-bounds access.
+/// Whether a captured host memcpy targeting `[ptr + x_offset, ptr + x_offset + bytes)` lies
+/// completely within one of `ranges` (`[r_start, r_end)` permanent portable pinned-host collective
+/// buffers owned by the model). Returns `false` for null pointers, non-zero 2D/3D plane offsets,
+/// address arithmetic overflow, empty ranges, or any out-of-bounds access.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn host_ptr_in_ranges(
     ptr: *const std::ffi::c_void,
+    x_offset: usize,
+    y_offset: usize,
+    z_offset: usize,
     bytes: usize,
     ranges: &[(usize, usize)],
 ) -> bool {
-    if ptr.is_null() {
+    if ptr.is_null() || y_offset != 0 || z_offset != 0 {
         return false;
     }
-    let start = ptr as usize;
+    let Some(start) = (ptr as usize).checked_add(x_offset) else {
+        return false;
+    };
     let Some(end) = start.checked_add(bytes) else {
         return false;
     };
     ranges
         .iter()
         .any(|&(r_start, r_end)| r_start < r_end && start >= r_start && end <= r_end)
+}
+
+/// Classify a captured CUDA memcpy node into [`GraphCensus`] counters, checking both `srcHost`
+/// and `dstHost` independently (so host-to-host copies must whitelist BOTH endpoints).
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn classify_memcpy_for_census(
+    c: &mut GraphCensus,
+    src_is_host: bool,
+    src_ptr: *const std::ffi::c_void,
+    src_x: usize,
+    src_y: usize,
+    src_z: usize,
+    dst_is_host: bool,
+    dst_ptr: *const std::ffi::c_void,
+    dst_x: usize,
+    dst_y: usize,
+    dst_z: usize,
+    bytes: usize,
+    allowed_host_ranges: &[(usize, usize)],
+) {
+    match (src_is_host, dst_is_host) {
+        (true, true) => {
+            let src_ok =
+                host_ptr_in_ranges(src_ptr, src_x, src_y, src_z, bytes, allowed_host_ranges);
+            let dst_ok =
+                host_ptr_in_ranges(dst_ptr, dst_x, dst_y, dst_z, bytes, allowed_host_ranges);
+            if src_ok && dst_ok {
+                c.memcpy_pinned_collective += 1;
+            } else {
+                if !src_ok {
+                    c.memcpy_from_host += 1;
+                }
+                if !dst_ok {
+                    c.memcpy_to_host += 1;
+                }
+            }
+        }
+        (true, false) => {
+            if host_ptr_in_ranges(src_ptr, src_x, src_y, src_z, bytes, allowed_host_ranges) {
+                c.memcpy_pinned_collective += 1;
+            } else {
+                c.memcpy_from_host += 1;
+            }
+        }
+        (false, true) => {
+            if host_ptr_in_ranges(dst_ptr, dst_x, dst_y, dst_z, bytes, allowed_host_ranges) {
+                c.memcpy_pinned_collective += 1;
+            } else {
+                c.memcpy_to_host += 1;
+            }
+        }
+        (false, false) => {
+            c.memcpy_device += 1;
+        }
+    }
 }
 
 /// One step shape: the graph key.
@@ -1049,6 +1110,10 @@ impl<M: StepModel> StepModel for GraphRunner<'_, M> {
 
     fn independent_extra_graph_streams(&self) -> bool {
         self.model.independent_extra_graph_streams()
+    }
+
+    fn check_collective_error(&self) -> Result<()> {
+        self.model.check_collective_error()
     }
 
     fn vocab_size(&self) -> usize {
@@ -1404,25 +1469,21 @@ pub(crate) mod cuda {
                             .saturating_mul(params.Height.max(1))
                             .saturating_mul(params.Depth.max(1));
                         let host = sys::CUmemorytype::CU_MEMORYTYPE_HOST;
-                        if params.srcMemoryType == host {
-                            if host_ptr_in_ranges(params.srcHost, bytes, allowed_host_ranges) {
-                                c.memcpy_pinned_collective += 1;
-                            } else {
-                                c.memcpy_from_host += 1;
-                            }
-                        } else if params.dstMemoryType == host {
-                            if host_ptr_in_ranges(
-                                params.dstHost.cast_const(),
-                                bytes,
-                                allowed_host_ranges,
-                            ) {
-                                c.memcpy_pinned_collective += 1;
-                            } else {
-                                c.memcpy_to_host += 1;
-                            }
-                        } else {
-                            c.memcpy_device += 1;
-                        }
+                        classify_memcpy_for_census(
+                            c,
+                            params.srcMemoryType == host,
+                            params.srcHost,
+                            params.srcXInBytes,
+                            params.srcY,
+                            params.srcZ,
+                            params.dstMemoryType == host,
+                            params.dstHost.cast_const(),
+                            params.dstXInBytes,
+                            params.dstY,
+                            params.dstZ,
+                            bytes,
+                            allowed_host_ranges,
+                        );
                     } else {
                         c.other += 1;
                     }
@@ -2464,6 +2525,7 @@ pub(crate) mod cuda {
                 }
                 Plan::Replay => match replay(runner, cache, &request, key) {
                     Ok(out) => {
+                        runner.model.check_collective_error()?;
                         if let Some(Shape::Graph(c)) =
                             runner.inner.borrow_mut().cuda.shapes.get_mut(&key)
                         {
@@ -3203,28 +3265,87 @@ mod tests {
     #[test]
     fn host_ptr_in_ranges_validates_bounds_and_overflow() {
         let ranges = [(0x1000usize, 0x1040usize), (0x4000usize, 0x4100usize)];
-        // Exact full range and interior slice match.
-        assert!(host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 0x40, &ranges));
-        assert!(host_ptr_in_ranges(0x1010 as *const std::ffi::c_void, 0x10, &ranges));
-        assert!(host_ptr_in_ranges(0x40f0 as *const std::ffi::c_void, 0x10, &ranges));
-        // Out-of-bounds (1 byte before start or 1 byte past end) rejected.
-        assert!(!host_ptr_in_ranges(0x0fff as *const std::ffi::c_void, 0x10, &ranges));
-        assert!(!host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 0x41, &ranges));
-        assert!(!host_ptr_in_ranges(0x1030 as *const std::ffi::c_void, 0x11, &ranges));
-        assert!(!host_ptr_in_ranges(0x2000 as *const std::ffi::c_void, 0x10, &ranges));
+        // Exact full range, interior slice, and in-bounds x_offset match.
+        assert!(host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 0, 0, 0, 0x40, &ranges));
+        assert!(host_ptr_in_ranges(0x1010 as *const std::ffi::c_void, 0, 0, 0, 0x10, &ranges));
+        assert!(host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 0x30, 0, 0, 0x10, &ranges));
+        assert!(host_ptr_in_ranges(0x40f0 as *const std::ffi::c_void, 0, 0, 0, 0x10, &ranges));
+        // Out-of-bounds (1 byte before start, 1 byte past end, x_offset overflow, non-zero y/z).
+        assert!(!host_ptr_in_ranges(0x0fff as *const std::ffi::c_void, 0, 0, 0, 0x10, &ranges));
+        assert!(!host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 0, 0, 0, 0x41, &ranges));
+        assert!(!host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 0x31, 0, 0, 0x10, &ranges));
+        assert!(!host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 0, 1, 0, 0x10, &ranges));
+        assert!(!host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 0, 0, 1, 0x10, &ranges));
+        assert!(!host_ptr_in_ranges(0x1030 as *const std::ffi::c_void, 0, 0, 0, 0x11, &ranges));
+        assert!(!host_ptr_in_ranges(0x2000 as *const std::ffi::c_void, 0, 0, 0, 0x10, &ranges));
         // Overflow, null pointer, empty ranges, and degenerate ranges rejected.
         assert!(!host_ptr_in_ranges(
             usize::MAX as *const std::ffi::c_void,
+            0,
+            0,
+            0,
             16,
             &[(0, usize::MAX)],
         ));
-        assert!(!host_ptr_in_ranges(std::ptr::null(), 0, &[(0, 64)]));
-        assert!(!host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 16, &[]));
+        assert!(!host_ptr_in_ranges(
+            0x1000 as *const std::ffi::c_void,
+            usize::MAX,
+            0,
+            0,
+            16,
+            &[(0, usize::MAX)],
+        ));
+        assert!(!host_ptr_in_ranges(std::ptr::null(), 0, 0, 0, 0, &[(0, 64)]));
+        assert!(!host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 0, 0, 0, 16, &[]));
         assert!(!host_ptr_in_ranges(
             0x1000 as *const std::ffi::c_void,
             0,
+            0,
+            0,
+            0,
             &[(0x1000, 0x1000)],
         ));
+
+        // HtoH copies require BOTH srcHost and dstHost to fall in allowed ranges.
+        let mut htoh_mixed = GraphCensus::default();
+        classify_memcpy_for_census(
+            &mut htoh_mixed,
+            true,
+            0x1000 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            true,
+            0x9000 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            16,
+            &ranges,
+        );
+        assert_eq!(htoh_mixed.memcpy_pinned_collective, 0);
+        assert_eq!(htoh_mixed.memcpy_from_host, 0);
+        assert_eq!(htoh_mixed.memcpy_to_host, 1);
+        assert_eq!(htoh_mixed.refusal(), Some(REASON_HOST_READ_IN_CAPTURE));
+
+        let mut htoh_both_ok = GraphCensus::default();
+        classify_memcpy_for_census(
+            &mut htoh_both_ok,
+            true,
+            0x1000 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            true,
+            0x4000 as *const std::ffi::c_void,
+            0x10,
+            0,
+            0,
+            16,
+            &ranges,
+        );
+        assert_eq!(htoh_both_ok.memcpy_pinned_collective, 1);
+        assert_eq!(htoh_both_ok.refusal(), None);
     }
 
     #[test]

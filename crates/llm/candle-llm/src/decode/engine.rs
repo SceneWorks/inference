@@ -1221,6 +1221,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
     if let Some(c) = constraint.as_mut() {
         c.accept(first);
     }
+    model.check_collective_error()?;
     core_llm::report_generation_phase(core_llm::GenerationPhase::Generating);
     on_event(StreamEvent::Token { id: first, step: 0 });
     generated.push(first);
@@ -1236,8 +1237,9 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
     // proposer and zero-memory `prompt_lookup` via bounded probing, and demotes losing paths to
     // plain token-at-a-time steps. Explicit `off` / `{proposer, depth}` run authoritatively.
     let mut lookup_proposer = crate::decode::proposers::NgramProposer::default();
-    let mut lookup_cascade_sam = (kind == ProposerKind::BlockDraft && controller.is_adaptive())
-        .then(|| core_llm::SuffixAutomaton::from_tokens(&history));
+    let mut lookup_cascade_sam = (kind == ProposerKind::BlockDraft
+        && controller.lookup_cascade_configured())
+    .then(|| core_llm::SuffixAutomaton::from_tokens(&history));
     let mut probed: Vec<(i32, Option<Tensor>)> = Vec::new();
     let mut probe_position = 0i32;
     let demoted = controller.is_demoted();
@@ -1865,6 +1867,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             record_phase_step(phase_timings, 0, 0, elapsed_ns(settle_clock));
             res
         };
+        model.check_collective_error()?;
         for &token in &committed {
             if config.stop_tokens.contains(&token) {
                 finish = FinishReason::StopToken;
@@ -1958,36 +1961,37 @@ pub(crate) fn propose_lookup_cascade(
     stop_tokens: &[i32],
     constraint: Option<&mut (dyn RewindableConstraintMask + '_)>,
 ) -> Option<Vec<i32>> {
-    if max_drafts == 0 || min_drafts == 0 {
-        return None;
-    }
-    sam.sync_to(history);
-    let mut cand = sam.propose(core_llm::PROMPT_LOOKUP_CASCADE_MIN_MATCH, max_drafts)?;
-    if let Some(stop) = cand.iter().position(|t| stop_tokens.contains(t)) {
-        cand.truncate(stop + 1);
-    }
-    if let Some(c) = constraint {
-        let cp = c.checkpoint();
-        let mut valid_len = 0usize;
-        for &tok in &cand {
-            let allow = c.allowed();
-            let allowed = usize::try_from(tok)
-                .ok()
-                .and_then(|idx| allow.get(idx).copied())
-                .unwrap_or(false);
-            if !allowed {
-                break;
+    core_llm::propose_lookup_cascade(
+        sam,
+        history,
+        max_drafts,
+        min_drafts,
+        stop_tokens,
+        |cand| {
+            let Some(c) = constraint else {
+                return cand.len();
+            };
+            let cp = c.checkpoint();
+            let mut valid_len = 0usize;
+            for &tok in cand {
+                let allow = c.allowed();
+                let allowed = usize::try_from(tok)
+                    .ok()
+                    .and_then(|idx| allow.get(idx).copied())
+                    .unwrap_or(false);
+                if !allowed {
+                    break;
+                }
+                valid_len += 1;
+                if stop_tokens.contains(&tok) {
+                    break;
+                }
+                c.accept(tok);
             }
-            valid_len += 1;
-            if stop_tokens.contains(&tok) {
-                break;
-            }
-            c.accept(tok);
-        }
-        c.rewind(cp);
-        cand.truncate(valid_len);
-    }
-    (cand.len() >= min_drafts).then_some(cand)
+            c.rewind(cp);
+            valid_len
+        },
+    )
 }
 
 fn clock_elapsed_ns(clock: Option<&dyn DecodeClock>, started: Option<std::time::Duration>) -> u64 {

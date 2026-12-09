@@ -1754,5 +1754,48 @@ class TorchDFlash2DistillTests(unittest.TestCase):
                 self.assertEqual(blob["teacher_top_logits"].dtype, torch.bfloat16)
 
 
+class ReviewHardeningTests(unittest.TestCase):
+    def test_from_scratch_with_publish_rejected_at_plan_time(self):
+        with self.assertRaisesRegex(mod.DistillError, "from_scratch"):
+            mod.plan_workflow_request(
+                {
+                    "mode": "distill",
+                    "from_scratch": True,
+                    "publish": True,
+                }
+            )
+
+    def test_build_speculative_bench_env_clears_inherited_sampling_and_constraint(self):
+        base_env = {
+            "SPECULATIVE_BENCH_SAMPLING": '{"temperature": 0.9}',
+            "SPECULATIVE_BENCH_CONSTRAINT": "json",
+        }
+        env = mod._build_speculative_bench_env(
+            base_env=base_env,
+            teacher_path=Path("/tmp/teacher"),
+            draft_dir=Path("/tmp/draft"),
+            precision="q8",
+            prompt_set="condense",
+            max_new_tokens=128,
+            repeats=1,
+            output_path=Path("/tmp/out.json"),
+        )
+        self.assertNotIn("SPECULATIVE_BENCH_SAMPLING", env)
+        self.assertNotIn("SPECULATIVE_BENCH_CONSTRAINT", env)
+
+    def test_query_card_free_vram_mib_reuses_veda_cuda_guard_inventory(self):
+        from scripts.release import veda_cuda_guard
+
+        uuid = "GPU-11111111-2222-3333-4444-555555555555"
+        with mock.patch.object(
+            veda_cuda_guard,
+            "inventory",
+            return_value=([{"uuid": uuid, "free_mib": 79872}], []),
+        ) as inv_mock:
+            free_mib = mod._query_card_free_vram_mib(uuid)
+        self.assertEqual(free_mib, 79872)
+        inv_mock.assert_called_once_with(selected_uuid=uuid)
+
+
 if __name__ == "__main__":
     unittest.main()

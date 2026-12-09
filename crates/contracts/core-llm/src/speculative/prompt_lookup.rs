@@ -265,6 +265,25 @@ impl SuffixAutomaton {
         }
     }
 
+    /// Append only newly committed tokens from a monotonically growing `history` slice in
+    /// amortized `O(new_tokens)` time without rescanning the already-indexed prefix.
+    ///
+    /// Falls back to a full rebuild only if `history` shrank or its boundary token changed.
+    /// In debug builds, verifies the full prefix invariant.
+    pub fn extend_monotonic(&mut self, history: &[i32]) {
+        let cur = self.tokens.len();
+        if history.len() >= cur
+            && (cur == 0 || history[cur - 1] == self.tokens[cur - 1])
+        {
+            debug_assert_eq!(&history[..cur], &self.tokens[..]);
+            if history.len() > cur {
+                self.extend(&history[cur..]);
+            }
+        } else {
+            *self = Self::from_tokens(history);
+        }
+    }
+
     /// Return `(match_len, continuation_start)` for the longest suffix of the indexed history that
     /// occurred strictly earlier, or `None` if no non-empty earlier occurrence exists.
     ///
@@ -320,6 +339,86 @@ impl SuffixAutomaton {
         self.propose_with_match_len(min_match, max_proposal)
             .map(|(_, tokens)| tokens)
     }
+}
+
+/// Shared exponential miss-backoff state for the zero-latency prompt-lookup cascade (`SW-7360`).
+///
+/// Used identically by [`AdaptiveSpeculativeController`](crate::AdaptiveSpeculativeController)
+/// (single-request decode) and continuous-batching `BlockDraft` slot drivers so recurring
+/// non-verbatim n-grams (e.g. JSON boilerplate) back off `2 -> 4 -> 8` steps after low-acceptance
+/// (`drafts >= 2 && accepted < 2`) cascade steps and reset immediately on `accepted >= 2`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LookupCascadeBackoff {
+    cooldown: u8,
+    miss_streak: u8,
+}
+
+impl LookupCascadeBackoff {
+    /// Whether the cascade is currently allowed to fire (`cooldown == 0`).
+    #[inline]
+    pub const fn is_ready(&self) -> bool {
+        self.cooldown == 0
+    }
+
+    /// Remaining non-cascade steps before the cascade may fire again.
+    #[inline]
+    pub const fn cooldown(&self) -> u8 {
+        self.cooldown
+    }
+
+    /// Consecutive low-acceptance (`drafts >= 2 && accepted < 2`) cascade steps.
+    #[inline]
+    pub const fn miss_streak(&self) -> u8 {
+        self.miss_streak
+    }
+
+    /// Record the verification outcome of a cascade step.
+    pub fn record_cascade_outcome(&mut self, drafts: usize, accepted: usize) {
+        if drafts >= 2 && accepted < 2 {
+            self.miss_streak = self.miss_streak.saturating_add(1);
+            self.cooldown = (2u8 << (self.miss_streak - 1).min(2)).min(8);
+        } else if accepted >= 2 {
+            self.miss_streak = 0;
+            self.cooldown = 0;
+        }
+    }
+
+    /// Advance one non-cascade step, decrementing any active cooldown by 1.
+    #[inline]
+    pub fn tick_non_cascade_step(&mut self) {
+        self.cooldown = self.cooldown.saturating_sub(1);
+    }
+}
+
+/// Shared zero-latency per-step suffix-automaton prompt-lookup cascade (`SW-7360`).
+///
+/// Incrementally appends newly committed tokens from `history` into `sam`, proposes up to
+/// `max_drafts` continuation tokens when the trailing suffix matches an earlier span of
+/// `>= PROMPT_LOOKUP_CASCADE_MIN_MATCH` tokens, truncates at the first stop token (inclusive),
+/// trims to the prefix permitted by `filter_valid_prefix` (if any constraint mask is active), and
+/// returns `Some(drafts)` when at least `min_drafts` valid tokens remain.
+pub fn propose_lookup_cascade<F>(
+    sam: &mut SuffixAutomaton,
+    history: &[i32],
+    max_drafts: usize,
+    min_drafts: usize,
+    stop_tokens: &[i32],
+    filter_valid_prefix: F,
+) -> Option<Vec<i32>>
+where
+    F: FnOnce(&[i32]) -> usize,
+{
+    if max_drafts == 0 || min_drafts == 0 {
+        return None;
+    }
+    sam.extend_monotonic(history);
+    let mut cand = sam.propose(PROMPT_LOOKUP_CASCADE_MIN_MATCH, max_drafts)?;
+    if let Some(stop) = cand.iter().position(|t| stop_tokens.contains(t)) {
+        cand.truncate(stop + 1);
+    }
+    let valid_len = filter_valid_prefix(&cand).min(cand.len());
+    cand.truncate(valid_len);
+    (cand.len() >= min_drafts).then_some(cand)
 }
 
 #[cfg(test)]
@@ -533,5 +632,58 @@ mod tests {
             sam.propose(PROMPT_LOOKUP_CASCADE_MIN_MATCH, 8),
             Some(late_expected)
         );
+    }
+
+    #[test]
+    fn lookup_cascade_backoff_exponential_progression_and_reset() {
+        let mut backoff = LookupCascadeBackoff::default();
+        assert!(backoff.is_ready());
+        assert_eq!(backoff.cooldown(), 0);
+        assert_eq!(backoff.miss_streak(), 0);
+
+        // Low-acceptance cascade steps back off 2 -> 4 -> 8 -> 8.
+        backoff.record_cascade_outcome(4, 0);
+        assert!(!backoff.is_ready());
+        assert_eq!(backoff.cooldown(), 2);
+        assert_eq!(backoff.miss_streak(), 1);
+        backoff.tick_non_cascade_step();
+        assert_eq!(backoff.cooldown(), 1);
+        backoff.tick_non_cascade_step();
+        assert!(backoff.is_ready());
+
+        backoff.record_cascade_outcome(4, 1);
+        assert_eq!(backoff.cooldown(), 4);
+        assert_eq!(backoff.miss_streak(), 2);
+
+        backoff.record_cascade_outcome(2, 0);
+        assert_eq!(backoff.cooldown(), 8);
+        assert_eq!(backoff.miss_streak(), 3);
+
+        backoff.record_cascade_outcome(6, 0);
+        assert_eq!(backoff.cooldown(), 8);
+        assert_eq!(backoff.miss_streak(), 4);
+
+        // A hit with >= 2 accepted resets both streak and cooldown immediately.
+        backoff.record_cascade_outcome(6, 2);
+        assert!(backoff.is_ready());
+        assert_eq!(backoff.cooldown(), 0);
+        assert_eq!(backoff.miss_streak(), 0);
+    }
+
+    #[test]
+    fn propose_lookup_cascade_extends_monotonically_truncates_stops_and_filters() {
+        let mut sam = SuffixAutomaton::from_tokens(&[10, 20, 30, 40, 50, 60, 99, 70]);
+        let history = vec![10, 20, 30, 40, 50, 60, 99, 70, 10, 20, 30, 40];
+        // Truncates inclusively at stop token `99`, then constraint allows first 2 tokens `[50, 60]`.
+        let out = propose_lookup_cascade(&mut sam, &history, 6, 2, &[99], |cand| {
+            assert_eq!(cand, &[50, 60, 99]);
+            2
+        });
+        assert_eq!(out, Some(vec![50, 60]));
+        assert_eq!(sam.len(), history.len());
+
+        // Below `min_drafts` returns `None`.
+        let none = propose_lookup_cascade(&mut sam, &history, 6, 3, &[99], |_| 2);
+        assert_eq!(none, None);
     }
 }

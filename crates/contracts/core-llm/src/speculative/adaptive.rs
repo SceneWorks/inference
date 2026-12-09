@@ -944,12 +944,8 @@ pub struct AdaptiveSpeculativeController {
     pending_lookup_cascade: bool,
     lookup_cascade_steps: u64,
     lookup_cascade_accepted: u64,
-    /// Remaining non-cascade steps before the prompt-lookup cascade may fire again after a
-    /// low-acceptance (`drafts >= 2 && accepted < 2`) cascade step (SW-7360).
-    cascade_cooldown: u8,
-    /// Consecutive low-acceptance (`drafts >= 2 && accepted < 2`) prompt-lookup cascade steps,
-    /// driving exponential backoff `2 -> 4 -> 8` and resetting to `0` on `accepted >= 2` (SW-7360).
-    cascade_miss_streak: u8,
+    /// Shared exponential miss-backoff state (`2 -> 4 -> 8`) for the prompt-lookup cascade (`SW-7360`).
+    cascade_backoff: super::prompt_lookup::LookupCascadeBackoff,
 
     probe_steps: u32,
     plain_ns: Vec<u64>,
@@ -1090,8 +1086,7 @@ impl AdaptiveSpeculativeController {
                 pending_lookup_cascade: false,
                 lookup_cascade_steps: 0,
                 lookup_cascade_accepted: 0,
-                cascade_cooldown: 0,
-                cascade_miss_streak: 0,
+                cascade_backoff: super::prompt_lookup::LookupCascadeBackoff::default(),
                 probe_steps: 0,
                 plain_ns: Vec::new(),
                 shapes: Vec::new(),
@@ -1197,8 +1192,7 @@ impl AdaptiveSpeculativeController {
                 pending_lookup_cascade: false,
                 lookup_cascade_steps: 0,
                 lookup_cascade_accepted: 0,
-                cascade_cooldown: 0,
-                cascade_miss_streak: 0,
+                cascade_backoff: super::prompt_lookup::LookupCascadeBackoff::default(),
                 probe_steps: 0,
                 plain_ns: Vec::new(),
                 shapes: Vec::new(),
@@ -1292,8 +1286,7 @@ impl AdaptiveSpeculativeController {
             pending_lookup_cascade: false,
             lookup_cascade_steps: 0,
             lookup_cascade_accepted: 0,
-            cascade_cooldown: 0,
-            cascade_miss_streak: 0,
+            cascade_backoff: super::prompt_lookup::LookupCascadeBackoff::default(),
             probe_steps: 0,
             plain_ns: Vec::new(),
             shapes: Vec::new(),
@@ -1443,7 +1436,7 @@ impl AdaptiveSpeculativeController {
     /// Intentionally allowed during [`probing_plain`](Self::probing_plain) so verbatim prompt-copy
     /// spans fire immediately on step 0 without paying the initial plain-decode baseline probe.
     pub fn lookup_cascade_enabled(&self) -> bool {
-        self.lookup_cascade_configured() && self.cascade_cooldown == 0
+        self.lookup_cascade_configured() && self.cascade_backoff.is_ready()
     }
 
     /// Draft depth to use for the zero-latency per-step prompt-lookup cascade on the next step,
@@ -1462,12 +1455,12 @@ impl AdaptiveSpeculativeController {
 
     /// Remaining miss-backoff cooldown steps before the prompt-lookup cascade may fire again.
     pub fn cascade_cooldown(&self) -> u8 {
-        self.cascade_cooldown
+        self.cascade_backoff.cooldown()
     }
 
     /// Consecutive low-acceptance (`drafts >= 2 && accepted < 2`) prompt-lookup cascade steps.
     pub fn cascade_miss_streak(&self) -> u8 {
-        self.cascade_miss_streak
+        self.cascade_backoff.miss_streak()
     }
 
     /// Steps served by the prompt-lookup cascade so far.
@@ -1637,13 +1630,8 @@ impl AdaptiveSpeculativeController {
             self.lookup_cascade_accepted = self
                 .lookup_cascade_accepted
                 .saturating_add(input.accepted as u64);
-            if input.drafts >= 2 && input.accepted < 2 {
-                self.cascade_miss_streak = self.cascade_miss_streak.saturating_add(1);
-                self.cascade_cooldown = (2u8 << (self.cascade_miss_streak - 1).min(2)).min(8);
-            } else if input.accepted >= 2 {
-                self.cascade_miss_streak = 0;
-                self.cascade_cooldown = 0;
-            }
+            self.cascade_backoff
+                .record_cascade_outcome(input.drafts, input.accepted);
             self.total_verifies += 1;
             // Cascade steps have 0 ms draft forward cost and variable verify width; keep them out
             // of BlockDraft's shape warmup table, step_ns cost curve, depth_steps histogram,
@@ -1655,7 +1643,7 @@ impl AdaptiveSpeculativeController {
             return AdaptiveAction::Continue;
         }
 
-        self.cascade_cooldown = self.cascade_cooldown.saturating_sub(1);
+        self.cascade_backoff.tick_non_cascade_step();
         let probing_plain = self.probing_plain();
         let width = 1 + input.drafts;
         let shape_proposer = if probing_plain {

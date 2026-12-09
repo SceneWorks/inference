@@ -83,11 +83,6 @@ class CandleTp2ProofPlanTests(unittest.TestCase):
                         "revision": "9a1d3dffbce02341d25fde2cd36f4ce930945864",
                         "subfolder": "bf16",
                     },
-                    "CANDLE_TP2_QWEN4_DRAFT_SNAPSHOT": {
-                        "repository": "RadixArk/Qwen4-35B-A3B-Dflash2",
-                        "revision": "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7",
-                        "subfolder": "",
-                    },
                 },
             )
 
@@ -164,7 +159,7 @@ class CandleTp2ProofPlanTests(unittest.TestCase):
             # verifies without network.
             plan = json.loads(plan_path.read_text(encoding="utf-8"))
             self.assertEqual(plan["asset_setup"], "hub-snapshots")
-            self.assertEqual(len(plan["hub_snapshots"]), 4)
+            self.assertEqual(len(plan["hub_snapshots"]), 3)
             repo_subfolders: dict[tuple[str, str], str] = {}
             for pin in plan["hub_snapshots"].values():
                 sub = pin.get("subfolder", "")
@@ -226,7 +221,6 @@ class CandleTp2ProofPlanTests(unittest.TestCase):
                 "CANDLE_TP2_QWEN38_27B_SNAPSHOT",
                 "CANDLE_TP2_DRAFT_SNAPSHOT",
                 "CANDLE_TP2_QWEN4_SNAPSHOT",
-                "CANDLE_TP2_QWEN4_DRAFT_SNAPSHOT",
                 "MODEL_PROOF_HUB_SNAPSHOT_RECEIPT",
             ):
                 self.assertIn(f"{env_name}=", exported)

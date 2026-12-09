@@ -3573,6 +3573,11 @@ def plan_workflow_request(
     if publish:
         if mode != "distill":
             raise DistillError("`publish: true` is only allowed with `mode: 'distill'`")
+        if from_scratch:
+            raise DistillError(
+                "`publish: true` requires a base draft for paired publish-gate evaluation "
+                "and is not supported with `from_scratch: true`"
+            )
         validate_source_license(publish_repo, "Apache-2.0", role="publish target")
 
     bench_precisions = list(req.get("bench_precisions", ["q8", "q4"]))
@@ -3725,6 +3730,8 @@ def _build_speculative_bench_env(
         ),
         "SPECULATIVE_BENCH_OUTPUT": str(output_path),
     }
+    bench_env.pop("SPECULATIVE_BENCH_SAMPLING", None)
+    bench_env.pop("SPECULATIVE_BENCH_CONSTRAINT", None)
     if greedy_override:
         bench_env["SPECULATIVE_BENCH_SAMPLING"] = json.dumps({"temperature": 0.0})
     if base_prompt_set == "describer_json":
@@ -3735,21 +3742,15 @@ def _build_speculative_bench_env(
 
 
 def _query_card_free_vram_mib(device_uuid: str) -> int:
-    """Query free GPU VRAM (MiB) on the claimed physical card via ``nvidia-smi``."""
-    out = subprocess.check_output(
-        [
-            "nvidia-smi",
-            "--query-gpu=memory.free",
-            "--format=csv,noheader,nounits",
-            f"--id={device_uuid}",
-        ],
-        text=True,
-        timeout=30,
-    ).strip()
-    lines = [line.strip() for line in out.splitlines() if line.strip()]
-    if len(lines) != 1:
-        raise DistillError(f"unexpected nvidia-smi memory.free output for {device_uuid}: {out!r}")
-    return int(lines[0])
+    """Query free GPU VRAM (MiB) on the claimed physical card via ``veda_cuda_guard.inventory``."""
+    from scripts.release import veda_cuda_guard
+
+    devices, _ = veda_cuda_guard.inventory(selected_uuid=device_uuid)
+    if len(devices) != 1 or devices[0].get("uuid") != device_uuid:
+        raise DistillError(
+            f"unexpected veda_cuda_guard inventory for {device_uuid}: {devices!r}"
+        )
+    return int(devices[0]["free_mib"])
 
 
 def _wait_for_card_free_vram(
@@ -3994,10 +3995,13 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
                 for prompt_set in plan["bench_prompt_sets"]:
                     ps_slug = prompt_set.replace(":", "-")
                     docs: dict[str, Path] = {}
+                    bench_min_free_mib = max(
+                        BENCH_MIN_FREE_VRAM_MIB, required_vram // (1024 * 1024)
+                    )
                     for arm, draft_dir in (("base", base_draft_path), ("distilled", distilled_path)):
                         _wait_for_card_free_vram(
                             str(device["uuid"]),
-                            BENCH_MIN_FREE_VRAM_MIB,
+                            bench_min_free_mib,
                             float(plan["wait_minutes"]),
                         )
                         doc_path = bench_dir / f"{arm}-{ps_slug}-{prec}.json"

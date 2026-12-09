@@ -47,15 +47,11 @@ DEFAULT_QWEN38_DRAFT_SNAPSHOT = (
 DEFAULT_QWEN4_SNAPSHOT = (
     "hub:SceneWorks/qwen4-35b-a3b-heretic-candle@9a1d3dffbce02341d25fde2cd36f4ce930945864/bf16"
 )
-DEFAULT_QWEN4_DRAFT_SNAPSHOT = (
-    "hub:RadixArk/Qwen4-35B-A3B-Dflash2@cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"
-)
 
 ALLOWED_KEYS = {
     "qwen38_27b_snapshot",
     "qwen4_snapshot",
     "draft_snapshot",
-    "qwen4_draft_snapshot",
     "decode_tokens",
     "min_scaling",
     "run_qwen38_27b",
@@ -233,19 +229,6 @@ def build_plan(environ: dict[str, str]) -> dict[str, Any]:
         snapshots["CANDLE_TP2_QWEN4_SNAPSHOT"] = q4_path
         if q4_pin is not None:
             hub_snapshots["CANDLE_TP2_QWEN4_SNAPSHOT"] = q4_pin
-
-        q4_draft_raw = (
-            req["qwen4_draft_snapshot"]
-            if "qwen4_draft_snapshot" in req
-            else DEFAULT_QWEN4_DRAFT_SNAPSHOT
-        )
-        q4_draft_path, q4_draft_pin = _resolve_spec(
-            q4_draft_raw, environ, "qwen4_draft_snapshot", optional=True
-        )
-        if q4_draft_path is not None:
-            snapshots["CANDLE_TP2_QWEN4_DRAFT_SNAPSHOT"] = q4_draft_path
-        if q4_draft_pin is not None:
-            hub_snapshots["CANDLE_TP2_QWEN4_DRAFT_SNAPSHOT"] = q4_draft_pin
 
     document: dict[str, Any] = {
         "run_qwen38_27b": run_qwen38,
@@ -531,10 +514,6 @@ def cmd_run(out_dir: Path, environ: dict[str, str]) -> int:
             base_env["CANDLE_LLM_TP_TRANSPORT"] = str(options["tp_transport"])
         if "CANDLE_TP2_DRAFT_SNAPSHOT" in verified_snapshots:
             base_env["CANDLE_TP2_DRAFT_SNAPSHOT"] = verified_snapshots["CANDLE_TP2_DRAFT_SNAPSHOT"]
-        if "CANDLE_TP2_QWEN4_DRAFT_SNAPSHOT" in verified_snapshots:
-            base_env["CANDLE_TP2_QWEN4_DRAFT_SNAPSHOT"] = verified_snapshots[
-                "CANDLE_TP2_QWEN4_DRAFT_SNAPSHOT"
-            ]
 
         summary: dict[str, Any] = {
             "cuda_visible_devices": visible,

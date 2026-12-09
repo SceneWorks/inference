@@ -390,10 +390,18 @@ impl ExpertBank {
     }
 
     pub(crate) fn from_dense_stacks(gate: Tensor, up: Tensor, down: Tensor) -> Result<Self> {
-        let (ng, _, hg) = gate.dims3()?;
-        let (nu, _, hu) = up.dims3()?;
-        let (nd, hd, _) = down.dims3()?;
-        if ng == 0 || ng != nu || ng != nd || hg != hu || hg != hd {
+        let (ng, ig, hg) = gate.dims3()?;
+        let (nu, iu, hu) = up.dims3()?;
+        let (nd, hd, id) = down.dims3()?;
+        if ng == 0
+            || ng != nu
+            || ng != nd
+            || ig == 0
+            || ig != iu
+            || ig != id
+            || hg != hu
+            || hg != hd
+        {
             return Err(Error::Config(format!(
                 "inconsistent dense expert stack shapes: gate={:?}, up={:?}, down={:?}",
                 gate.dims(),

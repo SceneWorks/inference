@@ -410,6 +410,12 @@ pub trait StepModel {
         false
     }
 
+    /// Non-blocking check for any latched collective error (e.g. a tripped TP=2 mapped-slab
+    /// watchdog timeout). Models without multi-GPU collectives leave the default no-op.
+    fn check_collective_error(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Logit width.
     fn vocab_size(&self) -> usize;
 

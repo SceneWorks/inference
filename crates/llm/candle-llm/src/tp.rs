@@ -559,6 +559,19 @@ impl TpGroup {
         }
     }
 
+    /// Non-blocking (~10 ns volatile host read) check of the zero-copy mapped collective's
+    /// watchdog error flag.
+    ///
+    /// Fails closed immediately if either GPU tripped the `tp2_collective.cu` spin watchdog
+    /// (`err_flag != 0`) so uninitialized collective output buffers can never silently propagate.
+    pub fn check_collective_error(&self) -> Result<()> {
+        match &self.backend {
+            #[cfg(feature = "cuda")]
+            TpBackend::PinnedHost(pinned) => pinned.check_collective_error(),
+            _ => Ok(()),
+        }
+    }
+
     /// Broadcast `t0` (resident on rank 0) to rank 1, returning an independent tensor on rank 1
     /// with identical shape, dtype, and values.
     pub fn broadcast_from_rank0(&self, t0: &Tensor) -> Result<Tensor> {
@@ -1229,11 +1242,37 @@ mod cuda {
         Ok(tensor)
     }
 
+    /// RAII owner for a portable device-mapped pinned host allocation (`cuMemHostAlloc`).
+    ///
+    /// Guarantees `cuMemFreeHost` runs on every error exit during [`MappedSlab::try_new`] as well
+    /// as normal drop.
+    struct PinnedHostAlloc {
+        ptr: *mut c_void,
+        ctx: Arc<CudaContext>,
+    }
+
+    // SAFETY: allocated with `CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`, valid across
+    // host threads and both CUDA contexts, and freed exactly once on `Drop`.
+    unsafe impl Send for PinnedHostAlloc {}
+    // SAFETY: immutable pointer address for the lifetime of the allocation; GPU accesses are
+    // strictly ordered by the mapped slab's acquire/release protocol.
+    unsafe impl Sync for PinnedHostAlloc {}
+
+    impl Drop for PinnedHostAlloc {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() && self.ctx.bind_to_thread().is_ok() {
+                // SAFETY: `self.ptr` was allocated by `cuMemHostAlloc` and is freed once.
+                unsafe { sys::cuMemFreeHost(self.ptr) };
+                self.ptr = std::ptr::null_mut();
+            }
+        }
+    }
+
     /// Permanent device-mapped pinned-host slab (`CU_MEMHOSTALLOC_PORTABLE |
     /// CU_MEMHOSTALLOC_DEVICEMAP`), per-rank local VRAM sequence counters, and pre-compiled
     /// single-CTA `tp2_collective` kernels on both GPUs.
     struct MappedSlab {
-        host_ptr: *mut u8,
+        host_alloc: PinnedHostAlloc,
         dev_ptrs: [sys::CUdeviceptr; 2],
         _local_counters: [Tensor; 2],
         counter_ptrs: [sys::CUdeviceptr; 2],
@@ -1243,42 +1282,33 @@ mod cuda {
         kernels: [candle_quant_kernels::tp2_collective::Tp2CollectiveKernels; 2],
     }
 
-    // SAFETY: `host_ptr` is exclusively owned by `MappedSlab` and allocated with
-    // `CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`, valid across host threads and both
-    // CUDA contexts.
-    unsafe impl Send for MappedSlab {}
-    // SAFETY: `MappedSlab` is never reallocated and GPU accesses are strictly ordered by the
-    // unified acquire/release sequence protocol in `tp2_collective.cu` and the `LlamaProvider`
-    // decode lock.
-    unsafe impl Sync for MappedSlab {}
-
-    impl Drop for MappedSlab {
-        fn drop(&mut self) {
-            if !self.host_ptr.is_null() && self.ctx0.bind_to_thread().is_ok() {
-                // SAFETY: `self.host_ptr` was allocated by `cuMemHostAlloc` and is freed once.
-                unsafe { sys::cuMemFreeHost(self.host_ptr.cast::<c_void>()) };
-                self.host_ptr = std::ptr::null_mut();
-            }
-        }
-    }
-
     impl MappedSlab {
+        #[inline]
+        fn host_ptr(&self) -> *mut u8 {
+            self.host_alloc.ptr.cast::<u8>()
+        }
+
         fn header_snapshot(&self) -> [u32; 8] {
             std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
             let mut out = [0u32; 8];
+            let base = self.host_ptr();
             for (i, slot) in out.iter_mut().enumerate() {
-                // SAFETY: `self.host_ptr` is a valid 512-byte-aligned pinned host allocation with
+                // SAFETY: `base` is a valid 512-byte-aligned pinned host allocation with
                 // eight 64-byte-spaced `u32` header slots.
-                *slot = unsafe { std::ptr::read_volatile(self.host_ptr.add(i * 64).cast::<u32>()) };
+                *slot = unsafe { std::ptr::read_volatile(base.add(i * 64).cast::<u32>()) };
             }
             out
+        }
+
+        fn check_error(&self) -> Result<()> {
+            check_mapped_slab_header_error(&self.header_snapshot())
         }
 
         fn reset_header(&self) -> Result<()> {
             // SAFETY: caller has synchronized both GPU streams so neither rank accesses the slab.
             unsafe {
                 std::ptr::write_bytes(
-                    self.host_ptr,
+                    self.host_ptr(),
                     0,
                     candle_quant_kernels::tp2_collective::SLAB_HEADER_BYTES,
                 );
@@ -1559,28 +1589,35 @@ mod cuda {
                 );
                 return Ok(None);
             }
-            // SAFETY: `raw` is freshly allocated with `slab_bytes` writable bytes; zeroing
-            // initializes `counter0/1`, `flag0/1`, `done0/1`, and payload buffers to 0.
-            unsafe { std::ptr::write_bytes(raw.cast::<u8>(), 0, slab_bytes) };
+            // Wrap immediately in RAII so any `?` below frees `raw` cleanly without leaking
+            // non-pageable pinned RAM.
+            let host_alloc = PinnedHostAlloc {
+                ptr: raw,
+                ctx: ctx0.clone(),
+            };
+            // SAFETY: `host_alloc.ptr` is freshly allocated with `slab_bytes` writable bytes;
+            // zeroing initializes `flag0/1`, `err_flag/obs`, and payload buffers to 0.
+            unsafe { std::ptr::write_bytes(host_alloc.ptr.cast::<u8>(), 0, slab_bytes) };
 
             let mut dev_ptr0: sys::CUdeviceptr = 0;
-            // SAFETY: `ctx0` is bound, `raw` was allocated with `DEVICEMAP`, and `dev_ptr0` is
-            // a valid out-pointer.
-            let map0 = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev_ptr0, raw, 0) };
+            // SAFETY: `ctx0` is bound, `host_alloc.ptr` was allocated with `DEVICEMAP`, and
+            // `dev_ptr0` is a valid out-pointer.
+            let map0 =
+                unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev_ptr0, host_alloc.ptr, 0) };
             bind_ctx(ctx1, "mapped slab cuMemHostGetDevicePointer_v2 rank1")?;
             let mut dev_ptr1: sys::CUdeviceptr = 0;
-            // SAFETY: `ctx1` is bound, `raw` was allocated with `PORTABLE | DEVICEMAP`, and
-            // `dev_ptr1` is a valid out-pointer.
-            let map1 = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev_ptr1, raw, 0) };
+            // SAFETY: `ctx1` is bound, `host_alloc.ptr` was allocated with `PORTABLE | DEVICEMAP`,
+            // and `dev_ptr1` is a valid out-pointer.
+            let map1 =
+                unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev_ptr1, host_alloc.ptr, 0) };
 
             if map0 != sys::CUresult::CUDA_SUCCESS
                 || map1 != sys::CUresult::CUDA_SUCCESS
                 || dev_ptr0 == 0
                 || dev_ptr1 == 0
             {
-                let _ = ctx0.bind_to_thread();
-                // SAFETY: `raw` was allocated by `cuMemHostAlloc` above and is not stored.
-                unsafe { sys::cuMemFreeHost(raw) };
+                drop(host_alloc);
+                let _ = bind_ctx(ctx0, "mapped slab map-fail restore");
                 tracing::warn!(
                     ?map0,
                     ?map1,
@@ -1598,7 +1635,7 @@ mod cuda {
 
             bind_ctx(ctx0, "mapped slab init restore")?;
             let slab = Self {
-                host_ptr: raw.cast::<u8>(),
+                host_alloc,
                 dev_ptrs: [dev_ptr0, dev_ptr1],
                 _local_counters: [counter0, counter1],
                 counter_ptrs: [counter_ptr0, counter_ptr1],
@@ -1609,9 +1646,6 @@ mod cuda {
             };
             match slab.self_test(&[s0.clone(), s1.clone()], devices) {
                 Ok(us_per_call) => {
-                    eprintln!(
-                        "[tp2-mapped] self-test passed (10KB BF16 broadcast+allreduce bit-exact, 32x allreduce = {us_per_call:.1} us/call)"
-                    );
                     tracing::info!(
                         us_per_call,
                         buf_stride,
@@ -1620,9 +1654,6 @@ mod cuda {
                     Ok(Some(slab))
                 }
                 Err(err) => {
-                    eprintln!(
-                        "[tp2-mapped] self-test failed ({err}); falling back to async pinned-host memcpy"
-                    );
                     tracing::warn!(
                         %err,
                         "TP=2 zero-copy mapped host collective self-test failed; using async pinned-host fallback"
@@ -1635,19 +1666,9 @@ mod cuda {
         }
     }
 
-    /// Graph-capturable async portable pinned-host collective backend (Windows WDDM & Linux when
-    /// bidirectional CUDA P2P is unavailable).
-    ///
-    /// Prefers `mapped_slab` (zero-copy device-mapped pinned host + NVRTC single-CTA collective
-    /// kernels) so per-layer collectives require ZERO cross-adapter `CUevent` fences. Falls back
-    /// to permanent preallocated portable pinned buffers (`host_staging`) and fixed per-rank
-    /// device receive buffers (`recv_staging`) with cross-stream CUDA events when mapped host
-    /// memory or kernel compilation is unavailable. Non-captured oversized prefills fall back to
-    /// `overflow_buffers`.
-    pub(super) struct PinnedHostBackend {
-        streams: [Arc<CudaStream>; 2],
-        /// Preferred zero-copy device-mapped pinned-host collective slab + compiled kernels.
-        mapped_slab: Option<MappedSlab>,
+    /// Fallback async pinned-host staging buffers + cross-stream CUDA events allocated ONLY when
+    /// [`MappedSlab::try_new`] declines zero-copy device-mapped collectives.
+    struct AsyncMemcpyStaging {
         /// Fixed preallocated portable pinned buffers (`>= staging_elems * staging_dtype.size_in_bytes()`).
         /// NEVER reallocated so captured CUDA graph memcpy nodes keep valid addresses for the
         /// lifetime of the owning `TpGroup` / model (which strictly outlives `GraphRunner<'m, M>`).
@@ -1663,8 +1684,27 @@ mod cuda {
         ev1_ready: OwnedEvent,
         ev0_done: OwnedEvent,
         ev1_done: OwnedEvent,
+    }
+
+    enum PinnedFastPath {
+        Mapped(MappedSlab),
+        AsyncMemcpy(Box<AsyncMemcpyStaging>),
+    }
+
+    /// Graph-capturable async portable pinned-host collective backend (Windows WDDM & Linux when
+    /// bidirectional CUDA P2P is unavailable).
+    ///
+    /// Prefers `PinnedFastPath::Mapped` (zero-copy device-mapped pinned host + NVRTC single-CTA
+    /// collective kernels) so per-layer collectives require ZERO cross-adapter `CUevent` fences
+    /// and allocate ZERO unused memcpy staging buffers or events. Falls back to permanent
+    /// preallocated portable pinned buffers (`AsyncMemcpyStaging`) with cross-stream CUDA events
+    /// only when mapped host memory or kernel compilation is unavailable. Non-captured oversized
+    /// prefills fall back to `overflow_buffers`.
+    pub(super) struct PinnedHostBackend {
+        streams: [Arc<CudaStream>; 2],
+        fast_path: PinnedFastPath,
         /// Small initial portable pinned buffers grown dynamically ONLY for non-captured oversized
-        /// prefills (`elems > staging_elems || dtype != staging_dtype`).
+        /// prefills (`bytes > buf_stride` or `elems > staging_elems || dtype != staging_dtype`).
         overflow_buffers: Mutex<[PinnedBuf; 2]>,
     }
 
@@ -1683,65 +1723,84 @@ mod cuda {
             let staging_bytes = staging_elems
                 .checked_mul(dtype.size_in_bytes())
                 .ok_or_else(|| Error::Config("TP=2 pinned staging byte size overflow".into()))?;
-            let mapped_slab = MappedSlab::try_new(c0, c1, devices, staging_bytes)?;
-            let h0 = PinnedBuf::new(ctx0, staging_bytes)?;
-            let h1 = PinnedBuf::new(ctx1, staging_bytes)?;
-            let recv0 = Tensor::zeros(staging_elems, dtype, &devices[0])?;
-            let recv1 = Tensor::zeros(staging_elems, dtype, &devices[1])?;
-            let ev_fork = OwnedEvent::new(ctx0)?;
-            let ev_join = OwnedEvent::new(ctx1)?;
-            let ev0_ready = OwnedEvent::new(ctx0)?;
-            let ev1_ready = OwnedEvent::new(ctx1)?;
-            let ev0_done = OwnedEvent::new(ctx0)?;
-            let ev1_done = OwnedEvent::new(ctx1)?;
+            let fast_path = if let Some(slab) = MappedSlab::try_new(c0, c1, devices, staging_bytes)?
+            {
+                PinnedFastPath::Mapped(slab)
+            } else {
+                let h0 = PinnedBuf::new(ctx0, staging_bytes)?;
+                let h1 = PinnedBuf::new(ctx1, staging_bytes)?;
+                let recv0 = Tensor::zeros(staging_elems, dtype, &devices[0])?;
+                let recv1 = Tensor::zeros(staging_elems, dtype, &devices[1])?;
+                let ev_fork = OwnedEvent::new(ctx0)?;
+                let ev_join = OwnedEvent::new(ctx1)?;
+                let ev0_ready = OwnedEvent::new(ctx0)?;
+                let ev1_ready = OwnedEvent::new(ctx1)?;
+                let ev0_done = OwnedEvent::new(ctx0)?;
+                let ev1_done = OwnedEvent::new(ctx1)?;
+                PinnedFastPath::AsyncMemcpy(Box::new(AsyncMemcpyStaging {
+                    host_staging: [h0, h1],
+                    recv_staging: [recv0, recv1],
+                    staging_elems,
+                    staging_dtype: dtype,
+                    ev_fork,
+                    ev_join,
+                    ev0_ready,
+                    ev1_ready,
+                    ev0_done,
+                    ev1_done,
+                }))
+            };
             let ov0 = PinnedBuf::new(ctx0, 64)?;
             let ov1 = PinnedBuf::new(ctx1, 64)?;
             bind_ctx(ctx0, "pinned init restore")?;
             Ok(Self {
                 streams: [s0, s1],
-                mapped_slab,
-                host_staging: [h0, h1],
-                recv_staging: [recv0, recv1],
-                staging_elems,
-                staging_dtype: dtype,
-                ev_fork,
-                ev_join,
-                ev0_ready,
-                ev1_ready,
-                ev0_done,
-                ev1_done,
+                fast_path,
                 overflow_buffers: Mutex::new([ov0, ov1]),
             })
         }
 
         pub(super) fn uses_mapped_collective(&self) -> bool {
-            self.mapped_slab.is_some()
+            matches!(self.fast_path, PinnedFastPath::Mapped(_))
+        }
+
+        pub(super) fn check_collective_error(&self) -> Result<()> {
+            match &self.fast_path {
+                PinnedFastPath::Mapped(slab) => slab.check_error(),
+                PinnedFastPath::AsyncMemcpy(_) => Ok(()),
+            }
         }
 
         pub(super) fn allowed_host_ranges(&self) -> Vec<(usize, usize)> {
-            vec![self.host_staging[0].range(), self.host_staging[1].range()]
+            match &self.fast_path {
+                PinnedFastPath::Mapped(_) => Vec::new(),
+                PinnedFastPath::AsyncMemcpy(async_staging) => vec![
+                    async_staging.host_staging[0].range(),
+                    async_staging.host_staging[1].range(),
+                ],
+            }
         }
 
         pub(super) fn fork_from_rank0(&self) -> Result<()> {
-            if self.mapped_slab.is_some() {
+            let PinnedFastPath::AsyncMemcpy(async_staging) = &self.fast_path else {
                 // Zero-copy mapped collectives synchronize both ranks directly over the host slab
                 // and capture independent per-rank CUDA graphs (`exec0` on GPU 0, `exec1` on GPU
                 // 1). Emitting a cross-adapter WDDM `CUevent` here would both add a KMD fence and
                 // risk packing `ev_fork.record(s0)` into the same WDDM command buffer as a
                 // subsequent spinning `tp2_broadcast_bytes(rank=0)` kernel.
                 return Ok(());
-            }
-            self.ev_fork.record(&self.streams[0])?;
-            self.ev_fork.wait_on(&self.streams[1])?;
+            };
+            async_staging.ev_fork.record(&self.streams[0])?;
+            async_staging.ev_fork.wait_on(&self.streams[1])?;
             bind_ctx(self.streams[0].context(), "pinned fork_from_rank0 restore")
         }
 
         pub(super) fn join_to_rank0(&self) -> Result<()> {
-            if self.mapped_slab.is_some() {
+            let PinnedFastPath::AsyncMemcpy(async_staging) = &self.fast_path else {
                 return Ok(());
-            }
-            self.ev_join.record(&self.streams[1])?;
-            self.ev_join.wait_on(&self.streams[0])?;
+            };
+            async_staging.ev_join.record(&self.streams[1])?;
+            async_staging.ev_join.wait_on(&self.streams[0])?;
             bind_ctx(self.streams[0].context(), "pinned join_to_rank0 restore")
         }
 
@@ -1754,106 +1813,110 @@ mod cuda {
             let ctx0 = self.streams[0].context();
             let ctx1 = self.streams[1].context();
 
-            if let Some(slab) = &self.mapped_slab {
-                if bytes <= slab.buf_stride {
-                    if let Ok(nbytes_u32) = u32::try_from(bytes) {
-                        bind_ctx(ctx1, "mapped broadcast alloc rank1")?;
-                        let out1 = alloc_uninit_cuda_tensor(dev1, t0.shape(), dtype)?;
-                        let dst1_ptr = tensor_device_ptr(&out1)?;
-                        let stride_u64 = slab.buf_stride as u64;
-                        bind_ctx(ctx0, "mapped broadcast launch rank0")?;
-                        // SAFETY: `src_ptr` holds `bytes` valid bytes in `ctx0`, `slab.dev_ptrs[0]`
-                        // and `slab.counter_ptrs[0]` are valid in `ctx0`, `bytes <= buf_stride`,
-                        // and rank 1 launches the matching paired broadcast immediately below.
-                        unsafe {
-                            slab.kernels[0].launch_broadcast_bytes(
-                                &self.streams[0],
-                                src_ptr,
-                                0,
-                                slab.dev_ptrs[0],
-                                slab.counter_ptrs[0],
-                                stride_u64,
-                                nbytes_u32,
-                                0,
-                            )?;
+            match &self.fast_path {
+                PinnedFastPath::Mapped(slab) => {
+                    if bytes <= slab.buf_stride {
+                        if let Ok(nbytes_u32) = u32::try_from(bytes) {
+                            bind_ctx(ctx1, "mapped broadcast alloc rank1")?;
+                            let out1 = alloc_uninit_cuda_tensor(dev1, t0.shape(), dtype)?;
+                            let dst1_ptr = tensor_device_ptr(&out1)?;
+                            let stride_u64 = slab.buf_stride as u64;
+                            bind_ctx(ctx0, "mapped broadcast launch rank0")?;
+                            // SAFETY: `src_ptr` holds `bytes` valid bytes in `ctx0`, `slab.dev_ptrs[0]`
+                            // and `slab.counter_ptrs[0]` are valid in `ctx0`, `bytes <= buf_stride`,
+                            // and rank 1 launches the matching paired broadcast immediately below.
+                            unsafe {
+                                slab.kernels[0].launch_broadcast_bytes(
+                                    &self.streams[0],
+                                    src_ptr,
+                                    0,
+                                    slab.dev_ptrs[0],
+                                    slab.counter_ptrs[0],
+                                    stride_u64,
+                                    nbytes_u32,
+                                    0,
+                                )?;
+                            }
+                            bind_ctx(ctx1, "mapped broadcast launch rank1")?;
+                            // SAFETY: `dst1_ptr` holds `bytes` writable bytes in `ctx1` and
+                            // `slab.dev_ptrs[1]`/`counter_ptrs[1]` are valid in `ctx1`.
+                            unsafe {
+                                slab.kernels[1].launch_broadcast_bytes(
+                                    &self.streams[1],
+                                    0,
+                                    dst1_ptr,
+                                    slab.dev_ptrs[1],
+                                    slab.counter_ptrs[1],
+                                    stride_u64,
+                                    nbytes_u32,
+                                    1,
+                                )?;
+                            }
+                            if !is_stream_capturing(&self.streams[0])
+                                && !is_stream_capturing(&self.streams[1])
+                            {
+                                flush_stream_wddm(&self.streams[0]);
+                                flush_stream_wddm(&self.streams[1]);
+                            }
+                            bind_ctx(ctx0, "mapped broadcast restore")?;
+                            return Ok(out1);
                         }
-                        bind_ctx(ctx1, "mapped broadcast launch rank1")?;
-                        // SAFETY: `dst1_ptr` holds `bytes` writable bytes in `ctx1` and
-                        // `slab.dev_ptrs[1]`/`counter_ptrs[1]` are valid in `ctx1`.
-                        unsafe {
-                            slab.kernels[1].launch_broadcast_bytes(
-                                &self.streams[1],
-                                0,
-                                dst1_ptr,
-                                slab.dev_ptrs[1],
-                                slab.counter_ptrs[1],
-                                stride_u64,
-                                nbytes_u32,
-                                1,
-                            )?;
-                        }
-                        if !is_stream_capturing(&self.streams[0])
-                            && !is_stream_capturing(&self.streams[1])
-                        {
-                            flush_stream_wddm(&self.streams[0]);
-                            flush_stream_wddm(&self.streams[1]);
-                        }
-                        bind_ctx(ctx0, "mapped broadcast restore")?;
+                    }
+                }
+                PinnedFastPath::AsyncMemcpy(async_staging) => {
+                    if elems <= async_staging.staging_elems && dtype == async_staging.staging_dtype
+                    {
+                        // Graph-capturable async fast path using permanent `host_staging[0]` and
+                        // `recv_staging[1]`: zero `cuStreamSynchronize` calls and zero Mutex locks.
+                        let recv1 = async_staging.recv_staging[1]
+                            .narrow(0, 0, elems)?
+                            .reshape(t0.shape())?;
+                        let recv1_ptr = tensor_device_ptr(&recv1)?;
+                        let h0 = async_staging.host_staging[0].ptr.cast::<c_void>();
+
+                        // Ensure rank 1 finished any prior read of `host_staging[0]` / `recv_staging[1]`.
+                        async_staging.ev1_ready.record(&self.streams[1])?;
+                        async_staging.ev1_ready.wait_on(&self.streams[0])?;
+
+                        bind_ctx(ctx0, "pinned broadcast async dtoh")?;
+                        // SAFETY: `h0` holds `>= bytes` permanent portable pinned bytes, `src_ptr` holds
+                        // `bytes` valid device bytes in `ctx0`, and `stream0` waited on `ev1_ready`.
+                        cu_ok(
+                            unsafe {
+                                sys::cuMemcpyDtoHAsync_v2(
+                                    h0,
+                                    src_ptr,
+                                    bytes,
+                                    self.streams[0].cu_stream(),
+                                )
+                            },
+                            "pinned broadcast async dtoh",
+                        )?;
+                        async_staging.ev0_done.record(&self.streams[0])?;
+                        async_staging.ev0_done.wait_on(&self.streams[1])?;
+
+                        bind_ctx(ctx1, "pinned broadcast async htod")?;
+                        // SAFETY: `recv1_ptr` holds `bytes` valid device bytes in `ctx1`, `h0` holds
+                        // `bytes` portable pinned bytes written before `ev0_done`, and `stream1` waited on
+                        // `ev0_done`.
+                        cu_ok(
+                            unsafe {
+                                sys::cuMemcpyHtoDAsync_v2(
+                                    recv1_ptr,
+                                    h0.cast_const(),
+                                    bytes,
+                                    self.streams[1].cu_stream(),
+                                )
+                            },
+                            "pinned broadcast async htod",
+                        )?;
+                        // Copy out of fixed `recv_staging[1]` so the returned tensor never aliases it
+                        // across subsequent layer all-reduces or broadcasts.
+                        let out1 = recv1.copy()?;
+                        bind_ctx(ctx0, "pinned broadcast async restore")?;
                         return Ok(out1);
                     }
                 }
-            }
-
-            if elems <= self.staging_elems && dtype == self.staging_dtype {
-                // Graph-capturable async fast path using permanent `host_staging[0]` and
-                // `recv_staging[1]`: zero `cuStreamSynchronize` calls and zero Mutex locks.
-                let recv1 = self.recv_staging[1]
-                    .narrow(0, 0, elems)?
-                    .reshape(t0.shape())?;
-                let recv1_ptr = tensor_device_ptr(&recv1)?;
-                let h0 = self.host_staging[0].ptr.cast::<c_void>();
-
-                // Ensure rank 1 finished any prior read of `host_staging[0]` / `recv_staging[1]`.
-                self.ev1_ready.record(&self.streams[1])?;
-                self.ev1_ready.wait_on(&self.streams[0])?;
-
-                bind_ctx(ctx0, "pinned broadcast async dtoh")?;
-                // SAFETY: `h0` holds `>= bytes` permanent portable pinned bytes, `src_ptr` holds
-                // `bytes` valid device bytes in `ctx0`, and `stream0` waited on `ev1_ready`.
-                cu_ok(
-                    unsafe {
-                        sys::cuMemcpyDtoHAsync_v2(
-                            h0,
-                            src_ptr,
-                            bytes,
-                            self.streams[0].cu_stream(),
-                        )
-                    },
-                    "pinned broadcast async dtoh",
-                )?;
-                self.ev0_done.record(&self.streams[0])?;
-                self.ev0_done.wait_on(&self.streams[1])?;
-
-                bind_ctx(ctx1, "pinned broadcast async htod")?;
-                // SAFETY: `recv1_ptr` holds `bytes` valid device bytes in `ctx1`, `h0` holds
-                // `bytes` portable pinned bytes written before `ev0_done`, and `stream1` waited on
-                // `ev0_done`.
-                cu_ok(
-                    unsafe {
-                        sys::cuMemcpyHtoDAsync_v2(
-                            recv1_ptr,
-                            h0.cast_const(),
-                            bytes,
-                            self.streams[1].cu_stream(),
-                        )
-                    },
-                    "pinned broadcast async htod",
-                )?;
-                // Copy out of fixed `recv_staging[1]` so the returned tensor never aliases it
-                // across subsequent layer all-reduces or broadcasts.
-                let out1 = recv1.copy()?;
-                bind_ctx(ctx0, "pinned broadcast async restore")?;
-                return Ok(out1);
             }
 
             // Oversized / non-staging-dtype fallback (non-captured prefill path).
@@ -1924,166 +1987,170 @@ mod cuda {
             let ctx0 = self.streams[0].context();
             let ctx1 = self.streams[1].context();
 
-            if let Some(slab) = &self.mapped_slab {
-                if bytes <= slab.buf_stride
-                    && matches!(dtype, DType::BF16 | DType::F16 | DType::F32)
-                {
-                    if let Ok(elems_u32) = u32::try_from(elems) {
-                        bind_ctx(ctx0, "mapped all_reduce alloc rank0")?;
-                        let out0 = alloc_uninit_cuda_tensor(&devices[0], t0.shape(), dtype)?;
-                        let out0_ptr = tensor_device_ptr(&out0)?;
+            match &self.fast_path {
+                PinnedFastPath::Mapped(slab) => {
+                    if bytes <= slab.buf_stride
+                        && matches!(dtype, DType::BF16 | DType::F16 | DType::F32)
+                    {
+                        if let Ok(elems_u32) = u32::try_from(elems) {
+                            bind_ctx(ctx0, "mapped all_reduce alloc rank0")?;
+                            let out0 = alloc_uninit_cuda_tensor(&devices[0], t0.shape(), dtype)?;
+                            let out0_ptr = tensor_device_ptr(&out0)?;
 
-                        bind_ctx(ctx1, "mapped all_reduce alloc rank1")?;
-                        let out1 = alloc_uninit_cuda_tensor(&devices[1], t1.shape(), dtype)?;
-                        let out1_ptr = tensor_device_ptr(&out1)?;
+                            bind_ctx(ctx1, "mapped all_reduce alloc rank1")?;
+                            let out1 = alloc_uninit_cuda_tensor(&devices[1], t1.shape(), dtype)?;
+                            let out1_ptr = tensor_device_ptr(&out1)?;
 
-                        let stride_u64 = slab.buf_stride as u64;
-                        bind_ctx(ctx0, "mapped all_reduce launch rank0")?;
-                        // SAFETY: `ptr0`/`out0_ptr`, `slab.dev_ptrs[0]`, and `slab.counter_ptrs[0]`
-                        // are valid in `ctx0`, `bytes <= buf_stride`, and rank 1 launches the
-                        // matching paired all-reduce immediately below.
-                        unsafe {
-                            slab.kernels[0].launch_allreduce(
-                                &self.streams[0],
-                                dtype,
-                                ptr0,
-                                out0_ptr,
-                                slab.dev_ptrs[0],
-                                slab.counter_ptrs[0],
-                                stride_u64,
-                                elems_u32,
-                                0,
-                            )?;
+                            let stride_u64 = slab.buf_stride as u64;
+                            bind_ctx(ctx0, "mapped all_reduce launch rank0")?;
+                            // SAFETY: `ptr0`/`out0_ptr`, `slab.dev_ptrs[0]`, and `slab.counter_ptrs[0]`
+                            // are valid in `ctx0`, `bytes <= buf_stride`, and rank 1 launches the
+                            // matching paired all-reduce immediately below.
+                            unsafe {
+                                slab.kernels[0].launch_allreduce(
+                                    &self.streams[0],
+                                    dtype,
+                                    ptr0,
+                                    out0_ptr,
+                                    slab.dev_ptrs[0],
+                                    slab.counter_ptrs[0],
+                                    stride_u64,
+                                    elems_u32,
+                                    0,
+                                )?;
+                            }
+                            bind_ctx(ctx1, "mapped all_reduce launch rank1")?;
+                            // SAFETY: `ptr1`/`out1_ptr`, `slab.dev_ptrs[1]`, and `slab.counter_ptrs[1]`
+                            // are valid in `ctx1`.
+                            unsafe {
+                                slab.kernels[1].launch_allreduce(
+                                    &self.streams[1],
+                                    dtype,
+                                    ptr1,
+                                    out1_ptr,
+                                    slab.dev_ptrs[1],
+                                    slab.counter_ptrs[1],
+                                    stride_u64,
+                                    elems_u32,
+                                    1,
+                                )?;
+                            }
+                            if !is_stream_capturing(&self.streams[0])
+                                && !is_stream_capturing(&self.streams[1])
+                            {
+                                flush_stream_wddm(&self.streams[0]);
+                                flush_stream_wddm(&self.streams[1]);
+                            }
+                            bind_ctx(ctx0, "mapped all_reduce restore")?;
+                            return Ok((out0, out1));
                         }
-                        bind_ctx(ctx1, "mapped all_reduce launch rank1")?;
-                        // SAFETY: `ptr1`/`out1_ptr`, `slab.dev_ptrs[1]`, and `slab.counter_ptrs[1]`
-                        // are valid in `ctx1`.
-                        unsafe {
-                            slab.kernels[1].launch_allreduce(
-                                &self.streams[1],
-                                dtype,
-                                ptr1,
-                                out1_ptr,
-                                slab.dev_ptrs[1],
-                                slab.counter_ptrs[1],
-                                stride_u64,
-                                elems_u32,
-                                1,
-                            )?;
-                        }
-                        if !is_stream_capturing(&self.streams[0])
-                            && !is_stream_capturing(&self.streams[1])
-                        {
-                            flush_stream_wddm(&self.streams[0]);
-                            flush_stream_wddm(&self.streams[1]);
-                        }
-                        bind_ctx(ctx0, "mapped all_reduce restore")?;
+                    }
+                }
+                PinnedFastPath::AsyncMemcpy(async_staging) => {
+                    if elems <= async_staging.staging_elems && dtype == async_staging.staging_dtype
+                    {
+                        // Graph-capturable async fast path: ZERO `cuStreamSynchronize`, ZERO host CPU
+                        // loop, ZERO Mutex locks.
+                        let recv0 = async_staging.recv_staging[0]
+                            .narrow(0, 0, elems)?
+                            .reshape(t0.shape())?;
+                        let recv1 = async_staging.recv_staging[1]
+                            .narrow(0, 0, elems)?
+                            .reshape(t1.shape())?;
+                        let recv0_ptr = tensor_device_ptr(&recv0)?;
+                        let recv1_ptr = tensor_device_ptr(&recv1)?;
+                        let h0 = async_staging.host_staging[0].ptr.cast::<c_void>();
+                        let h1 = async_staging.host_staging[1].ptr.cast::<c_void>();
+
+                        // Step 1: Both streams signal that prior reads of `host_staging` and
+                        // `recv_staging` completed before either stream overwrites them.
+                        async_staging.ev0_ready.record(&self.streams[0])?;
+                        async_staging.ev1_ready.record(&self.streams[1])?;
+                        async_staging.ev1_ready.wait_on(&self.streams[0])?;
+                        async_staging.ev0_ready.wait_on(&self.streams[1])?;
+
+                        // Step 2: Concurrent async DtoH from both GPUs into their fixed portable pinned
+                        // host staging buffers.
+                        bind_ctx(ctx0, "pinned all_reduce async dtoh0")?;
+                        // SAFETY: `h0` holds `>= bytes` permanent portable pinned bytes, `ptr0` holds
+                        // `bytes` device bytes in `ctx0`, and `stream0` waited on `ev1_ready` so rank 1
+                        // finished reading `h0` from any earlier collective.
+                        cu_ok(
+                            unsafe {
+                                sys::cuMemcpyDtoHAsync_v2(
+                                    h0,
+                                    ptr0,
+                                    bytes,
+                                    self.streams[0].cu_stream(),
+                                )
+                            },
+                            "pinned all_reduce async dtoh0",
+                        )?;
+                        async_staging.ev0_done.record(&self.streams[0])?;
+
+                        bind_ctx(ctx1, "pinned all_reduce async dtoh1")?;
+                        // SAFETY: `h1` holds `>= bytes` permanent portable pinned bytes, `ptr1` holds
+                        // `bytes` device bytes in `ctx1`, and `stream1` waited on `ev0_ready` so rank 0
+                        // finished reading `h1` from any earlier collective.
+                        cu_ok(
+                            unsafe {
+                                sys::cuMemcpyDtoHAsync_v2(
+                                    h1,
+                                    ptr1,
+                                    bytes,
+                                    self.streams[1].cu_stream(),
+                                )
+                            },
+                            "pinned all_reduce async dtoh1",
+                        )?;
+                        async_staging.ev1_done.record(&self.streams[1])?;
+
+                        // Step 3: Cross-stream waits ensure each rank observes the peer's completed host
+                        // staging buffer.
+                        async_staging.ev1_done.wait_on(&self.streams[0])?;
+                        async_staging.ev0_done.wait_on(&self.streams[1])?;
+
+                        // Step 4: Concurrent async HtoD into fixed device receive buffers, then GPU add in
+                        // IDENTICAL operand order `(t0 + t1)` on both ranks so rank 0 and rank 1 remain
+                        // bit-identical.
+                        bind_ctx(ctx0, "pinned all_reduce async htod0")?;
+                        // SAFETY: `recv0_ptr` holds `bytes` device bytes in `ctx0`, `h1` holds `bytes`
+                        // portable pinned bytes written before `ev1_done`, and `stream0` waited on
+                        // `ev1_done`.
+                        cu_ok(
+                            unsafe {
+                                sys::cuMemcpyHtoDAsync_v2(
+                                    recv0_ptr,
+                                    h1.cast_const(),
+                                    bytes,
+                                    self.streams[0].cu_stream(),
+                                )
+                            },
+                            "pinned all_reduce async htod0",
+                        )?;
+                        let out0 = (&t0 + &recv0)?;
+
+                        bind_ctx(ctx1, "pinned all_reduce async htod1")?;
+                        // SAFETY: `recv1_ptr` holds `bytes` device bytes in `ctx1`, `h0` holds `bytes`
+                        // portable pinned bytes written before `ev0_done`, and `stream1` waited on
+                        // `ev0_done`.
+                        cu_ok(
+                            unsafe {
+                                sys::cuMemcpyHtoDAsync_v2(
+                                    recv1_ptr,
+                                    h0.cast_const(),
+                                    bytes,
+                                    self.streams[1].cu_stream(),
+                                )
+                            },
+                            "pinned all_reduce async htod1",
+                        )?;
+                        let out1 = (&recv1 + &t1)?;
+
+                        bind_ctx(ctx0, "pinned all_reduce async restore")?;
                         return Ok((out0, out1));
                     }
                 }
-            }
-
-            if elems <= self.staging_elems && dtype == self.staging_dtype {
-                // Graph-capturable async fast path: ZERO `cuStreamSynchronize`, ZERO host CPU
-                // loop, ZERO Mutex locks.
-                let recv0 = self.recv_staging[0]
-                    .narrow(0, 0, elems)?
-                    .reshape(t0.shape())?;
-                let recv1 = self.recv_staging[1]
-                    .narrow(0, 0, elems)?
-                    .reshape(t1.shape())?;
-                let recv0_ptr = tensor_device_ptr(&recv0)?;
-                let recv1_ptr = tensor_device_ptr(&recv1)?;
-                let h0 = self.host_staging[0].ptr.cast::<c_void>();
-                let h1 = self.host_staging[1].ptr.cast::<c_void>();
-
-                // Step 1: Both streams signal that prior reads of `host_staging` and
-                // `recv_staging` completed before either stream overwrites them.
-                self.ev0_ready.record(&self.streams[0])?;
-                self.ev1_ready.record(&self.streams[1])?;
-                self.ev1_ready.wait_on(&self.streams[0])?;
-                self.ev0_ready.wait_on(&self.streams[1])?;
-
-                // Step 2: Concurrent async DtoH from both GPUs into their fixed portable pinned
-                // host staging buffers.
-                bind_ctx(ctx0, "pinned all_reduce async dtoh0")?;
-                // SAFETY: `h0` holds `>= bytes` permanent portable pinned bytes, `ptr0` holds
-                // `bytes` device bytes in `ctx0`, and `stream0` waited on `ev1_ready` so rank 1
-                // finished reading `h0` from any earlier collective.
-                cu_ok(
-                    unsafe {
-                        sys::cuMemcpyDtoHAsync_v2(
-                            h0,
-                            ptr0,
-                            bytes,
-                            self.streams[0].cu_stream(),
-                        )
-                    },
-                    "pinned all_reduce async dtoh0",
-                )?;
-                self.ev0_done.record(&self.streams[0])?;
-
-                bind_ctx(ctx1, "pinned all_reduce async dtoh1")?;
-                // SAFETY: `h1` holds `>= bytes` permanent portable pinned bytes, `ptr1` holds
-                // `bytes` device bytes in `ctx1`, and `stream1` waited on `ev0_ready` so rank 0
-                // finished reading `h1` from any earlier collective.
-                cu_ok(
-                    unsafe {
-                        sys::cuMemcpyDtoHAsync_v2(
-                            h1,
-                            ptr1,
-                            bytes,
-                            self.streams[1].cu_stream(),
-                        )
-                    },
-                    "pinned all_reduce async dtoh1",
-                )?;
-                self.ev1_done.record(&self.streams[1])?;
-
-                // Step 3: Cross-stream waits ensure each rank observes the peer's completed host
-                // staging buffer.
-                self.ev1_done.wait_on(&self.streams[0])?;
-                self.ev0_done.wait_on(&self.streams[1])?;
-
-                // Step 4: Concurrent async HtoD into fixed device receive buffers, then GPU add in
-                // IDENTICAL operand order `(t0 + t1)` on both ranks so rank 0 and rank 1 remain
-                // bit-identical.
-                bind_ctx(ctx0, "pinned all_reduce async htod0")?;
-                // SAFETY: `recv0_ptr` holds `bytes` device bytes in `ctx0`, `h1` holds `bytes`
-                // portable pinned bytes written before `ev1_done`, and `stream0` waited on
-                // `ev1_done`.
-                cu_ok(
-                    unsafe {
-                        sys::cuMemcpyHtoDAsync_v2(
-                            recv0_ptr,
-                            h1.cast_const(),
-                            bytes,
-                            self.streams[0].cu_stream(),
-                        )
-                    },
-                    "pinned all_reduce async htod0",
-                )?;
-                let out0 = (&t0 + &recv0)?;
-
-                bind_ctx(ctx1, "pinned all_reduce async htod1")?;
-                // SAFETY: `recv1_ptr` holds `bytes` device bytes in `ctx1`, `h0` holds `bytes`
-                // portable pinned bytes written before `ev0_done`, and `stream1` waited on
-                // `ev0_done`.
-                cu_ok(
-                    unsafe {
-                        sys::cuMemcpyHtoDAsync_v2(
-                            recv1_ptr,
-                            h0.cast_const(),
-                            bytes,
-                            self.streams[1].cu_stream(),
-                        )
-                    },
-                    "pinned all_reduce async htod1",
-                )?;
-                let out1 = (&recv1 + &t1)?;
-
-                bind_ctx(ctx0, "pinned all_reduce async restore")?;
-                return Ok((out0, out1));
             }
 
             // Oversized / non-staging-dtype fallback (non-captured prefill path).
@@ -2170,6 +2237,7 @@ mod cuda {
                     }
                 }
                 other => {
+                    let _ = bind_ctx(ctx0, "pinned all_reduce unsupported dtype restore");
                     return Err(Error::Unsupported(format!(
                         "pinned-host TP=2 all_reduce unsupported dtype {other:?}"
                     )));
@@ -2221,23 +2289,23 @@ mod cuda {
         }
     }
 
+    /// RAII owner for the two initialized NCCL communicators so any error after `comm_init_all`
+    /// in [`NcclBackend::new`] destroys both handles without leaking.
     #[cfg(all(target_os = "linux", feature = "nccl"))]
-    pub(super) struct NcclBackend {
+    struct NcclComms {
         comms: [candle_core::cuda_backend::cudarc::nccl::sys::ncclComm_t; 2],
         streams: [Arc<CudaStream>; 2],
-        ev_fork: OwnedEvent,
-        ev_join: OwnedEvent,
     }
 
-    // SAFETY: `ncclComm_t` handles are exclusively owned by `NcclBackend`, synchronized via stream
+    // SAFETY: `ncclComm_t` handles are exclusively owned by `NcclComms`, synchronized via stream
     // order, and destroyed exactly once on `Drop`.
     #[cfg(all(target_os = "linux", feature = "nccl"))]
-    unsafe impl Send for NcclBackend {}
+    unsafe impl Send for NcclComms {}
     #[cfg(all(target_os = "linux", feature = "nccl"))]
-    unsafe impl Sync for NcclBackend {}
+    unsafe impl Sync for NcclComms {}
 
     #[cfg(all(target_os = "linux", feature = "nccl"))]
-    impl Drop for NcclBackend {
+    impl Drop for NcclComms {
         fn drop(&mut self) {
             use candle_core::cuda_backend::cudarc::nccl::result;
             for (comm, stream) in self.comms.iter_mut().zip(&self.streams) {
@@ -2249,6 +2317,13 @@ mod cuda {
                 }
             }
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "nccl"))]
+    pub(super) struct NcclBackend {
+        inner: NcclComms,
+        ev_fork: OwnedEvent,
+        ev_join: OwnedEvent,
     }
 
     #[cfg(all(target_os = "linux", feature = "nccl"))]
@@ -2285,27 +2360,30 @@ mod cuda {
             // SAFETY: `comms` and `ordinals` each hold 2 valid entries for `comm_init_all`.
             unsafe { result::comm_init_all(comms.as_mut_ptr(), 2, ordinals.as_ptr()) }
                 .map_err(|e| Error::Msg(format!("NCCL comm_init_all failed: {e:?}")))?;
-            let ev_fork = OwnedEvent::new(s0.context())?;
-            let ev_join = OwnedEvent::new(s1.context())?;
-            bind_ctx(s0.context(), "nccl init restore")?;
-            Ok(Self {
+            let inner = NcclComms {
                 comms,
                 streams: [s0, s1],
+            };
+            let ev_fork = OwnedEvent::new(inner.streams[0].context())?;
+            let ev_join = OwnedEvent::new(inner.streams[1].context())?;
+            bind_ctx(inner.streams[0].context(), "nccl init restore")?;
+            Ok(Self {
+                inner,
                 ev_fork,
                 ev_join,
             })
         }
 
         pub(super) fn fork_from_rank0(&self) -> Result<()> {
-            self.ev_fork.record(&self.streams[0])?;
-            self.ev_fork.wait_on(&self.streams[1])?;
-            bind_ctx(self.streams[0].context(), "nccl fork restore")
+            self.ev_fork.record(&self.inner.streams[0])?;
+            self.ev_fork.wait_on(&self.inner.streams[1])?;
+            bind_ctx(self.inner.streams[0].context(), "nccl fork restore")
         }
 
         pub(super) fn join_to_rank0(&self) -> Result<()> {
-            self.ev_join.record(&self.streams[1])?;
-            self.ev_join.wait_on(&self.streams[0])?;
-            bind_ctx(self.streams[0].context(), "nccl join restore")
+            self.ev_join.record(&self.inner.streams[1])?;
+            self.ev_join.wait_on(&self.inner.streams[0])?;
+            bind_ctx(self.inner.streams[0].context(), "nccl join restore")
         }
 
         pub(super) fn broadcast_from_rank0(&self, t0: &Tensor, dev1: &Device) -> Result<Tensor> {
@@ -2327,8 +2405,8 @@ mod cuda {
                     count,
                     dt,
                     0,
-                    self.comms[0],
-                    self.streams[0].cu_stream() as _,
+                    self.inner.comms[0],
+                    self.inner.streams[0].cu_stream() as _,
                 )
                 .map_err(|e| Error::Msg(format!("nccl broadcast rank0: {e:?}")))?;
                 result::broadcast(
@@ -2337,13 +2415,13 @@ mod cuda {
                     count,
                     dt,
                     0,
-                    self.comms[1],
-                    self.streams[1].cu_stream() as _,
+                    self.inner.comms[1],
+                    self.inner.streams[1].cu_stream() as _,
                 )
                 .map_err(|e| Error::Msg(format!("nccl broadcast rank1: {e:?}")))?;
             }
             result::group_end().map_err(|e| Error::Msg(format!("nccl group_end: {e:?}")))?;
-            bind_ctx(self.streams[0].context(), "nccl broadcast restore")?;
+            bind_ctx(self.inner.streams[0].context(), "nccl broadcast restore")?;
             Ok(out1)
         }
 
@@ -2373,8 +2451,8 @@ mod cuda {
                     count,
                     dt,
                     nsys::ncclRedOp_t::ncclSum,
-                    self.comms[0],
-                    self.streams[0].cu_stream() as _,
+                    self.inner.comms[0],
+                    self.inner.streams[0].cu_stream() as _,
                 )
                 .map_err(|e| Error::Msg(format!("nccl all_reduce rank0: {e:?}")))?;
                 result::all_reduce(
@@ -2383,21 +2461,44 @@ mod cuda {
                     count,
                     dt,
                     nsys::ncclRedOp_t::ncclSum,
-                    self.comms[1],
-                    self.streams[1].cu_stream() as _,
+                    self.inner.comms[1],
+                    self.inner.streams[1].cu_stream() as _,
                 )
                 .map_err(|e| Error::Msg(format!("nccl all_reduce rank1: {e:?}")))?;
             }
             result::group_end().map_err(|e| Error::Msg(format!("nccl group_end: {e:?}")))?;
-            bind_ctx(self.streams[0].context(), "nccl all_reduce restore")?;
+            bind_ctx(self.inner.streams[0].context(), "nccl all_reduce restore")?;
             Ok((out0, out1))
         }
     }
 }
 
+/// Inspect an 8-slot mapped-slab header snapshot (`hdr[6] = err_flag`, `hdr[7] = observed_peer_seq`)
+/// and fail closed if the `tp2_collective.cu` spin watchdog latched an error.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn check_mapped_slab_header_error(hdr: &[u32; 8]) -> Result<()> {
+    if hdr[6] != 0 {
+        return Err(Error::Msg(format!(
+            "TP=2 mapped collective watchdog tripped: err_flag=0x{:08x}, observed_peer_seq={}, header={hdr:?}",
+            hdr[6], hdr[7]
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_slab_header_error_fails_closed_on_nonzero_watchdog_flag() {
+        assert!(check_mapped_slab_header_error(&[0; 8]).is_ok());
+        let err = check_mapped_slab_header_error(&[1, 1, 0, 0, 0, 0, 0x0001_0007, 42])
+            .expect_err("non-zero watchdog flag must fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains("0x00010007"), "msg={msg}");
+        assert!(msg.contains("42"), "msg={msg}");
+    }
 
     fn assert_send_sync<T: Send + Sync>() {}
 

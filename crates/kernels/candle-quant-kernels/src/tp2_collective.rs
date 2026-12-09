@@ -1,7 +1,8 @@
 //! Zero-copy device-mapped pinned-host TP=2 collective kernels (`SW-7362`).
 //!
-//! Compiles and caches the four single-CTA (`grid=(1,1,1), block=(256,1,1)`) PTX kernels in
-//! `tp2_collective.cu` per CUDA device ordinal through the shared [`crate::nvrtc`] seam.
+//! Compiles and caches the four single-CTA (`grid=(1,1,1), block=(TP2_COLLECTIVE_THREADS,1,1)` =
+//! `512` threads) PTX kernels in `tp2_collective.cu` per CUDA device ordinal through the shared
+//! [`crate::nvrtc`] seam.
 //! Both ranks synchronize over a permanently mapped zero-initialized host slab
 //! (`CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`) using system-scope acquire/release
 //! flags and 128-bit `uint4` PCIe transfers, eliminating per-collective cross-adapter WDDM KMD
@@ -92,7 +93,7 @@ mod cuda_impl {
         ///   `dtype` in `stream`'s CUDA context.
         /// - `slab_ptr` must be the mapped device pointer (`cuMemHostGetDevicePointer_v2`) in
         ///   `stream`'s context for a zero-initialized portable pinned slab of at least
-        ///   `SLAB_HEADER_BYTES + 2 * buf_stride` bytes, with `elems * dtype.size_in_bytes() <= buf_stride`.
+        ///   `SLAB_HEADER_BYTES + 4 * buf_stride` bytes, with `elems * dtype.size_in_bytes() <= buf_stride`.
         /// - The peer rank must launch the matching complementary `rank ^ 1` kernel against the
         ///   same underlying host slab to avoid stalling the acquire/release handshake.
         #[allow(clippy::too_many_arguments)]

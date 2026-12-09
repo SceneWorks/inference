@@ -113,6 +113,10 @@ impl StepModel for TappedQwen35<'_> {
         self.model.independent_extra_graph_streams()
     }
 
+    fn check_collective_error(&self) -> Result<()> {
+        StepModel::check_collective_error(self.model)
+    }
+
     fn vocab_size(&self) -> usize {
         StepModel::vocab_size(self.model)
     }
@@ -246,6 +250,10 @@ impl StepModel for TappedCausalLm<'_> {
 
     fn independent_extra_graph_streams(&self) -> bool {
         StepModel::independent_extra_graph_streams(self.model)
+    }
+
+    fn check_collective_error(&self) -> Result<()> {
+        StepModel::check_collective_error(self.model)
     }
 
     fn vocab_size(&self) -> usize {
