@@ -193405,6 +193405,95 @@
     "package": "mlx-gen-ideogram",
     "target": "integration",
     "target_kind": "test",
+    "fqn": "ideogram_4_6_real_weights::verifies_registered_generation_and_edit_sequential",
+    "source": "crates/media/mlx-gen/mlx-gen-ideogram/tests/ideogram_4_6_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493, official BF16 default 12 steps, seed 42, source-defined RGB references, Sequential + DeferredMaterialization with four DiT blocks per window",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_generation_and_edit_sequential and gen-core-testkit::ideogram_4_6_probe",
+    "required_environment": [
+      "IDEOGRAM_4_6_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "IDEOGRAM_4_6_SNAPSHOT",
+        "pin": "ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493",
+        "gated": true
+      }
+    ],
+    "device_witness": "Selected device at the successful learned backend tensor boundary.",
+    "output_contract": "Registered provider runs text generation, single, ordered and reordered multi-reference editing, same-size Snapback and explicit resized editing. Preserve reference/output PNGs and pixel restoration counts.",
+    "output_artifacts": [
+      "generation.png",
+      "structured-generation.png",
+      "reference-1.png",
+      "reference-2.png",
+      "single-reference.png",
+      "multiple-references.png",
+      "reordered-references.png",
+      "snapback.png",
+      "resized-edit.png",
+      "metrics.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_generation_and_edit_sequential",
+      "requirements": [
+        {
+          "slot": "ideogram-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "ideogram-components",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 3,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "ideogram-transformer-index",
+          "role": "configuration",
+          "readers": [
+            "gen-core::safetensors_shards::resolve_indexed_safetensors_shards/index-present-used"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "mlx-gen-ideogram",
+    "target": "integration",
+    "target_kind": "test",
     "fqn": "dit_parity::dit_matches_reference",
     "execution_role": "direct",
     "backend": "mlx",

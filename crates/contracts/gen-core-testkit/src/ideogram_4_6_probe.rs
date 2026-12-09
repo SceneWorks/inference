@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use gen_core::{
-    Conditioning, GenerationOutput, GenerationRequest, Generator, Ideogram46Extension, Image,
-    Progress,
+    Conditioning, GenerationMemory, GenerationOutput, GenerationRequest, Generator,
+    Ideogram46Extension, Image, Progress,
 };
 
 const STEPS: u32 = 12;
@@ -25,12 +25,18 @@ const CAPTION: &str = r##"{
 }"##;
 
 pub fn run(generator: &dyn Generator, output: &Path) {
+    run_with_memory(generator, output, None);
+}
+
+/// Run the same scenario and assertions with the proof case's source-fixed memory controls.
+pub fn run_with_memory(generator: &dyn Generator, output: &Path, memory: Option<GenerationMemory>) {
     assert_eq!(generator.descriptor().id, "ideogram_4_6_dev");
     let base = GenerationRequest {
         prompt: "A red ceramic vase beside a square blue book on an ochre tabletop.".into(),
         width: 288,
         height: 256,
         seed: Some(SEED),
+        memory,
         ..Default::default()
     };
     save(
