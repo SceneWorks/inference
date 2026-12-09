@@ -494,7 +494,7 @@ pub trait Kl2dHooks {
         false
     }
 
-    fn attention_plan(&self, _is_encoder: bool, _bounded: bool) -> AttentionPlan<'static> {
+    fn attention_plan(&self, _is_encoder: bool, _bounded: bool) -> AttentionPlan<'_> {
         AttentionPlan::UNBOUNDED
     }
 

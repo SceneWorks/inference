@@ -5,17 +5,21 @@ use gen_core_family::ideogram_4_6::{
     validate_text_tokens, Plan, DEFAULT_STEPS, IMAGE_POSITION_OFFSET, LATENT_SCALE, LATENT_SHIFT,
     MAX_TEXT_TOKENS, REFERENCE_PATCH_SIZE,
 };
-use mlx_gen::codecs::kl2d::{unpatchify_nhwc_patch_first, AutoencoderKl2d, NoopKl2dHooks};
+use mlx_gen::attention::{AttentionBudget, AttentionPlan};
+use mlx_gen::codecs::kl2d::{
+    bounded_vae_attention_plan, unpatchify_nhwc_patch_first, AutoencoderKl2d, Kl2dHooks,
+};
 use mlx_gen::driver::{run_mlx_driver_slices, DriverRunState, SliceSpec, StepHooks};
 use mlx_gen::gen_core::{self, BoundaryState, FamilyDriverSpec, ModelBinding, PreviewSupport};
 use mlx_gen::tokenizer::TextTokenizer;
 use mlx_gen::{
-    default_seed, Error, GenerationOutput, GenerationRequest, Generator, Image, LoadSpec,
-    ModelDescriptor, Precision, Progress, Residency, Result,
+    default_seed, CancelFlag, Error, GenerationOutput, GenerationRequest, Generator, Image,
+    LoadSpec, ModelDescriptor, Precision, Progress, Residency, Result, TilingConfig,
 };
 use mlx_rs::ops::{add, concatenate_axis, divide, multiply, subtract};
 use mlx_rs::{random, Array};
 
+use crate::config::Ideogram4DitConfig;
 use crate::loader::{load_46_transformer, load_46_vae, load_text_encoder_component, DevSnapshot};
 use crate::memory_strategy;
 use crate::pipeline::{
@@ -31,6 +35,11 @@ pub use gen_core_family::ideogram_4_6::MODEL_ID;
 const DRIVER_ID: &str = "mlx_ideogram_4_6_euler";
 const OUTPUT_STRIDE: u32 = PATCH * AE_SCALE;
 const LATENT_CHANNELS: i32 = 32;
+
+// At the VAE's full resolution a BF16 128-channel feature map takes 256 MiB at
+// 1024². At 4096², Metal Winograd allocates ~14 GiB for two transformed maps
+// alone. Reuse KL2D's halo tiling and global GroupNorm above the smaller canvas.
+const DENSE_VAE_MAX_PIXELS: u64 = 1024 * 1024;
 
 /// Register a single BF16 DiT plus the Qwen text tower and Flux2 codec.
 pub fn route() -> gen_core::RouteRecord {
@@ -301,6 +310,8 @@ impl RenderComponents {
         );
         let num_text = text.shape()[1] as usize;
         let positions = packed_position_ids(&plan, num_text, grid_h, grid_w);
+        let attention_plan =
+            dit_attention_plan(options.attention_plan, positions.len(), &req.cancel);
         let position_ids =
             Array::from_slice(positions.as_flattened(), &[1, positions.len() as i32, 3]);
         let mut references = Vec::with_capacity(plan.references.len());
@@ -308,7 +319,7 @@ impl RenderComponents {
             req.cancel.check_or(|| Error::Canceled)?;
             let image = reference.prepare()?;
             req.cancel.check_or(|| Error::Canceled)?;
-            let tokens = self.encode_reference(&image)?;
+            let tokens = self.encode_reference(&image, &req.cancel)?;
             mlx_gen::exec_policy::materialize(&tokens)?;
             references.push(tokens);
         }
@@ -324,7 +335,10 @@ impl RenderComponents {
         let forward = DevForward {
             dit: &self.dit,
             prep: &prep,
-            options,
+            options: IdeogramRunOptions {
+                attention_plan,
+                ..options
+            },
             cancel: &req.cancel,
         };
         let steps = req.steps.unwrap_or(DEFAULT_STEPS) as usize;
@@ -332,6 +346,15 @@ impl RenderComponents {
         let driver = IdeogramEulerDriver::new_sampled(DRIVER_ID, times.clone(), forward);
         let base_seed = req.seed.unwrap_or_else(default_seed);
         let mut images = Vec::with_capacity(req.count as usize);
+        let decode_hooks = VaeAttention::new(width, height, &req.cancel);
+        let default_tiling =
+            (options.decode_tiling.is_none() && needs_vae_conv_tiling(width, height)).then(|| {
+                TilingConfig::spatial_only(
+                    memory_strategy::DECODE_TILE_EDGE as i32,
+                    memory_strategy::DECODE_OVERLAP as i32,
+                )
+            });
+        let decode_tiling = options.decode_tiling.or(default_tiling.as_ref());
         for index in 0..req.count {
             req.cancel.check_or(|| Error::Canceled)?;
             let seed = base_seed.wrapping_add(index as u64);
@@ -384,12 +407,12 @@ impl RenderComponents {
                 Array::from_slice(&LATENT_SHIFT, &[1, 1, 128]),
             )?;
             let raw = unpatchify_nhwc_patch_first(&latent, grid_h, grid_w)?;
-            let decoded = match options.decode_tiling {
+            let decoded = match decode_tiling {
                 Some(tiling) => {
                     self.vae
-                        .decode_nhwc_tiled(&raw, tiling, Some(&req.cancel), &NoopKl2dHooks)?
+                        .decode_nhwc_tiled(&raw, tiling, Some(&req.cancel), &decode_hooks)?
                 }
-                None => self.vae.decode_nhwc(&raw, &NoopKl2dHooks)?,
+                None => self.vae.decode_nhwc(&raw, &decode_hooks)?,
             };
             let image = crate::model::array_to_image(&decoded_rgb8(&decoded)?)?;
             req.cancel.check_or(|| Error::Canceled)?;
@@ -401,7 +424,7 @@ impl RenderComponents {
         Ok(GenerationOutput::Images(images))
     }
 
-    fn encode_reference(&self, image: &Image) -> Result<Array> {
+    fn encode_reference(&self, image: &Image, cancel: &CancelFlag) -> Result<Array> {
         let size = [1, image.height as i32, image.width as i32, 3];
         let pixels: Vec<f32> = image
             .pixels
@@ -409,7 +432,18 @@ impl RenderComponents {
             .map(|&v| f32::from(v) / 127.5 - 1.0)
             .collect();
         let input = Array::from_slice(&pixels, &size);
-        let mean = self.vae.encode_mean_nhwc(&input, false, &NoopKl2dHooks)?;
+        let hooks = VaeAttention::new(image.width, image.height, cancel);
+        let mean = if needs_vae_conv_tiling(image.width, image.height) {
+            self.vae.encode_mean_nhwc_tiled(
+                &input,
+                memory_strategy::DECODE_TILE_EDGE as i32,
+                Some(cancel),
+                false,
+                &hooks,
+            )?
+        } else {
+            self.vae.encode_mean_nhwc(&input, false, &hooks)?
+        };
         let tokens = patchify_reference(&mean)?;
         let (shift, scale) = reference_latent_norm();
         let shape = [1, 1, shift.len() as i32];
@@ -417,6 +451,51 @@ impl RenderComponents {
             &subtract(&tokens, Array::from_slice(&shift, &shape))?,
             Array::from_slice(&scale, &shape),
         )?)
+    }
+}
+
+/// Metal materializes scores for long head-width 256 attention. Only chunk when the
+/// packed query/keys need it or the caller already selected an explicit attention plan.
+fn dit_attention_plan<'a>(
+    requested: AttentionPlan<'a>,
+    packed_tokens: usize,
+    cancel: &'a CancelFlag,
+) -> AttentionPlan<'a> {
+    let tokens = packed_tokens as u64;
+    let heads = Ideogram4DitConfig::v4().num_heads as u64;
+    let budget = AttentionBudget::CONSTRAINED;
+    if requested.budget.is_unbounded()
+        && budget.query_block_rows(heads.saturating_mul(tokens), tokens) < tokens
+    {
+        AttentionPlan::budgeted(budget).with_cancel(cancel)
+    } else {
+        requested
+    }
+}
+
+fn needs_vae_conv_tiling(width: u32, height: u32) -> bool {
+    u64::from(width) * u64::from(height) > DENSE_VAE_MAX_PIXELS
+}
+
+/// KL2D attention sees the full 1/8-resolution feature map even when the surrounding
+/// convolutions are tiled. Metal has no fused path for this codec's single 512-wide head.
+struct VaeAttention<'a>(AttentionPlan<'a>);
+
+impl<'a> VaeAttention<'a> {
+    fn new(width: u32, height: u32, cancel: &'a CancelFlag) -> Self {
+        let tokens = u64::from(width / AE_SCALE) * u64::from(height / AE_SCALE);
+        let bounded = bounded_vae_attention_plan();
+        if bounded.budget.query_block_rows(tokens, tokens) < tokens {
+            Self(bounded.with_cancel(cancel))
+        } else {
+            Self(AttentionPlan::UNBOUNDED)
+        }
+    }
+}
+
+impl Kl2dHooks for VaeAttention<'_> {
+    fn attention_plan(&self, _is_encoder: bool, _bounded: bool) -> AttentionPlan<'_> {
+        self.0
     }
 }
 
@@ -474,6 +553,82 @@ fn packed_position_ids(plan: &Plan<'_>, text_len: usize, rows: i32, cols: i32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dev_dit_default_chunks_only_when_packed_scores_exceed_the_budget() {
+        use gen_core_family::ideogram_4_6::MAX_REFERENCE_TOKENS;
+
+        let mut request = GenerationRequest::default();
+        // Overshoot the fixed BF16 proof's text contribution. Its 288x256 canvas adds
+        // 288 output tokens and its two snapped 288x256 references add 144 tokens.
+        let small = 288 + 144 + 640;
+        let large = 256 * 256 + MAX_REFERENCE_TOKENS + MAX_TEXT_TOKENS;
+        let heads = Ideogram4DitConfig::v4().num_heads;
+        for memory in [
+            None,
+            // The fixed sequential proof requests a DiT window but no attention override.
+            Some(gen_core::GenerationMemory {
+                stage_residency: true,
+                stream_transformer_blocks: true,
+                transformer_window_size: Some(4),
+                ..Default::default()
+            }),
+        ] {
+            request.memory = memory;
+            let requested = memory_strategy::attention_plan(&request);
+            let plan = dit_attention_plan(requested, small, &request.cancel);
+            assert!(plan.budget.is_unbounded() && plan.cancel.is_none());
+
+            let plan = dit_attention_plan(requested, large, &request.cancel);
+            let tokens = large as i32;
+            let rows = plan.budget.query_block(1, heads, tokens, tokens);
+            assert!(rows > 1 && rows < tokens);
+            assert_eq!(plan.budget, AttentionBudget::CONSTRAINED);
+            assert!(heads as u64 * tokens as u64 * rows as u64 <= plan.budget.max_score_elements());
+            assert!(plan.budget.eval_per_chunk());
+            assert!(std::ptr::eq(plan.cancel.unwrap(), &request.cancel));
+        }
+
+        request.memory = Some(gen_core::GenerationMemory {
+            chunk_attention: true,
+            ..Default::default()
+        });
+        let explicit = memory_strategy::attention_plan(&request);
+        for token_count in [small, large] {
+            let plan = dit_attention_plan(explicit, token_count, &request.cancel);
+            assert_eq!(plan.budget, explicit.budget);
+            assert!(std::ptr::eq(plan.cancel.unwrap(), explicit.cancel.unwrap()));
+        }
+    }
+
+    #[test]
+    fn dev_vae_uses_independent_attention_and_convolution_bounds_for_both_phases() {
+        let cancel = CancelFlag::new();
+        // Small proof and the exact 16 Mi-score boundary keep the historical SDPA.
+        for (width, height) in [(288, 256), (512, 512)] {
+            let hooks = VaeAttention::new(width, height, &cancel);
+            assert!(hooks.attention_plan(true, false).budget.is_unbounded());
+            assert!(hooks.attention_plan(false, true).budget.is_unbounded());
+            assert!(!needs_vae_conv_tiling(width, height));
+        }
+        // Score scratch is quadratic and needs a cap before convolution tiling does.
+        let middle = VaeAttention::new(768, 512, &cancel);
+        assert!(!needs_vae_conv_tiling(768, 512));
+        assert!(middle.attention_plan(true, false).budget.eval_per_chunk());
+        assert!(!needs_vae_conv_tiling(1024, 1024));
+        assert!(needs_vae_conv_tiling(2048, 528));
+        assert!(needs_vae_conv_tiling(4096, 4096));
+
+        let large = VaeAttention::new(4096, 4096, &cancel);
+        let tokens = 512 * 512;
+        for (encoder, tiled) in [(false, false), (false, true), (true, false), (true, true)] {
+            let plan = large.attention_plan(encoder, tiled);
+            assert_eq!(plan.budget.max_score_elements(), 16_777_216);
+            assert!(plan.budget.eval_per_chunk());
+            assert_eq!(plan.budget.query_block(1, 1, tokens, tokens), 64);
+            assert!(std::ptr::eq(plan.cancel.unwrap(), &cancel));
+        }
+    }
 
     #[test]
     fn dev_reference_patch_order_matches_upstream_patch_rows_columns_and_channels() {
