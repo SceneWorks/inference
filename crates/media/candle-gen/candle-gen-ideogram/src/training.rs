@@ -486,8 +486,9 @@ impl OptimizerState {
             return Ok(());
         };
         scale_grads(&mut grads, &set.vars, 1.0 / f64::from(self.pending))?;
-        if plan.recipe.max_grad_norm > 0.0 {
-            clip_grad_norm(&mut grads, &set.vars, f64::from(plan.recipe.max_grad_norm))?;
+        let norm = clip_grad_norm(&mut grads, &set.vars, f64::from(plan.recipe.max_grad_norm))?;
+        if !norm.is_finite() {
+            return Err(error("non-finite gradient norm"));
         }
         self.optimizer.set_lr_scaled(lr_multiplier(
             cfg.lr_scheduler,
