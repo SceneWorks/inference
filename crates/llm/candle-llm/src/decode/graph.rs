@@ -1596,9 +1596,8 @@ pub(crate) mod cuda {
                     stream: peer_stream,
                 };
                 // SAFETY: `peer.exec` was just instantiated in `peer.stream`'s context.
-                if let Err(e) =
-                    ok(unsafe { sys::cuGraphUpload(peer.exec, peer.stream.cu_stream()) })
-                {
+                let upload_res = unsafe { sys::cuGraphUpload(peer.exec, peer.stream.cu_stream()) };
+                if let Err(e) = ok(upload_res) {
                     eprintln!("[cuda-graph] peer upload failed: {e:?}");
                     graph.peer_graphs.push(peer);
                     return Err(Abandoned(REASON_INSTANTIATE_FAILED));
@@ -1667,11 +1666,15 @@ pub(crate) mod cuda {
             if !self.peer_graphs.is_empty() {
                 // Flush the primary rank's WDDM command queue immediately so peer ranks launched
                 // next execute concurrently on hardware.
+                // SAFETY: `self.stream` is live and its context is bound above.
                 let _ = unsafe { sys::cuStreamQuery(self.stream.cu_stream()) };
                 for peer in &self.peer_graphs {
                     peer.stream.context().bind_to_thread().map_err(|e| e.0)?;
                     // SAFETY: `peer.exec` is live and owned by `self`; its context is bound.
-                    ok(unsafe { sys::cuGraphLaunch(peer.exec, peer.stream.cu_stream()) })?;
+                    let peer_launch =
+                        unsafe { sys::cuGraphLaunch(peer.exec, peer.stream.cu_stream()) };
+                    ok(peer_launch)?;
+                    // SAFETY: `peer.stream` is live and its context is bound above.
                     let _ = unsafe { sys::cuStreamQuery(peer.stream.cu_stream()) };
                 }
                 self.stream.context().bind_to_thread().map_err(|e| e.0)?;
@@ -1958,6 +1961,9 @@ pub(crate) mod cuda {
         _flag: CaptureFlag,
     }
 
+    type PeerCaptureResult = (sys::CUresult, sys::CUgraph, Arc<CudaStream>);
+    type CaptureEndResult = (sys::CUresult, sys::CUgraph, Vec<PeerCaptureResult>);
+
     impl CaptureSession {
         fn begin(
             stream: &Arc<CudaStream>,
@@ -1994,13 +2000,7 @@ pub(crate) mod cuda {
 
         /// `cuStreamEndCapture`: its result and the recorded graph (null when invalidated), plus
         /// any independently captured peer-rank graphs.
-        fn end(
-            mut self,
-        ) -> (
-            sys::CUresult,
-            sys::CUgraph,
-            Vec<(sys::CUresult, sys::CUgraph, Arc<CudaStream>)>,
-        ) {
+        fn end(mut self) -> CaptureEndResult {
             self.open = false;
             let _ = self.stream.context().bind_to_thread();
             let mut graph: sys::CUgraph = std::ptr::null_mut();

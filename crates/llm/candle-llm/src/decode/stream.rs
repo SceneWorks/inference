@@ -28,6 +28,12 @@ pub trait Decode {
     /// One forward step over `input_ids` (`[batch, seq]`) returning last-position logits
     /// `[batch, vocab]`. `offset` is the RoPE offset (positions already cached).
     fn step(&self, input_ids: &Tensor, cache: &mut dyn KvCache, offset: i32) -> Result<Tensor>;
+
+    /// Non-blocking check for any latched collective error (e.g. TP=2 mapped-slab watchdog
+    /// timeout) called after logit synchronization and before token emission.
+    fn check_collective_error(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Why generation stopped.
@@ -370,6 +376,9 @@ fn decode_loop_with_stop(
             let mask = constraint.as_mut().map(|c| c.allowed());
             sample(&logits, &history, &config.sampling, &mut rng, mask)?
         };
+        // `sample()` synchronized device logits to host; verify no TP collective watchdog tripped
+        // before emitting or acting on the sampled token (including the final token).
+        decoder.check_collective_error()?;
 
         if config.stop_tokens.contains(&next) {
             finish = FinishReason::StopToken;
@@ -647,5 +656,72 @@ mod execution_seed_tests {
             };
             assert_eq!(draws[0].seed, Some(resolved));
         }
+    }
+
+    #[test]
+    fn reference_loop_fails_closed_before_emitting_final_token_on_collective_watchdog_error() {
+        struct WatchdogOnFinalToken {
+            checks: std::cell::Cell<usize>,
+            fail_on_check: usize,
+        }
+
+        impl Decode for WatchdogOnFinalToken {
+            fn make_cache(&self) -> Box<dyn KvCache> {
+                Box::new(crate::primitives::ContiguousKvCache::new(1))
+            }
+
+            fn device(&self) -> &Device {
+                &Device::Cpu
+            }
+
+            fn step(
+                &self,
+                _input_ids: &Tensor,
+                cache: &mut dyn KvCache,
+                offset: i32,
+            ) -> Result<Tensor> {
+                let _ = (cache, offset);
+                Tensor::from_slice(&[0.0f32, 10.0, 0.0, 0.0], (1, 4), &Device::Cpu)
+                    .map_err(Into::into)
+            }
+
+            fn check_collective_error(&self) -> Result<()> {
+                let n = self.checks.get() + 1;
+                self.checks.set(n);
+                if n >= self.fail_on_check {
+                    return Err(crate::error::Error::Msg(
+                        "TP=2 mapped collective watchdog tripped on final token".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+
+        let decoder = WatchdogOnFinalToken {
+            checks: std::cell::Cell::new(0),
+            fail_on_check: 3,
+        };
+        let cfg = GenerationConfig {
+            sampling: SamplingParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            max_new_tokens: 3,
+            ..Default::default()
+        };
+        let cancel = CancelFlag::new();
+        let mut emitted = Vec::new();
+        let err = generate(&decoder, &[1, 2], &cfg, &cancel, &mut |ev| {
+            if let StreamEvent::Token { id, .. } = ev {
+                emitted.push(id);
+            }
+        })
+        .expect_err("final-token collective watchdog error must fail closed");
+        assert!(err.to_string().contains("watchdog"));
+        assert_eq!(
+            emitted,
+            vec![1, 1],
+            "only the 2 pre-timeout tokens may be emitted; final corrupted token must not emit"
+        );
     }
 }

@@ -1574,11 +1574,37 @@ impl LoadSpec {
         Ok(())
     }
 
+    /// Validate `self.tensor_parallel` against the globally supported world sizes (`1` or `2`).
+    ///
+    /// Returns the normalized world size (`1` for `None | Some(1)`, `2` for `Some(2)`) and fails
+    /// closed with [`Error::Unsupported`](crate::Error::Unsupported) on `Some(0)` or `Some(n > 2)`.
+    pub fn validate_tensor_parallel_world_size(&self) -> crate::Result<usize> {
+        match self.tensor_parallel {
+            None | Some(1) => Ok(1),
+            Some(2) => Ok(2),
+            Some(other) => Err(crate::Error::Unsupported(format!(
+                "unsupported tensor_parallel={other}: only 1 (single-device) and 2 (TP=2) are supported"
+            ))),
+        }
+    }
+
+    /// Fail closed before allocating weights for providers that only support single-device loading.
+    pub fn reject_tensor_parallel(&self, provider: &str) -> crate::Result<()> {
+        let world_size = self.validate_tensor_parallel_world_size()?;
+        if world_size > 1 {
+            return Err(crate::Error::Unsupported(format!(
+                "{provider}: tensor_parallel={world_size} is not supported"
+            )));
+        }
+        Ok(())
+    }
+
     /// Enforce load-time cancellation, `source`/`weights_source` consistency, and any attached
     /// [`source_seal`](Self::source_seal) or [`prepared_pins`](Self::prepared_pins) before or after
     /// weight reads.
     pub fn verify_source_pins(&self) -> crate::Result<()> {
         self.check_canceled()?;
+        self.validate_tensor_parallel_world_size()?;
         if let Some(ws) = &self.weights_source {
             if !self.source.is_empty() && std::path::Path::new(&self.source) != ws.as_path() {
                 return Err(crate::Error::InvalidRequest(format!(

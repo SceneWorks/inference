@@ -779,8 +779,8 @@ mod cuda {
         fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
             bind_ctx(ctx, "cuEventCreate")?;
             let mut handle: sys::CUevent = std::ptr::null_mut();
-            // SAFETY: `ctx` is bound to the calling thread and `handle` is a valid out-pointer.
             cu_ok(
+                // SAFETY: `ctx` is bound to the calling thread and `handle` is a valid out-pointer.
                 unsafe {
                     sys::cuEventCreate(
                         &mut handle,
@@ -797,8 +797,8 @@ mod cuda {
 
         fn record(&self, stream: &Arc<CudaStream>) -> Result<()> {
             bind_ctx(&self.ctx, "cuEventRecord")?;
-            // SAFETY: `self.handle` is a live event created in `self.ctx` and `stream` is live.
             cu_ok(
+                // SAFETY: `self.handle` is a live event created in `self.ctx` and `stream` is live.
                 unsafe { sys::cuEventRecord(self.handle, stream.cu_stream()) },
                 "cuEventRecord",
             )
@@ -806,9 +806,9 @@ mod cuda {
 
         fn wait_on(&self, stream: &Arc<CudaStream>) -> Result<()> {
             bind_ctx(stream.context(), "cuStreamWaitEvent")?;
-            // SAFETY: `stream` and `self.handle` are live CUDA handles; cross-context waits on
-            // events are explicitly supported by the CUDA driver API and CUDA graph capture.
             cu_ok(
+                // SAFETY: `stream` and `self.handle` are live CUDA handles; cross-context waits on
+                // events are explicitly supported by the CUDA driver API and CUDA graph capture.
                 unsafe { sys::cuStreamWaitEvent(stream.cu_stream(), self.handle, 0) },
                 "cuStreamWaitEvent",
             )
@@ -859,13 +859,13 @@ mod cuda {
 
             let mut can_01: i32 = 0;
             let mut can_10: i32 = 0;
-            // SAFETY: `d0` and `d1` are live `CUdevice` handles and both out-pointers are valid.
             cu_ok(
+                // SAFETY: `d0` and `d1` are live `CUdevice` handles and both out-pointers are valid.
                 unsafe { sys::cuDeviceCanAccessPeer(&mut can_01, d0, d1) },
                 "cuDeviceCanAccessPeer(0->1)",
             )?;
-            // SAFETY: same as above in reverse direction.
             cu_ok(
+                // SAFETY: same as above in reverse direction.
                 unsafe { sys::cuDeviceCanAccessPeer(&mut can_10, d1, d0) },
                 "cuDeviceCanAccessPeer(1->0)",
             )?;
@@ -902,9 +902,9 @@ mod cuda {
             let enable_pool_peer =
                 |owner_dev: sys::CUdevice, peer_dev: sys::CUdevice, label: &str| -> bool {
                     let mut default_pool: sys::CUmemoryPool = std::ptr::null_mut();
-                    // SAFETY: `owner_dev` is a live `CUdevice` handle and `default_pool` is a valid
-                    // out-pointer.
                     let res =
+                        // SAFETY: `owner_dev` is a live `CUdevice` handle and `default_pool` is a valid
+                        // out-pointer.
                         unsafe { sys::cuDeviceGetDefaultMemPool(&mut default_pool, owner_dev) };
                     if res != sys::CUresult::CUDA_SUCCESS || default_pool.is_null() {
                         tracing::warn!(
@@ -1027,11 +1027,11 @@ mod cuda {
             self.ev1_ready.wait_on(&self.streams[0])?;
 
             bind_ctx(ctx0, "broadcast cuMemcpyPeerAsync")?;
-            // SAFETY: `src_ptr` points to `bytes` bytes of valid device memory in `ctx0` owned by
-            // `t0`, `dst_ptr` points to `bytes` bytes of valid device memory in `ctx1` owned by
-            // `recv_buf`, peer access is enabled between `ctx0` and `ctx1`, and `stream0` waited
-            // on `ev1_ready` so `dst_ptr` is idle on `stream1`.
             cu_ok(
+                // SAFETY: `src_ptr` points to `bytes` bytes of valid device memory in `ctx0` owned by
+                // `t0`, `dst_ptr` points to `bytes` bytes of valid device memory in `ctx1` owned by
+                // `recv_buf`, peer access is enabled between `ctx0` and `ctx1`, and `stream0` waited
+                // on `ev1_ready` so `dst_ptr` is idle on `stream1`.
                 unsafe {
                     sys::cuMemcpyPeerAsync(
                         dst_ptr,
@@ -1102,9 +1102,9 @@ mod cuda {
             // 2. Concurrent full-duplex push: each stream reads ONLY its own local tensor (`t0`
             //    on stream0, `t1` on stream1) and writes to the peer's preallocated `recv` buffer.
             bind_ctx(ctx0, "all_reduce push 0->1")?;
-            // SAFETY: `ptr0` (`ctx0`) and `recv1_ptr` (`ctx1`) hold `bytes` bytes; `stream0`
-            // waited on `ev1_ready` so `recv1` is idle.
             cu_ok(
+                // SAFETY: `ptr0` (`ctx0`) and `recv1_ptr` (`ctx1`) hold `bytes` bytes; `stream0`
+                // waited on `ev1_ready` so `recv1` is idle.
                 unsafe {
                     sys::cuMemcpyPeerAsync(
                         recv1_ptr,
@@ -1120,9 +1120,9 @@ mod cuda {
             self.ev0_done.record(&self.streams[0])?;
 
             bind_ctx(ctx1, "all_reduce push 1->0")?;
-            // SAFETY: `ptr1` (`ctx1`) and `recv0_ptr` (`ctx0`) hold `bytes` bytes; `stream1`
-            // waited on `ev0_ready` so `recv0` is idle.
             cu_ok(
+                // SAFETY: `ptr1` (`ctx1`) and `recv0_ptr` (`ctx0`) hold `bytes` bytes; `stream1`
+                // waited on `ev0_ready` so `recv0` is idle.
                 unsafe {
                     sys::cuMemcpyPeerAsync(
                         recv0_ptr,
@@ -1172,9 +1172,9 @@ mod cuda {
             let cap_bytes = bytes.max(64);
             bind_ctx(ctx, "cuMemHostAlloc")?;
             let mut raw: *mut c_void = std::ptr::null_mut();
-            // SAFETY: `ctx` is bound, `raw` is a valid out-pointer, and `CU_MEMHOSTALLOC_PORTABLE`
-            // makes the pinned pages accessible to every CUDA context in the process.
             cu_ok(
+                // SAFETY: `ctx` is bound, `raw` is a valid out-pointer, and `CU_MEMHOSTALLOC_PORTABLE`
+                // makes the pinned pages accessible to every CUDA context in the process.
                 unsafe { sys::cuMemHostAlloc(&mut raw, cap_bytes, sys::CU_MEMHOSTALLOC_PORTABLE) },
                 "cuMemHostAlloc",
             )?;
@@ -1234,34 +1234,43 @@ mod cuda {
         // subsequent operation reads the returned tensor.
         let tensor = match dtype {
             DType::BF16 => wrap_cuda_slice(
+                // SAFETY: caller immediately overwrites all `n` elements on `cuda_dev`'s stream before reading.
                 unsafe { cuda_dev.alloc::<half::bf16>(n) }?,
                 cuda_dev,
                 shape.clone(),
             ),
             DType::F16 => wrap_cuda_slice(
+                // SAFETY: caller immediately overwrites all `n` elements on `cuda_dev`'s stream before reading.
                 unsafe { cuda_dev.alloc::<half::f16>(n) }?,
                 cuda_dev,
                 shape.clone(),
             ),
             DType::F32 => wrap_cuda_slice(
+                // SAFETY: caller immediately overwrites all `n` elements on `cuda_dev`'s stream before reading.
                 unsafe { cuda_dev.alloc::<f32>(n) }?,
                 cuda_dev,
                 shape.clone(),
             ),
-            DType::U8 => {
-                wrap_cuda_slice(unsafe { cuda_dev.alloc::<u8>(n) }?, cuda_dev, shape.clone())
-            }
+            DType::U8 => wrap_cuda_slice(
+                // SAFETY: caller immediately overwrites all `n` elements on `cuda_dev`'s stream before reading.
+                unsafe { cuda_dev.alloc::<u8>(n) }?,
+                cuda_dev,
+                shape.clone(),
+            ),
             DType::U32 => wrap_cuda_slice(
+                // SAFETY: caller immediately overwrites all `n` elements on `cuda_dev`'s stream before reading.
                 unsafe { cuda_dev.alloc::<u32>(n) }?,
                 cuda_dev,
                 shape.clone(),
             ),
             DType::I64 => wrap_cuda_slice(
+                // SAFETY: caller immediately overwrites all `n` elements on `cuda_dev`'s stream before reading.
                 unsafe { cuda_dev.alloc::<i64>(n) }?,
                 cuda_dev,
                 shape.clone(),
             ),
             DType::F64 => wrap_cuda_slice(
+                // SAFETY: caller immediately overwrites all `n` elements on `cuda_dev`'s stream before reading.
                 unsafe { cuda_dev.alloc::<f64>(n) }?,
                 cuda_dev,
                 shape.clone(),
@@ -1344,16 +1353,16 @@ mod cuda {
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             bind_ctx(&self.ctx0, "mapped reset counter0")?;
-            // SAFETY: `counter_ptrs[0]` is a valid 4-byte `u32` allocation in `ctx0`, and rank 0's
-            // stream is synchronized/idle.
             cu_ok(
+                // SAFETY: `counter_ptrs[0]` is a valid 4-byte `u32` allocation in `ctx0`, and rank 0's
+                // stream is synchronized/idle.
                 unsafe { sys::cuMemsetD32_v2(self.counter_ptrs[0], 0, 1) },
                 "mapped reset counter0",
             )?;
             bind_ctx(&self.ctx1, "mapped reset counter1")?;
-            // SAFETY: `counter_ptrs[1]` is a valid 4-byte `u32` allocation in `ctx1`, and rank 1's
-            // stream is synchronized/idle.
             cu_ok(
+                // SAFETY: `counter_ptrs[1]` is a valid 4-byte `u32` allocation in `ctx1`, and rank 1's
+                // stream is synchronized/idle.
                 unsafe { sys::cuMemsetD32_v2(self.counter_ptrs[1], 0, 1) },
                 "mapped reset counter1",
             )?;
@@ -1422,14 +1431,14 @@ mod cuda {
             flush_stream_wddm(&streams[0]);
             flush_stream_wddm(&streams[1]);
             bind_ctx(ctx0, "mapped self_test sync0 bcast")?;
-            // SAFETY: `streams[0]` is live and its context is bound.
             cu_ok(
+                // SAFETY: `streams[0]` is live and its context is bound.
                 unsafe { sys::cuStreamSynchronize(streams[0].cu_stream()) },
                 "mapped self_test sync0 bcast",
             )?;
             bind_ctx(ctx1, "mapped self_test sync1 bcast")?;
-            // SAFETY: `streams[1]` is live and its context is bound.
             cu_ok(
+                // SAFETY: `streams[1]` is live and its context is bound.
                 unsafe { sys::cuStreamSynchronize(streams[1].cu_stream()) },
                 "mapped self_test sync1 bcast",
             )?;
@@ -1487,14 +1496,14 @@ mod cuda {
             flush_stream_wddm(&streams[0]);
             flush_stream_wddm(&streams[1]);
             bind_ctx(ctx0, "mapped self_test sync0 ar")?;
-            // SAFETY: `streams[0]` is live and its context is bound.
             cu_ok(
+                // SAFETY: `streams[0]` is live and its context is bound.
                 unsafe { sys::cuStreamSynchronize(streams[0].cu_stream()) },
                 "mapped self_test sync0 ar",
             )?;
             bind_ctx(ctx1, "mapped self_test sync1 ar")?;
-            // SAFETY: `streams[1]` is live and its context is bound.
             cu_ok(
+                // SAFETY: `streams[1]` is live and its context is bound.
                 unsafe { sys::cuStreamSynchronize(streams[1].cu_stream()) },
                 "mapped self_test sync1 ar",
             )?;
@@ -1625,15 +1634,15 @@ mod cuda {
             unsafe { std::ptr::write_bytes(host_alloc.ptr.cast::<u8>(), 0, slab_bytes) };
 
             let mut dev_ptr0: sys::CUdeviceptr = 0;
-            // SAFETY: `ctx0` is bound, `host_alloc.ptr` was allocated with `DEVICEMAP`, and
-            // `dev_ptr0` is a valid out-pointer.
             let map0 =
+                // SAFETY: `ctx0` is bound, `host_alloc.ptr` was allocated with `DEVICEMAP`, and
+                // `dev_ptr0` is a valid out-pointer.
                 unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev_ptr0, host_alloc.ptr, 0) };
             bind_ctx(ctx1, "mapped slab cuMemHostGetDevicePointer_v2 rank1")?;
             let mut dev_ptr1: sys::CUdeviceptr = 0;
-            // SAFETY: `ctx1` is bound, `host_alloc.ptr` was allocated with `PORTABLE | DEVICEMAP`,
-            // and `dev_ptr1` is a valid out-pointer.
             let map1 =
+                // SAFETY: `ctx1` is bound, `host_alloc.ptr` was allocated with `PORTABLE | DEVICEMAP`,
+                // and `dev_ptr1` is a valid out-pointer.
                 unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev_ptr1, host_alloc.ptr, 0) };
 
             if map0 != sys::CUresult::CUDA_SUCCESS
@@ -1712,7 +1721,7 @@ mod cuda {
     }
 
     enum PinnedFastPath {
-        Mapped(MappedSlab),
+        Mapped(Box<MappedSlab>),
         AsyncMemcpy(Box<AsyncMemcpyStaging>),
     }
 
@@ -1750,7 +1759,7 @@ mod cuda {
                 .ok_or_else(|| Error::Config("TP=2 pinned staging byte size overflow".into()))?;
             let fast_path = if let Some(slab) = MappedSlab::try_new(c0, c1, devices, staging_bytes)?
             {
-                PinnedFastPath::Mapped(slab)
+                PinnedFastPath::Mapped(Box::new(slab))
             } else {
                 let h0 = PinnedBuf::new(ctx0, staging_bytes)?;
                 let h1 = PinnedBuf::new(ctx1, staging_bytes)?;
@@ -1904,9 +1913,9 @@ mod cuda {
                         async_staging.ev1_ready.wait_on(&self.streams[0])?;
 
                         bind_ctx(ctx0, "pinned broadcast async dtoh")?;
-                        // SAFETY: `h0` holds `>= bytes` permanent portable pinned bytes, `src_ptr` holds
-                        // `bytes` valid device bytes in `ctx0`, and `stream0` waited on `ev1_ready`.
                         cu_ok(
+                            // SAFETY: `h0` holds `>= bytes` permanent portable pinned bytes, `src_ptr` holds
+                            // `bytes` valid device bytes in `ctx0`, and `stream0` waited on `ev1_ready`.
                             unsafe {
                                 sys::cuMemcpyDtoHAsync_v2(
                                     h0,
@@ -1921,10 +1930,10 @@ mod cuda {
                         async_staging.ev0_done.wait_on(&self.streams[1])?;
 
                         bind_ctx(ctx1, "pinned broadcast async htod")?;
-                        // SAFETY: `recv1_ptr` holds `bytes` valid device bytes in `ctx1`, `h0` holds
-                        // `bytes` portable pinned bytes written before `ev0_done`, and `stream1` waited on
-                        // `ev0_done`.
                         cu_ok(
+                            // SAFETY: `recv1_ptr` holds `bytes` valid device bytes in `ctx1`, `h0` holds
+                            // `bytes` portable pinned bytes written before `ev0_done`, and `stream1` waited on
+                            // `ev0_done`.
                             unsafe {
                                 sys::cuMemcpyHtoDAsync_v2(
                                     recv1_ptr,
@@ -1955,22 +1964,22 @@ mod cuda {
             let host_ptr = bufs[0].ptr.cast::<c_void>();
 
             bind_ctx(ctx0, "pinned broadcast dtoh")?;
-            // SAFETY: `host_ptr` has `>= bytes` pinned portable bytes and `src_ptr` has `bytes`.
             cu_ok(
+                // SAFETY: `host_ptr` has `>= bytes` pinned portable bytes and `src_ptr` has `bytes`.
                 unsafe {
                     sys::cuMemcpyDtoHAsync_v2(host_ptr, src_ptr, bytes, self.streams[0].cu_stream())
                 },
                 "pinned broadcast cuMemcpyDtoHAsync_v2",
             )?;
-            // SAFETY: `self.streams[0]` is live with its context bound.
             cu_ok(
+                // SAFETY: `self.streams[0]` is live with its context bound.
                 unsafe { sys::cuStreamSynchronize(self.streams[0].cu_stream()) },
                 "pinned broadcast sync rank0",
             )?;
 
             bind_ctx(ctx1, "pinned broadcast htod")?;
-            // SAFETY: `host_ptr` is populated and synchronized; `dst_ptr` has `bytes` bytes.
             cu_ok(
+                // SAFETY: `host_ptr` is populated and synchronized; `dst_ptr` has `bytes` bytes.
                 unsafe {
                     sys::cuMemcpyHtoDAsync_v2(
                         dst_ptr,
@@ -1981,9 +1990,9 @@ mod cuda {
                 },
                 "pinned broadcast cuMemcpyHtoDAsync_v2",
             )?;
-            // SAFETY: synchronize before dropping the overflow buffer lock so the DMA finishes
-            // reading `host_ptr` before any later call overwrites it.
             cu_ok(
+                // SAFETY: synchronize before dropping the overflow buffer lock so the DMA finishes
+                // reading `host_ptr` before any later call overwrites it.
                 unsafe { sys::cuStreamSynchronize(self.streams[1].cu_stream()) },
                 "pinned broadcast sync rank1",
             )?;
@@ -2092,10 +2101,10 @@ mod cuda {
                         // Step 2: Concurrent async DtoH from both GPUs into their fixed portable pinned
                         // host staging buffers.
                         bind_ctx(ctx0, "pinned all_reduce async dtoh0")?;
-                        // SAFETY: `h0` holds `>= bytes` permanent portable pinned bytes, `ptr0` holds
-                        // `bytes` device bytes in `ctx0`, and `stream0` waited on `ev1_ready` so rank 1
-                        // finished reading `h0` from any earlier collective.
                         cu_ok(
+                            // SAFETY: `h0` holds `>= bytes` permanent portable pinned bytes, `ptr0` holds
+                            // `bytes` device bytes in `ctx0`, and `stream0` waited on `ev1_ready` so rank 1
+                            // finished reading `h0` from any earlier collective.
                             unsafe {
                                 sys::cuMemcpyDtoHAsync_v2(
                                     h0,
@@ -2109,10 +2118,10 @@ mod cuda {
                         async_staging.ev0_done.record(&self.streams[0])?;
 
                         bind_ctx(ctx1, "pinned all_reduce async dtoh1")?;
-                        // SAFETY: `h1` holds `>= bytes` permanent portable pinned bytes, `ptr1` holds
-                        // `bytes` device bytes in `ctx1`, and `stream1` waited on `ev0_ready` so rank 0
-                        // finished reading `h1` from any earlier collective.
                         cu_ok(
+                            // SAFETY: `h1` holds `>= bytes` permanent portable pinned bytes, `ptr1` holds
+                            // `bytes` device bytes in `ctx1`, and `stream1` waited on `ev0_ready` so rank 0
+                            // finished reading `h1` from any earlier collective.
                             unsafe {
                                 sys::cuMemcpyDtoHAsync_v2(
                                     h1,
@@ -2134,10 +2143,10 @@ mod cuda {
                         // IDENTICAL operand order `(t0 + t1)` on both ranks so rank 0 and rank 1 remain
                         // bit-identical.
                         bind_ctx(ctx0, "pinned all_reduce async htod0")?;
-                        // SAFETY: `recv0_ptr` holds `bytes` device bytes in `ctx0`, `h1` holds `bytes`
-                        // portable pinned bytes written before `ev1_done`, and `stream0` waited on
-                        // `ev1_done`.
                         cu_ok(
+                            // SAFETY: `recv0_ptr` holds `bytes` device bytes in `ctx0`, `h1` holds `bytes`
+                            // portable pinned bytes written before `ev1_done`, and `stream0` waited on
+                            // `ev1_done`.
                             unsafe {
                                 sys::cuMemcpyHtoDAsync_v2(
                                     recv0_ptr,
@@ -2151,10 +2160,10 @@ mod cuda {
                         let out0 = (&t0 + &recv0)?;
 
                         bind_ctx(ctx1, "pinned all_reduce async htod1")?;
-                        // SAFETY: `recv1_ptr` holds `bytes` device bytes in `ctx1`, `h0` holds `bytes`
-                        // portable pinned bytes written before `ev0_done`, and `stream1` waited on
-                        // `ev0_done`.
                         cu_ok(
+                            // SAFETY: `recv1_ptr` holds `bytes` device bytes in `ctx1`, `h0` holds `bytes`
+                            // portable pinned bytes written before `ev0_done`, and `stream1` waited on
+                            // `ev0_done`.
                             unsafe {
                                 sys::cuMemcpyHtoDAsync_v2(
                                     recv1_ptr,
@@ -2190,8 +2199,8 @@ mod cuda {
 
             // Async DtoH from both GPUs concurrently.
             bind_ctx(ctx0, "pinned all_reduce dtoh0")?;
-            // SAFETY: `h0` holds `>= bytes` portable pinned bytes; `ptr0` holds `bytes` bytes.
             cu_ok(
+                // SAFETY: `h0` holds `>= bytes` portable pinned bytes; `ptr0` holds `bytes` bytes.
                 unsafe {
                     sys::cuMemcpyDtoHAsync_v2(
                         h0.cast::<c_void>(),
@@ -2203,8 +2212,8 @@ mod cuda {
                 "pinned all_reduce dtoh0",
             )?;
             bind_ctx(ctx1, "pinned all_reduce dtoh1")?;
-            // SAFETY: `h1` holds `>= bytes` portable pinned bytes; `ptr1` holds `bytes` bytes.
             cu_ok(
+                // SAFETY: `h1` holds `>= bytes` portable pinned bytes; `ptr1` holds `bytes` bytes.
                 unsafe {
                     sys::cuMemcpyDtoHAsync_v2(
                         h1.cast::<c_void>(),
@@ -2217,14 +2226,14 @@ mod cuda {
             )?;
 
             bind_ctx(ctx0, "pinned all_reduce sync0")?;
-            // SAFETY: `self.streams[0]` is live with its context bound.
             cu_ok(
+                // SAFETY: `self.streams[0]` is live with its context bound.
                 unsafe { sys::cuStreamSynchronize(self.streams[0].cu_stream()) },
                 "pinned all_reduce sync0",
             )?;
             bind_ctx(ctx1, "pinned all_reduce sync1")?;
-            // SAFETY: `self.streams[1]` is live with its context bound.
             cu_ok(
+                // SAFETY: `self.streams[1]` is live with its context bound.
                 unsafe { sys::cuStreamSynchronize(self.streams[1].cu_stream()) },
                 "pinned all_reduce sync1",
             )?;
@@ -2232,19 +2241,21 @@ mod cuda {
             // Deterministic elementwise reduction `h0[i] = h0[i] + h1[i]` in the tensor's dtype.
             match dtype {
                 DType::BF16 => {
-                    // SAFETY: both pinned buffers are aligned (page-aligned from `cuMemHostAlloc`)
-                    // and hold `elems` initialized `half::bf16` values after stream sync.
                     let a =
+                        // SAFETY: both pinned buffers are aligned (page-aligned from `cuMemHostAlloc`)
+                        // and hold `elems` initialized `half::bf16` values after stream sync.
                         unsafe { std::slice::from_raw_parts_mut(h0.cast::<half::bf16>(), elems) };
+                    // SAFETY: `h1` is page-aligned pinned host memory holding `elems` initialized elements after stream sync.
                     let b = unsafe { std::slice::from_raw_parts(h1.cast::<half::bf16>(), elems) };
                     for (x, &y) in a.iter_mut().zip(b.iter()) {
                         *x = half::bf16::from_f32(x.to_f32() + y.to_f32());
                     }
                 }
                 DType::F16 => {
-                    // SAFETY: same as BF16 branch for `half::f16`.
                     let a =
+                        // SAFETY: same as BF16 branch for `half::f16`.
                         unsafe { std::slice::from_raw_parts_mut(h0.cast::<half::f16>(), elems) };
+                    // SAFETY: `h1` is page-aligned pinned host memory holding `elems` initialized elements after stream sync.
                     let b = unsafe { std::slice::from_raw_parts(h1.cast::<half::f16>(), elems) };
                     for (x, &y) in a.iter_mut().zip(b.iter()) {
                         *x = half::f16::from_f32(x.to_f32() + y.to_f32());
@@ -2253,6 +2264,7 @@ mod cuda {
                 DType::F32 => {
                     // SAFETY: same as BF16 branch for `f32`.
                     let a = unsafe { std::slice::from_raw_parts_mut(h0.cast::<f32>(), elems) };
+                    // SAFETY: `h1` is page-aligned pinned host memory holding `elems` initialized elements after stream sync.
                     let b = unsafe { std::slice::from_raw_parts(h1.cast::<f32>(), elems) };
                     for (x, &y) in a.iter_mut().zip(b.iter()) {
                         *x += y;
@@ -2268,8 +2280,8 @@ mod cuda {
 
             // Broadcast reduced result back to both GPUs concurrently.
             bind_ctx(ctx0, "pinned all_reduce htod0")?;
-            // SAFETY: `h0` holds the reduced `bytes` bytes; `out0_ptr` holds `bytes` bytes.
             cu_ok(
+                // SAFETY: `h0` holds the reduced `bytes` bytes; `out0_ptr` holds `bytes` bytes.
                 unsafe {
                     sys::cuMemcpyHtoDAsync_v2(
                         out0_ptr,
@@ -2281,8 +2293,8 @@ mod cuda {
                 "pinned all_reduce htod0",
             )?;
             bind_ctx(ctx1, "pinned all_reduce htod1")?;
-            // SAFETY: `h0` holds the reduced `bytes` bytes; `out1_ptr` holds `bytes` bytes.
             cu_ok(
+                // SAFETY: `h0` holds the reduced `bytes` bytes; `out1_ptr` holds `bytes` bytes.
                 unsafe {
                     sys::cuMemcpyHtoDAsync_v2(
                         out1_ptr,
@@ -2295,14 +2307,14 @@ mod cuda {
             )?;
             // Synchronize both streams before releasing the overflow buffer lock.
             bind_ctx(ctx0, "pinned all_reduce final sync0")?;
-            // SAFETY: live stream, bound context.
             cu_ok(
+                // SAFETY: live stream, bound context.
                 unsafe { sys::cuStreamSynchronize(self.streams[0].cu_stream()) },
                 "pinned all_reduce final sync0",
             )?;
             bind_ctx(ctx1, "pinned all_reduce final sync1")?;
-            // SAFETY: live stream, bound context.
             cu_ok(
+                // SAFETY: live stream, bound context.
                 unsafe { sys::cuStreamSynchronize(self.streams[1].cu_stream()) },
                 "pinned all_reduce final sync1",
             )?;

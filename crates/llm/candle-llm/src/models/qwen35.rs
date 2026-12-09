@@ -10251,6 +10251,13 @@ impl crate::decode::Decode for Qwen35Model {
             .ok_or_else(|| Error::Msg("Qwen35Model::step: cache is not a Qwen35Cache".into()))?;
         self.decode_logits(input_ids, cache, offset)
     }
+
+    fn check_collective_error(&self) -> Result<()> {
+        match &self.stack {
+            Qwen35Stack::Tp2(tp) => tp.group.check_collective_error(),
+            Qwen35Stack::Resident(_) | Qwen35Stack::Sequential(_) => Ok(()),
+        }
+    }
 }
 
 impl crate::models::VlmDecode for Qwen35Model {

@@ -386,6 +386,7 @@ impl CandleStarVectorProvider {
     pub fn load(spec: &core_llm::LoadSpec) -> core_llm::Result<Self> {
         let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
         spec.verify_source_pins()?;
+        spec.reject_tensor_parallel("candle-starvector-1b")?;
         if spec.adapter.is_some() {
             return Err(core_llm::Error::Unsupported(
                 "candle-starvector-1b does not support LoRA adapters (`LoadSpec::adapter`)".into(),
@@ -477,6 +478,7 @@ impl CandleStarVectorProvider {
             }
         };
         spec.verify_source_pins()?;
+        spec.reject_tensor_parallel("candle-starvector-1b")?;
         Ok(Self {
             descriptor,
             svg,

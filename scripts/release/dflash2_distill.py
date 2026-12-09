@@ -3570,6 +3570,11 @@ def plan_workflow_request(
     publish = bool(req.get("publish", False))
     publish_repo = str(req.get("publish_repo", "SceneWorks/qwen3.8-27b-dflash2-domain"))
     _validate_publish_repo(publish_repo)
+    if mode == "bench-only" and base_draft_spec is None:
+        raise DistillError(
+            "`mode: 'bench-only'` requires a `base_draft` for paired benchmark comparison "
+            "(Qwen4 defaults to `from_scratch: true` with no Apache-2.0 base draft)"
+        )
     if publish:
         if mode != "distill":
             raise DistillError("`publish: true` is only allowed with `mode: 'distill'`")
@@ -3967,6 +3972,10 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
             distilled_path = exported_dir
 
         # Run paired speculative_bench BEFORE publishing so regressing checkpoints are never published.
+        if mode == "bench-only" and (distilled_path is None or base_draft_path is None):
+            raise DistillError(
+                "`mode: 'bench-only'` cannot run without both `base_draft` and `distilled_draft`"
+            )
         if plan["run_bench"] and distilled_path is not None and base_draft_path is not None:
             bench_dir = output_dir / "bench"
             bench_dir.mkdir(parents=True, exist_ok=True)

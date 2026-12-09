@@ -1755,6 +1755,17 @@ class TorchDFlash2DistillTests(unittest.TestCase):
 
 
 class ReviewHardeningTests(unittest.TestCase):
+    def test_qwen4_bench_only_without_base_draft_rejected_at_plan_time(self):
+        with self.assertRaisesRegex(mod.DistillError, "bench-only"):
+            mod.plan_workflow_request(
+                {
+                    "mode": "bench-only",
+                    "target_family": "qwen4",
+                    "teacher": "/tmp/qwen4-teacher",
+                    "distilled_draft": "/tmp/qwen4-distilled",
+                }
+            )
+
     def test_from_scratch_with_publish_rejected_at_plan_time(self):
         with self.assertRaisesRegex(mod.DistillError, "from_scratch"):
             mod.plan_workflow_request(

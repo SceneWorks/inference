@@ -162,6 +162,13 @@ impl Decode for Decoder {
             Decoder::Qwen35(m) => m.step(input_ids, cache, offset),
         }
     }
+
+    fn check_collective_error(&self) -> crate::error::Result<()> {
+        match self {
+            Decoder::Causal(m) => Decode::check_collective_error(m),
+            Decoder::Qwen35(m) => Decode::check_collective_error(m),
+        }
+    }
 }
 
 /// The CUDA-graph tally of a request decoded on a reference path. The runner wraps the step-seam
@@ -1161,6 +1168,10 @@ impl Decode for Shifted<'_> {
         offset: i32,
     ) -> crate::error::Result<Tensor> {
         self.model.step(ids, cache, offset + self.delta)
+    }
+
+    fn check_collective_error(&self) -> crate::error::Result<()> {
+        self.model.check_collective_error()
     }
 }
 
