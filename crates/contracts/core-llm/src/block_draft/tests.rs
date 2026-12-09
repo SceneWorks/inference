@@ -1087,3 +1087,85 @@ fn tiny_gemma4_31b_dflash2_config_parses_and_rejects_invalid_speculators_fields(
         "format"
     );
 }
+
+// ---- SW-7361: Domain-adapted DFlash2 LoRA merge & Q8/Q4 compatibility contract ----
+
+#[test]
+fn distilled_dflash2_rejects_unmerged_lora_tensors_and_fits_q8_and_q4_alignment() {
+    for (label, raw, target) in [
+        ("qwen38_27b", dflash2_27b(), qwen38_27b()),
+        ("qwen4_35b_from_scratch", dflash2_qwen4(), qwen4_35b()),
+    ] {
+        let cfg = BlockDraftConfig::from_json(&raw).unwrap();
+        assert_eq!(cfg.mismatches(&target), [], "{label}");
+        let tensors = cfg.tensors();
+        assert_eq!(tensors.len(), 81, "{label}: exact 81 BF16 tensors");
+        let names: Vec<&str> = tensors.iter().map(|(n, _)| n.as_str()).collect();
+        let shape_of = |n: &str| tensors.iter().find(|(m, _)| m == n).map(|(_, s)| s.clone());
+
+        // Merged checkpoint (zero LoRA tensors) passes strict validation.
+        cfg.check_tensors(shape_of, names.iter().copied()).unwrap();
+
+        // Any leaked LoRA adapter tensor must be refused as an unused tensor.
+        for leaked in [
+            "fc.lora_A.weight",
+            "fc.lora_B.weight",
+            "layers.0.self_attn.q_proj.lora_A.weight",
+            "layers.0.attention_conv.kernel_projection.lora_B.weight",
+            "candidate_selector.hidden_projection.lora_A.weight",
+        ] {
+            let err = cfg
+                .check_tensors(shape_of, names.iter().copied().chain([leaked]))
+                .unwrap_err();
+            assert_eq!(err.kind(), "tensors", "{label} {leaked}");
+            assert!(
+                err.to_string().contains(leaked),
+                "{label}: expected `{leaked}` in {err}"
+            );
+        }
+
+        // Every quantized matrix satisfies both MLX (group_size = 64) and Candle/CUDA (Q8_0 = 32,
+        // Q4_K = 256) load-time quantization input-dimension alignment.
+        let quantized = cfg.quantized_matrices();
+        assert_eq!(
+            quantized.len(),
+            47,
+            "{label}: fc + 9*5 layer projs + selector"
+        );
+        for q_name in &quantized {
+            let shape = shape_of(q_name).expect("quantized matrix in tensors");
+            assert_eq!(shape.len(), 2, "{label} {q_name}");
+            let in_dim = shape[1];
+            assert_eq!(
+                in_dim % BLOCK_DRAFT_GROUP_SIZE,
+                0,
+                "{label} {q_name}: in_dim {in_dim} must divide MLX group_size {BLOCK_DRAFT_GROUP_SIZE}"
+            );
+            assert_eq!(
+                in_dim % 256,
+                0,
+                "{label} {q_name}: in_dim {in_dim} must align with Candle Q4_K/Q8_0 blocks"
+            );
+        }
+
+        // Both Q8 and Q4 precision requests resolve cleanly and price strictly below BF16.
+        assert_eq!(
+            BlockDraftPrecision::from_request(Some(crate::Quantize::Q8)),
+            Ok(BlockDraftPrecision::Q8)
+        );
+        assert_eq!(
+            BlockDraftPrecision::from_request(Some(crate::Quantize::Q4)),
+            Ok(BlockDraftPrecision::Q4)
+        );
+        let bf16_bytes: u64 = tensors
+            .iter()
+            .map(|(_, s)| s.iter().map(|&d| d as u64).product::<u64>() * 2)
+            .sum();
+        let q8_res = cfg.resident_bytes(BlockDraftPrecision::Q8);
+        let q4_res = cfg.resident_bytes(BlockDraftPrecision::Q4);
+        assert!(
+            q4_res < q8_res && q8_res < bf16_bytes,
+            "{label}: q4 {q4_res} < q8 {q8_res} < bf16 {bf16_bytes}"
+        );
+    }
+}

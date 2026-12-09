@@ -753,6 +753,8 @@ mod tests {
                     host_syncs: 8,
                     committed_tokens: 26,
                 }),
+                lookup_cascade_steps: 2,
+                lookup_cascade_accepted: 8,
             }),
             ..Default::default()
         };

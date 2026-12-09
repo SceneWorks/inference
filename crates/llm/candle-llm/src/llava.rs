@@ -600,6 +600,7 @@ impl LlavaProvider {
     pub fn load(spec: &LoadSpec) -> CoreResult<Self> {
         let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
         spec.verify_source_pins()?;
+        spec.reject_tensor_parallel("candle-llava")?;
         if spec.adapter.is_some() {
             return Err(CoreError::Unsupported(
                 "candle-llava does not support LoRA adapters (`LoadSpec::adapter`)".into(),
@@ -620,6 +621,7 @@ impl LlavaProvider {
         // `eos_token_ids` always returns a non-empty model-specific set or the Llama-3 fallback.
         let stop_tokens = crate::provider::eos_token_ids(dir);
         spec.verify_source_pins()?;
+        spec.reject_tensor_parallel("candle-llava")?;
         Ok(Self {
             descriptor: descriptor(),
             model,
@@ -1367,5 +1369,34 @@ mod tests {
         assert!(!can_load(&LoadSpec::dense(
             file.path().display().to_string()
         )));
+    }
+
+    #[test]
+    fn llava_and_starvector_loaders_reject_tensor_parallel_before_reading_weights() {
+        for tp in [0usize, 2, 3] {
+            let spec =
+                LoadSpec::dense("/nonexistent/should-fail-before-io").with_tensor_parallel(tp);
+            let err = LlavaProvider::load(&spec)
+                .err()
+                .expect("llava must fail closed on unsupported tensor_parallel");
+            assert!(
+                matches!(err, CoreError::Unsupported(_)),
+                "expected Unsupported for tp={tp}, got {err:?}"
+            );
+            let sv1 = crate::starvector::CandleStarVectorProvider::load(&spec)
+                .err()
+                .expect("candle-starvector-1b must fail closed on unsupported tensor_parallel");
+            assert!(
+                matches!(sv1, CoreError::Unsupported(_)),
+                "expected Unsupported for tp={tp}, got {sv1:?}"
+            );
+            let sv8 = crate::starvector_8b::CandleStarVector8bProvider::load(&spec)
+                .err()
+                .expect("candle-starvector-8b must fail closed on unsupported tensor_parallel");
+            assert!(
+                matches!(sv8, CoreError::Unsupported(_)),
+                "expected Unsupported for tp={tp}, got {sv8:?}"
+            );
+        }
     }
 }

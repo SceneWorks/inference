@@ -960,13 +960,15 @@ impl LlamaProvider {
                         let tree_graphs = crate::decode::graph_workspace_tree_admission_bytes(
                             &geometry, reach, hidden_row, tree_rows,
                         )?;
-                        let replay_already =
-                            u64::try_from(qwen35.tree_replay_bytes(1 + tree_rows)).ok()?;
-                        let workspace_full = u64::try_from(
-                            qwen35
-                                .tree_graph_workspace_estimate_bytes(usize::try_from(reach).ok()?),
+                        let replay_already = u64::try_from(
+                            qwen35.tree_replay_bytes(1 + tree_rows) / qwen35.tp_size(),
                         )
                         .ok()?;
+                        let workspace_full =
+                            u64::try_from(qwen35.per_rank_tree_graph_workspace_estimate_bytes(
+                                usize::try_from(reach).ok()?,
+                            ))
+                            .ok()?;
                         let workspace_delta = workspace_full.saturating_sub(replay_already);
                         total = total
                             .checked_add(tree_graphs)?
@@ -1136,7 +1138,7 @@ impl LlamaProvider {
             }
             Ok::<_, CoreError>((plan, items))
         };
-        let available = request_available_memory(self.model.device())?;
+        let available = request_available_memory_for_devices(&self.model.all_devices())?;
         // An on-demand vision encoder is freed right after visual encoding whenever sequential
         // residency is active (`SW-7429`) or a short request cannot keep it beside the decode.
         let sequential_release = self.offload_policy.is_sequential();
@@ -2284,7 +2286,8 @@ impl LlamaProvider {
                             .ok_or_else(|| {
                                 CoreError::InvalidRequest("request memory estimate overflow".into())
                             })?;
-                        let available = request_available_memory(model.device())?;
+                        let available =
+                            request_available_memory_for_devices(&self.model.all_devices())?;
                         core_llm::admit_request_memory_with_geometry(
                             m.expanded_ids.len(),
                             req.max_new_tokens,
@@ -3424,6 +3427,8 @@ struct ContinuousReportSpec {
     proposed_tokens: u64,
     accepted_tokens: u64,
     draft_time: Option<core_llm::DraftTime>,
+    lookup_cascade_steps: u64,
+    lookup_cascade_accepted: u64,
     extra_fallbacks: Vec<String>,
     dropped_for_memory: bool,
 }
@@ -3596,6 +3601,8 @@ impl LlamaProvider {
                     }],
                     plain_reason: None,
                     cost: None,
+                    lookup_cascade_steps: spec.lookup_cascade_steps,
+                    lookup_cascade_accepted: spec.lookup_cascade_accepted,
                 })
             } else {
                 let reason = if spec.dropped_for_memory {
@@ -3701,7 +3708,7 @@ impl LlamaProvider {
         }
         let mut results = Vec::new();
         let mut admitted: Vec<(usize, bool, Vec<i32>)> = Vec::new();
-        let available = match request_available_memory(self.model.device()) {
+        let available = match request_available_memory_for_devices(&self.model.all_devices()) {
             Ok(bytes) => bytes,
             Err(error) => {
                 for &i in indices {
@@ -3995,7 +4002,7 @@ impl LlamaProvider {
             embeds: Tensor,
             block_ids: Vec<i32>,
         }
-        let available = match request_available_memory(self.model.device()) {
+        let available = match request_available_memory_for_devices(&self.model.all_devices()) {
             Ok(bytes) => bytes,
             Err(error) => {
                 for &i in indices {
@@ -4451,6 +4458,8 @@ impl LlamaProvider {
                     proposed_tokens,
                     accepted_tokens,
                     draft_time: None,
+                    lookup_cascade_steps: 0,
+                    lookup_cascade_accepted: 0,
                     extra_fallbacks: slot.fallbacks.clone(),
                     dropped_for_memory: false,
                 },
@@ -4738,7 +4747,7 @@ impl LlamaProvider {
         if prepared.len() < 2 {
             return results;
         }
-        let available = match request_available_memory(self.model.device()) {
+        let available = match request_available_memory_for_devices(&self.model.all_devices()) {
             Ok(bytes) => bytes,
             Err(error) => {
                 for p in &prepared {
@@ -4886,6 +4895,13 @@ impl LlamaProvider {
                 } else {
                     SpeculativePlan::Off
                 };
+                let enable_lookup_cascade = req.speculative_or(self.speculative_default)
+                    == core_llm::Speculative::Auto
+                    && self
+                        .descriptor
+                        .capabilities
+                        .proposer(SpeculativeProposer::PromptLookup)
+                        .is_some();
                 let prefill: crate::decode::continuous::HybridPrefillFn<'_> = if multimodal {
                     Box::new(move |m, pool| {
                         let mm = self
@@ -4981,6 +4997,8 @@ impl LlamaProvider {
                                     Some(&tapped),
                                 )
                                 .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let lookup_cascade = enable_lookup_cascade
+                                    .then(|| core_llm::SuffixAutomaton::from_tokens(&mm.expanded_ids));
                                 Ok(crate::decode::continuous::PrefilledHybridSlot {
                                     cache,
                                     logits,
@@ -4992,6 +5010,7 @@ impl LlamaProvider {
                                             proposer: Box::new(proposer),
                                             tap_layers,
                                             depth: depth as usize,
+                                            lookup_cascade,
                                         },
                                 })
                             }
@@ -5127,6 +5146,8 @@ impl LlamaProvider {
                                     Some(&tapped),
                                 )
                                 .map_err(crate::decode::continuous::HybridPrefillError::Backend)?;
+                                let lookup_cascade = enable_lookup_cascade
+                                    .then(|| core_llm::SuffixAutomaton::from_tokens(&prompt_ids));
                                 Ok(crate::decode::continuous::PrefilledHybridSlot {
                                     cache,
                                     logits,
@@ -5138,6 +5159,7 @@ impl LlamaProvider {
                                             proposer: Box::new(proposer),
                                             tap_layers,
                                             depth: depth as usize,
+                                            lookup_cascade,
                                         },
                                 })
                             }
@@ -5306,6 +5328,8 @@ impl LlamaProvider {
                     proposed_tokens: out.proposed_tokens,
                     accepted_tokens: out.accepted_tokens,
                     draft_time: out.draft_time,
+                    lookup_cascade_steps: out.lookup_cascade_steps,
+                    lookup_cascade_accepted: out.lookup_cascade_accepted,
                     extra_fallbacks,
                     dropped_for_memory: dropped_for_memory
                         && p.resolved_plan != SpeculativePlan::Off,

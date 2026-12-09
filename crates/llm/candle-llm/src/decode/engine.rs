@@ -1221,6 +1221,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
     if let Some(c) = constraint.as_mut() {
         c.accept(first);
     }
+    model.check_collective_error()?;
     core_llm::report_generation_phase(core_llm::GenerationPhase::Generating);
     on_event(StreamEvent::Token { id: first, step: 0 });
     generated.push(first);
@@ -1236,6 +1237,9 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
     // proposer and zero-memory `prompt_lookup` via bounded probing, and demotes losing paths to
     // plain token-at-a-time steps. Explicit `off` / `{proposer, depth}` run authoritatively.
     let mut lookup_proposer = crate::decode::proposers::NgramProposer::default();
+    let mut lookup_cascade_sam = (kind == ProposerKind::BlockDraft
+        && controller.lookup_cascade_configured())
+    .then(|| core_llm::SuffixAutomaton::from_tokens(&history));
     let mut probed: Vec<(i32, Option<Tensor>)> = Vec::new();
     let mut probe_position = 0i32;
     let demoted = controller.is_demoted();
@@ -1294,6 +1298,45 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             forced.truncate(stop + 1);
         }
         let forced_jump = !forced.is_empty();
+        // Zero-latency per-step suffix-automaton prompt-lookup cascade ahead of `BlockDraft`
+        // (SW-7360): triggers on prompt/history matches >= 4 tokens with 0 ms draft forward cost
+        // (including during `probing_plain()` so verbatim prompt copies never pay the initial
+        // plain-probe tax) and falls straight through to `BlockDraftProposer` (or plain probe) on
+        // misses. On CUDA with graphs enabled, enforce the graph runner's pad window
+        // (`[cascade_k - 3, cascade_k]`) so variable-width lookup hits never thrash cold verify
+        // graph captures.
+        let cascade_depth = controller
+            .lookup_cascade_depth()
+            .min(provisioned_width)
+            .min(remaining.saturating_sub(1));
+        let cascade_k = if tree_rows > 0 {
+            cascade_depth.min(tree_rows)
+        } else {
+            cascade_depth
+        };
+        let cascade_min_drafts = crate::decode::graph::lookup_cascade_min_drafts(
+            cascade_k,
+            device.is_cuda() && crate::decode::graph::cuda_graphs_enabled(),
+        );
+        let cascade_drafts =
+            if cascade_k > 0 && !demoted && !forced_jump && (use_primary || probing) {
+                lookup_cascade_sam
+                    .as_mut()
+                    .and_then(|sam| {
+                        propose_lookup_cascade(
+                            sam,
+                            &history,
+                            cascade_k,
+                            cascade_min_drafts,
+                            &config.stop_tokens,
+                            constraint.as_deref_mut(),
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+        let lookup_cascade = !cascade_drafts.is_empty();
         // A block draft is committed every step it is not paused for; the others once they propose.
         let proposer_needs_steps = match kind {
             ProposerKind::BlockDraft => !paused,
@@ -1327,10 +1370,29 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
         let cur_ids = input_ids(&[cur], device)?;
         let constraint_checkpoint = constraint.as_ref().map(|c| c.checkpoint());
 
-        // 1. Propose. Deterministic grammar jump-forward (`forced_tokens`) emits a zero-draft-cost
-        //    linear chain without invoking the proposer; otherwise a tree run asks for a tree,
-        //    falling back to linear when single-branch.
-        let (proposal, branching) = if k == 0 {
+        // 1. Propose. Lookup cascade fires before the `k == 0` plain-probe early exit so
+        //    verbatim prompt-copy spans bypass the initial plain probe at 0 ms draft cost;
+        //    deterministic grammar jump-forward (`forced_tokens`) emits a zero-draft-cost linear
+        //    chain without invoking the proposer; otherwise a tree run asks for a tree, falling
+        //    back to linear when single-branch.
+        let (proposal, branching) = if lookup_cascade {
+            let prop_clock = clock.as_ref().map(|c| c.now());
+            let dists = if greedy {
+                Vec::new()
+            } else {
+                cascade_drafts.iter().map(|&d| vec![(d, 1.0)]).collect()
+            };
+            let proposed = (
+                Proposal {
+                    drafts: Some(Drafts::Host(cascade_drafts)),
+                    dists,
+                    device_draft_logits: Vec::new(),
+                },
+                None,
+            );
+            proposal_ns = proposal_ns.saturating_add(elapsed_ns(prop_clock));
+            proposed
+        } else if k == 0 {
             (Proposal::default(), None)
         } else if forced_jump {
             let prop_clock = clock.as_ref().map(|c| c.now());
@@ -1749,6 +1811,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
         let lookup_peek_len = if controller.is_adaptive()
             && !demoted
             && !probing
+            && !controller.lookup_cascade_configured()
             && step_plan.proposer != ProposerKind::PromptLookup
             && controller.can_switch_to(ProposerKind::PromptLookup)
         {
@@ -1769,6 +1832,9 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
         controller.note_step_tree_rows(verified_tree_rows);
         if graph_tally().since(&step_graphs).one_time_work() {
             controller.note_step_untimed();
+        }
+        if lookup_cascade {
+            controller.note_step_lookup_cascade();
         }
         controller.observe_step(AdaptiveStepInput {
             accepted,
@@ -1798,6 +1864,7 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             record_phase_step(phase_timings, 0, 0, elapsed_ns(settle_clock));
             res
         };
+        model.check_collective_error()?;
         for &token in &committed {
             if config.stop_tokens.contains(&token) {
                 finish = FinishReason::StopToken;
@@ -1873,6 +1940,48 @@ fn completed_target_step<T>(
         cache.rollback_to(base)?;
     }
     Ok(None)
+}
+
+/// Try the zero-latency per-step suffix-automaton prompt-lookup cascade (SW-7360).
+///
+/// Synchronizes `sam` with `history`, proposes up to `max_drafts` continuation tokens when the
+/// trailing suffix matches an earlier span of `>= PROMPT_LOOKUP_CASCADE_MIN_MATCH` tokens,
+/// truncates at the first stop token (inclusive), filters to the valid prefix under `constraint`
+/// (rewinding `constraint` back to its checkpoint before returning), and returns `Some(drafts)`
+/// when at least `min_drafts` valid tokens remain. Returns `None` on miss so callers fall straight
+/// through to `BlockDraftProposer::propose()`.
+pub(crate) fn propose_lookup_cascade(
+    sam: &mut core_llm::SuffixAutomaton,
+    history: &[i32],
+    max_drafts: usize,
+    min_drafts: usize,
+    stop_tokens: &[i32],
+    constraint: Option<&mut (dyn RewindableConstraintMask + '_)>,
+) -> Option<Vec<i32>> {
+    core_llm::propose_lookup_cascade(sam, history, max_drafts, min_drafts, stop_tokens, |cand| {
+        let Some(c) = constraint else {
+            return cand.len();
+        };
+        let cp = c.checkpoint();
+        let mut valid_len = 0usize;
+        for &tok in cand {
+            let allow = c.allowed();
+            let allowed = usize::try_from(tok)
+                .ok()
+                .and_then(|idx| allow.get(idx).copied())
+                .unwrap_or(false);
+            if !allowed {
+                break;
+            }
+            valid_len += 1;
+            if stop_tokens.contains(&tok) {
+                break;
+            }
+            c.accept(tok);
+        }
+        c.rewind(cp);
+        valid_len
+    })
 }
 
 fn clock_elapsed_ns(clock: Option<&dyn DecodeClock>, started: Option<std::time::Duration>) -> u64 {

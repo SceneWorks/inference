@@ -56,7 +56,7 @@ pub use speculative::{
     bench_load_spec, bench_request, bench_thinking, check_speculative_bench_on_fixture,
     check_speculative_greedy_parity, condense_prompt_set, describer_json_prompt_set,
     describer_json_schema, git_provenance, h3_expand_prompt_set, h3_expand_t2i_schema,
-    parse_bench_format, parse_bench_sampling, prefix_checkpoint_prompt_set,
+    parse_bench_format, parse_bench_sampling, prefix_checkpoint_prompt_set, prompt_edit_prompt_set,
     qwen38_production_prompt_set, reconcile_git_provenance, run_speculative_bench,
     run_speculative_bench_from_env, run_speculative_bench_with, sampling_json,
     speculative_prompt_set, BenchBound, BenchConfig, BenchConstraint, BenchDocument,

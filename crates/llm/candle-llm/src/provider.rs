@@ -162,6 +162,13 @@ impl Decode for Decoder {
             Decoder::Qwen35(m) => m.step(input_ids, cache, offset),
         }
     }
+
+    fn check_collective_error(&self) -> crate::error::Result<()> {
+        match self {
+            Decoder::Causal(m) => Decode::check_collective_error(m),
+            Decoder::Qwen35(m) => Decode::check_collective_error(m),
+        }
+    }
 }
 
 /// The CUDA-graph tally of a request decoded on a reference path. The runner wraps the step-seam
@@ -553,7 +560,9 @@ fn tree_request_bytes(
         .checked_mul(context.checked_add(rows)?)?
         .checked_mul(4)?;
     let states = match model {
-        Decoder::Qwen35(m) => u64::try_from(m.tree_replay_bytes(rows as usize)).ok()?,
+        Decoder::Qwen35(m) => {
+            u64::try_from(m.tree_replay_bytes(rows as usize) / m.tp_size()).ok()?
+        }
         Decoder::Causal(_) => 0,
     };
     extra
@@ -731,13 +740,35 @@ impl Decoder {
         }
     }
 
-    /// Bytes a static KV cache of `capacity` positions preallocates for this decoder (the
-    /// model's own `static_kv_bytes`) — what a request that ran past that capacity was refused
-    /// for (sc-24140).
+    /// All devices backing this decoder (`[dev0]` for TP=1, `[dev0, dev1]` for TP=2).
+    fn all_devices(&self) -> Vec<Device> {
+        match self {
+            Decoder::Causal(m) => vec![m.device().clone()],
+            Decoder::Qwen35(m) => m.devices(),
+        }
+    }
+
+    fn tp_size(&self) -> usize {
+        match self {
+            Decoder::Causal(_) => 1,
+            Decoder::Qwen35(m) => m.tp_size(),
+        }
+    }
+
+    fn tp_transport(&self) -> Option<crate::tp::TpTransport> {
+        match self {
+            Decoder::Causal(_) => None,
+            Decoder::Qwen35(m) => m.tp_transport(),
+        }
+    }
+
+    /// Per-device bytes a static KV cache of `capacity` positions preallocates for this decoder
+    /// (halved per GPU under TP=2) — what a request that ran past that capacity was refused for
+    /// (sc-24140).
     fn static_kv_bytes(&self, capacity: usize) -> usize {
         match self {
             Decoder::Causal(m) => m.static_kv_bytes(capacity),
-            Decoder::Qwen35(m) => m.static_kv_bytes(capacity),
+            Decoder::Qwen35(m) => m.per_rank_static_kv_bytes(capacity),
         }
     }
 
@@ -760,9 +791,9 @@ impl Decoder {
         self.memory_geometry_with_checkpoints(drafts.saturating_add(1))
     }
 
-    /// The geometry for a cache whose linear layers can roll back `retained_checkpoints`
-    /// positions: `1 + retained_checkpoints` recurrent states per linear layer, priced exactly
-    /// ([`Qwen35Model::recurrent_state_bytes`]).
+    /// The per-device geometry for a cache whose linear layers can roll back `retained_checkpoints`
+    /// positions: `1 + retained_checkpoints` recurrent states per linear layer, priced per rank
+    /// ([`Qwen35Model::per_rank_recurrent_state_bytes`]).
     fn memory_geometry_with_checkpoints(&self, retained_checkpoints: usize) -> LlmMemoryGeometry {
         let (query_heads, kv_heads, head_dim, layers, hidden, vocab, recurrent) = match self {
             Decoder::Causal(m) => {
@@ -788,9 +819,10 @@ impl Decoder {
             }
             Decoder::Qwen35(m) => {
                 let c = m.config();
+                let tp = m.tp_size() as i32;
                 (
-                    c.num_heads,
-                    c.num_kv_heads,
+                    c.num_heads / tp,
+                    c.num_kv_heads / tp,
                     c.head_dim,
                     if let Some(plan) = c.sensenova_loop {
                         plan.visits().filter(|&i| !c.is_linear(i)).count()
@@ -809,7 +841,7 @@ impl Decoder {
                             _ => 1,
                         },
                     c.vocab_size,
-                    m.recurrent_state_bytes(1 + retained_checkpoints) as u64,
+                    m.per_rank_recurrent_state_bytes(1 + retained_checkpoints) as u64,
                 )
             }
         };
@@ -846,7 +878,10 @@ impl Decoder {
     fn mlp_width(&self, rows: usize, charged: usize) -> u64 {
         let (dense, experts) = match self {
             Decoder::Causal(m) => (m.config().intermediate_size, m.moe_forward_bytes(rows)),
-            Decoder::Qwen35(m) => (m.config().intermediate_size, m.moe_forward_bytes(rows)),
+            Decoder::Qwen35(m) => (
+                m.config().intermediate_size / m.tp_size() as i32,
+                m.moe_forward_bytes(rows),
+            ),
         };
         mlp_width(dense.max(0) as u64, experts, charged)
     }
@@ -1133,6 +1168,10 @@ impl Decode for Shifted<'_> {
         offset: i32,
     ) -> crate::error::Result<Tensor> {
         self.model.step(ids, cache, offset + self.delta)
+    }
+
+    fn check_collective_error(&self) -> crate::error::Result<()> {
+        self.model.check_collective_error()
     }
 }
 
@@ -2168,9 +2207,9 @@ impl LlamaProvider {
                 } else {
                     0
                 };
-                u64::try_from(m.static_kv_bytes(b))
+                u64::try_from(m.per_rank_static_kv_bytes(b))
                     .ok()?
-                    .checked_add(u64::try_from(m.recurrent_state_bytes(1)).ok()?)?
+                    .checked_add(u64::try_from(m.per_rank_recurrent_state_bytes(1)).ok()?)?
                     .checked_add(m.qwen4_state_bytes(b, 0))?
                     .checked_add(m.qwen4_fixed_bytes(b, 0))?
                     .checked_add(head)
@@ -2242,6 +2281,21 @@ impl LlamaProvider {
     /// Load a provider from `spec.source`: either a `*.gguf` file (loaded directly via Candle's
     /// native GGUF reader, story 7254) or an HF snapshot directory (config.json + tokenizer.json +
     /// shards). Either way the decoder architecture is dispatched (Llama / Mistral / Qwen3) and the
+    /// Tensor-parallel world size (`1` for single-device, `2` for TP=2).
+    pub fn tp_size(&self) -> usize {
+        self.model.tp_size()
+    }
+
+    /// Active collective transport when running under TP=2, or `None` for single-device.
+    pub fn tp_transport(&self) -> Option<crate::tp::TpTransport> {
+        self.model.tp_transport()
+    }
+
+    /// All devices backing this provider (`[dev0]` for TP=1, `[dev0, dev1]` for TP=2).
+    pub fn devices(&self) -> Vec<Device> {
+        self.model.all_devices()
+    }
+
     /// projections are optionally quantized on load per `spec.quantize`.
     pub fn load(spec: &LoadSpec) -> CoreResult<Self> {
         let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
@@ -2250,13 +2304,18 @@ impl LlamaProvider {
         if spec.projector_source.is_some() && !crate::gguf::is_gguf_file_path(source_path) {
             return Err(CoreError::Load("an external projector is only valid with a GGUF language checkpoint; safetensors vision must be embedded".into()));
         }
-        if let Some(config) = read_json(source_path, "config.json") {
+        let config = read_json(source_path, "config.json");
+        if let Some(config) = config.as_ref() {
             // A Qwen4 variant this runtime does not run is refused before any weight is read.
-            Qwen4Moe::from_config(&config).map_err(CoreError::Unsupported)?;
+            Qwen4Moe::from_config(config).map_err(CoreError::Unsupported)?;
         }
         // Pre-allocation sequential layer-residency gate (SW-7428 / OPT-1): refuse unsupported
         // LoRA / GGUF combinations before selecting devices or reading weights.
         validate_sequential_layer_residency(spec)?;
+        // Pre-allocation tensor-parallel gate (SW-7362): refuse unsupported world sizes,
+        // non-Qwen35/quantized/LoRA/Sequential/GGUF combinations, and odd shard dimensions before
+        // opening devices or reading weights.
+        let tp_size = validate_tensor_parallel_load(spec, config.as_ref())?;
         // Pre-allocation LoRA contract gate (SW-7292 / SW-F382): validate base family, density,
         // PEFT configuration, layer mapping, and tensor digests before selecting devices or reading weights.
         let validated_adapter = validated_adapter_for_load(spec)?;
@@ -2268,11 +2327,20 @@ impl LlamaProvider {
         let cuda_graphs = !spec.layer_residency.is_sequential()
             && spec.cuda_graphs.unwrap_or_else(cuda_graphs_enabled);
         let _cuda_graphs_scope = crate::decode::cuda_graphs_scope(Some(cuda_graphs));
-        let device = select_device().map_err(to_core)?;
-        let fence_device = device.clone();
+        let devices = if tp_size > 1 {
+            crate::device::select_cuda_devices(tp_size).map_err(to_core)?
+        } else {
+            vec![select_device().map_err(to_core)?]
+        };
+        let fence_devices = devices.clone();
         core_llm::error::with_load_failure_fence(
-            || sync_device(&fence_device).map_err(|error| to_core(error.into())),
-            || Self::load_on_device(spec, validated_adapter, cuda_graphs, device),
+            || {
+                for dev in &fence_devices {
+                    sync_device(dev).map_err(|error| to_core(error.into()))?;
+                }
+                Ok(())
+            },
+            || Self::load_on_device(spec, validated_adapter, cuda_graphs, devices),
         )
     }
 
@@ -2280,14 +2348,18 @@ impl LlamaProvider {
         spec: &LoadSpec,
         validated_adapter: Option<core_llm::ValidatedLlmAdapter>,
         cuda_graphs: bool,
-        device: Device,
+        devices: Vec<Device>,
     ) -> CoreResult<Self> {
+        let device = devices[0].clone();
+        let tp2 = devices.len() == 2;
         let source_path = spec.source_path();
         // NVFP4 (sc-24135): the capability floor is settled first — before the accelerator gate,
         // admission or any weight read — so a CPU or sub-sm_120 device answers an NVFP4 request with
         // the typed refusal naming the capability, never a fallback to another representation.
         let nvfp4 = nvfp4_format(spec, &device)?;
-        ensure_supported_device(source_path, &device)?;
+        for dev in &devices {
+            ensure_supported_device(source_path, dev)?;
+        }
         let budget = load_memory_budget()?;
         // A discrete CUDA launcher's override describes device headroom. Host staging is a separate
         // allocation domain and must be checked against host capacity rather than GPU capacity.
@@ -2296,8 +2368,29 @@ impl LlamaProvider {
             host_load_budget(device.is_cuda(), budget),
         )?;
         // What the load requires in each domain, with a Qwen4 snapshot's own MTP head or without
-        // it, and whether it fits.
+        // it, and whether it fits (checking BOTH GPU 0 and GPU 1 when TP=2).
         let admit = |native_head: bool| -> CoreResult<_> {
+            if tp2 {
+                let (estimate, rank0_req, rank1_req) = Self::load_memory_estimate_tp2_inner(
+                    spec,
+                    device.is_cuda(),
+                    true,
+                    native_head,
+                )?;
+                let host = estimate.host_required_bytes;
+                let avail0 = request_available_memory(&devices[0])?;
+                let avail1 = request_available_memory(&devices[1])?;
+                let fits = core_llm::admit_load_memory(host, host_available)
+                    .and_then(|()| core_llm::admit_load_memory(rank0_req, avail0))
+                    .and_then(|()| core_llm::admit_load_memory(rank1_req, avail1));
+                return Ok((
+                    host,
+                    Some(rank0_req),
+                    Some(avail0),
+                    Some((rank1_req, avail1)),
+                    fits,
+                ));
+            }
             let estimate = Self::load_memory_estimate_for_device_with_adapter(
                 spec,
                 device.is_cuda(),
@@ -2317,43 +2410,57 @@ impl LlamaProvider {
                         core_llm::admit_load_memory(required, available)
                     })
             });
-            Ok((host, required, available, fits))
+            Ok((host, required, available, None, fits))
         };
         let mut fallbacks = Vec::new();
         let mut native_head = true;
-        let (mut host_required, mut device_required, mut device_available, fits) = admit(true)?;
+        let (mut host_required, mut device_required, mut device_available, mut rank1_mem, fits) =
+            admit(true)?;
         // What a Qwen4 load leaves free where its requests allocate, before anything optional.
         let working_room = read_json(source_path, "config.json")
             .filter(is_qwen4)
             .map(|config| describe_bytes(source_path, &device, &config))
             .transpose()?;
-        let spare = |host: u64, device: Option<(u64, u64)>| {
-            let (required, available) = device.unwrap_or((host, host_available));
-            available.saturating_sub(required)
+        let spare = |host: u64, device: Option<(u64, u64)>, rank1: Option<(u64, u64)>| {
+            let primary = match device {
+                Some((required, available)) => available.saturating_sub(required),
+                None => host_available.saturating_sub(host),
+            };
+            match rank1 {
+                Some((r1_req, r1_avail)) => primary.min(r1_avail.saturating_sub(r1_req)),
+                None => primary,
+            }
         };
         let refusal = match (fits, working_room) {
             (Err(refusal), None) => return Err(refusal),
             (Err(refusal), Some(_)) => Some(refusal),
             (Ok(()), room) => core_llm::admit_working_room(
-                spare(host_required, device_required.zip(device_available)),
+                spare(
+                    host_required,
+                    device_required.zip(device_available),
+                    rank1_mem,
+                ),
                 room.unwrap_or(0),
             )
             .err(),
         };
         if let Some(refusal) = refusal {
-            let (host, required, available, fits) = admit(false)?;
+            let (host, required, available, r1, fits) = admit(false)?;
             fits?;
             // A snapshot without a head costs the same.
-            if (host, required) != (host_required, device_required) {
-                (host_required, device_required, device_available) = (host, required, available);
+            if (host, required, r1) != (host_required, device_required, rank1_mem) {
+                (host_required, device_required, device_available, rank1_mem) =
+                    (host, required, available, r1);
                 native_head = false;
                 fallbacks.push(core_llm::native_mtp_not_admitted(&refusal));
             }
         }
         // A draft and a companion head are optional too.
-        let set_aside = working_room
-            .unwrap_or(0)
-            .min(spare(host_required, device_required.zip(device_available)));
+        let set_aside = working_room.unwrap_or(0).min(spare(
+            host_required,
+            device_required.zip(device_available),
+            rank1_mem,
+        ));
         let (host_optional, device_optional) = match device_available {
             Some(available) => (host_available, Some(available - set_aside)),
             None => (host_available - set_aside, None),
@@ -2414,11 +2521,26 @@ impl LlamaProvider {
         // The cross-turn prefix cache's budget (sc-24437, E7): what the load asked for, clamped to
         // the headroom this admission leaves beside the target, any admitted draft and any
         // admitted companion head in the domain the cache lives in — the device's on CUDA, the
-        // host's otherwise — so the cache can never push the load past it.
+        // host's otherwise — so the cache can never push the load past it. Under TP=2, clamp to
+        // the tighter headroom of GPU 0 and GPU 1.
         let backend = crate::device::decode_backend(&device);
         let prefix_budget = match device_admitted.zip(device_available) {
             Some((admitted, available)) => {
-                core_llm::prefix_cache_budget(backend, spec.prefix_cache_bytes, admitted, available)
+                let primary = core_llm::prefix_cache_budget(
+                    backend,
+                    spec.prefix_cache_bytes,
+                    admitted,
+                    available,
+                );
+                match rank1_mem {
+                    Some((r1_req, r1_avail)) => primary.min(core_llm::prefix_cache_budget(
+                        backend,
+                        spec.prefix_cache_bytes,
+                        r1_req,
+                        r1_avail,
+                    )),
+                    None => primary,
+                }
             }
             None => core_llm::prefix_cache_budget(
                 backend,
@@ -2449,7 +2571,7 @@ impl LlamaProvider {
             }
             Self::load_dir(
                 source_path,
-                &device,
+                &devices,
                 requested.as_ref(),
                 native_head,
                 spec.offload_policy,
@@ -2841,7 +2963,7 @@ impl LlamaProvider {
                 } else {
                     Self::load_dir(
                         path,
-                        device,
+                        std::slice::from_ref(device),
                         requested,
                         true,
                         core_llm::OffloadPolicy::Resident,
@@ -3326,6 +3448,112 @@ impl LlamaProvider {
         )
     }
 
+    /// Per-rank load memory estimate for `tensor_parallel=2` (`SW-7362`): reads safetensors headers
+    /// only, splits layer weights 50/50 across rank 0 and rank 1 while keeping trunk (`embed_tokens`,
+    /// `norm`, `lm_head`, `mtp.*`) on rank 0, charges `3 × largest per-rank layer + staging`
+    /// headroom + graph param cache + MoE tables on each GPU, and bounds host RAM to trunk + 2×
+    /// largest single layer (matching `from_source_tp2` CPU layer-by-layer streaming).
+    fn load_memory_estimate_tp2_inner(
+        spec: &LoadSpec,
+        cuda: bool,
+        target: bool,
+        native_head: bool,
+    ) -> CoreResult<(LoadMemoryEstimate, u64, u64)> {
+        let source = spec.source_path();
+        let config = source
+            .is_dir()
+            .then(|| read_json(source, "config.json"))
+            .flatten();
+        let _tp = validate_tensor_parallel_load(spec, config.as_ref())?;
+        let cfg_val = config
+            .as_ref()
+            .ok_or_else(|| CoreError::Load(format!("read config.json in {}", source.display())))?;
+        let qcfg = Qwen35Config::from_json(cfg_val).map_err(to_core)?;
+        let qwen4 = Qwen4Moe::from_config(cfg_val).map_err(CoreError::Unsupported)?;
+        let without_head = match &qwen4 {
+            Some(q4) => !native_head || qwen4_native_mtp(source, q4)? != core_llm::NativeMtp::Build,
+            None => false,
+        };
+        let defer_vision = qwen4.is_some() || spec.offload_policy.is_sequential();
+        let payload = if qwen4.is_some() {
+            qwen4_checkpoint_bytes(source, !without_head)?.0
+        } else if spec.offload_policy.is_sequential() {
+            checkpoint_bytes_without_vision(source)?.0
+        } else {
+            core_llm::checkpoint_payload_bytes(source)?
+        };
+        let overflow = || CoreError::Load("TP=2 load memory estimate overflow".into());
+        let mut tensors = if qwen4.is_some() {
+            let shards = core_llm::qwen4::weight_shards(source)?;
+            snapshot_tensor_headers_for_shards(&shards)?
+        } else {
+            snapshot_tensor_headers(source)?
+        };
+        tensors.retain(|name, _| {
+            !(defer_vision && is_any_vision_tensor(name)
+                || without_head && is_mtp_tensor(name)
+                || qwen4.is_some() && core_llm::qwen4::is_table_tensor(name))
+        });
+        let mut decoder = PricedDecoder::from_config(Some(cfg_val));
+        if let (PricedDecoder::Qwen35(cfg, _), true) = (&mut decoder, without_head) {
+            cfg.mtp_num_hidden_layers = 0;
+        }
+        let decoder_root = decoder.snapshot_root(&tensors);
+        let host_embedding = if cuda {
+            host_embedding_bytes(&decoder, decoder_root.as_deref(), None, &tensors)
+                .ok_or_else(overflow)?
+        } else {
+            0
+        };
+        let (host_required, rank0_base, rank1_base) =
+            tp2_per_rank_load_bytes(&tensors, host_embedding, qcfg.hidden_size.max(0) as usize)
+                .ok_or_else(overflow)?;
+        let on_device = |bytes: u64| if cuda { bytes } else { 0 };
+        let hidden_steps = spec.mtp_head_source.is_some()
+            || spec.draft_source.as_deref().is_some_and(|d| {
+                core_llm::BlockDraftFormat::of_dir(Path::new(d)).is_some()
+                    || is_gemma4_assistant_dir(Path::new(d))
+            })
+            || spec
+                .block_draft_source
+                .as_deref()
+                .is_some_and(|d| core_llm::BlockDraftFormat::of_dir(Path::new(d)).is_some())
+            || (!without_head && qcfg.mtp_num_hidden_layers > 0);
+        let graphs = target
+            && spec
+                .cuda_graphs
+                .unwrap_or_else(|| crate::decode::graph::cuda_graphs_default_for(cuda));
+        let graph_param_cache = if graphs {
+            on_device(crate::decode::graph_param_cache_load_bytes(hidden_steps))
+        } else {
+            0
+        };
+        let moe_tables = on_device(decoder.moe_indexed_table_bytes_for_residency(false));
+        let rank0_required = rank0_base
+            .checked_add(graph_param_cache)
+            .and_then(|b| b.checked_add(moe_tables))
+            .ok_or_else(overflow)?;
+        let rank1_required = rank1_base
+            .checked_add(graph_param_cache)
+            .and_then(|b| b.checked_add(moe_tables))
+            .ok_or_else(overflow)?;
+        let max_rank = rank0_required.max(rank1_required);
+        let estimate = LoadMemoryEstimate {
+            payload_bytes: payload,
+            host_required_bytes: host_required,
+            device_required_bytes: cuda.then_some(max_rank),
+            prefix_cache_bytes: core_llm::requested_prefix_cache_bytes(
+                crate::device::decode_backend_for(cuda),
+                spec.prefix_cache_bytes,
+            ),
+            source_bytes: on_device(rank0_base.max(rank1_base)),
+            cast_copy_bytes: 0,
+            quantized_copy_bytes: 0,
+            graph_param_cache_bytes: graph_param_cache,
+        };
+        Ok((estimate, rank0_required, rank1_required))
+    }
+
     /// `native_head`: a Qwen4 snapshot's own MTP head is loaded, if it can run.
     fn load_memory_estimate_for_device_with_adapter(
         spec: &LoadSpec,
@@ -3341,6 +3569,10 @@ impl LlamaProvider {
             .is_dir()
             .then(|| read_json(source, "config.json"))
             .flatten();
+        if validate_tensor_parallel_load(spec, config.as_ref())? == 2 {
+            return Self::load_memory_estimate_tp2_inner(spec, cuda, target, native_head)
+                .map(|(est, _, _)| est);
+        }
         let loop_config = config
             .as_ref()
             .filter(|v| v["model_type"] == "sensenova_loop");
@@ -3621,12 +3853,16 @@ impl LlamaProvider {
     /// no room for it.
     fn load_dir(
         dir: &Path,
-        device: &Device,
+        devices: &[Device],
         requested: Option<&ProjectionFormat>,
         native_head: bool,
         offload_policy: core_llm::OffloadPolicy,
         layer_residency: core_llm::LayerResidency,
     ) -> CoreResult<Self> {
+        let device = devices
+            .first()
+            .ok_or_else(|| CoreError::Load("load_dir requires at least one device".into()))?;
+        let tp2 = devices.len() == 2;
         let cfg_value = read_json(dir, "config.json")
             .ok_or_else(|| CoreError::Load(format!("read config.json in {}", dir.display())))?;
         let is_prism =
@@ -3691,16 +3927,23 @@ impl LlamaProvider {
         let is_qwen4 = qwen4_head.is_some();
         let stage_vision = is_qwen4 || offload_policy.is_sequential();
         let sequential_layers = layer_residency.is_sequential();
-        let stream_source = sequential_layers.then(|| {
-            if loop_model.is_some() {
+        let stream_source = if sequential_layers || tp2 {
+            Some(if loop_model.is_some() {
                 crate::residency::StreamedWeightsSource::validated_dir(
                     dir,
                     crate::sensenova_loop::shards(dir),
                 )
+            } else if is_qwen4 {
+                crate::residency::StreamedWeightsSource::validated_dir(
+                    dir,
+                    core_llm::qwen4::weight_shards(dir)?,
+                )
             } else {
                 crate::residency::StreamedWeightsSource::Dir(dir.to_path_buf())
-            }
-        });
+            })
+        } else {
+            None
+        };
         let vision_layout = if is_prism {
             VisionTowerLayout::PrismMlx
         } else if loop_model.is_some() {
@@ -3753,6 +3996,7 @@ impl LlamaProvider {
                 .open_non_layer_excluding(device, |name| {
                     (stage_vision && is_vision_tensor(name))
                         || (is_qwen4 && !build && is_mtp_tensor(name))
+                        || (is_qwen4 && core_llm::qwen4::is_table_tensor(name))
                 })
                 .map_err(to_core)?;
             (weights, None, None)
@@ -3798,7 +4042,22 @@ impl LlamaProvider {
                 }
                 (_, requested) => requested.cloned(),
             };
-            let m = if let Some(registry) = prism.as_ref() {
+            let m = if tp2 {
+                let source = stream_source.clone().ok_or_else(|| {
+                    CoreError::Load("TP=2 load requires streamed weight source".into())
+                })?;
+                let header_keys = source.header_keys().map_err(to_core)?;
+                let prefix = qwen35_dense_prefix(|key| header_keys.contains(key))?;
+                Qwen35Model::from_source_tp2(
+                    &mut weights,
+                    source,
+                    prefix,
+                    qcfg,
+                    format.as_ref(),
+                    [devices[0].clone(), devices[1].clone()],
+                )
+                .map_err(to_core)?
+            } else if let Some(registry) = prism.as_ref() {
                 if let (Some(source), Some(layer_loader)) =
                     (stream_source.clone(), prism_layer_loader)
                 {
@@ -3850,6 +4109,7 @@ impl LlamaProvider {
             };
             if is_prism
                 || sequential_layers
+                || tp2
                 || ((format.is_some() || m.is_quantized())
                     && !(m.config().qwen4.is_some()
                         && requested.is_none()

@@ -2070,6 +2070,7 @@ pub fn gemma4_speculative_batch_physical_gen_cap(max_new_tokens: &[u32], draft_d
 }
 
 pub mod adaptive;
+pub mod prompt_lookup;
 pub mod tree;
 
 pub use adaptive::{
@@ -2085,6 +2086,9 @@ pub use adaptive::{
     ADAPTIVE_TREE_GROW_ACCEPTANCE_RATIO, ADAPTIVE_TREE_SHRINK_ACCEPTANCE_RATIO,
     ADAPTIVE_UNTIMED_SWITCH_GAIN, AUTO_DRAFT_MODEL_NOT_ADMITTED, MAX_DRAFT_CATCHUP_TOKENS,
     MAX_MTP_CATCHUP_TOKENS, MTP_NOT_ADMITTED, NGRAM_PEEK_WINDOW_TOKENS, PROMPT_LOOKUP_NOT_ADMITTED,
+};
+pub use prompt_lookup::{
+    propose_lookup_cascade, LookupCascadeBackoff, SuffixAutomaton, PROMPT_LOOKUP_CASCADE_MIN_MATCH,
 };
 
 #[cfg(test)]

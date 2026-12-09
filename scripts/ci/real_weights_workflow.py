@@ -36,9 +36,11 @@ SCRIPT_DIR = "scripts/ci/real-weights"
 CALLED_WORKFLOWS = (
     ROOT / ".github" / "workflows" / "real-weights-minimax-h3-image.yml",
     ROOT / ".github" / "workflows" / "real-weights-decode-speedups-bench.yml",
+    ROOT / ".github" / "workflows" / "real-weights-candle-tp2.yml",
     ROOT / ".github" / "workflows" / "real-weights-minimax-h3-refmod.yml",
     ROOT / ".github" / "workflows" / "real-weights-qwen4.yml",
     ROOT / ".github" / "workflows" / "real-weights-gemma4.yml",
+    ROOT / ".github" / "workflows" / "real-weights-dflash2-distill.yml",
 )
 
 _REFERENCE = re.compile(

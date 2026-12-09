@@ -101,6 +101,22 @@ impl StepModel for TappedQwen35<'_> {
         self.model.device()
     }
 
+    fn extra_graph_devices(&self) -> &[candle_core::Device] {
+        self.model.extra_graph_devices()
+    }
+
+    fn graph_allowed_host_ranges(&self) -> Vec<(usize, usize)> {
+        self.model.graph_allowed_host_ranges()
+    }
+
+    fn independent_extra_graph_streams(&self) -> bool {
+        self.model.independent_extra_graph_streams()
+    }
+
+    fn check_collective_error(&self) -> Result<()> {
+        StepModel::check_collective_error(self.model)
+    }
+
     fn vocab_size(&self) -> usize {
         StepModel::vocab_size(self.model)
     }
@@ -222,6 +238,22 @@ impl StepModel for TappedCausalLm<'_> {
 
     fn device(&self) -> &candle_core::Device {
         StepModel::device(self.model)
+    }
+
+    fn extra_graph_devices(&self) -> &[candle_core::Device] {
+        StepModel::extra_graph_devices(self.model)
+    }
+
+    fn graph_allowed_host_ranges(&self) -> Vec<(usize, usize)> {
+        StepModel::graph_allowed_host_ranges(self.model)
+    }
+
+    fn independent_extra_graph_streams(&self) -> bool {
+        StepModel::independent_extra_graph_streams(self.model)
+    }
+
+    fn check_collective_error(&self) -> Result<()> {
+        StepModel::check_collective_error(self.model)
     }
 
     fn vocab_size(&self) -> usize {

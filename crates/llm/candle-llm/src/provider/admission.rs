@@ -677,6 +677,161 @@ pub(super) fn validate_sequential_layer_residency(spec: &LoadSpec) -> CoreResult
     Ok(())
 }
 
+/// Fail-closed pre-allocation guard for `LoadSpec::tensor_parallel` (`SW-7362`): validates world
+/// size (`1 | 2`), rejects unsupported combinations (`Sequential`, LoRA, GGUF, quantized/Prism/
+/// ModelOpt/non-Qwen35 checkpoints), and checks Qwen3.5/Qwen4 TP=2 divisibility before opening
+/// devices or reading weights.
+pub(super) fn validate_tensor_parallel_load(
+    spec: &LoadSpec,
+    config: Option<&Value>,
+) -> CoreResult<usize> {
+    let tp_size = spec.validate_tensor_parallel()?;
+    if tp_size == 1 {
+        return Ok(1);
+    }
+    if spec.layer_residency.is_sequential() {
+        return Err(CoreError::Unsupported(
+            "tensor_parallel=2 is not supported with layer_residency=Sequential".into(),
+        ));
+    }
+    if spec.adapter.is_some() {
+        return Err(CoreError::Unsupported(
+            "tensor_parallel=2 is not supported with LoRA adapters (`LoadSpec::adapter`)".into(),
+        ));
+    }
+    if spec.quantize.is_some() {
+        return Err(CoreError::Unsupported(
+            "tensor_parallel=2 currently supports unquantized BF16/dense checkpoints only".into(),
+        ));
+    }
+    if crate::gguf::is_gguf_file_path(spec.source_path()) {
+        return Err(CoreError::Unsupported(
+            "tensor_parallel=2 requires a safetensors Qwen35 checkpoint; GGUF is unsupported"
+                .into(),
+        ));
+    }
+    let cfg = config.ok_or_else(|| {
+        CoreError::Unsupported(
+            "tensor_parallel=2 requires a safetensors directory with config.json".into(),
+        )
+    })?;
+    if cfg.get("model_type").and_then(Value::as_str) == Some("prism_hadamard_qwen35") {
+        return Err(CoreError::Unsupported(
+            "tensor_parallel=2 is not supported on Prism/Bonsai packed checkpoints".into(),
+        ));
+    }
+    if core_llm::modelopt::modelopt_nvfp4(cfg)
+        .map_err(CoreError::Unsupported)?
+        .is_some()
+    {
+        return Err(CoreError::Unsupported(
+            "tensor_parallel=2 is not supported on ModelOpt NVFP4 checkpoints".into(),
+        ));
+    }
+    if crate::prepare::persisted_ggml_blocks(cfg).is_some() {
+        return Err(CoreError::Unsupported(
+            "tensor_parallel=2 requires unquantized dense checkpoint weights; persisted GGML blocks are unsupported".into(),
+        ));
+    }
+    let arch = Architecture::from_config(cfg).map_err(|e| to_core(e.into()))?;
+    if arch != Architecture::Qwen35 {
+        return Err(CoreError::Unsupported(format!(
+            "tensor_parallel=2 is currently supported for Qwen35/Qwen4 decoders only, not `{}`",
+            arch.family()
+        )));
+    }
+    let qcfg = Qwen35Config::from_json(cfg).map_err(to_core)?;
+    crate::tp::validate_qwen35_tp2(&qcfg, None).map_err(to_core)?;
+    Ok(tp_size)
+}
+
+/// Whether a decoder-layer tensor key is split 50/50 across rank 0 and rank 1 under TP=2
+/// (everything else in a decoder layer — norms, routers, Qwen4 residual-stream / lookup /
+/// sparse-index projections — is replicated on both ranks).
+pub(super) fn is_tp2_sharded_layer_tensor(key: &str) -> bool {
+    const SHARDED_FRAGMENTS: &[&str] = &[
+        ".self_attn.q_proj.",
+        ".self_attn.k_proj.",
+        ".self_attn.v_proj.",
+        ".self_attn.o_proj.",
+        ".linear_attn.in_proj_qkv.",
+        ".linear_attn.in_proj_z.",
+        ".linear_attn.in_proj_a.",
+        ".linear_attn.in_proj_b.",
+        ".linear_attn.conv1d.",
+        ".linear_attn.A_log",
+        ".linear_attn.dt_bias",
+        ".linear_attn.out_proj.",
+        ".mlp.gate_proj.",
+        ".mlp.up_proj.",
+        ".mlp.down_proj.",
+        ".mlp.experts.",
+        ".mlp.shared_expert.",
+    ];
+    SHARDED_FRAGMENTS.iter().any(|frag| key.contains(frag))
+}
+
+/// Per-rank resident weight bytes, per-rank load headroom (`3 × largest per-rank layer + staging`),
+/// and bounded host staging bytes for a TP=2 dense load (`SW-7362`).
+///
+/// Returns `(host_required, rank0_resident_plus_headroom, rank1_resident_plus_headroom)`.
+pub(super) fn tp2_per_rank_load_bytes(
+    tensors: &SnapshotTensors,
+    host_embedding: u64,
+    hidden_size: usize,
+) -> Option<(u64, u64, u64)> {
+    let mut trunk_bytes = 0u64;
+    let mut rank0_layers = 0u64;
+    let mut rank1_layers = 0u64;
+    let mut per_layer_full: std::collections::BTreeMap<usize, u64> =
+        std::collections::BTreeMap::new();
+    let mut per_layer_rank: std::collections::BTreeMap<usize, u64> =
+        std::collections::BTreeMap::new();
+
+    for (name, header) in tensors {
+        let bytes = header
+            .elements()?
+            .checked_mul(dtype_byte_width(&header.dtype))?;
+        if let Some(layer_idx) = crate::residency::layer_index_of(name) {
+            let entry_full = per_layer_full.entry(layer_idx).or_insert(0);
+            *entry_full = entry_full.checked_add(bytes)?;
+            let per_rank = if is_tp2_sharded_layer_tensor(name) {
+                bytes.div_ceil(2)
+            } else {
+                bytes
+            };
+            rank0_layers = rank0_layers.checked_add(per_rank)?;
+            rank1_layers = rank1_layers.checked_add(per_rank)?;
+            let entry_rank = per_layer_rank.entry(layer_idx).or_insert(0);
+            *entry_rank = entry_rank.checked_add(per_rank)?;
+        } else {
+            trunk_bytes = trunk_bytes.checked_add(bytes)?;
+        }
+    }
+
+    let rank0_trunk = trunk_bytes.saturating_sub(host_embedding);
+    let max_rank_layer = per_layer_rank.into_values().max().unwrap_or(0);
+    let max_full_layer = per_layer_full.into_values().max().unwrap_or(0);
+    // 3x largest per-rank layer covers transient slicing/fusion + allocator rounding on each GPU,
+    // matching `qwen4_headroom_bytes`, plus fixed P2P staging buffers (<= 64 tokens * hidden * 2).
+    let tp_staging = (crate::tp::MAX_GRAPH_STAGING_TOKENS as u64)
+        .checked_mul(hidden_size as u64)?
+        .checked_mul(2)?
+        .checked_mul(2)?;
+    let headroom = max_rank_layer.checked_mul(3)?.checked_add(tp_staging)?;
+
+    let rank0_required = rank0_trunk
+        .checked_add(rank0_layers)?
+        .checked_add(headroom)?;
+    let rank1_required = rank1_layers.checked_add(headroom)?;
+    // `from_source_tp2` streams layers one at a time on CPU: bounded host working set is trunk
+    // (on host transiently while opening) + 2x largest single layer + any host-resident embedding.
+    let host_required = trunk_bytes
+        .checked_add(max_full_layer.checked_mul(2)?)?
+        .checked_add(host_embedding)?;
+    Some((host_required, rank0_required, rank1_required))
+}
+
 fn dtype_byte_width(dtype: &str) -> u64 {
     match dtype {
         "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" => 1,
@@ -2046,6 +2201,17 @@ pub(super) fn request_available_memory(device: &Device) -> CoreResult<u64> {
         core_llm::available_host_memory_bytes()
     };
     core_llm::effective_memory_budget(capacity, load_memory_budget()?)
+}
+
+/// Available memory across all devices backing a decoder (`min(avail_0, avail_1)` under TP=2 so
+/// per-device request admission guarantees every rank fits before allocation).
+pub(super) fn request_available_memory_for_devices(devices: &[Device]) -> CoreResult<u64> {
+    let mut min_avail: Option<u64> = None;
+    for dev in devices {
+        let avail = request_available_memory(dev)?;
+        min_avail = Some(min_avail.map_or(avail, |cur| cur.min(avail)));
+    }
+    min_avail.ok_or_else(|| CoreError::Load("no devices available for memory admission".into()))
 }
 
 /// Validates the adapter and its base before allocating model tensors. Qwen4 accepts

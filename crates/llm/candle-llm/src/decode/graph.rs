@@ -113,6 +113,21 @@ use crate::primitives::switch::{ProcessSwitch, SwitchGuard};
 /// device's default ([`cuda_graphs_default_for`]).
 pub const CUDA_GRAPHS_ENV: &str = "CANDLE_LLM_CUDA_GRAPHS";
 
+/// Maximum token shortfall (`wider - actual`) for which [`GraphRunner`] pads a shorter verify
+/// step onto an already-captured wider CUDA graph without triggering eager warm-up or capture.
+pub(crate) const GRAPH_PAD_TOKENS: usize = 3;
+
+/// Minimum lookup-cascade draft count that stays inside the active verify width's CUDA-graph pad
+/// window (`[active_depth - GRAPH_PAD_TOKENS, active_depth]`), preventing cold un-paddable verify
+/// graph captures when `graphs_enabled` is true (SW-7360).
+pub(crate) fn lookup_cascade_min_drafts(active_depth: usize, graphs_enabled: bool) -> usize {
+    if graphs_enabled {
+        active_depth.saturating_sub(GRAPH_PAD_TOKENS).max(1)
+    } else {
+        1
+    }
+}
+
 /// **The Candle CUDA-graph default** (epic sc-24432 E5): whether the runner captures when neither
 /// [`CUDA_GRAPHS_ENV`], [`set_cuda_graphs`] nor a load's `LoadSpec::cuda_graphs` says otherwise —
 /// read from the per-backend defaults table ([`core_llm::defaults::CANDLE_CUDA`]), where the
@@ -654,6 +669,10 @@ pub struct GraphCensus {
     pub memcpy_from_host: usize,
     /// Memcpy nodes writing host memory: device->host reads the step made.
     pub memcpy_to_host: usize,
+    /// Memcpy nodes targeting permanent portable pinned-host collective buffers owned by the model
+    /// (e.g. TP=2 [`PinnedHost`](crate::tp::TpTransport::PinnedHost) staging). Replay-safe; does
+    /// not trigger [`refusal`](Self::refusal).
+    pub memcpy_pinned_collective: usize,
     /// Memset nodes (`zeros`).
     pub memsets: usize,
     /// Stream-ordered allocations (candle's temporaries).
@@ -682,8 +701,13 @@ impl GraphCensus {
 
     /// One line for logs and evidence.
     pub fn describe(&self) -> String {
+        let pinned = if self.memcpy_pinned_collective > 0 {
+            format!(", pinned_collective={}", self.memcpy_pinned_collective)
+        } else {
+            String::new()
+        };
         format!(
-            "nodes={} kernels={} memcpy(dtod={}, htod={}, dtoh={}) memset={} alloc={} free={} escaped={} other={}",
+            "nodes={} kernels={} memcpy(dtod={}, htod={}, dtoh={}{pinned}) memset={} alloc={} free={} escaped={} other={}",
             self.nodes,
             self.kernels,
             self.memcpy_device,
@@ -695,6 +719,89 @@ impl GraphCensus {
             self.escaped_allocs,
             self.other
         )
+    }
+}
+
+/// Whether a captured host memcpy targeting `[ptr + x_offset, ptr + x_offset + bytes)` lies
+/// completely within one of `ranges` (`[r_start, r_end)` permanent portable pinned-host collective
+/// buffers owned by the model). Returns `false` for null pointers, non-zero 2D/3D plane offsets,
+/// address arithmetic overflow, empty ranges, or any out-of-bounds access.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn host_ptr_in_ranges(
+    ptr: *const std::ffi::c_void,
+    x_offset: usize,
+    y_offset: usize,
+    z_offset: usize,
+    bytes: usize,
+    ranges: &[(usize, usize)],
+) -> bool {
+    if ptr.is_null() || y_offset != 0 || z_offset != 0 {
+        return false;
+    }
+    let Some(start) = (ptr as usize).checked_add(x_offset) else {
+        return false;
+    };
+    let Some(end) = start.checked_add(bytes) else {
+        return false;
+    };
+    ranges
+        .iter()
+        .any(|&(r_start, r_end)| r_start < r_end && start >= r_start && end <= r_end)
+}
+
+/// Classify a captured CUDA memcpy node into [`GraphCensus`] counters, checking both `srcHost`
+/// and `dstHost` independently (so host-to-host copies must whitelist BOTH endpoints).
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn classify_memcpy_for_census(
+    c: &mut GraphCensus,
+    src_is_host: bool,
+    src_ptr: *const std::ffi::c_void,
+    src_x: usize,
+    src_y: usize,
+    src_z: usize,
+    dst_is_host: bool,
+    dst_ptr: *const std::ffi::c_void,
+    dst_x: usize,
+    dst_y: usize,
+    dst_z: usize,
+    bytes: usize,
+    allowed_host_ranges: &[(usize, usize)],
+) {
+    match (src_is_host, dst_is_host) {
+        (true, true) => {
+            let src_ok =
+                host_ptr_in_ranges(src_ptr, src_x, src_y, src_z, bytes, allowed_host_ranges);
+            let dst_ok =
+                host_ptr_in_ranges(dst_ptr, dst_x, dst_y, dst_z, bytes, allowed_host_ranges);
+            if src_ok && dst_ok {
+                c.memcpy_pinned_collective += 1;
+            } else {
+                if !src_ok {
+                    c.memcpy_from_host += 1;
+                }
+                if !dst_ok {
+                    c.memcpy_to_host += 1;
+                }
+            }
+        }
+        (true, false) => {
+            if host_ptr_in_ranges(src_ptr, src_x, src_y, src_z, bytes, allowed_host_ranges) {
+                c.memcpy_pinned_collective += 1;
+            } else {
+                c.memcpy_from_host += 1;
+            }
+        }
+        (false, true) => {
+            if host_ptr_in_ranges(dst_ptr, dst_x, dst_y, dst_z, bytes, allowed_host_ranges) {
+                c.memcpy_pinned_collective += 1;
+            } else {
+                c.memcpy_to_host += 1;
+            }
+        }
+        (false, false) => {
+            c.memcpy_device += 1;
+        }
     }
 }
 
@@ -914,6 +1021,11 @@ impl<'m, M: StepModel> GraphRunner<'m, M> {
         if let Some(reason) = stream_capture_refusal(self.model.device()) {
             return Some(reason);
         }
+        for dev in self.model.extra_graph_devices() {
+            if let Some(reason) = stream_capture_refusal(dev) {
+                return Some(reason);
+            }
+        }
         // The cache's declaration first: it names the state a cache change lifts (a
         // ring-less DeltaNet cache's replaced state, a growing KV), the gate ahead of the
         // model's own (positions).
@@ -986,6 +1098,22 @@ impl<M: StepModel> StepModel for GraphRunner<'_, M> {
 
     fn device(&self) -> &Device {
         self.model.device()
+    }
+
+    fn extra_graph_devices(&self) -> &[Device] {
+        self.model.extra_graph_devices()
+    }
+
+    fn graph_allowed_host_ranges(&self) -> Vec<(usize, usize)> {
+        self.model.graph_allowed_host_ranges()
+    }
+
+    fn independent_extra_graph_streams(&self) -> bool {
+        self.model.independent_extra_graph_streams()
+    }
+
+    fn check_collective_error(&self) -> Result<()> {
+        self.model.check_collective_error()
     }
 
     fn vocab_size(&self) -> usize {
@@ -1127,13 +1255,20 @@ pub fn census_step<M: StepModel + ?Sized>(
     };
     let base = cache.len();
     model.stage_step(cache, &request.tokens)?;
+    let extra_cuda = cuda::extra_cuda_devices(model.extra_graph_devices());
     // Recorded as the runner records: under the parameter-cache guard (a warmed step finds its
     // layout parameters cached; a miss fails the recording).
-    let htod = dev.enable_cuda_graph_htod_cache();
-    let recorded = cuda::capture(dev, || model.forward_step(cache, request).map(|_| ()));
+    let htod = cuda::enable_htod_caches(dev, &extra_cuda);
+    let recorded = cuda::capture_with_extras_mode(
+        dev,
+        &extra_cuda,
+        model.independent_extra_graph_streams(),
+        || model.forward_step(cache, request).map(|_| ()),
+    );
     drop(htod);
+    let allowed_host_ranges = model.graph_allowed_host_ranges();
     let census = match recorded {
-        Ok((recorded, ())) => Some(recorded.census()),
+        Ok((recorded, ())) => Some(recorded.census_with_allowed_host_ranges(&allowed_host_ranges)),
         Err(cuda::Abandoned(reason)) => {
             eprintln!("[cuda-graph] census: the recording was abandoned ({reason})");
             None
@@ -1145,6 +1280,7 @@ pub fn census_step<M: StepModel + ?Sized>(
     if let Err(e) = stream.context().check_err() {
         eprintln!("[cuda-graph] census: drained a recorded driver error after the rollback: {e:?}");
     }
+    cuda::drain_extra_errors(&extra_cuda, "census rollback");
     Ok(census)
 }
 
@@ -1214,12 +1350,55 @@ pub(crate) mod cuda {
         }
     }
 
+    /// Extract all CUDA devices from `extra` (e.g. rank 1 under TP=2).
+    pub(crate) fn extra_cuda_devices(extra: &[Device]) -> Vec<CudaDevice> {
+        extra
+            .iter()
+            .filter_map(|d| match d {
+                Device::Cuda(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Hold `enable_cuda_graph_htod_cache` guards across primary and all extra rank devices.
+    pub(crate) fn enable_htod_caches(primary: &CudaDevice, extra: &[CudaDevice]) -> impl Sized {
+        let mut guards = Vec::with_capacity(1 + extra.len());
+        guards.push(primary.enable_cuda_graph_htod_cache());
+        for dev in extra {
+            guards.push(dev.enable_cuda_graph_htod_cache());
+        }
+        guards
+    }
+
+    /// Drain recorded driver errors on every extra rank context after an abandoned capture.
+    pub(crate) fn drain_extra_errors(extra: &[CudaDevice], after: &str) {
+        for dev in extra {
+            if let Err(e) = dev.cuda_stream().context().check_err() {
+                eprintln!(
+                    "[cuda-graph] drained a recorded driver error on extra device after `{after}`: {e:?}"
+                );
+            }
+        }
+    }
+
+    /// Sum `reserved_graph_mem` across primary and all extra rank devices.
+    pub(super) fn reserved_graph_mem_all(primary: &CudaDevice, extra: &[CudaDevice]) -> u64 {
+        let mut total = reserved_graph_mem(primary).unwrap_or(0);
+        for dev in extra {
+            total = total.saturating_add(reserved_graph_mem(dev).unwrap_or(0));
+        }
+        total
+    }
+
     /// A graph as `cuStreamEndCapture` returned it: recorded, not yet instantiated. Destroyed on
     /// drop unless [`instantiate`](Self::instantiate) took it.
     pub(crate) struct Recorded {
         graph: sys::CUgraph,
         stream: Arc<CudaStream>,
         device: CudaDevice,
+        extra_devices: Vec<CudaDevice>,
+        peer_graphs: Vec<(sys::CUgraph, Arc<CudaStream>)>,
     }
 
     impl Drop for Recorded {
@@ -1230,111 +1409,146 @@ pub(crate) mod cuda {
                 // stream's context was just bound to this thread. It is destroyed exactly once.
                 unsafe { sys::cuGraphDestroy(self.graph) };
             }
+            for (peer_graph, peer_stream) in self.peer_graphs.drain(..) {
+                if !peer_graph.is_null() && peer_stream.context().bind_to_thread().is_ok() {
+                    // SAFETY: `peer_graph` is owned solely by `Recorded` and its context is bound.
+                    unsafe { sys::cuGraphDestroy(peer_graph) };
+                }
+            }
+            let _ = self.stream.context().bind_to_thread();
         }
+    }
+
+    fn accumulate_graph_census(
+        graph: sys::CUgraph,
+        allowed_host_ranges: &[(usize, usize)],
+        c: &mut GraphCensus,
+    ) {
+        let mut count = 0usize;
+        // SAFETY: `graph` is a live recorded graph in the currently bound context; a null node
+        // array asks only for the count, which the driver writes into `count`.
+        if ok(unsafe { sys::cuGraphGetNodes(graph, std::ptr::null_mut(), &mut count) }).is_err() {
+            return;
+        }
+        let mut nodes: Vec<sys::CUgraphNode> = vec![std::ptr::null_mut(); count];
+        // SAFETY: `nodes` holds `count` writable slots and `count` tells the driver that capacity.
+        if ok(unsafe { sys::cuGraphGetNodes(graph, nodes.as_mut_ptr(), &mut count) }).is_err() {
+            return;
+        }
+        nodes.truncate(count);
+        c.nodes += count;
+        let mut allocated: HashSet<u64> = HashSet::new();
+        let mut freed: HashSet<u64> = HashSet::new();
+        let mut graph_allocs = 0usize;
+        let mut graph_frees = 0usize;
+        for node in nodes {
+            let mut kind = sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY;
+            // SAFETY: `node` is a handle the driver just returned for `graph`.
+            if ok(unsafe { sys::cuGraphNodeGetType(node, &mut kind) }).is_err() {
+                c.other += 1;
+                continue;
+            }
+            match kind {
+                sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL => c.kernels += 1,
+                sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEMSET => c.memsets += 1,
+                sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEMCPY => {
+                    // The driver fills every field (the enums have no zero value, so the
+                    // struct cannot be zero-initialised).
+                    let mut params = std::mem::MaybeUninit::<sys::CUDA_MEMCPY3D>::uninit();
+                    // SAFETY: `node` is a memcpy node of `graph` and `params` is writable storage.
+                    if ok(unsafe { sys::cuGraphMemcpyNodeGetParams(node, params.as_mut_ptr()) })
+                        .is_ok()
+                    {
+                        // SAFETY: the query returned CUDA_SUCCESS, so every field is initialized.
+                        let params = unsafe { params.assume_init() };
+                        let bytes = params
+                            .WidthInBytes
+                            .saturating_mul(params.Height.max(1))
+                            .saturating_mul(params.Depth.max(1));
+                        let host = sys::CUmemorytype::CU_MEMORYTYPE_HOST;
+                        classify_memcpy_for_census(
+                            c,
+                            params.srcMemoryType == host,
+                            params.srcHost,
+                            params.srcXInBytes,
+                            params.srcY,
+                            params.srcZ,
+                            params.dstMemoryType == host,
+                            params.dstHost.cast_const(),
+                            params.dstXInBytes,
+                            params.dstY,
+                            params.dstZ,
+                            bytes,
+                            allowed_host_ranges,
+                        );
+                    } else {
+                        c.other += 1;
+                    }
+                }
+                sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEM_ALLOC => {
+                    c.mem_allocs += 1;
+                    graph_allocs += 1;
+                    let mut params =
+                        std::mem::MaybeUninit::<sys::CUDA_MEM_ALLOC_NODE_PARAMS>::uninit();
+                    // SAFETY: `node` is a mem-alloc node of `graph` and `params` is writable.
+                    if ok(unsafe { sys::cuGraphMemAllocNodeGetParams(node, params.as_mut_ptr()) })
+                        .is_ok()
+                    {
+                        // SAFETY: the query returned CUDA_SUCCESS, so `params` is initialized.
+                        allocated.insert(unsafe { params.assume_init() }.dptr);
+                    }
+                }
+                sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEM_FREE => {
+                    c.mem_frees += 1;
+                    graph_frees += 1;
+                    let mut dptr: sys::CUdeviceptr = 0;
+                    // SAFETY: `node` is a mem-free node of `graph` and `dptr` is writable.
+                    if ok(unsafe { sys::cuGraphMemFreeNodeGetParams(node, &mut dptr) }).is_ok() {
+                        freed.insert(dptr);
+                    }
+                }
+                _ => c.other += 1,
+            }
+        }
+        c.escaped_allocs += allocated
+            .difference(&freed)
+            .count()
+            .max(graph_allocs.saturating_sub(graph_frees));
     }
 
     impl Recorded {
         /// Count the graph's nodes by kind (see [`GraphCensus`]).
         pub(crate) fn census(&self) -> GraphCensus {
+            self.census_with_allowed_host_ranges(&[])
+        }
+
+        /// Count the graph's nodes by kind (see [`GraphCensus`]), classifying host memcpy nodes
+        /// whose host pointer and byte span fall entirely within `allowed_host_ranges` as
+        /// [`GraphCensus::memcpy_pinned_collective`] rather than transient host uploads/reads.
+        pub(crate) fn census_with_allowed_host_ranges(
+            &self,
+            allowed_host_ranges: &[(usize, usize)],
+        ) -> GraphCensus {
             let mut c = GraphCensus::default();
-            let mut count = 0usize;
-            // SAFETY: `self.graph` is the live recorded graph this wrapper owns; a null node
-            // array asks only for the count, which the driver writes into the live `count`.
-            if ok(unsafe { sys::cuGraphGetNodes(self.graph, std::ptr::null_mut(), &mut count) })
-                .is_err()
-            {
-                return c;
+            if self.stream.context().bind_to_thread().is_ok() {
+                accumulate_graph_census(self.graph, allowed_host_ranges, &mut c);
             }
-            let mut nodes: Vec<sys::CUgraphNode> = vec![std::ptr::null_mut(); count];
-            // SAFETY: `nodes` holds `count` writable slots and `count` tells the driver that
-            // capacity; it writes at most that many handles and updates `count` to the number
-            // written.
-            if ok(unsafe { sys::cuGraphGetNodes(self.graph, nodes.as_mut_ptr(), &mut count) })
-                .is_err()
-            {
-                return c;
-            }
-            nodes.truncate(count);
-            c.nodes = count;
-            let mut allocated: HashSet<u64> = HashSet::new();
-            let mut freed: HashSet<u64> = HashSet::new();
-            for node in nodes {
-                let mut kind = sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY;
-                // SAFETY: `node` is a handle the driver just returned for the live `self.graph`;
-                // `kind` is a live, initialised out-parameter.
-                if ok(unsafe { sys::cuGraphNodeGetType(node, &mut kind) }).is_err() {
-                    c.other += 1;
-                    continue;
-                }
-                match kind {
-                    sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL => c.kernels += 1,
-                    sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEMSET => c.memsets += 1,
-                    sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEMCPY => {
-                        // The driver fills every field (the enums have no zero value, so the
-                        // struct cannot be zero-initialised).
-                        let mut params = std::mem::MaybeUninit::<sys::CUDA_MEMCPY3D>::uninit();
-                        // SAFETY: `node` is a memcpy node of the live graph (its type was just
-                        // queried) and `params` is writable storage for one CUDA_MEMCPY3D.
-                        if ok(unsafe { sys::cuGraphMemcpyNodeGetParams(node, params.as_mut_ptr()) })
-                            .is_ok()
-                        {
-                            // SAFETY: the query returned CUDA_SUCCESS, so the driver filled
-                            // every field of `params`.
-                            let params = unsafe { params.assume_init() };
-                            let host = sys::CUmemorytype::CU_MEMORYTYPE_HOST;
-                            if params.srcMemoryType == host {
-                                c.memcpy_from_host += 1;
-                            } else if params.dstMemoryType == host {
-                                c.memcpy_to_host += 1;
-                            } else {
-                                c.memcpy_device += 1;
-                            }
-                        } else {
-                            c.other += 1;
-                        }
-                    }
-                    sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEM_ALLOC => {
-                        c.mem_allocs += 1;
-                        let mut params =
-                            std::mem::MaybeUninit::<sys::CUDA_MEM_ALLOC_NODE_PARAMS>::uninit();
-                        // SAFETY: `node` is a mem-alloc node of the live graph (its type was just
-                        // queried) and `params` is writable storage for its parameter struct.
-                        if ok(unsafe {
-                            sys::cuGraphMemAllocNodeGetParams(node, params.as_mut_ptr())
-                        })
-                        .is_ok()
-                        {
-                            // SAFETY: the query returned CUDA_SUCCESS, so the driver filled
-                            // `params`.
-                            allocated.insert(unsafe { params.assume_init() }.dptr);
-                        }
-                    }
-                    sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEM_FREE => {
-                        c.mem_frees += 1;
-                        let mut dptr: sys::CUdeviceptr = 0;
-                        // SAFETY: `node` is a mem-free node of the live graph (its type was just
-                        // queried) and `dptr` is a live out-parameter.
-                        if ok(unsafe { sys::cuGraphMemFreeNodeGetParams(node, &mut dptr) }).is_ok()
-                        {
-                            freed.insert(dptr);
-                        }
-                    }
-                    _ => c.other += 1,
+            for (peer_graph, peer_stream) in &self.peer_graphs {
+                if !peer_graph.is_null() && peer_stream.context().bind_to_thread().is_ok() {
+                    accumulate_graph_census(*peer_graph, allowed_host_ranges, &mut c);
                 }
             }
-            // Every temporary a step allocates is freed inside the graph, so a surplus of
-            // allocation nodes is an allocation that outlives the step; the address match is
-            // the precise form when the driver reports node parameters.
-            c.escaped_allocs = allocated
-                .difference(&freed)
-                .count()
-                .max(c.mem_allocs.saturating_sub(c.mem_frees));
+            let _ = self.stream.context().bind_to_thread();
             c
         }
 
         /// Instantiate (flags 0) and upload; the recorded graph is consumed either way.
         pub(crate) fn instantiate(mut self) -> std::result::Result<Graph, Abandoned> {
             let _timed = event("graph: instantiate", 0);
+            if let Err(e) = self.stream.context().bind_to_thread() {
+                eprintln!("[cuda-graph] instantiate bind failed: {e:?}");
+                return Err(Abandoned(REASON_INSTANTIATE_FAILED));
+            }
             let mut exec: sys::CUgraphExec = std::ptr::null_mut();
             // SAFETY: `self.graph` is the live recorded graph this wrapper owns and `exec` is a
             // live out-parameter; flags 0 is a valid instantiation. On failure `exec` stays null
@@ -1345,11 +1559,13 @@ pub(crate) mod cuda {
                 eprintln!("[cuda-graph] instantiate failed: {e:?}");
                 return Err(Abandoned(REASON_INSTANTIATE_FAILED));
             }
-            let graph = Graph {
+            let mut graph = Graph {
                 graph: std::mem::replace(&mut self.graph, std::ptr::null_mut()),
                 exec,
                 stream: self.stream.clone(),
                 device: self.device.clone(),
+                extra_devices: std::mem::take(&mut self.extra_devices),
+                peer_graphs: Vec::with_capacity(self.peer_graphs.len()),
             };
             // SAFETY: `graph.exec` was just instantiated successfully and `graph` owns it; the
             // stream is the live stream the graph was captured on. A failed upload drops `graph`,
@@ -1359,9 +1575,50 @@ pub(crate) mod cuda {
                 eprintln!("[cuda-graph] upload failed: {e:?}");
                 return Err(Abandoned(REASON_INSTANTIATE_FAILED));
             }
+            while let Some((peer_graph, peer_stream)) = self.peer_graphs.pop() {
+                if let Err(e) = peer_stream.context().bind_to_thread() {
+                    eprintln!("[cuda-graph] peer instantiate bind failed: {e:?}");
+                    self.peer_graphs.push((peer_graph, peer_stream));
+                    return Err(Abandoned(REASON_INSTANTIATE_FAILED));
+                }
+                let mut peer_exec: sys::CUgraphExec = std::ptr::null_mut();
+                // SAFETY: `peer_graph` is owned here and `peer_stream`'s context is bound.
+                let peer_inst =
+                    unsafe { sys::cuGraphInstantiateWithFlags(&mut peer_exec, peer_graph, 0) };
+                if let Err(e) = ok(peer_inst) {
+                    eprintln!("[cuda-graph] peer instantiate failed: {e:?}");
+                    self.peer_graphs.push((peer_graph, peer_stream));
+                    return Err(Abandoned(REASON_INSTANTIATE_FAILED));
+                }
+                let peer = PeerGraph {
+                    graph: peer_graph,
+                    exec: peer_exec,
+                    stream: peer_stream,
+                };
+                // SAFETY: `peer.exec` was just instantiated in `peer.stream`'s context.
+                let upload_res = unsafe { sys::cuGraphUpload(peer.exec, peer.stream.cu_stream()) };
+                if let Err(e) = ok(upload_res) {
+                    eprintln!("[cuda-graph] peer upload failed: {e:?}");
+                    graph.peer_graphs.push(peer);
+                    return Err(Abandoned(REASON_INSTANTIATE_FAILED));
+                }
+                graph.peer_graphs.push(peer);
+            }
+            graph.peer_graphs.reverse();
+            let _ = graph.stream.context().bind_to_thread();
             Ok(graph)
         }
     }
+
+    struct PeerGraph {
+        graph: sys::CUgraph,
+        exec: sys::CUgraphExec,
+        stream: Arc<CudaStream>,
+    }
+
+    // SAFETY: `CUgraph` and `CUgraphExec` belong to `self.stream`'s CUDA context rather than a
+    // single host thread; every access binds `self.stream.context()` first.
+    unsafe impl Send for PeerGraph {}
 
     /// An instantiated CUDA graph on the device's stream. (cudarc's own `CudaGraph` instantiates
     /// through a flag enum with no zero value, so this wrapper drives the driver directly:
@@ -1372,6 +1629,8 @@ pub(crate) mod cuda {
         exec: sys::CUgraphExec,
         stream: Arc<CudaStream>,
         device: CudaDevice,
+        extra_devices: Vec<CudaDevice>,
+        peer_graphs: Vec<PeerGraph>,
     }
 
     // SAFETY: `CUgraph` and `CUgraphExec` handles belong to the CUDA context of `self.stream`,
@@ -1403,25 +1662,56 @@ pub(crate) mod cuda {
             // SAFETY: `self.exec` is the live executable this wrapper owns (destroyed only in
             // `drop`), its context was just bound to this thread, and the launch is ordered on the
             // stream it was captured on, whose staging tensors the `Captured` owner keeps alive.
-            ok(unsafe { sys::cuGraphLaunch(self.exec, self.stream.cu_stream()) })
+            ok(unsafe { sys::cuGraphLaunch(self.exec, self.stream.cu_stream()) })?;
+            if !self.peer_graphs.is_empty() {
+                // Flush the primary rank's WDDM command queue immediately so peer ranks launched
+                // next execute concurrently on hardware.
+                // SAFETY: `self.stream` is live and its context is bound above.
+                let _ = unsafe { sys::cuStreamQuery(self.stream.cu_stream()) };
+                for peer in &self.peer_graphs {
+                    peer.stream.context().bind_to_thread().map_err(|e| e.0)?;
+                    // SAFETY: `peer.exec` is live and owned by `self`; its context is bound.
+                    let peer_launch =
+                        unsafe { sys::cuGraphLaunch(peer.exec, peer.stream.cu_stream()) };
+                    ok(peer_launch)?;
+                    // SAFETY: `peer.stream` is live and its context is bound above.
+                    let _ = unsafe { sys::cuStreamQuery(peer.stream.cu_stream()) };
+                }
+                self.stream.context().bind_to_thread().map_err(|e| e.0)?;
+            }
+            Ok(())
         }
     }
 
     impl Drop for Graph {
         fn drop(&mut self) {
             let _timed = event("graph: free", 0);
+            if self.stream.context().bind_to_thread().is_ok() {
+                if !self.exec.is_null() {
+                    // SAFETY: the non-null executable is owned solely by this wrapper, the context is
+                    // bound to this thread above, and it is destroyed once, before its graph.
+                    unsafe { sys::cuGraphExecDestroy(self.exec) };
+                }
+                if !self.graph.is_null() {
+                    // SAFETY: the non-null graph is owned solely by this wrapper (taken from
+                    // `Recorded` with `mem::replace`), with the context bound; destroyed once.
+                    unsafe { sys::cuGraphDestroy(self.graph) };
+                }
+            }
+            for peer in self.peer_graphs.drain(..) {
+                if peer.stream.context().bind_to_thread().is_ok() {
+                    if !peer.exec.is_null() {
+                        // SAFETY: owned solely by `peer` and its context is bound.
+                        unsafe { sys::cuGraphExecDestroy(peer.exec) };
+                    }
+                    if !peer.graph.is_null() {
+                        // SAFETY: owned solely by `peer` and its context is bound.
+                        unsafe { sys::cuGraphDestroy(peer.graph) };
+                    }
+                }
+            }
             if self.stream.context().bind_to_thread().is_err() {
                 return;
-            }
-            if !self.exec.is_null() {
-                // SAFETY: the non-null executable is owned solely by this wrapper, the context is
-                // bound to this thread above, and it is destroyed once, before its graph.
-                unsafe { sys::cuGraphExecDestroy(self.exec) };
-            }
-            if !self.graph.is_null() {
-                // SAFETY: the non-null graph is owned solely by this wrapper (taken from
-                // `Recorded` with `mem::replace`), with the context bound; destroyed once.
-                unsafe { sys::cuGraphDestroy(self.graph) };
             }
             // Destroying a graph does not wait for its queued launches. A trim before those
             // launches finish leaves their memory reserved until another trim. Finish this
@@ -1439,6 +1729,31 @@ pub(crate) mod cuda {
             if status != sys::CUresult::CUDA_SUCCESS {
                 tracing::warn!(?status, "Could not trim unused CUDA graph memory");
             }
+            // Trim unused graph-pool memory on every extra rank device (e.g. GPU 1 under TP=2)
+            // after synchronizing it so dropping a multi-GPU graph never leaks peer pool memory.
+            for extra in &self.extra_devices {
+                let extra_stream = extra.cuda_stream();
+                if extra_stream.context().bind_to_thread().is_err() {
+                    continue;
+                }
+                if let Err(error) =
+                    ExecPolicy::synchronize(&CandleExecPolicy::new(Device::Cuda(extra.clone())))
+                {
+                    tracing::warn!(%error, "Could not synchronize extra CUDA device for graph cleanup");
+                    continue;
+                }
+                // SAFETY: `extra`'s context is bound and synchronized above; trim releases only
+                // unused graph memory on that device.
+                let status =
+                    unsafe { sys::cuDeviceGraphMemTrim(extra_stream.context().cu_device()) };
+                if status != sys::CUresult::CUDA_SUCCESS {
+                    tracing::warn!(
+                        ?status,
+                        "Could not trim unused CUDA graph memory on extra device"
+                    );
+                }
+            }
+            let _ = self.stream.context().bind_to_thread();
         }
     }
 
@@ -1492,7 +1807,7 @@ pub(crate) mod cuda {
     /// token more costs a step of Qwen4 about 1.5 ms, a graph of its own 150 ms: the wider graph costs
     /// as much after a hundred steps that are one token short, and after thirty that are three.
     pub(super) const PADDED_STEPS: u32 = 32;
-    const PADDED_TOKENS: usize = 3;
+    const PADDED_TOKENS: usize = super::GRAPH_PAD_TOKENS;
 
     pub(super) struct CapturedTree {
         graph: Graph,
@@ -1641,34 +1956,69 @@ pub(crate) mod cuda {
     /// never stays in capture mode. The capture flag is cleared after the capture ends.
     struct CaptureSession {
         stream: Arc<CudaStream>,
+        extra_streams: Vec<Arc<CudaStream>>,
         open: bool,
         _flag: CaptureFlag,
     }
 
+    type PeerCaptureResult = (sys::CUresult, sys::CUgraph, Arc<CudaStream>);
+    type CaptureEndResult = (sys::CUresult, sys::CUgraph, Vec<PeerCaptureResult>);
+
     impl CaptureSession {
-        fn begin(stream: &Arc<CudaStream>) -> std::result::Result<Self, Abandoned> {
+        fn begin(
+            stream: &Arc<CudaStream>,
+            extra_streams: Vec<Arc<CudaStream>>,
+        ) -> std::result::Result<Self, Abandoned> {
             if let Err(e) =
                 stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
             {
                 eprintln!("[cuda-graph] begin_capture failed: {e:?}");
                 return Err(Abandoned(REASON_CAPTURE_INVALIDATED));
             }
-            Ok(Self {
+            let mut session = Self {
                 stream: stream.clone(),
+                extra_streams: Vec::with_capacity(extra_streams.len()),
                 open: true,
                 _flag: CaptureFlag::set(),
-            })
+            };
+            for extra in extra_streams {
+                if let Err(e) = extra.context().bind_to_thread() {
+                    eprintln!("[cuda-graph] extra begin_capture bind failed: {e:?}");
+                    return Err(Abandoned(REASON_CAPTURE_INVALIDATED));
+                }
+                if let Err(e) = extra
+                    .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+                {
+                    eprintln!("[cuda-graph] extra begin_capture failed: {e:?}");
+                    return Err(Abandoned(REASON_CAPTURE_INVALIDATED));
+                }
+                session.extra_streams.push(extra);
+            }
+            let _ = stream.context().bind_to_thread();
+            Ok(session)
         }
 
-        /// `cuStreamEndCapture`: its result and the recorded graph (null when invalidated).
-        fn end(mut self) -> (sys::CUresult, sys::CUgraph) {
+        /// `cuStreamEndCapture`: its result and the recorded graph (null when invalidated), plus
+        /// any independently captured peer-rank graphs.
+        fn end(mut self) -> CaptureEndResult {
             self.open = false;
+            let _ = self.stream.context().bind_to_thread();
             let mut graph: sys::CUgraph = std::ptr::null_mut();
             // SAFETY: the stream is in the thread-local capture `begin` opened on this thread
             // (`open` was true), and `graph` is a live out-parameter; ownership of the returned
             // graph passes to the caller.
             let ended = unsafe { sys::cuStreamEndCapture(self.stream.cu_stream(), &mut graph) };
-            (ended, graph)
+            let mut peers = Vec::with_capacity(self.extra_streams.len());
+            for extra in std::mem::take(&mut self.extra_streams) {
+                let _ = extra.context().bind_to_thread();
+                let mut peer_graph: sys::CUgraph = std::ptr::null_mut();
+                // SAFETY: `extra` is in the thread-local capture `begin` opened above.
+                let peer_ended =
+                    unsafe { sys::cuStreamEndCapture(extra.cu_stream(), &mut peer_graph) };
+                peers.push((peer_ended, peer_graph, extra));
+            }
+            let _ = self.stream.context().bind_to_thread();
+            (ended, graph, peers)
         }
     }
 
@@ -1676,6 +2026,19 @@ pub(crate) mod cuda {
         fn drop(&mut self) {
             if !self.open {
                 return;
+            }
+            for extra in self.extra_streams.drain(..) {
+                let ctx = extra.context();
+                if ctx.bind_to_thread().is_ok() {
+                    let mut peer_graph: sys::CUgraph = std::ptr::null_mut();
+                    // SAFETY: `extra` is still capturing and its context is bound.
+                    unsafe { sys::cuStreamEndCapture(extra.cu_stream(), &mut peer_graph) };
+                    if !peer_graph.is_null() {
+                        // SAFETY: owned only here with its context bound.
+                        unsafe { sys::cuGraphDestroy(peer_graph) };
+                    }
+                    let _ = ctx.check_err();
+                }
             }
             let ctx = self.stream.context();
             if ctx.bind_to_thread().is_err() {
@@ -1703,21 +2066,65 @@ pub(crate) mod cuda {
         dev: &CudaDevice,
         f: impl FnOnce() -> Result<T>,
     ) -> std::result::Result<(Recorded, T), Abandoned> {
+        capture_with_extras_mode(dev, &[], false, f)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn capture_with_extras<T>(
+        dev: &CudaDevice,
+        extra_devices: &[CudaDevice],
+        f: impl FnOnce() -> Result<T>,
+    ) -> std::result::Result<(Recorded, T), Abandoned> {
+        capture_with_extras_mode(dev, extra_devices, false, f)
+    }
+
+    pub(crate) fn capture_with_extras_mode<T>(
+        dev: &CudaDevice,
+        extra_devices: &[CudaDevice],
+        independent_extra_streams: bool,
+        f: impl FnOnce() -> Result<T>,
+    ) -> std::result::Result<(Recorded, T), Abandoned> {
         let stream = dev.cuda_stream();
         let ctx = stream.context();
-        let session = CaptureSession::begin(&stream)?;
+        let extra_streams: Vec<Arc<CudaStream>> = if independent_extra_streams {
+            extra_devices.iter().map(|d| d.cuda_stream()).collect()
+        } else {
+            Vec::new()
+        };
+        let session = CaptureSession::begin(&stream, extra_streams)?;
         let syncs_before = host_sync_count();
         let outcome = f();
         // `cuStreamEndCapture` is called whatever happened: on a failed step it returns the
         // driver's invalidation error and leaves the stream in its normal state. A failing free
         // inside the capture is recorded on cudarc's context and would resurface on the next
         // call, so it is drained here.
-        let (ended, graph) = session.end();
-        let recorded_err = ctx.check_err().err();
+        let (ended, graph, peer_results) = session.end();
+        let mut recorded_err = ctx.check_err().err();
+        for extra in extra_devices {
+            if let Err(err) = extra.cuda_stream().context().check_err() {
+                if recorded_err.is_none() {
+                    recorded_err = Some(err);
+                }
+            }
+        }
+        let mut peer_end_err: Option<sys::CUresult> = None;
+        let mut peer_null = false;
+        let mut peer_graphs = Vec::with_capacity(peer_results.len());
+        for (peer_ended, peer_graph, peer_stream) in peer_results {
+            if peer_ended != sys::CUresult::CUDA_SUCCESS && peer_end_err.is_none() {
+                peer_end_err = Some(peer_ended);
+            }
+            if peer_graph.is_null() {
+                peer_null = true;
+            }
+            peer_graphs.push((peer_graph, peer_stream));
+        }
         let recorded = Recorded {
             graph,
             stream: stream.clone(),
             device: dev.clone(),
+            extra_devices: extra_devices.to_vec(),
+            peer_graphs,
         };
         let value = match outcome {
             Ok(v) => v,
@@ -1736,7 +2143,11 @@ pub(crate) mod cuda {
             eprintln!("[cuda-graph] end_capture failed: {e:?} (recorded {recorded_err:?})");
             return Err(Abandoned(REASON_CAPTURE_INVALIDATED));
         }
-        if recorded.graph.is_null() {
+        if let Some(e) = peer_end_err {
+            eprintln!("[cuda-graph] peer end_capture failed: {e:?} (recorded {recorded_err:?})");
+            return Err(Abandoned(REASON_CAPTURE_INVALIDATED));
+        }
+        if recorded.graph.is_null() || peer_null {
             return Err(Abandoned(REASON_CAPTURE_INVALIDATED));
         }
         if let Some(e) = recorded_err {
@@ -1841,6 +2252,8 @@ pub(crate) mod cuda {
                 eprintln!("[cuda-graph] drained a recorded driver error after `{reason}`: {e:?}");
             }
         }
+        let extra_cuda = extra_cuda_devices(runner.model.extra_graph_devices());
+        drain_extra_errors(&extra_cuda, reason);
         let out = runner.model.forward_step(cache, request)?;
         note_eager(Some(reason));
         Ok(out)
@@ -1918,6 +2331,7 @@ pub(crate) mod cuda {
             return runner.model.forward_step(cache, request);
         };
         let dev = dev.clone();
+        let extra_cuda = extra_cuda_devices(runner.model.extra_graph_devices());
         let device = Device::Cuda(dev.clone());
         let model = runner.model;
         enum Plan {
@@ -1970,7 +2384,7 @@ pub(crate) mod cuda {
                     let request = guarded_request(&request, &ids);
                     // Under the parameter-cache guard: every layout parameter this shape's step uploads
                     // lands in the cache the capture step then reuses (see the module docs).
-                    let htod = dev.enable_cuda_graph_htod_cache();
+                    let htod = enable_htod_caches(&dev, &extra_cuda);
                     let timed = event("graph: eager step before recording", key.tokens);
                     let out = model.forward_step(cache, request)?;
                     drop(timed);
@@ -2001,13 +2415,18 @@ pub(crate) mod cuda {
                     let request = guarded_request(&request, &staging.ids);
                     // The recording must find every layout parameter cached (a miss fails the step,
                     // never records an upload).
-                    let htod = dev.enable_cuda_graph_htod_cache();
-                    let reserved_before = reserved_graph_mem(&dev).unwrap_or(0);
+                    let htod = enable_htod_caches(&dev, &extra_cuda);
+                    let reserved_before = reserved_graph_mem_all(&dev, &extra_cuda);
                     let timed = event("graph: record", key.tokens);
-                    let captured = capture(&dev, || {
-                        let out = model.forward_step(cache, request.clone())?;
-                        stage_outputs(&staging.logits, staging.hidden.as_ref(), out)
-                    });
+                    let captured = capture_with_extras_mode(
+                        &dev,
+                        &extra_cuda,
+                        model.independent_extra_graph_streams(),
+                        || {
+                            let out = model.forward_step(cache, request.clone())?;
+                            stage_outputs(&staging.logits, staging.hidden.as_ref(), out)
+                        },
+                    );
                     drop(timed);
                     drop(htod);
                     // From here every failure falls back through `fall_back`, which takes the cache
@@ -2019,7 +2438,8 @@ pub(crate) mod cuda {
                             return fall_back(runner, cache, request, base, reason)
                         }
                     };
-                    let census = recorded.census();
+                    let allowed_host_ranges = model.graph_allowed_host_ranges();
+                    let census = recorded.census_with_allowed_host_ranges(&allowed_host_ranges);
                     runner.inner.borrow_mut().last_census = Some(census);
                     if let Some(reason) = census.refusal() {
                         eprintln!(
@@ -2050,7 +2470,7 @@ pub(crate) mod cuda {
                     let what = format!("the capture check of the {}-token step", key.tokens);
                     let (eager, same) = check(runner, cache, request, base, &launched, &what)?;
                     if same {
-                        let reserved_after = reserved_graph_mem(&dev).unwrap_or(reserved_before);
+                        let reserved_after = reserved_graph_mem_all(&dev, &extra_cuda);
                         let mut inner = runner.inner.borrow_mut();
                         inner.cuda.graph_reserved_bytes =
                             inner.cuda.graph_reserved_bytes.saturating_add(
@@ -2105,6 +2525,7 @@ pub(crate) mod cuda {
                 }
                 Plan::Replay => match replay(runner, cache, &request, key) {
                     Ok(out) => {
+                        runner.model.check_collective_error()?;
                         if let Some(Shape::Graph(c)) =
                             runner.inner.borrow_mut().cuda.shapes.get_mut(&key)
                         {
@@ -2261,6 +2682,8 @@ pub(crate) mod cuda {
                 );
             }
         }
+        let extra_cuda = extra_cuda_devices(runner.model.extra_graph_devices());
+        drain_extra_errors(&extra_cuda, reason);
         let out = runner.model.forward_tree(cache, tree)?;
         note_eager(Some(REASON_TREE_VERIFY));
         Ok(out)
@@ -2316,6 +2739,7 @@ pub(crate) mod cuda {
             return runner.model.forward_tree(cache, tree);
         };
         let dev = dev.clone();
+        let extra_cuda = extra_cuda_devices(runner.model.extra_graph_devices());
         let model = runner.model;
         let active_rows = tree.tree.rows();
         let key = TreeShapeKey {
@@ -2345,7 +2769,7 @@ pub(crate) mod cuda {
         match plan {
             Plan::WarmUp => {
                 model.stage_tree_verify(cache, tree, bucket)?;
-                let _htod = dev.enable_cuda_graph_htod_cache();
+                let _htod = enable_htod_caches(&dev, &extra_cuda);
                 let out = model.forward_tree_bucket(cache, bucket, tree.want_hidden)?;
                 model.attach_tree_replay(cache, tree, bucket, false)?;
                 note_eager(None);
@@ -2359,7 +2783,7 @@ pub(crate) mod cuda {
             }
             Plan::Capture => {
                 model.stage_tree_verify(cache, tree, bucket)?;
-                let htod = dev.enable_cuda_graph_htod_cache();
+                let htod = enable_htod_caches(&dev, &extra_cuda);
                 let eager_padded = model.forward_tree_bucket(cache, bucket, tree.want_hidden)?;
                 cache.abort_tree(base)?;
                 note_eager(None);
@@ -2380,11 +2804,16 @@ pub(crate) mod cuda {
                         return fall_back_tree(runner, cache, tree, base, REASON_STAGING_FAILED);
                     }
                 };
-                let reserved_before = reserved_graph_mem(&dev).unwrap_or(0);
-                let captured = capture(&dev, || {
-                    let out = model.forward_tree_bucket(cache, bucket, tree.want_hidden)?;
-                    stage_outputs(&logits, hidden.as_ref(), out.step)
-                });
+                let reserved_before = reserved_graph_mem_all(&dev, &extra_cuda);
+                let captured = capture_with_extras_mode(
+                    &dev,
+                    &extra_cuda,
+                    model.independent_extra_graph_streams(),
+                    || {
+                        let out = model.forward_tree_bucket(cache, bucket, tree.want_hidden)?;
+                        stage_outputs(&logits, hidden.as_ref(), out.step)
+                    },
+                );
                 drop(htod);
                 let recorded = match captured {
                     Ok((recorded, ())) => recorded,
@@ -2392,7 +2821,8 @@ pub(crate) mod cuda {
                         return fall_back_tree(runner, cache, tree, base, reason);
                     }
                 };
-                let census = recorded.census();
+                let allowed_host_ranges = model.graph_allowed_host_ranges();
+                let census = recorded.census_with_allowed_host_ranges(&allowed_host_ranges);
                 runner.inner.borrow_mut().last_census = Some(census);
                 if let Some(reason) = census.refusal() {
                     eprintln!(
@@ -2428,7 +2858,7 @@ pub(crate) mod cuda {
                 let out = model.forward_tree_bucket(cache, bucket, tree.want_hidden)?;
                 model.attach_tree_replay(cache, tree, bucket, false)?;
                 note_eager(None);
-                let reserved_after = reserved_graph_mem(&dev).unwrap_or(reserved_before);
+                let reserved_after = reserved_graph_mem_all(&dev, &extra_cuda);
                 let mut inner = runner.inner.borrow_mut();
                 inner.cuda.graph_reserved_bytes = inner
                     .cuda
@@ -2830,6 +3260,219 @@ mod tests {
             graph_reserved_bytes: 1,
         };
         assert_eq!(workspace.total_bytes(), usize::MAX);
+    }
+
+    #[test]
+    fn host_ptr_in_ranges_validates_bounds_and_overflow() {
+        let ranges = [(0x1000usize, 0x1040usize), (0x4000usize, 0x4100usize)];
+        // Exact full range, interior slice, and in-bounds x_offset match.
+        assert!(host_ptr_in_ranges(
+            0x1000 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            0x40,
+            &ranges
+        ));
+        assert!(host_ptr_in_ranges(
+            0x1010 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            0x10,
+            &ranges
+        ));
+        assert!(host_ptr_in_ranges(
+            0x1000 as *const std::ffi::c_void,
+            0x30,
+            0,
+            0,
+            0x10,
+            &ranges
+        ));
+        assert!(host_ptr_in_ranges(
+            0x40f0 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            0x10,
+            &ranges
+        ));
+        // Out-of-bounds (1 byte before start, 1 byte past end, x_offset overflow, non-zero y/z).
+        assert!(!host_ptr_in_ranges(
+            0x0fff as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            0x10,
+            &ranges
+        ));
+        assert!(!host_ptr_in_ranges(
+            0x1000 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            0x41,
+            &ranges
+        ));
+        assert!(!host_ptr_in_ranges(
+            0x1000 as *const std::ffi::c_void,
+            0x31,
+            0,
+            0,
+            0x10,
+            &ranges
+        ));
+        assert!(!host_ptr_in_ranges(
+            0x1000 as *const std::ffi::c_void,
+            0,
+            1,
+            0,
+            0x10,
+            &ranges
+        ));
+        assert!(!host_ptr_in_ranges(
+            0x1000 as *const std::ffi::c_void,
+            0,
+            0,
+            1,
+            0x10,
+            &ranges
+        ));
+        assert!(!host_ptr_in_ranges(
+            0x1030 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            0x11,
+            &ranges
+        ));
+        assert!(!host_ptr_in_ranges(
+            0x2000 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            0x10,
+            &ranges
+        ));
+        // Overflow, null pointer, empty ranges, and degenerate ranges rejected.
+        assert!(!host_ptr_in_ranges(
+            usize::MAX as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            16,
+            &[(0, usize::MAX)],
+        ));
+        assert!(!host_ptr_in_ranges(
+            0x1000 as *const std::ffi::c_void,
+            usize::MAX,
+            0,
+            0,
+            16,
+            &[(0, usize::MAX)],
+        ));
+        assert!(!host_ptr_in_ranges(
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            &[(0, 64)]
+        ));
+        assert!(!host_ptr_in_ranges(
+            0x1000 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            16,
+            &[]
+        ));
+        assert!(!host_ptr_in_ranges(
+            0x1000 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            0,
+            &[(0x1000, 0x1000)],
+        ));
+
+        // HtoH copies require BOTH srcHost and dstHost to fall in allowed ranges.
+        let mut htoh_mixed = GraphCensus::default();
+        classify_memcpy_for_census(
+            &mut htoh_mixed,
+            true,
+            0x1000 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            true,
+            0x9000 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            16,
+            &ranges,
+        );
+        assert_eq!(htoh_mixed.memcpy_pinned_collective, 0);
+        assert_eq!(htoh_mixed.memcpy_from_host, 0);
+        assert_eq!(htoh_mixed.memcpy_to_host, 1);
+        assert_eq!(htoh_mixed.refusal(), Some(REASON_HOST_READ_IN_CAPTURE));
+
+        let mut htoh_both_ok = GraphCensus::default();
+        classify_memcpy_for_census(
+            &mut htoh_both_ok,
+            true,
+            0x1000 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            true,
+            0x4000 as *const std::ffi::c_void,
+            0x10,
+            0,
+            0,
+            16,
+            &ranges,
+        );
+        assert_eq!(htoh_both_ok.memcpy_pinned_collective, 1);
+        assert_eq!(htoh_both_ok.refusal(), None);
+    }
+
+    #[test]
+    fn census_permits_whitelisted_pinned_collective_memcpys() {
+        let pinned_ok = GraphCensus {
+            nodes: 10,
+            kernels: 4,
+            memcpy_device: 2,
+            memcpy_pinned_collective: 4,
+            ..Default::default()
+        };
+        assert_eq!(pinned_ok.refusal(), None);
+        assert!(pinned_ok.describe().contains("pinned_collective=4"));
+
+        // Non-whitelisted host uploads/reads still refuse even when pinned collectives exist.
+        let bad_upload = GraphCensus {
+            memcpy_pinned_collective: 4,
+            memcpy_from_host: 1,
+            ..Default::default()
+        };
+        assert_eq!(bad_upload.refusal(), Some(REASON_HOST_UPLOAD_IN_CAPTURE));
+
+        let bad_read = GraphCensus {
+            memcpy_pinned_collective: 4,
+            memcpy_to_host: 1,
+            ..Default::default()
+        };
+        assert_eq!(bad_read.refusal(), Some(REASON_HOST_READ_IN_CAPTURE));
+
+        // Plain census without pinned collectives omits the extra field in `describe()`.
+        let plain = GraphCensus {
+            nodes: 2,
+            kernels: 2,
+            ..Default::default()
+        };
+        assert!(!plain.describe().contains("pinned_collective="));
     }
 
     /// Off (the default), and on a non-CUDA model: the runner is a pass-through that names why,

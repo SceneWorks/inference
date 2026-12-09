@@ -359,7 +359,8 @@ def qwen21_primary_concurrency_errors(workflow: dict) -> list[str]:
                     "qwen4-mlx", "qwen4-reference",
                     "gemma4-cuda", "gemma4-mlx", "gemma4-reference",
                     "gemma4-verify-tiers-candle", "gemma4-verify-tiers-mlx",
-                    "eng16-chained-denoise-mlx", "eng16-chained-denoise-cuda"}
+                    "eng16-chained-denoise-mlx", "eng16-chained-denoise-cuda",
+                    "dflash2-distill", "candle-tp2-proof"}
                 expected = "inference-real-weights-qwen21-primary-mac" if primary else "inference-real-weights-physical-host"
                 # SW-7202: the full-tier conversions serialize per backend, outside the shared group.
                 if event == "workflow_dispatch" and profile in QWEN38_FULL_TIERS_PROFILES:

@@ -61,6 +61,8 @@ default = []
 test-support = []
 # NVIDIA CUDA backend (the Windows target). MUST NOT be in `default` — it needs the CUDA toolkit.
 cuda = ["candle-checkpoint/cuda", "candle-core/cuda", "candle-nn/cuda", "candle-quant-kernels/cuda", "candle-layers/cuda"]
+# Optional Linux-only NCCL collective backend for multi-GPU tensor parallelism (SW-7362).
+nccl = ["cuda", "candle-core/nccl"]
 # Apple Metal GPU backend.
 metal = ["candle-checkpoint/metal", "candle-core/metal", "candle-nn/metal", "candle-quant-kernels/metal", "candle-layers/metal"]
 # FlashAttention-2 (Windows/CUDA). Implies `cuda` and pulls in `candle-flash-attn`'s fused kernels,

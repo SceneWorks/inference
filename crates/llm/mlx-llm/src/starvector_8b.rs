@@ -235,6 +235,7 @@ impl StarVector8bProvider {
     pub fn load(spec: &LoadSpec) -> CoreResult<Self> {
         let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
         spec.verify_source_pins()?;
+        spec.reject_tensor_parallel("mlx-starvector-8b")?;
         if spec.quantize.is_some() {
             return Err(CoreError::Unsupported(
                 "StarVector-8B MLX does not support load-time quantization".into(),
@@ -262,6 +263,7 @@ impl StarVector8bProvider {
         )
         .map_err(to_core)?;
         spec.verify_source_pins()?;
+        spec.reject_tensor_parallel("mlx-starvector-8b")?;
         Ok(Self {
             speculative_default: core_llm::defaults::MLX.speculative,
             descriptor,

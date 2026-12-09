@@ -634,6 +634,9 @@ pub enum BenchPromptSet {
     DescriberJson,
     /// SceneWorks 7-field condense sampled prompts (`temperature=0.4, top_p=0.9, thinking=off`).
     Condense,
+    /// SceneWorks high-overlap prompt-edit sampled prompts (`temperature=0.4, top_p=0.9,
+    /// thinking=off`, SW-7360).
+    PromptEdit,
     /// H3 prompt-expander T2I structured-output sampled prompts
     /// (`temperature=1.0, top_p=0.95, top_k=20, Constraint::JsonSchema`).
     H3Expand,
@@ -648,16 +651,17 @@ impl BenchPromptSet {
             "qwen38_production" => Ok(Self::Qwen38Production),
             "describer_json" => Ok(Self::DescriberJson),
             "condense" => Ok(Self::Condense),
+            "prompt_edit" => Ok(Self::PromptEdit),
             "h3_expand" => Ok(Self::H3Expand),
             other => Err(format!(
                 "SPECULATIVE_BENCH_PROMPT_SET must be default, prefix_checkpoints, \
-                 qwen38_production, describer_json, condense or h3_expand, got {other}"
+                 qwen38_production, describer_json, condense, prompt_edit or h3_expand, got {other}"
             )),
         }
     }
 
     /// Canonical label (`"default"`, `"prefix_checkpoints"`, `"qwen38_production"`,
-    /// `"describer_json"`, `"condense"`, or `"h3_expand"`).
+    /// `"describer_json"`, `"condense"`, `"prompt_edit"`, or `"h3_expand"`).
     pub fn label(self) -> &'static str {
         match self {
             Self::Default => "default",
@@ -665,6 +669,7 @@ impl BenchPromptSet {
             Self::Qwen38Production => "qwen38_production",
             Self::DescriberJson => "describer_json",
             Self::Condense => "condense",
+            Self::PromptEdit => "prompt_edit",
             Self::H3Expand => "h3_expand",
         }
     }
@@ -677,6 +682,7 @@ impl BenchPromptSet {
             Self::Qwen38Production => qwen38_production_prompt_set(),
             Self::DescriberJson => describer_json_prompt_set(),
             Self::Condense => condense_prompt_set(),
+            Self::PromptEdit => prompt_edit_prompt_set(),
             Self::H3Expand => h3_expand_prompt_set(),
         }
     }
@@ -1002,6 +1008,42 @@ pub fn condense_prompt_set() -> Vec<BenchPrompt> {
             vec![
                 Message::system(CONDENSE_SYSTEM),
                 Message::user(CONDENSE_PORTRAIT_USER),
+            ],
+            None,
+        )
+        .with_sampling(sampling)
+        .with_thinking(BenchThinking::Off),
+    ]
+}
+
+const PROMPT_EDIT_SYSTEM: &str = "Apply the requested targeted edit to the existing image-generation prompt. Keep every unaffected sentence, person label (such as man_1 and woman_1), pose detail, camera framing, composition, and environment clause verbatim. Return only the edited prompt as plain prose.";
+
+const PROMPT_EDIT_LIGHTING_USER: &str = "Existing prompt:\nDocumentary candid color photograph, medium three-quarter shot with shallow focus. woman_1 pauses at an evening tram platform looking right while rain beads along the umbrella rim. She stands upright with a slight lean, weight on her left foot, torso angled frame-right, head level, left arm lowered gripping a bag strap, and right arm raised holding the umbrella handle. woman_1 is positioned frame-left with a glowing tram shelter frame-right. Cool overcast dusk balanced by warm sodium awning bulbs illuminates the rain-slicked cobblestone platform, iron railing, and damp brick arches.\n\nEdit instruction:\nChange the lighting from cool overcast dusk with warm sodium awning bulbs to bright golden-hour late afternoon sunlight casting long warm shadows, and remove the rain so the cobblestone platform is dry. Keep all other details verbatim.";
+
+const PROMPT_EDIT_WARDROBE_USER: &str = "Existing prompt:\nNatural editorial portrait photography, eye-level medium close-up with 50mm framing. man_1 sits on a wooden drafting stool behind a workbench diagonal, leaning forward with chest three-quarters frame-left, left forearm resting on the bench, and right hand lifting brass calipers beside paper blueprints. He wears a faded navy work shirt with rolled sleeves over a gray canvas apron. Soft diffused north window key light fills the warm timber workshop with shelves, brass gauges, and a plaster wall.\n\nEdit instruction:\nReplace his faded navy work shirt and gray canvas apron with a tailored olive wool jacket over a crisp white linen shirt. Keep every other detail verbatim.";
+
+/// Production high-overlap prompt-edit sampled prompts (`temperature=0.4, top_p=0.9,
+/// thinking=off`, SW-7360).
+pub fn prompt_edit_prompt_set() -> Vec<BenchPrompt> {
+    let sampling = production_describer_sampling();
+    vec![
+        BenchPrompt::conversation(
+            "prompt_edit_lighting",
+            PromptClass::Predictable,
+            vec![
+                Message::system(PROMPT_EDIT_SYSTEM),
+                Message::user(PROMPT_EDIT_LIGHTING_USER),
+            ],
+            None,
+        )
+        .with_sampling(sampling)
+        .with_thinking(BenchThinking::Off),
+        BenchPrompt::conversation(
+            "prompt_edit_wardrobe",
+            PromptClass::Predictable,
+            vec![
+                Message::system(PROMPT_EDIT_SYSTEM),
+                Message::user(PROMPT_EDIT_WARDROBE_USER),
             ],
             None,
         )
@@ -4103,6 +4145,8 @@ mod tests {
                     host_syncs: 10,
                     committed_tokens: 26,
                 }),
+                lookup_cascade_steps: 2,
+                lookup_cascade_accepted: 9,
             }),
             ..Default::default()
         };

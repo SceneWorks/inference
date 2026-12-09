@@ -497,6 +497,7 @@ impl JoyCaptionProvider {
     pub fn load(spec: &LoadSpec) -> CoreResult<Self> {
         let _load_cancel = core_llm::install_load_cancel(spec.cancel.clone());
         spec.verify_source_pins()?;
+        spec.reject_tensor_parallel("mlx-joycaption")?;
         if spec.quantize.is_some() {
             return Err(CoreError::Unsupported(
                 "joycaption: load-time quantization is not supported".into(),
@@ -511,6 +512,7 @@ impl JoyCaptionProvider {
         .map_err(to_core)?;
         let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))?;
         spec.verify_source_pins()?;
+        spec.reject_tensor_parallel("mlx-joycaption")?;
         Ok(Self {
             descriptor: descriptor(),
             model,
@@ -1275,5 +1277,34 @@ mod tests {
         );
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED joycaption::tests::the_provider_reports_its_decode_and_the_auto_fallback");
+    }
+
+    #[test]
+    fn joycaption_and_starvector_loaders_reject_tensor_parallel_before_reading_weights() {
+        for tp in [0usize, 2, 3] {
+            let spec =
+                LoadSpec::dense("/nonexistent/should-fail-before-io").with_tensor_parallel(tp);
+            let err = JoyCaptionProvider::load(&spec)
+                .err()
+                .expect("joycaption must fail closed on unsupported tensor_parallel");
+            assert!(
+                matches!(err, CoreError::Unsupported(_)),
+                "expected Unsupported for tp={tp}, got {err:?}"
+            );
+            let sv1 = crate::starvector_1b::StarVector1bProvider::load(&spec)
+                .err()
+                .expect("mlx-starvector-1b must fail closed on unsupported tensor_parallel");
+            assert!(
+                matches!(sv1, CoreError::Unsupported(_)),
+                "expected Unsupported for tp={tp}, got {sv1:?}"
+            );
+            let sv8 = crate::starvector_8b::StarVector8bProvider::load(&spec)
+                .err()
+                .expect("mlx-starvector-8b must fail closed on unsupported tensor_parallel");
+            assert!(
+                matches!(sv8, CoreError::Unsupported(_)),
+                "expected Unsupported for tp={tp}, got {sv8:?}"
+            );
+        }
     }
 }

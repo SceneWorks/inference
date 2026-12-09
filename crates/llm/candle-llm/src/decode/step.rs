@@ -384,6 +384,38 @@ pub trait StepModel {
     /// Where input-id tensors must live.
     fn device(&self) -> &Device;
 
+    /// Additional devices participating in a multi-GPU step (e.g. rank 1 under TP=2, `SW-7362`).
+    ///
+    /// [`GraphRunner`](crate::decode::GraphRunner) checks capture capability, holds
+    /// `enable_cuda_graph_htod_cache` guards, drains recorded context errors on abandoned
+    /// captures, and trims unused graph-pool memory on every device returned here alongside
+    /// [`device`](Self::device).
+    fn extra_graph_devices(&self) -> &[Device] {
+        &[]
+    }
+
+    /// Permanent portable pinned-host address ranges `[start, end)` owned by the model (e.g.
+    /// TP=2 [`PinnedHost`](crate::tp::TpTransport::PinnedHost) collective staging) that
+    /// [`GraphCensus`](crate::decode::graph::GraphCensus) may accept inside captured CUDA graphs
+    /// without refusing them as transient host uploads or reads.
+    fn graph_allowed_host_ranges(&self) -> Vec<(usize, usize)> {
+        Vec::new()
+    }
+
+    /// Whether [`GraphRunner`](crate::decode::GraphRunner) should capture each device in
+    /// [`extra_graph_devices`](Self::extra_graph_devices) as an independent per-rank CUDA graph
+    /// (`exec0` on rank 0, `exec1` on rank 1) launched back-to-back with WDDM queue flushes
+    /// rather than joining them into a single cross-adapter graph via `CUevent` nodes.
+    fn independent_extra_graph_streams(&self) -> bool {
+        false
+    }
+
+    /// Non-blocking check for any latched collective error (e.g. a tripped TP=2 mapped-slab
+    /// watchdog timeout). Models without multi-GPU collectives leave the default no-op.
+    fn check_collective_error(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Logit width.
     fn vocab_size(&self) -> usize;
 

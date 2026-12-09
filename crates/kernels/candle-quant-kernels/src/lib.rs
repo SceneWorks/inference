@@ -102,6 +102,7 @@ pub mod sage_attention;
 pub mod sm120_gate;
 pub mod sol_attention;
 pub mod speculative_verify_kernels;
+pub mod tp2_collective;
 pub mod training_attention;
 pub mod vae_norm_silu_pad;
 pub mod veda_int8;
@@ -223,6 +224,7 @@ pub const NVRTC_SOURCES: &[KernelSource] = &[
     sol_attention::SOURCE,
     media_rope::MEDIA_ROPE_SRC,
     vae_norm_silu_pad::VAE_NORM_SILU_PAD_SRC,
+    tp2_collective::TP2_COLLECTIVE_SRC,
 ];
 pub use sm120_gate::{skip_without_sm120, sm120_required, REQUIRE_SM120_ENV};
 pub use speculative_verify_kernels::{

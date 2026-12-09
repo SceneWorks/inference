@@ -606,6 +606,10 @@ impl Decode for CountingDecode<'_> {
         self.forwards.set(self.forwards.get() + 1);
         self.inner.step(input_ids, cache, offset)
     }
+
+    fn check_collective_error(&self) -> Result<()> {
+        self.inner.check_collective_error()
+    }
 }
 
 #[cfg(test)]
