@@ -162,6 +162,7 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
     let raw = inspect_adapter(&final_file, &targets, mode);
     let ema = inspect_adapter(&output.join("ema").join(ADAPTER), &targets, mode);
     let learned = learned_updates(&first, &raw, &ema, &targets);
+    assert_independent_qkv(&raw);
 
     let request = GenerationRequest {
         prompt: prompt.into(),
@@ -218,6 +219,7 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
         "learning_rate": LEARNING_RATE,
         "rank": RANK,
         "learned_projections": learned,
+        "split_qkv_factors_distinct": true,
         "render_seed": SEED,
         "render_steps": RENDER_STEPS,
         "render_edge": RENDER_EDGE,
@@ -358,6 +360,21 @@ fn learned_updates(
             })
         })
         .collect()
+}
+
+fn assert_independent_qkv(raw: &BTreeMap<String, Vec<f32>>) {
+    // All three projections have the same geometry, so repeated payloads would be
+    // evidence of sharing rather than a difference in how the shapes were stored.
+    for factor in ["lora_A", "lora_B"] {
+        let key = |target| format!("transformer.{target}.{factor}.weight");
+        for (first, second) in [(0, 1), (0, 2), (1, 2)] {
+            let (a, b) = (TARGETS[first], TARGETS[second]);
+            assert!(
+                raw[&key(a)] != raw[&key(b)],
+                "{a} and {b} share their {factor} payload"
+            );
+        }
+    }
 }
 
 fn render(
