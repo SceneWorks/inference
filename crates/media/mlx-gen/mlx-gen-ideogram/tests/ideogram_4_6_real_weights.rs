@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use gen_core_family::ideogram_4_6::artifacts::AffineComponent;
+use gen_core_family::ideogram_4_6::artifacts::{pack_dev_snapshot, AffineComponent, AffineTier};
 use mlx_gen::gen_core::{GenerationMemory, TransformerComponent};
 use mlx_gen::{LoadShape, LoadSpec, OffloadPolicy, Quant, WeightsSource};
 
@@ -84,7 +84,7 @@ fn verifies_registered_magic_prompt() {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn verifies_registered_q4_generation_and_edit() {
-    run_affine(Quant::Q4);
+    run_affine(Quant::Q4, AffineTier::Q4);
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_real_weights::verifies_registered_q4_generation_and_edit");
 }
@@ -92,28 +92,35 @@ fn verifies_registered_q4_generation_and_edit() {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn verifies_registered_q8_generation_and_edit() {
-    run_affine(Quant::Q8);
+    run_affine(Quant::Q8, AffineTier::Q8);
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_real_weights::verifies_registered_q8_generation_and_edit");
 }
 
-fn run_affine(quant: Quant) {
-    let component = |name| {
-        WeightsSource::Dir(PathBuf::from(
-            std::env::var_os(name).unwrap_or_else(|| panic!("missing pinned {name}")),
-        ))
-    };
+fn run_affine(quant: Quant, tier: AffineTier) {
+    let snapshot =
+        PathBuf::from(std::env::var_os("IDEOGRAM_4_6_SNAPSHOT").expect("pinned BF16 snapshot"));
     let output =
         PathBuf::from(std::env::var_os("MODEL_PROOF_OUTPUT_DIR").expect("proof output directory"));
-    let spec = LoadSpec::new(component("IDEOGRAM_4_6_SNAPSHOT"))
+    let installed = tempfile::tempdir().expect("owned affine conversion directory");
+    let pack = installed.path().join("affine-pack");
+    pack_dev_snapshot(&snapshot, &pack, tier).expect("derive the selected gated pack");
+    std::fs::copy(
+        pack.join("ideogram-affine-pack.json"),
+        output.join("ideogram-affine-pack.json"),
+    )
+    .expect("publish affine manifest receipt");
+    let component = |kind| WeightsSource::Dir(pack.join(tier.component_subdir(kind)));
+    let spec = LoadSpec::new(WeightsSource::Dir(snapshot))
+        .with_resolved_route("ideogram_4_6_dev")
         .with_quant(quant)
         .with_component(
             AffineComponent::Transformer.id(),
-            component("IDEOGRAM_4_6_AFFINE_TRANSFORMER"),
+            component(AffineComponent::Transformer),
         )
         .with_component(
             AffineComponent::TextEncoder.id(),
-            component("IDEOGRAM_4_6_AFFINE_TEXT_ENCODER"),
+            component(AffineComponent::TextEncoder),
         )
         .with_offload_policy(OffloadPolicy::Sequential)
         .with_load_shape(LoadShape::DeferredMaterialization);

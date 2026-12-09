@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use candle_gen::gen_core::{LoadSpec, Quant, WeightsSource};
-use gen_core_family::ideogram_4_6::artifacts::AffineComponent;
+use gen_core_family::ideogram_4_6::artifacts::{pack_dev_snapshot, AffineComponent, AffineTier};
 
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
@@ -22,25 +22,16 @@ fn verifies_registered_generation_and_edit() {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn verifies_registered_magic_prompt() {
-    use candle_gen::gen_core::{GenerationMemory, LoadShape, OffloadPolicy, TransformerComponent};
-
-    let output =
-        PathBuf::from(std::env::var_os("MODEL_PROOF_OUTPUT_DIR").expect("proof output directory"));
-    let spec = dev_spec()
-        .with_offload_policy(OffloadPolicy::Sequential)
-        .with_load_shape(LoadShape::DeferredMaterialization);
+    let output = output();
     let generator = candle_gen_ideogram::provider_registry()
         .expect("provider registry")
-        .load("ideogram_4_6_dev", &spec)
+        .load("ideogram_4_6_dev", &dev_spec())
         .expect("registered Ideogram 4.6 model");
-    let memory = GenerationMemory {
-        stage_residency: true,
-        stream_transformer_blocks: true,
-        transformer_window_size: Some(4),
-        transformer_window_component: Some(TransformerComponent::Dit),
-        ..Default::default()
-    };
-    gen_core_testkit::ideogram_4_6_probe::run_magic_prompt(generator.as_ref(), &output, memory);
+    gen_core_testkit::ideogram_4_6_probe::run_magic_prompt(
+        generator.as_ref(),
+        &output,
+        Default::default(),
+    );
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_magic_prompt");
 }
@@ -55,22 +46,34 @@ fn dev_spec() -> LoadSpec {
     LoadSpec::new(snapshot("IDEOGRAM_4_6_SNAPSHOT")).with_resolved_route("ideogram_4_6_dev")
 }
 
-fn affine_spec(quant: Quant) -> LoadSpec {
-    dev_spec()
-        .with_quant(quant)
-        .with_component(
-            AffineComponent::Transformer.id(),
-            snapshot("IDEOGRAM_4_6_AFFINE_TRANSFORMER"),
-        )
-        .with_component(
-            AffineComponent::TextEncoder.id(),
-            snapshot("IDEOGRAM_4_6_AFFINE_TEXT_ENCODER"),
-        )
+fn output() -> PathBuf {
+    PathBuf::from(std::env::var_os("MODEL_PROOF_OUTPUT_DIR").expect("proof output directory"))
+}
+
+fn run_affine(quant: Quant, tier: AffineTier, label: &str) {
+    let mut spec = dev_spec().with_quant(quant);
+    let WeightsSource::Dir(source) = &spec.weights else {
+        unreachable!("pinned snapshot")
+    };
+    let installed = tempfile::tempdir().expect("owned affine conversion directory");
+    let pack = installed.path().join("affine-pack");
+    pack_dev_snapshot(source, &pack, tier).expect("derive the selected gated pack");
+    for component in [AffineComponent::Transformer, AffineComponent::TextEncoder] {
+        spec = spec.with_component(
+            component.id(),
+            WeightsSource::Dir(pack.join(tier.component_subdir(component))),
+        );
+    }
+    std::fs::copy(
+        pack.join("ideogram-affine-pack.json"),
+        output().join("ideogram-affine-pack.json"),
+    )
+    .expect("publish affine manifest receipt");
+    run_variant(spec, label);
 }
 
 fn run_variant(spec: LoadSpec, tier: &str) {
-    let output =
-        PathBuf::from(std::env::var_os("MODEL_PROOF_OUTPUT_DIR").expect("proof output directory"));
+    let output = output();
     let generator = candle_gen_ideogram::provider_registry()
         .expect("provider registry")
         .load("ideogram_4_6_dev", &spec)
@@ -100,7 +103,7 @@ fn run_variant(spec: LoadSpec, tier: &str) {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn verifies_registered_q4_generation_and_edit() {
-    run_variant(affine_spec(Quant::Q4), "q4");
+    run_affine(Quant::Q4, AffineTier::Q4, "q4");
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_q4_generation_and_edit");
 }
@@ -108,7 +111,7 @@ fn verifies_registered_q4_generation_and_edit() {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn verifies_registered_q8_generation_and_edit() {
-    run_variant(affine_spec(Quant::Q8), "q8");
+    run_affine(Quant::Q8, AffineTier::Q8, "q8");
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_q8_generation_and_edit");
 }
