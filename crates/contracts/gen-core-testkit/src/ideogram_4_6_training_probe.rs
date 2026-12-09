@@ -2,7 +2,7 @@
 //! Invoke only from a registered, ignored model-proof body.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gen_core::train::{TrainingItem, TrainingProgress, TrainingRequest};
 use gen_core::weightsmeta::{
@@ -18,6 +18,7 @@ use gen_core_train::ideogram_4_6::{
     adapters, default_training_config, resolve_targets, Target, FAMILY, OPTIONS_KEY, TRAINER_ID,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 const TRAIN_EDGE: u32 = 256;
 const RENDER_EDGE: u32 = 256;
@@ -51,20 +52,22 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
     std::fs::create_dir_all(output).expect("private proof output directory");
     assert!(
         [
-            ADAPTER,
-            FIRST_STEP,
             "target.png",
             "base.png",
             "lora.png",
             "guided.png",
             "ema.png",
-            "metrics.json",
-            "ema/trained.safetensors"
+            "metrics.json"
         ]
         .iter()
         .all(|name| !output.join(name).exists()),
         "proof output directory already contains results"
     );
+    // Learned weights and resume bundles belong to the private case workspace.
+    let private = tempfile::Builder::new()
+        .prefix("ideogram-dev-train-")
+        .tempdir_in(output.parent().expect("private proof case workspace"))
+        .expect("private training checkpoint directory");
 
     let target = output.join("target.png");
     save_rgb(&target, &fixture(false));
@@ -109,7 +112,7 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
     let request = TrainingRequest {
         items: vec![training_item],
         config,
-        output_dir: output.to_owned(),
+        output_dir: private.path().to_owned(),
         file_name: ADAPTER.into(),
         trigger_words: Vec::new(),
         cancel: Default::default(),
@@ -153,7 +156,8 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
         "training warnings: {:?}",
         training.warnings
     );
-    let final_file = output.join(ADAPTER);
+    let final_file = private.path().join(ADAPTER);
+    let ema_file = private.path().join("ema").join(ADAPTER);
     assert_eq!(
         training
             .output
@@ -162,11 +166,20 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
             .expect("published adapter"),
         final_file.canonicalize().expect("named proof adapter"),
     );
-    let first = inspect_adapter(&output.join(FIRST_STEP), &targets, mode);
+    let first = inspect_adapter(&private.path().join(FIRST_STEP), &targets, mode);
     let raw = inspect_adapter(&final_file, &targets, mode);
-    let ema = inspect_adapter(&output.join("ema").join(ADAPTER), &targets, mode);
+    let ema = inspect_adapter(&ema_file, &targets, mode);
     let learned = learned_updates(&first, &raw, &ema, &targets);
     assert_independent_qkv(&raw);
+    let raw_identity = adapter_identity(&final_file);
+    let ema_identity = adapter_identity(&ema_file);
+    let terminal = private
+        .path()
+        .join(format!("trained-step{TRAIN_STEPS:06}.resume.safetensors"));
+    let terminal_meta = gen_core::safetensors_file_metadata(&terminal)
+        .expect("terminal resume bundle exists with a valid header");
+    assert_eq!(terminal_meta["step"], TRAIN_STEPS.to_string());
+    assert_eq!(terminal_meta["update_idx"], TRAIN_STEPS.to_string());
 
     // MLX's native stream route requires matching load and request residency settings.
     // Candle uses its resident entry point for this proof, with the runner's own memory gate.
@@ -207,15 +220,7 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
         ..Default::default()
     };
     let base = render(registry, &spec, &request, backend);
-    let mut overlay = LoadSpec::new(WeightsSource::Dir(snapshot.to_owned()))
-        .with_resolved_route(TRAINER_ID)
-        .with_adapters(vec![AdapterSpec::new(final_file, 1.0, AdapterKind::Lora)]);
-    overlay
-        .prepare_file_sources()
-        .expect("seal the trained adapter for its reload");
-    let adapted_spec = spec
-        .reconfigured_adapters_from(&overlay)
-        .expect("retain the base replay's exact route, sources and residency settings");
+    let adapted_spec = overlay(&spec, final_file);
     let adapted = render(registry, &adapted_spec, &request, backend);
     let (pixels_changed, peak_channel_change, mean_channel_change) =
         require_image_delta("trained LoRA", &base, &adapted);
@@ -227,19 +232,7 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
     let (guided_pixels_changed, guided_peak_channel_change, guided_mean_channel_change) =
         require_image_delta("adapted LoRA guidance", &adapted, &guided);
 
-    let mut ema_overlay = LoadSpec::new(WeightsSource::Dir(snapshot.to_owned()))
-        .with_resolved_route(TRAINER_ID)
-        .with_adapters(vec![AdapterSpec::new(
-            output.join("ema").join(ADAPTER),
-            1.0,
-            AdapterKind::Lora,
-        )]);
-    ema_overlay
-        .prepare_file_sources()
-        .expect("seal the trained EMA adapter for its reload");
-    let ema_spec = spec
-        .reconfigured_adapters_from(&ema_overlay)
-        .expect("retain the base settings for EMA replay");
+    let ema_spec = overlay(&spec, ema_file);
     let ema_image = render(registry, &ema_spec, &request, backend);
     let (ema_pixels_changed, ema_peak_channel_change, ema_mean_channel_change) =
         require_image_delta("trained EMA LoRA", &base, &ema_image);
@@ -259,6 +252,9 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
         "rank": RANK,
         "learned_projections": learned,
         "split_qkv_factors_distinct": true,
+        "raw_adapter": raw_identity,
+        "ema_adapter": ema_identity,
+        "terminal_resume_step": TRAIN_STEPS,
         "render_seed": SEED,
         "render_steps": RENDER_STEPS,
         "render_edge": RENDER_EDGE,
@@ -280,6 +276,23 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
         serde_json::to_vec_pretty(&metrics).expect("serialize proof evidence"),
     )
     .expect("write proof evidence after training and fresh render assertions");
+}
+
+fn overlay(base: &LoadSpec, adapter: PathBuf) -> LoadSpec {
+    let mut overlay = LoadSpec::new(base.weights.clone())
+        .with_resolved_route(TRAINER_ID)
+        .with_adapters(vec![AdapterSpec::new(adapter, 1.0, AdapterKind::Lora)]);
+    overlay
+        .prepare_file_sources()
+        .expect("seal the trained adapter for its reload");
+    base.reconfigured_adapters_from(&overlay)
+        .expect("retain the base replay's route, sources and residency settings")
+}
+
+fn adapter_identity(path: &Path) -> Value {
+    let bytes = std::fs::read(path).expect("read the validated LoRA artifact for its receipt");
+    assert!(bytes.len() as u64 <= MAX_ADAPTER_BYTES);
+    json!({ "bytes": bytes.len(), "sha256": format!("{:x}", Sha256::digest(&bytes)) })
 }
 
 fn fixture(square: bool) -> Image {

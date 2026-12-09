@@ -12,13 +12,13 @@ use candle_gen::gen_core::{
         TrainingReport, TrainingRequest,
     },
     AdapterKind, AdapterSpec, Conditioning, GenerationMemory, GenerationOutput, GenerationRequest,
-    Image, LoadSpec, Precision, WeightsSource,
+    Generator, Image, LoadSpec, Precision, WeightsSource,
 };
 use candle_gen::quant::AdaptLinear;
 use candle_gen::train::{
     checkpoint::{
         checkpoint_filename, file_stem, find_latest_resume, load_resume_with_state,
-        save_resume_with_state,
+        save_resume_with_state, ResumeMeta,
     },
     dataset::decode_rgb_oriented,
     flow_match::{
@@ -49,6 +49,22 @@ use crate::transformer::Ideogram4Transformer;
 
 fn error(detail: impl std::fmt::Display) -> CandleError {
     CandleError::Msg(format!("{TRAINER_ID} trainer: {detail}"))
+}
+
+fn validate_resume_cursor(resume: ResumeMeta, file_step: u32, cfg: &TrainingConfig) -> Result<()> {
+    let accum = cfg.gradient_accumulation;
+    if resume.step == 0
+        || resume.step != file_step
+        || resume.step > cfg.steps
+        || (resume.step != cfg.steps && !resume.step.is_multiple_of(accum))
+        || resume.update_idx != resume.step.div_ceil(accum)
+    {
+        return Err(error(format!(
+            "invalid resume cursor at step {} with {} optimizer updates (checkpoint step {file_step})",
+            resume.step, resume.update_idx
+        )));
+    }
+    Ok(())
 }
 
 pub struct Ideogram46Trainer {
@@ -509,14 +525,7 @@ impl OptimizerState {
 }
 
 impl Ideogram46Trainer {
-    fn render_preview(
-        &self,
-        req: &TrainingRequest,
-        plan: &TrainingPlan,
-        checkpoint: &Path,
-        prompt: &str,
-        seed: u64,
-    ) -> Result<Image> {
+    fn preview_renderer(&self, checkpoint: &Path) -> Result<Box<dyn Generator>> {
         // Compose an ephemeral, sealed adapter with the trainer's admitted base snapshot.
         let mut preview = LoadSpec::new(self.spec.weights.clone())
             .with_resolved_route(TRAINER_ID)
@@ -527,7 +536,16 @@ impl Ideogram46Trainer {
             )]);
         preview.prepare_file_sources()?;
         let spec = self.spec.reconfigured_adapters_from(&preview)?;
-        let renderer = crate::load_dev(&spec)?;
+        Ok(crate::load_dev(&spec)?)
+    }
+
+    fn render_preview(
+        renderer: &dyn Generator,
+        req: &TrainingRequest,
+        plan: &TrainingPlan,
+        prompt: &str,
+        seed: u64,
+    ) -> Result<Image> {
         let mut request = if plan.mode == TrainingMode::Edit {
             reference_request(
                 prompt,
@@ -570,12 +588,27 @@ impl Ideogram46Trainer {
         let checkpoint = temp.path().join("preview.safetensors");
         save_adapter(&checkpoint, plan, set, &HashMap::new())?;
         let prompts = &req.config.sample_prompts[..req.config.sample_prompts.len().min(4)];
+        let renderer = match self.preview_renderer(&checkpoint) {
+            Ok(renderer) => renderer,
+            Err(err) => {
+                if !req.cancel.is_cancelled() {
+                    for index in 0..prompts.len() {
+                        warnings.push(gen_core::train::preview_sample_failed(
+                            step,
+                            index as u32 + 1,
+                            &err,
+                        ));
+                    }
+                }
+                return Ok(());
+            }
+        };
         for (index, prompt) in prompts.iter().enumerate() {
             if req.cancel.is_cancelled() {
                 break;
             }
             let seed = sample_seed(req.config.seed, step, index);
-            match self.render_preview(req, plan, &checkpoint, prompt, seed) {
+            match Self::render_preview(renderer.as_ref(), req, plan, prompt, seed) {
                 Ok(image) => on_progress(TrainingProgress::Sample {
                     step,
                     index: index as u32 + 1,
@@ -591,6 +624,7 @@ impl Ideogram46Trainer {
                 )),
             }
         }
+        crate::synchronized_release(renderer, || self.device.synchronize())?;
         Ok(())
     }
 
@@ -605,11 +639,30 @@ impl Ideogram46Trainer {
         let plan = self.plan(req)?;
         let cfg = &req.config;
         on_progress(TrainingProgress::Preparing);
-        self.admit(cfg, &plan)?;
-        let fingerprint = request_fingerprint(req)?;
         let stem = file_stem(&req.file_name);
+        let resume_checkpoint = if cfg.resume {
+            let checkpoint = find_latest_resume(&req.output_dir, stem).ok_or_else(|| {
+                error(format!(
+                    "no resume checkpoint for {stem:?} in {}",
+                    req.output_dir.display()
+                ))
+            })?;
+            Some(checkpoint)
+        } else {
+            None
+        };
+        self.admit(cfg, &plan)?;
+        // The shared checkpoint binds the input files, training config and optimizer. Include
+        // the Dev trajectory settings that differ from the generic sampler's config surface.
+        let fingerprint = format!(
+            "{TRAINER_ID}/v1;{};{};{};{:?}",
+            request_fingerprint(req)?,
+            self.receipt.route.revision,
+            cfg.batch_size,
+            plan.recipe,
+        );
         on_progress(TrainingProgress::LoadingModel);
-        let (cache, empty, live_vae) = self.cache(req, &plan, on_progress)?;
+        let (cache, empty, mut live_vae) = self.cache(req, &plan, on_progress)?;
         candle_gen::check_cancel(&req.cancel)?;
         let mut dit =
             dev::load_transformer(&self.root, &self.device, &[], GenerationMemory::default())?;
@@ -645,22 +698,17 @@ impl Ideogram46Trainer {
         };
         let mut steps_run = 0;
         let mut last_loss = 0.0;
-        if let Some((path, _)) = cfg
-            .resume
-            .then(|| find_latest_resume(&req.output_dir, stem))
-            .flatten()
-        {
+        if let Some((path, file_step)) = resume_checkpoint {
             let (resume, mut ema) =
                 load_resume_with_state(&path, &mut state.optimizer, &set, cfg, &fingerprint)?;
-            if resume.step > cfg.steps {
-                return Err(error(format!(
-                    "resume step {} exceeds {} requested steps",
-                    resume.step, cfg.steps
-                )));
-            }
+            validate_resume_cursor(resume, file_step, cfg)?;
             // The scalar is training-report state, not a factor or an EMA weight.
-            if let Some(saved_loss) = ema.remove("last_loss") {
-                last_loss = saved_loss.to_scalar::<f32>()?;
+            last_loss = ema
+                .remove("last_loss")
+                .ok_or_else(|| error("resume checkpoint is missing the last loss"))?
+                .to_scalar::<f32>()?;
+            if !last_loss.is_finite() {
+                return Err(error("resume checkpoint has a non-finite last loss"));
             }
             restore_ema(
                 &mut ema,
@@ -676,6 +724,7 @@ impl Ideogram46Trainer {
         let schedule =
             item_major_schedule(TRAINER_ID, cache.len(), &cfg.training_buckets(), cfg.seed)?;
         let mut resume_due = false;
+        let mut checkpoint_step = steps_run;
         'train: for step in steps_run.saturating_add(1)..=cfg.steps {
             let mut gradient = None;
             let mut loss = 0.0;
@@ -758,14 +807,6 @@ impl Ideogram46Trainer {
                 total: cfg.steps,
                 loss: last_loss,
             });
-            if cfg.sample_every > 0
-                && step.is_multiple_of(cfg.sample_every)
-                && !cfg.sample_prompts.is_empty()
-                && !req.cancel.is_cancelled()
-            {
-                create_output_dir(&req.output_dir)?;
-                self.sample_previews(req, &plan, &set, step, on_progress, warnings)?;
-            }
             if cfg.save_every > 0 && step.is_multiple_of(cfg.save_every) && step < cfg.steps {
                 resume_due = true;
                 if state.pending != 0 {
@@ -779,15 +820,48 @@ impl Ideogram46Trainer {
                     on_progress(TrainingProgress::Checkpoint { step });
                 }
             }
-            if resume_due && state.pending == 0 {
+            if state.pending == 0 && (resume_due || step == cfg.steps) {
                 save_state(req, &plan, &set, &state, steps_run, last_loss, &fingerprint)?;
+                checkpoint_step = steps_run;
                 on_progress(TrainingProgress::Checkpoint { step: steps_run });
                 resume_due = false;
+            }
+            if cfg.sample_every > 0
+                && step.is_multiple_of(cfg.sample_every)
+                && !cfg.sample_prompts.is_empty()
+                && !req.cancel.is_cancelled()
+            {
+                // Reuse the production route while its weights have the device to themselves.
+                // The factor handles and optimizer state remain resident for exact continuation.
+                crate::synchronized_release((dit, live_vae.take()), || self.device.synchronize())?;
+                create_output_dir(&req.output_dir)?;
+                self.sample_previews(req, &plan, &set, step, on_progress, warnings)?;
+                if step == cfg.steps || req.cancel.is_cancelled() {
+                    break;
+                }
+                self.receipt.ensure_unchanged()?;
+                dit = dev::load_transformer(
+                    &self.root,
+                    &self.device,
+                    &[],
+                    GenerationMemory::default(),
+                )?;
+                set.reattach_peft_lora(&mut TargetHost {
+                    dit: &mut dit,
+                    targets: &plan.targets,
+                })?;
+                if !cfg.cache_latents {
+                    live_vae = Some(dev::load_vae(&self.root, &self.device, true, false)?);
+                }
             }
         }
 
         if steps_run == 0 {
             return Err(CandleError::Canceled);
+        }
+        if state.pending == 0 && steps_run > checkpoint_step {
+            save_state(req, &plan, &set, &state, steps_run, last_loss, &fingerprint)?;
+            on_progress(TrainingProgress::Checkpoint { step: steps_run });
         }
         // Publish any fully computed microbatches after a cancel. The resume cursor stays
         // at the last scheduled update, because this shortened window is not replayable
@@ -870,5 +944,26 @@ impl Trainer for Ideogram46Trainer {
         let mut warnings = Vec::new();
         let output = self.train_inner(req, on_progress, &mut warnings)?;
         Ok(TrainingReport { output, warnings })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_accepts_complete_updates_and_short_terminal_accumulation() {
+        let cfg = TrainingConfig {
+            steps: 5,
+            gradient_accumulation: 3,
+            ..Default::default()
+        };
+        let cursor = |step, update_idx| ResumeMeta { step, update_idx };
+        assert!(validate_resume_cursor(cursor(3, 1), 3, &cfg).is_ok());
+        assert!(validate_resume_cursor(cursor(5, 2), 5, &cfg).is_ok());
+        assert!(validate_resume_cursor(cursor(2, 1), 2, &cfg).is_err());
+        assert!(validate_resume_cursor(cursor(3, 1), 5, &cfg).is_err());
+        assert!(validate_resume_cursor(cursor(5, 1), 5, &cfg).is_err());
+        assert!(validate_resume_cursor(cursor(6, 2), 6, &cfg).is_err());
     }
 }

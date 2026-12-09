@@ -1069,6 +1069,48 @@ impl LoraSet {
             .collect()
     }
 
+    /// Reattach existing FP32 PEFT factors after reloading the frozen host. The optimizer retains
+    /// these same `Var` handles, including any accumulated gradients for the next update.
+    pub fn reattach_peft_lora(&self, host: &mut dyn AdaptLoraHost) -> Result<()> {
+        if self.kind != AdapterKind::Lora || self.targets.is_empty() {
+            return Err(CandleError::Msg(
+                "expected existing PEFT LoRA factors".into(),
+            ));
+        }
+        let mut targets = self
+            .targets
+            .iter()
+            .map(|target| (target.path.as_str(), target))
+            .collect::<std::collections::HashMap<_, _>>();
+        host.visit_adapt_lora_mut(&mut |path, linear| {
+            let Some(target) = targets.remove(path) else {
+                return Ok(());
+            };
+            let [("lora_A.weight", down), ("lora_B.weight", up)] = target.factors.as_slice() else {
+                return Err(CandleError::Msg(format!("invalid PEFT factors for {path}")));
+            };
+            let (out, input) = linear.base_shape();
+            let rank = self.rank as usize;
+            if down.dims() != [rank, input] || up.dims() != [out, rank] {
+                return Err(CandleError::Msg(format!(
+                    "PEFT factor shape does not match {path}"
+                )));
+            }
+            linear.push_trainable_peft_lora(
+                down.as_tensor().clone(),
+                up.as_tensor().clone(),
+                self.scale(),
+            );
+            Ok(())
+        })?;
+        if !targets.is_empty() {
+            return Err(CandleError::Msg(
+                "reloaded host is missing PEFT projections".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Restore trainable factors from a resume tensor map, rejecting any missing, extra, or
     /// shape-incompatible key so a changed target-module config cannot resume an inert surface.
     pub fn restore_named(&self, saved: &HashMap<String, Tensor>) -> Result<()> {
