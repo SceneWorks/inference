@@ -125,13 +125,23 @@ impl Kl2dHooks for VaeAttentionBudget {
     }
 }
 
+fn reference_encode_tile_edge(width: u32, height: u32, stage_residency: bool) -> Option<usize> {
+    // At 2048², one dense F32 GroupNorm temporary in the width-128 input stage is already 2 GiB.
+    // Above that area, staged encoding computes global statistics one group at a time and applies
+    // them to halo tiles. The VAE's mid attention still sees the whole reference.
+    let area = u64::from(width) * u64::from(height);
+    (stage_residency && area > 2048 * 2048)
+        .then_some(crate::memory_strategy::DECODE_TILE_EDGE as usize)
+}
+
 fn encode_references(
     vae: &AutoencoderKl2d,
     plan: &Plan<'_>,
     req: &GenerationRequest,
     device: &Device,
 ) -> CResult<Tensor> {
-    let hooks = VaeAttentionBudget(attention_score_budget(req.memory.unwrap_or_default()));
+    let memory = req.memory.unwrap_or_default();
+    let hooks = VaeAttentionBudget(attention_score_budget(memory));
     let (shift, scale) = reference_latent_norm();
     let patch = REFERENCE_PATCH_SIZE;
     let dims = (1, 1, patch * patch * crate::config::LATENT_CHANNELS);
@@ -152,7 +162,23 @@ fn encode_references(
             .permute((0, 3, 1, 2))?
             .contiguous()?
             .to_dtype(DType::BF16)?;
-        let z = vae.encode_mean_unpacked_nchw(&nchw, &hooks)?;
+        let tile_edge =
+            reference_encode_tile_edge(image.width, image.height, memory.stage_residency);
+        let z = if let Some(tile_edge) = tile_edge {
+            candle_gen::execution::policy(
+                "ideogram_4_6_reference_vae_tiling",
+                serde_json::json!({
+                    "width": image.width,
+                    "height": image.height,
+                    "tile_edge": tile_edge,
+                }),
+            );
+            vae.encode_moments_nchw_tiled(&nchw, tile_edge, Some(&req.cancel), &hooks)?
+                .narrow(1, 0, crate::config::LATENT_CHANNELS)?
+                .contiguous()?
+        } else {
+            vae.encode_mean_unpacked_nchw(&nchw, &hooks)?
+        };
         crate::observe_component_precision("vae_encoder", z.device(), z.dtype());
         let z = pack_reference(&z.to_dtype(DType::F32)?, patch)?;
         packed_references.push(z.broadcast_sub(&shift)?.broadcast_div(&scale)?);
@@ -473,6 +499,22 @@ mod tests {
         let budget = candle_gen::attention::attention_budget_from_usize(capped.attention_budget());
         let large = (4096 / crate::config::AE_SCALE).pow(2) as u64;
         assert_eq!(budget.query_block_rows(large, large), 256);
+    }
+
+    #[test]
+    fn only_large_staged_references_use_spatial_encoding_tiles() {
+        let tile_edge = crate::memory_strategy::DECODE_TILE_EDGE as usize;
+        assert_eq!(reference_encode_tile_edge(288, 256, true), None);
+        assert_eq!(reference_encode_tile_edge(2048, 2048, true), None);
+        assert_eq!(reference_encode_tile_edge(4096, 4096, false), None);
+        assert_eq!(
+            reference_encode_tile_edge(4096, 4096, true),
+            Some(tile_edge)
+        );
+        assert_eq!(
+            reference_encode_tile_edge(8192, 2048, true),
+            Some(tile_edge)
+        );
     }
 
     #[test]
