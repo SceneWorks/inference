@@ -165,6 +165,7 @@ pub enum FamilyExtensionKind {
     /// FLUX 3 reference-output sizing and caption-only spatial layout controls (`Flux3Extension`).
     Flux3,
     /// Ideogram 4.6 edit compositing and logit-normal sampler controls.
+    #[serde(rename = "ideogram_4_6")]
     Ideogram46,
     /// MiniMax-H3-Image explicit sampler parameters (`H3Extension::image_sampler`).
     H3ImageSampler,

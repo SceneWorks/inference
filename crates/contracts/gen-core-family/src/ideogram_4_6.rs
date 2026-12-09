@@ -468,7 +468,7 @@ mod tests {
             ..GenerationRequest::default()
         };
         let plan = plan_request(&req).unwrap();
-        let want = [
+        let want: [f64; 13] = [
             0.000_123_395,
             0.008_084_599,
             0.020_339_562,
@@ -488,7 +488,7 @@ mod tests {
         assert!(times.windows(2).all(|w| w[0] < w[1]));
         for (actual, expected) in times.into_iter().zip(want) {
             assert!(
-                (actual - expected).abs() <= 1.0e-7,
+                (f64::from(actual) - expected).abs() <= 1.0e-7,
                 "actual {actual}, expected {expected}"
             );
         }
@@ -534,6 +534,10 @@ mod tests {
             max_count: 1,
             ..Capabilities::default()
         };
+        assert_eq!(
+            serde_json::to_value(FamilyExtensionKind::Ideogram46).unwrap(),
+            "ideogram_4_6"
+        );
         let patch: Ideogram46Extension =
             serde_json::from_str(r#"{"snapback":false,"mu":1.5}"#).unwrap();
         let mut req = GenerationRequest {

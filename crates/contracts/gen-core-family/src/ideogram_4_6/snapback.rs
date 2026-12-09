@@ -265,6 +265,7 @@ const XYZ_TO_RGB: [[f64; 3]; 3] = [
 const LAB_LATTICE: usize = 33;
 const LAB_UNIT: i32 = 1 << 14;
 const LAB_FRACTIONS: usize = 16;
+const LAB_CELL: usize = LAB_UNIT as usize / (LAB_LATTICE - 1);
 const LAB_WEIGHT: i32 = (LAB_FRACTIONS * LAB_FRACTIONS * LAB_FRACTIONS) as i32;
 
 fn lattice_index(r: usize, g: usize, b: usize) -> usize {
@@ -313,9 +314,9 @@ fn to_lab(rgb: &[u8]) -> [f32; 3] {
     // Interpolate the eight enclosing colors with four fractional bits per coordinate.
     let coordinates = [rgb[0], rgb[1], rgb[2]].map(|v| {
         let fixed = (f32::from(v) * (LAB_UNIT as f32 / 255.0)).round_ties_even() as usize;
-        let cell = fixed / 512;
+        let cell = fixed / LAB_CELL;
         let upper = (cell + 1).min(LAB_LATTICE - 1);
-        let fraction = fixed / 32 % LAB_FRACTIONS;
+        let fraction = fixed % LAB_CELL / (LAB_CELL / LAB_FRACTIONS);
         [(cell, LAB_FRACTIONS - fraction), (upper, fraction)]
     });
     let mut sum = [0; 3];
