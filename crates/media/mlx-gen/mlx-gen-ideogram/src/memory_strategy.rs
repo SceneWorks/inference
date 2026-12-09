@@ -378,7 +378,14 @@ pub fn production_calibration_fingerprint(
     artifact_tier: Option<Quant>,
 ) -> Option<String> {
     if provider_id == crate::dev::MODEL_ID && artifact_tier.is_some() {
-        return None;
+        let tier = match artifact_tier? {
+            Quant::Q4 => "q4",
+            Quant::Q8 => "q8",
+            _ => return None,
+        };
+        return Some(format!(
+            "ideogram4-mlx-registry-behavior-v1-dev-bf16-{tier}-affine-g64"
+        ));
     }
     MEMORY_PROFILE
         .fingerprint?
@@ -595,8 +602,8 @@ pub(crate) fn dev_runtime_facts(
     spec: &LoadSpec,
     snapshot: &crate::loader::DevSnapshot,
 ) -> CoreResult<RouteMemoryRuntimeFacts> {
-    let calibration = if clean_base(spec) && spec.quantize.is_none() {
-        production_calibration_fingerprint(crate::dev::MODEL_ID, None)
+    let calibration = if clean_base(spec) {
+        production_calibration_fingerprint(crate::dev::MODEL_ID, spec.quantize)
             .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape))
     } else {
         None
