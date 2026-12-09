@@ -1,10 +1,12 @@
 //! Shared real-weight workflow for the two registered Ideogram 4.6 providers.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use gen_core::{
     Conditioning, GenerationMemory, GenerationOutput, GenerationRequest, Generator,
-    Ideogram46Extension, Image, Progress,
+    Ideogram46Extension, Image, Progress, PromptEnhancementOutcome, PromptEnhancementReport,
+    PromptEnhancementSink,
 };
 
 const STEPS: u32 = 12;
@@ -162,6 +164,158 @@ pub fn run_with_memory(generator: &dyn Generator, output: &Path, memory: Option<
         serde_json::to_vec_pretty(&metrics).expect("serialize evidence"),
     )
     .expect("write metrics");
+}
+
+/// Qualify the optional adapted encoder and verify that every exit leaves base conditioning intact.
+pub fn run_magic_prompt(generator: &dyn Generator, output: &Path, memory: GenerationMemory) {
+    assert_eq!(generator.descriptor().id, "ideogram_4_6_dev");
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&reports);
+    let raw = GenerationRequest {
+        prompt: "A red ceramic vase on an ochre tabletop.".into(),
+        width: 288,
+        height: 256,
+        seed: Some(SEED),
+        memory: Some(memory),
+        prompt_enhancement: PromptEnhancementSink::new(move |report| {
+            sink.lock().unwrap().push(report);
+        }),
+        ..Default::default()
+    };
+    let unadapted = render(generator, &raw, (288, 256));
+    let baseline = reports.lock().unwrap().remove(0);
+    assert_eq!(
+        baseline,
+        PromptEnhancementReport::absent(raw.prompt.as_str())
+    );
+
+    let scene = GenerationRequest {
+        enhance_prompt: true,
+        ..raw.clone()
+    };
+    save(
+        output,
+        "magic-generation.png",
+        render(generator, &scene, (288, 256)),
+    );
+    let scene_report = reports.lock().unwrap().remove(0);
+    assert_enhanced(&scene_report, &scene, "text_to_image");
+    let scene_caption: serde_json::Value =
+        serde_json::from_str(&scene_report.effective_prompt).expect("valid scene JSON");
+    assert!(scene_caption["high_level_description"].is_string());
+    assert!(scene_caption["compositional_deconstruction"].is_object());
+
+    let edit = GenerationRequest {
+        prompt: "Replace the red square in image 1 with a circle in the color shown in image 2. Preserve the background.".into(),
+        width: 0,
+        height: 0,
+        conditioning: vec![Conditioning::MultiReference {
+            images: vec![reference(300, 264, false), reference(320, 256, true)],
+        }],
+        ..scene.clone()
+    };
+    save(
+        output,
+        "magic-edit.png",
+        render(generator, &edit, (300, 264)),
+    );
+    let edit_report = reports.lock().unwrap().remove(0);
+    assert_enhanced(&edit_report, &edit, "image_to_image");
+    let edit_caption: serde_json::Value =
+        serde_json::from_str(&edit_report.effective_prompt).expect("valid edit JSON");
+    assert!(edit_caption["instruction_caption"]["high_level_instruction"].is_string());
+
+    let rejected = GenerationRequest {
+        prompt_enhancement: PromptEnhancementSink::new_fallible(|report| {
+            assert_eq!(report.outcome, PromptEnhancementOutcome::Enhanced);
+            Err(gen_core::Error::Msg(
+                "proof effective caption rejected".into(),
+            ))
+        }),
+        ..edit.clone()
+    };
+    let error = generator
+        .generate(&rejected, &mut |progress| {
+            assert!(
+                !matches!(progress, Progress::Step { .. }),
+                "screening must precede denoising"
+            );
+        })
+        .expect_err("caption consumer refusal must stop generation");
+    assert!(error
+        .to_string()
+        .contains("proof effective caption rejected"));
+
+    let truncated = GenerationRequest {
+        enhance_max_tokens: Some(1),
+        ..scene.clone()
+    };
+    assert!(generator
+        .generate(&truncated, &mut |progress| {
+            assert!(
+                !matches!(progress, Progress::Step { .. }),
+                "truncated caption must stop generation"
+            );
+        })
+        .is_err());
+
+    let cancelled = GenerationRequest {
+        cancel: gen_core::CancelFlag::new(),
+        ..scene
+    };
+    let mut decoding_began = false;
+    let error = generator
+        .generate(&cancelled, &mut |progress| {
+            assert!(
+                !matches!(progress, Progress::Step { .. }),
+                "cancelled caption must stop generation"
+            );
+            if matches!(progress, Progress::Upsampling { tokens, .. } if tokens > 0) {
+                decoding_began = true;
+                cancelled.cancel.cancel();
+            }
+        })
+        .expect_err("cancel during adapted token generation");
+    assert!(
+        decoding_began,
+        "proof cancellation must reach the adapted decoder"
+    );
+    assert!(matches!(error, gen_core::Error::Canceled), "{error}");
+
+    assert!(
+        reports.lock().unwrap().is_empty(),
+        "failed expansion emitted a caption"
+    );
+    let after = render(generator, &raw, (288, 256));
+    assert_eq!(
+        unadapted, after,
+        "adapted weights changed base conditioning"
+    );
+    let raw_report = reports.lock().unwrap().remove(0);
+    assert_eq!(raw_report, baseline);
+    let metrics = serde_json::json!({
+        "model": generator.descriptor().id,
+        "seed": SEED,
+        "steps": STEPS,
+        "scene_caption": scene_caption,
+        "ordered_reference_sizes": [[300, 264], [320, 256]],
+        "edit_caption": edit_caption,
+        "rejected_before_denoise": true,
+        "truncated_before_denoise": true,
+        "cancelled_during_decoder": true,
+        "raw_pixels_unchanged": true,
+    });
+    std::fs::write(
+        output.join("magic-prompt.json"),
+        serde_json::to_vec_pretty(&metrics).expect("serialize evidence"),
+    )
+    .expect("write Magic Prompt evidence");
+}
+
+fn assert_enhanced(report: &PromptEnhancementReport, request: &GenerationRequest, mode: &str) {
+    assert_eq!(report.outcome, PromptEnhancementOutcome::Enhanced);
+    assert_eq!(report.original_prompt, request.prompt);
+    assert_eq!(report.mode.as_deref(), Some(mode));
 }
 
 fn render(generator: &dyn Generator, request: &GenerationRequest, size: (u32, u32)) -> Image {
