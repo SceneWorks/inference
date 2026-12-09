@@ -25,8 +25,11 @@
 //! generator falls back to staging whenever its warm components do not fit. Whether they fit is
 //! [`warm_estimate`]: the same phases, each also carrying the warm weights of the components it
 //! does not itself run ([`warm_weights`]) — the conditioner, the evicted DiT and the VAE decode
-//! half the generator keeps on the device between requests. Its denoise phase prices the DiT load
-//! and AdaLN precompute with the conditioner and decoder still resident. [`decimal_gb`] and
+//! half the generator keeps on the device between requests. A [`WarmPlan`] says what the request
+//! will actually run: with a cold DiT the denoise phase prices its load and AdaLN precompute with
+//! the conditioner and decoder still resident; with a prepared (warm, serving) DiT it prices the
+//! denoise working set alone; and a conditioner-transient plan drops the conditioner from the
+//! denoise and decode phases. [`decimal_gb`] and
 //! [`binary_gib`] are the only unit conversions, and every rendering names which one it uses.
 
 use std::fmt;
@@ -637,6 +640,19 @@ pub fn estimate(
     shape: &ImageRequestShape,
     selection: &MemorySelection,
 ) -> gen_core::Result<ImageMemoryEstimate> {
+    estimate_at(contract, facts, shape, selection, false)
+}
+
+/// [`estimate`], with `dit_prepared` pricing a denoise phase whose DiT is already on the device,
+/// loaded, adapted and precomputed (a warm DiT that serves the request): its denoise working set
+/// alone, without the cold load's constructor peak or the AdaLN precompute, neither of which runs.
+fn estimate_at(
+    contract: &MemoryProviderContract,
+    facts: &ImageMemoryFacts,
+    shape: &ImageRequestShape,
+    selection: &MemorySelection,
+    dit_prepared: bool,
+) -> gen_core::Result<ImageMemoryEstimate> {
     let rows = &ImageRequestRows::of(shape);
     let streamed =
         contract.engages_selection(selection, MemoryStrategy::BoundedTransformerResidency);
@@ -750,6 +766,10 @@ pub fn estimate(
                 native_rows,
                 1,
             )?)
+    } else if dit_prepared {
+        facts
+            .window
+            .denoise_peak_bytes_full(&facts.task, backend, native_rows)?
     } else {
         facts
             .window
@@ -825,14 +845,32 @@ pub fn estimate(
     })
 }
 
+/// What a resident request's warm estimate assumes about the device when it runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WarmPlan {
+    /// The held DiT already serves this request (same timesteps and reference presence), so its
+    /// denoise phase neither loads nor precomputes (see `estimate_at`). A cold or mismatched DiT
+    /// is loaded in that phase at its full constructor and precompute peak.
+    pub dit_prepared: bool,
+    /// The conditioner is released once conditioning is done, before the DiT is mapped, so the
+    /// denoise and decode phases do not carry it; the DiT and the decoder are still kept warm.
+    /// Only the cold DiT load's constructor transient coexists with nothing else then, which is
+    /// what lets a card that holds the steady warm set but not that transient on top of the
+    /// conditioner still keep the expensive DiT warm.
+    pub conditioner_transient: bool,
+}
+
 /// The per-phase estimate of `shape` when the generator keeps its components warm: [`estimate`]
-/// at `selection`, with every phase also carrying the warm weights of the components it does not
-/// itself run. `Err` for a selection that stages or streams, which keeps nothing warm.
+/// at `selection` (with the denoise phase at its prepared-DiT price under
+/// [`WarmPlan::dit_prepared`]), with every phase also carrying the warm weights of the components
+/// it does not itself run and that are on the device during it under `plan`. `Err` for a
+/// selection that stages or streams, which keeps nothing warm.
 pub fn warm_estimate(
     contract: &MemoryProviderContract,
     facts: &ImageMemoryFacts,
     shape: &ImageRequestShape,
     selection: &MemorySelection,
+    plan: WarmPlan,
 ) -> gen_core::Result<ImageMemoryEstimate> {
     if contract.engages_selection(selection, MemoryStrategy::StagedResidency)
         || contract.engages_selection(selection, MemoryStrategy::BoundedTransformerResidency)
@@ -842,21 +880,26 @@ pub fn warm_estimate(
             selection.strategy
         )));
     }
-    let mut plan = estimate(contract, facts, shape, selection)?;
+    let mut estimate = estimate_at(contract, facts, shape, selection, plan.dit_prepared)?;
     let warm = warm_weights(facts, shape.has_slots());
-    for phase in &mut plan.phases {
+    let conditioner_after = if plan.conditioner_transient {
+        0
+    } else {
+        warm.conditioner
+    };
+    for phase in &mut estimate.phases {
         // Everything warm that this phase does not already price as its own weights.
         let others = match phase.phase {
             ImagePhase::Conditioning => add_all([warm.dit, warm.decoder])?,
-            ImagePhase::Denoise => add_all([warm.conditioner, warm.decoder])?,
-            ImagePhase::Decode => add_all([warm.conditioner, warm.dit])?,
+            ImagePhase::Denoise => add_all([conditioner_after, warm.decoder])?,
+            ImagePhase::Decode => add_all([conditioner_after, warm.dit])?,
             ImagePhase::VisionTower | ImagePhase::ReferenceEncode => {
                 add_all([warm.conditioner, warm.dit, warm.decoder])?
             }
         };
         phase.device_bytes = add_all([phase.device_bytes, others])?;
     }
-    Ok(plan)
+    Ok(estimate)
 }
 
 /// The device bytes a resident generator keeps warm between requests, per component.
@@ -1266,7 +1309,8 @@ mod tests {
             resident.phases, staged.phases,
             "rung 0 is admitted at the staged price"
         );
-        let warm_plan = warm_estimate(&c, &facts, &shape, &resident_selection).unwrap();
+        let warm_plan =
+            warm_estimate(&c, &facts, &shape, &resident_selection, WarmPlan::default()).unwrap();
         let warm = warm_weights(&facts, false);
         assert!(
             warm.dit < facts.task.resident_bytes,
@@ -1286,11 +1330,12 @@ mod tests {
         assert!(warm_plan.peak_device_bytes() > 110 * GB, "{warm_plan}");
         assert!(staged.peak_device_bytes() < 70 * GB, "{staged}");
         // A staging selection keeps nothing warm.
-        assert!(warm_estimate(&c, &facts, &shape, &staged_selection).is_err());
+        assert!(warm_estimate(&c, &facts, &shape, &staged_selection, WarmPlan::default()).is_err());
         // An edit's reference phases also carry every warm component.
         let edit = ImageRequestShape::with_reference_count(2048, 2048, 1);
         let staged = estimate(&c, &facts, &edit, &staged_selection).unwrap();
-        let warm_plan = warm_estimate(&c, &facts, &edit, &resident_selection).unwrap();
+        let warm_plan =
+            warm_estimate(&c, &facts, &edit, &resident_selection, WarmPlan::default()).unwrap();
         let warm = warm_weights(&facts, true);
         for (s, w) in staged.phases.iter().zip(&warm_plan.phases) {
             let others = match s.phase {
@@ -1304,6 +1349,121 @@ mod tests {
             assert_eq!(w.device_bytes, s.device_bytes + others, "{:?}", s.phase);
         }
         assert_eq!(warm_plan.phases.len(), 5, "an edit prices all five phases");
+    }
+
+    /// A warm DiT that already serves the request is denoised from, never reloaded: its phase is
+    /// priced at the denoise working set, with no cold-load constructor or AdaLN-precompute
+    /// peak. Pricing that transient on every warm request is what made a q8 edit's warm set
+    /// (98.4 GB on a 100.7 GB-free card) miss by ~2 GB on the second request and stage forever.
+    #[test]
+    fn a_prepared_dit_is_priced_without_its_cold_load_peak() {
+        let c = contract(LoadShape::EagerMaterialization);
+        let resident = selection(&c, MemoryStrategy::Resident);
+        let prepared = WarmPlan {
+            dit_prepared: true,
+            conditioner_transient: false,
+        };
+        for shape in [
+            ImageRequestShape::text_to_image(2048, 2048),
+            ImageRequestShape::with_reference_count(3360, 5024, 1),
+        ] {
+            let mut facts = shipped_scale_facts(0);
+            let cold = warm_estimate(&c, &facts, &shape, &resident, WarmPlan::default()).unwrap();
+            let warm = warm_estimate(&c, &facts, &shape, &resident, prepared).unwrap();
+            for (cold, warm) in cold.phases.iter().zip(&warm.phases) {
+                if cold.phase == ImagePhase::Denoise {
+                    assert!(
+                        warm.device_bytes < cold.device_bytes,
+                        "{warm:?} vs {cold:?}"
+                    );
+                } else {
+                    assert_eq!(warm, cold, "only the denoise phase loads the DiT");
+                }
+            }
+            // A far larger constructor (an MLX-packed source plus its derived weights) moves the
+            // cold price and leaves the prepared one untouched.
+            facts.task.constructor_bytes = 500 * GB;
+            let colder = warm_estimate(&c, &facts, &shape, &resident, WarmPlan::default()).unwrap();
+            assert!(colder.peak_device_bytes() >= 500 * GB, "{colder}");
+            assert_eq!(
+                warm_estimate(&c, &facts, &shape, &resident, prepared).unwrap(),
+                warm
+            );
+            // Admission's own price is the cold one: it cannot know what a generator holds.
+            assert_eq!(
+                estimate(&c, &facts, &shape, &resident).unwrap().phases,
+                estimate(
+                    &c,
+                    &facts,
+                    &shape,
+                    &selection(&c, MemoryStrategy::StagedResidency)
+                )
+                .unwrap()
+                .phases
+            );
+        }
+    }
+
+    /// A conditioner-transient plan keeps the DiT and the decoder warm but releases the
+    /// conditioner after conditioning: the denoise and decode phases shed exactly its warm
+    /// weights, and every conditioning-side phase is unchanged.
+    #[test]
+    fn a_transient_conditioner_leaves_the_dit_phases() {
+        let c = contract(LoadShape::EagerMaterialization);
+        let resident = selection(&c, MemoryStrategy::Resident);
+        let facts = shipped_scale_facts(0);
+        let shape = ImageRequestShape::with_reference_count(2048, 2048, 1);
+        let warm = warm_weights(&facts, shape.has_slots());
+        for dit_prepared in [false, true] {
+            let full = warm_estimate(
+                &c,
+                &facts,
+                &shape,
+                &resident,
+                WarmPlan {
+                    dit_prepared,
+                    conditioner_transient: false,
+                },
+            )
+            .unwrap();
+            let transient = warm_estimate(
+                &c,
+                &facts,
+                &shape,
+                &resident,
+                WarmPlan {
+                    dit_prepared,
+                    conditioner_transient: true,
+                },
+            )
+            .unwrap();
+            for (f, t) in full.phases.iter().zip(&transient.phases) {
+                match f.phase {
+                    ImagePhase::Denoise | ImagePhase::Decode => {
+                        assert_eq!(
+                            t.device_bytes + warm.conditioner,
+                            f.device_bytes,
+                            "{:?}",
+                            f.phase
+                        )
+                    }
+                    _ => assert_eq!(t, f, "{:?}", f.phase),
+                }
+            }
+            assert!(transient.peak_device_bytes() <= full.peak_device_bytes());
+        }
+        // Staging selections still keep nothing warm, whatever the plan.
+        assert!(warm_estimate(
+            &c,
+            &facts,
+            &shape,
+            &selection(&c, MemoryStrategy::StagedResidency),
+            WarmPlan {
+                dit_prepared: true,
+                conditioner_transient: true
+            }
+        )
+        .is_err());
     }
 
     /// The contract's stream facts: the trunk plus one entry per block, summing to the DiT.
