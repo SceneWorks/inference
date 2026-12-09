@@ -249,6 +249,6 @@ pub(super) fn loss_and_grads(
     cancel.check_or(|| Error::Canceled)?;
     let (loss, grads) = result?;
     // Materialize this item before a second microbatch can retain another forward/backward graph.
-    mlx_rs::transforms::eval(loss.iter().chain(grads.values()))?;
+    mlx_gen::exec_policy::materialize_all(loss.iter().chain(grads.values()))?;
     Ok((loss[0].item::<f32>(), grads))
 }

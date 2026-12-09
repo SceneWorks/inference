@@ -113,7 +113,7 @@ fn cropped_target(path: &Path, edge: u32) -> Result<Image> {
 fn encode_target(vae: &AutoencoderKl2d, req: &TrainingRequest, index: usize) -> Result<Array> {
     let target = cropped_target(&req.items[index].image_path, req.config.resolution)?;
     let clean = crate::dev::encode_latent(vae, &target, false, &req.cancel)?;
-    clean.eval()?;
+    mlx_gen::exec_policy::materialize(&clean)?;
     Ok(clean)
 }
 
@@ -168,7 +168,7 @@ impl DevTrainer {
         let encode = |ids: &[i32]| -> Result<Array> {
             check()?;
             let embedded = encode_prompt(&tower, ids)?;
-            embedded.eval()?;
+            mlx_gen::exec_policy::materialize(&embedded)?;
             Ok(embedded)
         };
         let empty = encode(&empty_ids)?;
@@ -201,7 +201,7 @@ impl DevTrainer {
                     )?;
                     let pixels = reference.prepare()?;
                     let latent = crate::dev::encode_latent(&vae, &pixels, true, &req.cancel)?;
-                    latent.eval()?;
+                    mlx_gen::exec_policy::materialize(&latent)?;
                     (Some(latent), Some((w, h)))
                 }
                 None => (None, None),
@@ -346,7 +346,7 @@ impl Runner<'_> {
                     .get(key.as_str())
                     .ok_or_else(|| gen_core::Error::Msg(format!("missing {key}")))?;
                 let a = mlx_gen::array::contiguous(a)?;
-                a.eval().map_err(|e| gen_core::Error::Msg(e.to_string()))?;
+                mlx_gen::exec_policy::materialize(&a)?;
                 Ok((
                     a.shape().iter().map(|&x| x as usize).collect(),
                     a.as_slice::<f32>()
@@ -472,7 +472,7 @@ impl TrainLoopFamily for Runner<'_> {
             recipe.max_grad_norm,
         )?;
         opt.step(params, &clipped)?;
-        mlx_rs::transforms::eval(params.values())?;
+        mlx_gen::exec_policy::materialize_all(params.values())?;
         if let Some(decay) = recipe.ema_for_update(u64::from(idx) + 1) {
             match &mut self.shadow {
                 None => {
@@ -484,7 +484,7 @@ impl TrainLoopFamily for Runner<'_> {
                         let next = old
                             .multiply(Array::from_f32(decay))?
                             .add(p.multiply(Array::from_f32(1. - decay))?)?;
-                        next.eval()?;
+                        mlx_gen::exec_policy::materialize(&next)?;
                         shadow.insert(key.clone(), next);
                     }
                 }

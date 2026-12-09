@@ -5,6 +5,8 @@ use std::path::Path;
 
 use candle_gen::candle_core::{backprop::GradStore, DType, Device, Tensor};
 use candle_gen::codecs::AutoencoderKl2d;
+use candle_gen::exec_policy::CandleExecPolicy;
+use candle_gen::gen_core::exec_policy::ExecPolicy;
 use candle_gen::gen_core::{
     self,
     train::{
@@ -326,7 +328,9 @@ impl Ideogram46Trainer {
                 target: None,
             });
         }
-        crate::synchronized_release(text, || device.synchronize())?;
+        crate::synchronized_release(text, || {
+            ExecPolicy::synchronize(&CandleExecPolicy::new(device.clone()))
+        })?;
 
         let vae = dev::load_vae(self.weights()?, device, true, false)?;
         for (index, (item, entry)) in req.items.iter().zip(&mut entries).enumerate() {
@@ -356,7 +360,9 @@ impl Ideogram46Trainer {
             });
         }
         let live_vae = if cfg.cache_latents {
-            crate::synchronized_release(vae, || device.synchronize())?;
+            crate::synchronized_release(vae, || {
+                ExecPolicy::synchronize(&CandleExecPolicy::new(device.clone()))
+            })?;
             None
         } else {
             Some(vae)
@@ -632,7 +638,9 @@ impl Ideogram46Trainer {
                 )),
             }
         }
-        crate::synchronized_release(renderer, || self.device.synchronize())?;
+        crate::synchronized_release(renderer, || {
+            ExecPolicy::synchronize(&CandleExecPolicy::new(self.device.clone()))
+        })?;
         Ok(())
     }
 
@@ -845,7 +853,9 @@ impl Ideogram46Trainer {
             {
                 // Reuse the production route while its weights have the device to themselves.
                 // The factor handles and optimizer state remain resident for exact continuation.
-                crate::synchronized_release((dit, live_vae.take()), || self.device.synchronize())?;
+                crate::synchronized_release((dit, live_vae.take()), || {
+                    ExecPolicy::synchronize(&CandleExecPolicy::new(self.device.clone()))
+                })?;
                 create_output_dir(&req.output_dir)?;
                 self.sample_previews(req, &plan, &set, step, on_progress, warnings)?;
                 if step == cfg.steps || req.cancel.is_cancelled() {
