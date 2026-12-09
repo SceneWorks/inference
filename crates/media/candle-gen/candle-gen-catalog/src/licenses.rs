@@ -748,8 +748,8 @@ mod tests {
         let registered = registered_ids();
         assert_eq!(
             registered.len(),
-            82,
-            "82 distinct Candle provider ids: 75 generators (including SW-6982 bespoke & Qwen Edit \
+            83,
+            "83 distinct Candle provider ids: 76 generators (including SW-6982 bespoke & Qwen Edit \
              registrations) + 20 trainers (16 also generator ids) + 1 captioner + 2 embedders + \
              1 transform (iris_3b_restore)"
         );

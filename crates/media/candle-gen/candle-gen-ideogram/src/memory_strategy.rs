@@ -2666,7 +2666,7 @@ mod tests {
     #[test]
     fn registry_behavior_fixtures_cover_every_rung_on_exact_dense_routes() {
         let generic = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
-        for provider in [MODEL_ID, MODEL_ID_TURBO] {
+        for provider in [MODEL_ID, MODEL_ID_TURBO, MODEL_ID_DEV] {
             let contract = weights_free_contract(provider, &generic).unwrap();
             for strategy in MemoryStrategy::ALL
                 .into_iter()
