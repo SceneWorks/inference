@@ -849,7 +849,7 @@ fn estimate_at(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WarmPlan {
     /// The held DiT already serves this request (same timesteps and reference presence), so its
-    /// denoise phase neither loads nor precomputes ([`estimate_at`]). A cold or mismatched DiT
+    /// denoise phase neither loads nor precomputes (see `estimate_at`). A cold or mismatched DiT
     /// is loaded in that phase at its full constructor and precompute peak.
     pub dit_prepared: bool,
     /// The conditioner is released once conditioning is done, before the DiT is mapped, so the
