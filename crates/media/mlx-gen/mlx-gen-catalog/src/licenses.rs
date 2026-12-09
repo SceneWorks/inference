@@ -237,6 +237,10 @@ pub const MLX_MEDIA_PROVIDER_COMPONENTS: &[ProviderComponents] = &[
             "nvidia_pid_students",
         ],
     },
+    ProviderComponents {
+        provider_id: "ideogram_4_6_dev",
+        components: &["ideogram_4_6_dev"],
+    },
     // --- instantid ---------------------------------------------------------------------------
     ProviderComponents {
         provider_id: "instantid",

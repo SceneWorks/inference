@@ -134,7 +134,10 @@ pub const STATIC_BEHAVIOR_FINGERPRINT: &str = "ideogram4-mlx-registry-behavior-v
 /// Fail closed on an id this crate does not register: the rungs below are claims about the Ideogram
 /// engine specifically, and nothing else is entitled to them.
 fn validate_provider(provider_id: &str) -> CoreResult<()> {
-    if matches!(provider_id, crate::MODEL_ID | crate::MODEL_ID_TURBO) {
+    if matches!(
+        provider_id,
+        crate::MODEL_ID | crate::MODEL_ID_TURBO | crate::dev::MODEL_ID
+    ) {
         Ok(())
     } else {
         Err(CoreError::Unsupported(format!(
@@ -162,6 +165,7 @@ const MEMORY_PROFILE: ProviderMemoryProfile = ProviderMemoryProfile {
         routes: &[
             (crate::MODEL_ID, "ideogram-4"),
             (crate::MODEL_ID_TURBO, "ideogram-4-turbo"),
+            (crate::dev::MODEL_ID, "ideogram-4-6-dev"),
         ],
         pins: &[],
     }),
@@ -209,7 +213,7 @@ pub fn stages_residency(spec: &LoadSpec) -> bool {
 /// `root.join(TURBO_LORA_FILE)` inside `load_heavy_owned` — it never travels through
 /// `spec.adapters` — so it is part of the turbo route's own identity rather than a user overlay, and
 /// the turbo cells stay publishable.
-fn clean_base(spec: &LoadSpec) -> bool {
+pub(crate) fn clean_base(spec: &LoadSpec) -> bool {
     spec.adapters.is_empty()
         && spec.pid.is_none()
         && spec.control.is_none()
@@ -362,6 +366,9 @@ pub fn production_calibration_fingerprint(
     provider_id: &str,
     artifact_tier: Option<Quant>,
 ) -> Option<String> {
+    if provider_id == crate::dev::MODEL_ID && artifact_tier.is_some() {
+        return None;
+    }
     MEMORY_PROFILE
         .fingerprint?
         .fingerprint(provider_id, calibration_tier_label(artifact_tier)?)
@@ -551,6 +558,7 @@ fn route_for_provider(provider_id: &str) -> CoreResult<mlx_gen::gen_core::RouteR
     match provider_id {
         crate::MODEL_ID => Ok(crate::model::route_quality()),
         crate::MODEL_ID_TURBO => Ok(crate::model::route_turbo()),
+        crate::dev::MODEL_ID => Ok(crate::dev::route()),
         _ => Err(CoreError::Unsupported(format!(
             "unknown Ideogram provider {provider_id}"
         ))),
@@ -562,7 +570,11 @@ pub(crate) fn runtime_facts(
     spec: &LoadSpec,
 ) -> CoreResult<RouteMemoryRuntimeFacts> {
     validate_provider(provider_id)?;
-    let footprint = crate::model::component_footprint(spec)?;
+    let footprint = if provider_id == crate::dev::MODEL_ID {
+        crate::dev::component_footprint(spec)?
+    } else {
+        crate::model::component_footprint(spec)?
+    };
     Ok(RouteMemoryRuntimeFacts {
         asset_facts: mlx_gen::gen_core::MemoryAssetFacts {
             base_bytes: footprint

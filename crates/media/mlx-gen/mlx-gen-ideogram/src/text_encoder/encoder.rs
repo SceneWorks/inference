@@ -42,6 +42,15 @@ impl Ideogram4TextEncoder {
         prefix: &str,
         cfg: &Ideogram4TextEncoderConfig,
     ) -> Result<Self> {
+        Self::from_weights_with_precision(w, prefix, cfg, ComputePrecision::F32)
+    }
+
+    pub(crate) fn from_weights_with_precision(
+        w: &Weights,
+        prefix: &str,
+        cfg: &Ideogram4TextEncoderConfig,
+        precision: ComputePrecision,
+    ) -> Result<Self> {
         let policy = TapPolicy::blocks(EXTRACTED_LAYERS.to_vec())
             .with_final_norm(FinalNormPolicy::None)
             .with_combine(TapCombine::InterleaveLastDim)
@@ -76,7 +85,7 @@ impl Ideogram4TextEncoder {
         let options = EncoderLoadOptions::for_tap_policy(&policy, cfg.num_layers as usize)
             .map_err(|e| Error::Msg(format!("ideogram te: {e}")))?
             .with_weight_prefix(prefix)
-            .with_compute_precision(ComputePrecision::F32);
+            .with_compute_precision(precision);
         let prefix_dot = if prefix.is_empty() {
             String::new()
         } else {

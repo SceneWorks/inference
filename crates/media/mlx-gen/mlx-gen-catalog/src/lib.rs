@@ -1057,7 +1057,7 @@ mod tests {
         // `mlx-gen-ltx` `ltx_2_3` to the full 12-surface deferred matrix (+6 surfaces), and
         // promotes `mlx-gen-svd` from `resident_only: true` to S+D (`resident_only: false`,
         // +4 surfaces) — 61 -> 62 registrations, 3 -> 2 resident-only routes, 592 -> 614 surfaces.
-        assert_eq!(registry.memory_strategy_registrations().len(), 62);
+        assert_eq!(registry.memory_strategy_registrations().len(), 63);
         let route_derived: Vec<_> = registry
             .memory_strategy_registrations()
             .filter(|registration| {
@@ -1134,7 +1134,7 @@ mod tests {
         // with SW-7439's `flux3_klein`/`flux3_klein_base`/`supra2_img`/`moss_image_{base,sft}` upgrades.
         assert_eq!(
             surfaces.len(),
-            52 * 12 + 12 + 4 + 4 + 12 + 12 + 2 + 4 + 8 + 4
+            52 * 12 + 12 + 4 + 4 + 12 + 12 + 2 + 4 + 8 + 4 + 4
         );
         // The MLX catalog's only composed memory routes are Iris depth (a provider-specific API)
         // and Iris restoration (a transform): real routes with no gen-core generator registration.
@@ -1786,6 +1786,7 @@ mod tests {
                 "flux3_klein_base",
                 "ideogram_4",
                 "ideogram_4_turbo",
+                "ideogram_4_6_dev",
                 "instantid",
                 "iris_3b",
                 "kolors",

@@ -7,10 +7,12 @@
 //! - `unconditional_transformer`: unconditional DiT for `ideogram_4` (`unconditional_transformer/`),
 //! - `vae`: FLUX.2 AutoencoderKL (`vae/`, dense floor + MLX `OIHW -> OHWI`).
 
+use mlx_gen::gen_core::checkpoint_codec::WeightEncoding;
 use mlx_gen::gen_core::weight_plan::{
     AlignmentFallback, BlockLayout, ComponentPlan, ComponentTier, DtypeIsland, DtypePolicy,
-    KeyMatcher, KeyRules, LayoutRule, LayoutTransform, PlannedDtype, PlannedQuantTier,
-    QuantPredicate, SourceDialect, WeightExpectation, WeightPlan, WeightPlanBackend,
+    KeyExpectation, KeyMatcher, KeyRules, LayoutRule, LayoutTransform, PlannedDtype,
+    PlannedQuantTier, QuantPredicate, SourceDialect, WeightExpectation, WeightPlan,
+    WeightPlanBackend,
 };
 
 fn text_encoder_component() -> ComponentPlan {
@@ -148,17 +150,129 @@ pub fn ideogram_weight_plan(route_id: &'static str, turbo: bool) -> WeightPlan {
     WeightPlan::new(format!("{route_id}_mlx"), components)
 }
 
+fn bf16_tensor(key: impl Into<String>, shape: &[usize]) -> KeyExpectation {
+    KeyExpectation::required(key)
+        .with_shape(shape.to_vec())
+        .with_encodings(vec![WeightEncoding::DenseBf16])
+}
+
+fn text_encoder_component_46() -> ComponentPlan {
+    let mut component = text_encoder_component();
+    component.dtype_policy.islands.clear();
+    component.quant_predicate = QuantPredicate::disabled();
+    let cfg = crate::config::Ideogram4TextEncoderConfig::qwen3_vl_8b();
+    component.expectations.required_keys = vec![bf16_tensor(
+        "language_model.embed_tokens.weight",
+        &[cfg.vocab_size as usize, cfg.hidden_size as usize],
+    )];
+    component
+}
+
+fn dit_component_46() -> ComponentPlan {
+    let mut component = dit_component("transformer");
+    component.quant_predicate = QuantPredicate::disabled();
+    let cfg = crate::config::Ideogram4DitConfig::v4();
+    let hidden = cfg.emb_dim as usize;
+    let head = cfg.head_dim as usize;
+    let features = cfg.llm_features_dim as usize;
+    let channels = cfg.in_channels as usize;
+    let adaln = cfg.adaln_dim as usize;
+    let mlp = cfg.mlp_dim as usize;
+    let ref_features = channels
+        * (gen_core_family::ideogram_4_6::REFERENCE_PATCH_SIZE / crate::pipeline::PATCH as usize)
+            .pow(2);
+    let trunk: [(&str, &[usize]); 19] = [
+        ("input_proj.weight", &[hidden, channels]),
+        ("input_proj.bias", &[hidden]),
+        ("llm_cond_norm.weight", &[features]),
+        ("llm_cond_proj.weight", &[hidden, features]),
+        ("llm_cond_proj.bias", &[hidden]),
+        ("t_embedding.mlp_in.weight", &[hidden, hidden]),
+        ("t_embedding.mlp_in.bias", &[hidden]),
+        ("t_embedding.mlp_out.weight", &[hidden, hidden]),
+        ("t_embedding.mlp_out.bias", &[hidden]),
+        ("adaln_proj.weight", &[adaln, hidden]),
+        ("adaln_proj.bias", &[adaln]),
+        ("embed_image_indicator.weight", &[2, hidden]),
+        ("ref_latent_proj.weight", &[hidden, ref_features]),
+        ("ref_latent_proj.bias", &[hidden]),
+        ("reference_latent_indicator.weight", &[2, hidden]),
+        ("final_layer.adaln_modulation.weight", &[hidden, adaln]),
+        ("final_layer.adaln_modulation.bias", &[hidden]),
+        ("final_layer.linear.weight", &[channels, hidden]),
+        ("final_layer.linear.bias", &[channels]),
+    ];
+    let block: [(&str, &[usize]); 15] = [
+        ("attention.to_q.weight", &[hidden, hidden]),
+        ("attention.to_k.weight", &[hidden, hidden]),
+        ("attention.to_v.weight", &[hidden, hidden]),
+        ("attention.to_out.0.weight", &[hidden, hidden]),
+        ("attention.norm_q.weight", &[head]),
+        ("attention.norm_k.weight", &[head]),
+        ("attention_norm1.weight", &[hidden]),
+        ("attention_norm2.weight", &[hidden]),
+        ("ffn_norm1.weight", &[hidden]),
+        ("ffn_norm2.weight", &[hidden]),
+        ("feed_forward.w1.weight", &[mlp, hidden]),
+        ("feed_forward.w2.weight", &[hidden, mlp]),
+        ("feed_forward.w3.weight", &[mlp, hidden]),
+        ("adaln_modulation.weight", &[4 * hidden, adaln]),
+        ("adaln_modulation.bias", &[4 * hidden]),
+    ];
+    component.expectations.required_keys = trunk
+        .into_iter()
+        .map(|(key, shape)| bf16_tensor(key, shape))
+        .chain((0..cfg.num_layers).flat_map(|i| {
+            block
+                .into_iter()
+                .map(move |(key, shape)| bf16_tensor(format!("layers.{i}.{key}"), shape))
+        }))
+        .collect();
+    component.expectations.require_all_indexed_blocks = true;
+    component
+}
+
+pub(crate) fn ideogram_46_weight_plan(route_id: &str) -> WeightPlan {
+    WeightPlan::new(
+        format!("{route_id}_mlx"),
+        vec![
+            text_encoder_component_46(),
+            dit_component_46(),
+            vae_component(),
+        ],
+    )
+}
+
 /// Single-component declarative plan for `text_encoder/`.
 pub fn ideogram_text_encoder_plan() -> WeightPlan {
-    WeightPlan::new("ideogram_text_encoder_mlx", vec![text_encoder_component()])
+    ideogram_text_encoder_plan_for(false)
+}
+
+pub(crate) fn ideogram_text_encoder_plan_for(ideogram_46: bool) -> WeightPlan {
+    if ideogram_46 {
+        WeightPlan::new(
+            "ideogram_46_text_encoder_mlx",
+            vec![text_encoder_component_46()],
+        )
+    } else {
+        WeightPlan::new("ideogram_text_encoder_mlx", vec![text_encoder_component()])
+    }
 }
 
 /// Single-component declarative plan for `transformer/` or `unconditional_transformer/`.
 pub fn ideogram_transformer_plan(component_id: &str) -> WeightPlan {
-    WeightPlan::new(
-        format!("ideogram_{component_id}_mlx"),
-        vec![dit_component(component_id)],
-    )
+    ideogram_transformer_plan_for(component_id, false)
+}
+
+pub(crate) fn ideogram_transformer_plan_for(component_id: &str, ideogram_46: bool) -> WeightPlan {
+    if ideogram_46 {
+        WeightPlan::new("ideogram_46_transformer_mlx", vec![dit_component_46()])
+    } else {
+        WeightPlan::new(
+            format!("ideogram_{component_id}_mlx"),
+            vec![dit_component(component_id)],
+        )
+    }
 }
 
 /// Single-component declarative plan for `vae/`.
@@ -201,6 +315,52 @@ mod tests {
             plan.validate_definition().unwrap();
             assert_eq!(plan.components.len(), expected_components);
             mlx_gen::gen_core::verify_route_conformance(&route).unwrap();
+        }
+    }
+
+    #[test]
+    fn dev_transformer_requires_official_split_bf16_layout_in_each_shard() {
+        let plan = ideogram_transformer_plan_for("transformer", true);
+        let expectation = &plan.components[0].expectations;
+        assert_eq!(expectation.required_keys.len(), 529);
+        let test_headers: Vec<_> = expectation
+            .required_keys
+            .iter()
+            .map(|entry| {
+                hdr(
+                    &entry.logical_key,
+                    StoredDtype::BF16,
+                    entry.expected_shape.clone().unwrap(),
+                )
+            })
+            .collect();
+        let compile = |headers| {
+            let inventory =
+                HeaderInventory::new().with_component(ComponentHeaderInventory::from_headers(
+                    "transformer",
+                    SourceDialect::ShardedSafetensors,
+                    headers,
+                ));
+            compile_weight_plan(
+                &plan,
+                &inventory,
+                &CheckpointCodecRegistry::weight_plan_default(),
+                WeightPlanCompileTarget::new(WeightPlanBackend::Mlx, None),
+            )
+        };
+        assert!(compile(test_headers.clone()).is_ok());
+        for (name, shape, dtype) in [
+            ("ref_latent_proj.weight", vec![4608, 128], StoredDtype::BF16),
+            (
+                "layers.33.attention.to_v.weight",
+                vec![4608, 4608],
+                StoredDtype::F16,
+            ),
+        ] {
+            let mut wrong = test_headers.clone();
+            let index = wrong.iter().position(|entry| entry.name == name).unwrap();
+            wrong[index] = hdr(name, dtype, shape);
+            assert!(compile(wrong).is_err(), "{name} accepted invalid storage");
         }
     }
 

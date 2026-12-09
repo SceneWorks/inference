@@ -26,6 +26,7 @@
 pub mod adapters;
 pub mod config;
 pub mod convert;
+pub mod dev;
 pub mod loader;
 pub mod memory_strategy;
 pub mod model;
@@ -63,6 +64,7 @@ pub fn register_providers(
     registry
         .register_route(model::route_quality())
         .register_route(model::route_turbo())
+        .register_route(dev::route())
 }
 
 /// Build the complete explicit MLX Ideogram provider catalog.
@@ -72,6 +74,8 @@ pub fn provider_registry() -> mlx_gen::gen_core::Result<mlx_gen::gen_core::Provi
 
 #[cfg(test)]
 mod explicit_registry_tests {
+    use super::dev;
+
     #[test]
     fn explicit_catalog_has_stable_surface() {
         let registry = super::provider_registry().unwrap();
@@ -80,7 +84,7 @@ mod explicit_registry_tests {
             .map(|registration| (registration.descriptor)().id.to_string())
             .collect();
 
-        assert_eq!(explicit, ["ideogram_4", "ideogram_4_turbo"]);
+        assert_eq!(explicit, ["ideogram_4", "ideogram_4_turbo", dev::MODEL_ID]);
         let preview_ids: Vec<_> = registry
             .generators()
             .filter_map(|registration| {
@@ -92,8 +96,9 @@ mod explicit_registry_tests {
             })
             .collect();
         assert_eq!(
-            preview_ids, explicit,
-            "every and only Ideogram 4 route previews"
+            preview_ids,
+            ["ideogram_4", "ideogram_4_turbo"],
+            "the Ideogram 4.0 routes retain their latent previews"
         );
         assert_eq!(registry.route_conformance_errors(), Vec::<String>::new());
     }

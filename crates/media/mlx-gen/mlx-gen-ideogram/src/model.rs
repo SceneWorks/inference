@@ -791,7 +791,7 @@ pub(crate) fn validate_request(caps: &Capabilities, req: &GenerationRequest) -> 
 /// Host-extract the pipeline's `[H, W, 3]` u8 RGB array into an [`Image`]. The array is already
 /// `Uint8` (the `run_denoise` output), so the bytes are read directly (F-110) — the prior
 /// `Uint8 → Int32 → host i32 → u8` round-trip copied 4× the host bytes for no reason.
-fn array_to_image(img: &Array) -> Result<Image> {
+pub(crate) fn array_to_image(img: &Array) -> Result<Image> {
     let sh = img.shape();
     let (h, w) = (sh[0] as u32, sh[1] as u32);
     let pixels = img
