@@ -1,5 +1,10 @@
 //! Native Ideogram 4.6 Dev: packed reference conditioning and CFG-free sampling.
 
+use std::sync::Arc;
+
+use gen_core_family::ideogram_4_6::magic_prompt::{
+    plan_prompt, resolve_prompt, MagicPromptAssets, PromptPlan, MAX_NEW_TOKENS,
+};
 use gen_core_family::ideogram_4_6::{
     format_prompt, plan_request, reference_latent_norm, reference_position_ids,
     validate_text_tokens, Plan, DEFAULT_STEPS, IMAGE_POSITION_OFFSET, LATENT_SCALE, LATENT_SHIFT,
@@ -21,6 +26,7 @@ use mlx_rs::{random, Array};
 
 use crate::config::Ideogram4DitConfig;
 use crate::loader::{load_46_transformer, load_46_vae, load_text_encoder_component, DevSnapshot};
+use crate::magic_prompt::MagicPromptModel;
 use crate::memory_strategy;
 use crate::pipeline::{
     decoded_rgb8, encode_prompt, ideogram_euler_driver_support, IdeogramEulerDriver,
@@ -47,6 +53,8 @@ pub fn route() -> gen_core::RouteRecord {
     route.route_id = MODEL_ID;
     route.structure.text_encoders.encoders[0].max_sequence_length = Some(MAX_TEXT_TOKENS as u32);
     route.structure.text_encoders.max_prompt_tokens = Some(MAX_TEXT_TOKENS as u32);
+    route.structure.text_encoders.supports_prompt_enhancement = true;
+    route.structure.text_encoders.max_enhance_tokens = Some(MAX_NEW_TOKENS);
     route.structure.conditioning.kinds = vec![
         mlx_gen::ConditioningKind::Reference,
         mlx_gen::ConditioningKind::MultiReference,
@@ -120,6 +128,7 @@ struct Ideogram46 {
     spec: LoadSpec,
     memory: gen_core::MemoryProviderContract,
     tokenizer: TextTokenizer,
+    snapshot: Arc<DevSnapshot>,
     residency: Residency<Ideogram4TextEncoder, RenderComponents>,
 }
 
@@ -135,16 +144,18 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
             "{MODEL_ID} does not accept load overlays"
         )));
     }
-    let snapshot = DevSnapshot::from_spec(spec)?;
+    let snapshot = Arc::new(DevSnapshot::from_spec(spec)?);
     let tokenizer = snapshot.load_tokenizer()?;
     let memory = memory_strategy::memory_strategy_contract(MODEL_ID, spec)?;
+    let text = Arc::clone(&snapshot);
+    let render = Arc::clone(&snapshot);
     let residency = Residency::request_scoped_from_policy(
         spec.offload_policy,
-        move |_| load_text_encoder_component(&snapshot.text),
+        move |_| load_text_encoder_component(&text.text),
         move |_, streamed| {
             Ok(RenderComponents {
-                dit: load_46_transformer(&snapshot.transformer, streamed)?,
-                vae: load_46_vae(&snapshot.vae)?,
+                dit: load_46_transformer(&render.transformer, streamed)?,
+                vae: load_46_vae(&render.vae)?,
             })
         },
     )?;
@@ -153,22 +164,82 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
         spec: spec.clone(),
         memory,
         tokenizer,
+        snapshot,
         residency,
     }))
 }
 
 impl Ideogram46 {
-    fn validated<'a>(&self, req: &'a GenerationRequest) -> Result<(Plan<'a>, Vec<i32>)> {
+    fn validated<'a>(
+        &self,
+        req: &'a GenerationRequest,
+    ) -> Result<(Plan<'a>, PromptPlan, Option<Vec<i32>>)> {
         self.descriptor
             .capabilities
             .validate_request(MODEL_ID, req)?;
         let plan = plan_request(req)?;
-        let tokens = self.tokenizer.encode_ids(
-            &format_prompt(&req.prompt, !plan.references.is_empty()),
-            false,
-        )?;
+        let mode = plan_prompt(req, &plan)?;
+        let tokens = if mode.needs_magic() {
+            None
+        } else {
+            Some(self.tokenize(&req.prompt, &plan)?)
+        };
+        Ok((plan, mode, tokens))
+    }
+
+    fn tokenize(&self, prompt: &str, plan: &Plan<'_>) -> Result<Vec<i32>> {
+        let tokens = self
+            .tokenizer
+            .encode_ids(&format_prompt(prompt, !plan.references.is_empty()), false)?;
         validate_text_tokens(tokens.len())?;
-        Ok((plan, tokens))
+        Ok(tokens)
+    }
+
+    fn prepare_prompt(
+        &self,
+        req: &GenerationRequest,
+        plan: &Plan<'_>,
+        mode: PromptPlan,
+        tokens: Option<Vec<i32>>,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Vec<i32>> {
+        if let Some(tokens) = tokens {
+            resolve_prompt(req, plan, mode, None, |_, _| {
+                unreachable!("literal caption never invokes Magic Prompt")
+            })?;
+            return Ok(tokens);
+        }
+
+        let text_config = self.snapshot.text_encoder_config()?;
+        let assets = MagicPromptAssets::load(self.snapshot.root())?;
+        let mut model = None;
+        let prompt = resolve_prompt(req, plan, mode, Some(&assets), |turn, sampling| {
+            let model = match model {
+                Some(ref model) => model,
+                None => model.insert(MagicPromptModel::load(
+                    &self.snapshot,
+                    &text_config,
+                    &assets,
+                    sampling.stop_tokens,
+                    &req.cancel,
+                )?),
+            };
+            model
+                .generate(turn, sampling, &req.cancel, progress)
+                .map_err(Into::into)
+        });
+        let fence = model
+            .as_ref()
+            .map(MagicPromptModel::synchronize)
+            .transpose();
+        drop(model);
+        mlx_gen::residency::drain_allocator_cache();
+        let prompt = prompt?;
+        fence?;
+        req.cancel.check_or(|| Error::Canceled)?;
+        let tokens = self.tokenize(&prompt, plan)?;
+        progress(Progress::PromptUpsamplingComplete);
+        Ok(tokens)
     }
 
     fn run(
@@ -178,11 +249,14 @@ impl Ideogram46 {
         progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         req.cancel.check_or(|| Error::Canceled)?;
-        let (plan, tokens) = self.validated(req)?;
-        let stage = mlx_gen::request_scope::requested_stage_residency(
-            req.memory,
-            self.residency.is_sequential(),
-        );
+        let (plan, mode, tokens) = self.validated(req)?;
+        // Evict any warm render pair within the shared stage driver before the private
+        // adapted Qwen instance loads. The prepare phase drops it before stock encoding.
+        let stage = mode.needs_magic()
+            || mlx_gen::request_scope::requested_stage_residency(
+                req.memory,
+                self.residency.is_sequential(),
+            );
         let window = memory_strategy::transformer_window(MODEL_ID, &self.spec, req)?;
         let tiling = memory_strategy::decode_tiling(MODEL_ID, req)?;
         let options = IdeogramRunOptions {
@@ -193,18 +267,19 @@ impl Ideogram46 {
         let lifetimes = memory_strategy::component_lifetimes(MODEL_ID)?;
         self.residency
             .stage_driver(execution, lifetimes, stage, window.is_some())?
-            .run_two_phase(
+            .run_two_phase_with_prepare(
                 &req.cancel,
                 false,
                 progress,
-                |encoder| encode_prompt(encoder, &tokens),
+                |progress| self.prepare_prompt(req, &plan, mode, tokens, progress),
+                |encoder, tokens| encode_prompt(encoder, &tokens),
                 |embeds| {
                     if let Some(embeds) = embeds {
                         mlx_gen::exec_policy::materialize(embeds)?;
                     }
                     Ok(())
                 },
-                |render, embeds, progress| render.generate(req, plan, &embeds, options, progress),
+                |render, embeds, progress| render.generate(req, &plan, &embeds, options, progress),
             )
     }
 }
@@ -297,7 +372,7 @@ impl RenderComponents {
     fn generate(
         &self,
         req: &GenerationRequest,
-        plan: Plan<'_>,
+        plan: &Plan<'_>,
         text: &Array,
         options: IdeogramRunOptions<'_>,
         progress: &mut dyn FnMut(Progress),
@@ -309,7 +384,7 @@ impl RenderComponents {
             (width / OUTPUT_STRIDE) as i32,
         );
         let num_text = text.shape()[1] as usize;
-        let positions = packed_position_ids(&plan, num_text, grid_h, grid_w);
+        let positions = packed_position_ids(plan, num_text, grid_h, grid_w);
         let attention_plan =
             dit_attention_plan(options.attention_plan, positions.len(), &req.cancel);
         let position_ids =

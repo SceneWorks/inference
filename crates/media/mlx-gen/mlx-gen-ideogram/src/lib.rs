@@ -28,6 +28,7 @@ pub mod config;
 pub mod convert;
 pub mod dev;
 pub mod loader;
+mod magic_prompt;
 pub mod memory_strategy;
 pub mod model;
 pub mod pipeline;
@@ -85,6 +86,17 @@ mod explicit_registry_tests {
             .collect();
 
         assert_eq!(explicit, ["ideogram_4", "ideogram_4_turbo", dev::MODEL_ID]);
+        let enhanced: Vec<_> = registry
+            .generators()
+            .filter_map(|registration| {
+                let descriptor = (registration.descriptor)();
+                descriptor
+                    .capabilities
+                    .supports_prompt_enhancement
+                    .then_some((descriptor.id, descriptor.capabilities.max_enhance_tokens))
+            })
+            .collect();
+        assert_eq!(enhanced, [(dev::MODEL_ID, Some(4096))]);
         let preview_ids: Vec<_> = registry
             .generators()
             .filter_map(|registration| {

@@ -168,8 +168,9 @@ impl PatchEmbed {
 /// when present, else native or dense via [`Projection::from_named`].
 fn load_vision_projection(w: &Weights, base: &str, group_size: i32) -> Result<Projection> {
     let bias = w.get(&format!("{base}.bias")).cloned();
-    if let Some(scales) = w.get(&format!("{base}.scales")) {
-        let wq = w.require(&format!("{base}.weight"))?.clone();
+    let key = format!("{base}.weight");
+    let projection = if let Some(scales) = w.get(&format!("{base}.scales")) {
+        let wq = w.require(&key)?.clone();
         let biases = w.require(&format!("{base}.biases"))?.clone();
         let bits = mlx_layers::quant::packed_bits(&wq, scales, group_size)?;
         let compute = scales.dtype();
@@ -182,9 +183,11 @@ fn load_vision_projection(w: &Weights, base: &str, group_size: i32) -> Result<Pr
             bias,
             compute,
         )?;
-        return Ok(Projection::Quantized(q));
-    }
-    Projection::from_named(w, &format!("{base}.weight"), bias, None)
+        Projection::Quantized(q)
+    } else {
+        Projection::from_named(w, &key, bias, None)?
+    };
+    projection.with_source_peft_lora(w, &key)
 }
 
 /// Quantize a dense vision projection in place at `(bits, group_size)`, casting to bf16 first to
@@ -413,6 +416,15 @@ impl Qwen35VisionModel {
     /// Load the original SenseNova BF16 vision tower with the pinned Transformers
     /// activation casts. Stored MLX language tiers keep the same vision tensors.
     pub fn from_sensenova_weights(
+        w: &Weights,
+        prefix: &str,
+        cfg: Qwen35VisionConfig,
+    ) -> Result<Self> {
+        Self::from_hf_bf16_weights(w, prefix, cfg)
+    }
+
+    /// Load HF-layout Qwen-VL vision weights with the stock BF16 activation casts.
+    pub fn from_hf_bf16_weights(
         w: &Weights,
         prefix: &str,
         cfg: Qwen35VisionConfig,

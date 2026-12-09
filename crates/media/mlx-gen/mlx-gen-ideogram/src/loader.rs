@@ -49,6 +49,7 @@ fn prepare_text_weights(mut w: Weights) -> Result<Weights> {
 
 /// One authorized snapshot owns the scope of every file used by Ideogram 4.6.
 pub(crate) struct DevSnapshot {
+    root: PathBuf,
     tokenizer: PathBuf,
     pub text: ComponentSource,
     pub transformer: ComponentSource,
@@ -61,6 +62,7 @@ impl DevSnapshot {
         let snapshot = &roots[0];
         let tokenizer_dir = component_dir(snapshot, "tokenizer")?;
         Ok(Self {
+            root: snapshot.clone(),
             tokenizer: authorized_file(&tokenizer_dir.join("tokenizer.json"), &roots)?,
             text: ComponentSource::dev(snapshot, "text_encoder", "model", &roots)?,
             transformer: ComponentSource::dev(
@@ -80,6 +82,21 @@ impl DevSnapshot {
             ));
         };
         Self::resolve(root)
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn text_encoder_config(&self) -> Result<PathBuf> {
+        let roots = snapshot_shard_roots(&self.root)?;
+        if roots[0] != self.root {
+            return Err(Error::Msg(
+                "Ideogram 4.6 snapshot changed after resolution".into(),
+            ));
+        }
+        let dir = component_dir(&self.root, "text_encoder")?;
+        authorized_file(&dir.join("config.json"), &roots)
     }
 
     pub(crate) fn load_tokenizer(&self) -> Result<TextTokenizer> {
@@ -140,16 +157,20 @@ impl ComponentSource {
     }
 
     pub(crate) fn open(&self) -> Result<Weights> {
+        self.open_cancelable(&mlx_gen::CancelFlag::new())
+    }
+
+    pub(crate) fn open_cancelable(&self, cancel: &mlx_gen::CancelFlag) -> Result<Weights> {
         match self {
-            Self::Legacy(WeightsSource::Dir(dir)) => Weights::from_dir(dir),
-            Self::Legacy(WeightsSource::File(file)) => Weights::from_file(file),
+            Self::Legacy(WeightsSource::Dir(dir)) => Weights::from_dir_cancelable(dir, cancel),
+            Self::Legacy(WeightsSource::File(file)) => Weights::from_file_cancelable(file, cancel),
             Self::Dev { dir, shards } => {
-                Weights::from_paths(&checked_loader_paths(dir, shards)?, dir)
+                Weights::from_paths_cancelable(&checked_loader_paths(dir, shards)?, dir, cancel)
             }
         }
     }
 
-    fn file_bytes(&self) -> Result<u64> {
+    pub(crate) fn file_bytes(&self) -> Result<u64> {
         let Self::Dev { dir, shards } = self else {
             return Err(Error::Msg(
                 "Ideogram 4.6 snapshot resolution requires Dev weights".into(),

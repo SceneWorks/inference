@@ -5159,11 +5159,11 @@ impl LayerPlan {
                              quantize_on_load: Option<QuantSpec>|
          -> Result<Projection> {
             if let Some(native) = Projection::native(w, key, bias.is_some())? {
-                return Ok(native);
+                return native.with_source_peft_lora(w, key);
             }
             let base = key.strip_suffix(".weight").unwrap_or(key);
             let scales_key = format!("{base}.scales");
-            if w.peek(&scales_key).is_some() {
+            let projection = if w.peek(&scales_key).is_some() {
                 let weight = req(key)?;
                 let scales = req(&scales_key)?;
                 let biases = req(&format!("{base}.biases"))?;
@@ -5175,7 +5175,7 @@ impl LayerPlan {
                     expected_in_dim,
                     cfg.tensor_quant(key, stored_quant),
                 )?;
-                Ok(Projection::Quantized(QuantizedLinear::from_stored(
+                Projection::Quantized(QuantizedLinear::from_stored(
                     weight.clone(),
                     scales.clone(),
                     biases.clone(),
@@ -5183,14 +5183,15 @@ impl LayerPlan {
                     spec.bits,
                     bias,
                     weight_dtype,
-                )?))
+                )?)
             } else {
                 Projection::load_with_bias(
                     cast_if_needed(req(key)?, weight_dtype)?,
                     bias,
                     quantize_on_load,
-                )
-            }
+                )?
+            };
+            projection.with_source_peft_lora(w, key)
         };
         let load_proj =
             |key: &str, bias: Option<Array>, expected_in_dim: Option<i32>| -> Result<Projection> {

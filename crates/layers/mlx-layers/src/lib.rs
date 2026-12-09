@@ -58,6 +58,10 @@ pub trait MlxWeightSource {
         self.get(key)
             .ok_or_else(|| crate::Error::MissingTensor(key.to_owned()))
     }
+    /// Optional checked PEFT residual attached by an explicit caller to a named projection.
+    fn peft_lora(&self, _key: &str) -> Option<(&Array, &Array, f32)> {
+        None
+    }
     fn planned_fp8(&self, _base: &str) -> Option<&crate::fp8::Fp8Linear> {
         None
     }

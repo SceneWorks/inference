@@ -26,12 +26,21 @@ use mlx_rs::Array;
 
 use crate::error::{Error, Result};
 
+type NamedPeftFactors = HashMap<String, (Array, Array, f32)>;
+
+#[derive(Debug)]
+struct PeftBindings {
+    named: NamedPeftFactors,
+    bound: RefCell<HashSet<String>>,
+}
+
 /// A loaded set of named weight tensors.
 #[derive(Debug, Default)]
 pub struct Weights {
     tensors: HashMap<String, Array>,
     native_bindings: Cell<u64>,
     source_reads: mlx_layers::source::SourceReads,
+    peft: Option<Box<PeftBindings>>,
     /// Keys read through [`Weights::require`] / [`Weights::get`] since the last
     /// [`Weights::remove_accessed`]. See the module docs.
     accessed: RefCell<HashSet<String>>,
@@ -126,6 +135,7 @@ impl Weights {
             tensors,
             native_bindings: Cell::new(0),
             source_reads: Default::default(),
+            peft: None,
             accessed: RefCell::new(HashSet::new()),
             released: HashSet::new(),
             lookup_dir: None,
@@ -140,6 +150,27 @@ impl Weights {
             source_reads,
             ..Self::from_map(tensors)
         }
+    }
+
+    /// Scope PEFT residuals to the models built from this private weight view.
+    /// Keys are the exact base projection weight keys used by model constructors.
+    pub fn with_peft_lora(mut self, factors: NamedPeftFactors) -> Self {
+        self.peft = Some(Box::new(PeftBindings {
+            named: factors,
+            bound: RefCell::new(HashSet::new()),
+        }));
+        self
+    }
+
+    /// Refuse a checkpoint if any declared adapter target went unused at construction.
+    pub fn verify_peft_lora_bound(&self) -> Result<()> {
+        if let Some(peft) = &self.peft {
+            let bound = peft.bound.borrow();
+            if let Some(key) = peft.named.keys().filter(|key| !bound.contains(*key)).min() {
+                return Err(Error::Config(format!("PEFT adapter did not bind {key}")));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn native_bindings(&self) -> u64 {
@@ -661,6 +692,13 @@ pub(crate) fn eval_groups(groups: &[Vec<Array>]) -> Result<()> {
 }
 
 impl mlx_layers::MlxWeightSource for Weights {
+    fn peft_lora(&self, key: &str) -> Option<(&Array, &Array, f32)> {
+        let peft = self.peft.as_ref()?;
+        let (a, b, scale) = peft.named.get(key)?;
+        peft.bound.borrow_mut().insert(key.to_owned());
+        Some((a, b, *scale))
+    }
+
     fn native_bound(&self) {
         self.native_bindings.set(self.native_bindings.get() + 1);
     }

@@ -780,6 +780,18 @@ impl Projection {
         Ok(Self::Dense { weight, bias })
     }
 
+    /// Bind the source's explicitly supplied PEFT overlay, keeping its compute dtype.
+    pub fn with_source_peft_lora(
+        mut self,
+        source: &(impl crate::MlxWeightSource + ?Sized),
+        key: &str,
+    ) -> Result<Self> {
+        if let Some((a, b, scale)) = source.peft_lora(key) {
+            self.apply_peft_lora(a.clone(), b.clone(), scale)?;
+        }
+        Ok(self)
+    }
+
     /// Preserve a decoder's dense accumulation scheme when its base is dense.
     pub fn forward_with_dense(
         &self,
