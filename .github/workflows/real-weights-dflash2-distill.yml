@@ -5,8 +5,10 @@ name: Real-weight validation (DFlash2 domain distillation)
 # comparison on `describer_json` and `h3_expand`.
 #
 # Runs on `[self-hosted, windows, cuda, real-weights]` (RTX PRO 6000 96 GiB) against Apache-2.0
-# `huihui-ai/Huihui-Qwen3.8-27B-abliterated` and `SceneWorks/qwen3.8-27b-dflash2` (or from-scratch
-# against Apache-2.0 `aimeri/Qwen4-35B-A3B-heretic`). Zero MiniMax-H3-Image-PE contamination.
+# `huihui-ai/Huihui-Qwen3.8-27B-abliterated` + `SceneWorks/qwen3.8-27b-dflash2`, or Apache-2.0
+# `aimeri/Qwen4-35B-A3B-heretic` / `SceneWorks/qwen4-35b-a3b-heretic-candle/bf16` +
+# `RadixArk/Qwen4-35B-A3B-Dflash2@162f0a55c9d0649a91eaf7d4514df15f6c5c95c8` (or from-scratch).
+# Zero MiniMax-H3-Image-PE contamination.
 #
 # Called by `real-weights.yml`'s `dflash2-distill` job after `validate-selection`. Reuses the
 # `qwen4_request` JSON carrier because `real-weights.yml` is at GitHub's 25-input cap. No

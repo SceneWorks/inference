@@ -179,15 +179,20 @@ class BlockDraftContractTests(unittest.TestCase):
 
 
 class LicenseAndPromptGuardTests(unittest.TestCase):
-    def test_license_guard_allows_apache2_and_blocks_minimax_and_radixark(self) -> None:
+    def test_license_guard_allows_apache2_and_blocks_minimax_and_unlicensed_radixark(self) -> None:
         mod.validate_source_license(mod.DEFAULT_QWEN38_TEACHER_REPO, "Apache-2.0", role="teacher")
         mod.validate_source_license(mod.DEFAULT_QWEN38_DRAFT_REPO, "Apache-2.0", role="base draft")
         mod.validate_source_license(mod.DEFAULT_QWEN4_TEACHER_REPO, "Apache-2.0", role="teacher")
+        mod.validate_source_license(
+            f"{mod.DEFAULT_QWEN4_DRAFT_REPO}@{mod.DEFAULT_QWEN4_DRAFT_REV}",
+            "Apache-2.0",
+            role="base draft",
+        )
 
         for forbidden in (
             "MiniMaxAI/MiniMax-H3-Image-PE",
             "/weights/minimax-h3-image/prompt/t2i/system_prompt.txt",
-            "RadixArk/Qwen4-35B-A3B-Dflash2",
+            f"RadixArk/Qwen4-35B-A3B-Dflash2@{mod.UNLICENSED_QWEN4_DRAFT_REV}",
         ):
             with self.assertRaises(mod.LicenseComplianceError):
                 mod.validate_source_license(forbidden, "Apache-2.0", role="test")
@@ -203,6 +208,15 @@ class LicenseAndPromptGuardTests(unittest.TestCase):
             (bad_dir / "NO-LICENSE-DECLARED.txt").write_text("none\n", encoding="utf-8")
             with self.assertRaises(mod.LicenseComplianceError):
                 mod.validate_source_license(bad_dir, "Apache-2.0", role="base draft")
+
+            # A local RadixArk snapshot directory without an Apache-2.0 LICENSE file is refused,
+            # while one carrying Apache-2.0 LICENSE is accepted.
+            radix_dir = Path(tmp) / "models--RadixArk--Qwen4-35B-A3B-Dflash2"
+            radix_dir.mkdir()
+            with self.assertRaises(mod.LicenseComplianceError):
+                mod.validate_source_license(radix_dir, "Apache-2.0", role="base draft")
+            (radix_dir / "LICENSE").write_text(mod.apache2_license_text(), encoding="utf-8")
+            mod.validate_source_license(radix_dir, "Apache-2.0", role="base draft")
 
             mm_dir = Path(tmp) / "mm"
             (mm_dir / "prompt" / "t2i").mkdir(parents=True)
@@ -464,7 +478,21 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
             self.assertIsNone(q4_plan["base_draft"])
             self.assertEqual(q4_plan["asset_setup"], "hub-snapshots")
 
-            # Fine-tuning from RadixArk's undeclared-license Qwen4 draft is strictly refused.
+            # Default Qwen4 LoRA plan uses Apache-2.0 qwen4-heretic-bf16 + RadixArk@162f0a55c.
+            q4_lora = mod.plan_workflow_request(
+                {
+                    "mode": "distill",
+                    "target_family": "qwen4",
+                }
+            )
+            self.assertFalse(q4_lora["from_scratch"])
+            self.assertEqual(q4_lora["teacher"]["repository"], mod.DEFAULT_QWEN4_BF16_REPO)
+            self.assertEqual(q4_lora["teacher"]["subfolder"], "bf16")
+            self.assertEqual(q4_lora["base_draft"]["repository"], mod.DEFAULT_QWEN4_DRAFT_REPO)
+            self.assertEqual(q4_lora["base_draft"]["revision"], mod.DEFAULT_QWEN4_DRAFT_REV)
+            self.assertEqual(q4_lora["publish_repo"], "SceneWorks/qwen4-35b-a3b-dflash2-domain")
+
+            # Fine-tuning from RadixArk's old unlicensed revision cb9d9b2187 is strictly refused.
             with self.assertRaises(mod.LicenseComplianceError):
                 mod.plan_workflow_request(
                     {
@@ -472,7 +500,9 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
                         "target_family": "qwen4",
                         "from_scratch": False,
                         "teacher": f"hub:{mod.DEFAULT_QWEN4_TEACHER_REPO}@{'a' * 40}",
-                        "init_from_draft": f"hub:RadixArk/Qwen4-35B-A3B-Dflash2@{'b' * 40}",
+                        "init_from_draft": (
+                            f"hub:RadixArk/Qwen4-35B-A3B-Dflash2@{mod.UNLICENSED_QWEN4_DRAFT_REV}"
+                        ),
                     }
                 )
 
@@ -1785,10 +1815,20 @@ class ReviewHardeningTests(unittest.TestCase):
                 {
                     "mode": "bench-only",
                     "target_family": "qwen4",
+                    "from_scratch": True,
                     "teacher": "/tmp/qwen4-teacher",
                     "distilled_draft": "/tmp/qwen4-distilled",
                 }
             )
+
+    def test_resolve_teacher_tokenizer_dir_prefers_tokenizer_compat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(mod._resolve_teacher_tokenizer_dir(root), root)
+            compat = root / "tokenizer-compat"
+            compat.mkdir()
+            (compat / "tokenizer.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(mod._resolve_teacher_tokenizer_dir(root), compat)
 
     def test_from_scratch_with_publish_rejected_at_plan_time(self):
         with self.assertRaisesRegex(mod.DistillError, "from_scratch"):

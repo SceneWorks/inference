@@ -15,20 +15,23 @@ Matches ``core_llm::block_draft::BlockDraftConfig``, ``candle-llm/src/models/blo
   ``candidate_selector.{hidden_projection.weight,predecessor_codebook,successor_codebook}``.
 - Supports BOTH:
   - ``--init-from-draft``: LoRA fine-tuning of an Apache-2.0 base DFlash2 draft (default:
-    ``SceneWorks/qwen3.8-27b-dflash2`` @ ``9030fabfb5e3ca0c5c180f84927af86aa9f9a2e9``) against
-    Apache-2.0 ``huihui-ai/Huihui-Qwen3.8-27B-abliterated``
-    (@ ``739e3c5b89849f6c238ce1e5b70008612ae42cdd``), merging LoRA weights back into BF16 base
+    ``SceneWorks/qwen3.8-27b-dflash2`` @ ``9030fabfb5e3ca0c5c180f84927af86aa9f9a2e9`` for
+    ``qwen35``, or ``RadixArk/Qwen4-35B-A3B-Dflash2`` @
+    ``162f0a55c9d0649a91eaf7d4514df15f6c5c95c8`` for ``qwen4``) against an Apache-2.0 teacher
+    (``huihui-ai/Huihui-Qwen3.8-27B-abliterated`` or ``aimeri/Qwen4-35B-A3B-heretic`` /
+    ``SceneWorks/qwen4-35b-a3b-heretic-candle/bf16``), merging LoRA weights back into BF16 base
     matrices with zero extra keys.
   - ``--from-scratch``: full-parameter DFlash2 training from random initialization (e.g. causal
     Qwen4 DFlash2 with ``is_causal=True``, ``target_layer_ids=[19, 23, 27, 31, 35]``,
-    ``mask_token_id=248077`` against Apache-2.0 ``aimeri/Qwen4-35B-A3B-heretic``; NEVER
-    ``RadixArk/Qwen4-35B-A3B-Dflash2``, which declares no license).
+    ``mask_token_id=248077`` against Apache-2.0 ``aimeri/Qwen4-35B-A3B-heretic``).
 
 License Compliance Guard (E3)
 -----------------------------
 - Refuses any MiniMax-H3-Image-PE weights, outputs, or licensed ``prompt/`` files.
-- Refuses any non-Apache-2.0 teacher or base draft (including ``RadixArk/Qwen4-35B-A3B-Dflash2``
-  and any checkpoint directory containing ``NO-LICENSE-DECLARED.txt``).
+- Refuses any non-Apache-2.0 teacher or base draft (including the old unlicensed revision
+  ``cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7`` of ``RadixArk/Qwen4-35B-A3B-Dflash2``, any
+  RadixArk snapshot lacking an Apache-2.0 ``LICENSE`` file, and any checkpoint directory
+  containing ``NO-LICENSE-DECLARED.txt``).
 - Every exported checkpoint carries an Apache-2.0 ``LICENSE``, clean ``README.md``, verified
   ``config.json``, and strict BF16 ``model.safetensors``.
 
@@ -114,18 +117,44 @@ DEFAULT_QWEN38_TEACHER_REV = "739e3c5b89849f6c238ce1e5b70008612ae42cdd"
 DEFAULT_QWEN38_DRAFT_REPO = "SceneWorks/qwen3.8-27b-dflash2"
 DEFAULT_QWEN38_DRAFT_REV = "9030fabfb5e3ca0c5c180f84927af86aa9f9a2e9"
 
-# Qwen4 Apache-2.0 teacher (from-scratch only; RadixArk's draft has NO-LICENSE-DECLARED.txt).
+# Qwen4 Apache-2.0 teacher & base DFlash2 draft (RadixArk added Apache-2.0 LICENSE at 162f0a55c).
 DEFAULT_QWEN4_TEACHER_REPO = "aimeri/Qwen4-35B-A3B-heretic"
+DEFAULT_QWEN4_TEACHER_REV = "589cbbc5b9ca330aaed92a76742048c4614c4059"
+DEFAULT_QWEN4_BF16_REPO = "SceneWorks/qwen4-35b-a3b-heretic-candle"
+DEFAULT_QWEN4_BF16_REV = "9a1d3dffbce02341d25fde2cd36f4ce930945864"
+DEFAULT_QWEN4_DRAFT_REPO = "RadixArk/Qwen4-35B-A3B-Dflash2"
+DEFAULT_QWEN4_DRAFT_REV = "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"
+UNLICENSED_QWEN4_DRAFT_REV = "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"
 
-NAMED_PINS: dict[str, tuple[str, str, str]] = {
+NAMED_PINS: dict[str, tuple[str, str, str, str]] = {
     "qwen38-abliterated": (
         DEFAULT_QWEN38_TEACHER_REPO,
         DEFAULT_QWEN38_TEACHER_REV,
+        "",
         "Apache-2.0",
     ),
     "qwen38-dflash2": (
         DEFAULT_QWEN38_DRAFT_REPO,
         DEFAULT_QWEN38_DRAFT_REV,
+        "",
+        "Apache-2.0",
+    ),
+    "qwen4-heretic": (
+        DEFAULT_QWEN4_TEACHER_REPO,
+        DEFAULT_QWEN4_TEACHER_REV,
+        "",
+        "Apache-2.0",
+    ),
+    "qwen4-heretic-bf16": (
+        DEFAULT_QWEN4_BF16_REPO,
+        DEFAULT_QWEN4_BF16_REV,
+        "bf16",
+        "Apache-2.0",
+    ),
+    "qwen4-dflash2": (
+        DEFAULT_QWEN4_DRAFT_REPO,
+        DEFAULT_QWEN4_DRAFT_REV,
+        "",
         "Apache-2.0",
     ),
 }
@@ -146,8 +175,7 @@ FORBIDDEN_SOURCE_PATTERNS = (
     "minimax-h3-image",
     "minimax_h3_image",
     "minimax-h3-community",
-    "radixark/qwen4-35b-a3b-dflash2",
-    "radixark--qwen4-35b-a3b-dflash2",
+    UNLICENSED_QWEN4_DRAFT_REV,
     "no-license-declared",
 )
 
@@ -337,8 +365,9 @@ def validate_source_license(
         if forbidden in lower:
             raise LicenseComplianceError(
                 f"{role} source {source!r} is forbidden by license policy (matched {forbidden!r}): "
-                "MiniMax-H3-Image-PE (§V.3/§V.4) and RadixArk/Qwen4-35B-A3B-Dflash2 "
-                "(NO-LICENSE-DECLARED.txt) may never be used for distillation."
+                "MiniMax-H3-Image-PE (§V.3/§V.4) and unlicensed revisions (including "
+                f"RadixArk/Qwen4-35B-A3B-Dflash2@{UNLICENSED_QWEN4_DRAFT_REV} / "
+                "NO-LICENSE-DECLARED.txt) may never be used for distillation."
             )
     for forbidden_file in FORBIDDEN_PROMPT_FILE_SUBPATHS:
         if forbidden_file in lower:
@@ -367,6 +396,11 @@ def validate_source_license(
         license_files = [
             p for p in (path / "LICENSE", path / "LICENSE.txt", path / "LICENSE.md") if p.is_file()
         ]
+        if "radixark" in lower and not license_files:
+            raise LicenseComplianceError(
+                f"{role} directory {path} is missing an Apache-2.0 LICENSE file; "
+                f"pin an Apache-2.0 revision such as {DEFAULT_QWEN4_DRAFT_REV}"
+            )
         for lic_path in license_files:
             content = lic_path.read_text(encoding="utf-8", errors="replace").lower()
             for marker in FORBIDDEN_LICENSE_TEXT_MARKERS:
@@ -2285,6 +2319,12 @@ def _collect_eos_token_ids(tokenizer: Any, teacher: Any) -> set[int]:
     return eos_ids
 
 
+def _resolve_teacher_tokenizer_dir(teacher_snapshot: Path) -> Path:
+    """Prefer ``tokenizer-compat/`` when present (Qwen4 ships a standard fast tokenizer there)."""
+    compat = Path(teacher_snapshot) / "tokenizer-compat"
+    return compat if (compat / "tokenizer.json").is_file() else Path(teacher_snapshot)
+
+
 def _render_chat_prompt(tokenizer: Any, prompt: Mapping[str, Any]) -> str:
     chat_kwargs: dict[str, Any] = {
         "tokenize": False,
@@ -2337,7 +2377,8 @@ def extract_teacher_dataset(
     samples_dir = output_dir / "samples"
     samples_dir.mkdir(parents=True, exist_ok=True)
 
-    tokenizer = AutoTokenizer.from_pretrained(teacher_snapshot, trust_remote_code=False)
+    tokenizer_dir = _resolve_teacher_tokenizer_dir(teacher_snapshot)
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir, trust_remote_code=False)
     teacher = _load_teacher_model(teacher_snapshot, target_family=target_family, device=device)
     eos_ids = _collect_eos_token_ids(tokenizer, teacher)
 
@@ -2413,6 +2454,8 @@ def extract_teacher_dataset(
                 "pad_token_id": pad_id,
             }
             if len(batch_items) > 1 and "attention_mask" in encoded:
+                gen_kwargs["attention_mask"] = encoded["attention_mask"].to(device)
+            elif "attention_mask" in encoded:
                 gen_kwargs["attention_mask"] = encoded["attention_mask"].to(device)
             if do_sample:
                 gen_kwargs["do_sample"] = True
@@ -3477,13 +3520,13 @@ def _resolve_source_spec(
     if not isinstance(raw_value, str) or not raw_value or raw_value != raw_value.strip():
         raise DistillError(f"{role} source spec must be a non-empty string, got {raw_value!r}")
     if raw_value in NAMED_PINS:
-        repo, rev, pin_lic = NAMED_PINS[raw_value]
-        validate_source_license(repo, pin_lic, role=role)
+        repo, rev, subfolder, pin_lic = NAMED_PINS[raw_value]
+        validate_source_license(f"{repo}@{rev}", pin_lic, role=role)
         return {
             "kind": "hub",
             "repository": repo,
             "revision": rev,
-            "subfolder": "",
+            "subfolder": subfolder,
             "license": pin_lic,
         }
     if raw_value.startswith("hub:"):
@@ -3508,7 +3551,7 @@ def _resolve_source_spec(
                     f"invalid hub subpath for {role}: {raw_subpath!r} "
                     "(empty, '.', and '..' segments are forbidden)"
                 )
-        validate_source_license(repo, declared_license, role=role)
+        validate_source_license(f"{repo}@{rev}", declared_license, role=role)
         return {
             "kind": "hub",
             "repository": repo,
@@ -3545,14 +3588,14 @@ def plan_workflow_request(
             f"unsupported target_family {target_family!r}; expected {sorted(TARGET_SPECS)}"
         )
 
-    from_scratch = bool(req.get("from_scratch", target_family == "qwen4"))
+    from_scratch = bool(req.get("from_scratch", False))
     teacher_license = str(req.get("teacher_license", "Apache-2.0"))
     draft_license = str(req.get("draft_license", "Apache-2.0"))
 
     teacher_raw = str(
         req.get(
             "teacher",
-            "qwen38-abliterated" if target_family == "qwen35" else "",
+            "qwen38-abliterated" if target_family == "qwen35" else "qwen4-heretic-bf16",
         )
     )
     if not teacher_raw:
@@ -3566,7 +3609,8 @@ def plan_workflow_request(
 
     base_draft_spec = None
     if not from_scratch:
-        draft_raw = req.get("init_from_draft", "qwen38-dflash2" if target_family == "qwen35" else None)
+        default_draft = "qwen38-dflash2" if target_family == "qwen35" else "qwen4-dflash2"
+        draft_raw = req.get("init_from_draft", default_draft)
         if not draft_raw:
             raise DistillError("`init_from_draft` is required unless `from_scratch` is true")
         base_draft_spec = _resolve_source_spec(
@@ -3637,12 +3681,16 @@ def plan_workflow_request(
     disjoint = verify_prompt_corpus_disjoint(prompts)
 
     publish = bool(req.get("publish", False))
-    publish_repo = str(req.get("publish_repo", "SceneWorks/qwen3.8-27b-dflash2-domain"))
+    default_publish_repo = (
+        "SceneWorks/qwen4-35b-a3b-dflash2-domain"
+        if target_family == "qwen4"
+        else "SceneWorks/qwen3.8-27b-dflash2-domain"
+    )
+    publish_repo = str(req.get("publish_repo", default_publish_repo))
     _validate_publish_repo(publish_repo)
     if mode == "bench-only" and base_draft_spec is None:
         raise DistillError(
-            "`mode: 'bench-only'` requires a `base_draft` for paired benchmark comparison "
-            "(Qwen4 defaults to `from_scratch: true` with no Apache-2.0 base draft)"
+            "`mode: 'bench-only'` requires a `base_draft` for paired benchmark comparison"
         )
     if publish:
         if mode != "distill":
@@ -4215,7 +4263,7 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
                     "--target-family",
                     plan["target_family"],
                     "--message",
-                    f"SW-7361: publish domain-adapted DFlash2 draft ({commit_sha})",
+                    f"Publish domain-adapted DFlash2 draft ({plan['target_family']}, {commit_sha})",
                     "--report",
                     str(output_dir / "publish-report.json"),
                 ]
