@@ -96,6 +96,7 @@ pub fn route() -> gen_core::RouteRecord {
                 safety_check: memory_strategy::registered_safety_check,
             })
             .with_memory_runtime_facts(memory_strategy::runtime_facts)
+            .with_reference_workspace(reference_workspace_bytes)
             .with_memory_execution_registration(gen_core::MemoryExecutionRegistration {
                 provider_id: MODEL_ID,
                 valid_fixtures: memory_strategy::registered_valid_fixture,
@@ -660,6 +661,75 @@ fn needs_vae_conv_tiling(width: u32, height: u32) -> bool {
     u64::from(width) * u64::from(height) > DENSE_VAE_MAX_PIXELS
 }
 
+fn reference_workspace_bytes(
+    spec: &LoadSpec,
+    facts: &gen_core::MemoryReferenceResourceFacts,
+) -> gen_core::Result<u64> {
+    // All supported storage tiers use the same Dev BF16 DiT activations and official codec.
+    DevSnapshot::from_spec(spec)?;
+    let encoder = gen_core_family::ideogram_4_6::reference_workspace_bytes(facts, |canvas| {
+        Ok(reference_encoder_workspace(canvas))
+    })?;
+
+    // prepare_46 adds one BF16 padded reference projection where the no-reference path has none.
+    // Its padding starts in F32. This hook runs before fit selection and has no output size or
+    // prompt length, so price those non-reference rows at the legal envelope. The shared price
+    // charges reference rows separately. Materialized fallback scores can grow up to one native
+    // query chunk relative to an unedited request, whatever request memory rung is selected.
+    let max_output_rows =
+        gen_core_family::ideogram_4_6::MAX_IMAGE_PIXELS / u64::from(OUTPUT_STRIDE).pow(2);
+    let padded_projection =
+        (max_output_rows + MAX_TEXT_TOKENS as u64) * Ideogram4DitConfig::v4().emb_dim as u64 * 6;
+    let attention = AttentionBudget::CONSTRAINED.max_score_elements() * 8;
+    Ok(encoder + padded_projection + attention)
+}
+
+/// Derive MLX reference encoder scratch from its full maps, native tile and attention plans.
+fn reference_encoder_workspace((width, height): (u32, u32)) -> u64 {
+    let area = u64::from(width) * u64::from(height);
+    // The resized RGB buffer, normalized F32 host/device arrays, and BF16 codec input.
+    let input_bytes = area * 3 * (1 + 4 + 4 + 2);
+    // The first width-128 stage has the largest feature maps. Each subsequent channel
+    // doubling follows a 4× area reduction. Charge the residual, both convolution results,
+    // normalization and tiled assembly at BF16 width.
+    let full_maps = area * 128 * 2 * 6;
+    let tiled = needs_vae_conv_tiling(width, height);
+    let mut winograd = 0;
+    for (level, channels) in [128u64, 256, 512, 512].into_iter().enumerate() {
+        let tile_width = |side| {
+            let side = u64::from(side >> level);
+            if tiled {
+                side.min(u64::from(memory_strategy::DECODE_TILE_EDGE >> level))
+            } else {
+                side
+            }
+        };
+        let (w, h) = (tile_width(width), tile_width(height));
+        let (tiles_w, tiles_h) = (w.div_ceil(6), h.div_ceil(6));
+        // Metal's F(6×6,3×3) path pads the input, then holds 8×8 transforms of input,
+        // output and filter. Charge equal input/output widths to cover channel transitions.
+        let transforms = 64 * (tiles_w * tiles_h * 2 * channels + channels * channels);
+        let padded = (6 * tiles_w + 2) * (6 * tiles_h + 2) * channels;
+        let conv = (transforms + padded) * 2;
+        if tiled {
+            // The halo-tiled convolution evaluates each cropped core before advancing.
+            winograd = winograd.max(conv);
+        } else {
+            // Dense encode enqueues two convolutions for each of its two residual units.
+            // The final stage also prices the two residual units in the middle block.
+            winograd += conv * if level == 3 { 8 } else { 4 };
+        }
+    }
+    let mid_tokens = u64::from(width / AE_SCALE) * u64::from(height / AE_SCALE);
+    let rows = bounded_vae_attention_plan()
+        .budget
+        .query_block_rows(mid_tokens, mid_tokens);
+    // Include two BF16 score-sized arrays and an F32 softmax temporary. Query chunks keep
+    // all keys, so Q/K/V, output and both residuals scale with the full mid-block lattice.
+    let mid_block = rows * mid_tokens * 8 + mid_tokens * 512 * 2 * 6;
+    input_bytes + full_maps + winograd + mid_block
+}
+
 /// KL2D attention sees the full 1/8-resolution feature map even when the surrounding
 /// convolutions are tiled. Metal has no fused path for this codec's single 512-wide head.
 struct VaeAttention<'a>(AttentionPlan<'a>);
@@ -835,6 +905,20 @@ mod tests {
             assert_eq!(plan.budget.query_block(1, 1, tokens, tokens), 64);
             assert!(std::ptr::eq(plan.cancel.unwrap(), &cancel));
         }
+    }
+
+    #[test]
+    fn dev_reference_workspace_uses_tiling_and_the_native_score_cap() {
+        let dense = reference_encoder_workspace((1024, 1024));
+        let tiled = reference_encoder_workspace((1024, 1056));
+        // Just above the threshold the tiled convolution stops holding a dense stage's
+        // outstanding transforms. Full feature maps and ordered reference rows still count.
+        assert!(tiled < dense);
+        let large = reference_encoder_workspace((4096, 4096));
+        assert!(large > tiled);
+        assert!(large < 32 * 1024 * 1024 * 1024);
+        // This aspect ratio has the same area but a narrower, differently rounded tile lattice.
+        assert_eq!(large, reference_encoder_workspace((8192, 2048)));
     }
 
     #[test]
