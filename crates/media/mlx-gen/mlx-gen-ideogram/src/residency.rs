@@ -15,11 +15,14 @@ use std::collections::BTreeMap;
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, AdapterStack, LinearFacts};
 use mlx_gen::weights::{join, Weights};
-use mlx_gen::{Error, Result, WeightsSource};
+#[cfg(test)]
+use mlx_gen::WeightsSource;
+use mlx_gen::{Error, Result};
 #[cfg(test)]
 use mlx_rs::Array;
 
 use crate::config::Ideogram4DitConfig;
+use crate::loader::ComponentSource;
 use crate::transformer::Ideogram4Block;
 
 const BLOCK_LEAVES: [&str; 6] = [
@@ -58,7 +61,7 @@ struct CapturedSlot {
 /// Re-openable description of an Ideogram 4 DiT's `layers.{i}` stack.
 #[derive(Clone)]
 pub(crate) struct IdeogramBlockStream {
-    source: WeightsSource,
+    source: ComponentSource,
     prefix: String,
     cfg: Ideogram4DitConfig,
     quant_bits: Option<i32>,
@@ -80,11 +83,17 @@ impl IdeogramBlockStream {
         cfg: Ideogram4DitConfig,
         on_disk_quantized: bool,
     ) -> Self {
-        Self::from_layout(source, prefix, cfg, on_disk_quantized, false)
+        Self::from_layout(
+            ComponentSource::Legacy(source),
+            prefix,
+            cfg,
+            on_disk_quantized,
+            false,
+        )
     }
 
     pub(crate) fn from_layout(
-        source: WeightsSource,
+        source: ComponentSource,
         prefix: impl Into<String>,
         cfg: Ideogram4DitConfig,
         on_disk_quantized: bool,
@@ -135,14 +144,9 @@ impl IdeogramBlockStream {
     }
 
     pub(crate) fn open(&self) -> Result<Weights> {
-        match &self.source {
-            WeightsSource::Dir(path) if self.diffusers => {
-                crate::loader::load_46_weights(path, "diffusion_pytorch_model")
-            }
-            WeightsSource::Dir(path) => Weights::from_dir(path),
-            WeightsSource::File(path) => Weights::from_file(path),
-        }
-        .map_err(|error| Error::Msg(format!("ideogram block stream: open snapshot: {error}")))
+        self.source
+            .open()
+            .map_err(|error| Error::Msg(format!("ideogram block stream: open snapshot: {error}")))
     }
 
     pub(crate) fn materialize(&self, view: &mut Weights, index: usize) -> Result<Ideogram4Block> {

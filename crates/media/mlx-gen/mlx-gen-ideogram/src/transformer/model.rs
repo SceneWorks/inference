@@ -26,6 +26,7 @@ use super::block::Ideogram4Block;
 use super::mrope::Ideogram4MRoPE;
 use super::{join, lin};
 use crate::config::Ideogram4DitConfig;
+use crate::loader::ComponentSource;
 
 /// Token role constants (upstream `ideogram4.constants`).
 const OUTPUT_IMAGE_INDICATOR: i32 = 2;
@@ -69,12 +70,12 @@ impl Ideogram4Transformer {
         prefix: &str,
         cfg: &Ideogram4DitConfig,
     ) -> Result<Self> {
-        Self::from_layout(w, Some(source), prefix, cfg, false)
+        Self::from_layout(w, Some(ComponentSource::Legacy(source)), prefix, cfg, false)
     }
 
     pub(crate) fn from_layout(
         w: &Weights,
-        source: Option<WeightsSource>,
+        source: Option<ComponentSource>,
         prefix: &str,
         cfg: &Ideogram4DitConfig,
         ideogram_46: bool,

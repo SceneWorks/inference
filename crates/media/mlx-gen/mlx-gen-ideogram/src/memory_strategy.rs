@@ -570,10 +570,24 @@ pub(crate) fn runtime_facts(
     spec: &LoadSpec,
 ) -> CoreResult<RouteMemoryRuntimeFacts> {
     validate_provider(provider_id)?;
-    let footprint = if provider_id == crate::dev::MODEL_ID {
-        crate::dev::component_footprint(spec)?
+    let (footprint, calibration) = if provider_id == crate::dev::MODEL_ID {
+        let snapshot = crate::loader::DevSnapshot::from_spec(spec)?;
+        let identity = if clean_base(spec)
+            && spec.precision == Precision::Bf16
+            && spec.quantize.is_none()
+            && snapshot.is_dense_bf16()
+        {
+            production_calibration_fingerprint(provider_id, None)
+                .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape))
+        } else {
+            None
+        };
+        (snapshot.footprint()?, identity)
     } else {
-        crate::model::component_footprint(spec)?
+        (
+            crate::model::component_footprint(spec)?,
+            production_calibration_identity(provider_id, spec),
+        )
     };
     Ok(RouteMemoryRuntimeFacts {
         asset_facts: mlx_gen::gen_core::MemoryAssetFacts {
@@ -586,7 +600,7 @@ pub(crate) fn runtime_facts(
             decoder_bytes: footprint.vae,
             overlay_bytes: 0,
         },
-        calibration_override: Some(production_calibration_identity(provider_id, spec)),
+        calibration_override: Some(calibration),
         ..Default::default()
     })
 }

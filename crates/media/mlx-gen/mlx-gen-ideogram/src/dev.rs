@@ -11,12 +11,12 @@ use mlx_gen::gen_core::{self, BoundaryState, FamilyDriverSpec, ModelBinding, Pre
 use mlx_gen::tokenizer::TextTokenizer;
 use mlx_gen::{
     default_seed, Error, GenerationOutput, GenerationRequest, Generator, Image, LoadSpec,
-    ModelDescriptor, Precision, Progress, Residency, Result, WeightsSource,
+    ModelDescriptor, Precision, Progress, Residency, Result,
 };
 use mlx_rs::ops::{add, concatenate_axis, divide, multiply, subtract};
 use mlx_rs::{random, Array};
 
-use crate::loader::{load_46_transformer, load_46_vae, load_text_encoder_for, load_tokenizer};
+use crate::loader::{load_46_transformer, load_46_vae, load_text_encoder_component, DevSnapshot};
 use crate::memory_strategy;
 use crate::pipeline::{
     decoded_rgb8, encode_prompt, ideogram_euler_driver_support, IdeogramEulerDriver,
@@ -96,12 +96,9 @@ pub fn descriptor() -> ModelDescriptor {
 pub(crate) fn component_footprint(
     spec: &LoadSpec,
 ) -> gen_core::Result<gen_core::PerComponentBytes> {
-    gen_core::PerComponentBytes::from_spec_subdirs(
-        spec,
-        &["text_encoder"],
-        &["transformer"],
-        &["vae"],
-    )
+    DevSnapshot::from_spec(spec)?
+        .footprint()
+        .map_err(Into::into)
 }
 
 struct RenderComponents {
@@ -129,22 +126,16 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
             "{MODEL_ID} does not accept load overlays"
         )));
     }
-    let WeightsSource::Dir(root) = &spec.weights else {
-        return Err(Error::Msg(format!(
-            "{MODEL_ID} requires a snapshot directory"
-        )));
-    };
-    let tokenizer = load_tokenizer(root)?;
-    let text_root = root.clone();
-    let render_root = root.clone();
+    let snapshot = DevSnapshot::from_spec(spec)?;
+    let tokenizer = snapshot.load_tokenizer()?;
     let memory = memory_strategy::memory_strategy_contract(MODEL_ID, spec)?;
     let residency = Residency::request_scoped_from_policy(
         spec.offload_policy,
-        move |_| load_text_encoder_for(&text_root, true),
+        move |_| load_text_encoder_component(&snapshot.text),
         move |_, streamed| {
             Ok(RenderComponents {
-                dit: load_46_transformer(&render_root, streamed)?,
-                vae: load_46_vae(&render_root)?,
+                dit: load_46_transformer(&snapshot.transformer, streamed)?,
+                vae: load_46_vae(&snapshot.vae)?,
             })
         },
     )?;
@@ -316,6 +307,7 @@ impl RenderComponents {
         for reference in &plan.references {
             req.cancel.check_or(|| Error::Canceled)?;
             let image = reference.prepare()?;
+            req.cancel.check_or(|| Error::Canceled)?;
             let tokens = self.encode_reference(&image)?;
             mlx_gen::exec_policy::materialize(&tokens)?;
             references.push(tokens);
