@@ -952,14 +952,26 @@ impl<F: IdeogramVelocityForward> IdeogramEulerDriver<F> {
         })
     }
 
-    fn from_sampling_times(driver_id: &'static str, times: Vec<f32>, forward: F) -> Self {
+    fn from_sampling_times(
+        driver_id: &'static str,
+        times: Vec<f32>,
+        guidance: f32,
+        forward: F,
+    ) -> Self {
         Self {
             num_run: times.len() - 1,
             run_from: 0,
-            guidance: 1.0,
+            guidance,
             times: EulerTimes::Explicit(times),
             forward,
             support: Self::build_support(driver_id),
+        }
+    }
+
+    fn guidance_at(&self, schedule_step: usize) -> f32 {
+        match &self.times {
+            EulerTimes::Parametric { .. } if schedule_step < POLISH_STEPS => POLISH_GUIDANCE,
+            _ => self.guidance,
         }
     }
 
@@ -1040,11 +1052,7 @@ impl<F: IdeogramVelocityForward> FamilyDriver<Tensor> for IdeogramEulerDriver<F>
                 Some(neg_v) => {
                     // Per-step asymmetric CFG (`PIPE-8`): the loop runs i = num_run-1 → 0, so the
                     // final POLISH_STEPS are i ∈ {0, 1, 2}.
-                    let gw = if i < POLISH_STEPS {
-                        POLISH_GUIDANCE
-                    } else {
-                        self.guidance
-                    };
+                    let gw = self.guidance_at(i);
                     gen_core::guidance::cfg_linear_blend(
                         &candle_gen::CandleLatentOps,
                         &pos_v,
@@ -1076,18 +1084,21 @@ struct ProductionIdeogramForward<'a> {
     position_ids: &'a Tensor,
     prepared_host: HostConditioningIdentity,
     prepared: &'a PreparedConditioning,
-    neg: Option<(
-        &'a Ideogram4Transformer,
-        &'a PreparedConditioning,
-        &'a Tensor,
-        &'a Tensor,
-        HostConditioningIdentity,
-    )>,
+    neg: Option<IdeogramNegativeForward<'a>>,
     text_z_padding: &'a Tensor,
     num_text: usize,
     num_img: usize,
     attention_budget: usize,
     device: &'a Device,
+}
+
+struct IdeogramNegativeForward<'a> {
+    transformer: &'a Ideogram4Transformer,
+    prepared: &'a PreparedConditioning,
+    text: &'a Tensor,
+    positions: &'a Tensor,
+    host: HostConditioningIdentity,
+    padding: Option<&'a Tensor>,
 }
 
 impl IdeogramVelocityForward for ProductionIdeogramForward<'_> {
@@ -1120,19 +1131,28 @@ impl IdeogramVelocityForward for ProductionIdeogramForward<'_> {
         _schedule_step: usize,
         cancel: &CancelFlag,
     ) -> CResult<Option<Tensor>> {
-        match self.neg {
-            Some((uncond, neg_prepared, neg_llm, neg_position_ids, host)) => {
+        match &self.neg {
+            Some(negative) => {
                 let t = Tensor::from_vec(vec![t_val], 1, self.device)?;
-                Ok(Some(uncond.forward_prepared(
-                    z,
+                let packed = negative
+                    .padding
+                    .map(|pad| Tensor::cat(&[pad, z], 1))
+                    .transpose()?;
+                let velocity = negative.transformer.forward_prepared(
+                    packed.as_ref().unwrap_or(z),
                     &t,
-                    neg_llm,
-                    neg_position_ids,
-                    host,
-                    neg_prepared,
+                    negative.text,
+                    negative.positions,
+                    negative.host,
+                    negative.prepared,
                     self.attention_budget,
                     cancel,
-                )?))
+                )?;
+                let velocity = match negative.padding {
+                    Some(pad) => velocity.narrow(1, pad.dim(1)?, self.num_img)?,
+                    None => velocity,
+                };
+                Ok(Some(velocity))
             }
             None => Ok(None),
         }
@@ -1272,7 +1292,16 @@ fn denoise(
             prepared: &prepared,
             neg: neg
                 .as_ref()
-                .map(|(u, p, llm, pos, host)| (*u, p, llm, pos, *host)),
+                .map(
+                    |(transformer, prepared, text, positions, host)| IdeogramNegativeForward {
+                        transformer,
+                        prepared,
+                        text,
+                        positions,
+                        host: *host,
+                        padding: None,
+                    },
+                ),
             text_z_padding: &text_z_padding,
             num_text,
             num_img,
@@ -1944,6 +1973,18 @@ mod tests {
         let va = a.flatten_all().unwrap().to_vec1::<f32>().unwrap();
         let vb = b.flatten_all().unwrap().to_vec1::<f32>().unwrap();
         va.len() == vb.len() && va.iter().zip(vb).all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
+    #[test]
+    fn dev_guidance_uses_one_scale_for_the_entire_schedule() {
+        let driver = IdeogramEulerDriver::from_sampling_times(
+            dev::DRIVER_ID,
+            vec![0.0, 0.5, 1.0],
+            7.0,
+            MockIdeogramForward { with_uncond: true },
+        );
+        assert_eq!(driver.guidance_at(0), 7.0);
+        assert_eq!(driver.guidance_at(1), 7.0);
     }
 
     #[test]

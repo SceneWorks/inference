@@ -139,13 +139,30 @@ pub(crate) fn tokenize_dev(
     Ok(ids)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PromptTokens<'a> {
+    pub(crate) prompt: &'a [i32],
+    pub(crate) empty: Option<&'a [i32]>,
+}
+
 fn encode_text(
     te: &Ideogram4TextEncoder,
-    ids: &[i32],
+    tokens: PromptTokens<'_>,
     device: &Device,
+    cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
-) -> CResult<Tensor> {
-    candle_gen::gen_core::with_prompt_encoding(on_progress, || encode_prompt_ids(te, ids, device))
+) -> CResult<(Tensor, Option<Tensor>)> {
+    candle_gen::gen_core::with_prompt_encoding(on_progress, || {
+        let text = encode_prompt_ids(te, tokens.prompt, device)?;
+        let empty = tokens
+            .empty
+            .map(|ids| {
+                candle_gen::check_cancel(cancel)?;
+                encode_prompt_ids(te, ids, device)
+            })
+            .transpose()?;
+        Ok((text, empty))
+    })
 }
 
 fn attention_score_budget(memory: gen_core::GenerationMemory) -> usize {
@@ -306,9 +323,59 @@ pub(crate) fn encode_training_text(
     encode_prompt_ids(text, ids, device)
 }
 
+struct DevDenoiseConditioning<'a> {
+    text: &'a Tensor,
+    positions: Tensor,
+    host: HostConditioningIdentity,
+    prepared: PreparedConditioning,
+    padding: Tensor,
+    prefix: usize,
+}
+
+impl<'a> DevDenoiseConditioning<'a> {
+    fn prepare(
+        transformer: &Ideogram4Transformer,
+        text: &'a Tensor,
+        references: Option<&Tensor>,
+        reference_positions: &[[i32; 3]],
+        grid: (usize, usize),
+        latent: &Tensor,
+    ) -> CResult<Self> {
+        let (_, text_len, _) = text.dims3()?;
+        let prefix = text_len + reference_positions.len();
+        let packing = Packing::with_references(text_len, reference_positions, grid.0, grid.1);
+        let device = latent.device();
+        let positions = Tensor::from_vec(
+            packing.position_ids,
+            (1, prefix + grid.0 * grid.1, 3),
+            device,
+        )?;
+        let host = HostConditioningIdentity::new(&packing.indicator, &packing.segment_ids);
+        let padding = Tensor::zeros((1, prefix, latent.dim(2)?), latent.dtype(), device)?;
+        let input = Tensor::cat(&[&padding, latent], 1)?;
+        let prepared = transformer.prepare_conditioning(
+            &input,
+            text,
+            references,
+            &packing.indicator,
+            &packing.segment_ids,
+            &positions,
+            host,
+        )?;
+        Ok(Self {
+            text,
+            positions,
+            host,
+            prepared,
+            padding,
+            prefix,
+        })
+    }
+}
+
 fn denoise_dev(
     transformer: &Ideogram4Transformer,
-    text: &Tensor,
+    text: (&Tensor, Option<&Tensor>),
     references: Option<&Tensor>,
     plan: &Plan<'_>,
     req: &GenerationRequest,
@@ -319,28 +386,24 @@ fn denoise_dev(
     let grid_h = (height / PATCH_AE) as usize;
     let grid_w = (width / PATCH_AE) as usize;
     let num_img = grid_h * grid_w;
-    let (_, num_text, _) = text.dims3()?;
-    let ref_positions = reference_position_ids(&plan.references, num_text);
-    let num_cond = num_text + ref_positions.len();
-    let packing = Packing::with_references(num_text, &ref_positions, grid_h, grid_w);
+    let (text, empty) = text;
     let device = text.device();
-    let position_ids = Tensor::from_vec(packing.position_ids, (1, num_cond + num_img, 3), device)?;
-    let host = HostConditioningIdentity::new(&packing.indicator, &packing.segment_ids);
-
-    let ch = Ideogram4DitConfig::v4().in_channels;
-    let z = create_noise(seed, num_img, ch, device)?;
-    let cond_padding = Tensor::zeros((1, num_cond, ch), DType::F32, device)?;
-    let prepared_input = Tensor::cat(&[&cond_padding, &z], 1)?;
-    let prepared = transformer.prepare_conditioning(
-        &prepared_input,
+    let reference_positions = reference_position_ids(&plan.references, text.dim(1)?);
+    let z = create_noise(seed, num_img, Ideogram4DitConfig::v4().in_channels, device)?;
+    let positive = DevDenoiseConditioning::prepare(
+        transformer,
         text,
         references,
-        &packing.indicator,
-        &packing.segment_ids,
-        &position_ids,
-        host,
+        &reference_positions,
+        (grid_h, grid_w),
+        &z,
     )?;
-    drop(prepared_input);
+    let negative = empty
+        .map(|text| {
+            candle_gen::check_cancel(&req.cancel)?;
+            DevDenoiseConditioning::prepare(transformer, text, None, &[], (grid_h, grid_w), &z)
+        })
+        .transpose()?;
 
     let attention_budget = attention_score_budget(req.memory.unwrap_or_default());
     let steps = req.steps.unwrap_or(DEV_STEPS) as usize;
@@ -355,18 +418,28 @@ fn denoise_dev(
     );
     candle_gen::execution::runtime(z.device(), z.dtype());
     candle_gen::execution::policy("ideogram_attention_budget", attention_budget.into());
+    let guidance = req.guidance.unwrap_or(1.0);
+    candle_gen::execution::policy("ideogram/4.6/guidance", f64::from(guidance).into());
     let driver = IdeogramEulerDriver::from_sampling_times(
         DRIVER_ID,
         times,
+        guidance,
         ProductionIdeogramForward {
             cond: transformer,
-            llm_features: text,
-            position_ids: &position_ids,
-            prepared_host: host,
-            prepared: &prepared,
-            neg: None,
-            text_z_padding: &cond_padding,
-            num_text: num_cond,
+            llm_features: positive.text,
+            position_ids: &positive.positions,
+            prepared_host: positive.host,
+            prepared: &positive.prepared,
+            neg: negative.as_ref().map(|negative| IdeogramNegativeForward {
+                transformer,
+                prepared: &negative.prepared,
+                text: negative.text,
+                positions: &negative.positions,
+                host: negative.host,
+                padding: Some(&negative.padding),
+            }),
+            text_z_padding: &positive.padding,
+            num_text: positive.prefix,
             num_img,
             attention_budget,
             device,
@@ -460,13 +533,13 @@ fn decode_dev(
 pub(crate) fn render(
     components: &DevComponents,
     plan: &Plan<'_>,
-    ids: &[i32],
+    tokens: PromptTokens<'_>,
     req: &GenerationRequest,
     device: &Device,
     on_progress: &mut dyn FnMut(Progress),
 ) -> CResult<Vec<Image>> {
     candle_gen::check_cancel(&req.cancel)?;
-    let text = encode_text(&components.text, ids, device, on_progress)?;
+    let (text, empty) = encode_text(&components.text, tokens, device, &req.cancel, on_progress)?;
     let references = if plan.references.is_empty() {
         None
     } else {
@@ -477,7 +550,7 @@ pub(crate) fn render(
         candle_gen::check_cancel(&req.cancel)?;
         let latent = denoise_dev(
             &components.transformer,
-            &text,
+            (&text, empty.as_ref()),
             references.as_ref(),
             plan,
             req,
@@ -492,7 +565,7 @@ pub(crate) fn render_staged(
     weights: &DevWeights,
     adapters: &[AdapterSpec],
     plan: &Plan<'_>,
-    ids: &[i32],
+    tokens: PromptTokens<'_>,
     req: &GenerationRequest,
     device: &Device,
     on_progress: &mut dyn FnMut(Progress),
@@ -503,7 +576,7 @@ pub(crate) fn render_staged(
         device.clone(),
         "Ideogram 4.6 Dev text encoder",
     );
-    let text = encode_text(&text_phase, ids, device, on_progress)?;
+    let (text, empty) = encode_text(&text_phase, tokens, device, &req.cancel, on_progress)?;
     text_phase.release()?;
     candle_gen::check_cancel(&req.cancel)?;
     let references = if plan.references.is_empty() {
@@ -532,7 +605,7 @@ pub(crate) fn render_staged(
         candle_gen::execution::draw("image_initial_noise", seed, index as usize);
         latents.push(denoise_dev(
             &dit,
-            &text,
+            (&text, empty.as_ref()),
             references.as_ref(),
             plan,
             req,
@@ -541,7 +614,7 @@ pub(crate) fn render_staged(
         )?);
     }
     dit.release()?;
-    drop((text, references));
+    drop((text, empty, references));
     candle_gen::check_cancel(&req.cancel)?;
     let decode_phase = SynchronizedPhase::new(
         load_vae(weights, device, false, true)?,

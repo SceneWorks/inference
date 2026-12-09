@@ -546,6 +546,7 @@ impl Ideogram46Trainer {
         };
         request.seed = Some(seed);
         request.steps = Some(req.config.sample_steps.max(1));
+        request.guidance = Some(req.config.sample_guidance_scale);
         request.memory = None;
         match renderer.generate(&request, &mut |_| {})? {
             GenerationOutput::Images(mut images) if images.len() == 1 => Ok(images.remove(0)),

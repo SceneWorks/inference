@@ -26,6 +26,7 @@ const RENDER_STEPS: u32 = 6;
 const SEED: u64 = 4216;
 const RANK: u32 = 4;
 const LEARNING_RATE: f32 = 0.001;
+const GUIDANCE: f32 = 3.0;
 const MAX_ADAPTER_BYTES: u64 = 1 << 20;
 const CAPTION: &str =
     "A blue circle centered on a warm cream backdrop with soft horizontal stripes.";
@@ -55,6 +56,8 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
             "target.png",
             "base.png",
             "lora.png",
+            "guided.png",
+            "ema.png",
             "metrics.json",
             "ema/trained.safetensors"
         ]
@@ -214,15 +217,36 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
         .reconfigured_adapters_from(&overlay)
         .expect("retain the base replay's exact route, sources and residency settings");
     let adapted = render(registry, &adapted_spec, &request, backend);
-    let (pixels_changed, peak_channel_change, mean_channel_change) = image_delta(&base, &adapted);
-    assert!(
-        pixels_changed * 100 >= u64::from(RENDER_EDGE).pow(2)
-            && peak_channel_change >= 2
-            && mean_channel_change >= 0.1,
-        "trained LoRA had no meaningful effect: {pixels_changed} pixels changed, peak channel delta {peak_channel_change}, mean channel delta {mean_channel_change}"
-    );
+    let (pixels_changed, peak_channel_change, mean_channel_change) =
+        require_image_delta("trained LoRA", &base, &adapted);
+    let guided_request = GenerationRequest {
+        guidance: Some(GUIDANCE),
+        ..request.clone()
+    };
+    let guided = render(registry, &adapted_spec, &guided_request, backend);
+    let (guided_pixels_changed, guided_peak_channel_change, guided_mean_channel_change) =
+        require_image_delta("adapted LoRA guidance", &adapted, &guided);
+
+    let mut ema_overlay = LoadSpec::new(WeightsSource::Dir(snapshot.to_owned()))
+        .with_resolved_route(TRAINER_ID)
+        .with_adapters(vec![AdapterSpec::new(
+            output.join("ema").join(ADAPTER),
+            1.0,
+            AdapterKind::Lora,
+        )]);
+    ema_overlay
+        .prepare_file_sources()
+        .expect("seal the trained EMA adapter for its reload");
+    let ema_spec = spec
+        .reconfigured_adapters_from(&ema_overlay)
+        .expect("retain the base settings for EMA replay");
+    let ema_image = render(registry, &ema_spec, &request, backend);
+    let (ema_pixels_changed, ema_peak_channel_change, ema_mean_channel_change) =
+        require_image_delta("trained EMA LoRA", &base, &ema_image);
     save_rgb(&output.join("base.png"), &base);
     save_rgb(&output.join("lora.png"), &adapted);
+    save_rgb(&output.join("guided.png"), &guided);
+    save_rgb(&output.join("ema.png"), &ema_image);
     let metrics = json!({
         "trainer": TRAINER_ID,
         "backend": backend,
@@ -243,6 +267,13 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
         "pixels_changed": pixels_changed,
         "peak_channel_change": peak_channel_change,
         "mean_channel_change": mean_channel_change,
+        "guided_scale": GUIDANCE,
+        "guided_pixels_changed": guided_pixels_changed,
+        "guided_peak_channel_change": guided_peak_channel_change,
+        "guided_mean_channel_change": guided_mean_channel_change,
+        "ema_pixels_changed": ema_pixels_changed,
+        "ema_peak_channel_change": ema_peak_channel_change,
+        "ema_mean_channel_change": ema_mean_channel_change,
     });
     std::fs::write(
         output.join("metrics.json"),
@@ -404,7 +435,22 @@ fn render(
     let renderer = registry
         .load(TRAINER_ID, spec)
         .expect("fresh registered Dev renderer");
-    assert_eq!(renderer.descriptor().backend, backend);
+    let descriptor = renderer.descriptor();
+    assert_eq!(descriptor.backend, backend);
+    assert_eq!(
+        descriptor.capabilities.supports_guidance,
+        !spec.adapters.is_empty()
+    );
+    if spec.adapters.is_empty() {
+        let guided = GenerationRequest {
+            guidance: Some(GUIDANCE),
+            ..req.clone()
+        };
+        assert!(matches!(
+            renderer.validate(&guided),
+            Err(gen_core::Error::Unsupported(_))
+        ));
+    }
     let mut steps = 0;
     let output = renderer
         .generate(req, &mut |progress| {
@@ -433,7 +479,7 @@ fn render(
     image
 }
 
-fn image_delta(base: &Image, adapted: &Image) -> (u64, u8, f64) {
+fn require_image_delta(label: &str, base: &Image, adapted: &Image) -> (u64, u8, f64) {
     assert_eq!(base.pixels.len(), adapted.pixels.len());
     let mut changed = 0;
     let mut peak = 0;
@@ -450,5 +496,10 @@ fn image_delta(base: &Image, adapted: &Image) -> (u64, u8, f64) {
             total += u64::from(delta);
         }
     }
-    (changed, peak, total as f64 / base.pixels.len() as f64)
+    let mean = total as f64 / base.pixels.len() as f64;
+    assert!(
+        changed * 100 >= u64::from(RENDER_EDGE).pow(2) && peak >= 2 && mean >= 0.1,
+        "{label} had no meaningful effect: {changed} pixels changed, peak channel delta {peak}, mean channel delta {mean}"
+    );
+    (changed, peak, mean)
 }

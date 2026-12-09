@@ -439,6 +439,18 @@ impl Ideogram4Generator {
             "ideogram/weight_artifact",
             serde_json::json!({ "tier": weights.tier.label() }),
         );
+        let empty = if req.guidance.is_some_and(|guidance| guidance > 1.0) {
+            let tokenizer = self.dev_tokenizer.as_ref().ok_or_else(|| {
+                gen_core::Error::Msg("Ideogram 4.6 Dev tokenizer was not loaded".into())
+            })?;
+            Some(pipeline::dev::tokenize_dev(tokenizer, "", false)?)
+        } else {
+            None
+        };
+        let tokens = pipeline::dev::PromptTokens {
+            prompt: ids,
+            empty: empty.as_deref(),
+        };
         let memory = req.memory.unwrap_or_default();
         if memory.stage_residency {
             self.release_dev_components()?;
@@ -446,7 +458,7 @@ impl Ideogram4Generator {
                 weights,
                 &self.adapters,
                 plan,
-                ids,
+                tokens,
                 req,
                 &self.device,
                 on_progress,
@@ -462,7 +474,7 @@ impl Ideogram4Generator {
         Ok(pipeline::dev::render(
             &components,
             plan,
-            ids,
+            tokens,
             req,
             &self.device,
             on_progress,
@@ -855,7 +867,9 @@ pub fn load_turbo(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
 
 /// Load an exact Ideogram 4.6 Dev artifact selection and its pinned BF16 companion.
 pub fn load_dev(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
-    build(spec, descriptor_dev(), false)
+    let mut descriptor = descriptor_dev();
+    descriptor.capabilities.supports_guidance = !spec.adapters.is_empty();
+    build(spec, descriptor, false)
 }
 
 /// Add all Candle Ideogram providers to an explicit media registry builder via one-call
