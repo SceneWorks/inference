@@ -45,7 +45,22 @@ pub struct Reference<'a> {
     pub size: Size,
 }
 
-impl Reference<'_> {
+impl<'a> Reference<'a> {
+    /// Validate and snap one image using its own geometry in both training and generation.
+    pub fn from_image(image: &'a Image, ordinal: usize) -> Result<Self> {
+        let label = format!("reference {} (before resize)", ordinal);
+        validate_rgb(image, &label)?;
+        let size = snap_reference_size(image.width, image.height);
+        check_image_size(
+            size,
+            &format!(
+                "reference {} ({}×{} before resize)",
+                ordinal, image.width, image.height
+            ),
+        )?;
+        Ok(Self { image, size })
+    }
+
     /// Exact Pillow bicubic resize when needed. The original remains available for output Snapback.
     pub fn prepare(&self) -> Result<Cow<'_, Image>> {
         if self.size == (self.image.width, self.image.height) {
@@ -351,11 +366,18 @@ pub fn validate_text_tokens(num_text: usize) -> Result<()> {
 /// Reference MRoPE positions in reference order and row-major token order. The first position
 /// continues from text, and each following reference reserves one vision-start position.
 pub fn reference_position_ids(references: &[Reference<'_>], num_text: usize) -> Vec<[i32; 3]> {
+    reference_grid_position_ids(references.iter().map(|r| r.size), num_text)
+}
+/// Construct the same ordered MRoPE rows after the source images have been encoded and released.
+pub fn reference_grid_position_ids(
+    sizes: impl IntoIterator<Item = (u32, u32)>,
+    num_text: usize,
+) -> Vec<[i32; 3]> {
     let mut offset = num_text as i32;
     let mut positions = Vec::new();
-    for reference in references {
-        let grid_h = (reference.size.1 / REFERENCE_GRID) as i32;
-        let grid_w = (reference.size.0 / REFERENCE_GRID) as i32;
+    for (width, height) in sizes {
+        let grid_h = (height / REFERENCE_GRID) as i32;
+        let grid_w = (width / REFERENCE_GRID) as i32;
         for h in 0..grid_h {
             for w in 0..grid_w {
                 positions.push([offset, offset + h, offset + w]);

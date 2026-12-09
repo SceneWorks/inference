@@ -12,7 +12,7 @@ pub use gen_core_family::ideogram_4_6::adapters::{
 };
 pub use gen_core_family::ideogram_4_6::MODEL_ID as TRAINER_ID;
 use gen_core_family::{
-    ideogram_4_6::{MAX_TEXT_TOKENS, OUTPUT_GRID, REFERENCE_GRID},
+    ideogram_4_6::{MAX_TEXT_TOKENS, OUTPUT_GRID},
     ideogram_scheduler::LogitNormalSchedule,
 };
 use serde::Deserialize;
@@ -353,28 +353,17 @@ pub fn validate_request(backend: &'static str, req: &TrainingRequest) -> Result<
     } else {
         TrainingMode::Captioned
     };
-    let stride = if mode == TrainingMode::Edit {
-        REFERENCE_GRID
-    } else {
-        OUTPUT_GRID
-    };
     if cfg.resolution == 0
-        || !cfg.resolution.is_multiple_of(stride)
+        || !cfg.resolution.is_multiple_of(OUTPUT_GRID)
         || !cfg.aspect_ratio_buckets.is_empty()
     {
         return Err(invalid(format!(
-            "the training recipe uses square crops with edges divisible by {stride}"
+            "training target requires square crops divisible by {OUTPUT_GRID}"
         )));
     }
+    // The source reference has its own dimensions. Its encoded rows and text length are
+    // checked by conditioning_padding during per-item preparation.
     let recipe = Recipe::from_config(cfg)?;
-    if mode == TrainingMode::Edit {
-        let grid = (cfg.resolution / REFERENCE_GRID) as usize;
-        recipe.conditioning_padding(
-            1,
-            grid.checked_mul(grid)
-                .ok_or_else(|| invalid("reference grid overflow"))?,
-        )?;
-    }
     let targets = resolve_targets(&cfg.lora_target_modules)?;
     Ok(TrainingPlan {
         mode,
@@ -473,7 +462,11 @@ mod tests {
                 .push(TrainingItem::captioned("a".into(), "b".into()));
             assert!(validate_request(backend, &req).is_err());
             req.items.pop();
-            req.config.resolution = 2048;
+            // A paired target uses its own 16-pixel grid; the source reference is snapped
+            // independently and charged to the conditioning budget after its dimensions are read.
+            req.config.resolution = 2064;
+            assert!(validate_request(backend, &req).is_ok());
+            req.config.resolution = 1033;
             assert!(validate_request(backend, &req).is_err());
             req.config.resolution = 1024;
             req.items[0].caption.clear();
