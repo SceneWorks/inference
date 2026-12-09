@@ -2881,6 +2881,7 @@ def train_dflash2_distill(
 
     embed_weight = target_io["embed_tokens.weight"].to(device=device, dtype=io_dtype)
     lm_head_weight = target_io["lm_head.weight"].to(device=device, dtype=io_dtype)
+    validate_dataset_target_layer_ids(manifest, cfg)
 
     # Stratified per-domain train/val split so both describer_json and h3_expand are evaluated.
     samples = list(manifest["samples"])
@@ -3776,6 +3777,52 @@ def _source_provenance(spec: Mapping[str, Any] | None) -> tuple[str | None, str 
     return str(spec["path"]), None
 
 
+def validate_dataset_target_layer_ids(manifest: Mapping[str, Any], cfg: DFlash2Config) -> None:
+    """Fail closed when extracted teacher tap layer IDs do not match the draft config's exact order."""
+    raw_layers = manifest.get("target_layer_ids")
+    if (
+        not isinstance(raw_layers, list)
+        or not raw_layers
+        or not all(isinstance(x, int) and not isinstance(x, bool) for x in raw_layers)
+    ):
+        raise DistillError("dataset_manifest.json is missing a non-empty integer list `target_layer_ids`")
+    if tuple(raw_layers) != tuple(cfg.target_layer_ids):
+        raise DistillError(
+            f"dataset target_layer_ids {list(raw_layers)} do not match draft config "
+            f"target_layer_ids {list(cfg.target_layer_ids)}"
+        )
+
+
+def _resolve_extraction_target_layer_ids(
+    target_family: str, base_draft_path: Path | None
+) -> tuple[int, ...]:
+    """Derive extraction tap layer IDs from ``base_draft_path/config.json`` when present."""
+    if base_draft_path is not None:
+        raw_cfg = json.loads((Path(base_draft_path) / "config.json").read_text(encoding="utf-8"))
+        return tuple(parse_dflash2_config(raw_cfg).target_layer_ids)
+    default_cfg = (
+        QWEN4_35B_DFLASH2_CONFIG if target_family == "qwen4" else QWEN38_27B_DFLASH2_CONFIG
+    )
+    return tuple(int(x) for x in default_cfg["dflash_config"]["target_layer_ids"])
+
+
+def _parse_target_layer_ids_arg(raw: str) -> tuple[int, ...]:
+    """Parse comma-separated non-negative integer tap layer IDs for CLI ``extract``."""
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise DistillError("`--target-layer-ids` must contain at least one integer layer index")
+    out: list[int] = []
+    for part in parts:
+        try:
+            val = int(part)
+        except ValueError as exc:
+            raise DistillError(f"invalid integer in `--target-layer-ids`: {part!r}") from exc
+        if val < 0:
+            raise DistillError(f"`--target-layer-ids` entries must be >= 0, got {val}")
+        out.append(val)
+    return tuple(out)
+
+
 def _build_speculative_bench_env(
     *,
     base_env: Mapping[str, str],
@@ -3788,10 +3835,18 @@ def _build_speculative_bench_env(
     output_path: Path,
 ) -> dict[str, str]:
     """Build environment bindings for ``candle-llm``'s ``speculative_bench``."""
+    from scripts.release import speculative_bench_campaign
+
     greedy_override = prompt_set.endswith(":greedy")
     base_prompt_set = prompt_set[:-7] if greedy_override else prompt_set
+    clean_base = {
+        name: value
+        for name, value in base_env.items()
+        if not name.startswith("SPECULATIVE_BENCH_")
+        and name not in speculative_bench_campaign.SWITCHES
+    }
     bench_env = {
-        **base_env,
+        **clean_base,
         "SPECULATIVE_BENCH_SNAPSHOT": str(teacher_path),
         "SPECULATIVE_BENCH_DRAFT": str(draft_dir),
         "SPECULATIVE_BENCH_DRAFT_QUANTIZE": precision,
@@ -3803,8 +3858,6 @@ def _build_speculative_bench_env(
         ),
         "SPECULATIVE_BENCH_OUTPUT": str(output_path),
     }
-    bench_env.pop("SPECULATIVE_BENCH_SAMPLING", None)
-    bench_env.pop("SPECULATIVE_BENCH_CONSTRAINT", None)
     if greedy_override:
         bench_env["SPECULATIVE_BENCH_SAMPLING"] = json.dumps({"temperature": 0.0})
     if base_prompt_set == "describer_json":
@@ -3947,6 +4000,9 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
             exported_dir = scratch_dir / "exported-dflash2"
             teacher_repo, teacher_revision = _source_provenance(plan["teacher"])
             base_draft_repo, base_draft_revision = _source_provenance(plan["base_draft"])
+            extract_layer_ids = _resolve_extraction_target_layer_ids(
+                plan["target_family"], base_draft_path
+            )
             extract_cmd = [
                 cuda_python,
                 str(Path(__file__).resolve()),
@@ -3957,6 +4013,8 @@ def run_workflow_job(output_dir: Path, scratch_dir: Path) -> int:
                 str(dataset_dir),
                 "--target-family",
                 plan["target_family"],
+                "--target-layer-ids",
+                ",".join(str(x) for x in extract_layer_ids),
                 "--domains",
                 ",".join(plan["domains"]),
                 "--max-prompts-per-domain",
@@ -4206,6 +4264,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ext.add_argument("--teacher", type=Path, required=True)
     p_ext.add_argument("--output", type=Path, required=True)
     p_ext.add_argument("--target-family", default="qwen35", choices=sorted(TARGET_SPECS))
+    p_ext.add_argument(
+        "--target-layer-ids",
+        default=None,
+        help="Optional comma-separated teacher tap layer indices (defaults to family preset)",
+    )
     p_ext.add_argument("--domains", default="describer_json,h3_expand")
     p_ext.add_argument("--max-prompts-per-domain", type=int, default=64)
     p_ext.add_argument("--max-new-tokens", type=int, default=320)
@@ -4275,9 +4338,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "extract":
         layer_ids = (
-            QWEN4_35B_DFLASH2_CONFIG["dflash_config"]["target_layer_ids"]
-            if args.target_family == "qwen4"
-            else QWEN38_27B_DFLASH2_CONFIG["dflash_config"]["target_layer_ids"]
+            _parse_target_layer_ids_arg(args.target_layer_ids)
+            if args.target_layer_ids is not None
+            else _resolve_extraction_target_layer_ids(args.target_family, None)
         )
         domains = [d.strip() for d in args.domains.split(",") if d.strip()]
         manifest = extract_teacher_dataset(

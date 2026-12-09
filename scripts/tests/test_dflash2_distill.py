@@ -717,6 +717,11 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
                 base_draft.mkdir()
                 (teacher_dir / "LICENSE").write_text(mod.apache2_license_text(), encoding="utf-8")
                 (base_draft / "LICENSE").write_text(mod.apache2_license_text(), encoding="utf-8")
+                custom_base_cfg = json.loads(json.dumps(mod.QWEN38_27B_DFLASH2_CONFIG))
+                custom_base_cfg["dflash_config"]["target_layer_ids"] = [6, 20, 34, 48, 62]
+                (base_draft / "config.json").write_text(
+                    json.dumps(custom_base_cfg), encoding="utf-8"
+                )
 
                 mod.plan_workflow_request(
                     {
@@ -797,6 +802,11 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
                 sleep_mock.assert_called_once()
 
                 # Verify new CLI flags passed through to extract and train subprocesses.
+                self.assertIn("--target-layer-ids", extract_args)
+                self.assertEqual(
+                    extract_args[extract_args.index("--target-layer-ids") + 1],
+                    "6,20,34,48,62",
+                )
                 self.assertIn("--extract-batch-size", extract_args)
                 self.assertIn("--teacher-top-k", extract_args)
                 self.assertIn("--window-stride", train_args)
@@ -1850,6 +1860,87 @@ class ReviewHardeningTests(unittest.TestCase):
             ),
             5,
         )
+
+    def test_validate_request_cmd_uses_dev_host_root_t_scratch(self):
+        cmd_path = (
+            REPO / "scripts" / "ci" / "real-weights" / "candle-dflash2-distill" / "validate-request.cmd"
+        )
+        text = cmd_path.read_text(encoding="utf-8")
+        self.assertNotIn("sceneworks-terminal", text.lower())
+        self.assertIn("%DEV_HOST_ROOT%", text)
+        self.assertIn(r"D:\dev-host", text)
+        self.assertIn(r"\t\dflash2-distill-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%", text)
+
+    def test_build_speculative_bench_env_strips_all_inherited_bench_vars_and_switches(self):
+        base_env = {
+            "CUDA_VISIBLE_DEVICES": "GPU-1111",
+            "SPECULATIVE_BENCH_FORMAT": "q4",
+            "SPECULATIVE_BENCH_THINKING": "off",
+            "SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE": "q4",
+            "SPECULATIVE_BENCH_SAMPLING": '{"temperature": 0.9}',
+            "SPECULATIVE_BENCH_CONSTRAINT": "json",
+            "CANDLE_LLM_CUDA_GRAPHS": "0",
+            "MLX_LLM_PIPELINING": "0",
+        }
+        env = mod._build_speculative_bench_env(
+            base_env=base_env,
+            teacher_path=Path("/tmp/teacher"),
+            draft_dir=Path("/tmp/draft"),
+            precision="q8",
+            prompt_set="condense",
+            max_new_tokens=128,
+            repeats=1,
+            output_path=Path("/tmp/out.json"),
+        )
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "GPU-1111")
+        for leaked in (
+            "SPECULATIVE_BENCH_FORMAT",
+            "SPECULATIVE_BENCH_THINKING",
+            "SPECULATIVE_BENCH_DRAFT_LM_HEAD_QUANTIZE",
+            "SPECULATIVE_BENCH_SAMPLING",
+            "SPECULATIVE_BENCH_CONSTRAINT",
+            "CANDLE_LLM_CUDA_GRAPHS",
+            "MLX_LLM_PIPELINING",
+        ):
+            self.assertNotIn(leaked, env)
+
+    def test_target_layer_ids_derived_from_base_draft_and_validated_on_train(self):
+        custom_raw = json.loads(json.dumps(mod.QWEN38_27B_DFLASH2_CONFIG))
+        custom_raw["dflash_config"]["target_layer_ids"] = [6, 20, 34, 48, 62]
+        custom_cfg = mod.parse_dflash2_config(custom_raw)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            draft_dir = Path(tmp) / "custom_draft"
+            draft_dir.mkdir()
+            (draft_dir / "config.json").write_text(json.dumps(custom_raw), encoding="utf-8")
+            self.assertEqual(
+                mod._resolve_extraction_target_layer_ids("qwen35", draft_dir),
+                (6, 20, 34, 48, 62),
+            )
+            self.assertEqual(
+                mod._resolve_extraction_target_layer_ids("qwen35", None),
+                (5, 19, 33, 47, 61),
+            )
+
+        # Matching layer IDs pass.
+        mod.validate_dataset_target_layer_ids(
+            {"target_layer_ids": [6, 20, 34, 48, 62]}, custom_cfg
+        )
+        # Same tap count (5) but different layer IDs must fail closed.
+        with self.assertRaisesRegex(mod.DistillError, "target_layer_ids"):
+            mod.validate_dataset_target_layer_ids(
+                {"target_layer_ids": [5, 19, 33, 47, 61]}, custom_cfg
+            )
+        # Same layer IDs in different order must fail closed.
+        with self.assertRaisesRegex(mod.DistillError, "target_layer_ids"):
+            mod.validate_dataset_target_layer_ids(
+                {"target_layer_ids": [20, 6, 34, 48, 62]}, custom_cfg
+            )
+        # CLI parser helper accepts valid CSV and rejects invalid values.
+        self.assertEqual(mod._parse_target_layer_ids_arg("6, 20, 34, 48, 62"), (6, 20, 34, 48, 62))
+        for bad in ("", "6,-1", "6,abc"):
+            with self.assertRaises(mod.DistillError):
+                mod._parse_target_layer_ids_arg(bad)
 
 
 if __name__ == "__main__":
