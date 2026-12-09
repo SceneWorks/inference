@@ -22,6 +22,7 @@ fn error_kind(error: CaptionError) -> &'static str {
     match error {
         CaptionError::MissingBrief => "missing-brief",
         CaptionError::MissingTextToImageCaption => "missing-t2i-caption",
+        CaptionError::UnexpectedInstructionCaption => "unexpected-instruction-caption",
         CaptionError::MissingInstructionCaption => "missing-instruction-caption",
         CaptionError::InvalidMagicPromptJson(_) => "invalid-magic-prompt-json",
         CaptionError::InvalidGeneratedComposition => "invalid-generated-composition",

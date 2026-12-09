@@ -256,6 +256,34 @@ fn incomplete_invalid_and_cancelled_expansion_publish_no_effective_prompt() {
 }
 
 #[test]
+fn t2i_rejects_a_valid_edit_caption_before_the_sink() {
+    let model = asset_fixture();
+    let assets = MagicPromptAssets::load(model.path()).unwrap();
+    let (mut request, reports) = request("a café");
+    request.enhance_prompt = true;
+    let plan = plan_request(&request).unwrap();
+    let mode = plan_prompt(&request, &plan).unwrap();
+    assert_eq!(mode, PromptPlan::TextToImage);
+    assert!(
+        gen_core_family::ideogram_4_6::caption::verify_raw_caption(EDIT).is_empty(),
+        "the mock response must be valid under the edit grammar"
+    );
+    let error = resolve_prompt(&request, &plan, mode, Some(&assets), |turn, _| {
+        Ok(match turn.stage {
+            MagicPromptStage::TextToImageBrief => r#"{"prompt":"A café at dawn"}"#,
+            MagicPromptStage::TextToImageCaption => EDIT,
+            MagicPromptStage::ImageToImage => panic!("edit turn dispatched for a T2I request"),
+        }
+        .into())
+    })
+    .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("returned instruction_caption for a text-to-image prompt"));
+    assert!(reports.lock().unwrap().is_empty());
+}
+
+#[test]
 fn cutoff_requires_end_token_at_the_per_turn_budget() {
     let sampling = MagicPromptSampling {
         max_new_tokens: 2,

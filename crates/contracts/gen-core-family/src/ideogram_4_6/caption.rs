@@ -49,6 +49,8 @@ pub enum CaptionError {
     MissingBrief,
     #[error("qwen3-vl-lora did not return a JSON caption")]
     MissingTextToImageCaption,
+    #[error("qwen3-vl-lora returned instruction_caption for a text-to-image prompt")]
+    UnexpectedInstructionCaption,
     #[error("qwen3-vl-lora returned no instruction_caption object")]
     MissingInstructionCaption,
     #[error("invalid Magic Prompt JSON: {0}")]
@@ -518,6 +520,10 @@ pub fn parse_brief(response: &str) -> Result<String, CaptionError> {
 pub fn parse_text_to_image_caption(response: &str) -> Result<String, CaptionError> {
     let mut caption = serde_json::from_str::<Object>(&strip_generated_code_fences(response))
         .map_err(|_| CaptionError::MissingTextToImageCaption)?;
+    // The general verifier accepts both caption grammars. A generated T2I response must be a scene.
+    if caption.contains_key(INSTRUCTION) {
+        return Err(CaptionError::UnexpectedInstructionCaption);
+    }
     caption.shift_remove("aspect_ratio");
     if let Some(composition) = caption.get_mut(COMPOSITION) {
         let composition = composition
