@@ -238,13 +238,21 @@ impl Ideogram46 {
             return Ok(tokens);
         }
 
-        let WeightsSource::Dir(root) = &self.spec.weights else {
-            unreachable!("validated Dev snapshot")
-        };
+        // The render's sealed inventory describes its own selected tier. Magic uses the
+        // canonical publisher's BF16 encoder even when the render uses an affine pack.
+        let root = self.snapshot.root();
+        let mut magic_spec = LoadSpec::new(WeightsSource::Dir(root.to_path_buf()));
         let pins =
-            gen_core_family::ideogram_4_6::artifacts::bind_magic_prompt_files(&self.spec, root)?;
-        let text_config = self.snapshot.text_encoder_config()?;
-        let assets = MagicPromptAssets::load(self.snapshot.root())?;
+            gen_core_family::ideogram_4_6::artifacts::bind_magic_prompt_files(&magic_spec, root)?;
+        magic_spec.prepare_with_file_pins(pins.iter().cloned())?;
+        let text_source = self.snapshot.magic_prompt_text(&magic_spec)?;
+        let text_config = magic_spec
+            .prepared_file_pins()
+            .get(&root.join("text_encoder/config.json"))
+            .ok_or_else(|| {
+                Error::Msg("Ideogram Magic Prompt has no sealed text configuration".into())
+            })?;
+        let assets = MagicPromptAssets::load(root)?;
         let mut model = None;
         let prompt = resolve_prompt(req, plan, mode, Some(&assets), |turn, sampling| {
             let final_turn = turn.stage != MagicPromptStage::TextToImageBrief;
@@ -252,8 +260,8 @@ impl Ideogram46 {
                 Some(ref active) => active,
                 None => model.insert(
                     MagicPromptModel::load(
-                        &self.snapshot,
-                        &text_config,
+                        &text_source,
+                        text_config,
                         &assets,
                         sampling.stop_tokens,
                         &req.cancel,

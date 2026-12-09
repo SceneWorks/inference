@@ -3,8 +3,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use gen_core_family::ideogram_4_6::artifacts::AffineComponent;
-
 use mlx_gen::asset_facts::{
     indexed_block_key, layerwise_decoder_workspace, streamed_weight_facts, ResidentTensorBytes,
 };
@@ -94,48 +92,6 @@ struct SelectedPaths<'a> {
     shards: Vec<(PathBuf, &'a gen_core::safetensors_shards::ResolvedShardPath)>,
 }
 
-/// The selected consumer paths keep their safetensors extension even in a Hub cache.
-pub(super) fn files(spec: &LoadSpec, snapshot: &DevSnapshot) -> Result<Vec<PathBuf>> {
-    let WeightsSource::Dir(root) = &spec.weights else {
-        return Err(Error::Msg(
-            "Dev admission requires a snapshot directory".into(),
-        ));
-    };
-    let mut files = vec![std::path::absolute(root.join("tokenizer/tokenizer.json"))?];
-    for (component, source, affine) in [
-        (
-            "text_encoder",
-            &snapshot.text,
-            Some(AffineComponent::TextEncoder),
-        ),
-        (
-            "transformer",
-            &snapshot.transformer,
-            Some(AffineComponent::Transformer),
-        ),
-        ("vae", &snapshot.vae, None),
-    ] {
-        let SelectedPaths {
-            directory: declared,
-            shards,
-        } = selected_paths(spec, component, source)?;
-        files.extend(shards.into_iter().map(|(path, _)| path));
-        if let Some(affine) = affine.filter(|_| spec.quantize.is_some()) {
-            files.push(declared.join("config.json"));
-            files.push(declared.join(affine.index_name()));
-        } else if spec.quantize.is_none() {
-            let stem = affine.map_or("diffusion_pytorch_model", AffineComponent::stem);
-            let index = declared.join(format!("{stem}.safetensors.index.json"));
-            if index.is_file() {
-                files.push(index);
-            }
-        }
-    }
-    files.sort_unstable();
-    files.dedup();
-    Ok(files)
-}
-
 fn selected_paths<'a>(
     spec: &LoadSpec,
     component: &str,
@@ -159,11 +115,15 @@ fn selected_paths<'a>(
     let files = shards
         .iter()
         .map(|shard| {
-            let leaf = shard.loader_path.strip_prefix(dir).map_err(|_| {
-                Error::Msg(format!(
-                    "selected Dev {component} shard is outside its component"
-                ))
-            })?;
+            let leaf = shard
+                .loader_path
+                .strip_prefix(&declared)
+                .or_else(|_| shard.loader_path.strip_prefix(dir))
+                .map_err(|_| {
+                    Error::Msg(format!(
+                        "selected Dev {component} shard is outside its component"
+                    ))
+                })?;
             Ok((declared.join(leaf), shard))
         })
         .collect::<Result<Vec<_>>>()?;

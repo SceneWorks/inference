@@ -66,7 +66,7 @@ mod dev_assets;
 /// Enumerate the validated Dev source files the caller can seal before deriving admission facts.
 pub fn memory_admission_files(spec: &LoadSpec) -> CoreResult<Vec<std::path::PathBuf>> {
     let snapshot = crate::loader::DevSnapshot::from_spec(spec)?;
-    dev_assets::files(spec, &snapshot)
+    snapshot.admission_files()
 }
 
 /// Cross-backend bounded-decode tile edge (matches `candle-gen-ideogram`).

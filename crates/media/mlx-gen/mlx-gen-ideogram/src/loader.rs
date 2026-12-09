@@ -59,7 +59,7 @@ pub(crate) struct DevSnapshot {
     root: PathBuf,
     tokenizer: PathBuf,
     tokenizer_pin: Option<PinnedWeightsFile>,
-    source_spec: Option<LoadSpec>,
+    agreement_pin: Option<PinnedWeightsFile>,
     pub text: ComponentSource,
     pub transformer: ComponentSource,
     pub vae: ComponentSource,
@@ -92,7 +92,7 @@ impl DevSnapshot {
             root: snapshot.clone(),
             tokenizer: authorized_file(&tokenizer_dir.join("tokenizer.json"), roots)?,
             tokenizer_pin: None,
-            source_spec: None,
+            agreement_pin: None,
             text,
             transformer,
             vae,
@@ -201,9 +201,8 @@ impl DevSnapshot {
     }
 
     fn bind_companion(&mut self, spec: &LoadSpec, root: &Path) -> Result<()> {
-        bind_bf16_file(spec, root, LICENSE_FILE)?;
+        self.agreement_pin = Some(bind_bf16_file(spec, root, LICENSE_FILE)?);
         self.tokenizer_pin = Some(bind_bf16_file(spec, root, "tokenizer/tokenizer.json")?);
-        self.source_spec = Some(spec.clone());
         Ok(())
     }
 
@@ -211,20 +210,26 @@ impl DevSnapshot {
         &self.root
     }
 
-    pub(crate) fn text_encoder_config(&self) -> Result<PathBuf> {
-        let roots = snapshot_shard_roots(&self.root)?;
-        if roots[0] != self.root {
-            return Err(Error::Msg(
-                "Ideogram 4.6 snapshot changed after resolution".into(),
-            ));
-        }
-        let dir = component_dir(&self.root, "text_encoder")?;
-        authorized_file(&dir.join("config.json"), &roots)
+    /// The exact base files authorized by the loader, in their declared lexical locations.
+    pub(crate) fn admission_files(&self) -> Result<Vec<PathBuf>> {
+        self.verify_components()?;
+        let mut paths = self
+            .tokenizer_pin
+            .iter()
+            .chain(&self.agreement_pin)
+            .chain(self.text.pins())
+            .chain(self.transformer.pins())
+            .chain(self.vae.pins())
+            .map(|pin| pin.loader_path().to_path_buf())
+            .collect::<Vec<_>>();
+        paths.sort_unstable();
+        paths.dedup();
+        Ok(paths)
     }
 
     /// Magic Prompt adapts the original BF16 Qwen model. Text conditioning may use an
     /// explicitly installed affine pack from another component root.
-    pub(crate) fn magic_prompt_text(&self) -> Result<ComponentSource> {
+    pub(crate) fn magic_prompt_text(&self, spec: &LoadSpec) -> Result<ComponentSource> {
         let roots = snapshot_shard_roots(&self.root)?;
         if roots[0] != self.root {
             return Err(Error::Msg(
@@ -236,12 +241,7 @@ impl DevSnapshot {
             "model",
             &roots,
         )?;
-        if let Some(spec) = &self.source_spec {
-            let WeightsSource::Dir(root) = &spec.weights else {
-                unreachable!("validated directory")
-            };
-            source.bind_dense(spec, root, &["text_encoder/config.json"])?;
-        }
+        source.bind_dense(spec, self.root(), &["text_encoder/config.json"])?;
         Ok(source)
     }
 
@@ -262,6 +262,9 @@ impl DevSnapshot {
         self.transformer.verify()?;
         self.vae.verify()?;
         if let Some(pin) = &self.tokenizer_pin {
+            pin.verify_unchanged()?;
+        }
+        if let Some(pin) = &self.agreement_pin {
             pin.verify_unchanged()?;
         }
         Ok(())
@@ -419,23 +422,25 @@ impl ComponentSource {
         }
     }
 
+    fn pins(&self) -> &[PinnedWeightsFile] {
+        match self {
+            Self::Dev {
+                affine: Some(source),
+                ..
+            } => &source.pins,
+            Self::Dev {
+                dense: Some(source),
+                ..
+            } => &source.pins,
+            _ => &[],
+        }
+    }
+
     fn verify(&self) -> Result<()> {
-        if let Self::Dev {
-            dir,
-            shards,
-            affine,
-            dense,
-        } = self
-        {
+        if let Self::Dev { dir, shards, .. } = self {
             checked_loader_paths(dir, shards)?;
-            let pins = affine
-                .as_ref()
-                .map(|source| &source.pins)
-                .or_else(|| dense.as_ref().map(|source| &source.pins));
-            if let Some(pins) = pins {
-                for pin in pins.iter() {
-                    pin.verify_unchanged()?;
-                }
+            for pin in self.pins() {
+                pin.verify_unchanged()?;
             }
         }
         Ok(())
@@ -785,6 +790,87 @@ fn load_tokenizer_file(path: &Path) -> Result<TextTokenizer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_inventory_retains_selected_base_and_pack_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let companion = root.join("companion");
+        let pack = root.join("pack");
+        let pin = |root: &Path, name: &str| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"fixture").unwrap();
+            PinnedWeightsFile::pin(&path).unwrap()
+        };
+        let tokenizer = pin(&companion, "tokenizer/tokenizer.json");
+        let agreement = pin(&companion, LICENSE_FILE);
+        let mut pack_pins = ["Notice", LICENSE_FILE, "ideogram-affine-pack.json"]
+            .map(|name| pin(&pack, name))
+            .to_vec();
+        let mut component = |name: &str| {
+            for file in ["config.json", "weights.safetensors.index.json"] {
+                pack_pins.push(pin(&pack, &format!("q4/{name}/{file}")));
+            }
+            let member = pin(&pack, &format!("q4/{name}/weights.safetensors"));
+            pack_pins.push(member.clone());
+            member
+        };
+        let text = component("text_encoder");
+        let dit = component("transformer");
+        let affine = Arc::new(AffineSource {
+            tier: Quant::Q4,
+            config: serde_json::Value::Null,
+            pins: pack_pins.clone().into(),
+        });
+        let source = |member: &PinnedWeightsFile, affine, dense| ComponentSource::Dev {
+            dir: member.loader_path().parent().unwrap().to_path_buf(),
+            shards: Arc::from([ResolvedShardPath {
+                loader_path: member.loader_path().to_path_buf(),
+                canonical_path: member.canonical_target_path().to_path_buf(),
+            }]),
+            affine,
+            dense,
+        };
+        let vae = pin(&companion, "vae/diffusion_pytorch_model.safetensors");
+        let vae_config = pin(&companion, "vae/config.json");
+        let snapshot = DevSnapshot {
+            root: companion.clone(),
+            tokenizer: tokenizer.loader_path().to_path_buf(),
+            tokenizer_pin: Some(tokenizer.clone()),
+            agreement_pin: Some(agreement.clone()),
+            text: source(&text, Some(affine.clone()), None),
+            transformer: source(&dit, Some(affine), None),
+            vae: source(
+                &vae,
+                None,
+                Some(Arc::new(DenseSource {
+                    config: serde_json::Value::Null,
+                    pins: Arc::from([vae.clone(), vae_config.clone()]),
+                })),
+            ),
+        };
+        // An unrelated late-bound Magic input is not part of the render inventory.
+        pin(&companion, "magic_prompt_lora/tokenizer.json");
+        let mut expected = pack_pins
+            .iter()
+            .chain([&tokenizer, &agreement, &vae, &vae_config])
+            .map(|pin| pin.loader_path().to_path_buf())
+            .collect::<Vec<_>>();
+        expected.sort_unstable();
+        let paths = snapshot.admission_files().unwrap();
+        assert_eq!(paths, expected);
+        let mut spec = LoadSpec::new(WeightsSource::Dir(companion))
+            .with_component(AFFINE_PACK_COMPONENT, WeightsSource::Dir(pack));
+        spec.prepare_with_file_pins(
+            paths
+                .iter()
+                .map(|path| PinnedWeightsFile::pin(path).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(vae_config.loader_path(), b"replaced").unwrap();
+        assert!(snapshot.admission_files().is_err());
+    }
 
     #[test]
     fn dev_affine_requires_explicit_matching_components() {

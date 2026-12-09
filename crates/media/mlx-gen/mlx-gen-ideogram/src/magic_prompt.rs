@@ -20,7 +20,7 @@ use mlx_llm::{
 use mlx_rs::{Array, Dtype};
 use serde_json::Value;
 
-use crate::loader::DevSnapshot;
+use crate::loader::ComponentSource;
 
 const LANGUAGE_PREFIX: &str = "language_model";
 const VISION_PREFIX: &str = "visual";
@@ -36,8 +36,8 @@ pub(crate) struct MagicPromptModel {
 
 impl MagicPromptModel {
     pub(crate) fn load(
-        snapshot: &DevSnapshot,
-        text_config: &Path,
+        text_source: &ComponentSource,
+        text_config: &mlx_gen::gen_core::PinnedWeightsFile,
         assets: &MagicPromptAssets,
         stop_tokens: [i32; 2],
         cancel: &CancelFlag,
@@ -61,15 +61,14 @@ impl MagicPromptModel {
             &[template_path],
         );
         let template = JinjaChatTemplate::new(template_source);
-        let config = read_json(text_config)?;
+        let config = text_config.read_unchanged(read_json)?;
         let vision_config = Qwen35VisionConfig::from_json(&config).map_err(mlx_llm_error)?;
         let config = ModelConfig::from_json(&config).map_err(mlx_llm_error)?;
         let adapter_path = assets.path(Asset::AdapterWeights)?;
         let head_path = assets.path(Asset::LmHead)?;
         let adapter_bytes = std::fs::metadata(adapter_path)?.len();
         let head_bytes = std::fs::metadata(head_path)?.len();
-        let required = snapshot
-            .text
+        let required = text_source
             .file_bytes()?
             .checked_add(adapter_bytes)
             .and_then(|sum| sum.checked_add(head_bytes))
@@ -81,7 +80,7 @@ impl MagicPromptModel {
         .map_err(llm_error)?;
         core_llm::admit_load_memory(required, available).map_err(llm_error)?;
 
-        let mut base = snapshot.magic_prompt_text()?.open_cancelable(cancel)?;
+        let mut base = text_source.open_cancelable(cancel)?;
         let adapter = Weights::from_file_cancelable(adapter_path, cancel)?;
         let factors = bind_factors(&base, &adapter, assets.adapter)?;
         // Both files are separate proof inputs. Materialize their accessed handles through
