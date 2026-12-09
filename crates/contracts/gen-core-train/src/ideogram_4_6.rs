@@ -277,7 +277,7 @@ pub fn generated_rows(
 
 /// FP32 reference for one item's generated prediction. The device graph reduces the same
 /// entries for its differentiable loss. Prefix and padding rows must already be sliced away.
-pub fn velocity_mse(generated: &[f32], clean: &[f32], noise: &[f32]) -> Result<f32> {
+pub fn velocity_mean_squared_error(generated: &[f32], clean: &[f32], noise: &[f32]) -> Result<f32> {
     if generated.is_empty() || generated.len() != clean.len() || generated.len() != noise.len() {
         return Err(invalid(
             "expected equally sized nonempty generated, clean, and noise slices",
@@ -437,11 +437,12 @@ mod tests {
             -0.5, 0., 0., 2., 3.5, 1., 1., 4.5, 1.5, 2., 2., 3., 4.5, 2., 2., 5.,
         ]);
         let rows = generated_rows(5, 3, 2).unwrap();
-        let generated_mse =
-            velocity_mse(&predicted[rows.start * 8..rows.end * 8], &clean, &noise).unwrap();
-        let small_mse = velocity_mse(&[1.0078125], &[0.], &[0.]).unwrap();
-        assert_eq!(generated_mse, 1.3125);
-        assert_eq!(small_mse, 1.015686);
+        let generated_loss =
+            velocity_mean_squared_error(&predicted[rows.start * 8..rows.end * 8], &clean, &noise)
+                .unwrap();
+        let small_residual_loss = velocity_mean_squared_error(&[1.0078125], &[0.], &[0.]).unwrap();
+        assert_eq!(generated_loss, 1.3125);
+        assert_eq!(small_residual_loss, 1.015686);
         assert!(generated_rows(5, 2, 2).is_err());
         assert_eq!(TrainingStep { sigma: 0.25 }.noisy_latent(1.5, -1.), 0.875);
     }
