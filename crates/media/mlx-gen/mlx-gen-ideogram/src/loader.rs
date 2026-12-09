@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gen_core_family::ideogram_4_6::artifacts::{
-    bind_bf16_file, bind_runtime_pack, validate_component, AffineComponent, AffineTier,
-    RuntimeAffinePack, AFFINE_PACK_COMPONENT, LICENSE_FILE,
+    bind_bf16_file, bind_runtime_pack, AffineComponent, AffineTier, RuntimeAffinePack,
+    AFFINE_PACK_COMPONENT, LICENSE_FILE,
 };
 use gen_core_family::ideogram_4_6::MODEL_ID;
 use mlx_gen::codecs::kl2d::{AutoencoderKl2d, Kl2dComputeDtype, Kl2dConfig};
@@ -162,8 +162,8 @@ impl DevSnapshot {
         let roots = snapshot_shard_roots(root)?;
         let mut snapshot = Self::with_sources(
             &roots,
-            ComponentSource::affine(&pack, text_dir, quant, tier, text)?,
-            ComponentSource::affine(&pack, dit_dir, quant, tier, transformer)?,
+            ComponentSource::affine(&pack, text_dir, quant, &pack.text_encoder_shards)?,
+            ComponentSource::affine(&pack, dit_dir, quant, &pack.transformer_shards)?,
             ComponentSource::single_dev(
                 component_dir(&roots[0], "vae")?,
                 "diffusion_pytorch_model",
@@ -321,12 +321,10 @@ impl ComponentSource {
         pack: &RuntimeAffinePack,
         path: &Path,
         quant: Quant,
-        tier: AffineTier,
-        component: AffineComponent,
+        shards: &[ResolvedShardPath],
     ) -> Result<Self> {
         let path = std::path::absolute(path)?;
         let dir = std::fs::canonicalize(&path)?;
-        let shards = validate_component(tier, component, &path)?;
         let config = pack.pins.get(&path.join("config.json")).ok_or_else(|| {
             Error::Msg(format!("{MODEL_ID}: selected component config has no seal"))
         })?;
