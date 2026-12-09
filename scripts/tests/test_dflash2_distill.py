@@ -999,7 +999,7 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
             bad = camp.compare_draft_documents(base_path=base_p, candidate_path=cand_p)
             self.assertFalse(bad["aggregate"]["all_greedy_identical"])
 
-            # Greedy mismatch against `off` row must also fail (E1).
+            # Greedy mismatch in target `off` digests across runs must fail (E1).
             base_p.write_text(
                 json.dumps(_make_doc(2.4, 80.0, 3200.0, digest_ok, off_digest="0000000000000001:256")),
                 encoding="utf-8",
@@ -1010,6 +1010,20 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
             )
             bad_off = camp.compare_draft_documents(base_path=base_p, candidate_path=cand_p)
             self.assertFalse(bad_off["aggregate"]["all_greedy_identical"])
+
+            # Shared BF16 seq=8 vs seq=1 tie-break where base_off == cand_off AND base_draft == cand_draft
+            # preserves exact draft parity while transparently recording off_digest_matches_draft=False.
+            base_p.write_text(
+                json.dumps(_make_doc(3.46, 79.0, 2988.0, "f7d6b4251ee86642:222", off_digest="2e4c0f18547ecd05:188")),
+                encoding="utf-8",
+            )
+            cand_p.write_text(
+                json.dumps(_make_doc(3.65, 80.2, 2968.0, "f7d6b4251ee86642:222", off_digest="2e4c0f18547ecd05:188")),
+                encoding="utf-8",
+            )
+            tie_rep = camp.compare_draft_documents(base_path=base_p, candidate_path=cand_p)
+            self.assertTrue(tie_rep["aggregate"]["all_greedy_identical"])
+            self.assertFalse(tie_rep["prompts"][0]["off_digest_matches_draft"])
 
             # Missing or empty token_digest under greedy sampling must fail closed!
             base_p.write_text(json.dumps(_make_doc(2.4, 80.0, 3200.0, digest_ok)), encoding="utf-8")

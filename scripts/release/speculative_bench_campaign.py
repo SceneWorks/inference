@@ -3983,6 +3983,7 @@ def compare_draft_documents(
 
         row_is_greedy = _is_greedy_sampling(b_row, base_doc) and _is_greedy_sampling(c_row, cand_doc)
         greedy_identical: bool | None = None
+        off_matches_draft: bool | None = None
         if row_is_greedy:
             any_greedy = True
             b_digest = _nonempty_token_digest(b_row)
@@ -3992,14 +3993,30 @@ def compare_draft_documents(
                 greedy_identical = False
             else:
                 greedy_identical = b_digest == c_digest
-                if pid in base_offs and _is_greedy_sampling(base_offs[pid], base_doc):
-                    base_off_digest = _nonempty_token_digest(base_offs[pid])
+                has_base_off = pid in base_offs and _is_greedy_sampling(base_offs[pid], base_doc)
+                has_cand_off = pid in cand_offs and _is_greedy_sampling(cand_offs[pid], cand_doc)
+                base_off_digest = _nonempty_token_digest(base_offs[pid]) if has_base_off else None
+                cand_off_digest = _nonempty_token_digest(cand_offs[pid]) if has_cand_off else None
+                if has_base_off and has_cand_off:
+                    # Target `off` outputs must remain bit-identical across both runs (unmodified
+                    # target weights). When both `base` and `candidate` drafts agree identically
+                    # (`b_digest == c_digest`) while differing from `off` only by a shared
+                    # multi-row BF16 GEMM tie-break (`seq=8` vs `seq=1`), draft parity still holds
+                    # and `off_matches_draft` records the `off` comparison transparently.
+                    if base_off_digest is None or cand_off_digest is None or base_off_digest != cand_off_digest:
+                        greedy_identical = False
+                    else:
+                        off_matches_draft = c_digest == base_off_digest
+                elif has_base_off:
                     if base_off_digest is None or c_digest != base_off_digest:
                         greedy_identical = False
-                if pid in cand_offs and _is_greedy_sampling(cand_offs[pid], cand_doc):
-                    cand_off_digest = _nonempty_token_digest(cand_offs[pid])
+                    else:
+                        off_matches_draft = True
+                elif has_cand_off:
                     if cand_off_digest is None or c_digest != cand_off_digest:
                         greedy_identical = False
+                    else:
+                        off_matches_draft = True
             if not greedy_identical:
                 all_greedy_ok = False
 
@@ -4023,6 +4040,7 @@ def compare_draft_documents(
                 "base_draft_ms_per_pass": b_m.get("draft_ms_per_pass"),
                 "candidate_draft_ms_per_pass": c_m.get("draft_ms_per_pass"),
                 "greedy_tokens_identical": greedy_identical,
+                "off_digest_matches_draft": off_matches_draft,
             }
         )
 

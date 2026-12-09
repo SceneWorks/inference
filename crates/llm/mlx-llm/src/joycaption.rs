@@ -1282,7 +1282,8 @@ mod tests {
     #[test]
     fn joycaption_and_starvector_loaders_reject_tensor_parallel_before_reading_weights() {
         for tp in [0usize, 2, 3] {
-            let spec = LoadSpec::dense("/nonexistent/should-fail-before-io").with_tensor_parallel(tp);
+            let spec =
+                LoadSpec::dense("/nonexistent/should-fail-before-io").with_tensor_parallel(tp);
             let err = JoyCaptionProvider::load(&spec)
                 .err()
                 .expect("joycaption must fail closed on unsupported tensor_parallel");
