@@ -319924,5 +319924,259 @@
       "source_identity": "crates/llm/candle-llm/src/provider/tests/gemma4_31b.rs::provider::tests::gemma4_31b::tiny_31b_dflash2_sampled_distribution_and_dual_draft_auto_selection",
       "requirements": []
     }
+  },
+  {
+    "package": "mlx-gen-ideogram",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "ideogram_4_6_real_weights::verifies_registered_magic_prompt",
+    "source": "crates/media/mlx-gen/mlx-gen-ideogram/tests/ideogram_4_6_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Official 4.6 BF16 at 3293483fef40536b15b2edbb9696ecb870432493 and its local Qwen3-VL PEFT factors, BF16 LM head, generation assets. Seed 42, native default 12 steps, ordered synthetic references, sequential residency and four-block streaming.",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_magic_prompt and gen-core-testkit::ideogram_4_6_probe::run_magic_prompt",
+    "required_environment": [
+      "IDEOGRAM_4_6_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "IDEOGRAM_4_6_SNAPSHOT",
+        "pin": "ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493",
+        "gated": true
+      }
+    ],
+    "device_witness": "Selected device at the successful learned backend tensor boundary.",
+    "output_contract": "Real local Magic Prompt emits valid scene and edit captions. The effective-prompt consumer stops denoising on refusal. Token-cap failure and cancellation stop generation. Same-seed raw render is byte-identical before and after all enhanced requests.",
+    "output_artifacts": [
+      "magic-generation.png",
+      "magic-edit.png",
+      "magic-prompt.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_magic_prompt",
+      "requirements": [
+        {
+          "slot": "ideogram-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "ideogram-components",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 3,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "ideogram-transformer-index",
+          "role": "configuration",
+          "readers": [
+            "gen-core::safetensors_shards::resolve_indexed_safetensors_shards/index-present-used"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "official-magic-metadata",
+          "role": "configuration",
+          "readers": [
+            "gen-core-family::ideogram_4_6::magic_prompt::read_metadata"
+          ],
+          "minimum_collections": 5,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "official-magic-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "official-magic-template",
+          "role": "tokenizer",
+          "readers": [
+            "mlx-gen-ideogram::magic_prompt::load/chat_template"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "official-magic-qwen-config",
+          "role": "configuration",
+          "readers": [
+            "mlx-gen-ideogram::magic_prompt::read_json"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "official-magic-tensors",
+          "role": "tensor-input",
+          "readers": [
+            "crates/media/mlx-gen/src/weights.rs::from_file::Array::load_safetensors_with_metadata@1543"
+          ],
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-gen-ideogram",
+    "target": "ideogram_4_6_real_weights",
+    "target_kind": "test",
+    "fqn": "verifies_registered_magic_prompt",
+    "source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "ideogram_4_6_real_weights",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Official 4.6 BF16 at 3293483fef40536b15b2edbb9696ecb870432493 and its local Qwen3-VL PEFT factors, BF16 LM head, generation assets. Seed 42, native default 12 steps, ordered synthetic references, sequential residency and four-block streaming.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_magic_prompt and gen-core-testkit::ideogram_4_6_probe::run_magic_prompt",
+    "required_environment": [
+      "IDEOGRAM_4_6_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "IDEOGRAM_4_6_SNAPSHOT",
+        "pin": "ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493",
+        "gated": true
+      }
+    ],
+    "device_witness": "Selected device at the successful learned backend tensor boundary.",
+    "output_contract": "Real local Magic Prompt emits valid scene and edit captions. The effective-prompt consumer stops denoising on refusal. Token-cap failure and cancellation stop generation. Same-seed raw render is byte-identical before and after all enhanced requests.",
+    "output_artifacts": [
+      "magic-generation.png",
+      "magic-edit.png",
+      "magic-prompt.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_magic_prompt",
+      "requirements": [
+        {
+          "slot": "ideogram-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "ideogram-components",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::multi"
+          ],
+          "minimum_collections": 3,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "ideogram-transformer-index",
+          "role": "configuration",
+          "readers": [
+            "gen-core::safetensors_shards::resolve_indexed_safetensors_shards/index-present-used"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "official-magic-metadata",
+          "role": "configuration",
+          "readers": [
+            "gen-core-family::ideogram_4_6::magic_prompt::read_metadata"
+          ],
+          "minimum_collections": 5,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "official-magic-template",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::template::JinjaChatTemplate::from_template_file/read_to_string"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "official-magic-tensors",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::new"
+          ],
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "required_cuda_physical_index": 1
   }
 ]

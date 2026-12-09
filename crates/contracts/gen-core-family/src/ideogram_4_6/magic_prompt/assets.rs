@@ -474,10 +474,16 @@ fn read_metadata<T: DeserializeOwned>(path: &ResolvedShardPath) -> Result<T> {
             path.loader_path.display()
         )));
     }
-    serde_json::from_slice(&bytes).map_err(|error| {
+    let result = serde_json::from_slice(&bytes).map_err(|error| {
         Error::Msg(format!(
             "{MODEL_ID}: Magic Prompt metadata {}: {error}",
             path.loader_path.display()
         ))
-    })
+    });
+    gen_core::__model_input_result!(
+        result,
+        "gen-core-family::ideogram_4_6::magic_prompt::read_metadata",
+        Configuration,
+        &[&path.loader_path]
+    )
 }
