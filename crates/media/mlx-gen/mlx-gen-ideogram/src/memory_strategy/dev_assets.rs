@@ -13,7 +13,7 @@ use mlx_gen::gen_core::{
     weight_plan::WeightPlan,
     weightsmeta::{safetensors_path_tensor_headers, SafetensorsTensorHeader},
     AutoencoderWeightFacts, Error, MemoryAssetFacts, MemoryComponentKind, MemoryComponentResidency,
-    MemoryPhaseFacts, MemoryResidentComponent, MemoryStrategy, Result, RouteMemoryRuntimeFacts,
+    MemoryPhaseFacts, MemoryResidentComponent, Result, RouteMemoryRuntimeFacts,
     StagedWeightSchedule, TransformerComponent,
 };
 use mlx_gen::{LoadSpec, WeightsSource};
@@ -60,7 +60,9 @@ pub(super) fn runtime_facts(
             ),
             kind: MemoryComponentKind::TransformerSubStack(TransformerComponent::Dit),
             resident_bytes: dit_bytes,
-            bounded_by: Some(MemoryStrategy::BoundedTransformerResidency),
+            // The identity applies to every load shape. Stream window pricing lives in
+            // transformer_stream, since a resident load cannot engage that rung.
+            bounded_by: None,
             residency: MemoryComponentResidency::WholeRender,
         }]
     } else {
