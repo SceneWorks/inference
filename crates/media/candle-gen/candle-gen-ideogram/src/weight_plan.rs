@@ -2,9 +2,9 @@
 
 use candle_gen::gen_core::weight_plan::{
     AlignmentFallback, BlockLayout, CompiledWeightPlan, ComponentPlan, ComponentTier, DtypeIsland,
-    DtypePolicy, KeyMatcher, KeyRules, LayoutRule, LayoutTransform, PlannedDtype, PlannedQuantTier,
-    QuantPredicate, SourceDialect, WeightExpectation, WeightLifecycleHooks, WeightPlan,
-    WeightPlanBackend,
+    DtypePolicy, KeyExpectation, KeyMatcher, KeyRules, LayoutRule, LayoutTransform, PlannedDtype,
+    PlannedQuantTier, QuantPredicate, SourceDialect, WeightExpectation, WeightLifecycleHooks,
+    WeightPlan, WeightPlanBackend,
 };
 use candle_gen::gen_core::{CancelFlag, PreparedFilePins, Quant, WeightsSource};
 use candle_gen::Result;
@@ -131,6 +131,23 @@ pub fn ideogram_weight_plan() -> WeightPlan {
             ideogram_text_encoder_component_plan(),
             ideogram_vae_component_plan(),
         ],
+    )
+}
+
+pub fn ideogram_dev_weight_plan() -> WeightPlan {
+    let mut transformer = ideogram_transformer_component_plan();
+    transformer.key_rules = KeyRules::identity("ideogram46-dit-candle-v1");
+    transformer.quant_predicate = QuantPredicate::disabled();
+    transformer.expectations.required_keys = vec![
+        KeyExpectation::required("ref_latent_proj.weight").with_shape(vec![4608, 512]),
+        KeyExpectation::required("ref_latent_proj.bias").with_shape(vec![4608]),
+        KeyExpectation::required("reference_latent_indicator.weight").with_shape(vec![2, 4608]),
+    ];
+    let mut text = ideogram_text_encoder_component_plan();
+    text.quant_predicate = QuantPredicate::disabled();
+    WeightPlan::new(
+        "ideogram_4_6_dev_candle",
+        vec![transformer, text, ideogram_vae_component_plan()],
     )
 }
 

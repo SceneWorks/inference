@@ -47,6 +47,8 @@ use rand::SeedableRng;
 /// canonical packed BN-normalized latent the `flux2` student trained on before handing it to PiD.
 const PID_BACKBONE: &str = "flux2";
 
+pub(crate) mod dev;
+
 use crate::config::{
     Ideogram4DitConfig, Ideogram4TextEncoderConfig, DEFAULT_GUIDANCE, DEFAULT_IMG2IMG_STRENGTH,
     DEFAULT_INPAINT_STRENGTH, DEFAULT_STEPS, DEFAULT_TURBO_STEPS, EXTRACTED_LAYERS,
@@ -284,15 +286,19 @@ fn tokenize(tokenizer: &TextTokenizer, prompt: &str) -> CResult<Vec<i32>> {
 }
 
 fn encode_prompt(text: &TextComponents, ids: &[i32], device: &Device) -> CResult<Tensor> {
+    encode_prompt_ids(&text.te, ids, device)
+}
+
+fn encode_prompt_ids(text: &Ideogram4TextEncoder, ids: &[i32], device: &Device) -> CResult<Tensor> {
     let ids_u32 = ids.iter().map(|&id| id as u32).collect::<Vec<_>>();
     let id_tensor = Tensor::from_vec(ids_u32, (1, ids.len()), device)?;
     let attn = Tensor::ones((1, ids.len()), DType::U32, device)?;
-    Ok(text.te.prompt_embeds(&id_tensor, &attn)?)
+    Ok(text.prompt_embeds(&id_tensor, &attn)?)
 }
 
 /// Build the Ideogram tokenizer from `root/tokenizer/tokenizer.json` **once** (sc-8991 / F-011).
 /// Byte-identical [`TokenizerConfig`] to the old per-encode load, so the cached ids match.
-fn build_tokenizer(root: &Path) -> CResult<TextTokenizer> {
+pub(crate) fn build_tokenizer(root: &Path) -> CResult<TextTokenizer> {
     TextTokenizer::from_file(
         root.join("tokenizer/tokenizer.json"),
         TokenizerConfig {
@@ -868,13 +874,21 @@ pub trait IdeogramVelocityForward {
 /// Typed [`FamilyDriver`] for Candle Ideogram 4 quality (asymmetric two-DiT CFG with polish tail)
 /// and turbo (CFG-free single-DiT) flow-matching Euler denoising (`SW-6970`, `PIPE-7`, `PIPE-8`).
 pub struct IdeogramEulerDriver<F> {
-    schedule: LogitNormalSchedule,
-    step_intervals: Vec<f64>,
+    times: EulerTimes,
     num_run: usize,
     run_from: usize,
     guidance: f32,
     forward: F,
     support: DriverSupport,
+}
+
+enum EulerTimes {
+    Parametric {
+        schedule: LogitNormalSchedule,
+        intervals: Vec<f64>,
+    },
+    /// Upstream float32 endpoints in the order the denoise loop consumes them.
+    Explicit(Vec<f32>),
 }
 
 pub(crate) fn euler_driver_support(driver_id: &'static str) -> DriverSupport {
@@ -921,14 +935,27 @@ impl<F: IdeogramVelocityForward> IdeogramEulerDriver<F> {
             )));
         }
         Ok(Self {
-            schedule,
-            step_intervals,
+            times: EulerTimes::Parametric {
+                schedule,
+                intervals: step_intervals,
+            },
             num_run,
             run_from,
             guidance,
             forward,
             support: Self::build_support(driver_id),
         })
+    }
+
+    fn from_sampling_times(driver_id: &'static str, times: Vec<f32>, forward: F) -> Self {
+        Self {
+            num_run: times.len() - 1,
+            run_from: 0,
+            guidance: 1.0,
+            times: EulerTimes::Explicit(times),
+            forward,
+            support: Self::build_support(driver_id),
+        }
     }
 
     /// Total executed outer steps (`num_run - run_from`).
@@ -974,8 +1001,16 @@ impl<F: IdeogramVelocityForward> FamilyDriver<Tensor> for IdeogramEulerDriver<F>
             candle_gen::step_cache::begin_step(outer_step, input.total_steps);
             // Ideogram walks `i = num_run - 1` down to `run_from` (inverted clean-fraction).
             let i = self.num_run - 1 - outer_step;
-            let t_val = self.schedule.eval(self.step_intervals[i + 1]) as f32;
-            let s_val = self.schedule.eval(self.step_intervals[i]) as f32;
+            let (t_val, s_val) = match &self.times {
+                EulerTimes::Parametric {
+                    schedule,
+                    intervals,
+                } => (
+                    schedule.eval(intervals[i + 1]) as f32,
+                    schedule.eval(intervals[i]) as f32,
+                ),
+                EulerTimes::Explicit(values) => (values[outer_step], values[outer_step + 1]),
+            };
             let info = DriverStepInfo {
                 pass: input.pass,
                 phase: input.phase,
@@ -1574,14 +1609,31 @@ struct Packing {
 
 impl Packing {
     fn build(num_text: usize, grid_h: usize, grid_w: usize) -> Self {
+        Self::with_references(num_text, &[], grid_h, grid_w)
+    }
+
+    fn with_references(
+        num_text: usize,
+        references: &[[i32; 3]],
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Self {
+        let num_cond = num_text + references.len();
         let num_img = grid_h * grid_w;
-        let mut position_ids = Vec::with_capacity((num_text + num_img) * 3);
-        let mut indicator = Vec::with_capacity(num_text + num_img);
+        let mut position_ids = Vec::with_capacity((num_cond + num_img) * 3);
+        let mut indicator = Vec::with_capacity(num_cond + num_img);
         for i in 0..num_text {
             let i = i as i64;
             position_ids.extend_from_slice(&[i, i, i]);
             indicator.push(LLM_TOKEN_INDICATOR);
         }
+        position_ids.extend(
+            references
+                .iter()
+                .flatten()
+                .map(|&position| i64::from(position)),
+        );
+        indicator.resize(num_cond, crate::transformer::model::REFERENCE_INDICATOR);
         let mut neg_position_ids = Vec::with_capacity(num_img * 3);
         for j in 0..num_img {
             let (h, w) = ((j / grid_w) as i64, (j % grid_w) as i64);
@@ -1597,7 +1649,7 @@ impl Packing {
             neg_position_ids.extend_from_slice(&p);
             indicator.push(OUTPUT_IMAGE_INDICATOR);
         }
-        let seq = num_text + num_img;
+        let seq = num_cond + num_img;
         Self {
             position_ids,
             segment_ids: vec![1; seq],

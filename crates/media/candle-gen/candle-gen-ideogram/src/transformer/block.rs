@@ -23,8 +23,17 @@ use crate::quant::QLinear;
 const ATTN_QK_EPS: f64 = 1e-5;
 
 // ── Attention ────────────────────────────────────────────────────────────────────────────
+enum AttentionProjections {
+    Fused(QLinear),
+    Split {
+        q: Box<QLinear>,
+        k: Box<QLinear>,
+        v: Box<QLinear>,
+    },
+}
+
 pub struct Ideogram4Attention {
-    qkv: QLinear,
+    qkv: AttentionProjections,
     o: QLinear,
     norm_q: Tensor,
     norm_k: Tensor,
@@ -34,9 +43,25 @@ pub struct Ideogram4Attention {
 
 impl Ideogram4Attention {
     pub fn load(w: &Weights, prefix: &str, num_heads: usize, head_dim: usize) -> Result<Self> {
+        let split = w.contains(&format!("{prefix}.to_q.weight"));
+        let (qkv, out_key) = if split {
+            (
+                AttentionProjections::Split {
+                    q: Box::new(linear_detect(w, &format!("{prefix}.to_q"), false)?),
+                    k: Box::new(linear_detect(w, &format!("{prefix}.to_k"), false)?),
+                    v: Box::new(linear_detect(w, &format!("{prefix}.to_v"), false)?),
+                },
+                "to_out.0",
+            )
+        } else {
+            (
+                AttentionProjections::Fused(linear_detect(w, &format!("{prefix}.qkv"), false)?),
+                "o",
+            )
+        };
         Ok(Self {
-            qkv: linear_detect(w, &format!("{prefix}.qkv"), false)?,
-            o: linear_detect(w, &format!("{prefix}.o"), false)?,
+            qkv,
+            o: linear_detect(w, &format!("{prefix}.{out_key}"), false)?,
             norm_q: w.get(&format!("{prefix}.norm_q.weight"))?,
             norm_k: w.get(&format!("{prefix}.norm_k.weight"))?,
             num_heads,
@@ -54,7 +79,6 @@ impl Ideogram4Attention {
         mask: Option<&Tensor>,
         attention_budget: usize,
     ) -> Result<Tensor> {
-        let qkv = self.qkv.forward(x)?;
         let tables = candle_gen::qkv::RopeTables::new(cos, sin);
         let spec = candle_gen::qkv::AttnPrepSpec::new(self.num_heads, self.head_dim)
             .with_qk_norm(
@@ -69,7 +93,20 @@ impl Ideogram4Attention {
                 rot_dims: None,
                 dtype: candle_gen::qkv::RopeDtype::Stream,
             });
-        let heads = candle_gen::qkv::prepare(candle_gen::qkv::QkvSource::Packed(&qkv), &spec)?;
+        use candle_gen::qkv::{prepare, QkvSource};
+        let heads = match &self.qkv {
+            AttentionProjections::Fused(qkv) => {
+                prepare(QkvSource::Packed(&qkv.forward(x)?), &spec)?
+            }
+            AttentionProjections::Split { q, k, v } => prepare(
+                QkvSource::Separate {
+                    q: &q.forward(x)?,
+                    k: &k.forward(x)?,
+                    v: &v.forward(x)?,
+                },
+                &spec,
+            )?,
+        };
 
         let scale = (self.head_dim as f64).powf(-0.5);
         // Uniform-segment renders pass `None` (mask is all-zeros): skip the broadcast-add entirely
@@ -99,9 +136,18 @@ impl Ideogram4Attention {
         prefix: &str,
         f: &mut dyn FnMut(&str, &mut QLinear) -> Result<()>,
     ) -> Result<()> {
-        f(&format!("{prefix}.qkv"), &mut self.qkv)?;
-        f(&format!("{prefix}.o"), &mut self.o)?;
-        Ok(())
+        match &mut self.qkv {
+            AttentionProjections::Fused(qkv) => {
+                f(&format!("{prefix}.qkv"), qkv)?;
+                f(&format!("{prefix}.o"), &mut self.o)
+            }
+            AttentionProjections::Split { q, k, v } => {
+                f(&format!("{prefix}.to_q"), q)?;
+                f(&format!("{prefix}.to_k"), k)?;
+                f(&format!("{prefix}.to_v"), v)?;
+                f(&format!("{prefix}.to_out.0"), &mut self.o)
+            }
+        }
     }
 }
 

@@ -236,6 +236,10 @@ pub const PROVIDER_COMPONENTS: &[ProviderComponents] = &[
         components: &["ideogram_4_fp8"],
     },
     ProviderComponents {
+        provider_id: "ideogram_4_6_dev",
+        components: &["ideogram_4_6_dev"],
+    },
+    ProviderComponents {
         provider_id: "ideogram_4_turbo",
         components: &["ideogram_4_fp8", "ideogram_4_turbotime_lora"],
     },
@@ -712,7 +716,7 @@ mod tests {
     /// failing.
     #[test]
     fn mapping_is_sorted_and_every_key_resolves() {
-        assert_eq!(PROVIDER_COMPONENTS.len(), 78);
+        assert_eq!(PROVIDER_COMPONENTS.len(), 79);
         let ids: Vec<&str> = PROVIDER_COMPONENTS.iter().map(|p| p.provider_id).collect();
         let mut sorted = ids.clone();
         sorted.sort_unstable();

@@ -32,6 +32,11 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{Ideogram4DitConfig, MODEL_ID, MODEL_ID_TURBO, TURBO_LORA_FILE};
 use candle_gen::gen_core::Conditioning;
+use gen_core_family::ideogram_4_6::{plan_request, MODEL_ID as MODEL_ID_DEV};
+
+pub const DEV_REPOSITORY: &str = "Ideogram-4.6-dev";
+pub const DEV_REVISION: &str = "3293483fef40536b15b2edbb9696ecb870432493";
+use crate::loader::{dev_transformer_shards, DEV_DIT_INDEX};
 
 pub const PACKED_REPOSITORY: &str = "ideogram-4-mlx";
 pub const PACKED_REVISION: &str = "a3095855b8819dc0d6b067cb1354aaa7da189ff8";
@@ -112,7 +117,7 @@ impl FileReceipt {
                 path.display()
             )));
         }
-        let sha256 = pin.read_unchanged(sha256_file)?;
+        let sha256 = sealed_digest(&pin)?;
         let receipt = Self {
             lexical_path: pin.loader_path().to_path_buf(),
             canonical_path: pin.canonical_target_path().to_path_buf(),
@@ -188,12 +193,23 @@ impl IdeogramLoadReceipt {
         let route = validate_snapshot_binding(root, route_identity(provider_id, root)?)?;
         let lexical_root = std::path::absolute(root)?;
         let canonical_root = std::fs::canonicalize(&lexical_root)?;
-        let inventory_paths =
-            recursive_loader_inventory(&lexical_root, provider_id == MODEL_ID_TURBO)?;
+        let inventory_paths = recursive_loader_inventory(&lexical_root, provider_id)?;
+        if provider_id == MODEL_ID_DEV {
+            validate_dev_inventory(&lexical_root, &inventory_paths)?;
+            crate::weight_plan::compile_ideogram_component(
+                &crate::weight_plan::ideogram_dev_weight_plan(),
+                "transformer",
+                &WeightsSource::Dir(lexical_root.join("transformer")),
+                None,
+                Some(spec.prepared_file_pins()),
+                &gen_core::CancelFlag::default(),
+                &mut gen_core::weight_plan::NoopLifecycleHooks,
+            )?;
+        }
         let mut inventory = Vec::with_capacity(inventory_paths.len());
         for path in inventory_paths {
             let pin = prepared_or_current_pin(spec, &path)?;
-            let digest = pin.read_unchanged(sha256_file)?;
+            let digest = sealed_digest(&pin)?;
             inventory.push((path, pin, digest));
         }
 
@@ -239,12 +255,23 @@ impl IdeogramLoadReceipt {
                 route.tier
             )));
         }
-        let transformer = capture_component(spec, &transformer_paths, route.tier, false)?;
-        let unconditional_transformer = capture_component(spec, &uncond_paths, route.tier, false)?;
-        let text_encoder = capture_component(spec, &text_paths, route.tier, true)?;
+        let transformer = capture_component(spec, &transformer_paths, route.tier, None)?;
+        let unconditional_transformer = capture_component(spec, &uncond_paths, route.tier, None)?;
+        let text_encoder = capture_component(spec, &text_paths, route.tier, Some(provider_id))?;
         let vae = vae_paths
             .iter()
-            .map(|path| FileReceipt::capture(spec, path, f32_projection))
+            .map(|path| {
+                if provider_id == MODEL_ID_DEV {
+                    FileReceipt::capture(spec, path, |header| {
+                        if header.name.starts_with("bn.") {
+                            return Ok(0);
+                        }
+                        header.materialized_bytes(2)
+                    })
+                } else {
+                    FileReceipt::capture(spec, path, f32_projection)
+                }
+            })
             .collect::<gen_core::Result<Vec<_>>>()?;
 
         let turbo_adapter = if provider_id == MODEL_ID_TURBO {
@@ -297,13 +324,10 @@ impl IdeogramLoadReceipt {
     }
 
     pub(crate) fn ensure_unchanged(&self) -> gen_core::Result<()> {
-        let mut current = recursive_loader_inventory(
-            &self.canonical_root,
-            self.route.provider == MODEL_ID_TURBO,
-        )?
-        .into_iter()
-        .map(std::fs::canonicalize)
-        .collect::<std::io::Result<Vec<_>>>()?;
+        let mut current = recursive_loader_inventory(&self.canonical_root, self.route.provider)?
+            .into_iter()
+            .map(std::fs::canonicalize)
+            .collect::<std::io::Result<Vec<_>>>()?;
         let mut expected = self
             .inventory
             .iter()
@@ -318,7 +342,7 @@ impl IdeogramLoadReceipt {
         }
         for (_, pin, digest) in &self.inventory {
             pin.ensure_unchanged()?;
-            if pin.read_unchanged(sha256_file)? != *digest {
+            if self.route.provider != MODEL_ID_DEV && pin.read_unchanged(sha256_file)? != *digest {
                 return Err(gen_core::Error::Unsupported(
                     "ideogram: artifact contents changed after sealing".into(),
                 ));
@@ -332,7 +356,11 @@ impl IdeogramLoadReceipt {
             .chain(&self.vae)
             .chain(self.turbo_adapter.iter())
         {
-            file.ensure_unchanged()?;
+            if self.route.provider == MODEL_ID_DEV {
+                file.pin.ensure_unchanged()?;
+            } else {
+                file.ensure_unchanged()?;
+            }
         }
         for adapter in &self.adapters {
             adapter.file.ensure_unchanged()?;
@@ -458,7 +486,16 @@ fn prepared_or_current_pin(
     }
 }
 
-fn recursive_loader_inventory(root: &Path, turbo: bool) -> gen_core::Result<Vec<PathBuf>> {
+fn sealed_digest(pin: &gen_core::PinnedWeightsFile) -> gen_core::Result<[u8; 32]> {
+    match pin.content_sha256() {
+        Some(digest) => Ok(*digest),
+        None => pin.read_unchanged(sha256_file),
+    }
+}
+
+fn recursive_loader_inventory(root: &Path, provider_id: &str) -> gen_core::Result<Vec<PathBuf>> {
+    let turbo = provider_id == MODEL_ID_TURBO;
+    let dev = provider_id == MODEL_ID_DEV;
     // The whole tree is walked under the shared policy (sc-27253) — markers anywhere are refused,
     // including inside the turbo-unused `unconditional_transformer/` — then narrowed to the files
     // the selected loader actually opens.
@@ -468,7 +505,7 @@ fn recursive_loader_inventory(root: &Path, turbo: bool) -> gen_core::Result<Vec<
         let relative = path.strip_prefix(&root).unwrap_or(path);
         // The turbo loader (`pipeline::load_components_turbo`) never opens the co-located
         // `unconditional_transformer/`; only the quality route reads it.
-        if turbo && relative.starts_with("unconditional_transformer") {
+        if provider_id != MODEL_ID && relative.starts_with("unconditional_transformer") {
             return false;
         }
         let direct_component = relative.components().count() == 2
@@ -482,7 +519,8 @@ fn recursive_loader_inventory(root: &Path, turbo: bool) -> gen_core::Result<Vec<
         let exact_root = turbo && relative == Path::new(TURBO_LORA_FILE);
         let exact_tokenizer = relative == Path::new("tokenizer/tokenizer.json");
         let exact_config = relative == Path::new("transformer/config.json")
-            || relative == Path::new("unconditional_transformer/config.json");
+            || relative == Path::new("unconditional_transformer/config.json")
+            || (dev && relative == Path::new("transformer").join(DEV_DIT_INDEX));
         (direct_component && path.extension().and_then(|ext| ext.to_str()) == Some("safetensors"))
             || exact_root
             || exact_tokenizer
@@ -494,6 +532,46 @@ fn recursive_loader_inventory(root: &Path, turbo: bool) -> gen_core::Result<Vec<
         ));
     }
     Ok(files)
+}
+
+fn validate_dev_inventory(root: &Path, inventory: &[PathBuf]) -> gen_core::Result<()> {
+    use gen_core::safetensors_shards::snapshot_shard_roots;
+
+    // Keep the direct-child mmap loader and the publisher's selected shard set in exact agreement.
+    // The index resolver also restricts repository symlinks to the component or its own blobs/.
+    let transformer = root.join("transformer");
+    let shards = dev_transformer_shards(&transformer)?;
+    let indexed: BTreeSet<_> = shards.into_iter().map(|entry| entry.loader_path).collect();
+    let enumerated: BTreeSet<_> = direct_safetensors_inventory(&transformer)?
+        .into_iter()
+        .collect();
+    if indexed != enumerated {
+        return Err(gen_core::Error::Unsupported(
+            "Ideogram 4.6 Dev: transformer shards differ from the published index".into(),
+        ));
+    }
+    let allowed = snapshot_shard_roots(root)?;
+    for file in inventory {
+        let target = std::fs::canonicalize(file)?;
+        if !allowed.iter().any(|root| target.starts_with(root)) {
+            return Err(gen_core::Error::Unsupported(format!(
+                "Ideogram 4.6 Dev: {} resolves outside its snapshot and blob store",
+                file.display(),
+            )));
+        }
+    }
+    for required in [
+        "text_encoder/model.safetensors",
+        "vae/diffusion_pytorch_model.safetensors",
+        "tokenizer/tokenizer.json",
+    ] {
+        if !inventory.iter().any(|file| file == &root.join(required)) {
+            return Err(gen_core::Error::Msg(format!(
+                "Ideogram 4.6 Dev needs {required}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn direct_safetensors_inventory(dir: &Path) -> gen_core::Result<Vec<PathBuf>> {
@@ -538,6 +616,16 @@ fn ensure_unique_tensor_names(paths: &[PathBuf], component: &str) -> gen_core::R
 }
 
 fn route_identity(provider_id: &str, root: &Path) -> gen_core::Result<RouteIdentity> {
+    if provider_id == MODEL_ID_DEV {
+        let source = SceneWorksSnapshot::new(DEV_REPOSITORY, DEV_REVISION);
+        return Ok(RouteIdentity {
+            provider: MODEL_ID_DEV,
+            repository: DEV_REPOSITORY,
+            revision: DEV_REVISION,
+            tier: None,
+            sources: TierSources::primary_only(source),
+        });
+    }
     if !matches!(provider_id, MODEL_ID | MODEL_ID_TURBO) {
         return Err(gen_core::Error::Unsupported(format!(
             "unknown Ideogram provider {provider_id}"
@@ -610,17 +698,42 @@ fn validate_snapshot_path(
     root: &Path,
     route: RouteIdentity,
 ) -> gen_core::Result<SceneWorksSnapshot> {
-    let tier = root
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    let Some((source, identity_depth)) = route.sources.bind(&path_components(root), tier) else {
-        return Err(gen_core::Error::Unsupported(format!(
-            "{}: weights path {} crosses {}",
-            route.provider,
-            root.display(),
-            route.sources.describe(tier)
-        )));
+    let components = path_components(root);
+    let (source, identity_depth) = if route.provider == MODEL_ID_DEV {
+        let hf = format!("models--ideogram-ai--{DEV_REPOSITORY}");
+        let app = format!("ideogram-ai__{DEV_REPOSITORY}");
+        let depth = [
+            [hf.as_str(), "snapshots", DEV_REVISION].as_slice(),
+            [app.as_str(), DEV_REVISION].as_slice(),
+            [DEV_REPOSITORY, DEV_REVISION].as_slice(),
+        ]
+        .into_iter()
+        .find(|suffix| {
+            components.len() >= suffix.len()
+                && components[components.len() - suffix.len()..] == **suffix
+        })
+        .map(|suffix| suffix.len())
+        .ok_or_else(|| {
+            gen_core::Error::Unsupported(format!(
+                "{}: weights path {} must point to ideogram-ai/{DEV_REPOSITORY}@{DEV_REVISION}",
+                route.provider,
+                root.display()
+            ))
+        })?;
+        (route.sources.primary, depth)
+    } else {
+        let tier = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        route.sources.bind(&components, tier).ok_or_else(|| {
+            gen_core::Error::Unsupported(format!(
+                "{}: weights path {} crosses {}",
+                route.provider,
+                root.display(),
+                route.sources.describe(tier)
+            ))
+        })?
     };
     let mut identity_component = root;
     for _ in 0..identity_depth {
@@ -640,7 +753,7 @@ fn validate_snapshot_path(
 }
 
 fn validate_load_shape(provider_id: &str, spec: &LoadSpec) -> gen_core::Result<()> {
-    if !matches!(provider_id, MODEL_ID | MODEL_ID_TURBO)
+    if !matches!(provider_id, MODEL_ID | MODEL_ID_TURBO | MODEL_ID_DEV)
         || spec.resolved_route.as_deref() != Some(provider_id)
         || spec.precision != Precision::Bf16
         || spec.quantize.is_some()
@@ -650,7 +763,8 @@ fn validate_load_shape(provider_id: &str, spec: &LoadSpec) -> gen_core::Result<(
             "{provider_id}: exact Ideogram directory route requires precision=Bf16 and quantize=None"
         )));
     }
-    if spec.control.is_some()
+    if provider_id == MODEL_ID_DEV && spec.pid.is_some()
+        || spec.control.is_some()
         || !spec.extra_controls.is_empty()
         || spec.ip_adapter.is_some()
         || spec.identity.is_some()
@@ -805,7 +919,7 @@ fn capture_component(
     spec: &LoadSpec,
     paths: &[PathBuf],
     tier: Option<Quant>,
-    text_encoder: bool,
+    text_encoder_route: Option<&str>,
 ) -> gen_core::Result<Vec<FileReceipt>> {
     if paths.is_empty() {
         return Ok(Vec::new());
@@ -824,6 +938,12 @@ fn capture_component(
         .iter()
         .map(|path| {
             FileReceipt::capture(spec, path, |header| {
+                if text_encoder_route == Some(MODEL_ID_DEV)
+                    && (!header.name.starts_with("language_model.")
+                        || header.name.starts_with("language_model.norm."))
+                {
+                    return Ok(0);
+                }
                 if header
                     .name
                     .strip_suffix(".scales")
@@ -860,7 +980,7 @@ fn capture_component(
                         "ideogram: unrecognized packed U32 tensor".into(),
                     ));
                 }
-                let f32_normalization = text_encoder
+                let f32_normalization = text_encoder_route.is_some_and(|id| id != MODEL_ID_DEV)
                     && [
                         "input_layernorm.weight",
                         "post_attention_layernorm.weight",
@@ -1213,6 +1333,7 @@ fn route_for_id(provider_id: &str) -> gen_core::Result<gen_core::RouteRecord> {
     match provider_id {
         MODEL_ID => Ok(crate::route_quality()),
         MODEL_ID_TURBO => Ok(crate::route_turbo()),
+        MODEL_ID_DEV => Ok(crate::route_dev()),
         _ => Err(gen_core::Error::Unsupported(format!(
             "unknown Ideogram provider {provider_id}"
         ))),
@@ -1470,11 +1591,33 @@ fn validate_route(
         && width % 16 == 0
         && height % 16 == 0
         && width.max(height) <= width.min(height).saturating_mul(6);
-    if !valid_mode
-        || context.has_reference != (refs > 0)
-        || context.geometry.frames != 1
-        || !matches!(context.geometry.batch, 1 | 2 | 4)
-        || !(public_geometry || hires_geometry)
+    let dev = provider_id == MODEL_ID_DEV;
+    let valid_dev_mode = matches!((&context.mode, refs), (MemoryMode::TextToImage, 0))
+        || matches!(context.mode, MemoryMode::Edit | MemoryMode::ImageToImage) && refs > 0;
+    let valid_dev_geometry = !dev
+        || plan_request(&GenerationRequest {
+            width,
+            height,
+            ..Default::default()
+        })
+        .is_ok();
+    if dev
+        && (!valid_dev_mode
+            || context.has_reference != (refs > 0)
+            || context.geometry.frames != 1
+            || !(1..=8).contains(&context.geometry.batch)
+            || !valid_dev_geometry)
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{provider_id}: memory execution requires the snapped output geometry and ordered reference count"
+        )));
+    }
+    if !dev
+        && (!valid_mode
+            || context.has_reference != (refs > 0)
+            || context.geometry.frames != 1
+            || !matches!(context.geometry.batch, 1 | 2 | 4)
+            || !(public_geometry || hires_geometry))
     {
         return Err(gen_core::Error::Unsupported(format!(
             "{provider_id}: exact Ideogram route requires public T2I refs=0/1 or Edit refs=1/2, or one internally admitted Hires ImageToImage reference, count 1/2/4, and one image frame"
@@ -1703,6 +1846,7 @@ struct RequestBinding {
     shift_bits: Option<u32>,
     preview_active: bool,
     carrier: IdeogramCarrier,
+    dev_controls: [Option<u32>; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1710,6 +1854,7 @@ enum IdeogramCarrier {
     PromptOnly,
     Reference,
     ReferenceAndMask,
+    OrderedReferences(u32),
 }
 
 fn request_carrier(request: &GenerationRequest) -> gen_core::Result<IdeogramCarrier> {
@@ -1737,6 +1882,10 @@ fn request_carrier(request: &GenerationRequest) -> gen_core::Result<IdeogramCarr
 }
 
 fn carrier_matches_context(carrier: IdeogramCarrier, context: &MemoryRunContext) -> bool {
+    if let IdeogramCarrier::OrderedReferences(count) = carrier {
+        return matches!(context.mode, MemoryMode::Edit | MemoryMode::ImageToImage)
+            && context.geometry.reference_count == count;
+    }
     matches!(
         (&context.mode, context.geometry.reference_count, carrier),
         (MemoryMode::TextToImage, 0, IdeogramCarrier::PromptOnly)
@@ -1748,12 +1897,24 @@ fn carrier_matches_context(carrier: IdeogramCarrier, context: &MemoryRunContext)
 }
 
 impl RequestBinding {
-    fn from_request(request: &GenerationRequest) -> gen_core::Result<Self> {
+    fn from_request(request: &GenerationRequest, provider_id: &str) -> gen_core::Result<Self> {
+        let (width, height, carrier) = if provider_id == MODEL_ID_DEV {
+            let plan = plan_request(request)?;
+            let (width, height) = plan.generation_size;
+            let carrier = if plan.references.is_empty() {
+                IdeogramCarrier::PromptOnly
+            } else {
+                IdeogramCarrier::OrderedReferences(plan.references.len() as u32)
+            };
+            (width, height, carrier)
+        } else {
+            (request.width, request.height, request_carrier(request)?)
+        };
         Ok(Self {
             address: std::ptr::from_ref(request).addr(),
             geometry: MemoryGeometry {
-                width: request.width,
-                height: request.height,
+                width,
+                height,
                 batch: request.count,
                 frames: request.frames.unwrap_or(1),
                 reference_count: request.image_reference_count(),
@@ -1773,7 +1934,19 @@ impl RequestBinding {
             scheduler: request.scheduler.as_deref().map(str::to_owned),
             shift_bits: request.scheduler_shift.map(f32::to_bits),
             preview_active: request.preview.is_active(),
-            carrier: request_carrier(request)?,
+            carrier,
+            dev_controls: request
+                .extensions
+                .ideogram_4_6
+                .as_ref()
+                .map_or([None; 4], |options| {
+                    [
+                        options.snapback.map(u32::from),
+                        options.mu.map(f32::to_bits),
+                        options.std.map(f32::to_bits),
+                        options.alpha.map(f32::to_bits),
+                    ]
+                }),
         })
     }
 }
@@ -1885,7 +2058,7 @@ impl AdmissionRegistry {
             ))
         })?;
         let effective_memory = execution.effective_memory_for(request);
-        let mut binding = RequestBinding::from_request(request)?;
+        let mut binding = RequestBinding::from_request(request, self.provider_id)?;
         binding.memory = effective_memory;
         if active.token != token
             || active.consumed
@@ -1920,7 +2093,8 @@ impl AdmissionRegistry {
                 Ok(())
             };
         };
-        if active.binding.as_ref() != Some(&RequestBinding::from_request(request)?)
+        if active.binding.as_ref()
+            != Some(&RequestBinding::from_request(request, self.provider_id)?)
             || active.consumed
         {
             return Err(gen_core::Error::Unsupported(format!(
@@ -2068,7 +2242,7 @@ fn weights_free_behavior_spec(
     spec: &LoadSpec,
     load_shape: gen_core::LoadShape,
 ) -> gen_core::Result<LoadSpec> {
-    if !matches!(provider_id, MODEL_ID | MODEL_ID_TURBO) {
+    if !matches!(provider_id, MODEL_ID | MODEL_ID_TURBO | MODEL_ID_DEV) {
         return Err(gen_core::Error::Unsupported(format!(
             "unknown Ideogram provider {provider_id}"
         )));
@@ -2076,12 +2250,14 @@ fn weights_free_behavior_spec(
     // The catalog-wide probe starts from a generic directory. Bind its positive control to the
     // exact dense route; packed q4/q8 routes are exercised by the surface registry.
     let mut exact = spec.clone();
-    exact.weights = WeightsSource::Dir(
+    exact.weights = WeightsSource::Dir(if provider_id == MODEL_ID_DEV {
+        PathBuf::from(DEV_REPOSITORY).join(DEV_REVISION)
+    } else {
         PathBuf::from(format!("models--SceneWorks--{BF16_REPOSITORY}"))
             .join("snapshots")
             .join(BF16_REVISION)
-            .join("bf16"),
-    );
+            .join("bf16")
+    });
     exact.resolved_route = Some(provider_id.to_owned());
     exact.precision = Precision::Bf16;
     exact.quantize = None;
@@ -2385,6 +2561,45 @@ mod tests {
 
     /// `candle_gen_flux2`'s `VAE_UNUSED_COUNTER`: the one VAE tensor `Flux2Vae` never loads.
     const VAE_COUNTER: &str = "bn.num_batches_tracked";
+
+    #[test]
+    fn dev_validates_official_cache_identity_and_indexed_shards() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture
+            .path()
+            .join(format!("models--ideogram-ai--{DEV_REPOSITORY}"))
+            .join("snapshots")
+            .join(DEV_REVISION);
+        for subdir in ["transformer", "text_encoder", "tokenizer", "vae"] {
+            std::fs::create_dir_all(root.join(subdir)).unwrap();
+        }
+        let index = root.join("transformer").join(DEV_DIT_INDEX);
+        std::fs::write(
+            index,
+            br#"{"weight_map":{"a":"part-00001.safetensors","b":"part-00002.safetensors"}}"#,
+        )
+        .unwrap();
+        for path in [
+            "transformer/part-00001.safetensors",
+            "transformer/part-00002.safetensors",
+            "text_encoder/model.safetensors",
+            "tokenizer/tokenizer.json",
+            "vae/diffusion_pytorch_model.safetensors",
+        ] {
+            std::fs::write(root.join(path), b"metadata-only path fixture").unwrap();
+        }
+
+        let route = route_identity(MODEL_ID_DEV, &root).unwrap();
+        assert!(validate_snapshot_binding(&root, route).is_ok());
+        assert!(validate_snapshot_path(&root.with_file_name(BF16_REVISION), route).is_err());
+        assert!(validate_snapshot_path(&root.join("q4"), route).is_err());
+        let inventory = recursive_loader_inventory(&root, MODEL_ID_DEV).unwrap();
+        validate_dev_inventory(&root, &inventory).unwrap();
+
+        std::fs::write(root.join("transformer/extra.safetensors"), b"extra").unwrap();
+        let inventory = recursive_loader_inventory(&root, MODEL_ID_DEV).unwrap();
+        assert!(validate_dev_inventory(&root, &inventory).is_err());
+    }
 
     /// The shipped co-located layout resolves for both registry ids: quality prices the
     /// unconditional DiT and no adapter, turbo prices the adapter and nothing for the unconditional

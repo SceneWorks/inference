@@ -94,6 +94,15 @@ impl Ideogram4TextEncoder {
         _max_seq: usize,
         vb: VarBuilder,
     ) -> Result<Self> {
+        Self::load(cfg, out_layers, vb, ComputePrecision::F32)
+    }
+
+    pub(crate) fn load(
+        cfg: &Ideogram4TextEncoderConfig,
+        out_layers: &[usize],
+        vb: VarBuilder,
+        precision: ComputePrecision,
+    ) -> Result<Self> {
         let policy = TapPolicy::blocks(out_layers.to_vec())
             .with_final_norm(FinalNormPolicy::None)
             .with_combine(TapCombine::InterleaveLastDim)
@@ -101,7 +110,7 @@ impl Ideogram4TextEncoder {
         let options = EncoderLoadOptions::for_tap_policy(&policy, cfg.num_layers)
             .map_err(|e| CandleCoreError::Msg(format!("ideogram te: {e}")))?
             .with_weight_prefix("language_model")
-            .with_compute_precision(ComputePrecision::F32)
+            .with_compute_precision(precision)
             .with_prefer_dequant_forward(true);
         let layers_to_load = options.max_layers.unwrap_or(cfg.num_layers);
 
@@ -190,7 +199,7 @@ impl Ideogram4TextEncoder {
     }
 
     /// `input_ids` / `attention_mask`: `[B, S]` (ids u32, mask 1=real/0=pad). Returns the
-    /// **interleaved** hidden states `[B, S, n·hidden]` (f32) — Ideogram's `llm` features. The
+    /// **interleaved** hidden states `[B, S, n·hidden]` — Ideogram's `llm` features. The
     /// final norm is never applied; only layers up to `max(out_layers)` are run.
     pub fn prompt_embeds(&self, input_ids: &Tensor, attention_mask: &Tensor) -> Result<Tensor> {
         let (b, s) = input_ids.dims2()?;

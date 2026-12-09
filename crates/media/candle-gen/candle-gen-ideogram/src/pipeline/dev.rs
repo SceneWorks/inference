@@ -1,0 +1,436 @@
+//! Ideogram 4.6 Dev conditioning and phase residency. The text encoder, transformer trunk, Euler
+//! driver, image codec, noise, previews, and execution collector are shared with the older routes.
+
+use candle_gen::codecs::{AutoencoderKl2d, Kl2dComputeDtype, Kl2dConfig, NoopKl2dHooks};
+use candle_gen::gen_core::tiling::TilingConfig;
+use candle_llm::core_llm::ComputePrecision;
+use gen_core_family::ideogram_4_6::{
+    format_prompt, reference_latent_norm, reference_position_ids, validate_text_tokens, Plan,
+    DEFAULT_STEPS as DEV_STEPS, LATENT_SCALE, LATENT_SHIFT, QWEN3_VL_ACTIVATION_LAYERS,
+    REFERENCE_PATCH_SIZE,
+};
+
+use super::*;
+
+pub(crate) const DRIVER_ID: &str = "candle_ideogram_euler_4_6_dev";
+
+pub(crate) struct DevComponents {
+    text: Ideogram4TextEncoder,
+    vae: AutoencoderKl2d,
+    transformer: Ideogram4Transformer,
+}
+
+pub(crate) fn load_resident(
+    root: &Path,
+    device: &Device,
+    adapters: &[AdapterSpec],
+) -> CResult<DevComponents> {
+    Ok(DevComponents {
+        text: load_text(root, device)?,
+        vae: load_vae(root, device, true, true)?,
+        transformer: load_transformer(root, device, adapters, Default::default())?,
+    })
+}
+
+fn load_text(root: &Path, device: &Device) -> CResult<Ideogram4TextEncoder> {
+    Ok(Ideogram4TextEncoder::load(
+        &Ideogram4TextEncoderConfig::qwen3_vl_8b(),
+        &QWEN3_VL_ACTIVATION_LAYERS,
+        component_vb(root, "text_encoder", DType::BF16, device)?,
+        ComputePrecision::BF16,
+    )?)
+}
+
+fn load_vae(
+    root: &Path,
+    device: &Device,
+    encoder: bool,
+    decoder: bool,
+) -> CResult<AutoencoderKl2d> {
+    let mut cfg = Kl2dConfig::flux2(encoder, candle_gen_flux2::vae::BLOCK_OUT)
+        .with_load_decoder(decoder)
+        .with_compute_dtype(Kl2dComputeDtype::Native)
+        .with_latent_space(None);
+    cfg.patchify_2x2 = false;
+    cfg.batch_norm_stats = false;
+    AutoencoderKl2d::from_var_builder(&component_vb(root, "vae", DType::BF16, device)?, cfg)
+}
+
+fn load_transformer(
+    root: &Path,
+    device: &Device,
+    adapters: &[AdapterSpec],
+    memory: gen_core::GenerationMemory,
+) -> CResult<Ideogram4Transformer> {
+    let dit = Ideogram4DitConfig::v4();
+    let weights =
+        crate::loader::Weights::from_dev_dir(&root.join("transformer"), device, DIT_DTYPE)?;
+    if memory.stream_transformer_blocks {
+        let window = memory
+            .transformer_window_size
+            .unwrap_or(crate::memory_strategy::TRANSFORMER_WINDOW_SIZE);
+        return Ok(Ideogram4Transformer::load_streamed_variant(
+            weights,
+            &dit,
+            window as usize,
+            None,
+            adapters,
+            true,
+        )?);
+    }
+    let mut transformer = Ideogram4Transformer::load_resident(&weights, &dit, true)?;
+    candle_gen::quant::install_dotted_adapters("ideogram 4.6 dev", adapters, device, |visitor| {
+        transformer.visit_adaptable_mut(visitor)
+    })?;
+    Ok(transformer)
+}
+
+pub(crate) fn tokenize_dev(
+    tokenizer: &TextTokenizer,
+    prompt: &str,
+    has_references: bool,
+) -> CResult<Vec<i32>> {
+    let ids = tokenizer
+        .encode_ids(&format_prompt(prompt, has_references), false)
+        .map_err(|error| CandleError::Msg(format!("Ideogram 4.6 Dev tokenizer: {error}")))?;
+    validate_text_tokens(ids.len())?;
+    Ok(ids)
+}
+
+fn encode_text(
+    te: &Ideogram4TextEncoder,
+    ids: &[i32],
+    device: &Device,
+    on_progress: &mut dyn FnMut(Progress),
+) -> CResult<Tensor> {
+    candle_gen::gen_core::with_prompt_encoding(on_progress, || encode_prompt_ids(te, ids, device))
+}
+
+fn encode_references(
+    vae: &AutoencoderKl2d,
+    plan: &Plan<'_>,
+    cancel: &CancelFlag,
+    device: &Device,
+) -> CResult<Tensor> {
+    let (shift, scale) = reference_latent_norm();
+    let patch = REFERENCE_PATCH_SIZE;
+    let dims = (1, 1, patch * patch * crate::config::LATENT_CHANNELS);
+    let shift = Tensor::from_slice(&shift, dims, device)?;
+    let scale = Tensor::from_slice(&scale, dims, device)?;
+    let mut packed_references = Vec::with_capacity(plan.references.len());
+    for reference in &plan.references {
+        candle_gen::check_cancel(cancel)?;
+        let image = reference.prepare()?;
+        let height = image.height as usize;
+        let width = image.width as usize;
+        let pixels = image
+            .pixels
+            .iter()
+            .map(|&pixel| f32::from(pixel) / 127.5 - 1.0)
+            .collect::<Vec<_>>();
+        let nchw = Tensor::from_vec(pixels, (1, height, width, 3), device)?
+            .permute((0, 3, 1, 2))?
+            .contiguous()?
+            .to_dtype(DType::BF16)?;
+        let z = vae.encode_mean_unpacked_nchw(&nchw, &NoopKl2dHooks)?;
+        crate::observe_component_precision("vae_encoder", z.device(), z.dtype());
+        let z = pack_reference(&z.to_dtype(DType::F32)?, patch)?;
+        packed_references.push(z.broadcast_sub(&shift)?.broadcast_div(&scale)?);
+    }
+    Ok(Tensor::cat(&packed_references, 1)?)
+}
+
+fn pack_reference(latent: &Tensor, patch: usize) -> candle_gen::candle_core::Result<Tensor> {
+    let (batch, channels, height, width) = latent.dims4()?;
+    let (grid_h, grid_w) = (height / patch, width / patch);
+    latent
+        .reshape((batch, channels, grid_h, patch, grid_w, patch))?
+        .permute((0, 2, 4, 3, 5, 1))?
+        .contiguous()?
+        .reshape((batch, grid_h * grid_w, patch * patch * channels))
+}
+
+fn denoise_dev(
+    transformer: &Ideogram4Transformer,
+    text: &Tensor,
+    references: Option<&Tensor>,
+    plan: &Plan<'_>,
+    req: &GenerationRequest,
+    seed: u64,
+    on_progress: &mut dyn FnMut(Progress),
+) -> CResult<Tensor> {
+    let (width, height) = plan.generation_size;
+    let grid_h = (height / PATCH_AE) as usize;
+    let grid_w = (width / PATCH_AE) as usize;
+    let num_img = grid_h * grid_w;
+    let (_, num_text, _) = text.dims3()?;
+    let ref_positions = reference_position_ids(&plan.references, num_text);
+    let num_cond = num_text + ref_positions.len();
+    let packing = Packing::with_references(num_text, &ref_positions, grid_h, grid_w);
+    let device = text.device();
+    let position_ids = Tensor::from_vec(packing.position_ids, (1, num_cond + num_img, 3), device)?;
+    let host = HostConditioningIdentity::new(&packing.indicator, &packing.segment_ids);
+
+    let ch = Ideogram4DitConfig::v4().in_channels;
+    let z = create_noise(seed, num_img, ch, device)?;
+    let cond_padding = Tensor::zeros((1, num_cond, ch), DType::F32, device)?;
+    let prepared_input = Tensor::cat(&[&cond_padding, &z], 1)?;
+    let prepared = transformer.prepare_conditioning(
+        &prepared_input,
+        text,
+        references,
+        &packing.indicator,
+        &packing.segment_ids,
+        &position_ids,
+        host,
+    )?;
+    drop(prepared_input);
+
+    let memory = req.memory.unwrap_or_default();
+    let attention_budget = if memory.chunk_attention {
+        memory
+            .attention_chunk_size
+            .unwrap_or(crate::memory_strategy::ATTENTION_CHUNK_SIZE) as usize
+    } else {
+        candle_gen::ATTN_SCORES_BUDGET
+    };
+    let steps = req.steps.unwrap_or(DEV_STEPS) as usize;
+    let times = plan.sampling_times(steps);
+    candle_gen::execution::schedule_f64(
+        "ideogram-4.6-euler-logit-normal",
+        &times
+            .iter()
+            .map(|&time| f64::from(time))
+            .collect::<Vec<_>>(),
+        "clean-fraction-velocity",
+    );
+    candle_gen::execution::runtime(z.device(), z.dtype());
+    candle_gen::execution::policy("ideogram_attention_budget", attention_budget.into());
+    let driver = IdeogramEulerDriver::from_sampling_times(
+        DRIVER_ID,
+        times,
+        ProductionIdeogramForward {
+            cond: transformer,
+            llm_features: text,
+            position_ids: &position_ids,
+            prepared_host: host,
+            prepared: &prepared,
+            neg: None,
+            text_z_padding: &cond_padding,
+            num_text: num_cond,
+            num_img,
+            attention_budget,
+            device,
+        },
+    );
+    let preview_counter = candle_gen::preview::PreviewCounter::with_steps(steps);
+    let stats = latent_stats(device)?;
+    let mut on_observe = |info: &DriverStepInfo, latent: &Tensor| -> gen_core::Result<()> {
+        candle_gen::preview::emit_preview_at(
+            &req.preview,
+            &preview_counter,
+            info.outer_step,
+            || {
+                crate::preview::project_packed_tokens_with_stats(
+                    &stats.0, &stats.1, latent, grid_h, grid_w,
+                )
+            },
+        );
+        Ok(())
+    };
+    let mut hooks = StepHooks::new(on_progress);
+    hooks.on_observe = Some(&mut on_observe);
+    let mut state = DriverRunState::new();
+    let out = run_candle_driver_slices(
+        &driver,
+        [SliceSpec {
+            geometry: Some((width, height)),
+            ..SliceSpec::full(steps)
+        }],
+        gen_core::BoundaryState::XSigma(z),
+        steps,
+        seed,
+        &req.cancel,
+        None,
+        &mut state,
+        &mut hooks,
+        |_, out, _| Ok(out),
+    )?;
+    Ok(match out {
+        gen_core::BoundaryState::XSigma(z)
+        | gen_core::BoundaryState::CleanEstimate { latent: z, .. }
+        | gen_core::BoundaryState::RouteSpecific { state: z, .. } => z,
+    })
+}
+
+fn latent_stats(device: &Device) -> candle_gen::candle_core::Result<(Tensor, Tensor)> {
+    Ok((
+        Tensor::from_slice(&LATENT_SCALE, (1, 1, 128), device)?,
+        Tensor::from_slice(&LATENT_SHIFT, (1, 1, 128), device)?,
+    ))
+}
+
+fn decode_dev(
+    vae: &AutoencoderKl2d,
+    z: &Tensor,
+    plan: &Plan<'_>,
+    req: &GenerationRequest,
+    on_progress: &mut dyn FnMut(Progress),
+) -> CResult<Image> {
+    candle_gen::check_cancel(&req.cancel)?;
+    on_progress(Progress::Decoding);
+    let (width, height) = plan.generation_size;
+    let grid_h = (height / PATCH_AE) as usize;
+    let grid_w = (width / PATCH_AE) as usize;
+    let (std, mean) = latent_stats(z.device())?;
+    let raw = raw_latent_with_stats(&std, &mean, z, grid_h, grid_w)?.to_dtype(DType::BF16)?;
+    let memory = req.memory.unwrap_or_default();
+    let decoded = if memory.tile_vae_decode {
+        let edge = memory
+            .decode_tile_edge
+            .unwrap_or(crate::memory_strategy::DECODE_TILE_EDGE);
+        let overlap = memory
+            .decode_overlap
+            .unwrap_or(crate::memory_strategy::DECODE_OVERLAP);
+        vae.decode_unpacked_nchw_tiled(
+            &raw,
+            &TilingConfig::spatial_only(edge as i32, overlap as i32),
+            Some(&req.cancel),
+            &NoopKl2dHooks,
+        )?
+    } else {
+        vae.decode_unpacked_nchw(&raw, &NoopKl2dHooks)?
+    };
+    crate::observe_component_precision("vae", decoded.device(), decoded.dtype());
+    Ok(plan.finish(to_image(&decoded.to_dtype(DType::F32)?)?)?)
+}
+
+pub(crate) fn render(
+    components: &DevComponents,
+    plan: &Plan<'_>,
+    ids: &[i32],
+    req: &GenerationRequest,
+    device: &Device,
+    on_progress: &mut dyn FnMut(Progress),
+) -> CResult<Vec<Image>> {
+    candle_gen::check_cancel(&req.cancel)?;
+    let text = encode_text(&components.text, ids, device, on_progress)?;
+    let references = if plan.references.is_empty() {
+        None
+    } else {
+        Some(encode_references(
+            &components.vae,
+            plan,
+            &req.cancel,
+            device,
+        )?)
+    };
+    let base_seed = req.seed.unwrap_or_else(gen_core::default_seed);
+    candle_gen::for_each_image_seed(base_seed, req.count, |seed| {
+        candle_gen::check_cancel(&req.cancel)?;
+        let latent = denoise_dev(
+            &components.transformer,
+            &text,
+            references.as_ref(),
+            plan,
+            req,
+            seed,
+            on_progress,
+        )?;
+        decode_dev(&components.vae, &latent, plan, req, on_progress)
+    })
+}
+
+pub(crate) fn render_staged(
+    root: &Path,
+    adapters: &[AdapterSpec],
+    plan: &Plan<'_>,
+    ids: &[i32],
+    req: &GenerationRequest,
+    device: &Device,
+    on_progress: &mut dyn FnMut(Progress),
+) -> CResult<Vec<Image>> {
+    candle_gen::check_cancel(&req.cancel)?;
+    let text_phase = SynchronizedPhase::new(
+        load_text(root, device)?,
+        device.clone(),
+        "Ideogram 4.6 Dev text encoder",
+    );
+    let text = encode_text(&text_phase, ids, device, on_progress)?;
+    text_phase.release()?;
+    candle_gen::check_cancel(&req.cancel)?;
+    let references = if plan.references.is_empty() {
+        None
+    } else {
+        let encode_phase = SynchronizedPhase::new(
+            load_vae(root, device, true, false)?,
+            device.clone(),
+            "Ideogram 4.6 Dev reference encoder",
+        );
+        let references = encode_references(&encode_phase, plan, &req.cancel, device)?;
+        encode_phase.release()?;
+        Some(references)
+    };
+    candle_gen::check_cancel(&req.cancel)?;
+    let dit = SynchronizedPhase::new(
+        load_transformer(root, device, adapters, req.memory.unwrap_or_default())?,
+        device.clone(),
+        "Ideogram 4.6 Dev transformer",
+    );
+    let base_seed = req.seed.unwrap_or_else(gen_core::default_seed);
+    let mut latents = Vec::with_capacity(req.count as usize);
+    for index in 0..req.count {
+        candle_gen::check_cancel(&req.cancel)?;
+        let seed = base_seed.wrapping_add(u64::from(index));
+        candle_gen::execution::draw("image_initial_noise", seed, index as usize);
+        latents.push(denoise_dev(
+            &dit,
+            &text,
+            references.as_ref(),
+            plan,
+            req,
+            seed,
+            on_progress,
+        )?);
+    }
+    dit.release()?;
+    drop((text, references));
+    candle_gen::check_cancel(&req.cancel)?;
+    let decode_phase = SynchronizedPhase::new(
+        load_vae(root, device, false, true)?,
+        device.clone(),
+        "Ideogram 4.6 Dev decoder",
+    );
+    let mut images = Vec::with_capacity(latents.len());
+    for (output_index, latent) in latents.iter().enumerate() {
+        candle_gen::execution::output_index(output_index);
+        images.push(decode_dev(&decode_phase, latent, plan, req, on_progress)?);
+    }
+    decode_phase.release()?;
+    Ok(images)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn references_pack_by_patch_row_then_column_then_channel() -> candle_gen::candle_core::Result<()>
+    {
+        // Two channels and two neighboring 4x4 tokens. Each pixel stores consecutive channel ids.
+        let data = (0_u32..64).collect::<Vec<_>>();
+        let latent = Tensor::from_vec(data, (1, 4, 8, 2), &Device::Cpu)?.permute((0, 3, 1, 2))?;
+        let packed = pack_reference(&latent.contiguous()?, 4)?;
+        assert_eq!(packed.dims(), &[1, 2, 32]);
+        let expected: Vec<_> = (0..2)
+            .flat_map(|patch_col| {
+                (0..4).flat_map(move |row| {
+                    let start = row * 16 + patch_col * 8;
+                    start..start + 8
+                })
+            })
+            .collect();
+        assert_eq!(packed.flatten_all()?.to_vec1::<u32>()?, expected);
+        Ok(())
+    }
+}

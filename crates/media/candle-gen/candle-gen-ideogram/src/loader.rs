@@ -30,10 +30,27 @@ use std::path::{Path, PathBuf};
 
 use candle_gen::candle_core::{DType, Device, Error, Result, Tensor};
 use candle_gen::candle_nn::{Embedding, Linear};
+use candle_gen::gen_core::safetensors_shards::{
+    resolve_indexed_safetensors_shards, snapshot_shard_roots, ResolvedShardPath,
+};
 use candle_gen::loader::MappedWeights;
 use candle_gen::quant::{PackedConfig, MLX_GROUP_SIZE};
 
 use crate::quant::{QEmbedding, QLinear};
+
+pub(crate) const DEV_DIT_INDEX: &str = "diffusion_pytorch_model.safetensors.index.json";
+
+pub(crate) fn dev_transformer_shards(
+    dir: &Path,
+) -> candle_gen::gen_core::Result<Vec<ResolvedShardPath>> {
+    let roots = snapshot_shard_roots(dir)?;
+    resolve_indexed_safetensors_shards(dir, DEV_DIT_INDEX, &roots)?.ok_or_else(|| {
+        candle_gen::gen_core::Error::Msg(format!(
+            "Ideogram 4.6 Dev needs {}",
+            dir.join(DEV_DIT_INDEX).display()
+        ))
+    })
+}
 
 /// An mmaped component-directory of `.safetensors`, loading tensors at a fixed compute dtype. The DiT's
 /// weights load straight from the mmap (no override layer): the TurboTime LoRA never mutates a base
@@ -68,10 +85,26 @@ impl Weights {
                 dir.display()
             )));
         }
-        validate_unique_tensor_names(&files)?;
-        let st = candle_gen::mmap_safetensors_multi(&files)?;
+        Self::from_paths(dir, &files, device, dtype)
+    }
+
+    pub(crate) fn from_dev_dir(
+        dir: &Path,
+        device: &Device,
+        dtype: DType,
+    ) -> candle_gen::Result<Self> {
+        let files = dev_transformer_shards(dir)?
+            .into_iter()
+            .map(|shard| shard.canonical_path)
+            .collect::<Vec<_>>();
+        Ok(Self::from_paths(dir, &files, device, dtype)?)
+    }
+
+    fn from_paths(dir: &Path, files: &[PathBuf], device: &Device, dtype: DType) -> Result<Self> {
+        validate_unique_tensor_names(files)?;
+        let st = candle_gen::mmap_safetensors_multi(files)?;
         Ok(Self {
-            st: MappedWeights::new(st, &files, device)?,
+            st: MappedWeights::new(st, files, device)?,
             device: device.clone(),
             dtype,
             packed_group_size: read_packed_group_size(dir),
