@@ -308,6 +308,39 @@ pub fn plan_geometry(requested: Size, references: &[Size]) -> Result<GeometryPla
     })
 }
 
+/// Derived workspace for already admitted reference canvases. The backend prices the encoder
+/// and any native scratch outside the token-dependent terms here. This carries no measured peak.
+pub fn reference_workspace_bytes(
+    facts: &MemoryReferenceResourceFacts,
+    mut additional_workspace: impl FnMut((u32, u32)) -> Result<u64>,
+) -> Result<u64> {
+    // Admission accepts prepared sizes only, using the renderer's same grid and token limit.
+    let plan = plan_geometry((0, 0), &facts.prepared_canvases)?;
+    if plan.references != facts.prepared_canvases
+        || plan.reference_tokens as u64 != facts.conditioning_tokens
+    {
+        return Err(Error::Msg(format!(
+            "{MODEL_ID}: reference workspace needs exact prepared canvases and packed token count"
+        )));
+    }
+    let mut encoder_peak = 0;
+    for canvas in plan.references {
+        // Encodes run serially. Round-off and tile boundaries can vary for equal pixel areas.
+        encoder_peak = encoder_peak.max(additional_workspace(canvas)?);
+    }
+    // All packed reference rows survive into the denoiser. Joining views can retain both the
+    // input chunks and the contiguous F32 result. REFERENCE_PATCH_SIZE² × 32 VAE channels = 512.
+    const PACKED_LATENTS: u64 = REFERENCE_PATCH_SIZE as u64 * REFERENCE_PATCH_SIZE as u64 * 32;
+    let retained_latents = facts.conditioning_tokens * PACKED_LATENTS * 4 * 2;
+    // The pinned DiT uses BF16 compute for every storage tier. Price eight hidden-width
+    // arrays (Q/K/V/output and conditioning) plus three SwiGLU intermediates per added row.
+    // The optional guided path excludes references from its unconditional branch.
+    let dit_rows = facts.conditioning_tokens * (8 * 4608 + 3 * 12288) * 2;
+    encoder_peak
+        .checked_add(retained_latents + dit_rows)
+        .ok_or_else(|| Error::Msg(format!("{MODEL_ID}: reference workspace overflows bytes")))
+}
+
 fn validate_rgb(image: &Image, label: &str) -> Result<()> {
     let expected = (image.width as usize)
         .checked_mul(image.height as usize)
@@ -538,6 +571,34 @@ mod tests {
         assert!(error
             .to_string()
             .contains("adding reference 2 requires 32768"));
+    }
+
+    #[test]
+    fn reference_workspace_prices_all_packed_rows_and_only_the_biggest_encode() {
+        let one = plan_geometry((0, 0), &[(256, 256)])
+            .unwrap()
+            .reference_resources()
+            .unwrap();
+        let two = plan_geometry((0, 0), &[(256, 256), (256, 256)])
+            .unwrap()
+            .reference_resources()
+            .unwrap();
+        let encoder = |(width, height)| Ok(u64::from(width) * u64::from(height));
+        let one_bytes = reference_workspace_bytes(&one, encoder).unwrap();
+        assert_eq!(
+            reference_workspace_bytes(&two, encoder).unwrap() - 256 * 256,
+            2 * (one_bytes - 256 * 256),
+        );
+
+        let mut invalid = two;
+        invalid.conditioning_tokens -= 1;
+        assert!(reference_workspace_bytes(&invalid, encoder).is_err());
+        invalid.conditioning_tokens += 1;
+        invalid.prepared_canvases[0].0 += 1;
+        assert!(reference_workspace_bytes(&invalid, encoder).is_err());
+        invalid.prepared_canvases = vec![(4096, 4096), (4096, 4096)];
+        invalid.conditioning_tokens = 2 * 128 * 128;
+        assert!(reference_workspace_bytes(&invalid, encoder).is_err());
     }
 
     #[test]
