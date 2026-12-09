@@ -265,6 +265,18 @@ impl JinjaChatTemplate {
         }
     }
 
+    /// Read a standalone checkpoint `chat_template.jinja`.
+    pub fn from_template_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let source = crate::__model_input_reader!(
+            std::fs::read_to_string(path),
+            "core-llm::template::JinjaChatTemplate::from_template_file/read_to_string",
+            Tokenizer,
+            path,
+            |__path| std::fs::read_to_string(__path)
+        )?;
+        Ok(Self::new(source))
+    }
+
     /// Build from a parsed `tokenizer_config.json`. Handles `chat_template` as a plain string or as
     /// an array of `{name, template}` (picks `default`, else the first), and `bos_token`/`eos_token`
     /// as a plain string or an `{"content": …}` added-token object.
@@ -320,11 +332,6 @@ impl ChatTemplate for JinjaChatTemplate {
     }
 
     fn render_with(&self, messages: &[Message], opts: &RenderOptions<'_>) -> Result<String> {
-        if let Some(error) = &self.template_error {
-            return Err(Error::Msg(error.clone()));
-        }
-        let tmpl = self.environment.get_template("chat").map_err(jinja_err)?;
-
         // Each message is a JSON object so a turn can carry structured fields (`tool_calls`) beyond
         // the flat `role`/`content` strings — the same shape `transformers` passes the template.
         let msgs: Vec<Json> = messages
@@ -353,12 +360,27 @@ impl ChatTemplate for JinjaChatTemplate {
             })
             .collect();
 
+        self.render_structured(&msgs, opts)
+    }
+}
+
+impl JinjaChatTemplate {
+    /// Render a checkpoint's structured messages, including ordered image/video content.
+    ///
+    /// As with the text chat interface, the caller supplies template options and the runner
+    /// enforces its instruction and output limits.
+    pub fn render_structured(&self, messages: &[Json], opts: &RenderOptions<'_>) -> Result<String> {
+        if let Some(error) = &self.template_error {
+            return Err(Error::Msg(error.clone()));
+        }
+        let tmpl = self.environment.get_template("chat").map_err(jinja_err)?;
+
         // Build the context as a map so `enable_thinking` can be *omitted* entirely when the kwarg
         // is `None` — a template's `enable_thinking is defined` test must then be false, matching
         // `transformers` omitting it from `chat_template_kwargs`. Inserting an explicit
         // `Value::UNDEFINED` would not read as undefined to that test.
         let mut ctx: BTreeMap<&str, Value> = BTreeMap::new();
-        ctx.insert("messages", Value::from_serialize(&msgs));
+        ctx.insert("messages", Value::from_serialize(messages));
         ctx.insert(
             "add_generation_prompt",
             Value::from(opts.add_generation_prompt),

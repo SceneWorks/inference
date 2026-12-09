@@ -204,6 +204,96 @@ pub fn scaled_lora(
     }
 }
 
+/// A dense projection with a frozen FP32 PEFT LoRA. PEFT adds the FP32 residual to the rounded
+/// base output at FP32 precision and narrows the sum once. Retaining a forward-time operand keeps
+/// both rounding boundaries intact and keeps the unadapted weights reusable.
+pub struct PeftLoraLinear {
+    base: Tensor,
+    a_t: Tensor,
+    b_t: Tensor,
+    scale: f64,
+    dims: (usize, usize),
+}
+
+pub(crate) const PEFT_LORA_FORMAT_ID: &str = "peft-f32-lora";
+
+impl PeftLoraLinear {
+    /// Construct from the dense base and PEFT's canonical `A[rank,in]` and `B[out,rank]`.
+    pub fn new(base: Tensor, a: Tensor, b: Tensor, scale: f64) -> candle_core::Result<Self> {
+        let (out_dim, in_dim) = base.dims2()?;
+        let (rank, a_in) = a.dims2()?;
+        if a_in != in_dim
+            || b.dims() != [out_dim, rank]
+            || a.dtype() != DType::F32
+            || b.dtype() != DType::F32
+            || !a.device().same_device(base.device())
+            || !b.device().same_device(base.device())
+            || !scale.is_finite()
+        {
+            candle_core::bail!(
+                "incompatible PEFT LoRA factors for dense projection ({out_dim}, {in_dim})"
+            );
+        }
+        Ok(Self {
+            base,
+            a_t: a.t()?,
+            b_t: b.t()?,
+            scale,
+            dims: (out_dim, in_dim),
+        })
+    }
+}
+
+impl candle_nn::linear::NativeLinearWeight for PeftLoraLinear {
+    fn forward(&self, x: &Tensor, bias: Option<&Tensor>) -> candle_core::Result<Tensor> {
+        let dtype = x.dtype();
+        let base = CandleNnLinear::new(
+            self.base.to_dtype(dtype)?,
+            bias.map(|bias| bias.to_dtype(dtype)).transpose()?,
+        )
+        .forward(x)?;
+        let residual = scaled_lora(&x.to_dtype(DType::F32)?, &self.a_t, &self.b_t, 1.0)?;
+        (base.to_dtype(DType::F32)? + (residual * self.scale)?)?.to_dtype(dtype)
+    }
+
+    fn dense_weight(&self) -> candle_core::Result<Tensor> {
+        candle_core::bail!("the PEFT LoRA projection requires forward-time rounding")
+    }
+
+    fn format_id(&self) -> &'static str {
+        PEFT_LORA_FORMAT_ID
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        (tensor_bytes(&self.base) + tensor_bytes(&self.a_t) + tensor_bytes(&self.b_t)) as u64
+    }
+
+    fn dims(&self) -> (usize, usize) {
+        self.dims
+    }
+
+    fn device(&self) -> &Device {
+        self.base.device()
+    }
+
+    fn compute_dtype(&self) -> DType {
+        self.base.dtype()
+    }
+
+    fn relocated(&self, device: &Device) -> candle_core::Result<CandleNnLinear> {
+        Ok(CandleNnLinear::from_native(
+            Arc::new(Self {
+                base: self.base.to_device(device)?,
+                a_t: self.a_t.to_device(device)?,
+                b_t: self.b_t.to_device(device)?,
+                scale: self.scale,
+                dims: self.dims,
+            }),
+            None,
+        ))
+    }
+}
+
 /// The frozen base weight — **dense** (`candle_nn::Linear`), **MLX-packed** ([`super::QLinear`],
 /// dequant-on-forward), or **NVFP4** ([`Nvfp4Linear`], E2M1 block-16 + UE4M3 scales served
 /// either through the FP4 tensor-core GEMM or its transparent dequant→bf16 fallback — sc-21483).

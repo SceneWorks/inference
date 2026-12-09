@@ -1470,6 +1470,7 @@ impl Projection {
             Some("fp8-e5m2-scalar-v1") => ProjectionKind::Fp8E5m2,
             Some("mxfp8-v1") => ProjectionKind::MxFp8,
             Some("convrot-int8-native") => ProjectionKind::ConvRot,
+            Some(crate::adapt::PEFT_LORA_FORMAT_ID) => ProjectionKind::Dense,
             other => {
                 return Err(Error::Unsupported(format!(
                     "unrecognized native projection codec {other:?}"
@@ -2025,6 +2026,7 @@ impl Projection {
         match self {
             Projection::Dense(_) => false,
             Projection::Adapted(a) => a.is_quantized(),
+            Projection::Checkpoint(_, kind) => *kind != ProjectionKind::Dense,
             _ => true,
         }
     }

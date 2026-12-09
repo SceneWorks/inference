@@ -48,6 +48,7 @@ use rand::SeedableRng;
 const PID_BACKBONE: &str = "flux2";
 
 pub(crate) mod dev;
+pub(crate) mod magic_prompt;
 
 use crate::config::{
     Ideogram4DitConfig, Ideogram4TextEncoderConfig, DEFAULT_GUIDANCE, DEFAULT_IMG2IMG_STRENGTH,

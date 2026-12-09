@@ -49,6 +49,9 @@ use candle_gen::gen_core::{
     self, AdapterSpec, Conditioning, ConditioningKind, GenerationOutput, GenerationRequest,
     Generator, LoadSpec, Modality, ModelDescriptor, PidWeights, Progress, Quant, WeightsSource,
 };
+use gen_core_family::ideogram_4_6::magic_prompt::{
+    plan_prompt, resolve_prompt, MagicPromptAssets, MagicPromptStage, PromptPlan, MAX_NEW_TOKENS,
+};
 
 pub use adapters::TurboLoraReport;
 /// Re-export the pinned width/height stride at the crate root so SceneWorks can tie each advertised
@@ -303,16 +306,107 @@ impl Ideogram4Generator {
     fn validate_dev_request<'a>(
         &self,
         req: &'a GenerationRequest,
-    ) -> gen_core::Result<(DevPlan<'a>, Vec<i32>)> {
+    ) -> gen_core::Result<(DevPlan<'a>, PromptPlan, Option<Vec<i32>>)> {
         self.descriptor
             .capabilities
             .validate_request(self.descriptor.id, req)?;
         let plan = plan_request(req)?;
+        let mode = plan_prompt(req, &plan)?;
+        let ids = if mode.needs_magic() {
+            None
+        } else {
+            Some(self.tokenize_dev_prompt(&plan, &req.prompt)?)
+        };
+        Ok((plan, mode, ids))
+    }
+
+    fn tokenize_dev_prompt(&self, plan: &DevPlan<'_>, prompt: &str) -> gen_core::Result<Vec<i32>> {
         let tokenizer = self.dev_tokenizer.as_ref().ok_or_else(|| {
             gen_core::Error::Msg("Ideogram 4.6 Dev tokenizer was not loaded".into())
         })?;
-        let ids = pipeline::dev::tokenize_dev(tokenizer, &req.prompt, !plan.references.is_empty())?;
-        Ok((plan, ids))
+        Ok(pipeline::dev::tokenize_dev(
+            tokenizer,
+            prompt,
+            !plan.references.is_empty(),
+        )?)
+    }
+
+    fn resolve_dev_prompt(
+        &self,
+        req: &GenerationRequest,
+        plan: &DevPlan<'_>,
+        mode: PromptPlan,
+        ids: Option<Vec<i32>>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<Vec<i32>> {
+        let assets = mode
+            .needs_magic()
+            .then(|| MagicPromptAssets::load(&self.root))
+            .transpose()?;
+        let mut runtime = None;
+        let mut tokens = 0;
+        let turns = if mode == PromptPlan::TextToImage {
+            2
+        } else {
+            1
+        };
+        if assets.is_some() {
+            // The adapted generator uses its own weights and head. Avoid retaining a previously
+            // warmed DiT and stock encoder across this extra phase.
+            self.release_dev_components()?;
+        }
+        let prompt = resolve_prompt(req, plan, mode, assets.as_ref(), |turn, sampling| {
+            let stage = turn.stage;
+            let max_tokens = turns * sampling.max_new_tokens;
+            if runtime.is_none() {
+                on_progress(Progress::Upsampling { tokens, max_tokens });
+                req.cancel.check()?;
+                let assets = assets.as_ref().ok_or_else(|| {
+                    gen_core::Error::Msg(
+                        "Ideogram 4.6 Dev Magic Prompt assets were not loaded".into(),
+                    )
+                })?;
+                runtime = Some(pipeline::magic_prompt::Runtime::load(
+                    &self.root,
+                    assets,
+                    !turn.references.is_empty(),
+                    &self.device,
+                    &req.cancel,
+                )?);
+            }
+            let result = runtime
+                .as_ref()
+                .expect("Magic Prompt runtime was loaded")
+                .generate(turn, sampling, &req.cancel, &mut || {
+                    tokens += 1;
+                    on_progress(Progress::Upsampling { tokens, max_tokens });
+                })?;
+            if stage != MagicPromptStage::TextToImageBrief {
+                runtime
+                    .take()
+                    .expect("Magic Prompt runtime was loaded")
+                    .release()?;
+            }
+            Ok(result)
+        })?;
+        req.cancel.check()?;
+        let ids = ids.map_or_else(|| self.tokenize_dev_prompt(plan, &prompt), Ok)?;
+        if mode.needs_magic() {
+            on_progress(Progress::PromptUpsamplingComplete);
+            req.cancel.check()?;
+        }
+        Ok(ids)
+    }
+
+    fn release_dev_components(&self) -> gen_core::Result<()> {
+        if let Some(warm) = candle_gen::lock_recover(&self.dev_components).take() {
+            synchronized_release(warm, || {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+            })?;
+        }
+        Ok(())
     }
 
     fn render_dev(
@@ -324,13 +418,7 @@ impl Ideogram4Generator {
     ) -> gen_core::Result<Vec<gen_core::Image>> {
         let memory = req.memory.unwrap_or_default();
         if memory.stage_residency {
-            if let Some(warm) = candle_gen::lock_recover(&self.dev_components).take() {
-                synchronized_release(warm, || {
-                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-                    )
-                })?;
-            }
+            self.release_dev_components()?;
             return Ok(pipeline::dev::render_staged(
                 &self.root,
                 &self.adapters,
@@ -376,7 +464,8 @@ impl Ideogram4Generator {
         }
         let memory = req.memory.unwrap_or_default();
         candle_gen::execution::policy("ideogram/lib/memory", format!("{memory:?}").into());
-        let images = if let Some((plan, ids)) = dev_request {
+        let images = if let Some((plan, mode, ids)) = dev_request {
+            let ids = self.resolve_dev_prompt(req, &plan, mode, ids, on_progress)?;
             self.render_dev(req, &plan, &ids, on_progress)?
         } else if memory.stage_residency {
             if let Some(warm) = candle_gen::lock_recover(&self.components).take() {
@@ -562,6 +651,8 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
 pub(crate) fn route_dev() -> gen_core::RouteRecord {
     let mut route = route_quality();
     route.route_id = MODEL_ID_DEV;
+    route.structure.text_encoders.supports_prompt_enhancement = true;
+    route.structure.text_encoders.max_enhance_tokens = Some(MAX_NEW_TOKENS);
     route.structure.conditioning.kinds = vec![
         ConditioningKind::Reference,
         ConditioningKind::MultiReference,

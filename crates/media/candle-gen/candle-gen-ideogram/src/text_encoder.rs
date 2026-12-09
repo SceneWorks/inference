@@ -76,6 +76,52 @@ fn collect_vb_weight(
     Ok(())
 }
 
+pub(crate) const LANGUAGE_PROJECTIONS: [&str; 7] = [
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "mlp.gate_proj",
+    "mlp.up_proj",
+    "mlp.down_proj",
+];
+
+pub(crate) const LANGUAGE_NORMS: [&str; 4] = [
+    "input_layernorm.weight",
+    "post_attention_layernorm.weight",
+    "self_attn.q_norm.weight",
+    "self_attn.k_norm.weight",
+];
+
+pub(crate) fn qwen3_vl_config(cfg: &Ideogram4TextEncoderConfig) -> ModelConfig {
+    ModelConfig {
+        hidden_size: cfg.hidden_size as i32,
+        intermediate_size: cfg.intermediate_size as i32,
+        num_layers: cfg.num_layers,
+        num_heads: cfg.num_heads as i32,
+        num_kv_heads: cfg.num_kv_heads as i32,
+        head_dim: cfg.head_dim as i32,
+        vocab_size: cfg.vocab_size as i32,
+        rms_norm_eps: cfg.rms_norm_eps as f32,
+        rope_theta: cfg.rope_theta,
+        rope_scaling: None,
+        tie_word_embeddings: false,
+        architecture: Architecture::Qwen3Vl,
+        max_position_embeddings: 0,
+        quantization: None,
+        moe: None,
+        attn_logit_softcap: None,
+        final_logit_softcap: None,
+        query_pre_attn_scalar: None,
+        partial_rotary_factor: 1.0,
+        mla: None,
+        yarn: None,
+        mrope_section: None,
+        gemma4: None,
+        stored_overrides: Default::default(),
+    }
+}
+
 /// The Ideogram 4 Qwen3-VL text-path prompt-embeds encoder, backed by [`candle_llm::CausalLm`].
 pub struct Ideogram4TextEncoder {
     lm: CausalLm,
@@ -128,26 +174,13 @@ impl Ideogram4TextEncoder {
         for i in 0..layers_to_load {
             let lr = format!("layers.{i}");
             let lf = format!("language_model.layers.{i}");
-            for norm in [
-                "input_layernorm.weight",
-                "post_attention_layernorm.weight",
-                "self_attn.q_norm.weight",
-                "self_attn.k_norm.weight",
-            ] {
+            for norm in LANGUAGE_NORMS {
                 tensors.insert(
                     format!("{lf}.{norm}"),
                     model.get_unchecked(&format!("{lr}.{norm}"))?,
                 );
             }
-            for proj in [
-                "self_attn.q_proj",
-                "self_attn.k_proj",
-                "self_attn.v_proj",
-                "self_attn.o_proj",
-                "mlp.gate_proj",
-                "mlp.up_proj",
-                "mlp.down_proj",
-            ] {
+            for proj in LANGUAGE_PROJECTIONS {
                 collect_vb_weight(
                     &model,
                     &format!("{lr}.{proj}"),
@@ -158,32 +191,7 @@ impl Ideogram4TextEncoder {
                 )?;
             }
         }
-        let model_cfg = ModelConfig {
-            hidden_size: cfg.hidden_size as i32,
-            intermediate_size: cfg.intermediate_size as i32,
-            num_layers: cfg.num_layers,
-            num_heads: cfg.num_heads as i32,
-            num_kv_heads: cfg.num_kv_heads as i32,
-            head_dim: cfg.head_dim as i32,
-            vocab_size: cfg.vocab_size as i32,
-            rms_norm_eps: cfg.rms_norm_eps as f32,
-            rope_theta: cfg.rope_theta,
-            rope_scaling: None,
-            tie_word_embeddings: false,
-            architecture: Architecture::Qwen3Vl,
-            max_position_embeddings: 0,
-            quantization: None,
-            moe: None,
-            attn_logit_softcap: None,
-            final_logit_softcap: None,
-            query_pre_attn_scalar: None,
-            partial_rotary_factor: 1.0,
-            mla: None,
-            yarn: None,
-            mrope_section: None,
-            gemma4: None,
-            stored_overrides: Default::default(),
-        };
+        let model_cfg = qwen3_vl_config(cfg);
         let weights = LlmWeights::from_map_with_native(tensors, native, vb.device().clone());
         let lm = CausalLm::from_weights_on_device_with_options(
             &weights,

@@ -4141,6 +4141,7 @@ impl CausalLm {
                         &self.layer_devices,
                         None,
                         |i, layer| {
+                            crate::decode::cancel::check_canceled()?;
                             let dev = &self.layer_devices[i];
                             if !cur.same_device(dev) {
                                 cos_d = cos.to_device(dev)?;
@@ -4206,6 +4207,7 @@ impl CausalLm {
             &self.layer_devices,
             None,
             |i, layer| {
+                crate::decode::cancel::check_canceled()?;
                 let dev = &self.layer_devices[i];
                 if !cur.same_device(dev) {
                     cos_d = cos.to_device(dev)?;
