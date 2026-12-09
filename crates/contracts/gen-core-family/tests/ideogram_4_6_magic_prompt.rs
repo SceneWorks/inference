@@ -352,14 +352,42 @@ fn references_preserve_small_pixels_and_round_trip_larger_thumbnails() {
 }
 
 #[test]
-fn thumbnail_geometry_and_pre_jpeg_pixels_match_pillow_13() {
+fn thumbnail_and_jpeg_pixels_match_pillow_13() {
     // Pillow 13.0.0 Image.thumbnail((1024, 1024)) with its default bicubic and reducing gap,
-    // immediately before the pinned LoRA's JPEG quality-90 stage. FNV-1a covers all RGB bytes.
-    for (width, height, out_w, out_h, expected) in [
-        (1500, 1000, 1024, 683, 0xcf91_ebb6_8417_4207),
-        (4101, 1331, 1024, 332, 0x0d22_48d4_78ca_9b21),
-        (1331, 4101, 332, 1024, 0x5c36_236b_9866_e57e),
-        (6201, 127, 1024, 21, 0x240e_c594_b85b_6e59),
+    // followed by the pinned LoRA's quality-90 JPEG stage. FNV-1a covers all RGB bytes.
+    for (width, height, out_w, out_h, before_jpeg, after_jpeg) in [
+        (
+            1500,
+            1000,
+            1024,
+            683,
+            0xcf91_ebb6_8417_4207,
+            0x1804_13d0_dde3_e95d,
+        ),
+        (
+            4101,
+            1331,
+            1024,
+            332,
+            0x0d22_48d4_78ca_9b21,
+            0xf0f2_ba7e_545b_4495,
+        ),
+        (
+            1331,
+            4101,
+            332,
+            1024,
+            0x5c36_236b_9866_e57e,
+            0x152a_880e_9a35_4597,
+        ),
+        (
+            6201,
+            127,
+            1024,
+            21,
+            0x240e_c594_b85b_6e59,
+            0xde06_f79a_4488_20af,
+        ),
     ] {
         let mut image = rgb(width, height, 0);
         for (index, pixel) in image.pixels.chunks_exact_mut(3).enumerate() {
@@ -379,11 +407,20 @@ fn thumbnail_geometry_and_pre_jpeg_pixels_match_pillow_13() {
             (out_w as usize, out_h as usize),
         )
         .unwrap();
-        let fingerprint = resized
-            .iter()
-            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+        let fingerprint = |bytes: &[u8]| {
+            bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
                 (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-            });
-        assert_eq!(fingerprint, expected, "{width}x{height}");
+            })
+        };
+        assert_eq!(
+            fingerprint(&resized),
+            before_jpeg,
+            "{width}x{height} thumbnail"
+        );
+        assert_eq!(
+            fingerprint(&prepared.pixels),
+            after_jpeg,
+            "{width}x{height} JPEG"
+        );
     }
 }

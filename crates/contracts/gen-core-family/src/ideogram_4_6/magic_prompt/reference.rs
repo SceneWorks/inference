@@ -2,16 +2,13 @@
 
 use std::borrow::Cow;
 
-use gen_core::{Error, Image, Result};
-use image::codecs::jpeg::JpegEncoder;
-use image::{ExtendedColorType, ImageEncoder, ImageFormat};
+use gen_core::{imageops, Image, Result};
 
 pub const REFERENCE_MAX_SIDE_PX: u32 = 1024;
 pub const REFERENCE_JPEG_QUALITY: u8 = 90;
 
 /// Upstream returns small RGB inputs unchanged. Larger inputs take the Pillow-style
-/// thumbnail and JPEG quality-90 round trip. The portable JPEG codec's sampling and
-/// rounding can yield different RGB bytes from Pillow/libjpeg.
+/// thumbnail and quality-90 round trip through the shared 4:2:0 JPEG pixel path.
 pub fn prepare_reference(image: &Image) -> Result<Cow<'_, Image>> {
     super::super::validate_rgb(image, "Magic Prompt reference")?;
     let (width, height) = (image.width, image.height);
@@ -19,22 +16,15 @@ pub fn prepare_reference(image: &Image) -> Result<Cow<'_, Image>> {
         return Ok(Cow::Borrowed(image));
     }
     let (out_w, out_h) = thumbnail_size(width, height);
-    let pixels = gen_core::imageops::resize_bicubic_rgb8_reducing_gap_2(
+    let pixels = imageops::resize_bicubic_rgb8_reducing_gap_2(
         &image.pixels,
         (width as usize, height as usize),
         (out_w as usize, out_h as usize),
     )?;
-    let mut encoded = Vec::new();
-    JpegEncoder::new_with_quality(&mut encoded, REFERENCE_JPEG_QUALITY)
-        .write_image(&pixels, out_w, out_h, ExtendedColorType::Rgb8)
-        .map_err(|error| Error::Msg(format!("Magic Prompt reference JPEG encode: {error}")))?;
-    let decoded = image::load_from_memory_with_format(&encoded, ImageFormat::Jpeg)
-        .map_err(|error| Error::Msg(format!("Magic Prompt reference JPEG decode: {error}")))?
-        .into_rgb8();
     Ok(Cow::Owned(Image {
-        width: decoded.width(),
-        height: decoded.height(),
-        pixels: decoded.into_raw(),
+        width: out_w,
+        height: out_h,
+        pixels: imageops::jpeg_round_trip_rgb8(&pixels, out_w, out_h, REFERENCE_JPEG_QUALITY)?,
     }))
 }
 

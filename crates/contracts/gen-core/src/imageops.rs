@@ -16,6 +16,10 @@
 use crate::media::Image;
 use crate::Error;
 
+mod jpeg;
+
+pub use jpeg::round_trip as jpeg_round_trip_rgb8;
+
 /// Returns the number of scalar elements in an interleaved image buffer without overflowing.
 ///
 /// Zero-sized images remain representable as a zero-length buffer; validation of whether zero

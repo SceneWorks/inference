@@ -25,7 +25,6 @@ serde = { workspace = true }
 # Ideogram 4.6 captions preserve and validate the source object's key order.
 serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror = { workspace = true }
-image = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
