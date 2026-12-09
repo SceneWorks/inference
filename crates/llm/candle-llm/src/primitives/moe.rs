@@ -848,6 +848,26 @@ impl SparseMoe {
         routing: MoeRouting,
     ) -> Result<Self> {
         let num_experts = experts.len();
+        Self::from_bank(
+            router,
+            dtype,
+            num_experts,
+            ExpertBank::new(experts)?,
+            shared,
+            shared_gate,
+            routing,
+        )
+    }
+
+    pub(crate) fn from_bank(
+        router: Projection,
+        dtype: DType,
+        num_experts: usize,
+        bank: ExpertBank,
+        shared: SwiGlu,
+        shared_gate: Option<Projection>,
+        routing: MoeRouting,
+    ) -> Result<Self> {
         if num_experts == 0 || router.dims().0 != num_experts {
             return Err(Error::Config(format!(
                 "an MoE router over {} experts needs as many experts, got {num_experts}",
@@ -857,7 +877,7 @@ impl SparseMoe {
         Ok(Self {
             router,
             dtype,
-            bank: ExpertBank::new(experts)?,
+            bank,
             adapters: MoeAdapters::default(),
             num_experts,
             shared,

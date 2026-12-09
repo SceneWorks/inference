@@ -9606,6 +9606,7 @@ impl Qwen35Model {
                         }
                     }
                 }
+                crate::tp::trim_cuda_mem_pools(&[dev0.clone(), dev1.clone()]);
                 let rank1_device_rope = DeviceRope::new(&rope, dev1)?;
                 Qwen35Stack::Tp2(Box::new(tp::Qwen35Tp2Stack {
                     group,
