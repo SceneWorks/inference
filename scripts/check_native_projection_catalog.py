@@ -97,6 +97,7 @@ REGISTER = re.compile(
 )
 OPEN = re.compile(
     r"Weights::from_(?:file(?:_with_fp8(?:_filter)?)?|(?:dir|file)_with_(?:projection_layout|layout)|dir|paths|source_map)\("
+    r"|Weights::from_(?:dir|file|paths)_cancelable\("
     r"|read_logical_weights\(|mlx_llm::text_registry\(|DitBlockStream::"
 )
 BIND = re.compile(
