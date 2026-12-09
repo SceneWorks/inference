@@ -518,8 +518,9 @@ impl Ideogram46Trainer {
         seed: u64,
     ) -> Result<Image> {
         // Compose an ephemeral, sealed adapter with the trainer's admitted base snapshot.
-        let mut preview =
-            LoadSpec::new(self.spec.weights.clone()).with_adapters(vec![AdapterSpec::new(
+        let mut preview = LoadSpec::new(self.spec.weights.clone())
+            .with_resolved_route(TRAINER_ID)
+            .with_adapters(vec![AdapterSpec::new(
                 checkpoint.to_path_buf(),
                 1.0,
                 AdapterKind::Lora,
@@ -545,12 +546,7 @@ impl Ideogram46Trainer {
         };
         request.seed = Some(seed);
         request.steps = Some(req.config.sample_steps.max(1));
-        request.memory = Some(GenerationMemory {
-            stage_residency: true,
-            stream_transformer_blocks: true,
-            transformer_window_size: Some(1),
-            ..Default::default()
-        });
+        request.memory = None;
         match renderer.generate(&request, &mut |_| {})? {
             GenerationOutput::Images(mut images) if images.len() == 1 => Ok(images.remove(0)),
             _ => Err(error("registered Dev route returned no preview image")),

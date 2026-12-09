@@ -10,8 +10,8 @@ use gen_core::weightsmeta::{
 };
 use gen_core::{
     AdapterKind, AdapterSpec, Conditioning, FamilyExtensions, GenerationMemory, GenerationOutput,
-    GenerationRequest, Ideogram46Extension, Image, LoadSpec, LrSchedule, Progress,
-    ProviderRegistry, WeightsSource,
+    GenerationRequest, Ideogram46Extension, Image, LoadShape, LoadSpec, LrSchedule, OffloadPolicy,
+    Progress, ProviderRegistry, WeightsSource,
 };
 pub use gen_core_train::ideogram_4_6::TrainingMode;
 use gen_core_train::ideogram_4_6::{
@@ -19,7 +19,7 @@ use gen_core_train::ideogram_4_6::{
 };
 use serde_json::{json, Value};
 
-const TRAIN_EDGE: u32 = 128;
+const TRAIN_EDGE: u32 = 256;
 const RENDER_EDGE: u32 = 256;
 const TRAIN_STEPS: u32 = 4;
 const RENDER_STEPS: u32 = 6;
@@ -111,7 +111,8 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
         trigger_words: Vec::new(),
         cancel: Default::default(),
     };
-    let mut spec = LoadSpec::new(WeightsSource::Dir(snapshot.to_owned()));
+    let mut spec =
+        LoadSpec::new(WeightsSource::Dir(snapshot.to_owned())).with_resolved_route(TRAINER_ID);
     spec.prepare_file_sources()
         .expect("prepare the pinned local base");
     let (training, losses, backend) = {
@@ -164,6 +165,16 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
     let learned = learned_updates(&first, &raw, &ema, &targets);
     assert_independent_qkv(&raw);
 
+    // MLX's native stream route requires matching load and request residency settings.
+    // Candle uses its resident entry point for this proof, with the runner's own memory gate.
+    let staged = backend == "mlx";
+    let transformer_window_size = staged.then_some(4);
+    let spec = if staged {
+        spec.with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(LoadShape::DeferredMaterialization)
+    } else {
+        spec
+    };
     let request = GenerationRequest {
         prompt: prompt.into(),
         width: RENDER_EDGE,
@@ -184,20 +195,24 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
             }),
             ..Default::default()
         },
-        memory: Some(GenerationMemory {
+        memory: staged.then_some(GenerationMemory {
             stage_residency: true,
             stream_transformer_blocks: true,
-            transformer_window_size: Some(4),
+            transformer_window_size,
             ..Default::default()
         }),
         ..Default::default()
     };
     let base = render(registry, &spec, &request, backend);
-    let mut adapted_spec = LoadSpec::new(WeightsSource::Dir(snapshot.to_owned()))
+    let mut overlay = LoadSpec::new(WeightsSource::Dir(snapshot.to_owned()))
+        .with_resolved_route(TRAINER_ID)
         .with_adapters(vec![AdapterSpec::new(final_file, 1.0, AdapterKind::Lora)]);
-    adapted_spec
+    overlay
         .prepare_file_sources()
         .expect("seal the trained adapter for its reload");
+    let adapted_spec = spec
+        .reconfigured_adapters_from(&overlay)
+        .expect("retain the base replay's exact route, sources and residency settings");
     let adapted = render(registry, &adapted_spec, &request, backend);
     let (pixels_changed, peak_channel_change, mean_channel_change) = image_delta(&base, &adapted);
     assert!(
@@ -223,6 +238,8 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
         "render_seed": SEED,
         "render_steps": RENDER_STEPS,
         "render_edge": RENDER_EDGE,
+        "render_stage_residency": staged,
+        "render_transformer_window_size": transformer_window_size,
         "pixels_changed": pixels_changed,
         "peak_channel_change": peak_channel_change,
         "mean_channel_change": mean_channel_change,
@@ -236,14 +253,15 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
 
 fn fixture(square: bool) -> Image {
     let mut pixels = Vec::with_capacity((TRAIN_EDGE * TRAIN_EDGE * 3) as usize);
+    let radius = i64::from(TRAIN_EDGE / 4);
     for y in 0..TRAIN_EDGE {
         for x in 0..TRAIN_EDGE {
             let dx = i64::from(x) - i64::from(TRAIN_EDGE / 2);
             let dy = i64::from(y) - i64::from(TRAIN_EDGE / 2);
             let stripe = (y / 6 % 8) as u8;
-            let rgb = if square && dx.abs() < 29 && dy.abs() < 29 {
+            let rgb = if square && dx.abs() < radius && dy.abs() < radius {
                 [198, 53, 42]
-            } else if !square && dx * dx + dy * dy < 29 * 29 {
+            } else if !square && dx * dx + dy * dy < radius * radius {
                 [27, 96, 180]
             } else {
                 [244 - stripe, 228 - stripe, 198 - stripe]
