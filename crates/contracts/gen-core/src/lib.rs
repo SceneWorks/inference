@@ -369,8 +369,8 @@ pub use license::{
 };
 pub use media::{AudioChunk, AudioStem, AudioTrack, HdrFrame, Image, RgbaImage};
 pub use memory_phases::{
-    DecoderTilingRealization, DecoderWorkspaceFacts, ImagePipelineArchitecture, MemoryPhaseFacts,
-    StagedWeightSchedule, StreamedWeightFacts,
+    AutoencoderWeightFacts, DecoderTilingRealization, DecoderWorkspaceFacts,
+    ImagePipelineArchitecture, MemoryPhaseFacts, StagedWeightSchedule, StreamedWeightFacts,
 };
 pub use memory_strategy::{
     adapter_stack_identity, adapter_stack_resident_bytes, adapter_stack_upcast_resident_bytes,

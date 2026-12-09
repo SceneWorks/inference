@@ -82,12 +82,21 @@ pub enum ImagePipelineArchitecture {
     },
 }
 
+/// Selected resident weight bytes in each half of an image autoencoder. At a resident
+/// endpoint both halves may remain live; these facts do not add to the component total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoencoderWeightFacts {
+    pub encoder_bytes: u64,
+    pub decoder_bytes: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryPhaseFacts {
     pub architecture: Option<ImagePipelineArchitecture>,
     pub staged_weights: StagedWeightSchedule,
     /// Absent means unknown, never zero resident weights.
     pub transformer_stream: Option<StreamedWeightFacts>,
+    pub autoencoder: Option<AutoencoderWeightFacts>,
     pub decoder_workspace: Option<DecoderWorkspaceFacts>,
     /// H3 native integer stage-local allocations, derived from the resolved source formats.
     /// None leaves existing providers' estimates unchanged.
@@ -101,6 +110,7 @@ impl MemoryPhaseFacts {
             architecture: None,
             staged_weights,
             transformer_stream: None,
+            autoencoder: None,
             decoder_workspace: None,
             native_quant: None,
         }

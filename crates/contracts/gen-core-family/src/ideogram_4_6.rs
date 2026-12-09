@@ -3,7 +3,9 @@
 
 use std::borrow::Cow;
 
-use gen_core::{Conditioning, Error, GenerationRequest, Image, Result};
+use gen_core::{
+    Conditioning, Error, GenerationRequest, Image, MemoryReferenceResourceFacts, Result,
+};
 
 use crate::ideogram_scheduler::LogitNormalSchedule;
 
@@ -80,6 +82,7 @@ pub struct Plan<'a> {
     pub references: Vec<Reference<'a>>,
     pub snapback: bool,
     schedule: LogitNormalSchedule,
+    reference_tokens: usize,
 }
 
 /// Dimensions used to admit an ordered-reference request before decoding the source images.
@@ -94,7 +97,29 @@ pub struct GeometryPlan {
     pub reference_tokens: usize,
 }
 
+impl GeometryPlan {
+    /// Build the same request facts used by the renderer, without decoding reference pixels.
+    pub fn reference_resources(&self) -> Option<MemoryReferenceResourceFacts> {
+        (!self.references.is_empty()).then(|| MemoryReferenceResourceFacts {
+            conditioning_tokens: self.reference_tokens as u64,
+            prepared_canvases: self.references.clone(),
+        })
+    }
+}
+
 impl Plan<'_> {
+    /// Exact ordered canvases and packed tokens from the validated RGB inputs.
+    pub fn reference_resources(&self) -> Option<MemoryReferenceResourceFacts> {
+        (!self.references.is_empty()).then(|| MemoryReferenceResourceFacts {
+            conditioning_tokens: self.reference_tokens as u64,
+            prepared_canvases: self
+                .references
+                .iter()
+                .map(|reference| reference.size)
+                .collect(),
+        })
+    }
+
     pub fn schedule(&self) -> LogitNormalSchedule {
         self.schedule
     }
@@ -201,7 +226,7 @@ pub fn plan_request(req: &GenerationRequest) -> Result<Plan<'_>> {
         generation_size,
         output_size,
         references: snapped,
-        ..
+        reference_tokens,
     } = plan_geometry((req.width, req.height), &original_sizes)?;
     let references = images
         .into_iter()
@@ -221,6 +246,7 @@ pub fn plan_request(req: &GenerationRequest) -> Result<Plan<'_>> {
         output_size,
         references,
         snapback: options.snapback.unwrap_or(true),
+        reference_tokens,
         schedule: LogitNormalSchedule::with_resolution_shift(
             generation_size.1,
             generation_size.0,
@@ -499,6 +525,13 @@ mod tests {
         assert_eq!(plan.output_size, (300, 264));
         assert_eq!(plan.references, [(288, 256), (320, 256), (288, 256)]);
         assert_eq!(plan.reference_tokens, 224);
+        let resources = plan.reference_resources().unwrap();
+        assert_eq!(resources.conditioning_tokens, plan.reference_tokens as u64);
+        assert_eq!(resources.prepared_canvases, plan.references);
+        assert!(plan_geometry((256, 256), &[])
+            .unwrap()
+            .reference_resources()
+            .is_none());
         assert!(plan_geometry((0, 256), &sizes).is_err());
         assert!(plan_geometry((256, 256), &[(0, 256)]).is_err());
         let error = plan_geometry((0, 0), &[(4096, 4096), (4096, 4096)]).unwrap_err();
