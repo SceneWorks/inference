@@ -320086,7 +320086,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "Official 4.6 BF16 at 3293483fef40536b15b2edbb9696ecb870432493 and its local Qwen3-VL PEFT factors, BF16 LM head, generation assets. Seed 42, native default 12 steps, ordered synthetic references, sequential residency and four-block streaming.",
+    "fixture_identity": "Official 4.6 BF16 at 3293483fef40536b15b2edbb9696ecb870432493 and its local Qwen3-VL PEFT factors, BF16 LM head, generation assets. Seed 42, native default 12 steps, ordered synthetic references, and the standard resident CUDA execution.",
     "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_magic_prompt and gen-core-testkit::ideogram_4_6_probe::run_magic_prompt",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"
