@@ -1821,6 +1821,36 @@ class ReviewHardeningTests(unittest.TestCase):
         self.assertEqual(free_mib, 79872)
         inv_mock.assert_called_once_with(selected_uuid=uuid)
 
+    def test_stratified_split_keeps_singleton_per_domain_disjoint_and_rejects_under_two(self):
+        singleton_two = [
+            {"id": "train_describer_000", "domain": "describer_json"},
+            {"id": "train_h3_000", "domain": "h3_expand"},
+        ]
+        train, val = mod.stratified_train_val_split(singleton_two)
+        train_ids = {s["id"] for s in train}
+        val_ids = {s["id"] for s in val}
+        self.assertTrue(train_ids and val_ids)
+        self.assertTrue(train_ids.isdisjoint(val_ids))
+
+        with self.assertRaisesRegex(mod.DistillError, "at least 2"):
+            mod.stratified_train_val_split([{"id": "only_one", "domain": "describer_json"}])
+
+    def test_empty_validation_windows_fails_closed(self):
+        # A disjoint split where held-out completions are shorter than `block_size - 1`
+        # (e.g. prompt_len=100, seq_len=103 for block_size=8) must fail closed before training.
+        short_val = [{"id": "val_0", "domain": "describer_json", "prompt_len": 100, "seq_len": 103}]
+        with self.assertRaisesRegex(mod.DistillError, "0 usable block windows"):
+            mod.require_nonempty_validation_windows(
+                short_val, block_size=8, stride=3, max_windows_per_sample=64
+            )
+        good_val = [{"id": "val_1", "domain": "describer_json", "prompt_len": 100, "seq_len": 120}]
+        self.assertEqual(
+            mod.require_nonempty_validation_windows(
+                good_val, block_size=8, stride=3, max_windows_per_sample=64
+            ),
+            5,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2614,10 +2614,64 @@ def _sample_block_windows(
     return anchors
 
 
+def count_split_block_windows(
+    samples: Sequence[Mapping[str, Any]],
+    *,
+    block_size: int,
+    stride: int,
+    max_windows_per_sample: int,
+) -> int:
+    """Count total usable DFlash2 training/validation windows across ``samples``."""
+    total = 0
+    for rec in samples:
+        total += len(
+            _sample_block_windows(
+                int(rec["prompt_len"]),
+                int(rec["seq_len"]),
+                block_size,
+                stride=stride,
+                max_windows_per_sample=max_windows_per_sample,
+            )
+        )
+    return total
+
+
+def require_nonempty_validation_windows(
+    val_samples: Sequence[Mapping[str, Any]],
+    *,
+    block_size: int,
+    stride: int,
+    max_windows_per_sample: int,
+) -> int:
+    """Fail closed if held-out validation samples yield zero usable DFlash2 block windows."""
+    count = count_split_block_windows(
+        val_samples,
+        block_size=block_size,
+        stride=stride,
+        max_windows_per_sample=max_windows_per_sample,
+    )
+    if count == 0:
+        raise DistillError(
+            "validation split produced 0 usable block windows "
+            f"(block_size={block_size}, val_samples={len(val_samples)}); "
+            "cannot select best-val checkpoint without non-empty validation coverage"
+        )
+    return count
+
+
 def stratified_train_val_split(
     samples: Sequence[Mapping[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Deterministic per-domain train/val split taking ``max(1, len(dom) // 8)`` val per domain."""
+    """Deterministic disjoint per-domain train/val split taking ``max(1, len(dom) // 8)`` val per domain.
+
+    Never duplicates a training sample into ``val_samples``: when every domain has only a single
+    sample but at least 2 total samples exist, holds out the last sample strictly for validation;
+    raises ``DistillError`` when fewer than 2 samples exist overall.
+    """
+    if len(samples) < 2:
+        raise DistillError(
+            f"cannot form a disjoint train/val split from {len(samples)} sample(s); need at least 2"
+        )
     by_domain: dict[str, list[dict[str, Any]]] = {}
     for rec in samples:
         dom = str(rec.get("domain") or "default")
@@ -2632,8 +2686,10 @@ def stratified_train_val_split(
             val_samples.extend(dom_samples[-val_per_domain:])
         else:
             train_samples.extend(dom_samples)
-    if not val_samples and train_samples:
-        val_samples = [train_samples[0]]
+    if not val_samples:
+        val_samples.append(train_samples.pop())
+    if not train_samples or not val_samples:
+        raise DistillError("stratified train/val split produced an empty partition")
     return train_samples, val_samples
 
 
@@ -2989,7 +3045,13 @@ def train_dflash2_distill(
                     dom_totals[dom][k] += m[k]
                 count += 1
                 dom_counts[dom] += 1
-        combined = {k: (v / count if count else 0.0) for k, v in totals.items()}
+        if count == 0:
+            raise DistillError(
+                "validation split produced 0 usable block windows "
+                f"(block_size={cfg.block_size}, val_samples={len(eval_samples)}); "
+                "cannot select best-val checkpoint without non-empty validation coverage"
+            )
+        combined = {k: (v / count) for k, v in totals.items()}
         per_domain = {
             dom: {k: (v / dom_counts[dom] if dom_counts[dom] else 0.0) for k, v in d_tot.items()}
             for dom, d_tot in dom_totals.items()
@@ -3009,6 +3071,12 @@ def train_dflash2_distill(
                 if name in snapshot:
                     param.copy_(snapshot[name].to(device=param.device, dtype=param.dtype))
 
+    require_nonempty_validation_windows(
+        val_samples,
+        block_size=cfg.block_size,
+        stride=window_stride,
+        max_windows_per_sample=max_windows_per_sample,
+    )
     baseline_val, baseline_per_domain_val = _evaluate_with_domains(val_samples)
     print(
         f"[train] baseline validation metrics: {json.dumps(baseline_val)} "

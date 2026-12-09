@@ -425,7 +425,93 @@ def _verify_snapshot_dir(env_name: str, plan_path: str, environ: dict[str, str])
     return str(path)
 
 
-def run_test(test_name: str, env: dict[str, str], log_path: Path) -> None:
+_LIBTEST_SUMMARY_RE = re.compile(
+    r"test result:\s+ok\.\s+(?P<passed>\d+)\s+passed;\s+(?P<failed>\d+)\s+failed;"
+    r"\s+(?P<ignored>\d+)\s+ignored;"
+)
+
+
+def validate_proof_output(
+    test_name: str,
+    lines: list[str],
+    *,
+    report_path: Path | None = None,
+    expected_backend: str = "candle-cuda",
+) -> dict[str, Any]:
+    """Enforce the manual model-proof contract on a `qwen35_tp2_proof` child's output."""
+    summaries = []
+    body_count = 0
+    observed_devices: set[str] = set()
+    missing_prereqs: list[str] = []
+    expected_body = f"MODEL_INFERENCE_BODY_COMPLETED {test_name}"
+    device_prefix = f"MODEL_INFERENCE_DEVICE {test_name} "
+    missing_prefix = f"MODEL_INFERENCE_PREREQUISITE_MISSING {test_name}"
+
+    for raw in lines:
+        line = raw.strip()
+        m = _LIBTEST_SUMMARY_RE.search(line)
+        if m:
+            summaries.append(
+                (int(m.group("passed")), int(m.group("failed")), int(m.group("ignored")))
+            )
+        if line == expected_body:
+            body_count += 1
+        elif line.startswith(device_prefix):
+            backend = line[len(device_prefix) :].strip()
+            if backend:
+                observed_devices.add(backend)
+        elif line.startswith(missing_prefix):
+            missing_prereqs.append(line)
+
+    if missing_prereqs:
+        raise SystemExit(
+            f"TP=2 proof `{test_name}` reported missing prerequisite: {missing_prereqs[0]}"
+        )
+    if len(summaries) != 1 or summaries[0] != (1, 0, 0):
+        raise SystemExit(
+            f"TP=2 proof `{test_name}` expected exactly one libtest summary `(1 passed, 0 failed, 0 ignored)`, got {summaries!r}"
+        )
+    if body_count != 1:
+        raise SystemExit(
+            f"TP=2 proof `{test_name}` expected exactly one `{expected_body}` marker, got {body_count}"
+        )
+    if expected_backend not in observed_devices:
+        raise SystemExit(
+            f"TP=2 proof `{test_name}` did not observe expected device `{expected_backend}` "
+            f"(observed={sorted(observed_devices)!r})"
+        )
+    if report_path is not None:
+        if not report_path.is_file():
+            raise SystemExit(
+                f"TP=2 proof `{test_name}` did not write required report JSON at {report_path}"
+            )
+        try:
+            payload = json.loads(report_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise SystemExit(
+                f"TP=2 proof `{test_name}` wrote invalid JSON report at {report_path}: {exc}"
+            ) from exc
+        if not isinstance(payload, dict) or not payload:
+            raise SystemExit(
+                f"TP=2 proof `{test_name}` wrote empty/non-object JSON report at {report_path}"
+            )
+
+    return {
+        "passed": 1,
+        "body_count": body_count,
+        "observed_devices": sorted(observed_devices),
+    }
+
+
+def run_test(
+    test_name: str,
+    env: dict[str, str],
+    log_path: Path,
+    *,
+    report_path: Path | None = None,
+) -> dict[str, Any]:
+    child_env = env.copy()
+    child_env["MODEL_INFERENCE_CASE_FQN"] = test_name
     cmd = [
         "cargo",
         "test",
@@ -445,10 +531,11 @@ def run_test(test_name: str, env: dict[str, str], log_path: Path) -> None:
         "--test-threads=1",
     ]
     print(f"+ {' '.join(cmd)}", flush=True)
+    captured_lines: list[str] = []
     with log_path.open("w", encoding="utf-8") as log_file:
         proc = subprocess.Popen(
             cmd,
-            env=env,
+            env=child_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -456,6 +543,7 @@ def run_test(test_name: str, env: dict[str, str], log_path: Path) -> None:
         )
         assert proc.stdout is not None
         for line in proc.stdout:
+            captured_lines.append(line)
             log_file.write(line)
             log_file.flush()
             sys.stdout.write(line)
@@ -463,6 +551,7 @@ def run_test(test_name: str, env: dict[str, str], log_path: Path) -> None:
         returncode = proc.wait()
     if returncode != 0:
         raise SystemExit(f"TP=2 proof test `{test_name}` failed with exit code {returncode}")
+    return validate_proof_output(test_name, captured_lines, report_path=report_path)
 
 
 def cmd_plan(out_dir: Path, environ: dict[str, str]) -> int:
@@ -529,15 +618,17 @@ def cmd_run(out_dir: Path, environ: dict[str, str]) -> int:
                 "CANDLE_TP2_QWEN38_27B_SNAPSHOT"
             ]
             env["CANDLE_TP2_PROOF_OUT"] = str(report_path)
-            run_test(
+            proof_evidence = run_test(
                 "qwen38_27b_bf16_tp2_parity_speculative_and_scaling",
                 env,
                 out_dir / "qwen38_27b_tp2_proof.log",
+                report_path=report_path,
             )
             summary["tests"].append(
                 {
                     "name": "qwen38_27b_bf16_tp2_parity_speculative_and_scaling",
                     "report": str(report_path),
+                    "proof_evidence": proof_evidence,
                 }
             )
 
@@ -546,15 +637,17 @@ def cmd_run(out_dir: Path, environ: dict[str, str]) -> int:
             env = base_env.copy()
             env["CANDLE_TP2_QWEN4_SNAPSHOT"] = verified_snapshots["CANDLE_TP2_QWEN4_SNAPSHOT"]
             env["CANDLE_TP2_QWEN4_PROOF_OUT"] = str(report_path)
-            run_test(
+            proof_evidence = run_test(
                 "qwen4_35b_a3b_bf16_tp2_parity_speculative_and_graphs",
                 env,
                 out_dir / "qwen4_35b_a3b_tp2_proof.log",
+                report_path=report_path,
             )
             summary["tests"].append(
                 {
                     "name": "qwen4_35b_a3b_bf16_tp2_parity_speculative_and_graphs",
                     "report": str(report_path),
+                    "proof_evidence": proof_evidence,
                 }
             )
 

@@ -388,28 +388,64 @@ class CandleTp2ProofGpuLockTests(unittest.TestCase):
                 blocker.close()
 
     def test_run_test_enables_model_inference_proof_feature(self):
+        test_name = "qwen38_27b_bf16_tp2_parity_speculative_and_scaling"
         with tempfile.TemporaryDirectory() as tmp:
             log_path = Path(tmp) / "test.log"
+            report_path = Path(tmp) / "report.json"
+            report_path.write_text('{"greedy_parity": true}\n', encoding="utf-8")
             captured_cmd: list[str] = []
+            captured_env: dict[str, str] = {}
 
             class FakeProc:
-                def __init__(self):
-                    self.stdout = iter(["line1\n", "ok\n"])
+                def __init__(self, lines):
+                    self.stdout = iter(lines)
 
                 def wait(self):
                     return 0
 
-            def fake_popen(cmd, **_kwargs):
+            valid_lines = [
+                f"MODEL_INFERENCE_DEVICE {test_name} candle-cuda\n",
+                f"MODEL_INFERENCE_BODY_COMPLETED {test_name}\n",
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out\n",
+            ]
+
+            def fake_popen(cmd, **kwargs):
                 captured_cmd.extend(cmd)
-                return FakeProc()
+                captured_env.update(kwargs.get("env") or {})
+                return FakeProc(valid_lines)
 
             with patch.object(tp2.subprocess, "Popen", side_effect=fake_popen):
-                tp2.run_test("qwen38_27b_bf16_tp2_parity_speculative_and_scaling", {}, log_path)
+                evidence = tp2.run_test(test_name, {}, log_path, report_path=report_path)
 
             self.assertIn("--features", captured_cmd)
+            self.assertEqual(captured_env.get("MODEL_INFERENCE_CASE_FQN"), test_name)
+            self.assertEqual(evidence["observed_devices"], ["candle-cuda"])
+            self.assertEqual(evidence["body_count"], 1)
+
+            # Zero-body / zero-passed child exiting 0 must be rejected.
+            zero_lines = [
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out\n"
+            ]
+            with patch.object(tp2.subprocess, "Popen", return_value=FakeProc(zero_lines)):
+                with self.assertRaises(SystemExit):
+                    tp2.run_test(test_name, {}, log_path, report_path=report_path)
+
+            # Missing DEVICE observation must be rejected even with BODY + 1 passed.
+            no_device_lines = [
+                f"MODEL_INFERENCE_BODY_COMPLETED {test_name}\n",
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out\n",
+            ]
+            with patch.object(tp2.subprocess, "Popen", return_value=FakeProc(no_device_lines)):
+                with self.assertRaises(SystemExit):
+                    tp2.run_test(test_name, {}, log_path, report_path=report_path)
+
+            # Missing report JSON file must be rejected.
+            with patch.object(tp2.subprocess, "Popen", return_value=FakeProc(valid_lines)):
+                with self.assertRaises(SystemExit):
+                    tp2.run_test(test_name, {}, log_path, report_path=Path(tmp) / "missing.json")
             feat_idx = captured_cmd.index("--features")
             self.assertEqual(captured_cmd[feat_idx + 1], "cuda,model-inference-proof")
-            self.assertEqual(log_path.read_text(encoding="utf-8"), "line1\nok\n")
+            self.assertEqual(log_path.read_text(encoding="utf-8"), "".join(valid_lines))
 
     def test_low_vram_releases_locks_retries_and_orders_high_vram_card_first(self):
         with tempfile.TemporaryDirectory() as tmp:
