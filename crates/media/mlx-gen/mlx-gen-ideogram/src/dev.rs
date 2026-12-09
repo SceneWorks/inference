@@ -36,7 +36,7 @@ use crate::text_encoder::Ideogram4TextEncoder;
 use crate::transformer::model::PreparedConditioning;
 use crate::Ideogram4Transformer;
 
-pub use gen_core_family::ideogram_4_6::MODEL_ID;
+pub use gen_core_family::ideogram_4_6::PROVIDER_ID as MODEL_ID;
 
 const DRIVER_ID: &str = "mlx_ideogram_4_6_euler";
 const OUTPUT_STRIDE: u32 = PATCH * AE_SCALE;

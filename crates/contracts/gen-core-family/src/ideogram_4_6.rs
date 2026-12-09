@@ -18,7 +18,8 @@ mod snapback;
 
 pub use latent_norm::{reference_latent_norm, LATENT_SCALE, LATENT_SHIFT};
 
-pub const MODEL_ID: &str = "ideogram_4_6_dev";
+pub const PROVIDER_ID: &str = "ideogram_4_6_dev";
+pub use PROVIDER_ID as MODEL_ID;
 pub const DEFAULT_STEPS: u32 = 12;
 pub const MAX_TEXT_TOKENS: usize = 2048;
 pub const MAX_REFERENCE_TOKENS: usize = 20_480;
