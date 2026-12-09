@@ -165,6 +165,40 @@ macro_rules! broadcast_binary_op {
     };
 }
 
+/// The location of a checkpoint file inside a Hugging Face hub snapshot, when it is in one:
+/// `models--{org}--{name}/snapshots/{revision}/{file}`, `/`-separated, from the LAST such run of
+/// components in `path`.
+///
+/// A revision-named snapshot is immutable, so every copy of it (the hub cache, an external model
+/// library, a local mirror of either) holds the same bytes under that suffix. Keying a checkpoint
+/// operand by the suffix rather than the absolute path lets a prepared runtime weight made from one
+/// copy serve every other; keyed by absolute path, each copy is quantized again under its own key.
+/// `None` (an absolute-path identity) for anything else: a file outside a snapshot, a revision
+/// directory that is not 40 lowercase hex, or a non-UTF-8 component.
+fn hub_snapshot_file(path: &std::path::Path) -> Option<String> {
+    let parts = path
+        .components()
+        .map(|component| match component {
+            std::path::Component::Normal(part) => part.to_str(),
+            _ => Some(""),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let is_revision = |part: &str| {
+        part.len() == 40
+            && part
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    // A file must follow the revision directory, hence `len - 3` windows of three.
+    let start = (0..parts.len().saturating_sub(3)).rev().find(|&index| {
+        parts[index].len() > "models--".len()
+            && parts[index].starts_with("models--")
+            && parts[index + 1] == "snapshots"
+            && is_revision(parts[index + 2])
+    })?;
+    Some(parts[start..].join("/"))
+}
+
 /// Creates a fresh tensor structure based on a storage and a shape, this uses contiguous strides.
 pub(crate) fn from_storage<S: Into<Shape>>(
     storage: Storage,
@@ -222,8 +256,17 @@ impl Tensor {
         cache: Option<Arc<dyn crate::quantized::runtime_cache::RuntimeQuantizationCache>>,
     ) -> Self {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-        let mut identity = b"candle-checkpoint-operand-v1\0".to_vec();
-        for bytes in [path.as_os_str().as_encoded_bytes(), key.as_bytes()] {
+        let (mut identity, file) = match hub_snapshot_file(&path) {
+            Some(file) => (
+                b"candle-checkpoint-operand-hub-v1\0".to_vec(),
+                file.into_bytes(),
+            ),
+            None => (
+                b"candle-checkpoint-operand-v1\0".to_vec(),
+                path.as_os_str().as_encoded_bytes().to_vec(),
+            ),
+        };
+        for bytes in [file.as_slice(), key.as_bytes()] {
             identity.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             identity.extend_from_slice(bytes);
         }

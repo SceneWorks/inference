@@ -493,6 +493,125 @@ mod tests {
         Ok(())
     }
 
+    /// A runtime weight prepared from one copy of a revision-pinned hub snapshot serves every other
+    /// copy of that snapshot (an external library and the local mirror SceneWorks promotes from
+    /// it), while a different revision, or a loose file at another path, keeps its own key.
+    #[test]
+    fn copies_of_one_hub_snapshot_share_prepared_runtime_weights() -> Result<()> {
+        const REVISION: &str = "6f62669b919bccdbf51b08c696fbb84542000a87";
+        let roots = tempfile::tempdir()?;
+        let snapshot_file = |root: &str, revision: &str| -> Result<PathBuf> {
+            let file = roots
+                .path()
+                .join(root)
+                .join("models--Org--model")
+                .join("snapshots")
+                .join(revision)
+                .join("q8/transformer/model.safetensors");
+            std::fs::create_dir_all(file.parent().unwrap())?;
+            fixture(&file, 8, 64, 0.)?;
+            Ok(file)
+        };
+        let library = snapshot_file("library/hub", REVISION)?;
+        let mirror = snapshot_file("cache/entries/abc/bundle", REVISION)?;
+        let next_revision = snapshot_file("library/hub", &"1".repeat(40))?;
+        let loose = roots.path().join("imports/model.safetensors");
+        std::fs::create_dir_all(loose.parent().unwrap())?;
+        fixture(&loose, 8, 64, 0.)?;
+        let loose_copy = roots.path().join("elsewhere/model.safetensors");
+        std::fs::create_dir_all(loose_copy.parent().unwrap())?;
+        std::fs::copy(&loose, &loose_copy)?;
+
+        let cache = Cache::new();
+        let _scope = gen_core::QuantizationCacheContext::new(cache.clone()).install();
+        let prepare = |file: &Path| -> Result<(Vec<u8>, Vec<u8>)> {
+            let parts = candle_core::safetensors::load(file, &Device::Cpu)?;
+            Ok((
+                data(&quantize_cached(
+                    &parts["dense.weight"],
+                    GgmlDType::Q8_0,
+                    &Device::Cpu,
+                )?),
+                data(&packed(&parts, 64)?),
+            ))
+        };
+        let counts = || {
+            (
+                cache.writes.load(Ordering::Relaxed),
+                cache.hits.load(Ordering::Relaxed),
+            )
+        };
+
+        let expected = prepare(&library)?;
+        let (written, _) = counts();
+        assert!(written > 0);
+        // The mirror is the same snapshot: every weight is a hit, none is prepared again.
+        assert_eq!(prepare(&mirror)?, expected);
+        assert_eq!(counts(), (written, written));
+        // Another revision, and a loose file at two paths, are different sources.
+        prepare(&next_revision)?;
+        assert_eq!(counts().0, written * 2);
+        prepare(&loose)?;
+        prepare(&loose_copy)?;
+        assert_eq!(counts().0, written * 4);
+        Ok(())
+    }
+
+    /// Which paths name an immutable hub snapshot. The same relative file under two roots shares
+    /// an identity exactly when it sits in `models--*/snapshots/<40 lowercase hex>/`, read from the
+    /// innermost such folder; every other shape keeps its absolute-path identity.
+    #[test]
+    fn only_a_revision_named_hub_snapshot_shares_identity_across_roots() -> Result<()> {
+        const REV: &str = "6f62669b919bccdbf51b08c696fbb84542000a87";
+        let roots = tempfile::tempdir()?;
+        let identity = |root: &str, relative: &str| -> Result<Option<Vec<u8>>> {
+            let file = roots.path().join(root).join(relative);
+            std::fs::create_dir_all(file.parent().unwrap())?;
+            fixture(&file, 8, 64, 0.)?;
+            Ok(
+                candle_core::safetensors::load(&file, &Device::Cpu)?["dense.weight"]
+                    .checkpoint_source_identity(),
+            )
+        };
+        let shared = |relative: &str| -> Result<bool> {
+            Ok(identity("a", relative)? == identity("b/nested", relative)?)
+        };
+        let snapshot = format!("models--Org--name/snapshots/{REV}/q8/model.safetensors");
+        assert!(shared(&snapshot)?);
+        // An outer folder that only looks like a snapshot does not name the inner file.
+        assert!(shared(&format!(
+            "models--Outer--x/snapshots/{}/hub/{snapshot}",
+            "1".repeat(40)
+        ))?);
+        assert_eq!(
+            identity("a", &snapshot)?,
+            identity(
+                "c",
+                &format!(
+                    "models--Outer--x/snapshots/{}/hub/{snapshot}",
+                    "1".repeat(40)
+                )
+            )?
+        );
+        for relative in [
+            "model.safetensors".to_owned(),
+            "models--Org--name/snapshots/main/model.safetensors".to_owned(),
+            format!(
+                "models--Org--name/snapshots/{}/model.safetensors",
+                REV.to_uppercase()
+            ),
+            format!(
+                "models--Org--name/snapshots/{}/model.safetensors",
+                &REV[..39]
+            ),
+            format!("models--/snapshots/{REV}/model.safetensors"),
+            format!("datasets--Org--name/snapshots/{REV}/model.safetensors"),
+        ] {
+            assert!(!shared(&relative)?, "{relative}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn mutable_contiguous_subviews_hash_only_their_logical_storage_range() -> Result<()> {
         let source = Tensor::arange(0f32, 256f32, &Device::Cpu)?.reshape((4, 64))?;
