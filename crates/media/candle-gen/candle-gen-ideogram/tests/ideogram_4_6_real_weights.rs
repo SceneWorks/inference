@@ -15,7 +15,7 @@ fn verifies_registered_generation_and_edit() {
         .expect("provider registry")
         .load(
             "ideogram_4_6_dev",
-            &LoadSpec::new(WeightsSource::Dir(snapshot)),
+            &LoadSpec::new(WeightsSource::Dir(snapshot)).with_resolved_route("ideogram_4_6_dev"),
         )
         .expect("registered Ideogram 4.6 model");
     gen_core_testkit::ideogram_4_6_probe::run(generator.as_ref(), &output);
@@ -33,6 +33,7 @@ fn verifies_registered_magic_prompt() {
     let output =
         PathBuf::from(std::env::var_os("MODEL_PROOF_OUTPUT_DIR").expect("proof output directory"));
     let spec = LoadSpec::new(WeightsSource::Dir(snapshot))
+        .with_resolved_route("ideogram_4_6_dev")
         .with_offload_policy(OffloadPolicy::Sequential)
         .with_load_shape(LoadShape::DeferredMaterialization);
     let generator = candle_gen_ideogram::provider_registry()
