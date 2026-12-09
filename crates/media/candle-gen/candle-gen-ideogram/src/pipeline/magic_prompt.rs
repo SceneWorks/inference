@@ -313,22 +313,18 @@ impl Runtime {
                 },
             )
             .map_err(error)?;
-        let mut patches = Vec::with_capacity(turn.references.len());
+        let mut references = Vec::with_capacity(turn.references.len());
         let mut grids = Vec::with_capacity(turn.references.len());
         for reference in turn.references {
             cancel.check()?;
             let image = prepare_reference(reference.image)?;
-            let (pixels, grid) = self
+            let (height, width) = self
                 .processor
-                .preprocess(
-                    &image.pixels,
-                    image.width as usize,
-                    image.height as usize,
-                    &self.device,
-                )
-                .map_err(llm_error)?;
-            patches.push(pixels);
-            grids.extend(grid);
+                .smart_resize(image.height as usize, image.width as usize)
+                .map_err(error)?;
+            let patch = self.processor.patch_size;
+            grids.push([1, (height / patch) as i32, (width / patch) as i32]);
+            references.push(image);
         }
         let merge = self.processor.merge_size as i32;
         let ids = expand_image_slots(
@@ -347,22 +343,52 @@ impl Runtime {
         let ids_tensor = Tensor::from_slice(&ids, (1, ids.len()), &self.device).map_err(error)?;
         let mut embeds = lm.embed_input_ids(&ids_tensor).map_err(llm_error)?;
         let mut deepstack = Vec::new();
-        if !patches.is_empty() {
+        if !references.is_empty() {
             let vision = self
                 .models
                 .vision
                 .as_ref()
                 .ok_or_else(|| error("vision model was not loaded for an edit"))?;
-            let pixels = Tensor::cat(&patches, 0).map_err(error)?;
-            let output =
-                with_cancel_scope(cancel, || vision.forward_with_deepstack(&pixels, &grids))
+            let mut features = Vec::with_capacity(references.len());
+            // A tower frame attends only to its own patches. Retain each completed feature
+            // sequence and release its larger FP32 input before processing the next reference.
+            for (image, grid) in references.into_iter().zip(&grids) {
+                cancel.check()?;
+                let (pixels, prepared_grid) = self
+                    .processor
+                    .preprocess(
+                        &image.pixels,
+                        image.width as usize,
+                        image.height as usize,
+                        &self.device,
+                    )
                     .map_err(llm_error)?;
+                if prepared_grid.as_slice() != &[*grid] {
+                    return Err(error("prepared reference geometry changed"));
+                }
+                features.push(
+                    with_cancel_scope(cancel, || {
+                        vision.forward_with_deepstack(&pixels, &prepared_grid)
+                    })
+                    .map_err(llm_error)?,
+                );
+            }
+            let pooled = features
+                .iter()
+                .map(|entry| &entry.pooler_output)
+                .collect::<Vec<_>>();
+            let pooled = Tensor::cat(&pooled, 0).map_err(error)?;
             embeds = lm
-                .splice_vision_features(&embeds, &ids, &output.pooler_output, &[IMAGE_PAD])
+                .splice_vision_features(&embeds, &ids, &pooled, &[IMAGE_PAD])
                 .map_err(llm_error)?;
-            deepstack = output.deepstack_features;
+            for tap in 0..features[0].deepstack_features.len() {
+                let rows = features
+                    .iter()
+                    .map(|entry| &entry.deepstack_features[tap])
+                    .collect::<Vec<_>>();
+                deepstack.push(Tensor::cat(&rows, 0).map_err(error)?);
+            }
         }
-        drop(patches);
         cancel.check()?;
         let (t, h, w, delta) = lm
             .mrope_positions(&ids, &grids, IMAGE_PAD, merge)
