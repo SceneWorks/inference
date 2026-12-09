@@ -1378,62 +1378,34 @@ pub(crate) fn provider_contract(
     Ok(contract_from_receipt(provider_id, spec, &receipt))
 }
 
-/// Production calibration identity TABLE of the Ideogram 4 Candle routes, keyed on (route, proven
-/// artifact tier) — sc-22732, epic sc-22723 E1/E4.
-///
-/// This is the table, not the binding: only [`production_calibration_identity`], which is reachable
-/// only from a sealed [`IdeogramLoadReceipt`], may turn one of these strings into a contract
-/// identity.
-///
-/// # Why these strings, and why the manifest has to change
-///
-/// The SceneWorks manifest (`config/manifests/builtin.models.jsonc`) currently declares
-/// `ideogram4-candle-request-scoped-staged-residency-static-v1-base` and `...-static-v1-turbo`
-/// under `candle.memoryStrategyContract` for all three tiers of each route. **Those two literals
-/// exist nowhere in this repository.** The engine has always published `calibration: None` — the
-/// `build_contract` struct literal hard-assigned it — so the manifest named an identity the loaded
-/// contract could never return, and a memory anchor had nothing to bind: the SceneWorks capture arm
-/// reads `contract.calibration` off the loaded generator and refuses a contract without one.
-///
-/// The names below drop the `-static-` token, because these are PRODUCTION identities rather than
-/// registry-conformance ones (the weights-free paths here publish no identity at all), and they add
-/// the tier, because the three tiers of one route are three different resident sets and one anchor
-/// cannot price all three. Updating the manifest to these six strings is SceneWorks-side
-/// follow-through and is not done here.
-///
-/// Offload policy and load shape are deliberately NOT inputs:
-/// [`gen_core::MemoryCalibrationIdentity::load_shape`] carries the materialization axis separately.
-fn production_calibration_fingerprint(provider_id: &str, tier: Option<Quant>) -> Option<String> {
-    MEMORY_PROFILE
-        .fingerprint?
-        .fingerprint(provider_id, Quant::affine_tier_label(tier)?)
+/// Render the fingerprint for the physical route and storage tier selected by the sealed loader.
+/// The load shape travels separately in the calibration identity. Dev official formats share
+/// BF16 compute precision, so only the selected Dev artifact identifies their storage tier.
+fn production_calibration_fingerprint(
+    provider_id: &str,
+    tier: Option<Quant>,
+    dev_tier: Option<DevTier>,
+) -> Option<String> {
+    let label = match (provider_id, dev_tier) {
+        (MODEL_ID_DEV, Some(selected)) => selected.label(),
+        (MODEL_ID_DEV, None) | (_, Some(_)) => return None,
+        (_, None) => Quant::affine_tier_label(tier)?,
+    };
+    MEMORY_PROFILE.fingerprint?.fingerprint(provider_id, label)
 }
 
 const FINGERPRINTS: gen_core::MemoryFingerprintTable = gen_core::MemoryFingerprintTable {
     template: "ideogram4-candle-request-scoped-staged-residency-v1-{route}-{tier}",
-    routes: &[(MODEL_ID, "base"), (MODEL_ID_TURBO, "turbo")],
+    routes: &[
+        (MODEL_ID, "base"),
+        (MODEL_ID_TURBO, "turbo"),
+        (MODEL_ID_DEV, "4.6-dev"),
+    ],
     pins: &[],
 };
 
-/// The production calibration identity a loaded Ideogram route publishes, bound to the artifact the
-/// receipt admitted (sc-22732).
-///
-/// An [`IdeogramLoadReceipt`] only exists for a snapshot that passed [`validate_snapshot_binding`]
-/// (the canonical, non-symlinked `SceneWorks/<repository>@<revision>/<tier>` path for THIS route)
-/// and whose per-component packed geometry was read off the safetensors headers by
-/// [`inspect_component_tier`] and cross-checked against `route.tier`, so the tier in the identity is
-/// the tier on disk. There is no request knob that could outrank it either: [`validate_load_shape`]
-/// refuses `LoadSpec::quantize` outright on these routes, along with every external-component
-/// composition, before a receipt is ever captured.
-///
-/// Two withholdings, both fail-closed:
-///
-/// * a **loaded user adapter stack** — `capture_adapters` charges it as its own resident component,
-///   so it is a different resident set than the clean base cell an anchor prices; and
-/// * a **PiD overlay**, for the same reason.
-///
-/// `receipt.turbo_adapter` deliberately does NOT withhold: the bundled TurboTime LoRA is the turbo
-/// route's own identity, and [`validate_route`] already refuses a turbo contract that lacks it.
+/// Bind a clean model's calibration identity to the receipt used for loading. User adapters and
+/// PiD overlays change the resident set. TurboTime belongs to the Turbo route itself.
 fn production_calibration_identity(
     spec: &LoadSpec,
     receipt: &IdeogramLoadReceipt,
@@ -1441,8 +1413,12 @@ fn production_calibration_identity(
     if !receipt.adapters.is_empty() || receipt.pid.is_some() {
         return None;
     }
-    production_calibration_fingerprint(receipt.route.provider, receipt.route.tier)
-        .map(|fingerprint| gen_core::MemoryCalibrationIdentity::new(fingerprint, spec.load_shape))
+    production_calibration_fingerprint(
+        receipt.route.provider,
+        receipt.route.tier,
+        receipt.dev.as_ref().map(|weights| weights.tier),
+    )
+    .map(|fingerprint| gen_core::MemoryCalibrationIdentity::new(fingerprint, spec.load_shape))
 }
 
 const IDEOGRAM_DECODE_EDGES: &[u32] = &[DECODE_TILE_EDGE];
@@ -3590,7 +3566,7 @@ mod tests {
                 ("q4", Some(Quant::Q4)),
                 ("q8", Some(Quant::Q8)),
             ] {
-                let expected = production_calibration_fingerprint(provider, quant).unwrap();
+                let expected = production_calibration_fingerprint(provider, quant, None).unwrap();
                 assert!(expected.contains(tier), "{provider} {tier}: {expected}");
                 assert_eq!(
                     expected,
@@ -3690,7 +3666,7 @@ mod tests {
                     .calibration
                     .unwrap()
                     .fingerprint,
-                production_calibration_fingerprint(provider, Some(Quant::Q4)).unwrap()
+                production_calibration_fingerprint(provider, Some(Quant::Q4), None).unwrap()
             );
 
             let adapter = tmp.path().join("user_lora.safetensors");
@@ -3829,7 +3805,7 @@ mod fingerprint_pin_tests {
                 (Some(Quant::Q8), "q8"),
             ] {
                 assert_eq!(
-                    production_calibration_fingerprint(provider_id, quant).as_deref(),
+                    production_calibration_fingerprint(provider_id, quant, None).as_deref(),
                     Some(
                         format!(
                             "ideogram4-candle-request-scoped-staged-residency-v1-{route}-{tier}"
@@ -3840,13 +3816,34 @@ mod fingerprint_pin_tests {
             }
             for quant in [Quant::Nvfp4, Quant::Fp8Rowwise] {
                 assert_eq!(
-                    production_calibration_fingerprint(provider_id, Some(quant)),
+                    production_calibration_fingerprint(provider_id, Some(quant), None),
                     None
                 );
             }
         }
+        use gen_core_family::ideogram_4_6::artifacts::AffineTier;
+        for (selected, label) in [
+            (DevTier::Bf16, "bf16"),
+            (DevTier::Affine(AffineTier::Q4), "q4"),
+            (DevTier::Affine(AffineTier::Q8), "q8"),
+            (DevTier::Fp8, "fp8"),
+            (DevTier::Nf4, "nf4"),
+            (DevTier::ConvRot, "int8-convrot"),
+        ] {
+            assert_eq!(
+                production_calibration_fingerprint(
+                    MODEL_ID_DEV,
+                    selected.affine_quant(),
+                    Some(selected)
+                ),
+                Some(format!(
+                    "ideogram4-candle-request-scoped-staged-residency-v1-4.6-dev-{label}"
+                ))
+            );
+        }
+        assert!(production_calibration_fingerprint(MODEL_ID_DEV, None, None).is_none());
         assert_eq!(
-            production_calibration_fingerprint("ideogram_unknown", None),
+            production_calibration_fingerprint("ideogram_unknown", None, None),
             None
         );
     }
