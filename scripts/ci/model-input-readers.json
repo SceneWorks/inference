@@ -6,6 +6,24 @@
     "candle-audio-yue2::snapshot::verify_component"
   ],
   "readers": {
+    "candle-gen::train::dataset::decode_rgb_oriented/ImageReader::open": {
+      "role": "reference",
+      "grades": [
+        "reader-binding"
+      ]
+    },
+    "candle-gen-ideogram::adapters_dev::open_adapter/File::open": {
+      "role": "model-weights",
+      "grades": [
+        "reader-binding"
+      ]
+    },
+    "mlx-gen-ideogram::DevAdapters::install": {
+      "role": "artifact-input",
+      "grades": [
+        "reader-binding"
+      ]
+    },
     "gen-core-family::ideogram_4_6::magic_prompt::read_metadata": {
       "role": "configuration",
       "grades": [
