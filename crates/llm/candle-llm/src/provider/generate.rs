@@ -964,12 +964,11 @@ impl LlamaProvider {
                             qwen35.tree_replay_bytes(1 + tree_rows) / qwen35.tp_size(),
                         )
                         .ok()?;
-                        let workspace_full = u64::try_from(
-                            qwen35.per_rank_tree_graph_workspace_estimate_bytes(
+                        let workspace_full =
+                            u64::try_from(qwen35.per_rank_tree_graph_workspace_estimate_bytes(
                                 usize::try_from(reach).ok()?,
-                            ),
-                        )
-                        .ok()?;
+                            ))
+                            .ok()?;
                         let workspace_delta = workspace_full.saturating_sub(replay_already);
                         total = total
                             .checked_add(tree_graphs)?

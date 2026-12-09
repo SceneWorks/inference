@@ -184,8 +184,10 @@ mod cuda_impl {
             // SAFETY: caller upholds the pointer/slab/peer-launch invariants documented above.
             unsafe { launch.launch(cfg) }.map_err(|e| {
                 candle_core::Error::Cuda(
-                    format!("tp2_collective broadcast (rank={rank}, nbytes={nbytes}) launch: {e:?}")
-                        .into(),
+                    format!(
+                        "tp2_collective broadcast (rank={rank}, nbytes={nbytes}) launch: {e:?}"
+                    )
+                    .into(),
                 )
             })?;
             Ok(())

@@ -272,9 +272,7 @@ impl SuffixAutomaton {
     /// In debug builds, verifies the full prefix invariant.
     pub fn extend_monotonic(&mut self, history: &[i32]) {
         let cur = self.tokens.len();
-        if history.len() >= cur
-            && (cur == 0 || history[cur - 1] == self.tokens[cur - 1])
-        {
+        if history.len() >= cur && (cur == 0 || history[cur - 1] == self.tokens[cur - 1]) {
             debug_assert_eq!(&history[..cur], &self.tokens[..]);
             if history.len() > cur {
                 self.extend(&history[cur..]);
@@ -485,9 +483,7 @@ mod tests {
     fn prefers_rightmost_occurrence_of_repeated_match() {
         // `[1, 2, 3, 4]` appears twice before the tail: first followed by `[10, 11]`, then by
         // `[20, 21]`. The rightmost earlier occurrence must win.
-        let tokens = [
-            1, 2, 3, 4, 10, 11, 99, 1, 2, 3, 4, 20, 21, 88, 1, 2, 3, 4,
-        ];
+        let tokens = [1, 2, 3, 4, 10, 11, 99, 1, 2, 3, 4, 20, 21, 88, 1, 2, 3, 4];
         let sam = SuffixAutomaton::from_tokens(&tokens);
         assert_eq!(
             sam.propose(PROMPT_LOOKUP_CASCADE_MIN_MATCH, 2),
@@ -575,7 +571,10 @@ mod tests {
                 match (oracle, got) {
                     (None, None) => {}
                     (Some((o_len, _o_from)), Some((g_len, g_from))) => {
-                        assert_eq!(g_len, o_len, "vocab={vocab} step={step}: match_len mismatch");
+                        assert_eq!(
+                            g_len, o_len,
+                            "vocab={vocab} step={step}: match_len mismatch"
+                        );
                         assert!(g_from < tokens.len(), "must have continuation");
                         let end = g_from - 1;
                         let tail_start = tokens.len() - g_len;
@@ -605,7 +604,9 @@ mod tests {
         let mut prompt = Vec::with_capacity(PROMPT_LEN);
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
         for _ in 0..PROMPT_LEN {
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             prompt.push(((x >> 33) % 50_000) as i32);
         }
         let mut sam = SuffixAutomaton::from_tokens(&prompt);

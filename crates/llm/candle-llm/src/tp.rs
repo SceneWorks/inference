@@ -209,7 +209,8 @@ pub fn validate_qwen35_tp2(
     // Check quantization block alignment on sharded row-parallel input dimensions (`o_proj`,
     // `out_proj`, `down_proj`, routed/shared `down_proj`).
     if let Some(fmt) = format {
-        let mut sharded_in_dims: Vec<(&str, usize)> = vec![("self_attn.o_proj", (nh / 2) * head_dim)];
+        let mut sharded_in_dims: Vec<(&str, usize)> =
+            vec![("self_attn.o_proj", (nh / 2) * head_dim)];
         if has_linear {
             sharded_in_dims.push(("linear_attn.out_proj", linear_value_dim_per_rank));
         }
@@ -495,7 +496,8 @@ impl TpGroup {
 
     /// Preallocated peer staging bytes per rank.
     pub fn staging_bytes_per_rank(&self) -> usize {
-        self.staging_elems.saturating_mul(self.staging_dtype.size_in_bytes())
+        self.staging_elems
+            .saturating_mul(self.staging_dtype.size_in_bytes())
     }
 
     /// Whether this collective supports CUDA-graph capture (`Ok(())` for `Nccl`, `CudaP2p`, and
@@ -639,7 +641,9 @@ mod cuda {
     use std::ffi::c_void;
     use std::sync::{Arc, Mutex};
 
-    use candle_core::cuda_backend::cudarc::driver::{sys, CudaContext, CudaSlice, CudaStream, DevicePtr};
+    use candle_core::cuda_backend::cudarc::driver::{
+        sys, CudaContext, CudaSlice, CudaStream, DevicePtr,
+    };
     use candle_core::cuda_backend::{CudaDType, CudaStorage, CudaStorageSlice};
     use candle_core::op::BackpropOp;
     use candle_core::{CudaDevice, DType, Device, Shape, Storage, Tensor};
@@ -871,19 +875,19 @@ mod cuda {
 
             let enable_peer =
                 |local: &Arc<CudaContext>, peer: &Arc<CudaContext>, label: &str| -> Result<bool> {
-                bind_ctx(local, label)?;
-                // SAFETY: `local` is bound to this thread and `peer.cu_ctx()` is a live peer
-                // CUDA context whose device passed `cuDeviceCanAccessPeer`.
-                let res = unsafe { sys::cuCtxEnablePeerAccess(peer.cu_ctx(), 0) };
-                if res == sys::CUresult::CUDA_SUCCESS
-                    || res == sys::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED
-                {
-                    Ok(true)
-                } else {
-                    tracing::warn!(?res, label, "cuCtxEnablePeerAccess declined; falling back");
-                    Ok(false)
-                }
-            };
+                    bind_ctx(local, label)?;
+                    // SAFETY: `local` is bound to this thread and `peer.cu_ctx()` is a live peer
+                    // CUDA context whose device passed `cuDeviceCanAccessPeer`.
+                    let res = unsafe { sys::cuCtxEnablePeerAccess(peer.cu_ctx(), 0) };
+                    if res == sys::CUresult::CUDA_SUCCESS
+                        || res == sys::CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED
+                    {
+                        Ok(true)
+                    } else {
+                        tracing::warn!(?res, label, "cuCtxEnablePeerAccess declined; falling back");
+                        Ok(false)
+                    }
+                };
             if !enable_peer(ctx0, ctx1, "cuCtxEnablePeerAccess(0->1)")?
                 || !enable_peer(ctx1, ctx0, "cuCtxEnablePeerAccess(1->0)")?
             {
@@ -933,8 +937,7 @@ mod cuda {
                     let mut current_pool: sys::CUmemoryPool = std::ptr::null_mut();
                     // SAFETY: `owner_dev` is a live `CUdevice` handle and `current_pool` is a valid
                     // out-pointer.
-                    let cur_res =
-                        unsafe { sys::cuDeviceGetMemPool(&mut current_pool, owner_dev) };
+                    let cur_res = unsafe { sys::cuDeviceGetMemPool(&mut current_pool, owner_dev) };
                     if cur_res == sys::CUresult::CUDA_SUCCESS
                         && !current_pool.is_null()
                         && current_pool != default_pool
@@ -1230,13 +1233,39 @@ mod cuda {
         // SAFETY: callers immediately overwrite all `n` elements on `cuda_dev`'s stream before any
         // subsequent operation reads the returned tensor.
         let tensor = match dtype {
-            DType::BF16 => wrap_cuda_slice(unsafe { cuda_dev.alloc::<half::bf16>(n) }?, cuda_dev, shape.clone()),
-            DType::F16 => wrap_cuda_slice(unsafe { cuda_dev.alloc::<half::f16>(n) }?, cuda_dev, shape.clone()),
-            DType::F32 => wrap_cuda_slice(unsafe { cuda_dev.alloc::<f32>(n) }?, cuda_dev, shape.clone()),
-            DType::U8 => wrap_cuda_slice(unsafe { cuda_dev.alloc::<u8>(n) }?, cuda_dev, shape.clone()),
-            DType::U32 => wrap_cuda_slice(unsafe { cuda_dev.alloc::<u32>(n) }?, cuda_dev, shape.clone()),
-            DType::I64 => wrap_cuda_slice(unsafe { cuda_dev.alloc::<i64>(n) }?, cuda_dev, shape.clone()),
-            DType::F64 => wrap_cuda_slice(unsafe { cuda_dev.alloc::<f64>(n) }?, cuda_dev, shape.clone()),
+            DType::BF16 => wrap_cuda_slice(
+                unsafe { cuda_dev.alloc::<half::bf16>(n) }?,
+                cuda_dev,
+                shape.clone(),
+            ),
+            DType::F16 => wrap_cuda_slice(
+                unsafe { cuda_dev.alloc::<half::f16>(n) }?,
+                cuda_dev,
+                shape.clone(),
+            ),
+            DType::F32 => wrap_cuda_slice(
+                unsafe { cuda_dev.alloc::<f32>(n) }?,
+                cuda_dev,
+                shape.clone(),
+            ),
+            DType::U8 => {
+                wrap_cuda_slice(unsafe { cuda_dev.alloc::<u8>(n) }?, cuda_dev, shape.clone())
+            }
+            DType::U32 => wrap_cuda_slice(
+                unsafe { cuda_dev.alloc::<u32>(n) }?,
+                cuda_dev,
+                shape.clone(),
+            ),
+            DType::I64 => wrap_cuda_slice(
+                unsafe { cuda_dev.alloc::<i64>(n) }?,
+                cuda_dev,
+                shape.clone(),
+            ),
+            DType::F64 => wrap_cuda_slice(
+                unsafe { cuda_dev.alloc::<f64>(n) }?,
+                cuda_dev,
+                shape.clone(),
+            ),
             _ => Tensor::zeros(shape, dtype, dev)?,
         };
         Ok(tensor)
@@ -1301,7 +1330,7 @@ mod cuda {
         }
 
         fn check_error(&self) -> Result<()> {
-            check_mapped_slab_header_error(&self.header_snapshot())
+            super::check_mapped_slab_header_error(&self.header_snapshot())
         }
 
         fn reset_header(&self) -> Result<()> {
@@ -1332,11 +1361,7 @@ mod cuda {
             Ok(())
         }
 
-        fn self_test(
-            &self,
-            streams: &[Arc<CudaStream>; 2],
-            devices: &[Device; 2],
-        ) -> Result<f64> {
+        fn self_test(&self, streams: &[Arc<CudaStream>; 2], devices: &[Device; 2]) -> Result<f64> {
             const PROBE_ELEMS: usize = 5120;
             let probe_bytes = PROBE_ELEMS * DType::BF16.size_in_bytes();
             if probe_bytes > self.buf_stride {
@@ -1933,12 +1958,7 @@ mod cuda {
             // SAFETY: `host_ptr` has `>= bytes` pinned portable bytes and `src_ptr` has `bytes`.
             cu_ok(
                 unsafe {
-                    sys::cuMemcpyDtoHAsync_v2(
-                        host_ptr,
-                        src_ptr,
-                        bytes,
-                        self.streams[0].cu_stream(),
-                    )
+                    sys::cuMemcpyDtoHAsync_v2(host_ptr, src_ptr, bytes, self.streams[0].cu_stream())
                 },
                 "pinned broadcast cuMemcpyDtoHAsync_v2",
             )?;
@@ -2214,7 +2234,8 @@ mod cuda {
                 DType::BF16 => {
                     // SAFETY: both pinned buffers are aligned (page-aligned from `cuMemHostAlloc`)
                     // and hold `elems` initialized `half::bf16` values after stream sync.
-                    let a = unsafe { std::slice::from_raw_parts_mut(h0.cast::<half::bf16>(), elems) };
+                    let a =
+                        unsafe { std::slice::from_raw_parts_mut(h0.cast::<half::bf16>(), elems) };
                     let b = unsafe { std::slice::from_raw_parts(h1.cast::<half::bf16>(), elems) };
                     for (x, &y) in a.iter_mut().zip(b.iter()) {
                         *x = half::bf16::from_f32(x.to_f32() + y.to_f32());
@@ -2222,7 +2243,8 @@ mod cuda {
                 }
                 DType::F16 => {
                     // SAFETY: same as BF16 branch for `half::f16`.
-                    let a = unsafe { std::slice::from_raw_parts_mut(h0.cast::<half::f16>(), elems) };
+                    let a =
+                        unsafe { std::slice::from_raw_parts_mut(h0.cast::<half::f16>(), elems) };
                     let b = unsafe { std::slice::from_raw_parts(h1.cast::<half::f16>(), elems) };
                     for (x, &y) in a.iter_mut().zip(b.iter()) {
                         *x = half::f16::from_f32(x.to_f32() + y.to_f32());
@@ -2352,10 +2374,7 @@ mod cuda {
             use candle_core::cuda_backend::cudarc::nccl::{result, sys as nsys};
             let s0 = c0.cuda_stream();
             let s1 = c1.cuda_stream();
-            let ordinals = [
-                s0.context().ordinal() as i32,
-                s1.context().ordinal() as i32,
-            ];
+            let ordinals = [s0.context().ordinal() as i32, s1.context().ordinal() as i32];
             let mut comms: [nsys::ncclComm_t; 2] = [std::ptr::null_mut(), std::ptr::null_mut()];
             // SAFETY: `comms` and `ordinals` each hold 2 valid entries for `comm_init_all`.
             unsafe { result::comm_init_all(comms.as_mut_ptr(), 2, ordinals.as_ptr()) }
@@ -2651,13 +2670,22 @@ mod tests {
 
     #[test]
     fn cpu_loopback_collective_and_transport_policy_parsing() {
-        assert_eq!(TpTransportPolicy::parse(None).unwrap(), TpTransportPolicy::Auto);
-        assert_eq!(TpTransportPolicy::parse(Some("p2p")).unwrap(), TpTransportPolicy::CudaP2p);
+        assert_eq!(
+            TpTransportPolicy::parse(None).unwrap(),
+            TpTransportPolicy::Auto
+        );
+        assert_eq!(
+            TpTransportPolicy::parse(Some("p2p")).unwrap(),
+            TpTransportPolicy::CudaP2p
+        );
         assert_eq!(
             TpTransportPolicy::parse(Some("PINNED_HOST")).unwrap(),
             TpTransportPolicy::PinnedHost
         );
-        assert_eq!(TpTransportPolicy::parse(Some("nccl")).unwrap(), TpTransportPolicy::Nccl);
+        assert_eq!(
+            TpTransportPolicy::parse(Some("nccl")).unwrap(),
+            TpTransportPolicy::Nccl
+        );
         assert!(matches!(
             TpTransportPolicy::parse(Some("rdma")),
             Err(Error::Config(_))
@@ -2675,10 +2703,19 @@ mod tests {
         let a = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (1, 1, 4), &Device::Cpu).unwrap();
         let b = Tensor::from_vec(vec![10.0f32, 20.0, 30.0, 40.0], (1, 1, 4), &Device::Cpu).unwrap();
         let (r0, r1) = tp.all_reduce_sum(&a, &b).unwrap();
-        assert_eq!(r0.flatten_all().unwrap().to_vec1::<f32>().unwrap(), vec![11.0, 22.0, 33.0, 44.0]);
-        assert_eq!(r1.flatten_all().unwrap().to_vec1::<f32>().unwrap(), vec![11.0, 22.0, 33.0, 44.0]);
+        assert_eq!(
+            r0.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            vec![11.0, 22.0, 33.0, 44.0]
+        );
+        assert_eq!(
+            r1.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            vec![11.0, 22.0, 33.0, 44.0]
+        );
         let bc = tp.broadcast_from_rank0(&a).unwrap();
-        assert_eq!(bc.flatten_all().unwrap().to_vec1::<f32>().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(
+            bc.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
     }
 
     #[test]
@@ -2686,25 +2723,41 @@ mod tests {
         // Pure linear-algebra check: W_down @ (W_up @ x) == W_down_0 @ (W_up_0 @ x) + W_down_1 @ (W_up_1 @ x)
         let x = Tensor::from_vec(vec![0.5f32, -1.25, 2.0, 0.75], (1, 4), &Device::Cpu).unwrap();
         let w_up = Tensor::from_vec(
-            (0..24).map(|i| ((i as f32) - 11.0) * 0.125).collect::<Vec<_>>(),
+            (0..24)
+                .map(|i| ((i as f32) - 11.0) * 0.125)
+                .collect::<Vec<_>>(),
             (6, 4),
             &Device::Cpu,
         )
         .unwrap();
         let w_down = Tensor::from_vec(
-            (0..24).map(|i| ((i as f32) - 7.0) * 0.125).collect::<Vec<_>>(),
+            (0..24)
+                .map(|i| ((i as f32) - 7.0) * 0.125)
+                .collect::<Vec<_>>(),
             (4, 6),
             &Device::Cpu,
         )
         .unwrap();
-        let ref_y = x.matmul(&w_up.t().unwrap()).unwrap().matmul(&w_down.t().unwrap()).unwrap();
+        let ref_y = x
+            .matmul(&w_up.t().unwrap())
+            .unwrap()
+            .matmul(&w_down.t().unwrap())
+            .unwrap();
 
         let w_up0 = shard_tensor_half(&w_up, 0, 0).unwrap();
         let w_up1 = shard_tensor_half(&w_up, 0, 1).unwrap();
         let w_down0 = shard_tensor_half(&w_down, 1, 0).unwrap();
         let w_down1 = shard_tensor_half(&w_down, 1, 1).unwrap();
-        let y0 = x.matmul(&w_up0.t().unwrap()).unwrap().matmul(&w_down0.t().unwrap()).unwrap();
-        let y1 = x.matmul(&w_up1.t().unwrap()).unwrap().matmul(&w_down1.t().unwrap()).unwrap();
+        let y0 = x
+            .matmul(&w_up0.t().unwrap())
+            .unwrap()
+            .matmul(&w_down0.t().unwrap())
+            .unwrap();
+        let y1 = x
+            .matmul(&w_up1.t().unwrap())
+            .unwrap()
+            .matmul(&w_down1.t().unwrap())
+            .unwrap();
         let tp = TpGroup::new_cpu_loopback(4, DType::F32);
         let (r0, r1) = tp.all_reduce_sum(&y0, &y1).unwrap();
 

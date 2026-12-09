@@ -5804,21 +5804,38 @@ mod tests {
         assert!(ctrl.lookup_cascade_enabled());
         assert_eq!(ctrl.lookup_cascade_steps(), 32);
         assert!(ctrl.lookup_cascade_accepted() > 0);
-        assert!(ctrl.depth_steps.is_empty(), "cascade must not pollute depth_steps");
+        assert!(
+            ctrl.depth_steps.is_empty(),
+            "cascade must not pollute depth_steps"
+        );
         assert!(ctrl.step_ns.is_empty(), "cascade must not pollute step_ns");
         assert!(
-            ctrl.shapes.iter().all(|(p, _, _)| *p != ProposerKind::BlockDraft),
+            ctrl.shapes
+                .iter()
+                .all(|(p, _, _)| *p != ProposerKind::BlockDraft),
             "cascade must not bump BlockDraft shapes"
         );
-        assert_eq!(ctrl.window_verifies, 0, "cascade must not pollute BlockDraft window");
+        assert_eq!(
+            ctrl.window_verifies, 0,
+            "cascade must not pollute BlockDraft window"
+        );
 
         let report = ctrl.report();
         assert_eq!(report.lookup_cascade_steps, 32);
-        assert_eq!(report.lookup_cascade_accepted, ctrl.lookup_cascade_accepted());
+        assert_eq!(
+            report.lookup_cascade_accepted,
+            ctrl.lookup_cascade_accepted()
+        );
         let wire = report.to_wire_json();
         assert_eq!(wire["lookup_cascade_steps"], 32);
-        assert_eq!(wire["lookup_cascade_accepted"], report.lookup_cascade_accepted);
-        assert!(report.cost.is_some(), "aggregate cost summary still recorded");
+        assert_eq!(
+            wire["lookup_cascade_accepted"],
+            report.lookup_cascade_accepted
+        );
+        assert!(
+            report.cost.is_some(),
+            "aggregate cost summary still recorded"
+        );
 
         // Disabled for explicit BlockDraft mode and when PromptLookup is absent from candidates.
         let explicit = AdaptiveSpeculativeController::for_request(
@@ -5908,9 +5925,18 @@ mod tests {
             });
             assert_eq!(action, AdaptiveAction::Continue);
         }
-        assert!(ctrl.probing_plain(), "cascade steps must not consume probing_plain");
-        assert!(ctrl.plain_ns.is_empty(), "cascade steps must not pollute plain_ns");
-        assert_eq!(ctrl.probe_steps, 0, "cascade steps must not increment probe_steps");
+        assert!(
+            ctrl.probing_plain(),
+            "cascade steps must not consume probing_plain"
+        );
+        assert!(
+            ctrl.plain_ns.is_empty(),
+            "cascade steps must not pollute plain_ns"
+        );
+        assert_eq!(
+            ctrl.probe_steps, 0,
+            "cascade steps must not increment probe_steps"
+        );
         assert_eq!(ctrl.lookup_cascade_steps(), 4);
         assert_eq!(ctrl.lookup_cascade_accepted(), 20);
         assert_eq!(ctrl.cascade_cooldown(), 0);

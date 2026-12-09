@@ -173,9 +173,8 @@ pub(super) fn build_tp2_decoder_layer_pair(
         let full_conv_dim = 2 * full_key_dim + full_value_dim;
         let conv_kernel = cfg.linear_conv_kernel_dim as usize;
 
-        let conv_full =
-            require_dense_source(w, &lp("linear_attn.conv1d.weight"), dtype)?
-                .reshape((full_conv_dim, conv_kernel))?;
+        let conv_full = require_dense_source(w, &lp("linear_attn.conv1d.weight"), dtype)?
+            .reshape((full_conv_dim, conv_kernel))?;
         let qkv_key = lp("linear_attn.in_proj_qkv.weight");
         let z_key = lp("linear_attn.in_proj_z.weight");
         let a_key = lp("linear_attn.in_proj_a.weight");
@@ -294,7 +293,15 @@ pub(super) fn build_tp2_decoder_layer_pair(
         built.try_into().unwrap_or_else(|_| unreachable!())
     };
 
-    let ffns: [Ffn; 2] = build_tp2_ffn_pair(w, &join(&format!("layers.{i}.")), cfg, plan, format, dtype, devices)?;
+    let ffns: [Ffn; 2] = build_tp2_ffn_pair(
+        w,
+        &join(&format!("layers.{i}.")),
+        cfg,
+        plan,
+        format,
+        dtype,
+        devices,
+    )?;
 
     let residuals: [Residual; 2] = match &cfg.qwen4 {
         Some(qwen4) => {
@@ -648,7 +655,8 @@ pub(super) fn forward_tp2_streams_one_layer(
     step1: &mut qwen4::Step<'_>,
     tap: &mut dyn FnMut(&Tensor) -> Result<()>,
 ) -> Result<(Tensor, Tensor)> {
-    let (Residual::Streams(s0), Residual::Streams(s1)) = (&layer0.residual, &layer1.residual) else {
+    let (Residual::Streams(s0), Residual::Streams(s1)) = (&layer0.residual, &layer1.residual)
+    else {
         return Err(DecoderLayer::mismatch());
     };
     let h0 = match &s0.lookup {
@@ -736,7 +744,8 @@ pub(super) fn forward_tp2_streams_at_layer(
     [lookups, attentions]: &mut [usize; 2],
     tap: &mut dyn FnMut(&Tensor) -> Result<()>,
 ) -> Result<(Tensor, Tensor)> {
-    let (Residual::Streams(s0), Residual::Streams(s1)) = (&layer0.residual, &layer1.residual) else {
+    let (Residual::Streams(s0), Residual::Streams(s1)) = (&layer0.residual, &layer1.residual)
+    else {
         return Err(DecoderLayer::mismatch());
     };
     let (h0, h1) = match (&s0.lookup, &s1.lookup) {
@@ -864,7 +873,9 @@ pub(super) fn forward_tp2_tree_layer(
                 KvSlot::StaticTree(c, mask),
                 AttnFormulation::Gqa,
             ),
-            _ => Err(Error::Msg("qwen3_5 TP=2 tree: cache/mixer type mismatch".into())),
+            _ => Err(Error::Msg(
+                "qwen3_5 TP=2 tree: cache/mixer type mismatch".into(),
+            )),
         }
     };
     let r0_partial = run_mixer(layer0, norms0, h0, cos0, sin0, cache0, mask0)?;

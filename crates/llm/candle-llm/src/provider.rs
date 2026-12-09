@@ -2410,9 +2410,7 @@ impl LlamaProvider {
             .filter(is_qwen4)
             .map(|config| describe_bytes(source_path, &device, &config))
             .transpose()?;
-        let spare = |host: u64,
-                     device: Option<(u64, u64)>,
-                     rank1: Option<(u64, u64)>| {
+        let spare = |host: u64, device: Option<(u64, u64)>, rank1: Option<(u64, u64)>| {
             let primary = match device {
                 Some((required, available)) => available.saturating_sub(required),
                 None => host_available.saturating_sub(host),
@@ -2426,7 +2424,11 @@ impl LlamaProvider {
             (Err(refusal), None) => return Err(refusal),
             (Err(refusal), Some(_)) => Some(refusal),
             (Ok(()), room) => core_llm::admit_working_room(
-                spare(host_required, device_required.zip(device_available), rank1_mem),
+                spare(
+                    host_required,
+                    device_required.zip(device_available),
+                    rank1_mem,
+                ),
                 room.unwrap_or(0),
             )
             .err(),
@@ -2443,13 +2445,11 @@ impl LlamaProvider {
             }
         }
         // A draft and a companion head are optional too.
-        let set_aside = working_room
-            .unwrap_or(0)
-            .min(spare(
-                host_required,
-                device_required.zip(device_available),
-                rank1_mem,
-            ));
+        let set_aside = working_room.unwrap_or(0).min(spare(
+            host_required,
+            device_required.zip(device_available),
+            rank1_mem,
+        ));
         let (host_optional, device_optional) = match device_available {
             Some(available) => (host_available, Some(available - set_aside)),
             None => (host_available - set_aside, None),
@@ -3454,9 +3454,9 @@ impl LlamaProvider {
             .then(|| read_json(source, "config.json"))
             .flatten();
         let _tp = validate_tensor_parallel_load(spec, config.as_ref())?;
-        let cfg_val = config.as_ref().ok_or_else(|| {
-            CoreError::Load(format!("read config.json in {}", source.display()))
-        })?;
+        let cfg_val = config
+            .as_ref()
+            .ok_or_else(|| CoreError::Load(format!("read config.json in {}", source.display())))?;
         let qcfg = Qwen35Config::from_json(cfg_val).map_err(to_core)?;
         let qwen4 = Qwen4Moe::from_config(cfg_val).map_err(CoreError::Unsupported)?;
         let without_head = match &qwen4 {
@@ -4032,9 +4032,9 @@ impl LlamaProvider {
                 (_, requested) => requested.cloned(),
             };
             let m = if tp2 {
-                let source = stream_source
-                    .clone()
-                    .ok_or_else(|| CoreError::Load("TP=2 load requires streamed weight source".into()))?;
+                let source = stream_source.clone().ok_or_else(|| {
+                    CoreError::Load("TP=2 load requires streamed weight source".into())
+                })?;
                 let header_keys = source.header_keys().map_err(to_core)?;
                 let prefix = qwen35_dense_prefix(|key| header_keys.contains(key))?;
                 Qwen35Model::from_source_tp2(

@@ -9867,14 +9867,26 @@ fn tp2_per_rank_memory_pricing_splits_layers_and_fits_27b_on_dual_32gb_gpus() {
     // 64 dense Qwen3.8-27B layers (~50 GB total -> ~25 GB/GPU sharded).
     for i in 0..64 {
         let p = format!("model.language_model.layers.{i}");
-        tensors.insert(format!("{p}.input_layernorm.weight"), header("BF16", vec![5120]));
+        tensors.insert(
+            format!("{p}.input_layernorm.weight"),
+            header("BF16", vec![5120]),
+        );
         tensors.insert(
             format!("{p}.post_attention_layernorm.weight"),
             header("BF16", vec![5120]),
         );
-        tensors.insert(format!("{p}.mlp.gate_proj.weight"), header("BF16", vec![17_408, 5120]));
-        tensors.insert(format!("{p}.mlp.up_proj.weight"), header("BF16", vec![17_408, 5120]));
-        tensors.insert(format!("{p}.mlp.down_proj.weight"), header("BF16", vec![5120, 17_408]));
+        tensors.insert(
+            format!("{p}.mlp.gate_proj.weight"),
+            header("BF16", vec![17_408, 5120]),
+        );
+        tensors.insert(
+            format!("{p}.mlp.up_proj.weight"),
+            header("BF16", vec![17_408, 5120]),
+        );
+        tensors.insert(
+            format!("{p}.mlp.down_proj.weight"),
+            header("BF16", vec![5120, 17_408]),
+        );
         if i % 4 == 3 {
             tensors.insert(
                 format!("{p}.self_attn.q_proj.weight"),
@@ -9914,7 +9926,10 @@ fn tp2_per_rank_memory_pricing_splits_layers_and_fits_27b_on_dual_32gb_gpus() {
     // Rank 0 holds ~25 GB sharded layers + ~2.54 GB lm_head + ~1.2 GB headroom (~28.8 GB < 32 GiB).
     // Rank 1 holds ~25 GB sharded layers + ~1.2 GB headroom (~26.2 GB < rank0).
     let gib = 1024u64 * 1024 * 1024;
-    assert!(rank0_req > rank1_req, "rank0 holds trunk lm_head so rank0 > rank1");
+    assert!(
+        rank0_req > rank1_req,
+        "rank0 holds trunk lm_head so rank0 > rank1"
+    );
     assert!(
         rank0_req < 32 * gib,
         "27B BF16 TP=2 rank0 admission ({:.2} GiB) must fit on a 32 GiB GPU",

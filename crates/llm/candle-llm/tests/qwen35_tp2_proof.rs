@@ -159,15 +159,15 @@ fn run_warmed_plain_decode(
     } else {
         0.0
     };
-    let (steady_tokens, steady_elapsed_secs, steady_tok_per_sec) =
-        match (steady_start, steady_end) {
-            (Some(s), Some(e)) if e > s && emitted_events > STEADY_START_EVENT => {
-                let st_tok = emitted_events - STEADY_START_EVENT;
-                let st_secs = (e - s).as_secs_f64();
-                (st_tok, st_secs, f64::from(st_tok) / st_secs)
-            }
-            _ => (tokens, elapsed_secs, tok_per_sec),
-        };
+    let (steady_tokens, steady_elapsed_secs, steady_tok_per_sec) = match (steady_start, steady_end)
+    {
+        (Some(s), Some(e)) if e > s && emitted_events > STEADY_START_EVENT => {
+            let st_tok = emitted_events - STEADY_START_EVENT;
+            let st_secs = (e - s).as_secs_f64();
+            (st_tok, st_secs, f64::from(st_tok) / st_secs)
+        }
+        _ => (tokens, elapsed_secs, tok_per_sec),
+    };
     let report = out.decode.expect("decode report");
     MeasuredDecode {
         text: out.text,
@@ -221,8 +221,8 @@ fn qwen38_27b_bf16_tp2_parity_speculative_and_scaling() {
         .unwrap_or(1.6);
 
     let build_spec = |tp_size: usize| {
-        let mut spec = LoadSpec::dense(snapshot.to_string_lossy().into_owned())
-            .with_tensor_parallel(tp_size);
+        let mut spec =
+            LoadSpec::dense(snapshot.to_string_lossy().into_owned()).with_tensor_parallel(tp_size);
         spec.cuda_graphs = Some(true);
         if let Some(d) = &draft {
             spec = spec.with_draft(d.clone());
@@ -436,9 +436,7 @@ fn qwen38_27b_bf16_tp2_parity_speculative_and_scaling() {
     );
 
     #[cfg(feature = "model-inference-proof")]
-    println!(
-        "\nMODEL_INFERENCE_BODY_COMPLETED qwen38_27b_bf16_tp2_parity_speculative_and_scaling"
-    );
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED qwen38_27b_bf16_tp2_parity_speculative_and_scaling");
 }
 
 #[test]
@@ -452,16 +450,15 @@ fn qwen4_35b_a3b_bf16_tp2_parity_speculative_and_graphs() {
         .unwrap_or(128);
 
     let build_spec = |tp_size: usize| {
-        let mut spec = LoadSpec::dense(snapshot.to_string_lossy().into_owned())
-            .with_tensor_parallel(tp_size);
+        let mut spec =
+            LoadSpec::dense(snapshot.to_string_lossy().into_owned()).with_tensor_parallel(tp_size);
         spec.cuda_graphs = Some(true);
         spec
     };
 
     // --- Phase 1: Single-device Qwen4 BF16 reference (TP=1) ---
     eprintln!("[tp2-proof] loading Qwen4-35B-A3B BF16 TP=1 reference...");
-    let tp1 = LlamaProvider::load(&build_spec(1))
-        .expect("load Qwen4-35B-A3B BF16 TP=1 reference");
+    let tp1 = LlamaProvider::load(&build_spec(1)).expect("load Qwen4-35B-A3B BF16 TP=1 reference");
     assert_eq!(tp1.tp_size(), 1);
     let tp1_plain = run_warmed_plain_decode(&tp1, PROMPT, max_new_tokens);
     let tp1_vram = sample_gpu_vram_mib();

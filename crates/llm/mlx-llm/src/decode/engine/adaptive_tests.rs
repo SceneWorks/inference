@@ -2641,7 +2641,8 @@ fn lookup_cascade_greedy_and_sampled_constrained_json_stop_and_rollback_parity()
         ],
         fallbacks: Vec::new(),
     };
-    let make_mask = || crate::decode::engine::tests::RewindableJson::new(&json, &table, stop_tok as u32);
+    let make_mask =
+        || crate::decode::engine::tests::RewindableJson::new(&json, &table, stop_tok as u32);
 
     // 1. Greedy + JSON constraint + stop token + partial rollback parity.
     let greedy_cfg = GenerationConfig {
@@ -2701,7 +2702,10 @@ fn lookup_cascade_greedy_and_sampled_constrained_json_stop_and_rollback_parity()
     .unwrap();
     assert_eq!(cascade_run.output.tokens, plain_run.output.tokens);
     assert_eq!(cascade_run.output.finish_reason, FinishReason::StopToken);
-    assert_eq!(cascade_run.committed_cache_len, plain_run.committed_cache_len);
+    assert_eq!(
+        cascade_run.committed_cache_len,
+        plain_run.committed_cache_len
+    );
     let adaptive = cascade_run.report.adaptive_speculative.unwrap();
     assert!(
         adaptive.lookup_cascade_steps > 0,
@@ -2767,8 +2771,8 @@ fn lookup_cascade_greedy_and_sampled_constrained_json_stop_and_rollback_parity()
             .map(|&t| table.pieces[t as usize].as_str())
             .collect();
         if srun.output.finish_reason == FinishReason::StopToken {
-            let v: serde_json::Value =
-                serde_json::from_str(&stext).expect("sampled constrained output must be valid JSON");
+            let v: serde_json::Value = serde_json::from_str(&stext)
+                .expect("sampled constrained output must be valid JSON");
             assert!(v["a"].is_string() && v["b"].is_string());
         }
         sampled_cascade_steps += srun
@@ -2788,11 +2792,12 @@ fn lookup_cascade_greedy_and_sampled_constrained_json_stop_and_rollback_parity()
     //     preserve the exact target distribution (never distorting probabilities toward the
     //     looked-up token when the target prefers another token).
     let dist_prompt = vec![2, 3, 4, 5, 2, 3, 4, 5, 0, 2, 3, 4]; // pushing first=5 completes `[2,3,4,5]`!
-    // Position 0 (first token) strongly prefers 5 -> completes 4-token match `[2,3,4,5]`.
-    // Position 1 strongly prefers 4 (NOT the looked-up continuation 2!) -> cascade proposes 2,
-    // rejection sampling rejects 2 and resamples ~4 with high probability.
+                                                                // Position 0 (first token) strongly prefers 5 -> completes 4-token match `[2,3,4,5]`.
+                                                                // Position 1 strongly prefers 4 (NOT the looked-up continuation 2!) -> cascade proposes 2,
+                                                                // rejection sampling rejects 2 and resamples ~4 with high probability.
     let dist_seq = vec![5, 4, 4, 4];
-    let dist_target = ScriptedTarget::new(vocab, dist_prompt.len(), dist_seq.clone(), clock.clone());
+    let dist_target =
+        ScriptedTarget::new(vocab, dist_prompt.len(), dist_seq.clone(), clock.clone());
     let mut plain_tok1_is_4 = 0usize;
     let mut cascade_tok1_is_4 = 0usize;
     let mut cascade_fired = 0usize;
@@ -2879,7 +2884,7 @@ fn lookup_cascade_greedy_and_sampled_constrained_json_stop_and_rollback_parity()
     let mut m = make_mask();
     m.accept(0); // "{"
     m.accept(1); // "\"a\":\"" -> inside string, token 0 ("{") is valid? No, wait: "{" IS a valid char in JSON string!
-    // Use Forbid-style rejection: advance to `{"a":"x","b":"x"}` where ONLY stop token 8 is allowed.
+                 // Use Forbid-style rejection: advance to `{"a":"x","b":"x"}` where ONLY stop token 8 is allowed.
     m.accept(2); // "x"
     m.accept(6); // "\",\"b\":\""
     m.accept(2); // "x"
@@ -2893,8 +2898,15 @@ fn lookup_cascade_greedy_and_sampled_constrained_json_stop_and_rollback_parity()
         &[stop_tok],
         Some(&mut m),
     );
-    assert_eq!(res, None, "invalid constrained continuation must fall through");
-    assert_eq!(m.checkpoint(), cp_before, "constraint must be rewound on miss");
+    assert_eq!(
+        res, None,
+        "invalid constrained continuation must fall through"
+    );
+    assert_eq!(
+        m.checkpoint(),
+        cp_before,
+        "constraint must be rewound on miss"
+    );
 }
 
 /// SW-7360 step-0 fast path: on a timed `Auto` run (`probing_plain() == true`), a >= 4-token

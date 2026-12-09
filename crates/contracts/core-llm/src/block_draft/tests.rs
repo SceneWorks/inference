@@ -1127,7 +1127,11 @@ fn distilled_dflash2_rejects_unmerged_lora_tensors_and_fits_q8_and_q4_alignment(
         // Every quantized matrix satisfies both MLX (group_size = 64) and Candle/CUDA (Q8_0 = 32,
         // Q4_K = 256) load-time quantization input-dimension alignment.
         let quantized = cfg.quantized_matrices();
-        assert_eq!(quantized.len(), 47, "{label}: fc + 9*5 layer projs + selector");
+        assert_eq!(
+            quantized.len(),
+            47,
+            "{label}: fc + 9*5 layer projs + selector"
+        );
         for q_name in &quantized {
             let shape = shape_of(q_name).expect("quantized matrix in tensors");
             assert_eq!(shape.len(), 2, "{label} {q_name}");

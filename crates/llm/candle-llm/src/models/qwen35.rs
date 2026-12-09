@@ -3289,7 +3289,11 @@ impl Qwen35Cache {
                     .as_ref()
                     .map_or(0, PagedKvCache::reserved_bytes),
             )
-            .saturating_add(self.tree_workspace.as_ref().map_or(0, TreeGraphWorkspace::bytes))
+            .saturating_add(
+                self.tree_workspace
+                    .as_ref()
+                    .map_or(0, TreeGraphWorkspace::bytes),
+            )
             .saturating_add(self.qwen4.as_ref().map_or(0, qwen4::State::bytes));
         let rank1_mem = self
             .tp_rank1
@@ -6051,11 +6055,7 @@ impl Qwen35Model {
         }
     }
 
-    fn build_growing_rank_cache(
-        &self,
-        device: &Device,
-        max_checkpoints: usize,
-    ) -> Qwen35Cache {
+    fn build_growing_rank_cache(&self, device: &Device, max_checkpoints: usize) -> Qwen35Cache {
         let shape = self.recurrent_shape_on(device);
         let layers = self
             .visits
@@ -6091,7 +6091,9 @@ impl Qwen35Model {
         let mut cache = self.build_growing_rank_cache(&self.device, max_checkpoints);
         if let Qwen35Stack::Tp2(tp) = &self.stack {
             let dev1 = &tp.group.devices()[1];
-            cache.tp_rank1 = Some(Box::new(self.build_growing_rank_cache(dev1, max_checkpoints)));
+            cache.tp_rank1 = Some(Box::new(
+                self.build_growing_rank_cache(dev1, max_checkpoints),
+            ));
         }
         cache
     }
@@ -6200,13 +6202,7 @@ impl Qwen35Model {
                 Qwen35LayerCache::Delta(Box::new(Self::delta_slot(&shape, max_checkpoints)))
             } else {
                 Qwen35LayerCache::StaticAttn(StaticKvCache::new(
-                    1,
-                    1,
-                    kv_heads,
-                    head_dim,
-                    capacity,
-                    self.dtype,
-                    device,
+                    1, 1, kv_heads, head_dim, capacity, self.dtype, device,
                 )?)
             });
         }
@@ -6639,7 +6635,10 @@ impl Qwen35Model {
                 } = cache;
                 let pos0 = pos0.as_ref().expect("checked above");
                 let rank1 = tp_rank1.as_deref_mut().expect("validated TP=2 cache");
-                let pos1 = rank1.positions.as_ref().expect("TP=2 rank1 device positions");
+                let pos1 = rank1
+                    .positions
+                    .as_ref()
+                    .expect("TP=2 rank1 device positions");
                 let (cos0, sin0) = self
                     .device_rope
                     .cos_sin(&pos0.rope_positions(s)?, self.dtype)?;
@@ -6892,14 +6891,7 @@ impl Qwen35Model {
                 .as_deref_mut()
                 .and_then(|r| r.qwen4.as_mut())
                 .ok_or_else(DecoderLayer::mismatch)?;
-            return qwen4.stage_pair(
-                state0,
-                state1,
-                ids,
-                embed,
-                self.dtype,
-                &tp.group,
-            );
+            return qwen4.stage_pair(state0, state1, ids, embed, self.dtype, &tp.group);
         }
         let state = cache.qwen4.as_mut().ok_or_else(DecoderLayer::mismatch)?;
         qwen4.stage(state, ids, embed, self.dtype, &self.device)
@@ -8195,7 +8187,12 @@ impl Qwen35Model {
                 (Mixer::Delta(d), Qwen35LayerCache::Delta(c)) => {
                     if d.f32_gate.is_some()
                         || c.ring_spec().is_none()
-                        || !tree_verify_serves_layer(device, d.conv_kernel, d.head_k_dim, padded_rows)
+                        || !tree_verify_serves_layer(
+                            device,
+                            d.conv_kernel,
+                            d.head_k_dim,
+                            padded_rows,
+                        )
                     {
                         return Ok(false);
                     }
@@ -9388,10 +9385,8 @@ impl Qwen35Model {
                 format!("{prefix}.{s}")
             }
         };
-        let stream_modelopt = matches!(
-            stack_source,
-            StackSource::Sequential { modelopt: true, .. }
-        );
+        let stream_modelopt =
+            matches!(stack_source, StackSource::Sequential { modelopt: true, .. });
         let modelopt =
             stream_modelopt || crate::modelopt::is_modelopt_checkpoint(w_access.as_ref());
         let dense_format = scale_less_format(modelopt, format);

@@ -1362,10 +1362,7 @@ pub(crate) mod cuda {
     }
 
     /// Hold `enable_cuda_graph_htod_cache` guards across primary and all extra rank devices.
-    pub(crate) fn enable_htod_caches(
-        primary: &CudaDevice,
-        extra: &[CudaDevice],
-    ) -> impl Sized {
+    pub(crate) fn enable_htod_caches(primary: &CudaDevice, extra: &[CudaDevice]) -> impl Sized {
         let mut guards = Vec::with_capacity(1 + extra.len());
         guards.push(primary.enable_cuda_graph_htod_cache());
         for dev in extra {
@@ -1494,10 +1491,8 @@ pub(crate) mod cuda {
                     let mut params =
                         std::mem::MaybeUninit::<sys::CUDA_MEM_ALLOC_NODE_PARAMS>::uninit();
                     // SAFETY: `node` is a mem-alloc node of `graph` and `params` is writable.
-                    if ok(unsafe {
-                        sys::cuGraphMemAllocNodeGetParams(node, params.as_mut_ptr())
-                    })
-                    .is_ok()
+                    if ok(unsafe { sys::cuGraphMemAllocNodeGetParams(node, params.as_mut_ptr()) })
+                        .is_ok()
                     {
                         // SAFETY: the query returned CUDA_SUCCESS, so `params` is initialized.
                         allocated.insert(unsafe { params.assume_init() }.dptr);
@@ -1601,7 +1596,8 @@ pub(crate) mod cuda {
                     stream: peer_stream,
                 };
                 // SAFETY: `peer.exec` was just instantiated in `peer.stream`'s context.
-                if let Err(e) = ok(unsafe { sys::cuGraphUpload(peer.exec, peer.stream.cu_stream()) })
+                if let Err(e) =
+                    ok(unsafe { sys::cuGraphUpload(peer.exec, peer.stream.cu_stream()) })
                 {
                     eprintln!("[cuda-graph] peer upload failed: {e:?}");
                     graph.peer_graphs.push(peer);
@@ -1745,9 +1741,13 @@ pub(crate) mod cuda {
                 }
                 // SAFETY: `extra`'s context is bound and synchronized above; trim releases only
                 // unused graph memory on that device.
-                let status = unsafe { sys::cuDeviceGraphMemTrim(extra_stream.context().cu_device()) };
+                let status =
+                    unsafe { sys::cuDeviceGraphMemTrim(extra_stream.context().cu_device()) };
                 if status != sys::CUresult::CUDA_SUCCESS {
-                    tracing::warn!(?status, "Could not trim unused CUDA graph memory on extra device");
+                    tracing::warn!(
+                        ?status,
+                        "Could not trim unused CUDA graph memory on extra device"
+                    );
                 }
             }
             let _ = self.stream.context().bind_to_thread();
@@ -3266,18 +3266,95 @@ mod tests {
     fn host_ptr_in_ranges_validates_bounds_and_overflow() {
         let ranges = [(0x1000usize, 0x1040usize), (0x4000usize, 0x4100usize)];
         // Exact full range, interior slice, and in-bounds x_offset match.
-        assert!(host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 0, 0, 0, 0x40, &ranges));
-        assert!(host_ptr_in_ranges(0x1010 as *const std::ffi::c_void, 0, 0, 0, 0x10, &ranges));
-        assert!(host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 0x30, 0, 0, 0x10, &ranges));
-        assert!(host_ptr_in_ranges(0x40f0 as *const std::ffi::c_void, 0, 0, 0, 0x10, &ranges));
+        assert!(host_ptr_in_ranges(
+            0x1000 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            0x40,
+            &ranges
+        ));
+        assert!(host_ptr_in_ranges(
+            0x1010 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            0x10,
+            &ranges
+        ));
+        assert!(host_ptr_in_ranges(
+            0x1000 as *const std::ffi::c_void,
+            0x30,
+            0,
+            0,
+            0x10,
+            &ranges
+        ));
+        assert!(host_ptr_in_ranges(
+            0x40f0 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            0x10,
+            &ranges
+        ));
         // Out-of-bounds (1 byte before start, 1 byte past end, x_offset overflow, non-zero y/z).
-        assert!(!host_ptr_in_ranges(0x0fff as *const std::ffi::c_void, 0, 0, 0, 0x10, &ranges));
-        assert!(!host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 0, 0, 0, 0x41, &ranges));
-        assert!(!host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 0x31, 0, 0, 0x10, &ranges));
-        assert!(!host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 0, 1, 0, 0x10, &ranges));
-        assert!(!host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 0, 0, 1, 0x10, &ranges));
-        assert!(!host_ptr_in_ranges(0x1030 as *const std::ffi::c_void, 0, 0, 0, 0x11, &ranges));
-        assert!(!host_ptr_in_ranges(0x2000 as *const std::ffi::c_void, 0, 0, 0, 0x10, &ranges));
+        assert!(!host_ptr_in_ranges(
+            0x0fff as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            0x10,
+            &ranges
+        ));
+        assert!(!host_ptr_in_ranges(
+            0x1000 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            0x41,
+            &ranges
+        ));
+        assert!(!host_ptr_in_ranges(
+            0x1000 as *const std::ffi::c_void,
+            0x31,
+            0,
+            0,
+            0x10,
+            &ranges
+        ));
+        assert!(!host_ptr_in_ranges(
+            0x1000 as *const std::ffi::c_void,
+            0,
+            1,
+            0,
+            0x10,
+            &ranges
+        ));
+        assert!(!host_ptr_in_ranges(
+            0x1000 as *const std::ffi::c_void,
+            0,
+            0,
+            1,
+            0x10,
+            &ranges
+        ));
+        assert!(!host_ptr_in_ranges(
+            0x1030 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            0x11,
+            &ranges
+        ));
+        assert!(!host_ptr_in_ranges(
+            0x2000 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            0x10,
+            &ranges
+        ));
         // Overflow, null pointer, empty ranges, and degenerate ranges rejected.
         assert!(!host_ptr_in_ranges(
             usize::MAX as *const std::ffi::c_void,
@@ -3295,8 +3372,22 @@ mod tests {
             16,
             &[(0, usize::MAX)],
         ));
-        assert!(!host_ptr_in_ranges(std::ptr::null(), 0, 0, 0, 0, &[(0, 64)]));
-        assert!(!host_ptr_in_ranges(0x1000 as *const std::ffi::c_void, 0, 0, 0, 16, &[]));
+        assert!(!host_ptr_in_ranges(
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            &[(0, 64)]
+        ));
+        assert!(!host_ptr_in_ranges(
+            0x1000 as *const std::ffi::c_void,
+            0,
+            0,
+            0,
+            16,
+            &[]
+        ));
         assert!(!host_ptr_in_ranges(
             0x1000 as *const std::ffi::c_void,
             0,

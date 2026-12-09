@@ -2868,7 +2868,8 @@ fn lookup_cascade_greedy_and_sampled_constrained_json_stop_and_rollback_parity()
         ],
         fallbacks: Vec::new(),
     };
-    let make_mask = || crate::decode::engine::tests::RewindableJson::new(&json, &table, stop_tok as u32);
+    let make_mask =
+        || crate::decode::engine::tests::RewindableJson::new(&json, &table, stop_tok as u32);
 
     // 1. Greedy + JSON constraint + stop token + partial rollback parity.
     let greedy_cfg = GenerationConfig {
@@ -3002,8 +3003,8 @@ fn lookup_cascade_greedy_and_sampled_constrained_json_stop_and_rollback_parity()
             .map(|&t| table.pieces[t as usize].as_str())
             .collect();
         if srun.output.finish_reason == FinishReason::StopToken {
-            let v: serde_json::Value =
-                serde_json::from_str(&stext).expect("sampled constrained output must be valid JSON");
+            let v: serde_json::Value = serde_json::from_str(&stext)
+                .expect("sampled constrained output must be valid JSON");
             assert!(v["a"].is_string() && v["b"].is_string());
         }
         sampled_cascade_steps += srun
@@ -3021,7 +3022,8 @@ fn lookup_cascade_greedy_and_sampled_constrained_json_stop_and_rollback_parity()
     // 2b. Exact stochastic distribution check under lookup cascade.
     let dist_prompt = vec![2, 3, 4, 5, 2, 3, 4, 5, 0, 2, 3, 4];
     let dist_seq = vec![5, 4, 4, 4];
-    let dist_target = ScriptedTarget::new(vocab, dist_prompt.len(), dist_seq.clone(), clock.clone());
+    let dist_target =
+        ScriptedTarget::new(vocab, dist_prompt.len(), dist_seq.clone(), clock.clone());
     let mut plain_tok1_is_4 = 0usize;
     let mut cascade_tok1_is_4 = 0usize;
     let mut cascade_fired = 0usize;
@@ -3128,8 +3130,15 @@ fn lookup_cascade_greedy_and_sampled_constrained_json_stop_and_rollback_parity()
         &[stop_tok],
         Some(&mut m),
     );
-    assert_eq!(res, None, "invalid constrained continuation must fall through");
-    assert_eq!(m.checkpoint(), cp_before, "constraint must be rewound on miss");
+    assert_eq!(
+        res, None,
+        "invalid constrained continuation must fall through"
+    );
+    assert_eq!(
+        m.checkpoint(),
+        cp_before,
+        "constraint must be rewound on miss"
+    );
 }
 
 /// SW-7360: Candle/CUDA graph shape discipline — when CUDA graphs are enabled, lookup cascade

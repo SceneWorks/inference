@@ -2468,27 +2468,24 @@ where
         } else {
             cascade_depth
         };
-        let cascade_drafts = if cascade_cap > 0
-            && !demoted
-            && !forced_jump
-            && (use_primary || probing)
-        {
-            lookup_cascade_sam
-                .as_mut()
-                .and_then(|sam| {
-                    propose_lookup_cascade(
-                        sam,
-                        &history,
-                        cascade_cap,
-                        1,
-                        &config.stop_tokens,
-                        constraint.as_deref_mut(),
-                    )
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let cascade_drafts =
+            if cascade_cap > 0 && !demoted && !forced_jump && (use_primary || probing) {
+                lookup_cascade_sam
+                    .as_mut()
+                    .and_then(|sam| {
+                        propose_lookup_cascade(
+                            sam,
+                            &history,
+                            cascade_cap,
+                            1,
+                            &config.stop_tokens,
+                            constraint.as_deref_mut(),
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
         let lookup_cascade = !cascade_drafts.is_empty();
         // A block draft is committed every step it is not paused for; the others once they propose.
         let proposer_needs_steps = match kind {
@@ -3091,37 +3088,30 @@ pub(crate) fn propose_lookup_cascade(
     stop_tokens: &[i32],
     constraint: Option<&mut (dyn RewindableConstraintMask + '_)>,
 ) -> Option<Vec<i32>> {
-    core_llm::propose_lookup_cascade(
-        sam,
-        history,
-        max_drafts,
-        min_drafts,
-        stop_tokens,
-        |cand| {
-            let Some(c) = constraint else {
-                return cand.len();
-            };
-            let cp = c.checkpoint();
-            let mut valid_len = 0usize;
-            for &tok in cand {
-                let allow = c.allowed();
-                let allowed = usize::try_from(tok)
-                    .ok()
-                    .and_then(|idx| allow.get(idx).copied())
-                    .unwrap_or(false);
-                if !allowed {
-                    break;
-                }
-                valid_len += 1;
-                if stop_tokens.contains(&tok) {
-                    break;
-                }
-                c.accept(tok);
+    core_llm::propose_lookup_cascade(sam, history, max_drafts, min_drafts, stop_tokens, |cand| {
+        let Some(c) = constraint else {
+            return cand.len();
+        };
+        let cp = c.checkpoint();
+        let mut valid_len = 0usize;
+        for &tok in cand {
+            let allow = c.allowed();
+            let allowed = usize::try_from(tok)
+                .ok()
+                .and_then(|idx| allow.get(idx).copied())
+                .unwrap_or(false);
+            if !allowed {
+                break;
             }
-            c.rewind(cp);
-            valid_len
-        },
-    )
+            valid_len += 1;
+            if stop_tokens.contains(&tok) {
+                break;
+            }
+            c.accept(tok);
+        }
+        c.rewind(cp);
+        valid_len
+    })
 }
 
 fn clock_elapsed_ns(clock: Option<&dyn DecodeClock>, started: Option<std::time::Duration>) -> u64 {

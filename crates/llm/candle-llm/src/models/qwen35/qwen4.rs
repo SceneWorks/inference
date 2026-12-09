@@ -468,7 +468,15 @@ impl LayerStreams {
     ) -> Result<Self> {
         let count = qwen4.residual_streams.count;
         let residual = |name: &str| {
-            GatedResidual::load_on(w, &format!("{layer}.{name}"), cfg, count, dtype, true, device)
+            GatedResidual::load_on(
+                w,
+                &format!("{layer}.{name}"),
+                cfg,
+                count,
+                dtype,
+                true,
+                device,
+            )
         };
         Ok(Self {
             attention: residual("attn_hyper_connection")?,
@@ -678,8 +686,14 @@ impl GroupIndex {
         dtype: DType,
         device: &Device,
     ) -> Result<Self> {
-        let norm =
-            |name: &str| norm_weight_on(w, format!("{prefix}.{name}.weight"), &[sparse.head_dim], device);
+        let norm = |name: &str| {
+            norm_weight_on(
+                w,
+                format!("{prefix}.{name}.weight"),
+                &[sparse.head_dim],
+                device,
+            )
+        };
         let qk_key = format!("{prefix}.index_qk_proj.weight");
         let qk = if device.same_device(w.device()) {
             w.linear(&qk_key, dtype, None)?
@@ -1904,7 +1918,12 @@ impl Head {
         let count = qwen4.residual_streams.count;
         let hidden = cfg.hidden_size as usize;
         let norm = |name: &str, shape: &[usize]| {
-            norm_weight_on(w, format!("mtp.pre_fc_norm_{name}.weight"), shape, w.device())
+            norm_weight_on(
+                w,
+                format!("mtp.pre_fc_norm_{name}.weight"),
+                shape,
+                w.device(),
+            )
         };
         Ok(Self {
             embedding: projection("mtp.fc_embedding.weight")?,
