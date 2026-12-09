@@ -15,7 +15,8 @@ pin this setup:
    the OS when a job dies) and re-checked once the lock is held: a job that waited finds the
    file the other job staged instead of downloading it again;
 3. authenticates every file of the subfolder against the Hub's LFS SHA-256 / Git blob digests
-   (scripts/ci/pinned_hub_source.py), whether staged now or already present;
+   (scripts/ci/pinned_hub_source.py), whether staged now or already present; a declared gated source with missing files needs
+   an explicitly enabled download and the runner's existing Hugging Face credential;
 4. appends `NAME=<snapshot>/<subfolder>` for each slot and the receipt path to `GITHUB_ENV`.
 
 `<hub>` is `MODEL_PROOF_HUB_ROOT` (the runner's model root, `~` expanded, real path). No model is
@@ -338,7 +339,7 @@ def snapshot_versions(snapshot: Path, files) -> tuple:
 
 
 def stage(snapshots: dict[str, dict], hub: Path, *, manifest=pinned_manifest, fetch=None,
-          verify=verify_pinned_hub_files, free_bytes=None, native_home=None) -> dict:
+          verify=verify_pinned_hub_files, free_bytes=None, native_home=None, gated_token=None) -> dict:
     """Fetch every absent pinned file, then authenticate every pinned file; return the receipt."""
     if fetch is None:
         from scripts.ci.flux1_conditional_asset_inventory import fetch_pinned as fetch
@@ -348,9 +349,11 @@ def stage(snapshots: dict[str, dict], hub: Path, *, manifest=pinned_manifest, fe
     inventories = {}
     for name, pin in sorted(snapshots.items()):
         repository, revision, subfolder = pin["repository"], pin["revision"], pin["subfolder"]
-        key = (repository, revision)
+        gated = pin.get("gated", False)
+        key = (repository, revision, gated)
         if key not in inventories:
-            inventories[key] = manifest(repository, revision)[2]
+            inventories[key] = (manifest(repository, revision, gated=True) if gated
+                                else manifest(repository, revision))[2]
         inventory = inventories[key]
         files = pinned_files(inventory, subfolder)
         if native_home is not None:
@@ -369,6 +372,9 @@ def stage(snapshots: dict[str, dict], hub: Path, *, manifest=pinned_manifest, fe
             if not _asset_present(base / file, hub):
                 _guard_lock(staging_lock_path(hub, repository, revision, file), hub)
                 absent[file] = identity
+        if gated and absent and not gated_token:
+            raise ValueError(f"pre-provision gated snapshot {repository}@{revision} in the runner Hub cache: "
+                             + ", ".join(sorted(absent)))
         plans.append((name, pin, base, files, absent))
     # Aliased environment slots may point at the same immutable snapshot. Charge its
     # missing bytes once, just as the per-file placement lock downloads them once.
@@ -401,8 +407,11 @@ def stage(snapshots: dict[str, dict], hub: Path, *, manifest=pinned_manifest, fe
                                   without_hardlinks=partial(_publish_verified_symlink, hub=hub,
                                                             blobs=base.parent.parent / "blobs"))
                 try:
+                    options = {digest_arg: identity["digest"]}
+                    if pin.get("gated"):
+                        options["token"] = gated_token
                     _, _, _, placed = fetch(url, destination, expected_bytes=size, publish=publish,
-                                            **{digest_arg: identity["digest"]})
+                                            **options)
                 except FileExistsError:
                     # A peer using the Hub outside this stager can win before the
                     # transfer starts. The whole-snapshot check below authenticates it.
@@ -417,7 +426,8 @@ def stage(snapshots: dict[str, dict], hub: Path, *, manifest=pinned_manifest, fe
             with native_directory(native_home, base / pin["subfolder"]) as fd:
                 check_native_leaves(fd, (Path(file).name for file in files))
         members = tuple(sorted(files))
-        key = (pin["repository"], pin["revision"], pin["subfolder"], members)
+        gated = pin.get("gated", False)
+        key = (pin["repository"], pin["revision"], pin["subfolder"], members, gated)
         before = snapshot_versions(base, files)
         prior = authenticated.get(key)
         if prior is not None and prior[0] == before:
@@ -425,7 +435,8 @@ def stage(snapshots: dict[str, dict], hub: Path, *, manifest=pinned_manifest, fe
             print(f"reusing this batch's authenticated snapshot for {name}: "
                   f"{pin['repository']}@{pin['revision']}/{pin['subfolder']}", flush=True)
         else:
-            verified = verify(pin["repository"], pin["revision"], base, members)
+            verified = (verify(pin["repository"], pin["revision"], base, members, gated=True) if gated
+                        else verify(pin["repository"], pin["revision"], base, members))
             after = snapshot_versions(base, files)
             if before != after:
                 raise ValueError("snapshot changed during content verification")
@@ -452,7 +463,10 @@ def main() -> int:
         raise ValueError("GitHub Actions environment file and RUNNER_TEMP are required")
     hub = hub_root(env, plan)
     home = runner_account_home() if uses_native_hub(plan) else None
-    receipt = {"hub_root": str(hub), "snapshots": stage(snapshots, hub, native_home=home)}
+    token = None
+    if plan.get("request", {}).get("download_missing") is True:
+        token = env.get("MODEL_PROOF_HF_TOKEN") or env.get("HF_TOKEN")
+    receipt = {"hub_root": str(hub), "snapshots": stage(snapshots, hub, native_home=home, gated_token=token)}
     receipt_path = Path(temporary) / "model-proof-hub-snapshots.json"
     receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
     with open(github_env, "a", encoding="utf-8") as out:

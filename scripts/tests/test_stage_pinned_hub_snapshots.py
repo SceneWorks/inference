@@ -52,6 +52,13 @@ class SlotContract(unittest.TestCase):
         with self.assertRaises(ValueError):
             proofs.validate_hub_snapshot_slots(row(SLOTS[0], SLOTS[0]))
 
+    def test_gated_slot_must_have_a_reviewed_pin(self):
+        slot = {"environment": "FULL", "pin": MLX, "gated": True}
+        bound = proofs.bind_hub_snapshots((row(slot, required=("FULL",)),), {})
+        self.assertIs(bound["FULL"]["gated"], True)
+        with self.assertRaisesRegex(ValueError, "allowlisted pin"):
+            proofs.validate_hub_snapshot_slots(row({"environment": "FULL", "request_bound": True, "gated": True}))
+
     def test_pin_grammar_parses_repository_revision_and_subfolder(self):
         self.assertEqual(proofs.parse_hub_pin(MLX + "/q8"),
                          {"repository": "SceneWorks/qwen3.8-27b-abliterated-mlx", "revision": REV, "subfolder": "q8"})
@@ -169,6 +176,39 @@ class Staging(unittest.TestCase):
     def stage(self, hub, calls, free=10**15):
         return staging.stage({"PLAIN": self.PIN}, hub, manifest=self.manifest, fetch=self.fetcher(calls),
                              verify=self.verify, free_bytes=lambda path: free)
+
+    def test_gated_missing_bytes_only_fetch_with_the_runner_credential(self):
+        pin = {"PLAIN": dict(self.PIN, gated=True)}
+        calls = []
+
+        def manifest(repository, revision, *, gated):
+            self.assertIs(gated, True)
+            return self.manifest(repository, revision)
+
+        def fetch(*args, token, **kwargs):
+            self.assertEqual(token, "example-credential")
+            return self.fetcher(calls)(*args, **kwargs)
+
+        def verify(repository, revision, snapshot, files, *, gated):
+            self.assertIs(gated, True)
+            metadata = json.dumps({
+                "id": repository, "sha": revision, "private": False, "gated": "auto",
+                "siblings": [sibling(name, data) for name, data in self.FILES.items()],
+            }).encode()
+            with patch("scripts.ci.pinned_hub_source.urllib.request.urlopen", return_value=io.BytesIO(metadata)):
+                return verify_pinned_hub_files(repository, revision, snapshot, files, gated=True)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            hub = Path(temporary)
+            settings = dict(manifest=manifest, fetch=fetch, verify=verify, free_bytes=lambda _: 10**15)
+            with self.assertRaisesRegex(ValueError, "pre-provision gated snapshot"):
+                staging.stage(pin, hub, **settings)
+            self.assertEqual(calls, [])
+            staged = staging.stage(pin, hub, gated_token="example-credential", **settings)
+            self.assertEqual(len(staged["PLAIN"]["fetched"]), 2)
+            reused = staging.stage(pin, hub, **settings)
+            self.assertEqual(reused["PLAIN"]["fetched"], [])
+            self.assertEqual(staged["PLAIN"]["files"], reused["PLAIN"]["files"])
 
     def test_aliased_snapshot_slots_verify_and_charge_missing_bytes_once(self):
         with tempfile.TemporaryDirectory() as temporary:

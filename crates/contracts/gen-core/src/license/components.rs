@@ -562,6 +562,22 @@ pub const IDEOGRAM_4_TURBOTIME_LORA: ComponentLicense = ComponentLicense {
     retrieved: "2026-08-02",
 };
 
+/// `ideogram-ai/Ideogram-4.6-dev`, including the transformer, text encoder and VAE.
+/// The attribution is the exact §3(iii) wording from the 4.6 agreement.
+pub const IDEOGRAM_4_6_DEV: ComponentLicense = ComponentLicense {
+    component: "ideogram_4_6_dev",
+    source_url: "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev",
+    gated: true,
+    declared: "ideogram-4-6-non-commercial",
+    family: "ideogram-4-6-non-commercial",
+    attribution: Some(
+        "Ideogram 4.6 is provided under and subject to the Ideogram Non-Commercial Model Agreement \
+         available at https://github.com/ideogram-oss/ideogram4.6/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL. \
+         All rights reserved. Copyright © Ideogram, Inc.",
+    ),
+    retrieved: "2026-12-09",
+};
+
 /// `InstantX/InstantID` — the IdentityNet ControlNet and IP-Adapter of the identity overlay.
 pub const INSTANTID: ComponentLicense = ComponentLicense {
     component: "instantid",
@@ -1434,6 +1450,7 @@ pub const MEDIA_COMPONENT_LICENSES: &[ComponentLicense] = &[
     GEMMA_3_12B_IT,
     GPT_OSS_20B,
     HYPER_SD_FLUX1_DEV_8STEPS_LORA,
+    IDEOGRAM_4_6_DEV,
     IDEOGRAM_4_FP8,
     IDEOGRAM_4_TURBOTIME_LORA,
     INSTANTID,
@@ -1512,7 +1529,7 @@ mod tests {
         // The sync preserves the 77 shared rows plus all three FLUX3 and all three MOSS rows;
         // sc-24213 adds Supra2-IMG, Flan-T5-Base and sd-vae-ft-mse: 83 -> 86. SW-7099 adds
         // MiniMax-H3-Image-PE: 87. SW-7090 adds MiniMax-H3-Image: 88.
-        assert_eq!(MEDIA_COMPONENT_LICENSES.len(), 88);
+        assert_eq!(MEDIA_COMPONENT_LICENSES.len(), 89);
         for row in MEDIA_COMPONENT_LICENSES {
             assert_eq!(
                 resolve_component(MEDIA_COMPONENT_LICENSES, row.component),
@@ -1630,6 +1647,7 @@ mod tests {
                 "flux3_image_klein_base",
                 "gemma_2_2b_it",
                 "gemma_3_12b_it",
+                "ideogram_4_6_dev",
                 "ideogram_4_fp8",
                 "krea_2_raw",
                 "krea_2_turbo",
@@ -1917,6 +1935,8 @@ mod tests {
         // docs/licensing/sc-24213-supra2-img-licence-evidence.md. SW-7099 read the
         // MiniMax-H3-Image LICENSE and the PE card on 2026-11-10; see
         // docs/licensing/sw-7099-minimax-h3-image-pe-licence-evidence.md.
+        // SW-7485 read the pinned Ideogram 4.6 license on 2026-12-09. See
+        // docs/licensing/sw-7485-ideogram-4-6-licence-evidence.md.
         const EVIDENCE_PACK_DATES: &[&str] = &[
             "2026-08-02",
             "2026-08-12",
@@ -1928,6 +1948,7 @@ mod tests {
             "2026-10-18",
             "2026-10-20",
             "2026-11-10",
+            "2026-12-09",
         ];
         for row in MEDIA_COMPONENT_LICENSES {
             assert!(

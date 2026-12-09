@@ -345,6 +345,7 @@ jobs:
         shell: bash
         env:
           MODEL_PROOF_HUB_ROOT: ${{ inputs.backend == 'mlx' && vars.MLX_GEN_MODELS_ROOT || vars.CANDLE_GEN_MODELS_ROOT }}
+          MODEL_PROOF_HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           if [[ "$RUNNER_OS" == macOS ]]; then PYTHON=python3.12; else PYTHON="$REVIEWED_PYTHON"; fi
           "$PYTHON" -I "scripts/ci/$MODEL_PROOF_SCRIPT" --plan --backend "$MODEL_PROOF_BACKEND" --request-env MODEL_PROOF_REQUEST --expected-sha "$GITHUB_SHA" > "$RUNNER_TEMP/model-proof-plan.json"

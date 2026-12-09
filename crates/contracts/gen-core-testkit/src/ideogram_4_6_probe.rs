@@ -1,0 +1,184 @@
+//! Shared real-weight workflow for the two registered Ideogram 4.6 providers.
+
+use std::path::Path;
+
+use gen_core::{
+    Conditioning, GenerationOutput, GenerationRequest, Generator, Ideogram46Extension, Image,
+    Progress,
+};
+
+const STEPS: u32 = 12;
+const SEED: u64 = 42;
+
+pub fn run(generator: &dyn Generator, output: &Path) {
+    assert_eq!(generator.descriptor().id, "ideogram_4_6_dev");
+    let base = GenerationRequest {
+        prompt: "A red ceramic vase beside a square blue book on an ochre tabletop.".into(),
+        width: 288,
+        height: 256,
+        seed: Some(SEED),
+        ..Default::default()
+    };
+    save(
+        output,
+        "generation.png",
+        render(generator, &base, (288, 256)),
+    );
+
+    let first = reference(300, 264, false);
+    let second = reference(300, 264, true);
+    save(output, "reference-1.png", first.clone());
+    save(output, "reference-2.png", second.clone());
+
+    let edit = GenerationRequest {
+        prompt: "Replace the square in image 1 with a green circle. Use the color from image 2 if supplied. Preserve the rest of image 1.".into(),
+        width: 0,
+        height: 0,
+        conditioning: vec![Conditioning::Reference {
+            image: first.clone(),
+            strength: None,
+        }],
+        extensions: gen_core::FamilyExtensions {
+            ideogram_4_6: Some(Ideogram46Extension {
+                snapback: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..base
+    };
+    let single = render(generator, &edit, (300, 264));
+    save(output, "single-reference.png", single.clone());
+
+    let multi = GenerationRequest {
+        conditioning: vec![Conditioning::MultiReference {
+            images: vec![first.clone(), second.clone()],
+        }],
+        ..edit.clone()
+    };
+    let raw = render(generator, &multi, (300, 264));
+    assert_ne!(raw, single, "adding the second reference had no effect");
+    save(output, "multiple-references.png", raw.clone());
+
+    let swapped = GenerationRequest {
+        conditioning: vec![Conditioning::MultiReference {
+            images: vec![second, first.clone()],
+        }],
+        ..edit.clone()
+    };
+    let reordered = render(generator, &swapped, (300, 264));
+    assert_ne!(raw, reordered, "reference order had no effect");
+    save(output, "reordered-references.png", reordered);
+
+    let snapback = GenerationRequest {
+        extensions: gen_core::FamilyExtensions::default(),
+        ..multi
+    };
+    let restored = render(generator, &snapback, (300, 264));
+    let raw_matches = matching_pixels(&raw, &first);
+    let restored_matches = matching_pixels(&restored, &first);
+    assert!(
+        restored_matches > raw_matches,
+        "Snapback restored no additional first-reference pixels: {raw_matches} → {restored_matches}"
+    );
+    assert!(
+        restored_matches < 300 * 264,
+        "Snapback erased the entire edit"
+    );
+    save(output, "snapback.png", restored);
+
+    let explicit = GenerationRequest {
+        width: 288,
+        height: 256,
+        ..snapback
+    };
+    save(
+        output,
+        "resized-edit.png",
+        render(generator, &explicit, (288, 256)),
+    );
+
+    let metrics = serde_json::json!({
+        "model": generator.descriptor().id,
+        "seed": SEED,
+        "steps": STEPS,
+        "raw_first_reference_matched_pixels": raw_matches,
+        "snapback_first_reference_matched_pixels": restored_matches
+    });
+    std::fs::write(
+        output.join("metrics.json"),
+        serde_json::to_vec_pretty(&metrics).expect("serialize evidence"),
+    )
+    .expect("write metrics");
+}
+
+fn render(generator: &dyn Generator, request: &GenerationRequest, size: (u32, u32)) -> Image {
+    let mut last_step = 0;
+    let result = generator
+        .generate(request, &mut |progress| {
+            if let Progress::Step { current, total } = progress {
+                assert_eq!(total, STEPS);
+                last_step = current;
+            }
+        })
+        .expect("registered Ideogram 4.6 generation");
+    assert_eq!(last_step, STEPS, "full default schedule did not execute");
+    let GenerationOutput::Images(mut images) = result else {
+        panic!("Ideogram did not return RGB images");
+    };
+    assert_eq!(images.len(), 1);
+    let image = images.remove(0);
+    assert_eq!((image.width, image.height), size);
+    assert_eq!(image.pixels.len(), (size.0 * size.1) as usize * 3);
+    assert!(
+        image.pixels.iter().any(|&v| v != image.pixels[0]),
+        "uniform image"
+    );
+    image
+}
+
+fn reference(width: u32, height: u32, palette: bool) -> Image {
+    let mut pixels = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let color = if (100..195).contains(&x) && (82..178).contains(&y) {
+                if palette {
+                    [26, 135, 77]
+                } else {
+                    [190, 55, 42]
+                }
+            } else if palette {
+                [243, 236, 220]
+            } else {
+                let shade = (y / 16) as u8;
+                [176 + shade, 184 + shade, 195 + shade]
+            };
+            pixels.extend_from_slice(&color);
+        }
+    }
+    Image {
+        width,
+        height,
+        pixels,
+    }
+}
+
+fn matching_pixels(image: &Image, reference: &Image) -> usize {
+    image
+        .pixels
+        .chunks_exact(3)
+        .zip(reference.pixels.chunks_exact(3))
+        .filter(|(pixel, source)| pixel == source)
+        .count()
+}
+
+fn save(output: &Path, name: &str, image: Image) {
+    image::save_buffer(
+        output.join(name),
+        &image.pixels,
+        image.width,
+        image.height,
+        image::ColorType::Rgb8,
+    )
+    .expect("save PNG proof");
+}

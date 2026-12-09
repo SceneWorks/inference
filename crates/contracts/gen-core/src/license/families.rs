@@ -1110,6 +1110,42 @@ pub const IDEOGRAM_4_NON_COMMERCIAL: LicenseFamily = LicenseFamily {
     ],
 };
 
+/// Ideogram 4.6 weight agreement, checked against the December 9, 2026 release.
+/// The small-business grant in §2(b) applies strictly below the threshold in §1(j).
+/// §2(c) requires separate written permission for commercial Model Services.
+pub const IDEOGRAM_4_6_NON_COMMERCIAL: LicenseFamily = LicenseFamily {
+    id: "ideogram-4-6-non-commercial",
+    spdx_id: "LicenseRef-Ideogram-4-6-Non-Commercial",
+    name: "Ideogram 4.6 Non-Commercial Model Agreement",
+    text_url: "https://github.com/ideogram-oss/ideogram4.6/blob/8d4685de27e2ba222dee8c757842c923f4cbb67d/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL",
+    terms: &[
+        LicenseTerm::RevenueCeiling {
+            amount_usd: 1_000_000,
+            boundary: CeilingBoundary::Inclusive,
+        },
+        LicenseTerm::DownstreamRestrictions {
+            family: "ideogram-4-6-non-commercial",
+        },
+        LicenseTerm::DownstreamLicenseCopy {
+            family: "ideogram-4-6-non-commercial",
+        },
+        LicenseTerm::NoticeFileRequired,
+        LicenseTerm::AttributionRequired,
+        LicenseTerm::AcceptableUsePolicy {
+            url: Some("https://ideogram.ai/legal/usage-policy"),
+        },
+        LicenseTerm::DeployerObligation {
+            text: "Commercial Model Services require a separate written agreement with Ideogram.",
+        },
+        LicenseTerm::DeployerObligation {
+            text: "Mark modified files prominently when redistributing model derivatives.",
+        },
+        LicenseTerm::DeployerObligation {
+            text: "Implement appropriate safety measures, including content filters and human oversight.",
+        },
+    ],
+};
+
 /// SAM License, last updated November 19, 2025 — Meta's bespoke licence for SAM 3 (sc-16665).
 ///
 /// Text read at <https://huggingface.co/facebook/sam3/blob/main/LICENSE> on 2026-08-02 under an
@@ -1209,6 +1245,7 @@ pub const LICENSE_FAMILIES: &[LicenseFamily] = &[
     FLUX_KOMMUNITY_V1_0,
     FLUX_NON_COMMERCIAL_V2_1,
     GEMMA_TERMS,
+    IDEOGRAM_4_6_NON_COMMERCIAL,
     IDEOGRAM_4_NON_COMMERCIAL,
     INSIGHTFACE_RESEARCH_ONLY,
     KREA_2_COMMUNITY,
@@ -1248,6 +1285,7 @@ mod tests {
             FLUX_KOMMUNITY_V1_0,
             FLUX_NON_COMMERCIAL_V2_1,
             GEMMA_TERMS,
+            IDEOGRAM_4_6_NON_COMMERCIAL,
             IDEOGRAM_4_NON_COMMERCIAL,
             INSIGHTFACE_RESEARCH_ONLY,
             KREA_2_COMMUNITY,
@@ -1263,7 +1301,7 @@ mod tests {
             STABILITY_AI_COMMUNITY,
             TONGYI_QIANWEN,
         ];
-        assert_eq!(LICENSE_FAMILIES.len(), 24);
+        assert_eq!(LICENSE_FAMILIES.len(), 25);
         assert_eq!(LICENSE_FAMILIES, DECLARED);
 
         for family in LICENSE_FAMILIES {
@@ -1387,9 +1425,13 @@ mod tests {
             ceiling(&KREA_2_COMMUNITY),
             (1_000_000, CeilingBoundary::Inclusive)
         );
+        assert_eq!(
+            ceiling(&IDEOGRAM_4_6_NON_COMMERCIAL),
+            (1_000_000, CeilingBoundary::Inclusive)
+        );
         assert_ne!(ceiling(&STABILITY_AI_COMMUNITY), ceiling(&KREA_2_COMMUNITY));
 
-        // And exactly those three families name one.
+        // Keep the list aligned with the reviewed upstream texts.
         let with_ceiling: Vec<&str> = LICENSE_FAMILIES
             .iter()
             .filter(|f| f.terms.iter().any(|t| t.tag() == "revenue_ceiling"))
@@ -1399,6 +1441,7 @@ mod tests {
             with_ceiling,
             vec![
                 "flux-kommunity-v1-0",
+                "ideogram-4-6-non-commercial",
                 "krea-2-community",
                 "ltx-2-community",
                 "minimax-h3-community",
@@ -1428,6 +1471,7 @@ mod tests {
                 "creativeml-openrail-pp-m",
                 "flux-kommunity-v1-0",
                 "gemma-terms",
+                "ideogram-4-6-non-commercial",
                 "ideogram-4-non-commercial",
                 "ltx-2-community",
                 "meta-sam-license",
@@ -1447,6 +1491,7 @@ mod tests {
                 "flux-kommunity-v1-0",
                 "flux-non-commercial-v2-1",
                 "gemma-terms",
+                "ideogram-4-6-non-commercial",
                 "ideogram-4-non-commercial",
                 "krea-2-community",
                 "llama-3-1-community",
@@ -1467,6 +1512,7 @@ mod tests {
         for id in [
             "flux-kommunity-v1-0",
             "gemma-terms",
+            "ideogram-4-6-non-commercial",
             "ideogram-4-non-commercial",
             "ltx-2-community",
             "meta-sam-license",
@@ -1737,6 +1783,20 @@ mod tests {
                     "downstream_license_copy:gemma-terms",
                     "notice_file_required",
                     "acceptable_use_policy:https://ai.google.dev/gemma/prohibited_use_policy",
+                ],
+            ),
+            (
+                "ideogram-4-6-non-commercial",
+                vec![
+                    "revenue_ceiling:1000000:inclusive",
+                    "downstream_restrictions:ideogram-4-6-non-commercial",
+                    "downstream_license_copy:ideogram-4-6-non-commercial",
+                    "notice_file_required",
+                    "attribution_required",
+                    "acceptable_use_policy:https://ideogram.ai/legal/usage-policy",
+                    "deployer_obligation:Commercial Model Services require a separate wri",
+                    "deployer_obligation:Mark modified files prominently when redistribut",
+                    "deployer_obligation:Implement appropriate safety measures, including",
                 ],
             ),
             (
