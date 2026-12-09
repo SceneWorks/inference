@@ -106,7 +106,7 @@ impl FitGeometry {
         } else {
             pixels
         };
-        let samples = super::resize_u8_window::<u8>(
+        let samples = super::resize_u8_window::<u8, false>(
             input,
             (sw, sh),
             (self.resized.0 as usize, self.resized.1 as usize),

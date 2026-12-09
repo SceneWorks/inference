@@ -172,7 +172,7 @@ fn resize_u8(
     support_radius: f64,
     filter: &dyn Fn(f64) -> f64,
 ) -> crate::Result<Vec<f32>> {
-    resize_u8_window(
+    resize_u8_window::<_, false>(
         src,
         (in_w, in_h),
         (out_w, out_h),
@@ -185,7 +185,7 @@ fn resize_u8(
 
 // Resample only the kept rectangle of a virtual resize. Cover/crop must not allocate an
 // arbitrarily wide/tall intermediate for a narrow input fitted to a landscape output.
-fn resize_u8_window<T: From<u8> + Clone>(
+fn resize_u8_window<T: From<u8> + Clone, const VERTICAL_FIRST: bool>(
     src: &[u8],
     input: (usize, usize),
     resized: (usize, usize),
@@ -216,17 +216,20 @@ fn resize_u8_window<T: From<u8> + Clone>(
     // `pixels.len()` doesn't match `width*height*3`) would otherwise panic deep in the loop with an
     // opaque out-of-bounds index. Fail fast at the top with a clear message (F-007). All three public
     // entry points funnel through here, and this is a no-op for every well-formed image.
-    if src.len() < in_h * in_w * c {
+    let image_len = |width, height| {
+        checked_image_buffer_len(width, height, c)
+            .ok_or_else(|| Error::Msg("resize_u8: image buffer length overflows".into()))
+    };
+    let input_len = image_len(in_w, in_h)?;
+    if src.len() < input_len {
         return Err(Error::Msg(format!(
             "resize_u8: pixel buffer too small — {} bytes for a {in_w}×{in_h} {c}-channel \
-             image (need {})",
-            src.len(),
-            in_h * in_w * c
+             image (need {input_len})",
+            src.len()
         )));
     }
-    let bias = 1i64 << (PRECISION_BITS - 1);
+    let output_len = image_len(out_w, out_h)?;
 
-    // Horizontal pass: (in_h, in_w) -> (in_h, out_w).
     let hcoeffs = quantize_coeffs(&precompute_coeffs_window(
         in_w,
         full_w,
@@ -243,39 +246,79 @@ fn resize_u8_window<T: From<u8> + Clone>(
         support_radius,
         filter,
     ));
+    if VERTICAL_FIRST {
+        let mut vertical = vec![0u8; image_len(in_w, out_h)?];
+        resize_u8_vertical(src, in_w, c, &vcoeffs, 0, &mut vertical);
+        let mut out = vec![T::from(0); output_len];
+        resize_u8_horizontal(&vertical, in_w, c, &hcoeffs, &mut out);
+        return Ok(out);
+    }
+
+    // Horizontal-first cover/crop only allocates the rows touched by the vertical filter.
     let first_row = vcoeffs.iter().map(|(y, _)| *y).min().unwrap_or(0);
     let end_row = vcoeffs
         .iter()
         .map(|(y, weights)| y + weights.len())
         .max()
         .unwrap_or(0);
-    let mut horiz = vec![0u8; (end_row - first_row) * out_w * c];
-    for y in first_row..end_row {
-        for (xx, (xmin, w)) in hcoeffs.iter().enumerate() {
-            for ch in 0..c {
-                let mut acc = bias;
-                for (k, &wk) in w.iter().enumerate() {
-                    acc += src[(y * in_w + xmin + k) * c + ch] as i64 * wk;
-                }
-                horiz[((y - first_row) * out_w + xx) * c + ch] = clip8(acc);
-            }
-        }
-    }
-
-    // Vertical pass: (in_h, out_w) -> (out_h, out_w). Reads the integer-valued horiz samples.
-    let mut out = vec![T::from(0); out_h * out_w * c];
-    for (yy, (ymin, w)) in vcoeffs.iter().enumerate() {
-        for x in 0..out_w {
-            for ch in 0..c {
-                let mut acc = bias;
-                for (k, &wk) in w.iter().enumerate() {
-                    acc += horiz[((ymin + k - first_row) * out_w + x) * c + ch] as i64 * wk;
-                }
-                out[(yy * out_w + x) * c + ch] = T::from(clip8(acc));
-            }
-        }
-    }
+    let row_stride = in_w * c;
+    let mut horizontal = vec![0u8; image_len(out_w, end_row - first_row)?];
+    resize_u8_horizontal(
+        &src[first_row * row_stride..end_row * row_stride],
+        in_w,
+        c,
+        &hcoeffs,
+        &mut horizontal,
+    );
+    let mut out = vec![T::from(0); output_len];
+    resize_u8_vertical(&horizontal, out_w, c, &vcoeffs, first_row, &mut out);
     Ok(out)
+}
+
+fn resize_u8_horizontal<T: From<u8>>(
+    src: &[u8],
+    in_w: usize,
+    channels: usize,
+    coefficients: &[(usize, Vec<i64>)],
+    out: &mut [T],
+) {
+    let bias = 1i64 << (PRECISION_BITS - 1);
+    let rows = src
+        .chunks_exact(in_w * channels)
+        .zip(out.chunks_exact_mut(coefficients.len() * channels));
+    for (src_row, out_row) in rows {
+        for (pixel, (xmin, weights)) in out_row.chunks_exact_mut(channels).zip(coefficients) {
+            for (channel, dst) in pixel.iter_mut().enumerate() {
+                let mut acc = bias;
+                for (offset, &weight) in weights.iter().enumerate() {
+                    acc += i64::from(src_row[(xmin + offset) * channels + channel]) * weight;
+                }
+                *dst = T::from(clip8(acc));
+            }
+        }
+    }
+}
+
+fn resize_u8_vertical<T: From<u8>>(
+    src: &[u8],
+    width: usize,
+    channels: usize,
+    coefficients: &[(usize, Vec<i64>)],
+    first_row: usize,
+    out: &mut [T],
+) {
+    let bias = 1i64 << (PRECISION_BITS - 1);
+    let row_stride = width * channels;
+    for (out_row, (ymin, weights)) in out.chunks_exact_mut(row_stride).zip(coefficients) {
+        let start = (ymin - first_row) * row_stride;
+        for (column, dst) in out_row.iter_mut().enumerate() {
+            let mut acc = bias;
+            for (offset, &weight) in weights.iter().enumerate() {
+                acc += i64::from(src[start + offset * row_stride + column]) * weight;
+            }
+            *dst = T::from(clip8(acc));
+        }
+    }
 }
 
 /// PIL `Image.BICUBIC` resize of a uint8 RGB HWC image. Returns f32 HWC, integer-valued `[0,255]`.
@@ -290,14 +333,23 @@ pub fn resize_bicubic_u8(
     resize_u8(src, in_h, in_w, out_h, out_w, 3, 2.0, &cubic)
 }
 
-/// PIL bicubic resize of an RGB8 image, retaining byte storage throughout both passes.
+/// Pillow 13 RGB bicubic resize, retaining byte storage throughout both passes.
 pub fn resize_bicubic_rgb8(
     src: &[u8],
     input: (usize, usize),
     output: (usize, usize),
 ) -> crate::Result<Vec<u8>> {
     let (out_w, out_h) = output;
-    resize_u8_window(src, input, output, [0, 0, out_w, out_h], 3, 2.0, &cubic)
+    let region = [0, 0, out_w, out_h];
+    // Pillow 13's ImagingResampleInner filters vertically first when height shrinks
+    // by more than twice the width reduction. Clipping the intermediate makes order observable.
+    let width_reduction = input.0.saturating_sub(out_w);
+    let height_reduction = input.1.saturating_sub(out_h);
+    if height_reduction > width_reduction.saturating_mul(2) {
+        resize_u8_window::<_, true>(src, input, output, region, 3, 2.0, &cubic)
+    } else {
+        resize_u8_window::<_, false>(src, input, output, region, 3, 2.0, &cubic)
+    }
 }
 
 /// PIL `box_filter` (`-0.5 < x ≤ 0.5`), support 0.5.
@@ -881,6 +933,72 @@ mod tests {
             resize_nearest_u8(&[10u8, 20, 30, 40], 1, 4, 1, 2).unwrap(),
             vec![10.0, 30.0]
         );
+    }
+
+    #[test]
+    fn bicubic_rgb8_matches_pillow_13_pass_order() {
+        use sha2::{Digest, Sha256};
+
+        // Pillow 13.0.0 Image.resize(..., Resampling.BICUBIC) over this RGB pattern. Full
+        // output digests cover rounding and saturation between passes as well as edge taps.
+        let fixtures = [
+            (
+                (327, 281),
+                (320, 256),
+                "f6234ee5a7337641a111fbb515388ca7627d5f4d781a730f7a27c12a6ba2fb9f",
+            ),
+            (
+                (263, 355),
+                (256, 352),
+                "53a827bec295d98351a455dde08a58ee4351d6f3525d100d414609f175a03636",
+            ),
+            (
+                (23, 21),
+                (20, 15),
+                "b727b7e08ac4275ac3a8390883382b1ff84917cbd81bdd28053500d1e51af9fd",
+            ),
+            (
+                (23, 21),
+                (20, 14),
+                "f97da4ae577a917c1b01c72c1a713afe8f2d1df30b3417289789e6aedb90aa8d",
+            ),
+            (
+                (19, 21),
+                (25, 15),
+                "6ecfa431100dc80ead9c1afd1e8d2fe0756323a78dbacef6e1b50b86d9314a6c",
+            ),
+            (
+                (19, 21),
+                (25, 29),
+                "c9c5ff9b0a28ead58d7363bdc0134055f85c763fd9a230c2e57e0a3f35398649",
+            ),
+            (
+                (19, 21),
+                (19, 15),
+                "0e5d0a048cde931a7c87775c45ecea264e5db685ce01d43ae9ddf1da57537628",
+            ),
+        ];
+        for (input, output, expected) in fixtures {
+            let (width, height) = input;
+            let src: Vec<_> = (0..height)
+                .flat_map(|y| {
+                    (0..width).flat_map(move |x| {
+                        let edge = ((x / 7 + y / 9) % 2) * 37;
+                        [
+                            (13 * x + 3 * y + edge) as u8,
+                            (7 * x + 19 * y + 256 - edge) as u8,
+                            (x * x + 5 * y + edge) as u8,
+                        ]
+                    })
+                })
+                .collect();
+            let got = resize_bicubic_rgb8(&src, input, output).unwrap();
+            assert_eq!(
+                format!("{:x}", Sha256::digest(&got)),
+                expected,
+                "resize {input:?} to {output:?}"
+            );
+        }
     }
 
     #[test]
