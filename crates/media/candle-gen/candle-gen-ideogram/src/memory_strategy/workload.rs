@@ -38,6 +38,63 @@ pub fn prompt_token_count(
     })
 }
 
+/// Pre-fit estimate before the request's staging, attention budget, text length or output size is
+/// selected. Use the resident encoder and the maximum legal non-reference part of the padded
+/// conditioning stream. The shared pricer owns reference token validation and retained rows.
+pub(crate) fn reference_workspace_bytes(
+    spec: &LoadSpec,
+    facts: &gen_core::MemoryReferenceResourceFacts,
+) -> gen_core::Result<u64> {
+    use candle_gen::codecs::Kl2dConfig;
+    use gen_core_family::ideogram_4_6::{
+        reference_workspace_bytes, MAX_IMAGE_PIXELS, MAX_TEXT_TOKENS, OUTPUT_GRID,
+    };
+    validate_load_shape(MODEL_ID_DEV, spec)?;
+    selected_tier(spec)?;
+    let codec = Kl2dConfig::flux2(true, candle_gen_flux2::vae::BLOCK_OUT);
+    let channels = codec
+        .encoder_block_out_channels
+        .as_deref()
+        .unwrap_or(&codec.block_out_channels);
+    let text = MAX_TEXT_TOKENS as u64;
+    let image = MAX_IMAGE_PIXELS / u64::from(OUTPUT_GRID).pow(2);
+    // zero_pad_tokens retains the extra BF16 reference stream over every row and a BF16 text head.
+    let padded = (image + 2 * text) * crate::config::Ideogram4DitConfig::v4().emb_dim as u64 * 2;
+    reference_workspace_bytes(facts, |size| Ok(encoder_workspace(size, channels) + padded))
+}
+
+/// Structural device scratch for the eager encoder. The caller validated the public area bound.
+fn encoder_workspace((width, height): (u32, u32), channels: &[usize]) -> u64 {
+    use gen_core::attention::AttentionBudget;
+    let (width, height) = (u64::from(width), u64::from(height));
+    let area = width * height;
+    let mut conv_peak = 0;
+    for (level, &channels) in channels.iter().enumerate() {
+        let channels = channels as u64;
+        let (w, h) = (width >> level, height >> level);
+        let map = w * h * channels;
+        // Dense GroupNorm upcasts, centers and normalizes in F32; affine and residual maps are BF16.
+        let norm = map * (3 * 4 + 4 * 2);
+        // BudgetedConv2d retains the residual, activations, halo and contiguous chunk, then
+        // joins and biases output chunks. A 3x3 launch obeys the shared im2col element cap.
+        let halo = (w + 2) * (h + 2) * channels;
+        let im2col = (9 * map).min(candle_gen::CONV_IM2COL_BUDGET as u64);
+        let conv = (5 * map + 2 * halo + im2col) * 2;
+        conv_peak = conv_peak.max(norm.max(conv));
+    }
+    let bottleneck = area / (crate::config::AE_SCALE as u64).pow(2);
+    let score_rows =
+        AttentionBudget::from_score_elements(candle_gen::ATTN_SCORES_BUDGET as u64, false)
+            .query_block_rows(bottleneck, bottleneck);
+    // One head, BF16 scores and probabilities, plus residual, normalized input, Q/K/V,
+    // contiguous operands and the joined result of the materialized flat attention path.
+    let attention = (2 * score_rows * bottleneck
+        + 10 * bottleneck * *channels.last().expect("Flux2 encoder stages") as u64)
+        * 2;
+    // Image preparation creates F32 RGB buffers and the contiguous BF16 NCHW input.
+    area * 3 * (4 + 4 + 2) + conv_peak.max(attention)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct WeightGroups {
     blocks: BTreeMap<usize, u64>,

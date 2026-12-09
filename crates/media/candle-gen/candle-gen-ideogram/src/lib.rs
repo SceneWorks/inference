@@ -761,6 +761,7 @@ pub(crate) fn route_dev() -> gen_core::RouteRecord {
             let receipt = memory_strategy::IdeogramLoadReceipt::capture(provider_id, spec)?;
             Ok(memory_strategy::receipt_runtime_facts(spec, &receipt))
         })
+        .with_reference_workspace(memory_strategy::reference_workspace_bytes)
         .with_memory_registration(DEV_MEMORY_REGISTRATION)
         .with_memory_execution_registration(DEV_MEMORY_EXECUTION);
     route

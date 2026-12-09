@@ -44,6 +44,7 @@ pub(crate) mod dev_weights;
 mod workload;
 use dev_weights::{selected_tier, DevTier, DevWeights};
 pub use workload::prompt_token_count;
+pub(crate) use workload::reference_workspace_bytes;
 
 pub const PACKED_REPOSITORY: &str = "ideogram-4-mlx";
 pub const PACKED_REVISION: &str = "a3095855b8819dc0d6b067cb1354aaa7da189ff8";
@@ -2797,6 +2798,31 @@ mod tests {
 
     /// `candle_gen_flux2`'s `VAE_UNUSED_COUNTER`: the one VAE tensor `Flux2Vae` never loads.
     const VAE_COUNTER: &str = "bn.num_batches_tracked";
+
+    #[test]
+    fn dev_reference_workspace_tracks_serial_encoder_and_accumulated_rows() {
+        let route = crate::route_dev();
+        let price = route.bindings.reference_workspace.unwrap();
+        let spec = spec("unused".into(), MODEL_ID_DEV);
+        let facts = |canvases: &[(u32, u32)]| {
+            gen_core_family::ideogram_4_6::plan_geometry((512, 512), canvases)
+                .unwrap()
+                .reference_resources()
+                .unwrap()
+        };
+        let single = price(&spec, &facts(&[(512, 512)])).unwrap();
+        let two = price(&spec, &facts(&[(512, 512), (512, 512)])).unwrap();
+        assert!(single < two && two < 2 * single);
+        assert!(price(&spec, &facts(&[(1024, 1024)])).unwrap() > two);
+        let mut invalid = facts(&[(512, 512)]);
+        invalid.conditioning_tokens += 1;
+        assert!(price(&spec, &invalid).is_err());
+        assert!(crate::route_quality()
+            .bindings
+            .reference_workspace
+            .is_none());
+        assert!(crate::route_turbo().bindings.reference_workspace.is_none());
+    }
 
     #[test]
     fn dev_validates_official_cache_identity_and_indexed_shards() {
