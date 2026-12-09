@@ -20,7 +20,9 @@ pub const PACK_MANIFEST: &str = "ideogram-affine-pack.json";
 pub const MODIFIED_NOTICE: &str =
     "SceneWorks modified this file for its Ideogram 4.6 Dev affine weight conversion.";
 
+mod pack;
 mod source;
+pub use pack::{pack_dev_snapshot, verify_dev_pack};
 pub use source::{
     verify_source_files, PinnedSourceFile, CONVERSION_SOURCE_FILES, MAGIC_PROMPT_SOURCE_FILES,
     SHARED_SOURCE_FILES,
@@ -52,6 +54,14 @@ impl AffineTier {
         match self {
             Self::Q4 => "q4",
             Self::Q8 => "q8",
+        }
+    }
+
+    /// Identifies the deterministic CPU conversion and its selected affine width.
+    pub const fn conversion_id(self) -> &'static str {
+        match self {
+            Self::Q4 => "ideogram-4-6-affine-cpu-g64-v1-q4",
+            Self::Q8 => "ideogram-4-6-affine-cpu-g64-v1-q8",
         }
     }
 

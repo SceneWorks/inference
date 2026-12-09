@@ -1,7 +1,7 @@
 //! Offline packing entry point. Requires the exact gated BF16 source snapshot.
 use std::path::Path;
 
-use gen_core_family::ideogram_4_6::artifacts::AffineTier;
+use gen_core_family::ideogram_4_6::artifacts::{pack_dev_snapshot, AffineTier};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -15,6 +15,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("q8") => AffineTier::Q8,
         _ => return Err("Ideogram 4.6 affine tier must be q4 or q8".into()),
     };
-    mlx_gen_ideogram::convert::pack_dev_snapshot(Path::new(source), Path::new(destination), tier)?;
+    pack_dev_snapshot(Path::new(source), Path::new(destination), tier)?;
     Ok(())
 }

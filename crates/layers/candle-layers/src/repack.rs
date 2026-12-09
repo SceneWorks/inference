@@ -435,21 +435,11 @@ pub fn pack_mlx_affine(
     for row in 0..out_dim {
         for g in 0..groups_per_row {
             let base = row * in_dim + g * group_size;
-            let group = &w[base..base + group_size];
-            let (mut lo, mut hi) = (group[0], group[0]);
-            for &v in &group[1..] {
-                lo = lo.min(v);
-                hi = hi.max(v);
-            }
-            let scale = (hi - lo) / levels;
-            for (k, &v) in group.iter().enumerate() {
-                let q = if scale > 0.0 {
-                    ((v - lo) / scale).round().clamp(0.0, levels) as u8
-                } else {
-                    0
-                };
-                codes[base + k] = q;
-            }
+            let (scale, lo) = gen_core::quant_affine::quantize_group(
+                &w[base..base + group_size],
+                levels,
+                &mut codes[base..base + group_size],
+            );
             scales.push(scale);
             biases.push(lo);
         }
@@ -457,11 +447,7 @@ pub fn pack_mlx_affine(
     // Pack codes LSB-first into u32 words (nibble/byte `k` of word into bit `bits·k`).
     let words: Vec<u32> = codes
         .chunks_exact(codes_per_word)
-        .map(|c| {
-            c.iter()
-                .enumerate()
-                .fold(0u32, |acc, (i, &q)| acc | ((q as u32) << (bits * i)))
-        })
+        .map(|codes| gen_core::quant_affine::pack_word(codes, bits))
         .collect();
     let dev = Device::Cpu;
     let wq = Tensor::from_vec(words, (out_dim, in_dim / codes_per_word), &dev)?;

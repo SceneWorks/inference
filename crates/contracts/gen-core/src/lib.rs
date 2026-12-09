@@ -180,7 +180,9 @@ pub use load_activity::{
     LoadActivity, LoadActivityContext, LoadActivityFile, LoadActivityObserver, LoadActivityPhase,
     LoadActivityScope,
 };
+pub mod quant_affine;
 pub mod safetensors_shards;
+pub mod safetensors_stream;
 pub mod sampling;
 pub mod step_cache;
 pub mod stored_ggml;

@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use gen_core::runtime::ArtifactSeal;
 use gen_core::safetensors_shards::snapshot_shard_roots;
-use gen_core::snapshot_inventory::{hex_lower, sha256_file_counted};
 use gen_core::{Error, Result};
 
 use super::{BF16_SOURCE_REPO, BF16_SOURCE_REVISION};
@@ -162,6 +162,16 @@ pub fn verify_source_files(
     root: &Path,
     expected: &[PinnedSourceFile],
 ) -> Result<BTreeMap<&'static str, PathBuf>> {
+    Ok(seal_source_files(root, expected)?
+        .into_iter()
+        .map(|(name, seal)| (name, seal.canonical_target_path().to_path_buf()))
+        .collect())
+}
+
+pub(super) fn seal_source_files(
+    root: &Path,
+    expected: &[PinnedSourceFile],
+) -> Result<BTreeMap<&'static str, ArtifactSeal>> {
     let roots = snapshot_shard_roots(root)?;
     let mut verified = BTreeMap::new();
     for file in expected {
@@ -181,14 +191,16 @@ pub fn verify_source_files(
                 path.display()
             )));
         }
-        let (hash, bytes) = sha256_file_counted(&canonical)?;
-        if bytes != file.size || hex_lower(&hash) != file.sha256 {
+        let seal = ArtifactSeal::pin(&canonical)?;
+        if seal.canonical_target_path() != canonical
+            || seal.content_sha256_hex().as_deref() != Some(file.sha256)
+        {
             return Err(Error::Msg(format!(
                 "Ideogram 4.6 source {} failed pinned SHA-256 verification",
                 path.display()
             )));
         }
-        verified.insert(file.path, canonical);
+        verified.insert(file.path, seal);
     }
     Ok(verified)
 }
