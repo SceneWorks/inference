@@ -803,6 +803,29 @@ mod tests {
                 .to_string()
                 .contains("agreement"));
 
+            let spec = gen_core::LoadSpec::new(gen_core::WeightsSource::Dir(first.clone()));
+            let dit_dir = tier.component_subdir(AffineComponent::Transformer);
+            let text_dir = tier.component_subdir(AffineComponent::TextEncoder);
+            let dit = first.join(&dit_dir);
+            let text = first.join(&text_dir);
+            let runtime_error = |result: Result<RuntimeAffinePack>| {
+                result
+                    .err()
+                    .expect("runtime binding must reject the pack")
+                    .to_string()
+            };
+            assert!(
+                runtime_error(bind_runtime_pack(&spec, &dit, &text, wrong_tier))
+                    .contains("canonical pack tier")
+            );
+            assert!(
+                runtime_error(bind_runtime_pack(&spec, &dit, &second.join(text_dir), tier))
+                    .contains("canonical pack tier")
+            );
+            assert!(
+                runtime_error(bind_runtime_pack(&spec, &dit, &text, tier)).contains(LICENSE_FILE)
+            );
+
             let relative = tier
                 .component_subdir(AffineComponent::TextEncoder)
                 .join("model-00001-of-00001.safetensors");
