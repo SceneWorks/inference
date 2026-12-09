@@ -41,7 +41,9 @@ use crate::loader::dev_transformer_shards;
 use crate::loader::{DEV_DIT_INDEX, DEV_TEXT, DEV_VAE};
 
 pub(crate) mod dev_weights;
+mod workload;
 use dev_weights::{selected_tier, DevTier, DevWeights};
+pub use workload::prompt_token_count;
 
 pub const PACKED_REPOSITORY: &str = "ideogram-4-mlx";
 pub const PACKED_REVISION: &str = "a3095855b8819dc0d6b067cb1354aaa7da189ff8";
@@ -92,6 +94,7 @@ pub(crate) struct FileReceipt {
     pub sha256: [u8; 32],
     pub tensor_count: usize,
     pub projected_resident_bytes: u64,
+    groups: workload::WeightGroups,
     pin: gen_core::PinnedWeightsFile,
 }
 
@@ -141,10 +144,14 @@ impl FileReceipt {
                 path.display()
             )));
         }
+        let mut groups = workload::WeightGroups::default();
         let projected_resident_bytes = headers.iter().try_fold(0_u64, |total, header| {
-            total.checked_add(projection(header)?).ok_or_else(|| {
+            let bytes = projection(header)?;
+            let next = total.checked_add(bytes).ok_or_else(|| {
                 gen_core::Error::Unsupported("ideogram: tensor bytes overflow".into())
-            })
+            })?;
+            groups.record(&header.name, bytes);
+            Ok::<_, gen_core::Error>(next)
         })?;
         if projected_resident_bytes == 0 {
             return Err(gen_core::Error::Unsupported(format!(
@@ -158,6 +165,7 @@ impl FileReceipt {
             sha256,
             tensor_count: headers.len(),
             projected_resident_bytes,
+            groups,
             pin,
         })
     }
@@ -554,10 +562,14 @@ impl IdeogramLoadReceipt {
                     .unwrap_or_else(|| self.route.tier.map_or("bf16", |tier| tier.key()))
                     .as_bytes(),
             );
-            for (path, _, sha256) in &self.inventory {
-                let relative = path.strip_prefix(&self.lexical_root).unwrap_or(path);
-                update_framed(digest, relative.as_os_str().as_encoded_bytes());
-                update_framed(digest, sha256);
+            if let Some(dev) = &self.dev {
+                workload::hash_dev_inventory(digest, &self.lexical_root, dev, &self.inventory);
+            } else {
+                for (path, _, sha256) in &self.inventory {
+                    let relative = path.strip_prefix(&self.lexical_root).unwrap_or(path);
+                    update_framed(digest, relative.as_os_str().as_encoded_bytes());
+                    update_framed(digest, sha256);
+                }
             }
             for bytes in [
                 self.components.text_encoder,
@@ -1187,7 +1199,10 @@ fn dev_official_resident_bytes(
 ) -> gen_core::Result<u64> {
     use gen_core::weightsmeta::Dtype;
     let name = &header.name;
-    if name.contains(".quant_state.") || name.ends_with(".comfy_quant") {
+    if name.contains(".quant_state.")
+        || name.ends_with(".comfy_quant")
+        || name.ends_with(".comfy_attention.config")
+    {
         return Ok(0);
     }
     if header.dtype == Dtype::F32
@@ -1627,6 +1642,7 @@ pub(crate) fn receipt_runtime_facts(
         },
         resident_components,
         replace_resident_components: true,
+        phase_facts_override: receipt.dev.as_ref().map(|_| workload::phase_facts(receipt)),
         calibration_override: Some(production_calibration_identity(spec, receipt)),
         ..Default::default()
     }
@@ -2053,6 +2069,7 @@ struct RequestBinding {
     shift_bits: Option<u32>,
     preview_active: bool,
     carrier: IdeogramCarrier,
+    reference_resources: Option<gen_core::MemoryReferenceResourceFacts>,
     dev_controls: [Option<u32>; 4],
 }
 
@@ -2105,7 +2122,7 @@ fn carrier_matches_context(carrier: IdeogramCarrier, context: &MemoryRunContext)
 
 impl RequestBinding {
     fn from_request(request: &GenerationRequest, provider_id: &str) -> gen_core::Result<Self> {
-        let (width, height, carrier) = if provider_id == MODEL_ID_DEV {
+        let (width, height, carrier, reference_resources) = if provider_id == MODEL_ID_DEV {
             let plan = plan_request(request)?;
             let (width, height) = plan.generation_size;
             let carrier = if plan.references.is_empty() {
@@ -2113,9 +2130,14 @@ impl RequestBinding {
             } else {
                 IdeogramCarrier::OrderedReferences(plan.references.len() as u32)
             };
-            (width, height, carrier)
+            (width, height, carrier, plan.reference_resources())
         } else {
-            (request.width, request.height, request_carrier(request)?)
+            (
+                request.width,
+                request.height,
+                request_carrier(request)?,
+                None,
+            )
         };
         Ok(Self {
             address: std::ptr::from_ref(request).addr(),
@@ -2142,6 +2164,7 @@ impl RequestBinding {
             shift_bits: request.scheduler_shift.map(f32::to_bits),
             preview_active: request.preview.is_active(),
             carrier,
+            reference_resources,
             dev_controls: request
                 .extensions
                 .ideogram_4_6
@@ -2277,6 +2300,9 @@ impl AdmissionRegistry {
             || binding.use_pid != active.context.use_pid
             || binding.has_phases != active.context.has_phases
             || !carrier_matches_context(binding.carrier, &active.context)
+            || (self.provider_id == MODEL_ID_DEV
+                && active.context.reference_resources.is_some()
+                && binding.reference_resources != active.context.reference_resources)
         {
             return Err(gen_core::Error::Unsupported(format!(
                 "{}: stale or changed admitted request",

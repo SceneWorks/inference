@@ -61,6 +61,7 @@ pub use adapters::TurboLoraReport;
 /// literal.
 pub use config::{MODEL_ID_DEV, SIZE_MULTIPLE};
 pub use memory_strategy::dev_weights::{CONVROT_SNAPSHOT, FP8_SNAPSHOT, NF4_SNAPSHOT};
+pub use memory_strategy::prompt_token_count;
 pub use pipeline::{IdeogramEulerDriver, IdeogramVelocityForward};
 
 pub(crate) fn observe_component_precision(component: &str, device: &Device, dtype: DType) {
@@ -435,6 +436,20 @@ impl Ideogram4Generator {
             .ok_or_else(|| {
                 gen_core::Error::Msg("Ideogram 4.6 requires a sealed weight selection".into())
             })?;
+        candle_gen::execution::policy("ideogram_4_6_framed_prompt_tokens", ids.len().into());
+        let resources = plan.reference_resources();
+        candle_gen::execution::policy(
+            "ideogram_4_6_geometry",
+            serde_json::json!({
+                "generation_size": plan.generation_size,
+                "output_size": plan.output_size,
+                "reference_sizes": plan.references.iter().map(|r| (r.image.width, r.image.height)).collect::<Vec<_>>(),
+                "prepared_canvases": resources.as_ref().map(|r| r.prepared_canvases.as_slice()).unwrap_or_default(),
+                "conditioning_tokens": resources.as_ref().map_or(0, |r| r.conditioning_tokens),
+                "snapback": plan.snapback && plan.references.first().is_some_and(|reference|
+                    plan.output_size == (reference.image.width, reference.image.height)),
+            }),
+        );
         candle_gen::execution::policy(
             "ideogram/weight_artifact",
             serde_json::json!({ "tier": weights.tier.label() }),
