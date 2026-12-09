@@ -942,6 +942,7 @@ mod tests {
                 "chroma1_hd",
                 "flux3_klein",
                 "flux3_klein_base",
+                "ideogram_4_6_dev",
                 "iris_3b",
                 "iris_3b_depth",
                 "iris_3b_restore",

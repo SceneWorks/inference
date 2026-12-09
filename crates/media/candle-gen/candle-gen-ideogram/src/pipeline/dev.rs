@@ -302,7 +302,9 @@ fn decode_dev(
         vae.decode_unpacked_nchw(&raw, &NoopKl2dHooks)?
     };
     crate::observe_component_precision("vae", decoded.device(), decoded.dtype());
-    Ok(plan.finish(to_image(&decoded.to_dtype(DType::F32)?)?)?)
+    let image = plan.finish(to_image(&decoded.to_dtype(DType::F32)?)?)?;
+    candle_gen::check_cancel(&req.cancel)?;
+    Ok(image)
 }
 
 pub(crate) fn render(
@@ -407,6 +409,7 @@ pub(crate) fn render_staged(
         images.push(decode_dev(&decode_phase, latent, plan, req, on_progress)?);
     }
     decode_phase.release()?;
+    candle_gen::check_cancel(&req.cancel)?;
     Ok(images)
 }
 
