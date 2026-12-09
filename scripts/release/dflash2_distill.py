@@ -2202,10 +2202,11 @@ def _select_teacher_tap_hooks(
     """Return ``[(target_layer_id, module, hook_kind)]`` for teacher hidden-state extraction.
 
     - ``qwen35``: post-hook on ``layers[tid]`` captures the layer's output hidden state ``[B, T, H]``.
-    - ``qwen4``: pre-hook on ``layers[tid + 1].input_layernorm`` captures the collapsed ``[B, T, H]``
-      residual stream entering layer ``tid + 1`` attention (after ``attn_hyper_connection`` mixes the
-      4-stream hyper-connection state, matching ``generate_tiny_dflash2.py`` and
-      ``core_llm::BlockDraftFamily::Qwen4``).
+    - ``qwen4``: post-hook on ``layers[tid + 1].attn_hyper_connection`` captures ``out[0]``
+      (``mixed_input``, shape ``[B, T, H]``) — the collapsed residual stream entering layer
+      ``tid + 1``'s attention / linear-attention mixer after PLE and hyper-connection mixing,
+      matching SGLang ``_attn_mix``, ``generate_tiny_dflash2.py``, and
+      ``core_llm::BlockDraftFamily::Qwen4``.
     """
     specs: list[tuple[int, Any, str]] = []
     if target_family == "qwen4":
@@ -2217,11 +2218,12 @@ def _select_teacher_tap_hooks(
                     f"but teacher has {len(layers)} layers"
                 )
             layer = layers[h_idx]
-            if not hasattr(layer, "input_layernorm"):
+            if not hasattr(layer, "attn_hyper_connection"):
                 raise ContractValidationError(
-                    f"qwen4 teacher layer {h_idx} has no `input_layernorm` module for collapsed tap hook"
+                    f"qwen4 teacher layer {h_idx} has no `attn_hyper_connection` module "
+                    "for collapsed tap hook"
                 )
-            specs.append((tid, layer.input_layernorm, "pre"))
+            specs.append((tid, layer.attn_hyper_connection, "post_collapsed"))
     else:
         for tid in target_layer_ids:
             if tid < 0 or tid >= len(layers):
@@ -2245,17 +2247,28 @@ def _register_teacher_tap_hooks(
     for tid, module, kind in _select_teacher_tap_hooks(
         layers, target_family=target_family, target_layer_ids=target_layer_ids
     ):
-        if kind == "pre":
-            def _pre_hook(_mod: Any, args: Any, _tid: int = tid) -> None:
-                h = args[0] if isinstance(args, tuple) else args
+        if kind == "post_collapsed":
+            def _post_collapsed_hook(_mod: Any, _inp: Any, out: Any, _tid: int = tid) -> None:
+                h = out[0] if isinstance(out, tuple) else out
                 if h.ndim != 3:
                     raise ContractValidationError(
-                        f"expected collapsed 3D [B, T, H] tap at layer {_tid + 1} input_layernorm, "
-                        f"got shape {tuple(h.shape)}"
+                        f"expected collapsed 3D [B, T, H] tap at layer {_tid + 1} "
+                        f"attn_hyper_connection, got shape {tuple(h.shape)}"
+                    )
+                if (
+                    isinstance(out, tuple)
+                    and len(out) >= 2
+                    and getattr(out[1], "ndim", None) == 3
+                    and int(h.shape[-1]) >= int(out[1].shape[-1])
+                ):
+                    raise ContractValidationError(
+                        f"expected collapsed [B, T, H] mixed_input narrower than hyper_input at "
+                        f"layer {_tid + 1} attn_hyper_connection, got {tuple(h.shape)} vs "
+                        f"{tuple(out[1].shape)}"
                     )
                 captured[_tid] = h.detach().to(device="cpu", dtype=torch.bfloat16)
 
-            handles.append(module.register_forward_pre_hook(_pre_hook))
+            handles.append(module.register_forward_hook(_post_collapsed_hook))
         else:
             def _post_hook(_mod: Any, _inp: Any, out: Any, _tid: int = tid) -> None:
                 h = out[0] if isinstance(out, tuple) else out
@@ -2559,6 +2572,12 @@ def extract_teacher_dataset(
                 taps = torch.cat(
                     [captured[tid].squeeze(0) for tid in target_layer_ids], dim=-1
                 ).contiguous()
+                expected_tap_width = len(target_layer_ids) * int(embed_weight.shape[1])
+                if int(taps.shape[-1]) != expected_tap_width:
+                    raise ContractValidationError(
+                        f"captured taps width {int(taps.shape[-1])} != expected "
+                        f"{expected_tap_width} ({len(target_layer_ids)} * {int(embed_weight.shape[1])})"
+                    )
                 seq_ids = clean_ids.squeeze(0).to(device="cpu", dtype=torch.int64).contiguous()
                 sample_tensors: dict[str, Any] = {"input_ids": seq_ids, "taps": taps}
 
