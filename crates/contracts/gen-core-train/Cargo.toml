@@ -21,6 +21,7 @@ model-inference-proof = ["sceneworks-gen-core/model-inference-proof"]
 # The backend-neutral contract this crate builds on. Sibling crates depend on gen-core; gen-core
 # never depends on them (sc-27316). Tensor-free, like gen-core.
 sceneworks-gen-core = { workspace = true }
+sceneworks-gen-core-family = { workspace = true }
 # Subject-mask decode and aspect-ratio crops (epic 2123, sc-24828), moved out of gen-core with the
 # helpers that read them (sc-27316).
 image = { workspace = true, features = ["bmp", "gif", "tiff", "webp"] }

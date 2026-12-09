@@ -7,6 +7,7 @@ use gen_core::{Conditioning, Error, GenerationRequest, Image, Result};
 
 use crate::ideogram_scheduler::LogitNormalSchedule;
 
+pub mod adapters;
 pub mod artifacts;
 pub mod caption;
 mod latent_norm;

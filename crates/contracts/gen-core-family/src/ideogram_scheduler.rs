@@ -46,6 +46,12 @@ impl LogitNormalSchedule {
         }
     }
 
+    /// Sample the training noise fraction directly at a supplied standard normal draw.
+    /// The training recipe operates in FP32 and does not apply the inference endpoint clamp.
+    pub fn training_sigma(&self, normal: f32) -> f32 {
+        1.0 / (1.0 + (-(self.mean as f32 + self.std as f32 * normal)).exp())
+    }
+
     /// Map a step interval `t ∈ [0,1]` to a flow-matching time (σ, the noise level).
     pub fn eval(&self, t: f64) -> f64 {
         let z = ndtri(t);

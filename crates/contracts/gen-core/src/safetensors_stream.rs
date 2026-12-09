@@ -201,6 +201,14 @@ impl PlannedTensor {
     }
 }
 
+fn create_new(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| invalid(format!("create {}: {error}", path.display())))
+}
+
 impl SafetensorsStreamWriter {
     /// Create `path` (create-new: an existing file is never replaced) with the declared layout.
     pub fn create(
@@ -208,7 +216,7 @@ impl SafetensorsStreamWriter {
         planned: Vec<PlannedTensor>,
         metadata: &BTreeMap<String, String>,
     ) -> Result<Self> {
-        Self::create_with_order(path, planned, metadata, false)
+        Self::create_with_order(|| create_new(path), planned, metadata, false)
     }
 
     /// Create an output whose header order is independent of serde_json's feature selection.
@@ -217,11 +225,23 @@ impl SafetensorsStreamWriter {
         planned: Vec<PlannedTensor>,
         metadata: &BTreeMap<String, String>,
     ) -> Result<Self> {
-        Self::create_with_order(path, planned, metadata, true)
+        Self::create_with_order(|| create_new(path), planned, metadata, true)
+    }
+
+    /// Write a canonical checkpoint into a caller-owned, empty temporary file.
+    pub fn from_empty_file(
+        mut file: File,
+        planned: Vec<PlannedTensor>,
+        metadata: &BTreeMap<String, String>,
+    ) -> Result<Self> {
+        if file.metadata()?.len() != 0 || file.stream_position()? != 0 {
+            return Err(invalid("output checkpoint file must be empty"));
+        }
+        Self::create_with_order(|| Ok(file), planned, metadata, true)
     }
 
     fn create_with_order(
-        path: &Path,
+        open: impl FnOnce() -> Result<File>,
         mut planned: Vec<PlannedTensor>,
         metadata: &BTreeMap<String, String>,
         canonical: bool,
@@ -269,12 +289,7 @@ impl SafetensorsStreamWriter {
         while header.len() % 8 != 0 {
             header.push(b' ');
         }
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|e| invalid(format!("create {}: {e}", path.display())))?;
-        let mut file = BufWriter::with_capacity(1 << 20, file);
+        let mut file = BufWriter::with_capacity(1 << 20, open()?);
         file.write_all(&(header.len() as u64).to_le_bytes())?;
         file.write_all(&header)?;
         Ok(Self {
