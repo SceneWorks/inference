@@ -177,20 +177,10 @@ impl Weights {
         Self::from_paths(dir, &files, device, dtype)
     }
 
-    pub(crate) fn from_dev_dir(
-        dir: &Path,
-        device: &Device,
-        dtype: DType,
-    ) -> candle_gen::Result<Self> {
-        let files = dev_transformer_shards(dir)?
-            .into_iter()
-            .map(|shard| shard.canonical_path)
-            .collect::<Vec<_>>();
-        Ok(Self::from_paths(dir, &files, device, dtype)?)
-    }
-
     fn from_paths(dir: &Path, files: &[PathBuf], device: &Device, dtype: DType) -> Result<Self> {
-        Self::from_dev_files(dir, files, device, dtype, None)
+        let mut weights = Self::from_dev_files(files, device, dtype, None)?;
+        weights.packed_group_size = read_packed_group_size(dir);
+        Ok(weights)
     }
 
     pub(crate) fn from_dev_files(
