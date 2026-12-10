@@ -221,7 +221,7 @@ impl Ideogram4TextEncoder {
     /// final norm is never applied; only layers up to `max(out_layers)` are run.
     pub fn prompt_embeds(&self, input_ids: &Tensor, attention_mask: &Tensor) -> Result<Tensor> {
         let (b, s) = input_ids.dims2()?;
-        let mask = build_mask(attention_mask, b, s, input_ids.device())?;
+        let mask = build_mask(attention_mask, b, s, input_ids.device(), self.lm.compute_dtype())?;
         let output = self
             .lm
             .encode_taps(input_ids, AttnMask::Additive(&mask), &self.policy)
@@ -233,9 +233,15 @@ impl Ideogram4TextEncoder {
     }
 }
 
-/// Additive attention mask `[B, 1, S, S]` (f32): `0` where a query `i` may attend key `j` (causal
-/// `j <= i` AND `j` not padding), `-inf` otherwise. Built host-side.
-fn build_mask(attention_mask: &Tensor, b: usize, s: usize, device: &Device) -> Result<Tensor> {
+/// Additive attention mask `[B, 1, S, S]` in the decoder's compute dtype. The attention
+/// implementation adds it to the scores directly. Only causal, non-padding keys are visible.
+fn build_mask(
+    attention_mask: &Tensor,
+    b: usize,
+    s: usize,
+    device: &Device,
+    dtype: DType,
+) -> Result<Tensor> {
     let am: Vec<i64> = attention_mask
         .to_dtype(DType::I64)?
         .flatten_all()?
@@ -251,13 +257,33 @@ fn build_mask(attention_mask: &Tensor, b: usize, s: usize, device: &Device) -> R
             }
         }
     }
-    Tensor::from_vec(data, (b, 1, s, s), device)
+    Tensor::from_vec(data, (b, 1, s, s), device)?.to_dtype(dtype)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn padding_mask_matches_bf16_attention_scores() {
+        let device = Device::Cpu;
+        let padding = Tensor::from_vec(vec![1u32, 0, 1], (1, 3), &device).unwrap();
+        let mask = build_mask(&padding, 1, 3, &device, DType::BF16).unwrap();
+        assert_eq!(mask.dtype(), DType::BF16);
+        let scores = Tensor::zeros((1, 2, 3, 3), DType::BF16, &device).unwrap();
+        let visible = scores
+            .broadcast_add(&mask)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .reshape((2, 9))
+            .unwrap()
+            .to_vec2::<f32>()
+            .unwrap();
+        let m = f32::NEG_INFINITY;
+        assert_eq!(visible, vec![vec![0.0, m, m, 0.0, m, m, 0.0, m, 0.0]; 2]);
+    }
 
     /// A tiny valid Qwen3-VL text-encoder weight map (2 layers, hidden 6, GQA 2/1, head_dim 4) drawn
     /// as **bf16** — modelling the hosted TE, whose weights ship bf16 on disk.
