@@ -318,6 +318,60 @@ mod tests {
         );
     }
 
+    /// SW-7507: an `adamw8bit` run's resume bundle records which moments it saved in its `optimizer`
+    /// metadata: `adamw` for the full-precision AdamW such a run trained with before SW-7507,
+    /// `adamw_8bit` for 8-bit moments. SceneWorks reads that record to resume the run at its saved
+    /// precision: full-precision state resumes into the optimizer the shared builder makes at FP32
+    /// (and is refused at 8-bit); 8-bit state resumes at 8-bit.
+    ///
+    /// *Mutation that reds this:* the 8-bit AdamW built with the kind tag `adamw`.
+    #[test]
+    fn an_adamw8bit_bundle_records_the_precision_of_its_moments() {
+        use crate::gen_core::OptimizerPrecision::{Fp32, Int8};
+        use crate::train::flow_match::optimizer_from_config;
+        let config = |precision| TrainingConfig {
+            optimizer: "adamw8bit".into(),
+            learning_rate: 1e-3,
+            optimizer_precision: precision,
+            resume: true,
+            ..Default::default()
+        };
+        for (saved, tag, other) in [(Fp32, "adamw", Int8), (Int8, "adamw_8bit", Fp32)] {
+            let source = adapter(7);
+            let saved_config = config(saved);
+            let opt = optimizer_from_config(&saved_config, source.vars.clone()).unwrap();
+            let dir_tmp = tempfile::tempdir().unwrap();
+            let path = save_resume(
+                dir_tmp.path(),
+                "adapter",
+                4,
+                2,
+                &opt,
+                &source,
+                &saved_config,
+                "dataset",
+            )
+            .unwrap();
+            let meta: HashMap<String, String> = crate::gen_core::safetensors_file_metadata(&path)
+                .unwrap()
+                .into_iter()
+                .collect();
+            assert_eq!(meta.get("optimizer").map(String::as_str), Some(tag));
+
+            let restored = adapter(99);
+            let mut resumed = optimizer_from_config(&saved_config, restored.vars.clone()).unwrap();
+            load_resume(&path, &mut resumed, &restored, &saved_config, "dataset").unwrap();
+            assert_eq!(resumed.kind_tag(), tag);
+            let other_config = config(other);
+            let mut other_opt =
+                optimizer_from_config(&other_config, restored.vars.clone()).unwrap();
+            assert!(
+                load_resume(&path, &mut other_opt, &restored, &other_config, "dataset").is_err(),
+                "{tag}"
+            );
+        }
+    }
+
     #[test]
     fn resume_bundle_round_trips_and_rejects_factor_corruption() {
         let dir_tmp = tempfile::tempdir().unwrap();

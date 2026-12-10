@@ -336,6 +336,49 @@ mod tests {
         assert!(err.contains("optimizer 'adamw'"), "got: {err}");
     }
 
+    /// SW-7507: an `adamw8bit` run's resume bundle records which moments it saved in its `optimizer`
+    /// metadata: `adamw` for the full-precision AdamW such a run trained with before SW-7507,
+    /// `adamw_8bit` for 8-bit moments. SceneWorks reads that record to resume the run at its saved
+    /// precision: full-precision state resumes into the optimizer the shared builder makes at FP32
+    /// (and is refused at 8-bit); 8-bit state resumes at 8-bit.
+    ///
+    /// *Mutation that reds this:* `TrainOptimizer::kind_tag` naming the 8-bit AdamW `adamw`.
+    #[test]
+    fn an_adamw8bit_bundle_records_the_precision_of_its_moments() {
+        use gen_core::OptimizerPrecision::{Fp32, Int8};
+        let config = |precision| TrainingConfig {
+            optimizer: "adamw8bit".into(),
+            learning_rate: 1e-3,
+            optimizer_precision: precision,
+            resume: true,
+            ..Default::default()
+        };
+        let build =
+            |precision| crate::train::trainer_loop::adapter_optimizer(&config(precision)).unwrap();
+        for (saved, tag, other) in [(Fp32, "adamw", Int8), (Int8, "adamw_8bit", Fp32)] {
+            let mut params: LoraParams =
+                std::iter::once((Rc::from("blk.lora_A"), Array::from_slice(&[0.1, 0.2], &[2])))
+                    .collect();
+            let grads = params.clone();
+            let mut opt = build(saved);
+            opt.set_lr_scaled(1.0);
+            opt.step(&mut params, &grads).unwrap();
+            let saved_config = config(saved);
+            let identity = ResumeIdentity {
+                config: &saved_config,
+                request_fingerprint: "dataset",
+            };
+            let dir_tmp = tempfile::tempdir().unwrap();
+            save_resume_with_identity(dir_tmp.path(), "s", 1, 1, &opt, &params, identity).unwrap();
+            let (found, _) = find_latest_resume(dir_tmp.path(), "s").unwrap();
+
+            let mut resumed = build(saved);
+            let (_, meta) = load_resume_with_identity(&found, &mut resumed, identity).unwrap();
+            assert_eq!((meta.optimizer.as_str(), resumed.kind_tag()), (tag, tag));
+            assert!(load_resume(&found, &mut build(other)).is_err(), "{tag}");
+        }
+    }
+
     /// The wan dual-expert trainer snapshots each expert under a per-expert stem (`{stem}`,
     /// `{stem}-high_noise`, `{stem}-low_noise`) in ONE `output_dir`. `find_latest_resume` must isolate
     /// them: a lookup for the base stem must NOT match a suffixed expert's snapshot (F-125 / sc-9651).
