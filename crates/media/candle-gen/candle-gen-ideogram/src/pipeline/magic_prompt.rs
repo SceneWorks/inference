@@ -340,7 +340,8 @@ impl Runtime {
         }
         cancel.check()?;
         let lm = &self.models.lm;
-        let ids_tensor = Tensor::from_slice(&ids, (1, ids.len()), &self.device).map_err(error)?;
+        let ids_tensor =
+            candle_llm::primitives::input_ids(&ids, &self.device).map_err(llm_error)?;
         let mut embeds = lm.embed_input_ids(&ids_tensor).map_err(llm_error)?;
         let mut deepstack = Vec::new();
         if !references.is_empty() {

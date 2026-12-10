@@ -31,13 +31,14 @@ pub fn run(generator: &dyn Generator, output: &Path) {
 }
 
 /// Verify one complete native 4K render through the registered production route.
-pub fn run_4k(generator: &dyn Generator, output: &Path) {
+pub fn run_4k(generator: &dyn Generator, output: &Path, memory: GenerationMemory) {
     assert_eq!(generator.descriptor().id, "ideogram_4_6_dev");
     let request = GenerationRequest {
         prompt: "A blue ceramic vase beside a red book in a sunlit room.".into(),
         width: 4096,
         height: 4096,
         seed: Some(SEED),
+        memory: Some(memory),
         ..Default::default()
     };
     let image = render(generator, &request, (4096, 4096));

@@ -321286,7 +321286,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "Official Ideogram 4.6 Dev BF16, raw prompt, seed 42, 4096\u00d74096 native output and default 12-step schedule.",
+    "fixture_identity": "Official Ideogram 4.6 Dev BF16, raw prompt, seed 42, 4096\u00d74096 native output and default 12-step schedule. Sequential residency, 512-pixel decode tiles with 64-pixel overlap, 67108864 attention score elements and a four-block DiT window.",
     "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_4096_generation and gen-core-testkit::ideogram_4_6_probe::run_4k",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"
