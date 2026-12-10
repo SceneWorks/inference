@@ -1279,7 +1279,18 @@ impl std::fmt::Debug for AutoencoderKl2d {
 impl AutoencoderKl2d {
     /// Build from a [`VarBuilder`] under `config`.
     pub fn from_var_builder(vb: &VarBuilder<'_>, config: Kl2dConfig) -> Result<Self> {
-        let mut config = config;
+        Self::load(vb, config, false)
+    }
+
+    /// Bound CUDA decoder operations while keeping the encoder's original execution path.
+    pub fn from_var_builder_with_bounded_cuda_decoder(
+        vb: &VarBuilder<'_>,
+        config: Kl2dConfig,
+    ) -> Result<Self> {
+        Self::load(vb, config, vb.device().is_cuda())
+    }
+
+    fn load(vb: &VarBuilder<'_>, mut config: Kl2dConfig, bound_decoder_ops: bool) -> Result<Self> {
         if config.dynamic_topology {
             Self::infer_bfl_topology(vb, &mut config)?;
         }
@@ -1287,6 +1298,7 @@ impl AutoencoderKl2d {
         let force_f32 = matches!(config.compute_dtype, Kl2dComputeDtype::ForceF32);
         let target_dtype = if force_f32 { DType::F32 } else { vb.dtype() };
         let launch_bounded = config.op_launch_bound.is_some();
+        let decoder_launch_bounded = launch_bounded || bound_decoder_ops;
 
         let encoder = if config.load_encoder {
             Some(Self::load_encoder(vb, &config, force_f32, launch_bounded)?)
@@ -1294,7 +1306,12 @@ impl AutoencoderKl2d {
             None
         };
         let decoder = if config.load_decoder {
-            Some(Self::load_decoder(vb, &config, force_f32, launch_bounded)?)
+            Some(Self::load_decoder(
+                vb,
+                &config,
+                force_f32,
+                decoder_launch_bounded,
+            )?)
         } else {
             None
         };
@@ -1331,7 +1348,7 @@ impl AutoencoderKl2d {
                 config.latent_channels,
                 config.post_quant_conv,
                 force_f32,
-                launch_bounded,
+                decoder_launch_bounded,
                 config.dynamic_topology,
             )?
         } else {

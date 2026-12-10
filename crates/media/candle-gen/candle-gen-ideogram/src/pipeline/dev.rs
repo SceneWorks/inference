@@ -75,7 +75,8 @@ pub(crate) fn load_vae(
     }
     let vae = &weights.vae;
     vae.read_verified(|| {
-        AutoencoderKl2d::from_var_builder(
+        // The final upsample at 4096² has 2^32 elements, beyond Candle's CUDA launch count.
+        AutoencoderKl2d::from_var_builder_with_bounded_cuda_decoder(
             &DEV_VAE.var_builder_for_paths(
                 &vae.dir,
                 &vae.canonical_paths(),
