@@ -99,11 +99,7 @@ impl DevComponent {
         device: &Device,
         dialect: Option<WeightOnlyDialect>,
     ) -> candle_gen::Result<VarBuilder<'static>> {
-        let mut plan = crate::weight_plan::dev_component_load_plan(self.directory);
-        if let Some(dialect) = dialect {
-            plan.weight_only_components
-                .insert(self.directory.to_owned(), dialect);
-        }
+        let plan = crate::weight_plan::dev_component_load_plan(self.directory, dialect);
         candle_gen::gen_core::weight_plan::execute_weight_lifecycle_for_selected_paths(
             candle_gen::gen_core::weight_plan::WeightPlanBackend::Candle,
             &plan,
@@ -121,9 +117,9 @@ impl DevComponent {
                     let st = candle_gen::mmap_safetensors_multi(files)?;
                     Ok(
                         MappedWeights::new_weight_only(st, files, device, dialect, |key| {
-                            key.starts_with("language_model.")
-                                || key.starts_with("model.layers.")
-                                || key == "model.embed_tokens.weight"
+                            crate::weight_plan::DEV_TEXT_WEIGHT_ONLY_PREFIXES
+                                .iter()
+                                .any(|prefix| key.starts_with(prefix))
                         })?
                         .into_var_builder(DType::BF16, device),
                     )

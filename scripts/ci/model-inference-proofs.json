@@ -44233,7 +44233,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493, official BF16 default 12 steps, seed 42, source-defined RGB references",
+    "fixture_identity": "ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493, official BF16 default 12 steps, seed 42, source-defined RGB references, sequential residency, bounded attention and a four-block DiT window",
     "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"

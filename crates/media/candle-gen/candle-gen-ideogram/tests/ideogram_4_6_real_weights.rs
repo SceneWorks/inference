@@ -11,13 +11,15 @@ use gen_core_family::ideogram_4_6::artifacts::{AffineComponent, AffineTier, PACK
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn verifies_registered_generation_and_edit() {
-    let output =
-        PathBuf::from(std::env::var_os("MODEL_PROOF_OUTPUT_DIR").expect("proof output directory"));
     let generator = candle_gen_ideogram::provider_registry()
         .expect("provider registry")
-        .load("ideogram_4_6_dev", &dev_spec())
+        .load("ideogram_4_6_dev", &staged_dev_spec())
         .expect("registered Ideogram 4.6 model");
-    gen_core_testkit::ideogram_4_6_probe::run(generator.as_ref(), &output);
+    gen_core_testkit::ideogram_4_6_probe::run_with_memory(
+        generator.as_ref(),
+        &output(),
+        Some(staged_dev_memory()),
+    );
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_generation_and_edit");
 }
@@ -25,24 +27,15 @@ fn verifies_registered_generation_and_edit() {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn verifies_registered_4096_generation() {
-    let spec = dev_spec()
-        .with_offload_policy(OffloadPolicy::Sequential)
-        .with_load_shape(LoadShape::DeferredMaterialization);
     let generator = candle_gen_ideogram::provider_registry()
         .expect("provider registry")
-        .load("ideogram_4_6_dev", &spec)
+        .load("ideogram_4_6_dev", &staged_dev_spec())
         .expect("registered Ideogram 4.6 model");
     let memory = GenerationMemory {
-        stage_residency: true,
         tile_vae_decode: true,
         decode_tile_edge: Some(512),
         decode_overlap: Some(64),
-        chunk_attention: true,
-        attention_chunk_size: Some(67_108_864),
-        stream_transformer_blocks: true,
-        transformer_window_size: Some(4),
-        transformer_window_component: Some(TransformerComponent::Dit),
-        ..Default::default()
+        ..staged_dev_memory()
     };
     gen_core_testkit::ideogram_4_6_probe::run_4k(generator.as_ref(), &output(), memory);
     #[cfg(feature = "model-inference-proof")]
@@ -74,6 +67,24 @@ fn snapshot(env: &str) -> WeightsSource {
 
 fn dev_spec() -> LoadSpec {
     LoadSpec::new(snapshot("IDEOGRAM_4_6_SNAPSHOT")).with_resolved_route("ideogram_4_6_dev")
+}
+
+fn staged_dev_spec() -> LoadSpec {
+    dev_spec()
+        .with_offload_policy(OffloadPolicy::Sequential)
+        .with_load_shape(LoadShape::DeferredMaterialization)
+}
+
+fn staged_dev_memory() -> GenerationMemory {
+    GenerationMemory {
+        stage_residency: true,
+        chunk_attention: true,
+        attention_chunk_size: Some(67_108_864),
+        stream_transformer_blocks: true,
+        transformer_window_size: Some(4),
+        transformer_window_component: Some(TransformerComponent::Dit),
+        ..Default::default()
+    }
 }
 
 fn output() -> PathBuf {
