@@ -121,16 +121,20 @@ pub fn effective_weight_decay(cfg: &TrainingConfig) -> f32 {
 }
 
 /// Construct [`TrainOptimizer`] from `cfg` honoring `cfg.optimizer_precision` (`Fp32` default;
-/// explicit `Int8` selects 8-bit AdamW, `SW-7436`).
+/// explicit `Int8` selects 8-bit AdamW, `SW-7436`) and Prodigy's `d_coef` from
+/// `model_options["optimizerDCoef"]` (`SW-7507`).
 pub fn optimizer_from_config(cfg: &TrainingConfig, vars: Vec<Var>) -> Result<TrainOptimizer> {
     let precision = gen_core_train::optimizer_precision_from_config(cfg)
         .map_err(|e| CandleError::Msg(e.to_string()))?;
-    TrainOptimizer::from_config_with_precision(
+    let prodigy_d_coef = gen_core_train::prodigy_d_coef_from_config(cfg)
+        .map_err(|e| CandleError::Msg(e.to_string()))?;
+    TrainOptimizer::from_config_with_options(
         &cfg.optimizer,
         vars,
         cfg.learning_rate,
         effective_weight_decay(cfg),
         precision,
+        prodigy_d_coef,
     )
 }
 
@@ -3493,5 +3497,42 @@ mod preparation_admission_tests {
             ..Default::default()
         };
         assert!(super::optimizer_from_config(&prodigy_int8, vec![v]).is_err());
+    }
+
+    /// SW-7507: the optimizer the shared builder makes from a request carries the request's
+    /// `model_options.optimizerDCoef`, as the resume metadata records it.
+    ///
+    /// *Mutation that reds this:* `optimizer_from_config` passing `None` for the d_coef.
+    #[test]
+    fn optimizer_from_config_honors_the_prodigy_d_coef() {
+        use super::{DType, Device, TrainingConfig, Var};
+        let v = Var::zeros((2, 2), DType::F32, &Device::Cpu).unwrap();
+        let fingerprint = |d_coef: Option<f64>| {
+            let mut cfg = TrainingConfig {
+                optimizer: "prodigyopt".into(),
+                ..Default::default()
+            };
+            if let Some(d_coef) = d_coef {
+                cfg.model_options
+                    .insert("optimizerDCoef".into(), serde_json::json!(d_coef));
+            }
+            let optimizer = super::optimizer_from_config(&cfg, vec![v.clone()]).unwrap();
+            optimizer.snapshot().unwrap().1["optimizer_config"].clone()
+        };
+        assert!(
+            fingerprint(None).contains(";dcoef=1;"),
+            "{}",
+            fingerprint(None)
+        );
+        assert!(
+            fingerprint(Some(0.5)).contains(";dcoef=0.5;"),
+            "{}",
+            fingerprint(Some(0.5))
+        );
+        let mut adamw = TrainingConfig::default();
+        adamw
+            .model_options
+            .insert("optimizerDCoef".into(), serde_json::json!(0.5));
+        assert!(super::optimizer_from_config(&adamw, vec![v]).is_err());
     }
 }

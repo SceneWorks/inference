@@ -259,6 +259,15 @@ pub fn training_config_fingerprint(cfg: &TrainingConfig) -> String {
     if opt_precision.is_int8() {
         fingerprint.push_str(&format!(";optimizer_precision={}", opt_precision.as_str()));
     }
+    // SW-7507: a non-default Prodigy d_coef changes every step-size estimate; the default (absent
+    // or 1) keeps the fingerprint byte-identical.
+    if let Some(d_coef) = crate::prodigy_d_coef_from_config(cfg)
+        .ok()
+        .flatten()
+        .filter(|d_coef| *d_coef != crate::DEFAULT_PRODIGY_D_COEF)
+    {
+        fingerprint.push_str(&format!(";prodigy_d_coef={d_coef}"));
+    }
     fingerprint
 }
 
@@ -374,6 +383,30 @@ mod tests {
                 "{name}: the digest must stay the one candle resume bundles already record"
             );
         }
+    }
+
+    /// SW-7507: a non-default Prodigy d_coef is part of the config identity, so a resume under a
+    /// different d_coef is refused; the default (absent or 1) leaves the fingerprint unchanged.
+    ///
+    /// *Mutation that reds this:* dropping the `;prodigy_d_coef=` suffix, or appending it for 1.
+    #[test]
+    fn a_non_default_prodigy_d_coef_changes_the_config_fingerprint() {
+        let with = |d_coef: Option<f32>| {
+            let mut cfg = TrainingConfig {
+                optimizer: "prodigyopt".into(),
+                ..Default::default()
+            };
+            if let Some(d_coef) = d_coef {
+                cfg.model_options.insert(
+                    crate::MODEL_OPTION_PRODIGY_D_COEF.into(),
+                    serde_json::json!(d_coef),
+                );
+            }
+            training_config_fingerprint(&cfg)
+        };
+        assert_eq!(with(None), with(Some(1.0)));
+        assert_ne!(with(None), with(Some(0.5)));
+        assert_ne!(with(Some(0.5)), with(Some(2.0)));
     }
 
     /// Ordered references are part of the identity: adding, reordering or editing one changes it.

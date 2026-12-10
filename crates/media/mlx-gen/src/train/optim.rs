@@ -119,7 +119,24 @@ impl TrainOptimizer {
         weight_decay: f32,
         precision: OptimizerPrecision,
     ) -> Result<Self> {
+        Self::from_config_with_options(name, lr, weight_decay, precision, None)
+    }
+
+    /// [`Self::from_config_with_precision`] plus Prodigy's `d_coef` (`SW-7507`): `Some` sets it
+    /// on a Prodigy optimizer (`None` keeps the default 1) and is refused for any other optimizer.
+    pub fn from_config_with_options(
+        name: &str,
+        lr: f32,
+        weight_decay: f32,
+        precision: OptimizerPrecision,
+        prodigy_d_coef: Option<f32>,
+    ) -> Result<Self> {
         let canonical = normalize(name);
+        if prodigy_d_coef.is_some() && canonical != "prodigy" {
+            return Err(crate::Error::Unsupported(format!(
+                "prodigy d_coef is set, but the optimizer is '{canonical}'"
+            )));
+        }
         match (canonical.as_str(), precision) {
             ("adamw" | "adam", OptimizerPrecision::Fp32) => {
                 let mut opt = AdamW::new(lr);
@@ -136,7 +153,11 @@ impl TrainOptimizer {
                 Ok(TrainOptimizer::Rose(Rose::new(lr, weight_decay)))
             }
             ("prodigy", OptimizerPrecision::Fp32) => {
-                Ok(TrainOptimizer::Prodigy(Prodigy::new(lr, weight_decay)))
+                let mut prodigy = Prodigy::new(lr, weight_decay);
+                if let Some(d_coef) = prodigy_d_coef {
+                    prodigy.d_coef = d_coef;
+                }
+                Ok(TrainOptimizer::Prodigy(prodigy))
             }
             (other, OptimizerPrecision::Int8) if SUPPORTED_OPTIMIZERS.contains(&other) => {
                 Err(crate::Error::Unsupported(format!(
@@ -1349,6 +1370,53 @@ mod tests {
             before.iter().zip(after).any(|(b, a)| (b - a).abs() > 0.0),
             "parameters should move"
         );
+    }
+
+    /// SW-7507: `d_coef` reaches the Prodigy step-size estimate. Both runs take step 1 at d0 (its
+    /// numerator is 0), so step 2's estimate is `d_coef · numerator / denominator` over identical
+    /// state: d_coef 2 doubles the adapted `d`. Any other optimizer refuses a d_coef.
+    ///
+    /// *Mutation that reds this:* `from_config_with_options` ignoring `prodigy_d_coef`.
+    #[test]
+    fn prodigy_d_coef_scales_the_adapted_step_size() {
+        let run = |d_coef: Option<f32>| {
+            let mut opt = TrainOptimizer::from_config_with_options(
+                "prodigyopt",
+                1e-4,
+                0.0,
+                OptimizerPrecision::Fp32,
+                d_coef,
+            )
+            .unwrap();
+            let mut p = params(&[("w", &[1.0, -1.0, 0.5, -0.5], &[2, 2])]);
+            let g = params(&[("w", &[0.2, -0.1, 0.3, -0.4], &[2, 2])]);
+            for _ in 0..2 {
+                opt.step(&mut p, &g).unwrap();
+            }
+            let TrainOptimizer::Prodigy(prodigy) = opt else {
+                panic!("prodigyopt builds Prodigy");
+            };
+            (prodigy.d_coef, prodigy.d, prodigy.d0)
+        };
+        let (default_coef, default_d, d0) = run(None);
+        let (doubled_coef, doubled_d, _) = run(Some(2.0));
+        assert_eq!((default_coef, doubled_coef), (1.0, 2.0));
+        assert!(
+            default_d > d0,
+            "step 2 must adapt d above d0, got {default_d}"
+        );
+        assert!(
+            (doubled_d / default_d - 2.0).abs() < 1e-5,
+            "d_coef 2 must double d: {doubled_d} vs {default_d}"
+        );
+        assert!(TrainOptimizer::from_config_with_options(
+            "adamw",
+            1e-4,
+            0.0,
+            OptimizerPrecision::Fp32,
+            Some(1.0),
+        )
+        .is_err());
     }
 
     /// F-125 core proof: for each optimizer, two continuous steps produce the SAME parameters as one

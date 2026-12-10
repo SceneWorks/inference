@@ -77,6 +77,9 @@ pub fn output_stem(file_name: &str) -> gen_core::Result<&str> {
 ///   typed [`gen_core::Error::Unsupported`].
 /// - an unsafe or non-`.safetensors` [`TrainingRequest::file_name`] ⇒ typed
 ///   [`gen_core::Error::Unsupported`] (see [`output_stem`]; sc-27282).
+/// - a [`MODEL_OPTION_PRODIGY_D_COEF`](crate::MODEL_OPTION_PRODIGY_D_COEF) that is not a finite
+///   number greater than 0, or that rides on an optimizer other than Prodigy ⇒ typed
+///   [`gen_core::Error::Unsupported`] (see [`crate::prodigy_d_coef_from_config`]).
 /// - every technique off ⇒ no-op.
 pub fn validate_training_techniques(
     desc: &TrainerDescriptor,
@@ -84,6 +87,7 @@ pub fn validate_training_techniques(
 ) -> gen_core::Result<()> {
     output_stem(&req.file_name)?;
     let cfg = &req.config;
+    crate::prodigy_d_coef_from_config(cfg)?;
     validate_memory_limit_fraction(cfg.memory_limit_fraction)?;
     if cfg.memory_limit_fraction.is_some() && desc.family != "moss_image" {
         return Err(gen_core::Error::Unsupported(format!(
