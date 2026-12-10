@@ -300,6 +300,21 @@ impl Ideogram46 {
         req.cancel.check_or(|| Error::Canceled)?;
         self.snapshot.verify_components()?;
         let (plan, mode, tokens) = self.validated(req)?;
+        if let Some(execution) = execution {
+            validate_admitted_geometry(
+                &plan,
+                execution.geometry,
+                execution.reference_resources.as_ref(),
+            )?;
+            if execution
+                .request_output_size
+                .is_some_and(|size| plan.output_size != size)
+            {
+                return Err(Error::Unsupported(format!(
+                    "{MODEL_ID}: final output size differs from the admitted request"
+                )));
+            }
+        }
         // Evict any warm render pair within the shared stage driver before the private
         // adapted Qwen instance loads. The prepare phase drops it before stock encoding.
         let stage = mode.needs_magic()
@@ -405,23 +420,31 @@ impl Generator for Ideogram46 {
         context: &gen_core::MemoryRunContext,
         _plan: Option<&gen_core::RenderPlan>,
     ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
-        if let Some(admitted) = &context.reference_resources {
+        let output_size = if context.reference_resources.is_some() {
             let plan = plan_request(request)?;
-            if plan.reference_resources().as_ref() != Some(admitted)
-                || plan.generation_size != (context.geometry.width, context.geometry.height)
-            {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{MODEL_ID}: admitted canvas or ordered reference resources differ from the render request"
-                )));
-            }
-        }
-        memory_strategy::prepare_execution(
+            validate_admitted_geometry(
+                &plan,
+                context.geometry,
+                context.reference_resources.as_ref(),
+            )?;
+            Some(plan.output_size)
+        } else {
+            None
+        };
+        let execution = memory_strategy::prepare_execution(
             MODEL_ID,
             &self.memory,
             self.spec.precision,
             self.spec.quantize,
             context,
-        )
+        )?;
+        Ok(execution.map(|handle| {
+            if let Some(output_size) = output_size {
+                handle.with_request_size((request.width, request.height), output_size)
+            } else {
+                handle
+            }
+        }))
     }
 
     fn generate_with_execution_report(
@@ -458,6 +481,21 @@ impl Generator for Ideogram46 {
             },
         )
     }
+}
+
+fn validate_admitted_geometry(
+    plan: &Plan<'_>,
+    geometry: gen_core::MemoryGeometry,
+    reference_resources: Option<&gen_core::MemoryReferenceResourceFacts>,
+) -> Result<()> {
+    if plan.generation_size != (geometry.width, geometry.height)
+        || plan.reference_resources().as_ref() != reference_resources
+    {
+        return Err(Error::Unsupported(format!(
+            "{MODEL_ID}: admitted canvas or ordered reference resources differ from the render request"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn render(

@@ -3,8 +3,10 @@
 use std::path::PathBuf;
 
 use candle_gen::gen_core::{
-    GenerationMemory, LoadShape, LoadSpec, OffloadPolicy, Quant, TransformerComponent,
-    WeightsSource,
+    GenerationOutput, GenerationRequest, Generator, LoadShape, LoadSpec, MemoryBehaviorRoute,
+    MemoryMode, MemoryNumericTier, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
+    OffloadPolicy, Precision, Progress, Quant, Result, WeightsSource,
+    standard_memory_behavior_context,
 };
 use gen_core_family::ideogram_4_6::artifacts::{AffineComponent, AffineTier, PACK_MANIFEST};
 
@@ -15,10 +17,11 @@ fn verifies_registered_generation_and_edit() {
         .expect("provider registry")
         .load("ideogram_4_6_dev", &staged_dev_spec())
         .expect("registered Ideogram 4.6 model");
-    gen_core_testkit::ideogram_4_6_probe::run_with_memory(
+    gen_core_testkit::ideogram_4_6_probe::run_with_execution(
         generator.as_ref(),
         &output(),
-        Some(staged_dev_memory()),
+        None,
+        &|request, progress| generate_staged(generator.as_ref(), None, request, progress),
     );
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_generation_and_edit");
@@ -31,13 +34,11 @@ fn verifies_registered_4096_generation() {
         .expect("provider registry")
         .load("ideogram_4_6_dev", &staged_dev_spec())
         .expect("registered Ideogram 4.6 model");
-    let memory = GenerationMemory {
-        tile_vae_decode: true,
-        decode_tile_edge: Some(512),
-        decode_overlap: Some(64),
-        ..staged_dev_memory()
-    };
-    gen_core_testkit::ideogram_4_6_probe::run_4k(generator.as_ref(), &output(), memory);
+    gen_core_testkit::ideogram_4_6_probe::run_4k(
+        generator.as_ref(),
+        &output(),
+        &|request, progress| generate_staged(generator.as_ref(), None, request, progress),
+    );
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_4096_generation");
 }
@@ -75,16 +76,58 @@ fn staged_dev_spec() -> LoadSpec {
         .with_load_shape(LoadShape::DeferredMaterialization)
 }
 
-fn staged_dev_memory() -> GenerationMemory {
-    GenerationMemory {
-        stage_residency: true,
-        chunk_attention: true,
-        attention_chunk_size: Some(67_108_864),
-        stream_transformer_blocks: true,
-        transformer_window_size: Some(4),
-        transformer_window_component: Some(TransformerComponent::Dit),
-        ..Default::default()
+fn generate_staged(
+    generator: &dyn Generator,
+    quant: Option<Quant>,
+    request: &GenerationRequest,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<GenerationOutput> {
+    let plan = gen_core_family::ideogram_4_6::plan_request(request)?;
+    let mode = if plan.references.is_empty() {
+        MemoryMode::TextToImage
+    } else {
+        MemoryMode::Edit
+    };
+    let contract = generator
+        .memory_strategy_contract()
+        .expect("loaded strategy contract");
+    let mut context = standard_memory_behavior_context(
+        contract,
+        MemoryStrategy::BoundedTransformerResidency,
+        MemoryNumericTier {
+            precision: Precision::Bf16,
+            quant,
+            component_precision_floors: &[],
+        },
+        MemoryBehaviorRoute {
+            mode,
+            reference_count: plan.references.len() as u32,
+            use_pid: false,
+            has_phases: false,
+            overlay: None,
+        },
+    )?;
+    (context.geometry.width, context.geometry.height) = plan.generation_size;
+    context.reference_resources = plan.reference_resources();
+    if let MemorySafetyDecision::Reject { reason } =
+        generator.memory_strategy_safety_check(&context)
+    {
+        return Err(candle_gen::gen_core::Error::Unsupported(reason));
     }
+    let mut request = request.clone();
+    let mut handle = generator
+        .prepare_memory_execution(&request, &context, None)?
+        .expect("registered staged Ideogram execution");
+    handle.apply_to_request(&mut request)?;
+    let result = generator.generate(&request, progress);
+    let outcome = match &result {
+        Ok(_) => MemoryRunOutcome::Complete,
+        Err(error) => MemoryRunOutcome::Error {
+            message: error.to_string(),
+        },
+    };
+    handle.finish(outcome)?;
+    result
 }
 
 fn output() -> PathBuf {
@@ -114,10 +157,11 @@ fn run_variant(spec: LoadSpec, tier: &str) {
         .load("ideogram_4_6_dev", &spec)
         .expect("registered Ideogram 4.6 variant");
     let attempt = candle_gen::execution::Attempt::begin();
-    gen_core_testkit::ideogram_4_6_probe::run_with_memory(
+    gen_core_testkit::ideogram_4_6_probe::run_with_execution(
         generator.as_ref(),
         &output,
-        Some(staged_dev_memory()),
+        None,
+        &|request, progress| generate_staged(generator.as_ref(), spec.quantize, request, progress),
     );
     // Each successful render records the artifact used by its text encoder, transformer and VAE.
     let observations = attempt.finish_probe_policies();

@@ -105,29 +105,39 @@ impl FileReceipt {
         path: &Path,
         projection: impl Fn(&gen_core::weightsmeta::SafetensorsTensorHeader) -> gen_core::Result<u64>,
     ) -> gen_core::Result<Self> {
-        let pin = prepared_or_current_pin(spec, path)?;
-        let digest = sealed_digest(&pin)?;
-        let receipt = Self::from_pin(pin, digest, projection)?;
-        receipt.ensure_unchanged()?;
-        Ok(receipt)
+        Self::capture_bound(spec, path, &[], false, projection)
     }
 
     fn capture_bound(
         spec: &LoadSpec,
         path: &Path,
         inventory: &[(PathBuf, gen_core::PinnedWeightsFile, [u8; 32])],
+        allow_unused_shard: bool,
         projection: impl Fn(&gen_core::weightsmeta::SafetensorsTensorHeader) -> gen_core::Result<u64>,
     ) -> gen_core::Result<Self> {
-        if let Some((_, pin, digest)) = inventory.iter().find(|(selected, _, _)| selected == path) {
-            return Self::from_pin(pin.clone(), *digest, projection);
-        }
-        if !inventory.is_empty() {
+        let receipt = if let Some((_, pin, digest)) =
+            inventory.iter().find(|(selected, _, _)| selected == path)
+        {
+            Self::from_pin(pin.clone(), *digest, projection)?
+        } else if inventory.is_empty() {
+            let pin = prepared_or_current_pin(spec, path)?;
+            let digest = sealed_digest(&pin)?;
+            let receipt = Self::from_pin(pin, digest, projection)?;
+            receipt.ensure_unchanged()?;
+            receipt
+        } else {
             return Err(gen_core::Error::Msg(format!(
                 "unsealed Ideogram 4.6 shard {}",
                 path.display()
             )));
+        };
+        if receipt.projected_resident_bytes == 0 && !allow_unused_shard {
+            return Err(gen_core::Error::Unsupported(format!(
+                "ideogram: {} projects to zero resident bytes",
+                path.display()
+            )));
         }
-        Self::capture(spec, path, projection)
+        Ok(receipt)
     }
 
     fn from_pin(
@@ -154,12 +164,6 @@ impl FileReceipt {
             groups.record(&header.name, bytes);
             Ok::<_, gen_core::Error>(next)
         })?;
-        if projected_resident_bytes == 0 {
-            return Err(gen_core::Error::Unsupported(format!(
-                "ideogram: {} projects to zero resident bytes",
-                path.display()
-            )));
-        }
         Ok(Self {
             lexical_path: pin.loader_path().to_path_buf(),
             canonical_path: pin.canonical_target_path().to_path_buf(),
@@ -343,7 +347,7 @@ impl IdeogramLoadReceipt {
             .iter()
             .map(|path| {
                 if provider_id == MODEL_ID_DEV {
-                    FileReceipt::capture_bound(spec, path, &inventory, |header| {
+                    FileReceipt::capture_bound(spec, path, &inventory, false, |header| {
                         if header.name.starts_with("bn.") {
                             return Ok(0);
                         }
@@ -1115,6 +1119,9 @@ fn capture_bound_component(
         .keys()
         .filter_map(|name| name.strip_suffix(".scales").map(str::to_owned))
         .collect::<BTreeSet<_>>();
+    // An affine Dev text shard may contain only vision tensors. Seal the entire
+    // file while charging only the language tensors used by the encoder.
+    let dev_text = text_encoder_route == Some(MODEL_ID_DEV);
     paths
         .iter()
         .map(|path| {
@@ -1122,10 +1129,9 @@ fn capture_bound_component(
                 spec,
                 path,
                 if dev_format.is_some() { inventory } else { &[] },
+                dev_text,
                 |header| {
-                    if text_encoder_route == Some(MODEL_ID_DEV)
-                        && !dev_text_parameter(&header.name, dev_format)
-                    {
+                    if dev_text && !dev_text_parameter(&header.name, dev_format) {
                         return Ok(0);
                     }
                     if matches!(
@@ -2033,6 +2039,8 @@ fn registered_tier_and_contract(
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RequestBinding {
     address: usize,
+    request_size: (u32, u32),
+    output_size: (u32, u32),
     geometry: MemoryGeometry,
     memory: Option<GenerationMemory>,
     use_pid: bool,
@@ -2099,7 +2107,7 @@ fn carrier_matches_context(carrier: IdeogramCarrier, context: &MemoryRunContext)
 
 impl RequestBinding {
     fn from_request(request: &GenerationRequest, provider_id: &str) -> gen_core::Result<Self> {
-        let (width, height, carrier, reference_resources) = if provider_id == MODEL_ID_DEV {
+        let (width, height, output_size, carrier, reference_resources) = if provider_id == MODEL_ID_DEV {
             let plan = plan_request(request)?;
             let (width, height) = plan.generation_size;
             let carrier = if plan.references.is_empty() {
@@ -2107,17 +2115,20 @@ impl RequestBinding {
             } else {
                 IdeogramCarrier::OrderedReferences(plan.references.len() as u32)
             };
-            (width, height, carrier, plan.reference_resources())
+            (width, height, plan.output_size, carrier, plan.reference_resources())
         } else {
             (
                 request.width,
                 request.height,
+                (request.width, request.height),
                 request_carrier(request)?,
                 None,
             )
         };
         Ok(Self {
             address: std::ptr::from_ref(request).addr(),
+            request_size: (request.width, request.height),
+            output_size,
             geometry: MemoryGeometry {
                 width,
                 height,
@@ -2270,6 +2281,9 @@ impl AdmissionRegistry {
         if active.token != token
             || active.consumed
             || binding.geometry != active.context.geometry
+            || execution
+                .request_output_size
+                .is_some_and(|size| binding.output_size != size)
             || !GenerationMemory::ladder_eq(
                 effective_memory.as_ref(),
                 active.expected_memory.as_ref(),
@@ -2800,6 +2814,36 @@ mod tests {
             .reference_workspace
             .is_none());
         assert!(crate::route_turbo().bindings.reference_workspace.is_none());
+    }
+
+    #[test]
+    fn dev_seals_unused_vision_shards_without_charging_them() {
+        use gen_core_family::ideogram_4_6::artifacts::AffineTier;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let language = fixture.path().join("language.safetensors");
+        let vision = fixture.path().join("vision.safetensors");
+        write_safetensors(
+            &language,
+            &[("language_model.layers.0.norm.weight", "BF16", &[2], 4)],
+        );
+        write_safetensors(
+            &vision,
+            &[("visual.patch_embed.proj.weight", "BF16", &[2, 2], 8)],
+        );
+        let spec = LoadSpec::new(WeightsSource::Dir(fixture.path().to_path_buf()));
+        let receipts = capture_bound_component(
+            &spec,
+            &[language, vision],
+            Some(Quant::Q4),
+            Some(MODEL_ID_DEV),
+            Some(DevTier::Affine(AffineTier::Q4)),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert!(receipts[0].projected_resident_bytes > 0);
+        assert_eq!(receipts[1].projected_resident_bytes, 0);
     }
 
     #[test]

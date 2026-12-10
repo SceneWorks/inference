@@ -30,23 +30,37 @@ pub fn run(generator: &dyn Generator, output: &Path) {
     run_with_memory(generator, output, None);
 }
 
+/// A provider proof may need to admit each request before calling generate.
+type Execute<'a> =
+    dyn Fn(&GenerationRequest, &mut dyn FnMut(Progress)) -> gen_core::Result<GenerationOutput> + 'a;
+
 /// Verify one complete native 4K render through the registered production route.
-pub fn run_4k(generator: &dyn Generator, output: &Path, memory: GenerationMemory) {
+pub fn run_4k(generator: &dyn Generator, output: &Path, execute: &Execute<'_>) {
     assert_eq!(generator.descriptor().id, "ideogram_4_6_dev");
     let request = GenerationRequest {
         prompt: "A blue ceramic vase beside a red book in a sunlit room.".into(),
         width: 4096,
         height: 4096,
         seed: Some(SEED),
-        memory: Some(memory),
         ..Default::default()
     };
-    let image = render(generator, &request, (4096, 4096));
+    let image = render_with(execute, &request, (4096, 4096));
     save(output, "generation-4096.png", image);
 }
 
 /// Run the same scenario and assertions with the proof case's source-fixed memory controls.
 pub fn run_with_memory(generator: &dyn Generator, output: &Path, memory: Option<GenerationMemory>) {
+    run_with_execution(generator, output, memory, &|request, progress| {
+        generator.generate(request, progress)
+    });
+}
+
+pub fn run_with_execution(
+    generator: &dyn Generator,
+    output: &Path,
+    memory: Option<GenerationMemory>,
+    execute: &Execute<'_>,
+) {
     assert_eq!(generator.descriptor().id, "ideogram_4_6_dev");
     let base = GenerationRequest {
         prompt: "A red ceramic vase beside a square blue book on an ochre tabletop.".into(),
@@ -59,7 +73,7 @@ pub fn run_with_memory(generator: &dyn Generator, output: &Path, memory: Option<
     save(
         output,
         "generation.png",
-        render(generator, &base, (288, 256)),
+        render_with(execute, &base, (288, 256)),
     );
 
     let structured = GenerationRequest {
@@ -69,7 +83,7 @@ pub fn run_with_memory(generator: &dyn Generator, output: &Path, memory: Option<
     save(
         output,
         "structured-generation.png",
-        render(generator, &structured, (288, 256)),
+        render_with(execute, &structured, (288, 256)),
     );
     let invalid_geometry = GenerationRequest {
         width: 289,
@@ -110,7 +124,7 @@ pub fn run_with_memory(generator: &dyn Generator, output: &Path, memory: Option<
         },
         ..base
     };
-    let single = render(generator, &edit, (300, 264));
+    let single = render_with(execute, &edit, (300, 264));
     save(output, "single-reference.png", single.clone());
 
     let multi = GenerationRequest {
@@ -119,7 +133,7 @@ pub fn run_with_memory(generator: &dyn Generator, output: &Path, memory: Option<
         }],
         ..edit.clone()
     };
-    let raw = render(generator, &multi, (300, 264));
+    let raw = render_with(execute, &multi, (300, 264));
     assert_ne!(raw, single, "adding the second reference had no effect");
     save(output, "multiple-references.png", raw.clone());
 
@@ -129,7 +143,7 @@ pub fn run_with_memory(generator: &dyn Generator, output: &Path, memory: Option<
         }],
         ..edit.clone()
     };
-    let reordered = render(generator, &swapped, (300, 264));
+    let reordered = render_with(execute, &swapped, (300, 264));
     assert_ne!(raw, reordered, "reference order had no effect");
     save(output, "reordered-references.png", reordered);
 
@@ -137,7 +151,7 @@ pub fn run_with_memory(generator: &dyn Generator, output: &Path, memory: Option<
         extensions: gen_core::FamilyExtensions::default(),
         ..multi
     };
-    let restored = render(generator, &snapback, (300, 264));
+    let restored = render_with(execute, &snapback, (300, 264));
     let raw_matches = matching_pixels(&raw, &first);
     let restored_matches = matching_pixels(&restored, &first);
     assert!(
@@ -159,10 +173,10 @@ pub fn run_with_memory(generator: &dyn Generator, output: &Path, memory: Option<
         extensions: edit.extensions,
         ..explicit.clone()
     };
-    let resized = render(generator, &explicit, (288, 256));
+    let resized = render_with(execute, &explicit, (288, 256));
     assert_eq!(
         resized,
-        render(generator, &explicit_raw, (288, 256)),
+        render_with(execute, &explicit_raw, (288, 256)),
         "Snapback must not affect a differently sized output"
     );
     save(output, "resized-edit.png", resized);
@@ -313,15 +327,22 @@ fn assert_enhanced(report: &PromptEnhancementReport, request: &GenerationRequest
 }
 
 fn render(generator: &dyn Generator, request: &GenerationRequest, size: (u32, u32)) -> Image {
+    render_with(
+        &|request, progress| generator.generate(request, progress),
+        request,
+        size,
+    )
+}
+
+fn render_with(execute: &Execute<'_>, request: &GenerationRequest, size: (u32, u32)) -> Image {
     let mut last_step = 0;
-    let result = generator
-        .generate(request, &mut |progress| {
-            if let Progress::Step { current, total } = progress {
-                assert_eq!(total, STEPS);
-                last_step = current;
-            }
-        })
-        .expect("registered Ideogram 4.6 generation");
+    let result = execute(request, &mut |progress| {
+        if let Progress::Step { current, total } = progress {
+            assert_eq!(total, STEPS);
+            last_step = current;
+        }
+    })
+    .expect("registered Ideogram 4.6 generation");
     assert_eq!(last_step, STEPS, "full default schedule did not execute");
     let GenerationOutput::Images(mut images) = result else {
         panic!("Ideogram did not return RGB images");

@@ -203,7 +203,7 @@ impl Generator for Ideogram4Generator {
 
     fn prepare_memory_execution(
         &self,
-        _request: &GenerationRequest,
+        request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
         _plan: Option<&gen_core::RenderPlan>,
     ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
@@ -227,13 +227,25 @@ impl Generator for Ideogram4Generator {
             context,
             tier,
         )?;
-        memory_strategy::prepare_bound_execution(
+        let dev_output_size = if self.descriptor.id == MODEL_ID_DEV {
+            Some(plan_request(request)?.output_size)
+        } else {
+            None
+        };
+        let execution = memory_strategy::prepare_bound_execution(
             self.descriptor.id,
             self.device.clone(),
             &self.memory_contract,
             context,
             self.memory_admission.clone(),
-        )
+        )?;
+        Ok(execution.map(|handle| {
+            if let Some(output_size) = dev_output_size {
+                handle.with_request_size((request.width, request.height), output_size)
+            } else {
+                handle
+            }
+        }))
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {

@@ -302,6 +302,12 @@ pub struct PreparedMemoryExecution {
     pub provider_id: std::borrow::Cow<'static, str>,
     pub selection: MemorySelection,
     pub geometry: MemoryGeometry,
+    /// Original request dimensions when the provider admits a different internal canvas.
+    request_size: Option<(u32, u32)>,
+    /// Final dimensions for providers that resize the admitted canvas after decoding.
+    pub request_output_size: Option<(u32, u32)>,
+    /// Ordered reference resources carried from the admitted context into execution.
+    pub reference_resources: Option<MemoryReferenceResourceFacts>,
     /// Optional request-level reference count override verified by [`Self::validate_request`]
     /// while [`PreparedExecutionObserver`] continues validating exact hook geometry against
     /// [`Self::geometry`] (used when routes like Bernini accept clip references distinct from the
@@ -407,6 +413,9 @@ impl PreparedMemoryExecution {
             provider_id: std::borrow::Cow::Owned(contract.provider_id.clone()),
             selection: context.selection,
             geometry: context.geometry,
+            request_size: None,
+            request_output_size: None,
+            reference_resources: context.reference_resources.clone(),
             request_reference_count: None,
             load_shape: context.load_shape,
             mode: context.mode.clone(),
@@ -576,8 +585,10 @@ impl PreparedMemoryExecution {
         let expected_references = self
             .request_reference_count
             .unwrap_or(self.geometry.reference_count);
-        if request.width != self.geometry.width
-            || request.height != self.geometry.height
+        let (expected_width, expected_height) = self
+            .request_size
+            .unwrap_or((self.geometry.width, self.geometry.height));
+        if (request.width, request.height) != (expected_width, expected_height)
             || request.count == 0
             || request.count > self.geometry.batch
             || request.frames.unwrap_or(self.default_frames) != self.geometry.frames
@@ -591,8 +602,8 @@ impl PreparedMemoryExecution {
                 request.count,
                 request.frames.unwrap_or(self.default_frames),
                 request.memory_reference_count(),
-                self.geometry.width,
-                self.geometry.height,
+                expected_width,
+                expected_height,
                 self.geometry.batch,
                 self.geometry.frames,
                 expected_references
@@ -983,6 +994,13 @@ impl<'a> MemoryRunHandle<'a> {
 
     pub fn execution(&self) -> &PreparedMemoryExecution {
         &self.execution
+    }
+
+    /// Preserve caller dimensions after the provider has validated the resolved canvas.
+    pub fn with_request_size(mut self, size: (u32, u32), output_size: (u32, u32)) -> Self {
+        self.execution.request_size = Some(size);
+        self.execution.request_output_size = Some(output_size);
+        self
     }
 
     /// Normalize provider-specific request fields, validate `request`, invoke guard-level

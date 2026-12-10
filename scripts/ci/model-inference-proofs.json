@@ -44233,7 +44233,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493, official BF16 default 12 steps, seed 42, source-defined RGB references, sequential residency, bounded attention and a four-block DiT window",
+    "fixture_identity": "ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493, official BF16 default 12 steps, seed 42, source-defined RGB references, sequential residency, 512-pixel decode tiles with 64-pixel overlap, bounded attention and a four-block DiT window",
     "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"
@@ -320383,7 +320383,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "Group-64 Q4 derived with the shared CPU converter from ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493. Native 12-step sampling, seed 42, procedural RGB reference images. Sequential residency, bounded attention and a four-block DiT window.",
+    "fixture_identity": "Group-64 Q4 derived with the shared CPU converter from ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493. Native 12-step sampling, seed 42, procedural RGB reference images. Sequential residency, 512-pixel decode tiles with 64-pixel overlap, bounded attention and a four-block DiT window.",
     "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_q4_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"
@@ -320476,7 +320476,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "Group-64 Q8 derived with the shared CPU converter from ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493. Native 12-step sampling, seed 42, procedural RGB reference images. Sequential residency, bounded attention and a four-block DiT window.",
+    "fixture_identity": "Group-64 Q8 derived with the shared CPU converter from ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493. Native 12-step sampling, seed 42, procedural RGB reference images. Sequential residency, 512-pixel decode tiles with 64-pixel overlap, bounded attention and a four-block DiT window.",
     "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_q8_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"
@@ -320569,7 +320569,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "ideogram-ai/Ideogram-4.6-dev-fp8@ba43c51b4e8d93cf5f191205be0aa7b4a4dd4e72 with the canonical pinned BF16 companions. Native 12-step sampling, seed 42, procedural RGB reference images. Sequential residency, bounded attention and a four-block DiT window.",
+    "fixture_identity": "ideogram-ai/Ideogram-4.6-dev-fp8@ba43c51b4e8d93cf5f191205be0aa7b4a4dd4e72 with the canonical pinned BF16 companions. Native 12-step sampling, seed 42, procedural RGB reference images. Sequential residency, 512-pixel decode tiles with 64-pixel overlap, bounded attention and a four-block DiT window.",
     "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_fp8_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT",
@@ -320667,7 +320667,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "ideogram-ai/Ideogram-4.6-dev-nf4@9de727a4a8b9a99fc1af7cabea5eeef5e132f1bf with the canonical pinned BF16 companions. Native 12-step sampling, seed 42, procedural RGB reference images. Sequential residency, bounded attention and a four-block DiT window.",
+    "fixture_identity": "ideogram-ai/Ideogram-4.6-dev-nf4@9de727a4a8b9a99fc1af7cabea5eeef5e132f1bf with the canonical pinned BF16 companions. Native 12-step sampling, seed 42, procedural RGB reference images. Sequential residency, 512-pixel decode tiles with 64-pixel overlap, bounded attention and a four-block DiT window.",
     "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_nf4_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT",
@@ -320765,7 +320765,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "ideogram-ai/Ideogram-4.6-dev-Comfy@d93b2476272e07ca999f8931ed950b7d8691c2ac with the canonical pinned BF16 companions. Native 12-step sampling, seed 42, procedural RGB reference images. Sequential residency, bounded attention and a four-block DiT window.",
+    "fixture_identity": "ideogram-ai/Ideogram-4.6-dev-Comfy@d93b2476272e07ca999f8931ed950b7d8691c2ac with the canonical pinned BF16 companions. Native 12-step sampling, seed 42, procedural RGB reference images. Sequential residency, 512-pixel decode tiles with 64-pixel overlap, bounded attention and a four-block DiT window.",
     "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_convrot_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT",
