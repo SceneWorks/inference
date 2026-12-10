@@ -38,8 +38,8 @@ use gen_core_family::ideogram_4_6::{
     reference_position_ids,
 };
 use gen_core_train::ideogram_4_6::{
-    initial_a_std, trainer_descriptor, training_step, validate_request, TrainingMode, TrainingPlan,
-    TRAINER_ID,
+    initial_a_std, prepare_bf16_base, trainer_descriptor, training_step, validate_request,
+    TrainingMode, TrainingPlan, TRAINER_ID,
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use rand_distr::{Distribution, StandardNormal};
@@ -108,7 +108,7 @@ impl Ideogram46Trainer {
             return Err(error("requires the frozen BF16 base without overlays"));
         }
         let mut prepared = spec.clone();
-        prepared.prepare_file_sources()?;
+        prepare_bf16_base(&mut prepared)?;
         let receipt = IdeogramLoadReceipt::capture(TRAINER_ID, &prepared)?;
         let device = candle_gen::default_device()?;
         Ok(Self {

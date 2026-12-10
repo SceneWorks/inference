@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use candle_gen::gen_core::{LoadSpec, Quant, WeightsSource};
-use gen_core_family::ideogram_4_6::artifacts::{pack_dev_snapshot, AffineComponent, AffineTier};
+use gen_core_family::ideogram_4_6::artifacts::{AffineComponent, AffineTier, PACK_MANIFEST};
 
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
@@ -64,23 +64,17 @@ fn output() -> PathBuf {
 
 fn run_affine(quant: Quant, tier: AffineTier, label: &str) {
     let mut spec = dev_spec().with_quant(quant);
-    let WeightsSource::Dir(source) = &spec.weights else {
-        unreachable!("pinned snapshot")
-    };
-    let installed = tempfile::tempdir().expect("owned affine conversion directory");
-    let pack = installed.path().join("affine-pack");
-    pack_dev_snapshot(source, &pack, tier).expect("derive the selected gated pack");
+    let pack = PathBuf::from(
+        std::env::var_os("IDEOGRAM_4_6_AFFINE_PACK").expect("private CPU-prepared affine pack"),
+    );
     for component in [AffineComponent::Transformer, AffineComponent::TextEncoder] {
         spec = spec.with_component(
             component.id(),
             WeightsSource::Dir(pack.join(tier.component_subdir(component))),
         );
     }
-    std::fs::copy(
-        pack.join("ideogram-affine-pack.json"),
-        output().join("ideogram-affine-pack.json"),
-    )
-    .expect("publish affine manifest receipt");
+    std::fs::copy(pack.join(PACK_MANIFEST), output().join(PACK_MANIFEST))
+        .expect("publish affine manifest receipt");
     run_variant(spec, label);
 }
 

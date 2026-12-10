@@ -15,7 +15,8 @@ use gen_core::{
 };
 pub use gen_core_train::ideogram_4_6::TrainingMode;
 use gen_core_train::ideogram_4_6::{
-    adapters, default_training_config, resolve_targets, Target, FAMILY, OPTIONS_KEY, TRAINER_ID,
+    adapters, default_training_config, prepare_bf16_base, resolve_targets, Target, FAMILY,
+    OPTIONS_KEY, TRAINER_ID,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -119,8 +120,7 @@ pub fn run(registry: &ProviderRegistry, snapshot: &Path, output: &Path, mode: Tr
     };
     let mut spec =
         LoadSpec::new(WeightsSource::Dir(snapshot.to_owned())).with_resolved_route(TRAINER_ID);
-    spec.prepare_file_sources()
-        .expect("prepare the pinned local base");
+    prepare_bf16_base(&mut spec).expect("prepare the pinned local base");
     let (training, losses, backend) = {
         let mut trainer = registry
             .load_trainer(TRAINER_ID, &spec)

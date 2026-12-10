@@ -1463,6 +1463,10 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
                     env['MACOSX_DEPLOYMENT_TARGET'] = mlx_build_deployment(row)
                 result['toolchain'] = verified_toolchain(env, root=ROOT)
                 result['build_preparation'] = prepare_build(row, env)
+                if backend == 'candle-cuda':
+                    affine_pack = prepare_ideogram_affine(row, env, case_work, discovery_policy, run_guarded)
+                    if affine_pack is not None:
+                        result['affine_pack_preparation'] = affine_pack
                 for discover in (True, False):
                     phase = 'discovery' if discover else 'body'
                     stdout = case_work / (phase + '.stdout.log')
@@ -1779,6 +1783,36 @@ def mlx_build_deployment(row: dict) -> str:
     if deployment not in ('15.0', '26.2'):
         raise ValueError('unregistered MLX deployment configuration')
     return deployment
+
+
+def prepare_ideogram_affine(row: dict, env: dict[str, str], work: Path, policy, supervise) -> dict | None:
+    """Prepare private Q4 or Q8 weights under the CPU guard before claiming a CUDA device."""
+    bindings = {
+        'candle-gen-ideogram/ideogram_4_6_real_weights/verifies_registered_q4_generation_and_edit': 'q4',
+        'candle-gen-ideogram/ideogram_4_6_real_weights/verifies_registered_q8_generation_and_edit': 'q8',
+    }
+    tier = bindings.get(identity(row))
+    if tier is None:
+        return None
+
+    pack = work / 'ideogram-affine-pack'
+    stderr = work / 'affine-prepare.stderr.log'
+    cpu_env = dict(env, CUDA_VISIBLE_DEVICES='-1', CARGO_PROFILE_DEV_OPT_LEVEL='2', CARGO_PROFILE_DEV_DEBUG='0')
+    argv = ['cargo', 'run', '--locked', '-j', '2', '-p', 'sceneworks-gen-core-family',
+            '--example', 'ideogram_46_pack', '--', env['IDEOGRAM_4_6_SNAPSHOT'], str(pack), tier]
+    preparation = supervise(argv, cwd=ROOT, env=cpu_env, policy=policy,
+                             stdout_path=work / 'affine-prepare.stdout.log', stderr_path=stderr,
+                             event_path=work / 'affine-prepare.events.jsonl', require_gpu_sample=False,
+                             reap_metadata_descendants=True)
+    if preparation.returncode:
+        diagnostic = stderr.read_text(encoding='utf-8', errors='replace')[-2000:]
+        raise ValueError(f'Ideogram 4.6 {tier} CPU pack preparation failed: {redact(diagnostic, cpu_env)}')
+    manifest = pack / 'ideogram-affine-pack.json'
+    if not manifest.is_file() or linked(manifest):
+        raise ValueError(f'Ideogram 4.6 {tier} CPU pack preparation produced no manifest')
+    env['IDEOGRAM_4_6_AFFINE_PACK'] = str(pack)
+    return {'tier': tier, 'manifest_sha256': hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            'supervision': asdict(preparation)}
 
 
 def prepare_build(row: dict, env: dict[str, str]) -> dict:

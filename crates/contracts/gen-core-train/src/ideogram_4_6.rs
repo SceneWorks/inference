@@ -6,13 +6,16 @@ use super::{
     NetworkType, OptimizerPrecision, TrainerDescriptor, TrainingConfig, TrainingRequest,
     TrainingTechniques,
 };
-use gen_core::{generator::Modality, Error, Result};
+use gen_core::{generator::Modality, Error, LoadSpec, Result, WeightsSource};
 pub use gen_core_family::ideogram_4_6::adapters::{
     self, export_metadata, resolve_targets, Target, TrainingMode, FAMILY,
 };
 pub use gen_core_family::ideogram_4_6::MODEL_ID as TRAINER_ID;
 use gen_core_family::{
-    ideogram_4_6::{MAX_TEXT_TOKENS, OUTPUT_GRID},
+    ideogram_4_6::{
+        artifacts::{bind_bf16_file, CONVERSION_SOURCE_FILES},
+        MAX_TEXT_TOKENS, OUTPUT_GRID,
+    },
     ideogram_scheduler::LogitNormalSchedule,
 };
 use serde::Deserialize;
@@ -23,6 +26,25 @@ pub const OPTIONS_KEY: &str = "ideogram_4_6_dev";
 
 fn invalid(detail: impl std::fmt::Display) -> Error {
     Error::Unsupported(format!("{TRAINER_ID} trainer: {detail}"))
+}
+
+/// Seal the dense base consumed by the trainer and its adapter replay. Retain caller seals.
+pub fn prepare_bf16_base(spec: &mut LoadSpec) -> Result<()> {
+    if spec.prepared_file_pins().is_prepared() || spec.source_inventory().is_some() {
+        return spec.validate_prepared_file_pins();
+    }
+    let WeightsSource::Dir(root) = &spec.weights else {
+        return Err(invalid("requires the official BF16 snapshot directory"));
+    };
+    let paths = CONVERSION_SOURCE_FILES.iter().map(|file| file.path).chain([
+        "tokenizer/tokenizer.json",
+        "vae/config.json",
+        "vae/diffusion_pytorch_model.safetensors",
+    ]);
+    let pins = paths
+        .map(|path| bind_bf16_file(spec, root, path))
+        .collect::<Result<Vec<_>>>()?;
+    spec.prepare_with_file_pins(pins)
 }
 
 pub fn trainer_descriptor(backend: &'static str) -> TrainerDescriptor {

@@ -47,7 +47,9 @@ pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
             "Dev training requires the frozen, dense BF16 base without overlays".into(),
         ));
     }
-    let snapshot = DevSnapshot::from_spec(spec)?;
+    let mut prepared = spec.clone();
+    contract::prepare_bf16_base(&mut prepared)?;
+    let snapshot = DevSnapshot::from_spec(&prepared)?;
     Ok(Box::new(DevTrainer {
         snapshot,
         desc: descriptor(),
