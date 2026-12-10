@@ -516,6 +516,8 @@ fn validate_floors(d: &TrainerDescriptor, req: &TrainingRequest) -> gen_core::Re
     contract::caption_dropout(c)?;
     for (k, v) in &c.model_options {
         if k != "caption_dropout_rate"
+            // Prodigy's d_coef (SW-7507), validated by `validate_training_techniques` above.
+            && k != gen_core_train::MODEL_OPTION_PRODIGY_D_COEF
             && (k != "vae_posterior" || v.as_str() != Some(contract::POSTERIOR))
         {
             return Err(Error::Unsupported(format!(
@@ -1748,6 +1750,40 @@ mod review_admission_tests {
         };
         assert!(validate_floors(&descriptor(MossImageVariant::Base), &request).is_ok(),
             "complete recovery stores pending gradients, token denominator and cursor; cadence need not align to updates");
+    }
+    /// SW-7507: Prodigy's d_coef is a MOSS option, refused off Prodigy or out of its domain.
+    /// *Mutation that reds this:* dropping the `optimizerDCoef` entry from the option allowlist.
+    #[test]
+    fn the_prodigy_d_coef_is_a_moss_option() {
+        let mut request = TrainingRequest {
+            items: vec![gen_core::TrainingItem::captioned(
+                "not-opened.png".into(),
+                "caption".into(),
+            )],
+            config: TrainingConfig {
+                resolution: 32,
+                rank: 1,
+                steps: 6,
+                optimizer: "prodigyopt".into(),
+                ..Default::default()
+            },
+            output_dir: "not-created".into(),
+            file_name: "adapter.safetensors".into(),
+            trigger_words: Vec::new(),
+            cancel: Default::default(),
+        };
+        let descriptor = descriptor(MossImageVariant::Base);
+        let with = |request: &mut TrainingRequest, d_coef: serde_json::Value| {
+            request
+                .config
+                .model_options
+                .insert("optimizerDCoef".into(), d_coef);
+            validate_floors(&descriptor, request)
+        };
+        assert!(with(&mut request, serde_json::json!(0.5)).is_ok());
+        assert!(with(&mut request, serde_json::json!(0)).is_err());
+        request.config.optimizer = "adamw".into();
+        assert!(with(&mut request, serde_json::json!(0.5)).is_err());
     }
     #[test]
     fn concrete_trainer_override_refuses_before_missing_model_or_dataset_can_load() {

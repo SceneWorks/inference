@@ -90,7 +90,8 @@ pub fn adapter_stem(file_name: &str, fallback: &str) -> String {
 
 /// The configured optimizer. AdamW with `weight_decay = 0` is Adam, so one optimizer covers both
 /// choices: an `adam` request trains with no weight decay. Honors `cfg.optimizer_precision`
-/// (`Fp32` default; explicit `Int8` selects 8-bit AdamW, `SW-7436`).
+/// (`Fp32` default; explicit `Int8` selects 8-bit AdamW, `SW-7436`) and Prodigy's `d_coef` from
+/// `model_options["optimizerDCoef"]` (`SW-7507`).
 pub fn adapter_optimizer(cfg: &TrainingConfig) -> Result<TrainOptimizer> {
     let weight_decay = if cfg.optimizer.eq_ignore_ascii_case("adam") {
         0.0
@@ -98,11 +99,13 @@ pub fn adapter_optimizer(cfg: &TrainingConfig) -> Result<TrainOptimizer> {
         cfg.weight_decay
     };
     let precision = gen_core_train::optimizer_precision_from_config(cfg)?;
-    TrainOptimizer::from_config_with_precision(
+    let prodigy_d_coef = gen_core_train::prodigy_d_coef_from_config(cfg)?;
+    TrainOptimizer::from_config_with_options(
         &cfg.optimizer,
         cfg.learning_rate,
         weight_decay,
         precision,
+        prodigy_d_coef,
     )
 }
 
@@ -1001,5 +1004,46 @@ mod tests {
             ..Default::default()
         };
         assert!(adapter_optimizer(&prodigy_int8).is_err());
+    }
+
+    /// SW-7507: the optimizer the shared builder makes from a request trains with the request's
+    /// `model_options.optimizerDCoef`: from step 2 a larger d_coef adapts a larger step, so the
+    /// parameters part ways; an unset key and 1 train identically.
+    ///
+    /// *Mutation that reds this:* `adapter_optimizer` passing `None` for the d_coef.
+    #[test]
+    fn adapter_optimizer_honors_the_prodigy_d_coef() {
+        let trained = |d_coef: Option<f32>| {
+            let mut cfg = TrainingConfig {
+                optimizer: "prodigyopt".into(),
+                ..Default::default()
+            };
+            if let Some(d_coef) = d_coef {
+                cfg.model_options
+                    .insert("optimizerDCoef".into(), serde_json::json!(d_coef));
+            }
+            let mut opt = adapter_optimizer(&cfg).unwrap();
+            let mut p = LoraParams::from([(
+                std::rc::Rc::from("w"),
+                Array::from_slice(&[1.0f32, -1.0, 0.5, -0.5], &[2, 2]),
+            )]);
+            let g = LoraParams::from([(
+                std::rc::Rc::from("w"),
+                Array::from_slice(&[0.2f32, -0.1, 0.3, -0.4], &[2, 2]),
+            )]);
+            for _ in 0..3 {
+                opt.step(&mut p, &g).unwrap();
+            }
+            p["w"].as_slice::<f32>().to_vec()
+        };
+        assert_eq!(trained(None), trained(Some(1.0)));
+        assert_ne!(trained(None), trained(Some(2.0)));
+        let adamw = {
+            let mut cfg = TrainingConfig::default();
+            cfg.model_options
+                .insert("optimizerDCoef".into(), serde_json::json!(0.5));
+            cfg
+        };
+        assert!(adapter_optimizer(&adamw).is_err());
     }
 }
