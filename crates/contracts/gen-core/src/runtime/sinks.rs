@@ -238,24 +238,13 @@ impl PromptEnhancementReport {
 
 /// Synchronous request-local sink for [`PromptEnhancementReport`].
 ///
-/// Supporting providers emit one report before encoding the effective prompt. A fallible consumer
-/// can reject the effective prompt at this boundary and stop generation.
+/// Like [`PreviewSink`], the inert default is free and an active consumer should forward the fact
+/// promptly. Supporting providers emit exactly one report before encoding the effective prompt.
 #[derive(Clone, Default)]
-pub struct PromptEnhancementSink(Option<Arc<PromptEnhancementConsumer>>);
-
-type PromptEnhancementConsumer = dyn Fn(PromptEnhancementReport) -> crate::Result<()> + Send + Sync;
+pub struct PromptEnhancementSink(Option<Arc<dyn Fn(PromptEnhancementReport) + Send + Sync>>);
 
 impl PromptEnhancementSink {
     pub fn new(sink: impl Fn(PromptEnhancementReport) + Send + Sync + 'static) -> Self {
-        Self::new_fallible(move |report| {
-            sink(report);
-            Ok(())
-        })
-    }
-
-    pub fn new_fallible(
-        sink: impl Fn(PromptEnhancementReport) -> crate::Result<()> + Send + Sync + 'static,
-    ) -> Self {
         Self(Some(Arc::new(sink)))
     }
 
@@ -263,8 +252,10 @@ impl PromptEnhancementSink {
         self.0.is_some()
     }
 
-    pub fn emit(&self, report: PromptEnhancementReport) -> crate::Result<()> {
-        self.0.as_ref().map_or(Ok(()), |sink| sink(report))
+    pub fn emit(&self, report: PromptEnhancementReport) {
+        if let Some(sink) = &self.0 {
+            sink(report);
+        }
     }
 }
 

@@ -147,7 +147,7 @@ pub fn resolve_prompt<'a>(
         }
         if req.prompt_enhancement.is_active() {
             req.prompt_enhancement
-                .emit(PromptEnhancementReport::absent(req.prompt.as_str()))?;
+                .emit(PromptEnhancementReport::absent(req.prompt.as_str()));
         }
         return Ok(Cow::Borrowed(&req.prompt));
     }
@@ -202,7 +202,7 @@ pub fn resolve_prompt<'a>(
         req.prompt_enhancement.emit(
             PromptEnhancementReport::enhanced(req.prompt.as_str(), output.as_str())
                 .with_mode(report_mode),
-        )?;
+        );
     }
     Ok(Cow::Owned(output))
 }

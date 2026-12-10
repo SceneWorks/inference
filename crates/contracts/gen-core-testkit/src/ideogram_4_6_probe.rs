@@ -240,27 +240,6 @@ pub fn run_magic_prompt(generator: &dyn Generator, output: &Path, memory: Genera
         serde_json::from_str(&edit_report.effective_prompt).expect("valid edit JSON");
     assert!(edit_caption["instruction_caption"]["high_level_instruction"].is_string());
 
-    let rejected = GenerationRequest {
-        prompt_enhancement: PromptEnhancementSink::new_fallible(|report| {
-            assert_eq!(report.outcome, PromptEnhancementOutcome::Enhanced);
-            Err(gen_core::Error::Msg(
-                "proof effective caption rejected".into(),
-            ))
-        }),
-        ..edit.clone()
-    };
-    let error = generator
-        .generate(&rejected, &mut |progress| {
-            assert!(
-                !matches!(progress, Progress::Step { .. }),
-                "screening must precede denoising"
-            );
-        })
-        .expect_err("caption consumer refusal must stop generation");
-    assert!(error
-        .to_string()
-        .contains("proof effective caption rejected"));
-
     let truncated = GenerationRequest {
         enhance_max_tokens: Some(1),
         ..scene.clone()

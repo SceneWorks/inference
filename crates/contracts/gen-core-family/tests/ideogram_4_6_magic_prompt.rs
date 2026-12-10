@@ -300,31 +300,6 @@ fn cutoff_requires_end_token_at_the_per_turn_budget() {
 }
 
 #[test]
-fn consumer_can_refuse_normalized_caption_before_it_is_returned() {
-    let model = asset_fixture();
-    let assets = MagicPromptAssets::load(model.path()).unwrap();
-    let (mut request, _) = request("a café");
-    request.enhance_prompt = true;
-    request.prompt_enhancement = PromptEnhancementSink::new_fallible(|report| {
-        assert_eq!(report.original_prompt, "a café");
-        assert_eq!(report.effective_prompt, SCENE);
-        Err(Error::Msg("caption refused by consumer".into()))
-    });
-    let plan = plan_request(&request).unwrap();
-    let mode = plan_prompt(&request, &plan).unwrap();
-    let error = resolve_prompt(&request, &plan, mode, Some(&assets), |turn, _| {
-        Ok(match turn.stage {
-            MagicPromptStage::TextToImageBrief => r#"{"prompt":"brief"}"#,
-            MagicPromptStage::TextToImageCaption => SCENE,
-            MagicPromptStage::ImageToImage => unreachable!(),
-        }
-        .into())
-    })
-    .unwrap_err();
-    assert_eq!(error.to_string(), "caption refused by consumer");
-}
-
-#[test]
 fn incompatible_processor_or_tokenizer_metadata_is_refused() {
     for (file, from, to) in [
         (

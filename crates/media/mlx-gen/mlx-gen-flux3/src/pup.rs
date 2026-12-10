@@ -177,7 +177,7 @@ pub fn effective_prompt(
     )?;
     mlx_gen::image_execution::without_capture(|| {
         req.prompt_enhancement.emit(outcome.report.clone())
-    })?;
+    });
     Ok(outcome)
 }
 

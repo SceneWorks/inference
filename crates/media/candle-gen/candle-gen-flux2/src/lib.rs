@@ -1026,14 +1026,14 @@ impl Pipeline {
             candle_gen::execution::emit_prompt_enhancement(
                 &req.prompt_enhancement,
                 gen_core::PromptEnhancementReport::absent(&req.prompt),
-            )?;
+            );
             return Ok(req.prompt.clone());
         }
         let Some(upsampler) = upsampler else {
             candle_gen::execution::emit_prompt_enhancement(
                 &req.prompt_enhancement,
                 gen_core::PromptEnhancementReport::fallback(&req.prompt, "component_unavailable"),
-            )?;
+            );
             return Ok(req.prompt.clone());
         };
         let result = upsampler.upsample_prompt(
@@ -1056,7 +1056,7 @@ impl Pipeline {
                 candle_gen::execution::emit_prompt_enhancement(
                     &req.prompt_enhancement,
                     gen_core::PromptEnhancementReport::enhanced(&req.prompt, &prompt),
-                )?;
+                );
                 Ok(prompt)
             }
             Ok(prompt) => {
@@ -1069,7 +1069,7 @@ impl Pipeline {
                 candle_gen::execution::emit_prompt_enhancement(
                     &req.prompt_enhancement,
                     gen_core::PromptEnhancementReport::fallback(&req.prompt, reason),
-                )?;
+                );
                 Ok(req.prompt.clone())
             }
             Err(CandleError::Canceled) => Err(CandleError::Canceled),
@@ -1084,7 +1084,7 @@ impl Pipeline {
                 candle_gen::execution::emit_prompt_enhancement(
                     &req.prompt_enhancement,
                     gen_core::PromptEnhancementReport::fallback(&req.prompt, "enhancer_error"),
-                )?;
+                );
                 Ok(req.prompt.clone())
             }
         }

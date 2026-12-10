@@ -148,10 +148,7 @@ pub fn effective_prompt(
         &req.cancel,
         on_progress,
     )?;
-    candle_gen::execution::emit_prompt_enhancement(
-        &req.prompt_enhancement,
-        outcome.report.clone(),
-    )?;
+    candle_gen::execution::emit_prompt_enhancement(&req.prompt_enhancement, outcome.report.clone());
     Ok(outcome)
 }
 

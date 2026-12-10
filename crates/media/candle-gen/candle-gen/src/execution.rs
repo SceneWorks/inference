@@ -302,11 +302,8 @@ pub fn outside_attempt<T>(body: impl FnOnce() -> T) -> T {
 }
 
 /// Deliver a prompt fact to the consumer without recording work it runs as provider execution.
-pub fn emit_prompt_enhancement(
-    sink: &PromptEnhancementSink,
-    report: PromptEnhancementReport,
-) -> gen_core::Result<()> {
-    outside_attempt(|| sink.emit(report))
+pub fn emit_prompt_enhancement(sink: &PromptEnhancementSink, report: PromptEnhancementReport) {
+    outside_attempt(|| sink.emit(report));
 }
 
 /// Run a standalone image provider entry point with the same attempt-local contract.
@@ -751,7 +748,7 @@ mod tests {
                 emit_prompt_enhancement(
                     &req.prompt_enhancement,
                     PromptEnhancementReport::absent(&req.prompt),
-                )?;
+                );
             }
             rng_scheme("fixture-observed-seeds-v1");
             let images = crate::for_each_image_seed(req.seed.unwrap_or(91), req.count, |_seed| {

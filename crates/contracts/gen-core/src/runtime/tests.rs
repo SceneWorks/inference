@@ -2120,12 +2120,9 @@ fn prompt_enhancement_sink_reports_typed_outcomes_through_a_clone() {
         recorder.lock().unwrap().push(report);
     });
     sink.clone()
-        .emit(PromptEnhancementReport::enhanced("a cat", "a detailed cat"))
-        .unwrap();
-    sink.emit(PromptEnhancementReport::fallback("a dog", "empty_output"))
-        .unwrap();
-    sink.emit(PromptEnhancementReport::absent("unchanged bytes\n"))
-        .unwrap();
+        .emit(PromptEnhancementReport::enhanced("a cat", "a detailed cat"));
+    sink.emit(PromptEnhancementReport::fallback("a dog", "empty_output"));
+    sink.emit(PromptEnhancementReport::absent("unchanged bytes\n"));
 
     assert_eq!(
         *seen.lock().unwrap(),
@@ -2139,22 +2136,6 @@ fn prompt_enhancement_sink_reports_typed_outcomes_through_a_clone() {
         format!("{:?}", PromptEnhancementSink::default()),
         "PromptEnhancementSink(false)"
     );
-}
-
-#[test]
-fn prompt_enhancement_sink_propagates_a_consumer_rejection() {
-    let sink = PromptEnhancementSink::new_fallible(|report| {
-        assert_eq!(report.effective_prompt, "expanded prompt");
-        Err(crate::Error::Msg(
-            "prompt screening rejected the caption".into(),
-        ))
-    });
-    let report = PromptEnhancementReport::enhanced("authored prompt", "expanded prompt");
-    assert!(PromptEnhancementSink::default()
-        .emit(report.clone())
-        .is_ok());
-    let error = sink.clone().emit(report).unwrap_err();
-    assert!(error.to_string().contains("prompt screening rejected"));
 }
 
 #[test]
