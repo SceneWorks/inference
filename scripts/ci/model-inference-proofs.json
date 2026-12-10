@@ -321150,8 +321150,7 @@
         }
       ]
     },
-    "required_cuda_physical_index": 1,
-    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_training_real::trains_captioned_and_reloads"
+    "required_cuda_physical_index": 1
   },
   {
     "package": "candle-gen-ideogram",
@@ -321261,8 +321260,7 @@
         }
       ]
     },
-    "required_cuda_physical_index": 1,
-    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_training_real::trains_edit_pair_and_reloads"
+    "required_cuda_physical_index": 1
   },
   {
     "package": "candle-gen-ideogram",

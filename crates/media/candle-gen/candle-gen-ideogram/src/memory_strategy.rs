@@ -2442,9 +2442,11 @@ pub(crate) fn registered_valid_fixture(
             route,
         )?;
         if validate_route(&contract.provider_id, contract, &context).is_ok() {
-            return Ok(vec![
-                MemoryBehaviorFixture::new(context).with_load_spec(exact_spec)
-            ]);
+            let mut fixture = MemoryBehaviorFixture::new(context).with_load_spec(exact_spec);
+            if contract.provider_id == MODEL_ID_DEV {
+                fixture.request.prompt = "A red square on textured paper".into();
+            }
+            return Ok(vec![fixture]);
         }
     }
     Ok(Vec::new())
@@ -2967,6 +2969,12 @@ mod tests {
                     registered_safety_check(exact, &contract, &crossed),
                     MemorySafetyDecision::Reject { .. }
                 ));
+                let mut request = fixture.request;
+                let mut handle =
+                    registered_prepare_execution(provider, exact, &contract, &fixture.context)
+                        .unwrap()
+                        .unwrap();
+                handle.apply_to_request(&mut request).unwrap();
             }
         }
     }
