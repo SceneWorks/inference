@@ -92,7 +92,7 @@ fn output() -> PathBuf {
 }
 
 fn run_affine(quant: Quant, tier: AffineTier, label: &str) {
-    let mut spec = dev_spec().with_quant(quant);
+    let mut spec = staged_dev_spec().with_quant(quant);
     let pack = PathBuf::from(
         std::env::var_os("IDEOGRAM_4_6_AFFINE_PACK").expect("private CPU-prepared affine pack"),
     );
@@ -114,7 +114,11 @@ fn run_variant(spec: LoadSpec, tier: &str) {
         .load("ideogram_4_6_dev", &spec)
         .expect("registered Ideogram 4.6 variant");
     let attempt = candle_gen::execution::Attempt::begin();
-    gen_core_testkit::ideogram_4_6_probe::run(generator.as_ref(), &output);
+    gen_core_testkit::ideogram_4_6_probe::run_with_memory(
+        generator.as_ref(),
+        &output,
+        Some(staged_dev_memory()),
+    );
     // Each successful render records the artifact used by its text encoder, transformer and VAE.
     let observations = attempt.finish_probe_policies();
     let selected = observations
@@ -155,7 +159,7 @@ fn verifies_registered_q8_generation_and_edit() {
 #[ignore = "model inference; explicit model-proof workflow"]
 fn verifies_registered_fp8_generation_and_edit() {
     run_variant(
-        dev_spec().with_component(
+        staged_dev_spec().with_component(
             candle_gen_ideogram::FP8_SNAPSHOT,
             snapshot("IDEOGRAM_4_6_FP8_SNAPSHOT"),
         ),
@@ -169,7 +173,7 @@ fn verifies_registered_fp8_generation_and_edit() {
 #[ignore = "model inference; explicit model-proof workflow"]
 fn verifies_registered_nf4_generation_and_edit() {
     run_variant(
-        dev_spec().with_component(
+        staged_dev_spec().with_component(
             candle_gen_ideogram::NF4_SNAPSHOT,
             snapshot("IDEOGRAM_4_6_NF4_SNAPSHOT"),
         ),
@@ -183,7 +187,7 @@ fn verifies_registered_nf4_generation_and_edit() {
 #[ignore = "model inference; explicit model-proof workflow"]
 fn verifies_registered_convrot_generation_and_edit() {
     run_variant(
-        dev_spec().with_component(
+        staged_dev_spec().with_component(
             candle_gen_ideogram::CONVROT_SNAPSHOT,
             snapshot("IDEOGRAM_4_6_CONVROT_SNAPSHOT"),
         ),
