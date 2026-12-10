@@ -411,6 +411,8 @@ fn validate_request(
     contract::caption_dropout(c)?;
     for (key, value) in &c.model_options {
         if key != "caption_dropout_rate"
+            // Prodigy's d_coef (SW-7507), validated by `validate_training_techniques` above.
+            && key != gen_core_train::MODEL_OPTION_PRODIGY_D_COEF
             && (key != "vae_posterior" || value.as_str() != Some(contract::POSTERIOR))
         {
             return Err(refuse(&format!(
@@ -1511,6 +1513,22 @@ mod control_tests {
                 serde_json::json!(contract::POSTERIOR),
             );
             validate_request(&descriptor, &req, layers).unwrap();
+            // SW-7507: Prodigy's d_coef is a MOSS option, refused off Prodigy or out of domain.
+            req.config.optimizer = "prodigyopt".into();
+            req.config
+                .model_options
+                .insert("optimizerDCoef".into(), serde_json::json!(0.5));
+            validate_request(&descriptor, &req, layers).unwrap();
+            req.config
+                .model_options
+                .insert("optimizerDCoef".into(), serde_json::json!(0));
+            assert!(validate_request(&descriptor, &req, layers).is_err());
+            req.config
+                .model_options
+                .insert("optimizerDCoef".into(), serde_json::json!(0.5));
+            req.config.optimizer = "adamw".into();
+            assert!(validate_request(&descriptor, &req, layers).is_err());
+            req.config.model_options.remove("optimizerDCoef");
             for value in [0., f32::NAN, f32::INFINITY] {
                 req.config.alpha = value;
                 assert!(validate_request(&descriptor, &req, layers).is_err());

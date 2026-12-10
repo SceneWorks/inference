@@ -727,6 +727,13 @@ pub fn effective_identity(
             serde_json::json!(super::caption_dropout(c)?),
         );
     }
+    // SW-7507: Prodigy's d_coef changes every step size; absent keeps the identity unchanged.
+    if let Some(d_coef) = gen_core_train::prodigy_d_coef_from_config(c)? {
+        controls.as_object_mut().expect("controls object").insert(
+            "prodigy_d_coef_f32_bits".into(),
+            serde_json::json!(d_coef.to_bits()),
+        );
+    }
     let effective_config = serde_json::to_string(&canonical_controls(controls))
         .map_err(|e| Error::Msg(e.to_string()))?;
     let dataset_fingerprint = plan.dataset_fingerprint(req)?;
@@ -1159,6 +1166,19 @@ mod tests {
         assert_eq!(
             effective_identity(&retry, "fixture-parent-a", &plan).unwrap(),
             baseline
+        );
+        // SW-7507: a Prodigy run's d_coef is part of its identity. *Mutation that reds this:* the
+        // identity leaving `prodigy_d_coef_f32_bits` out.
+        let mut prodigy = request.clone();
+        prodigy.config.optimizer = "prodigyopt".into();
+        let prodigy_baseline = effective_identity(&prodigy, "fixture-parent-a", &plan).unwrap();
+        prodigy
+            .config
+            .model_options
+            .insert("optimizerDCoef".into(), serde_json::json!(0.5));
+        assert_ne!(
+            effective_identity(&prodigy, "fixture-parent-a", &plan).unwrap(),
+            prodigy_baseline
         );
         for mutation in 0..7 {
             let mut changed = request.clone();
