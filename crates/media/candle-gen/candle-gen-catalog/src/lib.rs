@@ -183,6 +183,7 @@ pub const SHARED_ATTENTION_ROUTING: &[(&str, SharedAttentionRouting)] = {
         ("flux3_klein", ALL),
         ("flux3_klein_base", ALL),
         ("ideogram_4", R::exact_only(HD256)),
+        ("ideogram_4_6_dev", R::exact_only(HD256)),
         ("ideogram_4_turbo", R::exact_only(HD256)),
         ("iris_3b", ALL),
         // Kolors: a lossy opt-in loads its dense snapshot through the vendored SDXL UNet (shared

@@ -125,7 +125,7 @@ pub struct ComponentHeaderInventory {
     pub headers: Vec<SafetensorsTensorHeader>,
     /// `.gguf` tensor headers.
     pub gguf_tensors: Vec<GgufTensorHeader>,
-    /// Bounded raw `.comfy_quant` descriptor payloads keyed by physical tensor name.
+    /// Bounded checkpoint descriptors, attention hints, and NF4 codebooks keyed by physical name.
     pub comfy_descriptors: BTreeMap<String, Vec<u8>>,
     /// Optional safetensors `__metadata__._quantization_metadata` JSON string.
     pub quantization_metadata: Option<String>,
@@ -314,21 +314,48 @@ impl ComponentHeaderInventory {
             on_file_checked,
         )?
         .with_optional_sibling_config(dir, cancel)?;
-        let has_quant_marker = inventory
+        inventory.classify_safetensors_dir(paths.len());
+        Ok(inventory)
+    }
+
+    /// Inspect selected shards with caller-authorized configuration. No sibling is discovered.
+    pub(crate) fn inspect_selected_safetensors_paths(
+        component_id: &str,
+        paths: &[PathBuf],
+        config: Option<&serde_json::Value>,
+        prepared_pins: Option<&PreparedFilePins>,
+        cancel: &CancelFlag,
+        on_file_checked: impl FnMut(&Path) -> Result<(), WeightPlanError>,
+    ) -> Result<Self, WeightPlanError> {
+        let mut inventory = Self::inspect_safetensors_paths_cancelable(
+            component_id,
+            SourceDialect::Diffusers,
+            paths,
+            prepared_pins,
+            false,
+            cancel,
+            on_file_checked,
+        )?;
+        inventory.component_config = config.cloned();
+        inventory.classify_safetensors_dir(paths.len());
+        Ok(inventory)
+    }
+
+    fn classify_safetensors_dir(&mut self, file_count: usize) {
+        let has_quant_marker = self
             .component_config
             .as_ref()
             .is_some_and(|cfg| cfg.get("quantization").is_some());
-        let has_packed_headers = inventory.headers.iter().any(|h| {
+        let has_packed_headers = self.headers.iter().any(|h| {
             h.is_stored_ggml_block() || h.name.ends_with(".scales") || h.name.ends_with(".biases")
         });
-        inventory.dialect = if has_quant_marker || has_packed_headers {
+        self.dialect = if has_quant_marker || has_packed_headers {
             SourceDialect::SplitTier
-        } else if inventory.component_config.is_none() && paths.len() > 1 {
+        } else if self.component_config.is_none() && file_count > 1 {
             SourceDialect::ShardedSafetensors
         } else {
             SourceDialect::Diffusers
         };
-        Ok(inventory)
     }
 
     /// Inspect a single file **header-only**, dispatching its dialect strictly from its **lexical**
@@ -486,9 +513,15 @@ impl ComponentHeaderInventory {
                     detail: format!("read safetensors headers from {}: {err}", path.display()),
                 }
             })?;
-            let has_descriptors = file_headers
-                .iter()
-                .any(|h| h.name.ends_with(".comfy_quant"));
+            let small_descriptor = |h: &SafetensorsTensorHeader| {
+                h.name.ends_with(".comfy_quant")
+                    || h.name.ends_with(".weight.quant_state.bitsandbytes__nf4")
+                    || h.name.ends_with(".comfy_attention.config")
+                    || (h.name.ends_with(".weight.quant_map")
+                        && h.dtype == Dtype::F32
+                        && h.shape == [16])
+            };
+            let has_descriptors = file_headers.iter().any(small_descriptor);
             for h in file_headers {
                 if !seen_names.insert(h.name.clone()) {
                     return Err(WeightPlanError::HeaderInspection {
@@ -503,18 +536,14 @@ impl ComponentHeaderInventory {
                 headers.push(h);
             }
             if has_descriptors {
-                let payloads = read_safetensors_tensor_payloads(
-                    path,
-                    |h| h.name.ends_with(".comfy_quant"),
-                    65_536,
-                )
-                .map_err(|err| WeightPlanError::HeaderInspection {
-                    component_id: component_id.clone(),
-                    detail: format!(
-                        "read .comfy_quant descriptors from {}: {err}",
-                        path.display()
-                    ),
-                })?;
+                let payloads = read_safetensors_tensor_payloads(path, small_descriptor, 65_536)
+                    .map_err(|err| WeightPlanError::HeaderInspection {
+                        component_id: component_id.clone(),
+                        detail: format!(
+                            "read checkpoint descriptors from {}: {err}",
+                            path.display()
+                        ),
+                    })?;
                 comfy_descriptors.extend(payloads);
             }
             if let Some(table) = safetensors_path_quantization_metadata(path).map_err(|err| {
@@ -734,6 +763,9 @@ pub enum PlannedTensorCodec {
     GgufContainer {
         ggml_type: GgufQuantType,
     },
+    WeightOnly {
+        dialect: crate::checkpoint_codec::WeightOnlyDialect,
+    },
     ComfyQuant {
         format: String,
         companions: Vec<String>,
@@ -747,7 +779,10 @@ impl PlannedTensorCodec {
     pub const fn is_quantized(&self) -> bool {
         match self {
             Self::Dense => false,
-            Self::MlxAffine { .. } | Self::StoredGgml { .. } | Self::ComfyQuant { .. } => true,
+            Self::WeightOnly { .. }
+            | Self::MlxAffine { .. }
+            | Self::StoredGgml { .. }
+            | Self::ComfyQuant { .. } => true,
             Self::GgufKQuant { ggml_type } | Self::GgufContainer { ggml_type } => {
                 ggml_type.inferred_tier().is_some()
             }
@@ -1138,11 +1173,11 @@ pub fn compile_weight_plan(
         };
         let (compiled, receipt) = compile_component(
             comp_plan,
+            plan,
             comp_inv,
             codecs,
             target.backend,
             selected_tier,
-            plan.tier_integrity.enforce_strict,
             target.cancel,
         )?;
         compiled_components.push(compiled);
@@ -1167,11 +1202,11 @@ pub fn compile_weight_plan(
 
 fn compile_component(
     plan: &ComponentPlan,
+    model_plan: &WeightPlan,
     inv: &ComponentHeaderInventory,
     codecs: &CheckpointCodecRegistry,
     backend: WeightPlanBackend,
     selected_tier: PlannedQuantTier,
-    enforce_tier_integrity: bool,
     cancel: Option<&CancelFlag>,
 ) -> Result<(CompiledComponentPlan, ComponentReceipt), WeightPlanError> {
     if !plan.accepted_dialects.contains(&inv.dialect) {
@@ -1206,7 +1241,7 @@ fn compile_component(
         inv,
         &w4a8_delegation,
         selected_tier,
-        enforce_tier_integrity,
+        model_plan.tier_integrity.enforce_strict,
     )?;
 
     let mut tensors = Vec::new();
@@ -1230,6 +1265,10 @@ fn compile_component(
     } else {
         compile_safetensors_like(
             plan,
+            model_plan
+                .weight_only_components
+                .get(&plan.component_id)
+                .copied(),
             inv,
             &w4a8_delegation,
             codecs,
@@ -1591,6 +1630,7 @@ fn classify_component_ownership(
 #[allow(clippy::too_many_arguments)]
 fn compile_safetensors_like(
     plan: &ComponentPlan,
+    weight_only: Option<crate::checkpoint_codec::WeightOnlyDialect>,
     inv: &ComponentHeaderInventory,
     w4a8_delegation: &crate::w4a8_int8::W4A8Delegation,
     codecs: &CheckpointCodecRegistry,
@@ -1673,9 +1713,72 @@ fn compile_safetensors_like(
 
     // Scope companion ownership strictly to tensors belonging to the active component so sibling
     // fused components' companions never leak into this component's receipt or byte totals.
+    let mut packed = BTreeMap::new();
+    let mut weight_only_companions = BTreeMap::new();
+    if let Some(dialect) = weight_only {
+        let headers = inv
+            .headers
+            .iter()
+            .cloned()
+            .map(|h| (h.name.clone(), h))
+            .collect();
+        if inv.quantization_metadata.is_some() {
+            return Err(WeightPlanError::MalformedPackedSurface {
+                component_id: plan.component_id.clone(),
+                physical_key: "__metadata__._quantization_metadata".into(),
+                detail: format!("conflicts with {}", dialect.id()),
+            });
+        }
+        let logical = crate::checkpoint_codec::plan_weight_only_projections(
+            dialect,
+            codecs,
+            &headers,
+            |key| {
+                matches!(
+                    classify_component_ownership(
+                        key,
+                        dialect_rules,
+                        plan.expectations.allow_extra_keys
+                    ),
+                    ComponentOwnership::Active
+                )
+            },
+            |name| {
+                inv.comfy_descriptors
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| crate::Error::Msg(format!("missing {name}")))
+            },
+        )
+        .map_err(|e| WeightPlanError::MalformedPackedSurface {
+            component_id: plan.component_id.clone(),
+            physical_key: dialect.id().into(),
+            detail: e.to_string(),
+        })?;
+        packed.extend(
+            logical
+                .tensors
+                .into_iter()
+                .map(|row| (row.physical_key.clone(), row)),
+        );
+        weight_only_companions.extend(
+            logical
+                .companions
+                .into_iter()
+                .map(|c| (c.physical_key.clone(), c)),
+        );
+    }
     let mut consumed_companions: BTreeSet<String> = BTreeSet::new();
     let mut owner_companions: BTreeMap<String, Vec<&SafetensorsTensorHeader>> = BTreeMap::new();
     for h in by_name.values() {
+        if let Some(companion) = weight_only_companions.get(&h.name) {
+            consumed_companions.insert(h.name.clone());
+            owner_companions
+                .entry(companion.owner_physical_key.clone())
+                .or_default()
+                .push(h);
+            continue;
+        }
         let Some((base, suffix)) = h.name.rsplit_once('.') else {
             continue;
         };
@@ -1799,18 +1902,49 @@ fn compile_safetensors_like(
             ComponentOwnership::Active => {}
         }
 
+        if header.name.ends_with(".comfy_attention.config") {
+            let payload = inv
+                .comfy_descriptors
+                .get(&header.name)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            crate::checkpoint_codec::checkpoint_execution_metadata(
+                &header.name,
+                &format!("{:?}", header.dtype),
+                &header.shape,
+                payload,
+            )
+            .map_err(|err| WeightPlanError::MalformedPackedSurface {
+                component_id: plan.component_id.clone(),
+                physical_key: header.name.clone(),
+                detail: err.to_string(),
+            })?;
+            dropped_keys.push(header.name.clone());
+            continue;
+        }
+
         // Classify stored format & logical geometry from header + companions.
         let (encoding, codec_id, planned_codec, logical_source_shape, already_packed) =
-            classify_safetensors_header(
-                &plan.component_id,
-                header,
-                &by_name,
-                w4a8_delegation,
-                &comfy_descriptors,
-                config_affine_bits,
-                config_affine_group_size,
-                codecs,
-            )?;
+            if let (Some(dialect), Some(row)) = (weight_only, packed.get(&header.name)) {
+                (
+                    row.encoding,
+                    row.codec_id,
+                    PlannedTensorCodec::WeightOnly { dialect },
+                    row.shape.clone(),
+                    true,
+                )
+            } else {
+                classify_safetensors_header(
+                    &plan.component_id,
+                    header,
+                    &by_name,
+                    w4a8_delegation,
+                    &comfy_descriptors,
+                    config_affine_bits,
+                    config_affine_group_size,
+                    codecs,
+                )?
+            };
 
         let mapped = map_physical_key(
             &plan.component_id,
@@ -1833,8 +1967,19 @@ fn compile_safetensors_like(
                             .fold(0_u64, |acc, c| acc.saturating_add(c.data_bytes));
                         let retained = list
                             .iter()
-                            .filter(|c| !c.name.ends_with(".comfy_quant"))
-                            .fold(0_u64, |acc, c| acc.saturating_add(c.data_bytes));
+                            .map(|c| {
+                                weight_only_companions.get(&c.name).map_or_else(
+                                    || {
+                                        if c.name.ends_with(".comfy_quant") {
+                                            0
+                                        } else {
+                                            c.data_bytes
+                                        }
+                                    },
+                                    |component| component.resident_bytes,
+                                )
+                            })
+                            .fold(0_u64, u64::saturating_add);
                         (source, retained)
                     })
                     .unwrap_or((0, 0));

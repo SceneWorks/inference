@@ -103,6 +103,17 @@ pub fn build_lora_targets<H: AdaptableHost>(
     rank: i32,
     seed: u64,
 ) -> Result<(Vec<LoraTarget>, LoraParams)> {
+    build_lora_targets_with_std(host, target_paths, rank, seed, 0.02)
+}
+
+/// Build the same independently keyed FP32 A and zero B with a family-specified Gaussian width.
+pub fn build_lora_targets_with_std<H: AdaptableHost>(
+    host: &mut H,
+    target_paths: &[String],
+    rank: i32,
+    seed: u64,
+    std: f32,
+) -> Result<(Vec<LoraTarget>, LoraParams)> {
     // F-065: training-side twin of the F-002/F-010 load guard. rank <= 0 yields a 0·inf = NaN
     // no-op delta (and a degenerate `[0,in]`/`[out,0]` factor shape); reject it up front rather
     // than training a silently-corrupt adapter.
@@ -129,7 +140,7 @@ pub fn build_lora_targets<H: AdaptableHost>(
         let ka = random::key(seed.wrapping_add(2 * i as u64 + 1))?;
         let a = multiply(
             &random::normal::<f32>(&[rank, in_f], None, None, Some(&ka))?,
-            Array::from_slice(&[0.02f32], &[1]),
+            Array::from_slice(&[std], &[1]),
         )?;
         let b = Array::zeros::<f32>(&[out_f, rank])?;
         mlx_rs::transforms::eval([&a, &b])?;
@@ -635,6 +646,17 @@ pub fn clip_and_noise_grads(
     update_idx: u32,
     noise_seed: u64,
 ) -> Result<LoraParams> {
+    clip_and_noise_grads_with_norm(avg_grads, cfg, update_idx, noise_seed, 1.)
+}
+
+/// Apply the same recovery-stable reduction and post-clip noise with a family-specific maximum.
+pub fn clip_and_noise_grads_with_norm(
+    avg_grads: &LoraParams,
+    cfg: &gen_core::TrainingConfig,
+    update_idx: u32,
+    noise_seed: u64,
+    max_norm: f32,
+) -> Result<LoraParams> {
     // HashMap iteration is not a recovery-stable reduction order. Preserve the existing
     // FP32 norm/clipping convention, but sum named factors in canonical order on every run.
     let mut ordered: Vec<_> = avg_grads.iter().collect();
@@ -647,13 +669,13 @@ pub fn clip_and_noise_grads(
     if !norm.is_finite() {
         return Err(crate::Error::Msg("nonfinite adapter gradient norm".into()));
     }
-    let normalizer = Array::from_f32(1.0 / (norm + 1e-6));
+    let normalizer = Array::from_f32(max_norm / (norm + 1e-6));
     let mut clipped: LoraParams = ordered
         .into_iter()
         .map(|(key, value)| {
             Ok((
                 key.clone(),
-                if norm < 1.0 {
+                if norm < max_norm {
                     value.clone()
                 } else {
                     value.multiply(&normalizer)?

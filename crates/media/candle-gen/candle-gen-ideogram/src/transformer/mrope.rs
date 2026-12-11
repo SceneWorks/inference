@@ -22,6 +22,33 @@ impl Ideogram4MRoPE {
         mrope_section: [usize; 3],
         device: &Device,
     ) -> Result<Self> {
+        Self::with_inverse_frequency(head_dim, theta, mrope_section, device, |theta, exponent| {
+            theta.powf(-exponent)
+        })
+    }
+
+    pub(crate) fn for_dev(
+        head_dim: usize,
+        theta: f32,
+        mrope_section: [usize; 3],
+        device: &Device,
+    ) -> Result<Self> {
+        Self::with_inverse_frequency(
+            head_dim,
+            theta,
+            mrope_section,
+            device,
+            gen_core_family::ideogram_4_6::rope_inverse_frequency,
+        )
+    }
+
+    fn with_inverse_frequency(
+        head_dim: usize,
+        theta: f32,
+        mrope_section: [usize; 3],
+        device: &Device,
+        inverse_frequency: impl Fn(f32, f32) -> f32,
+    ) -> Result<Self> {
         let half = head_dim / 2;
         let mut inv = vec![0f32; half];
         let mut mt = vec![0f32; half];
@@ -30,7 +57,7 @@ impl Ideogram4MRoPE {
         let (len_h, len_w) = (mrope_section[1] * 3, mrope_section[2] * 3);
         for d in 0..half {
             // arange(0, head_dim, 2)[d] / head_dim = 2d / head_dim.
-            inv[d] = theta.powf(-(2.0 * d as f32) / head_dim as f32);
+            inv[d] = inverse_frequency(theta, (2.0 * d as f32) / head_dim as f32);
             let axis = if d % 3 == 1 && d < len_h {
                 1
             } else if d % 3 == 2 && d < len_w {
@@ -64,5 +91,23 @@ impl Ideogram4MRoPE {
         let freqs = sel.broadcast_mul(&self.inv_freq)?; // [B, L, half]
         let emb = Tensor::cat(&[&freqs, &freqs], D::Minus1)?; // [B, L, head_dim]
         Ok((emb.cos()?, emb.sin()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_rotary_table_matches_upstream_at_the_first_output_position() -> Result<()> {
+        let device = &Device::Cpu;
+        let position = gen_core_family::ideogram_4_6::IMAGE_POSITION_OFFSET;
+        let ids = Tensor::from_slice(&[i64::from(position); 3], (1, 1, 3), device)?;
+        let rotary = Ideogram4MRoPE::for_dev(256, 5_000_000.0, [24, 20, 20], device)?;
+        let (cos, _) = rotary.forward(&ids)?;
+        let cos = cos.to_dtype(DType::BF16)?.to_dtype(DType::F32)?;
+        // PyTorch BF16 cosine after F32 reciprocal-power frequency and position multiplication.
+        assert_eq!(cos.to_vec3::<f32>()?[0][0][1], 0.166_992_19);
+        Ok(())
     }
 }

@@ -1159,9 +1159,18 @@ where
     }
 }
 
+enum ComponentConfig<'a> {
+    Discover,
+    Selected(Option<&'a serde_json::Value>),
+}
+
 enum PlanInput<'a> {
     Source(&'a WeightsSource),
-    DirPaths { dir: &'a Path, paths: &'a [PathBuf] },
+    DirPaths {
+        dir: &'a Path,
+        paths: &'a [PathBuf],
+        config: ComponentConfig<'a>,
+    },
 }
 
 fn discover_source_files(source: &WeightsSource) -> Vec<(PathBuf, u64)> {
@@ -1232,7 +1241,7 @@ where
                         }
                         Ok(discovered)
                     }
-                    PlanInput::DirPaths { dir, paths } => {
+                    PlanInput::DirPaths { dir, paths, .. } => {
                         if !dir.is_dir() {
                             return Err(E::from(crate::Error::Msg(format!(
                                 "component '{component_id}': expected directory at {}",
@@ -1297,7 +1306,19 @@ where
                             &mut on_file,
                         )
                     }
-                    PlanInput::DirPaths { dir, paths } => {
+                    PlanInput::DirPaths {
+                        paths,
+                        config: ComponentConfig::Selected(config),
+                        ..
+                    } => ComponentHeaderInventory::inspect_selected_safetensors_paths(
+                        component_id,
+                        paths,
+                        config,
+                        prepared_pins,
+                        cancel,
+                        &mut on_file,
+                    ),
+                    PlanInput::DirPaths { dir, paths, .. } => {
                         ComponentHeaderInventory::inspect_safetensors_dir_paths_cancelable(
                             component_id,
                             dir,
@@ -1396,7 +1417,11 @@ pub fn compile_component_paths(
         backend,
         plan,
         component_id,
-        PlanInput::DirPaths { dir, paths },
+        PlanInput::DirPaths {
+            dir,
+            paths,
+            config: ComponentConfig::Discover,
+        },
         selected_tier,
         prepared_pins,
         cancel,
@@ -1478,7 +1503,60 @@ where
         plan,
         component_id,
         dir,
-        PlanInput::DirPaths { dir, paths },
+        PlanInput::DirPaths {
+            dir,
+            paths,
+            config: ComponentConfig::Discover,
+        },
+        selected_tier,
+        prepared_pins,
+        cancel,
+        hooks,
+        |compiled, _| decode(compiled),
+        |compiled, d, _| layout(compiled, d),
+        |compiled, l, _| quantize(compiled, l),
+        |compiled, q, _| residency(compiled, q),
+        |compiled, r, _| bind(compiled, r),
+        |compiled, b, _| adapters(compiled, b),
+        |a, receipt, _| finalize(a, receipt),
+    )
+}
+
+/// Run the weight lifecycle on the listed files and exact authorized component config.
+/// Passing no config deliberately disables all sibling metadata discovery.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_weight_lifecycle_for_selected_paths<E, T, D, L, Q, R, B, A>(
+    backend: WeightPlanBackend,
+    plan: &WeightPlan,
+    component_id: &str,
+    dir: &Path,
+    paths: &[PathBuf],
+    config: Option<&serde_json::Value>,
+    selected_tier: Option<Quant>,
+    prepared_pins: Option<&PreparedFilePins>,
+    cancel: &CancelFlag,
+    hooks: &mut dyn WeightLifecycleHooks,
+    decode: impl FnOnce(&CompiledWeightPlan) -> std::result::Result<D, E>,
+    layout: impl FnOnce(&CompiledWeightPlan, D) -> std::result::Result<L, E>,
+    quantize: impl FnOnce(&CompiledWeightPlan, L) -> std::result::Result<Q, E>,
+    residency: impl FnOnce(&CompiledWeightPlan, Q) -> std::result::Result<R, E>,
+    bind: impl FnOnce(&CompiledWeightPlan, R) -> std::result::Result<B, E>,
+    adapters: impl FnOnce(&CompiledWeightPlan, B) -> std::result::Result<A, E>,
+    finalize: impl FnOnce(A, WeightPlanReceipt) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E>
+where
+    E: std::fmt::Display + From<crate::Error>,
+{
+    execute_weight_lifecycle_input_tracked(
+        backend,
+        plan,
+        component_id,
+        dir,
+        PlanInput::DirPaths {
+            dir,
+            paths,
+            config: ComponentConfig::Selected(config),
+        },
         selected_tier,
         prepared_pins,
         cancel,

@@ -34,6 +34,13 @@ impl Drop for CancelScope {
     }
 }
 
+/// Run a composed multimodal forward with cancellation checks at native chunk and layer boundaries.
+pub fn with_cancel_scope<T>(cancel: &CancelFlag, forward: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _scope = cancel_scope(cancel);
+    check_canceled()?;
+    forward()
+}
+
 /// [`Error::Canceled`] once the request this thread runs is canceled. Only for the places between
 /// two pieces of one forward: a forward that fails leaves its cache unfinished, and a decode step,
 /// which is one piece, ends a canceled request with what it generated.

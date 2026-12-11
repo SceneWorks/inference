@@ -106,3 +106,5 @@ pub fn prequantize_turnkey(src_root: &Path, dst_root: &Path, bits: i32) -> Resul
     }
     Ok(())
 }
+
+pub use gen_core_family::ideogram_4_6::artifacts::pack_dev_snapshot;

@@ -12,6 +12,9 @@ pub enum WeightEncoding {
     DenseF32,
     DenseF64,
     Fp8E4M3,
+    /// Explicit publisher source conventions. A dtype alone never selects these codecs.
+    RowScaledW8A16,
+    BnbNf4,
     Fp8E5M2,
     Int8,
     UInt8,
@@ -99,7 +102,13 @@ impl WeightEncoding {
             | Self::StoredGgmlQ8_0
             | Self::StoredGgmlQ4K
             | Self::GgufKQuant => 0,
-            Self::Bool | Self::Int8 | Self::UInt8 | Self::Fp8E4M3 | Self::Fp8E5M2 => 1,
+            Self::Bool
+            | Self::Int8
+            | Self::UInt8
+            | Self::Fp8E4M3
+            | Self::Fp8E5M2
+            | Self::RowScaledW8A16
+            | Self::BnbNf4 => 1,
             Self::DenseBf16 | Self::DenseF16 | Self::Int16 | Self::UInt16 => 2,
             Self::DenseF32 | Self::Int32 | Self::UInt32 => 4,
             Self::DenseF64 | Self::Int64 | Self::UInt64 => 8,
@@ -122,7 +131,8 @@ impl WeightEncoding {
             Self::DenseF16 => Dtype::F16,
             Self::DenseF32 => Dtype::F32,
             Self::DenseF64 => Dtype::F64,
-            Self::Fp8E4M3 => Dtype::F8_E4M3,
+            Self::Fp8E4M3 | Self::RowScaledW8A16 => Dtype::F8_E4M3,
+            Self::BnbNf4 => Dtype::U8,
             Self::Fp8E5M2 => Dtype::F8_E5M2,
             Self::Int8 => Dtype::I8,
             Self::UInt8 => Dtype::U8,
@@ -153,6 +163,8 @@ impl WeightEncoding {
             Self::DenseF32 => "dense-f32",
             Self::DenseF64 => "dense-f64",
             Self::Fp8E4M3 => "fp8-e4m3",
+            Self::RowScaledW8A16 => "fp8-e4m3-rowwise-w8a16",
+            Self::BnbNf4 => "bitsandbytes-nf4",
             Self::Fp8E5M2 => "fp8-e5m2",
             Self::Int8 => "int8",
             Self::UInt8 => "uint8",
@@ -382,6 +394,35 @@ pub const BASELINE_CHECKPOINT_CODECS: &[CheckpointCodecRegistration] = &[
     NVFP4_CODEC,
 ];
 
+/// Explicit weight-only source dialects implemented by Candle.
+pub const ROW_SCALED_W8A16_CODEC: CheckpointCodecRegistration = CheckpointCodecRegistration {
+    codec_id: WeightOnlyDialect::RowScaledE4m3.id(),
+    stored: &[StoredTensorFormat::undescribed(
+        WeightEncoding::RowScaledW8A16,
+    )],
+    resident_encoding: WeightEncoding::RowScaledW8A16,
+};
+pub const BNB_NF4_CODEC: CheckpointCodecRegistration = CheckpointCodecRegistration {
+    codec_id: WeightOnlyDialect::BitsAndBytesNf4.id(),
+    stored: &[StoredTensorFormat::undescribed(WeightEncoding::BnbNf4)],
+    resident_encoding: WeightEncoding::BnbNf4,
+};
+
+pub const CANDLE_CHECKPOINT_CODECS: &[CheckpointCodecRegistration] = &[
+    DENSE_BF16_CODEC,
+    DENSE_F16_CODEC,
+    DENSE_F32_CODEC,
+    FP8_E4M3_SCALAR_CODEC,
+    FP8_E5M2_SCALAR_CODEC,
+    FP8_E4M3_ROWWISE_CODEC,
+    MXFP8_CODEC,
+    INT8_PER_ROW_CODEC,
+    CONVROT_INT8_CODEC,
+    NVFP4_CODEC,
+    ROW_SCALED_W8A16_CODEC,
+    BNB_NF4_CODEC,
+];
+
 /// The **GGUF container** codec (epic 20398, sc-20649): one ggml-quantized tensor read out of a
 /// `.gguf` file and held **quantized-resident**, dequantized per matmul rather than at load.
 ///
@@ -492,6 +533,8 @@ pub const WEIGHT_PLAN_CODECS: &[CheckpointCodecRegistration] = &[
     INT8_PER_ROW_CODEC,
     CONVROT_INT8_CODEC,
     NVFP4_CODEC,
+    ROW_SCALED_W8A16_CODEC,
+    BNB_NF4_CODEC,
     MLX_AFFINE_CODEC,
     STORED_GGML_Q4_0_CODEC,
     STORED_GGML_Q4_1_CODEC,

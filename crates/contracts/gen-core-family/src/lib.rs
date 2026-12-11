@@ -33,6 +33,7 @@ pub const Z_IMAGE_NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace
 pub mod bernini_plan;
 pub mod face_align;
 pub mod fx_program;
+pub mod ideogram_4_6;
 pub mod ideogram_scheduler;
 pub mod instantid_kps;
 pub mod krea_multiphase;

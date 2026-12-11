@@ -47,10 +47,12 @@ fn collect_vb_weight(
 ) -> Result<()> {
     let w_rel = format!("{rel_base}.weight");
     let w_full = format!("{full_base}.weight");
-    if allow_native {
+    if allow_native || vb.contains_tensor(&format!("{rel_base}.comfy_quant")) {
         if let Some(op) = vb.native_linear_weight(&w_rel)? {
-            native.insert(w_full, op);
-            return Ok(());
+            if allow_native || op.supports_embedding_lookup() {
+                native.insert(w_full, op);
+                return Ok(());
+            }
         }
     }
     if candle_gen::candle_layers::stored_ggml::stored_ggml_vb(vb, rel_base)?.is_some() {
@@ -76,6 +78,52 @@ fn collect_vb_weight(
     Ok(())
 }
 
+pub(crate) const LANGUAGE_PROJECTIONS: [&str; 7] = [
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "mlp.gate_proj",
+    "mlp.up_proj",
+    "mlp.down_proj",
+];
+
+pub(crate) const LANGUAGE_NORMS: [&str; 4] = [
+    "input_layernorm.weight",
+    "post_attention_layernorm.weight",
+    "self_attn.q_norm.weight",
+    "self_attn.k_norm.weight",
+];
+
+pub(crate) fn qwen3_vl_config(cfg: &Ideogram4TextEncoderConfig) -> ModelConfig {
+    ModelConfig {
+        hidden_size: cfg.hidden_size as i32,
+        intermediate_size: cfg.intermediate_size as i32,
+        num_layers: cfg.num_layers,
+        num_heads: cfg.num_heads as i32,
+        num_kv_heads: cfg.num_kv_heads as i32,
+        head_dim: cfg.head_dim as i32,
+        vocab_size: cfg.vocab_size as i32,
+        rms_norm_eps: cfg.rms_norm_eps as f32,
+        rope_theta: cfg.rope_theta,
+        rope_scaling: None,
+        tie_word_embeddings: false,
+        architecture: Architecture::Qwen3Vl,
+        max_position_embeddings: 0,
+        quantization: None,
+        moe: None,
+        attn_logit_softcap: None,
+        final_logit_softcap: None,
+        query_pre_attn_scalar: None,
+        partial_rotary_factor: 1.0,
+        mla: None,
+        yarn: None,
+        mrope_section: None,
+        gemma4: None,
+        stored_overrides: Default::default(),
+    }
+}
+
 /// The Ideogram 4 Qwen3-VL text-path prompt-embeds encoder, backed by [`candle_llm::CausalLm`].
 pub struct Ideogram4TextEncoder {
     lm: CausalLm,
@@ -94,6 +142,15 @@ impl Ideogram4TextEncoder {
         _max_seq: usize,
         vb: VarBuilder,
     ) -> Result<Self> {
+        Self::load(cfg, out_layers, vb, ComputePrecision::F32)
+    }
+
+    pub(crate) fn load(
+        cfg: &Ideogram4TextEncoderConfig,
+        out_layers: &[usize],
+        vb: VarBuilder,
+        precision: ComputePrecision,
+    ) -> Result<Self> {
         let policy = TapPolicy::blocks(out_layers.to_vec())
             .with_final_norm(FinalNormPolicy::None)
             .with_combine(TapCombine::InterleaveLastDim)
@@ -101,11 +158,19 @@ impl Ideogram4TextEncoder {
         let options = EncoderLoadOptions::for_tap_policy(&policy, cfg.num_layers)
             .map_err(|e| CandleCoreError::Msg(format!("ideogram te: {e}")))?
             .with_weight_prefix("language_model")
-            .with_compute_precision(ComputePrecision::F32)
+            .with_compute_precision(precision)
             .with_prefer_dequant_forward(true);
         let layers_to_load = options.max_layers.unwrap_or(cfg.num_layers);
 
-        let model = vb.pp("language_model");
+        let model = if vb.contains_tensor("language_model.embed_tokens.weight") {
+            vb.pp("language_model")
+        } else if vb.contains_tensor("model.embed_tokens.weight") {
+            vb.pp("model")
+        } else {
+            return Err(CandleCoreError::Msg(
+                "Ideogram Qwen text encoder lacks token embeddings".into(),
+            ));
+        };
         let mut tensors = HashMap::new();
         let mut native = HashMap::new();
         collect_vb_weight(
@@ -119,26 +184,13 @@ impl Ideogram4TextEncoder {
         for i in 0..layers_to_load {
             let lr = format!("layers.{i}");
             let lf = format!("language_model.layers.{i}");
-            for norm in [
-                "input_layernorm.weight",
-                "post_attention_layernorm.weight",
-                "self_attn.q_norm.weight",
-                "self_attn.k_norm.weight",
-            ] {
+            for norm in LANGUAGE_NORMS {
                 tensors.insert(
                     format!("{lf}.{norm}"),
                     model.get_unchecked(&format!("{lr}.{norm}"))?,
                 );
             }
-            for proj in [
-                "self_attn.q_proj",
-                "self_attn.k_proj",
-                "self_attn.v_proj",
-                "self_attn.o_proj",
-                "mlp.gate_proj",
-                "mlp.up_proj",
-                "mlp.down_proj",
-            ] {
+            for proj in LANGUAGE_PROJECTIONS {
                 collect_vb_weight(
                     &model,
                     &format!("{lr}.{proj}"),
@@ -149,32 +201,7 @@ impl Ideogram4TextEncoder {
                 )?;
             }
         }
-        let model_cfg = ModelConfig {
-            hidden_size: cfg.hidden_size as i32,
-            intermediate_size: cfg.intermediate_size as i32,
-            num_layers: cfg.num_layers,
-            num_heads: cfg.num_heads as i32,
-            num_kv_heads: cfg.num_kv_heads as i32,
-            head_dim: cfg.head_dim as i32,
-            vocab_size: cfg.vocab_size as i32,
-            rms_norm_eps: cfg.rms_norm_eps as f32,
-            rope_theta: cfg.rope_theta,
-            rope_scaling: None,
-            tie_word_embeddings: false,
-            architecture: Architecture::Qwen3Vl,
-            max_position_embeddings: 0,
-            quantization: None,
-            moe: None,
-            attn_logit_softcap: None,
-            final_logit_softcap: None,
-            query_pre_attn_scalar: None,
-            partial_rotary_factor: 1.0,
-            mla: None,
-            yarn: None,
-            mrope_section: None,
-            gemma4: None,
-            stored_overrides: Default::default(),
-        };
+        let model_cfg = qwen3_vl_config(cfg);
         let weights = LlmWeights::from_map_with_native(tensors, native, vb.device().clone());
         let lm = CausalLm::from_weights_on_device_with_options(
             &weights,
@@ -190,11 +217,17 @@ impl Ideogram4TextEncoder {
     }
 
     /// `input_ids` / `attention_mask`: `[B, S]` (ids u32, mask 1=real/0=pad). Returns the
-    /// **interleaved** hidden states `[B, S, n·hidden]` (f32) — Ideogram's `llm` features. The
+    /// **interleaved** hidden states `[B, S, n·hidden]` — Ideogram's `llm` features. The
     /// final norm is never applied; only layers up to `max(out_layers)` are run.
     pub fn prompt_embeds(&self, input_ids: &Tensor, attention_mask: &Tensor) -> Result<Tensor> {
         let (b, s) = input_ids.dims2()?;
-        let mask = build_mask(attention_mask, b, s, input_ids.device())?;
+        let mask = build_mask(
+            attention_mask,
+            b,
+            s,
+            input_ids.device(),
+            self.lm.compute_dtype(),
+        )?;
         let output = self
             .lm
             .encode_taps(input_ids, AttnMask::Additive(&mask), &self.policy)
@@ -206,9 +239,15 @@ impl Ideogram4TextEncoder {
     }
 }
 
-/// Additive attention mask `[B, 1, S, S]` (f32): `0` where a query `i` may attend key `j` (causal
-/// `j <= i` AND `j` not padding), `-inf` otherwise. Built host-side.
-fn build_mask(attention_mask: &Tensor, b: usize, s: usize, device: &Device) -> Result<Tensor> {
+/// Additive attention mask `[B, 1, S, S]` in the decoder's compute dtype. The attention
+/// implementation adds it to the scores directly. Only causal, non-padding keys are visible.
+fn build_mask(
+    attention_mask: &Tensor,
+    b: usize,
+    s: usize,
+    device: &Device,
+    dtype: DType,
+) -> Result<Tensor> {
     let am: Vec<i64> = attention_mask
         .to_dtype(DType::I64)?
         .flatten_all()?
@@ -224,13 +263,33 @@ fn build_mask(attention_mask: &Tensor, b: usize, s: usize, device: &Device) -> R
             }
         }
     }
-    Tensor::from_vec(data, (b, 1, s, s), device)
+    Tensor::from_vec(data, (b, 1, s, s), device)?.to_dtype(dtype)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn padding_mask_matches_bf16_attention_scores() {
+        let device = Device::Cpu;
+        let padding = Tensor::from_vec(vec![1u32, 0, 1], (1, 3), &device).unwrap();
+        let mask = build_mask(&padding, 1, 3, &device, DType::BF16).unwrap();
+        assert_eq!(mask.dtype(), DType::BF16);
+        let scores = Tensor::zeros((1, 2, 3, 3), DType::BF16, &device).unwrap();
+        let visible = scores
+            .broadcast_add(&mask)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .reshape((2, 9))
+            .unwrap()
+            .to_vec2::<f32>()
+            .unwrap();
+        let m = f32::NEG_INFINITY;
+        assert_eq!(visible, vec![vec![0.0, m, m, 0.0, m, m, 0.0, m, 0.0]; 2]);
+    }
 
     /// A tiny valid Qwen3-VL text-encoder weight map (2 layers, hidden 6, GQA 2/1, head_dim 4) drawn
     /// as **bf16** — modelling the hosted TE, whose weights ship bf16 on disk.

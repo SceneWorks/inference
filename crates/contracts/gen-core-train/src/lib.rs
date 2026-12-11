@@ -15,6 +15,7 @@ pub mod body;
 pub mod canvas;
 pub mod face_loss;
 pub mod h3_image;
+pub mod ideogram_4_6;
 pub mod prodigy;
 pub mod qlora;
 pub mod resume;

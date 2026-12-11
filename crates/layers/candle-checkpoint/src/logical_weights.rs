@@ -48,7 +48,7 @@ use candle_core::{Error as CandleError, Result};
 /// The codec rows this engine implements and registers — identical to the MLX table (codecs are
 /// backend-portable declarations; each engine owns its implementation).
 pub const BASELINE_CODECS: &[CheckpointCodecRegistration] =
-    gen_core::checkpoint_codec::BASELINE_CHECKPOINT_CODECS;
+    gen_core::checkpoint_codec::CANDLE_CHECKPOINT_CODECS;
 
 /// The codec ids this engine has a decode implementation for. Must equal the ids of
 /// [`BASELINE_CODECS`] (the catalog test proves it).
@@ -63,6 +63,8 @@ pub const CODEC_IMPLEMENTATION_IDS: &[&str] = &[
     gen_core::convrot_int8::CODEC_ID,
     INT8_PER_ROW_CODEC.codec_id,
     NVFP4_CODEC.codec_id,
+    gen_core::checkpoint_codec::ROW_SCALED_W8A16_CODEC.codec_id,
+    gen_core::checkpoint_codec::BNB_NF4_CODEC.codec_id,
 ];
 
 /// Register the engine's codec table exactly once into a platform catalog.
@@ -159,6 +161,28 @@ impl CandleCodecResidency {
         }
         let _ = device;
         Self::DENSE
+    }
+
+    /// Capability for an explicitly selected publisher source on this device. NF4 uses
+    /// the Ampere BF16 conversion instructions and never executes an FP8 instruction.
+    pub fn weight_only_capability(
+        device: &Device,
+        dialect: gen_core::checkpoint_codec::WeightOnlyDialect,
+    ) -> Result<NativeExecutionCapability> {
+        let floor = candle_quant_kernels::weight_only::cuda_floor(dialect);
+        #[cfg(feature = "cuda")]
+        if let Device::Cuda(dev) = device {
+            if candle_quant_kernels::device_compute_cap(dev).is_ok_and(|cap| cap >= floor) {
+                return Ok(NativeExecutionCapability::new([dialect.id()]));
+            }
+        }
+        let _ = device;
+        candle_core::bail!(
+            "{} requires CUDA sm_{}{} or later",
+            dialect.id(),
+            floor.0,
+            floor.1
+        )
     }
 
     /// Probe the visible default CUDA ordinal used by the media loader without creating a
@@ -706,6 +730,88 @@ impl LogicalWeightReader {
         self.resources.set_int8_context(context)
     }
 
+    #[cfg(feature = "cuda")]
+    pub(crate) fn weight_only_projection(
+        &self,
+        key: &str,
+        shape: Option<(usize, usize)>,
+    ) -> Result<Option<candle_quant_kernels::weight_only::WeightOnlyLinear>> {
+        use ::safetensors::Dtype as StDtype;
+        let Some(tensor) = self.planned(key) else {
+            return Ok(None);
+        };
+        let TensorCodecSpec::WeightOnly { scale, nf4_source } = &tensor.codec else {
+            return Ok(None);
+        };
+        if let Some((n, k)) = shape {
+            self.validate_matrix_shape(key, [n, k])?;
+        }
+        let st = &self.st;
+        let device = &self.device;
+        let view = st.get(&tensor.physical_key)?;
+        let source_shape = tensor.source_shape();
+        if tensor.residency.mode != ResidencyMode::Packed
+            || !device.is_cuda()
+            || tensor.transform.is_some()
+        {
+            candle_core::bail!(
+                "{} requires the source's native CUDA weight-only projection",
+                tensor.logical_key
+            );
+        }
+        let [rows, cols] = source_shape else {
+            candle_core::bail!("{}: expected matrix", tensor.logical_key)
+        };
+        let elems = rows
+            .checked_mul(*cols)
+            .ok_or_else(|| CandleError::Msg("weight-only geometry overflow".into()))?;
+        let (wire, shape, scale_count) = if nf4_source.is_some() {
+            (StDtype::U8, vec![elems / 2, 1], elems / 64)
+        } else {
+            (StDtype::F8_E4M3, source_shape.to_vec(), *rows)
+        };
+        guard_stored(tensor, view.dtype(), view.shape(), wire, &shape)?;
+        let sv = st.get(scale)?;
+        if sv.dtype() != StDtype::F32 || sv.shape() != [scale_count] {
+            candle_core::bail!("{scale}: invalid scale plane");
+        }
+        let scales = cst::read_tensor_bytes(&sv, |bytes| {
+            if bytes.chunks_exact(4).any(|b| {
+                let scale = f32::from_le_bytes(b.try_into().unwrap());
+                !scale.is_finite() || scale < 0.0 || nf4_source.is_none() && scale == 0.0
+            }) {
+                candle_core::bail!("{scale}: invalid quantization scale");
+            }
+            Tensor::from_raw_buffer(bytes, DType::F32, &[scale_count], device)
+        })?;
+        let table = if nf4_source.is_some() {
+            Some(st.load(&format!("{}.quant_map", tensor.physical_key), device)?)
+        } else {
+            None
+        };
+        let codes = cst::read_tensor_bytes(&view, |bytes| {
+            if nf4_source.is_none() && bytes.iter().any(|&byte| byte & 0x7f == 0x7f) {
+                candle_core::bail!("{}: nonfinite E4M3FN coefficient", tensor.physical_key);
+            }
+            Tensor::from_raw_buffer(bytes, DType::U8, &shape, device)
+        })?;
+        let op = candle_quant_kernels::weight_only::WeightOnlyLinear::new(
+            codes,
+            scales,
+            table,
+            (*rows, *cols),
+            *nf4_source,
+        )?;
+        self.accounting
+            .record(
+                key,
+                ExecutionRepresentation::NativePacked,
+                op.resident_bytes(),
+            )
+            .map_err(CandleError::wrap)?;
+        Ok(Some(op))
+    }
+
     pub fn convrot_projection(
         &self,
         key: &str,
@@ -1074,6 +1180,12 @@ impl LogicalWeightReader {
         &self.plan
     }
 
+    /// Whether this packed source can gather token rows without expanding the vocabulary.
+    pub fn supports_embedding_lookup(&self, key: &str) -> bool {
+        self.planned(key)
+            .is_some_and(|p| matches!(p.codec, TensorCodecSpec::ConvRotInt8 { .. }))
+    }
+
     /// The planned entry for one **logical** key, or `None` when the plan has no such tensor.
     ///
     /// O(log n) through the index built at [`Self::open`] — the hot path of a whole-plan read.
@@ -1434,6 +1546,10 @@ fn decode(
                 }
             }
         }
+        TensorCodecSpec::WeightOnly { .. } => candle_core::bail!(
+            "{} requires packed weight-only execution",
+            tensor.logical_key
+        ),
         TensorCodecSpec::RowwiseFp8 { scale } => {
             let n = source_shape[0];
             let k = source_shape[1];

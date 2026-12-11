@@ -54,7 +54,7 @@ MLX_REGISTRATIONS = {
     "flux": "route:model::route_dev route:model::route_dev_ip_adapter route:model::route_schnell route:model::route_schnell_ip_adapter route:model_control::route_dev_control",
     "flux2": "route:model::route_dev route:model::route_dev_edit route:model::route_klein route:model::route_klein_edit route:model::route_klein_kv_edit route:model_control::route_dev_control",
     "flux3": "route:model::route route:model::route_base trainer:training::trainer::TRAINER_REGISTRATION",
-    "ideogram": "route:model::route_quality route:model::route_turbo",
+    "ideogram": "route:dev::route route:model::route_quality route:model::route_turbo trainer:training::TRAINER_REGISTRATION",
     "instantid": "route:registry::route_instantid",
     "iris": "route:model::route route:model::route_depth route:model::route_restore trainer:train::REGISTRATION trainer:train::depth::REGISTRATION trainer:train::restore::REGISTRATION transform:restoration::REGISTRATION",
     "joycaption": "captioner:model::REGISTRATION",
@@ -97,6 +97,7 @@ REGISTER = re.compile(
 )
 OPEN = re.compile(
     r"Weights::from_(?:file(?:_with_fp8(?:_filter)?)?|(?:dir|file)_with_(?:projection_layout|layout)|dir|paths|source_map)\("
+    r"|Weights::from_(?:dir|file|paths)_cancelable\("
     r"|read_logical_weights\(|mlx_llm::text_registry\(|DitBlockStream::"
 )
 BIND = re.compile(

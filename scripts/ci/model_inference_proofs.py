@@ -95,7 +95,8 @@ def validate_hub_snapshot_slots(row: dict) -> None:
     Each slot is `{"environment": NAME, <source>}` with exactly one source: `"pin"` (one fixed
     `org/name@<revision>[/subfolder]`), `"choices"` (the request picks one of these exact pins) or
     `"request_bound": true` (the request supplies any public pin, e.g. a tier published after the
-    case was registered). NAME must be one of the row's `required_environment` names.
+    case was registered). A `gated: true` slot verifies an allowlisted
+    gated revision in the runner cache or stages it with an approved runner credential. NAME must be declared in `required_environment`.
     """
     if 'hub_snapshots' not in row:
         return
@@ -104,9 +105,13 @@ def validate_hub_snapshot_slots(row: dict) -> None:
         raise ValueError('hub_snapshots must be a nonempty list of slots')
     names = set()
     for slot in slots:
-        if (not isinstance(slot, dict) or not set(slot) <= {'environment', *HUB_SLOT_SOURCES}
+        if (not isinstance(slot, dict) or not set(slot) <= {'environment', 'gated', *HUB_SLOT_SOURCES}
                 or len(set(slot).intersection(HUB_SLOT_SOURCES)) != 1):
             raise ValueError('a hub snapshot slot names its environment and exactly one of pin, choices or request_bound')
+        if 'gated' in slot and (
+            slot['gated'] is not True or 'request_bound' in slot
+        ):
+            raise ValueError('gated snapshots must use an allowlisted pin')
         name = slot.get('environment')
         if (not isinstance(name, str) or not re.fullmatch(r'[A-Z][A-Z0-9_]*', name) or name in names
                 or name not in row.get('required_environment', [])):
@@ -145,6 +150,8 @@ def bind_hub_snapshots(rows: tuple[dict, ...], value: dict) -> dict[str, dict]:
                 if 'choices' in slot and pin not in slot['choices']:
                     raise ValueError(f'{name} must be one of its registered pins')
             parsed = parse_hub_pin(pin)
+            if slot.get('gated') is True:
+                parsed['gated'] = True
             if bound.setdefault(name, parsed) != parsed:
                 raise ValueError(f'selected cases bind {name} to different snapshots')
     if set(requested) - declared:
@@ -679,7 +686,7 @@ def request(raw: str, backend: str) -> dict:
         raise ValueError('nax is only the existing macOS route')
     if 'download_missing' in value and (type(value['download_missing']) is not bool
                                         or (value['download_missing'] and backend != 'mlx')):
-        raise ValueError('download_missing is an explicit boolean, honoured only by the MLX training asset setup')
+        raise ValueError('download_missing is an explicit boolean for MLX asset setup')
     if 'hub_snapshots' in value and (not isinstance(value['hub_snapshots'], dict) or not value['hub_snapshots']
                                      or any(not isinstance(pin, str) for pin in value['hub_snapshots'].values())):
         raise ValueError('hub_snapshots binds environment names to org/name@<revision>[/subfolder] pins')
@@ -1456,6 +1463,10 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
                     env['MACOSX_DEPLOYMENT_TARGET'] = mlx_build_deployment(row)
                 result['toolchain'] = verified_toolchain(env, root=ROOT)
                 result['build_preparation'] = prepare_build(row, env)
+                if backend == 'candle-cuda':
+                    affine_pack = prepare_ideogram_affine(row, env, case_work, discovery_policy, run_guarded)
+                    if affine_pack is not None:
+                        result['affine_pack_preparation'] = affine_pack
                 for discover in (True, False):
                     phase = 'discovery' if discover else 'body'
                     stdout = case_work / (phase + '.stdout.log')
@@ -1774,6 +1785,36 @@ def mlx_build_deployment(row: dict) -> str:
     return deployment
 
 
+def prepare_ideogram_affine(row: dict, env: dict[str, str], work: Path, policy, supervise) -> dict | None:
+    """Prepare private Q4 or Q8 weights under the CPU guard before claiming a CUDA device."""
+    bindings = {
+        'candle-gen-ideogram/integration/ideogram_4_6_real_weights::verifies_registered_q4_generation_and_edit': 'q4',
+        'candle-gen-ideogram/integration/ideogram_4_6_real_weights::verifies_registered_q8_generation_and_edit': 'q8',
+    }
+    tier = bindings.get(identity(row))
+    if tier is None:
+        return None
+
+    pack = work / 'ideogram-affine-pack'
+    stderr = work / 'affine-prepare.stderr.log'
+    cpu_env = dict(env, CUDA_VISIBLE_DEVICES='-1', CARGO_PROFILE_DEV_OPT_LEVEL='2', CARGO_PROFILE_DEV_DEBUG='0')
+    argv = ['cargo', 'run', '--locked', '-j', '2', '-p', 'sceneworks-gen-core-family',
+            '--example', 'ideogram_46_pack', '--', env['IDEOGRAM_4_6_SNAPSHOT'], str(pack), tier]
+    preparation = supervise(argv, cwd=ROOT, env=cpu_env, policy=policy,
+                             stdout_path=work / 'affine-prepare.stdout.log', stderr_path=stderr,
+                             event_path=work / 'affine-prepare.events.jsonl', require_gpu_sample=False,
+                             reap_metadata_descendants=True)
+    if preparation.returncode:
+        diagnostic = stderr.read_text(encoding='utf-8', errors='replace')[-2000:]
+        raise ValueError(f'Ideogram 4.6 {tier} CPU pack preparation failed: {redact(diagnostic, cpu_env)}')
+    manifest = pack / 'ideogram-affine-pack.json'
+    if not manifest.is_file() or linked(manifest):
+        raise ValueError(f'Ideogram 4.6 {tier} CPU pack preparation produced no manifest')
+    env['IDEOGRAM_4_6_AFFINE_PACK'] = str(pack)
+    return {'tier': tier, 'manifest_sha256': hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            'supervision': asdict(preparation)}
+
+
 def prepare_build(row: dict, env: dict[str, str]) -> dict:
     """Use the existing published-native helper; never download or copy a model checkpoint."""
     if not any(device.startswith('mlx-') for device in device_set(row)) and row.get('backend') != 'mlx':
@@ -2066,9 +2107,10 @@ def main() -> int:
             from scripts.ci.prepare_mlx_training_proof_assets import exact_bindings as mlx_training_bindings
             if mlx_training_bindings(rows, args.backend, value.get('runner')) is not None:
                 asset_setup = 'mlx-training'
-            if value.get('download_missing') and asset_setup != 'mlx-training':
-                raise ValueError('download_missing applies only to a bound MLX training proof')
             hub_snapshots = bind_hub_snapshots(rows, value)
+            if (value.get('download_missing') and asset_setup != 'mlx-training'
+                    and not any(pin.get('gated') for pin in hub_snapshots.values())):
+                raise ValueError('download_missing needs a bound MLX training or gated Hub snapshot proof')
             if hub_snapshots:
                 if asset_setup != 'none':
                     raise ValueError('pinned Hub snapshots cannot combine with another asset setup')

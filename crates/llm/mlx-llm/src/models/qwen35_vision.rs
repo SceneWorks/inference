@@ -168,8 +168,9 @@ impl PatchEmbed {
 /// when present, else native or dense via [`Projection::from_named`].
 fn load_vision_projection(w: &Weights, base: &str, group_size: i32) -> Result<Projection> {
     let bias = w.get(&format!("{base}.bias")).cloned();
-    if let Some(scales) = w.get(&format!("{base}.scales")) {
-        let wq = w.require(&format!("{base}.weight"))?.clone();
+    let key = format!("{base}.weight");
+    let projection = if let Some(scales) = w.get(&format!("{base}.scales")) {
+        let wq = w.require(&key)?.clone();
         let biases = w.require(&format!("{base}.biases"))?.clone();
         let bits = mlx_layers::quant::packed_bits(&wq, scales, group_size)?;
         let compute = scales.dtype();
@@ -182,9 +183,11 @@ fn load_vision_projection(w: &Weights, base: &str, group_size: i32) -> Result<Pr
             bias,
             compute,
         )?;
-        return Ok(Projection::Quantized(q));
-    }
-    Projection::from_named(w, &format!("{base}.weight"), bias, None)
+        Projection::Quantized(q)
+    } else {
+        Projection::from_named(w, &key, bias, None)?
+    };
+    projection.with_source_peft_lora(w, &key)
 }
 
 /// Quantize a dense vision projection in place at `(bits, group_size)`, casting to bf16 first to
@@ -382,6 +385,7 @@ impl Qwen35VisionModel {
             false,
             false,
             mlx_layers::quant::DEFAULT_GROUP_SIZE,
+            None,
         )
     }
 
@@ -393,7 +397,7 @@ impl Qwen35VisionModel {
         cfg: Qwen35VisionConfig,
         group_size: i32,
     ) -> Result<Self> {
-        Self::from_weights_layout(w, prefix, cfg, false, false, group_size)
+        Self::from_weights_layout(w, prefix, cfg, false, false, group_size, None)
     }
 
     /// Load the frozen Bonsai MLX vision tower. Its Conv3d kernel is stored as
@@ -407,6 +411,7 @@ impl Qwen35VisionModel {
             true,
             false,
             mlx_layers::quant::DEFAULT_GROUP_SIZE,
+            None,
         )
     }
 
@@ -417,6 +422,16 @@ impl Qwen35VisionModel {
         prefix: &str,
         cfg: Qwen35VisionConfig,
     ) -> Result<Self> {
+        Self::from_hf_bf16_weights(w, prefix, cfg, None)
+    }
+
+    /// Load HF-layout Qwen-VL vision weights with the stock BF16 activation casts.
+    pub fn from_hf_bf16_weights(
+        w: &Weights,
+        prefix: &str,
+        cfg: Qwen35VisionConfig,
+        cancel: Option<&core_llm::CancelFlag>,
+    ) -> Result<Self> {
         Self::from_weights_layout(
             w,
             prefix,
@@ -424,6 +439,7 @@ impl Qwen35VisionModel {
             false,
             true,
             mlx_layers::quant::DEFAULT_GROUP_SIZE,
+            cancel,
         )
     }
 
@@ -434,7 +450,10 @@ impl Qwen35VisionModel {
         mlx_channels_last: bool,
         frozen_hf_bf16: bool,
         group_size: i32,
+        cancel: Option<&core_llm::CancelFlag>,
     ) -> Result<Self> {
+        use crate::primitives::weights::check_cancel;
+        check_cancel(cancel)?;
         let p = |leaf: &str| join(prefix, leaf);
         let req = |k: String| -> Result<Array> { w.require(&k).cloned() };
         let opt = |k: String| -> Option<Array> { w.get(&k).cloned() };
@@ -497,13 +516,14 @@ impl Qwen35VisionModel {
             cfg,
             group_size,
         };
-        w.verify_accessed_gpu_view()?;
+        w.verify_accessed_gpu_view_with_cancel(cancel)?;
         // The patch kernel is the tower's one derived array (a channels-last kernel is
         // transposed into a contiguous copy); it exists before a request needs it (sc-24446).
         {
             use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
             mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&model.patch_embed.weight)?;
         }
+        check_cancel(cancel)?;
         Ok(model)
     }
 

@@ -655,6 +655,7 @@ enum MaskNarrowing {
 /// row-quantized ([`Q8RowEmbedding`], CUDA-graph capturable with zero host copy), or host-resident
 /// quantized via [`QEmbedding`] (gathering and dequantizing only unique requested rows per forward).
 enum TokenEmbedding {
+    Native(std::sync::Arc<dyn candle_nn::linear::NativeLinearWeight>),
     Dense(Tensor),
     Q8 {
         inner: crate::primitives::quant::Q8RowEmbedding,
@@ -674,6 +675,9 @@ impl TokenEmbedding {
         target_device: &Device,
     ) -> Result<Tensor> {
         match self {
+            Self::Native(op) => Ok(op
+                .embedding_lookup(&input_ids.to_device(op.device())?, compute_dtype)?
+                .to_device(target_device)?),
             Self::Dense(weight) => {
                 let mut e = if input_ids.device().same_device(weight.device()) {
                     __model_proof_output!(embed(weight, input_ids))?
@@ -719,6 +723,7 @@ impl TokenEmbedding {
 
     fn device(&self, _fallback: &Device) -> Device {
         match self {
+            Self::Native(op) => op.device().clone(),
             Self::Dense(t) => t.device().clone(),
             Self::Q8 { inner, .. } => inner.device().clone(),
             Self::Quantized { .. } => Device::Cpu,
@@ -727,6 +732,7 @@ impl TokenEmbedding {
 
     fn is_device_resident(&self, execution_device: &Device) -> bool {
         match self {
+            Self::Native(op) => op.device().same_device(execution_device),
             Self::Dense(t) => t.device().same_device(execution_device),
             Self::Q8 { inner, .. } => inner.device().same_device(execution_device),
             Self::Quantized { .. } => false,
@@ -735,6 +741,9 @@ impl TokenEmbedding {
 
     fn record_census(&self, census: &mut WeightCensus) {
         match self {
+            Self::Native(op) => {
+                census.record_packed(op.dims().0 as u64 * op.dims().1 as u64, op.resident_bytes())
+            }
             Self::Dense(t) => census.record_tensor(t),
             Self::Q8 { inner, params } => {
                 census.record_packed(*params, inner.resident_bytes());
@@ -2174,7 +2183,16 @@ impl CausalLm {
                     keys.iter()
                         .any(|k| k.ends_with(".scales") || k.ends_with(".weight_scale"))
                 });
-            let embed_tokens = if let Some(source) = w.plain(embed_key)? {
+            let embed_tokens = if let Some(op) = w.native_embedding_weight(embed_key, dtype)? {
+                if op.dims() != (cfg.vocab_size as usize, cfg.hidden_size as usize) {
+                    return Err(Error::Config(format!(
+                        "{embed_key}: unexpected native embedding shape {:?}",
+                        op.dims()
+                    )));
+                }
+                loaded_any_quantized = true;
+                TokenEmbedding::Native(op)
+            } else if let Some(source) = w.plain(embed_key)? {
                 if is_ggml_block_tensor(source) {
                     loaded_any_quantized = true;
                     let is_q8_stored = crate::primitives::quant::ggml_block_storage(
@@ -2254,6 +2272,11 @@ impl CausalLm {
                         match w.native_projection(embed_key, weight_dtype, &head_dev, None)? {
                             Some(op) => op,
                             None => match &embed_tokens {
+                                TokenEmbedding::Native(_) => {
+                                    return Err(Error::Config(format!(
+                                        "{embed_key}: missing tied native head"
+                                    )))
+                                }
                                 TokenEmbedding::Dense(t) => {
                                     Projection::load_eligible(t.clone(), None, nvfp4)?
                                 }
@@ -2274,7 +2297,9 @@ impl CausalLm {
                         };
                     let dev = if matches!(
                         embed_tokens,
-                        TokenEmbedding::Q8 { .. } | TokenEmbedding::Quantized { .. }
+                        TokenEmbedding::Native(_)
+                            | TokenEmbedding::Q8 { .. }
+                            | TokenEmbedding::Quantized { .. }
                     ) {
                         device.clone()
                     } else {
@@ -2330,7 +2355,9 @@ impl CausalLm {
         if let WeightsAccess::Consuming(wm) = &mut w_access {
             if matches!(
                 embed_tokens,
-                TokenEmbedding::Q8 { .. } | TokenEmbedding::Quantized { .. }
+                TokenEmbedding::Native(_)
+                    | TokenEmbedding::Q8 { .. }
+                    | TokenEmbedding::Quantized { .. }
             ) {
                 wm.remove_tensor(&layout.embed_key);
             }
@@ -2576,7 +2603,9 @@ impl CausalLm {
                 if !self.cfg.stored_overrides.is_empty()
                     || matches!(
                         self.embed_tokens,
-                        TokenEmbedding::Q8 { .. } | TokenEmbedding::Quantized { .. }
+                        TokenEmbedding::Native(_)
+                            | TokenEmbedding::Q8 { .. }
+                            | TokenEmbedding::Quantized { .. }
                     )
                 {
                     let mut own = crate::primitives::projection::ProjectionCensus::default();
@@ -4141,6 +4170,7 @@ impl CausalLm {
                         &self.layer_devices,
                         None,
                         |i, layer| {
+                            crate::decode::cancel::check_canceled()?;
                             let dev = &self.layer_devices[i];
                             if !cur.same_device(dev) {
                                 cos_d = cos.to_device(dev)?;
@@ -4206,6 +4236,7 @@ impl CausalLm {
             &self.layer_devices,
             None,
             |i, layer| {
+                crate::decode::cancel::check_canceled()?;
                 let dev = &self.layer_devices[i];
                 if !cur.same_device(dev) {
                     cos_d = cos.to_device(dev)?;

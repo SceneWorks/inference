@@ -94,13 +94,20 @@ pub trait IdeogramVelocityForward {
 /// Typed [`FamilyDriver`] for MLX Ideogram 4 quality (asymmetric two-DiT CFG with polish tail)
 /// and turbo (CFG-free single-DiT) flow-matching Euler denoising (`SW-6970`, `PIPE-7`, `PIPE-8`).
 pub struct IdeogramEulerDriver<F> {
-    schedule: LogitNormalSchedule,
-    step_intervals: Vec<f64>,
+    time_grid: EulerTimeGrid,
     num_run: usize,
     run_from: usize,
     guidance: f32,
     forward: F,
     support: DriverSupport,
+}
+
+enum EulerTimeGrid {
+    Scheduled {
+        schedule: LogitNormalSchedule,
+        intervals: Vec<f64>,
+    },
+    Sampled(Vec<f32>),
 }
 
 /// Primary [`DriverSupport`] declaration for MLX Ideogram 4 Euler denoising.
@@ -148,14 +155,33 @@ impl<F: IdeogramVelocityForward> IdeogramEulerDriver<F> {
             )));
         }
         Ok(Self {
-            schedule,
-            step_intervals,
+            time_grid: EulerTimeGrid::Scheduled {
+                schedule,
+                intervals: step_intervals,
+            },
             num_run,
             run_from,
             guidance,
             forward,
             support: Self::build_support(driver_id),
         })
+    }
+
+    /// Use the model's already rounded sampler times, in execution order.
+    pub(crate) fn new_sampled(
+        driver_id: &'static str,
+        times: Vec<f32>,
+        guidance: f32,
+        forward: F,
+    ) -> Self {
+        Self {
+            num_run: times.len() - 1,
+            run_from: 0,
+            time_grid: EulerTimeGrid::Sampled(times),
+            guidance,
+            forward,
+            support: Self::build_support(driver_id),
+        }
     }
 
     /// Total executed outer steps (`num_run - run_from`).
@@ -201,8 +227,16 @@ impl<F: IdeogramVelocityForward> FamilyDriver<Array> for IdeogramEulerDriver<F> 
             mlx_gen::step_cache::begin_step(outer_step, input.total_steps);
             // Ideogram walks `i = num_run - 1` down to `run_from` (inverted clean-fraction).
             let i = self.num_run - 1 - outer_step;
-            let t_val = self.schedule.eval(self.step_intervals[i + 1]);
-            let s_val = self.schedule.eval(self.step_intervals[i]);
+            let (t_val, s_val) = match &self.time_grid {
+                EulerTimeGrid::Scheduled {
+                    schedule,
+                    intervals,
+                } => (schedule.eval(intervals[i + 1]), schedule.eval(intervals[i])),
+                EulerTimeGrid::Sampled(times) => (
+                    f64::from(times[outer_step]),
+                    f64::from(times[outer_step + 1]),
+                ),
+            };
             let info = DriverStepInfo {
                 pass: input.pass,
                 phase: input.phase,
@@ -228,7 +262,9 @@ impl<F: IdeogramVelocityForward> FamilyDriver<Array> for IdeogramEulerDriver<F> 
                     // Per-step asymmetric CFG (`PIPE-8`): `v = gw·pos_v + (1−gw)·neg_v`. The
                     // reference drops to POLISH_GUIDANCE for the final POLISH_STEPS low-noise steps
                     // (`i ∈ {0, 1, 2}`); base `guidance` drives the main steps.
-                    let gw_i = if i < POLISH_STEPS {
+                    let gw_i = if matches!(self.time_grid, EulerTimeGrid::Scheduled { .. })
+                        && i < POLISH_STEPS
+                    {
                         POLISH_GUIDANCE
                     } else {
                         self.guidance
@@ -505,11 +541,15 @@ impl Ideogram4Text {
     /// Seed-independent (a forward pass, no RNG), so hoisting it out of the count loop is
     /// byte-identical to the pre-sc-10840 per-image re-encode.
     pub fn encode(&self, input_ids: &[i32]) -> Result<Array> {
-        let num_text = input_ids.len() as i32;
-        let ids = Array::from_slice(input_ids, &[1, num_text]);
-        let attn = Array::from_slice(&vec![1i32; num_text as usize], &[1, num_text]);
-        self.te.prompt_embeds(&ids, &attn) // [1, num_text, llm_dim]
+        encode_prompt(&self.te, input_ids)
     }
+}
+
+pub(crate) fn encode_prompt(encoder: &Ideogram4TextEncoder, input_ids: &[i32]) -> Result<Array> {
+    let num_text = input_ids.len() as i32;
+    let ids = Array::from_slice(input_ids, &[1, num_text]);
+    let attn = Array::from_slice(&vec![1i32; num_text as usize], &[1, num_text]);
+    encoder.prompt_embeds(&ids, &attn)
 }
 
 impl Ideogram4Heavy {
@@ -1018,16 +1058,21 @@ impl Ideogram4Heavy {
                 None => self.vae.decode(&latent)?, // [1, H, W, 3] f32, ~[-1,1]
             },
         };
-        let sh = decoded.shape();
-        let (h, w) = (sh[1], sh[2]);
-        let clamped = mlx_rs::ops::clip(&decoded, (&Array::from_f32(-1.0), &Array::from_f32(1.0)))?;
-        let scaled = multiply(
-            &add(&clamped, Array::from_f32(1.0))?,
-            Array::from_f32(127.5),
-        )?;
-        let u8img = mlx_rs::ops::round(&scaled, None)?.as_dtype(Dtype::Uint8)?;
-        Ok(u8img.reshape(&[h, w, 3])?)
+        decoded_rgb8(&decoded)
     }
+}
+
+pub(crate) fn decoded_rgb8(decoded: &Array) -> Result<Array> {
+    let sh = decoded.shape();
+    let (h, w) = (sh[1], sh[2]);
+    let decoded = decoded.as_dtype(Dtype::Float32)?;
+    let clamped = mlx_rs::ops::clip(&decoded, (&Array::from_f32(-1.0), &Array::from_f32(1.0)))?;
+    let scaled = multiply(
+        &add(&clamped, Array::from_f32(1.0))?,
+        Array::from_f32(127.5),
+    )?;
+    let u8img = mlx_rs::ops::round(&scaled, None)?.as_dtype(Dtype::Uint8)?;
+    Ok(u8img.reshape(&[h, w, 3])?)
 }
 
 // The composing struct API (sc-10840): `Ideogram4Pipeline` holds the two phases and delegates every

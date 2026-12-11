@@ -761,6 +761,7 @@ dependencies = [
  "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
  "sceneworks-gen-core-tokenizer",
+ "sceneworks-gen-core-train",
  "serde_json",
  "sha2",
  "tempfile",
@@ -4071,6 +4072,7 @@ dependencies = [
 name = "sceneworks-gen-core-family"
 version = "0.1.0"
 dependencies = [
+ "regex",
  "sceneworks-gen-core",
  "serde",
  "serde_json",
@@ -4240,6 +4242,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "sceneworks-gen-core",
+ "sceneworks-gen-core-family",
  "serde",
  "serde_json",
  "sha2",

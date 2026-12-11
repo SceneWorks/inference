@@ -90,6 +90,10 @@ pub mod converters {
 
 /// Family memory-strategy, decode-tiling, and residency admission helpers.
 pub mod memory_helpers {
+    pub mod ideogram {
+        pub use candle_gen_catalog::providers::ideogram::prompt_token_count;
+    }
+
     pub use candle_gen_catalog::BESPOKE_UTILITY_CRATES;
 
     /// Pinned request width/height stride constants per image family (re-exported directly from

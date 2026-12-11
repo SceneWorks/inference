@@ -22,9 +22,18 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use core_llm::CancelFlag;
 use mlx_rs::Array;
 
 use crate::error::{Error, Result};
+
+type NamedPeftFactors = HashMap<String, (Array, Array, f32)>;
+
+#[derive(Debug)]
+struct PeftBindings {
+    named: NamedPeftFactors,
+    bound: RefCell<HashSet<String>>,
+}
 
 /// A loaded set of named weight tensors.
 #[derive(Debug, Default)]
@@ -32,6 +41,7 @@ pub struct Weights {
     tensors: HashMap<String, Array>,
     native_bindings: Cell<u64>,
     source_reads: mlx_layers::source::SourceReads,
+    peft: Option<Box<PeftBindings>>,
     /// Keys read through [`Weights::require`] / [`Weights::get`] since the last
     /// [`Weights::remove_accessed`]. See the module docs.
     accessed: RefCell<HashSet<String>>,
@@ -126,6 +136,7 @@ impl Weights {
             tensors,
             native_bindings: Cell::new(0),
             source_reads: Default::default(),
+            peft: None,
             accessed: RefCell::new(HashSet::new()),
             released: HashSet::new(),
             lookup_dir: None,
@@ -140,6 +151,27 @@ impl Weights {
             source_reads,
             ..Self::from_map(tensors)
         }
+    }
+
+    /// Scope PEFT residuals to the models built from this private weight view.
+    /// Keys are the exact base projection weight keys used by model constructors.
+    pub fn with_peft_lora(mut self, factors: NamedPeftFactors) -> Self {
+        self.peft = Some(Box::new(PeftBindings {
+            named: factors,
+            bound: RefCell::new(HashSet::new()),
+        }));
+        self
+    }
+
+    /// Refuse a checkpoint if any declared adapter target went unused at construction.
+    pub fn verify_peft_lora_bound(&self) -> Result<()> {
+        if let Some(peft) = &self.peft {
+            let bound = peft.bound.borrow();
+            if let Some(key) = peft.named.keys().filter(|key| !bound.contains(*key)).min() {
+                return Err(Error::Config(format!("PEFT adapter did not bind {key}")));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn native_bindings(&self) -> u64 {
@@ -401,6 +433,14 @@ impl Weights {
     /// Only the *accessed* set is touched, for the same reason [`Weights::materialize_accessed`]
     /// restricts itself: evaluating the rest of a checkpoint would defeat bounded residency.
     pub fn verify_accessed_gpu_view(&self) -> Result<()> {
+        self.verify_accessed_gpu_view_with_cancel(None)
+    }
+
+    pub(crate) fn verify_accessed_gpu_view_with_cancel(
+        &self,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<()> {
+        check_cancel(cancel)?;
         let accessed = self.accessed.borrow();
         let mut keys: Vec<&str> = accessed.iter().map(String::as_str).collect();
         keys.sort_unstable();
@@ -413,32 +453,36 @@ impl Weights {
             bytes = bytes.saturating_add(array.nbytes());
             batch.push((key, array));
             if bytes >= Self::VERIFY_BATCH_BYTES {
-                Self::verify_batch(&batch)?;
+                Self::verify_batch(&batch, cancel)?;
                 batch.clear();
                 bytes = 0;
             }
         }
         if !batch.is_empty() {
-            Self::verify_batch(&batch)?;
+            Self::verify_batch(&batch, cancel)?;
         }
         for key in accessed.iter() {
+            check_cancel(cancel)?;
             if let Some(array) = self.tensors.get(key) {
                 self.source_reads.materialized(key, array)?;
             }
         }
-        Ok(())
+        check_cancel(cancel)
     }
 
     /// Upper bound on the bytes one [`Weights::verify_accessed_gpu_view`] batch evaluates at once.
     pub const VERIFY_BATCH_BYTES: usize = 512 * 1024 * 1024;
 
-    fn verify_batch(batch: &[(&str, &Array)]) -> Result<()> {
+    fn verify_batch(batch: &[(&str, &Array)], cancel: Option<&CancelFlag>) -> Result<()> {
+        check_cancel(cancel)?;
         {
             use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
             mlx_layers::exec_policy::MlxExecPolicy::new()
                 .materialize_all(batch.iter().map(|(_, a)| *a))?;
         }
-        crate::primitives::coherence::verify_gpu_view(batch.iter().copied())
+        check_cancel(cancel)?;
+        crate::primitives::coherence::verify_gpu_view(batch.iter().copied())?;
+        check_cancel(cancel)
     }
 
     /// Materialize a freshly built model **group by group**, releasing each group's consumed
@@ -566,13 +610,13 @@ impl Weights {
             bytes = bytes.saturating_add(array.nbytes());
             batch.push((key, array));
             if bytes >= Self::VERIFY_BATCH_BYTES {
-                Self::verify_batch(&batch)?;
+                Self::verify_batch(&batch, None)?;
                 batch.clear();
                 bytes = 0;
             }
         }
         if !batch.is_empty() {
-            Self::verify_batch(&batch)?;
+            Self::verify_batch(&batch, None)?;
         }
         for key in &pending {
             self.source_reads.materialized(key, &self.tensors[key])?;
@@ -651,16 +695,39 @@ pub(crate) fn is_available(a: &Array) -> bool {
 /// so a forward never builds one — and never reads a source — inside its command stream
 /// (sc-24446, sc-24245).
 pub(crate) fn eval_groups(groups: &[Vec<Array>]) -> Result<()> {
+    eval_groups_with_cancel(groups, None)
+}
+
+pub(crate) fn eval_groups_with_cancel(
+    groups: &[Vec<Array>],
+    cancel: Option<&CancelFlag>,
+) -> Result<()> {
     use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+    check_cancel(cancel)?;
     let policy = mlx_layers::exec_policy::MlxExecPolicy::new();
     for group in groups.iter().filter(|g| !g.is_empty()) {
         policy.materialize_all(group.iter())?;
         mlx_rs::memory::clear_cache();
+        check_cancel(cancel)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_cancel(cancel: Option<&CancelFlag>) -> Result<()> {
+    if let Some(cancel) = cancel {
+        cancel.check_or(|| Error::Canceled)?;
     }
     Ok(())
 }
 
 impl mlx_layers::MlxWeightSource for Weights {
+    fn peft_lora(&self, key: &str) -> Option<(&Array, &Array, f32)> {
+        let peft = self.peft.as_ref()?;
+        let (a, b, scale) = peft.named.get(key)?;
+        peft.bound.borrow_mut().insert(key.to_owned());
+        Some((a, b, *scale))
+    }
+
     fn native_bound(&self) {
         self.native_bindings.set(self.native_bindings.get() + 1);
     }
@@ -682,6 +749,21 @@ impl mlx_layers::MlxWeightSource for Weights {
 mod tests {
     use super::*;
     use crate::test_fixture::{assert_fixture_is_self_removing, Fixture};
+
+    #[test]
+    fn caller_owned_load_checks_cancel_without_native_work() {
+        let cancel = CancelFlag::new();
+        cancel.cancel();
+        let weights = Weights::default();
+        assert!(matches!(
+            weights.verify_accessed_gpu_view_with_cancel(Some(&cancel)),
+            Err(Error::Canceled)
+        ));
+        assert!(matches!(
+            eval_groups_with_cancel(&[], Some(&cancel)),
+            Err(Error::Canceled)
+        ));
+    }
 
     #[test]
     fn require_and_get_on_in_memory_map() {

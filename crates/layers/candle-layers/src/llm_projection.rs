@@ -1150,6 +1150,8 @@ pub enum ProjectionKind {
     Fp8E4m3,
     /// FP8 E4M3 with a separate weight scale on each output row.
     Fp8Rowwise,
+    RowScaledW8A16,
+    BnbNf4,
     /// Native fp8_e5m2 projection.
     Fp8E5m2,
     /// Native mxfp8 projection.
@@ -1173,6 +1175,8 @@ impl ProjectionKind {
         match self {
             Self::Fp8E4m3 => "fp8_e4m3",
             Self::Fp8Rowwise => "fp8_e4m3_rowwise",
+            Self::RowScaledW8A16 => "fp8_e4m3_rowwise_w8a16",
+            Self::BnbNf4 => "bitsandbytes_nf4",
             Self::Fp8E5m2 => "fp8_e5m2",
             Self::MxFp8 => "mxfp8",
             Self::ConvRot => "convrot_int8",
@@ -1223,6 +1227,8 @@ pub struct ProjectionCensus {
     pub fp8_e4m3: ProjectionTally,
     /// Native FP8 E4M3 row-scaled operands.
     pub fp8_rowwise: ProjectionTally,
+    pub row_scaled_w8a16: ProjectionTally,
+    pub bnb_nf4: ProjectionTally,
     /// Native fp8_e5m2 operands.
     pub fp8_e5m2: ProjectionTally,
     /// Native mxfp8 operands.
@@ -1256,6 +1262,8 @@ impl ProjectionCensus {
     pub fn replace_native(&mut self, source: Self) {
         self.fp8_e4m3 = source.fp8_e4m3;
         self.fp8_rowwise = source.fp8_rowwise;
+        self.row_scaled_w8a16 = source.row_scaled_w8a16;
+        self.bnb_nf4 = source.bnb_nf4;
         self.fp8_e5m2 = source.fp8_e5m2;
         self.mxfp8 = source.mxfp8;
         self.convrot_int8 = source.convrot_int8;
@@ -1269,6 +1277,8 @@ impl ProjectionCensus {
             ProjectionKind::Nvfp4,
             ProjectionKind::Fp8E4m3,
             ProjectionKind::Fp8Rowwise,
+            ProjectionKind::RowScaledW8A16,
+            ProjectionKind::BnbNf4,
             ProjectionKind::Fp8E5m2,
             ProjectionKind::MxFp8,
             ProjectionKind::ConvRot,
@@ -1298,6 +1308,8 @@ impl ProjectionCensus {
     pub fn record(&mut self, p: &Projection) {
         let tally = match p.kind() {
             ProjectionKind::Fp8Rowwise => &mut self.fp8_rowwise,
+            ProjectionKind::RowScaledW8A16 => &mut self.row_scaled_w8a16,
+            ProjectionKind::BnbNf4 => &mut self.bnb_nf4,
             ProjectionKind::Fp8E4m3 => &mut self.fp8_e4m3,
             ProjectionKind::Fp8E5m2 => &mut self.fp8_e5m2,
             ProjectionKind::MxFp8 => &mut self.mxfp8,
@@ -1327,6 +1339,8 @@ impl ProjectionCensus {
     pub fn tally(&self, kind: ProjectionKind) -> &ProjectionTally {
         match kind {
             ProjectionKind::Fp8Rowwise => &self.fp8_rowwise,
+            ProjectionKind::RowScaledW8A16 => &self.row_scaled_w8a16,
+            ProjectionKind::BnbNf4 => &self.bnb_nf4,
             ProjectionKind::Fp8E4m3 => &self.fp8_e4m3,
             ProjectionKind::Fp8E5m2 => &self.fp8_e5m2,
             ProjectionKind::MxFp8 => &self.mxfp8,
@@ -1348,6 +1362,8 @@ impl ProjectionCensus {
             &self.nvfp4,
             &self.fp8_e4m3,
             &self.fp8_rowwise,
+            &self.row_scaled_w8a16,
+            &self.bnb_nf4,
             &self.fp8_e5m2,
             &self.mxfp8,
             &self.convrot_int8,
@@ -1362,6 +1378,8 @@ impl ProjectionCensus {
         self.dense.add(&other.dense);
         self.fp8_e4m3.add(&other.fp8_e4m3);
         self.fp8_rowwise.add(&other.fp8_rowwise);
+        self.row_scaled_w8a16.add(&other.row_scaled_w8a16);
+        self.bnb_nf4.add(&other.bnb_nf4);
         self.fp8_e5m2.add(&other.fp8_e5m2);
         self.mxfp8.add(&other.mxfp8);
         self.convrot_int8.add(&other.convrot_int8);
@@ -1466,10 +1484,13 @@ impl Projection {
     fn from_checkpoint(layer: QLinear, dims: (usize, usize)) -> Result<Self> {
         let kind = match layer.native_format_id() {
             Some("fp8-e4m3-rowwise-v1") => ProjectionKind::Fp8Rowwise,
+            Some("fp8-e4m3-rowwise-w8a16-v1") => ProjectionKind::RowScaledW8A16,
+            Some("bitsandbytes-nf4-block64-v1") => ProjectionKind::BnbNf4,
             Some("fp8-e4m3-scalar-v1") => ProjectionKind::Fp8E4m3,
             Some("fp8-e5m2-scalar-v1") => ProjectionKind::Fp8E5m2,
             Some("mxfp8-v1") => ProjectionKind::MxFp8,
             Some("convrot-int8-native") => ProjectionKind::ConvRot,
+            Some(crate::adapt::PEFT_LORA_FORMAT_ID) => ProjectionKind::Dense,
             other => {
                 return Err(Error::Unsupported(format!(
                     "unrecognized native projection codec {other:?}"
@@ -2025,6 +2046,7 @@ impl Projection {
         match self {
             Projection::Dense(_) => false,
             Projection::Adapted(a) => a.is_quantized(),
+            Projection::Checkpoint(_, kind) => *kind != ProjectionKind::Dense,
             _ => true,
         }
     }
@@ -2053,6 +2075,8 @@ impl Projection {
                 } else if let Some(q) = a.base_qlinear() {
                     match q.native_format_id() {
                         Some("fp8-e4m3-rowwise-v1") => ProjectionKind::Fp8Rowwise,
+                        Some("fp8-e4m3-rowwise-w8a16-v1") => ProjectionKind::RowScaledW8A16,
+                        Some("bitsandbytes-nf4-block64-v1") => ProjectionKind::BnbNf4,
                         Some("fp8-e4m3-scalar-v1") => ProjectionKind::Fp8E4m3,
                         Some("fp8-e5m2-scalar-v1") => ProjectionKind::Fp8E5m2,
                         Some("mxfp8-v1") => ProjectionKind::MxFp8,

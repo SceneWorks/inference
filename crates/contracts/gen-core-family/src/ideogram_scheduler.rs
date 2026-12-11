@@ -24,15 +24,32 @@ impl LogitNormalSchedule {
     /// Eval-time resolution-aware schedule: `mean = known_mean + 0.5·ln(pixels / known_pixels)`,
     /// `known_resolution = 512×512`.
     pub fn for_resolution(height: u32, width: u32, known_mean: f64, std: f64) -> Self {
+        Self::with_resolution_shift(height, width, known_mean, std, 0.5)
+    }
+
+    /// Ideogram's shared resolution shift, with a per-preset `alpha` (4.0 uses 0.5, 4.6 uses 0.25).
+    pub fn with_resolution_shift(
+        height: u32,
+        width: u32,
+        known_mean: f64,
+        std: f64,
+        alpha: f64,
+    ) -> Self {
         let num_pixels = (height as f64) * (width as f64);
         let known_pixels = 512.0 * 512.0;
-        let mean = known_mean + 0.5 * (num_pixels / known_pixels).ln();
+        let mean = known_mean + alpha * (num_pixels / known_pixels).ln();
         Self {
             mean,
             std,
             t_min: 1.0 / (1.0 + (0.5 * 18.0_f64).exp()),
             t_max: 1.0 / (1.0 + (0.5 * -15.0_f64).exp()),
         }
+    }
+
+    /// Sample the training noise fraction directly at a supplied standard normal draw.
+    /// The training recipe operates in FP32 and does not apply the inference endpoint clamp.
+    pub fn training_sigma(&self, normal: f32) -> f32 {
+        1.0 / (1.0 + (-(self.mean as f32 + self.std as f32 * normal)).exp())
     }
 
     /// Map a step interval `t ∈ [0,1]` to a flow-matching time (σ, the noise level).

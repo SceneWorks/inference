@@ -230,6 +230,31 @@ impl TrainOptimizer {
         Ok(Self::Adam(Adam::new(vars, lr, weight_decay, kind)?))
     }
 
+    /// FP32 AdamW with provider-supplied beta and epsilon values.
+    pub fn adamw_with_hyperparameters(
+        vars: Vec<Var>,
+        lr: f32,
+        weight_decay: f32,
+        beta1: f32,
+        beta2: f32,
+        epsilon: f32,
+    ) -> Result<Self> {
+        if !(0.0..1.0).contains(&beta1)
+            || !(0.0..1.0).contains(&beta2)
+            || epsilon <= 0.0
+            || !epsilon.is_finite()
+        {
+            return Err(CandleError::Msg("invalid AdamW betas or epsilon".into()));
+        }
+        let mut adam = Adam::new(vars, lr, weight_decay, "adamw")?;
+        adam.beta1 = f64::from(beta1);
+        adam.beta2 = f64::from(beta2);
+        adam.eps = f64::from(epsilon);
+        let optimizer = Self::Adam(adam);
+        super::profile::comparison_optimizer_initialization(&optimizer)?;
+        Ok(optimizer)
+    }
+
     /// Scale the base learning rate by the schedule multiplier for the next update.
     pub fn set_lr_scaled(&mut self, mult: f32) {
         match self {

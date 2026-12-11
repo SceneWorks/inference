@@ -30,6 +30,7 @@ const _: fn() = || {
 };
 
 pub mod adapters;
+mod adapters_dev;
 pub mod config;
 pub mod loader;
 mod memory_strategy;
@@ -38,6 +39,7 @@ pub mod preview;
 pub mod quant;
 pub mod scheduler;
 pub mod text_encoder;
+pub mod training;
 pub mod transformer;
 pub mod weight_plan;
 
@@ -49,12 +51,17 @@ use candle_gen::gen_core::{
     self, AdapterSpec, Conditioning, ConditioningKind, GenerationOutput, GenerationRequest,
     Generator, LoadSpec, Modality, ModelDescriptor, PidWeights, Progress, Quant, WeightsSource,
 };
+use gen_core_family::ideogram_4_6::magic_prompt::{
+    plan_prompt, resolve_prompt, MagicPromptAssets, MagicPromptStage, PromptPlan, MAX_NEW_TOKENS,
+};
 
 pub use adapters::TurboLoraReport;
 /// Re-export the pinned width/height stride at the crate root so SceneWorks can tie each advertised
 /// Ideogram image bucket to `candle_gen_ideogram::SIZE_MULTIPLE` (sc-12612) instead of a hand-copied
 /// literal.
-pub use config::SIZE_MULTIPLE;
+pub use config::{MODEL_ID_DEV, SIZE_MULTIPLE};
+pub use memory_strategy::dev_weights::{CONVROT_SNAPSHOT, FP8_SNAPSHOT, NF4_SNAPSHOT};
+pub use memory_strategy::prompt_token_count;
 pub use pipeline::{IdeogramEulerDriver, IdeogramVelocityForward};
 
 pub(crate) fn observe_component_precision(component: &str, device: &Device, dtype: DType) {
@@ -88,6 +95,8 @@ pub(crate) fn synchronized_release<T, E>(
 }
 
 use config::{MODEL_ID, MODEL_ID_TURBO, RES_MAX, RES_MIN};
+use gen_core_family::ideogram_4_6::{plan_request, Plan as DevPlan};
+use gen_core_tokenizer::TextTokenizer;
 use pipeline::Components;
 
 /// A lazily-loaded Ideogram 4 generator. `turbo` selects the CFG-free single-DiT + TurboTime LoRA
@@ -103,6 +112,8 @@ pub struct Ideogram4Generator {
     pid_spec: Option<PidWeights>,
     adapters: Vec<AdapterSpec>,
     components: Mutex<Option<Arc<Components>>>,
+    dev_tokenizer: Option<TextTokenizer>,
+    dev_components: Mutex<Option<Arc<pipeline::dev::DevComponents>>>,
     lifecycle: Mutex<()>,
     memory_contract: gen_core::MemoryProviderContract,
     load_receipt: Option<memory_strategy::IdeogramLoadReceipt>,
@@ -192,7 +203,7 @@ impl Generator for Ideogram4Generator {
 
     fn prepare_memory_execution(
         &self,
-        _request: &GenerationRequest,
+        request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
         _plan: Option<&gen_core::RenderPlan>,
     ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
@@ -216,16 +227,31 @@ impl Generator for Ideogram4Generator {
             context,
             tier,
         )?;
-        memory_strategy::prepare_bound_execution(
+        let dev_output_size = if self.descriptor.id == MODEL_ID_DEV {
+            Some(plan_request(request)?.output_size)
+        } else {
+            None
+        };
+        let execution = memory_strategy::prepare_bound_execution(
             self.descriptor.id,
             self.device.clone(),
             &self.memory_contract,
             context,
             self.memory_admission.clone(),
-        )
+        )?;
+        Ok(execution.map(|handle| {
+            if let Some(output_size) = dev_output_size {
+                handle.with_request_size((request.width, request.height), output_size)
+            } else {
+                handle
+            }
+        }))
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
+        if self.descriptor.id == MODEL_ID_DEV {
+            return self.validate_dev_request(req).map(|_| ());
+        }
         self.descriptor
             .capabilities
             .validate_request(self.descriptor.id, req)?;
@@ -293,12 +319,206 @@ impl Generator for Ideogram4Generator {
 }
 
 impl Ideogram4Generator {
+    fn validate_dev_request<'a>(
+        &self,
+        req: &'a GenerationRequest,
+    ) -> gen_core::Result<(DevPlan<'a>, PromptPlan, Option<Vec<i32>>)> {
+        self.descriptor
+            .capabilities
+            .validate_request(self.descriptor.id, req)?;
+        let plan = plan_request(req)?;
+        let mode = plan_prompt(req, &plan)?;
+        let ids = if mode.needs_magic() {
+            None
+        } else {
+            Some(self.tokenize_dev_prompt(&plan, &req.prompt)?)
+        };
+        Ok((plan, mode, ids))
+    }
+
+    fn tokenize_dev_prompt(&self, plan: &DevPlan<'_>, prompt: &str) -> gen_core::Result<Vec<i32>> {
+        let tokenizer = self.dev_tokenizer.as_ref().ok_or_else(|| {
+            gen_core::Error::Msg("Ideogram 4.6 Dev tokenizer was not loaded".into())
+        })?;
+        Ok(pipeline::dev::tokenize_dev(
+            tokenizer,
+            prompt,
+            !plan.references.is_empty(),
+        )?)
+    }
+
+    fn resolve_dev_prompt(
+        &self,
+        req: &GenerationRequest,
+        plan: &DevPlan<'_>,
+        mode: PromptPlan,
+        ids: Option<Vec<i32>>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<Vec<i32>> {
+        let magic_pins = if mode.needs_magic() {
+            let source = LoadSpec::new(WeightsSource::Dir(self.root.clone()));
+            gen_core_family::ideogram_4_6::artifacts::bind_magic_prompt_files(&source, &self.root)?
+        } else {
+            Vec::new()
+        };
+        let assets = mode
+            .needs_magic()
+            .then(|| MagicPromptAssets::load(&self.root))
+            .transpose()?;
+        let mut runtime = None;
+        let mut tokens = 0;
+        let turns = if mode == PromptPlan::TextToImage {
+            2
+        } else {
+            1
+        };
+        if assets.is_some() {
+            // The adapted generator uses its own weights and head. Avoid retaining a previously
+            // warmed DiT and stock encoder across this extra phase.
+            self.release_dev_components()?;
+        }
+        let prompt = resolve_prompt(req, plan, mode, assets.as_ref(), |turn, sampling| {
+            let stage = turn.stage;
+            let max_tokens = turns * sampling.max_new_tokens;
+            if runtime.is_none() {
+                on_progress(Progress::Upsampling { tokens, max_tokens });
+                req.cancel.check()?;
+                let assets = assets.as_ref().ok_or_else(|| {
+                    gen_core::Error::Msg(
+                        "Ideogram 4.6 Dev Magic Prompt assets were not loaded".into(),
+                    )
+                })?;
+                runtime = Some(pipeline::magic_prompt::Runtime::load(
+                    &self.root,
+                    assets,
+                    !turn.references.is_empty(),
+                    &self.device,
+                    &req.cancel,
+                )?);
+            }
+            let result = runtime
+                .as_ref()
+                .expect("Magic Prompt runtime was loaded")
+                .generate(turn, sampling, &req.cancel, &mut || {
+                    tokens += 1;
+                    on_progress(Progress::Upsampling { tokens, max_tokens });
+                })?;
+            if stage != MagicPromptStage::TextToImageBrief {
+                runtime
+                    .take()
+                    .expect("Magic Prompt runtime was loaded")
+                    .release()?;
+            }
+            Ok(result)
+        })?;
+        req.cancel.check()?;
+        for pin in magic_pins {
+            pin.verify_unchanged()?;
+        }
+        let ids = ids.map_or_else(|| self.tokenize_dev_prompt(plan, &prompt), Ok)?;
+        if mode.needs_magic() {
+            on_progress(Progress::PromptUpsamplingComplete);
+            req.cancel.check()?;
+        }
+        Ok(ids)
+    }
+
+    fn release_dev_components(&self) -> gen_core::Result<()> {
+        if let Some(warm) = candle_gen::lock_recover(&self.dev_components).take() {
+            synchronized_release(warm, || {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn render_dev(
+        &self,
+        req: &GenerationRequest,
+        plan: &DevPlan<'_>,
+        ids: &[i32],
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<Vec<gen_core::Image>> {
+        let weights = self
+            .load_receipt
+            .as_ref()
+            .and_then(|receipt| receipt.dev.as_ref())
+            .ok_or_else(|| {
+                gen_core::Error::Msg("Ideogram 4.6 requires a sealed weight selection".into())
+            })?;
+        candle_gen::execution::policy("ideogram_4_6_framed_prompt_tokens", ids.len().into());
+        let resources = plan.reference_resources();
+        candle_gen::execution::policy(
+            "ideogram_4_6_geometry",
+            serde_json::json!({
+                "generation_size": plan.generation_size,
+                "output_size": plan.output_size,
+                "reference_sizes": plan.references.iter().map(|r| (r.image.width, r.image.height)).collect::<Vec<_>>(),
+                "prepared_canvases": resources.as_ref().map(|r| r.prepared_canvases.as_slice()).unwrap_or_default(),
+                "conditioning_tokens": resources.as_ref().map_or(0, |r| r.conditioning_tokens),
+                "snapback": plan.snapback && plan.references.first().is_some_and(|reference|
+                    plan.output_size == (reference.image.width, reference.image.height)),
+            }),
+        );
+        candle_gen::execution::policy(
+            "ideogram/weight_artifact",
+            serde_json::json!({ "tier": weights.tier.label() }),
+        );
+        let empty = if req.guidance.is_some_and(|guidance| guidance > 1.0) {
+            let tokenizer = self.dev_tokenizer.as_ref().ok_or_else(|| {
+                gen_core::Error::Msg("Ideogram 4.6 Dev tokenizer was not loaded".into())
+            })?;
+            Some(pipeline::dev::tokenize_dev(tokenizer, "", false)?)
+        } else {
+            None
+        };
+        let tokens = pipeline::dev::PromptTokens {
+            prompt: ids,
+            empty: empty.as_deref(),
+        };
+        let memory = req.memory.unwrap_or_default();
+        if memory.stage_residency {
+            self.release_dev_components()?;
+            return Ok(pipeline::dev::render_staged(
+                weights,
+                &self.adapters,
+                plan,
+                tokens,
+                req,
+                &self.device,
+                on_progress,
+            )?);
+        }
+        let components = candle_gen::cached(&self.dev_components, || {
+            Ok::<_, candle_gen::CandleError>(Arc::new(pipeline::dev::load_resident(
+                weights,
+                &self.device,
+                &self.adapters,
+            )?))
+        })?;
+        Ok(pipeline::dev::render(
+            &components,
+            plan,
+            tokens,
+            req,
+            &self.device,
+            on_progress,
+        )?)
+    }
+
     fn generate_inner(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        self.validate(req)?;
+        let dev_request = if self.descriptor.id == MODEL_ID_DEV {
+            Some(self.validate_dev_request(req)?)
+        } else {
+            self.validate(req)?;
+            None
+        };
         let _lifecycle = candle_gen::lock_recover(&self.lifecycle);
         self.memory_admission.consume_for_generate(req)?;
         if let Some(receipt) = &self.load_receipt {
@@ -306,7 +526,14 @@ impl Ideogram4Generator {
         }
         let memory = req.memory.unwrap_or_default();
         candle_gen::execution::policy("ideogram/lib/memory", format!("{memory:?}").into());
-        let images = if memory.stage_residency {
+        let images = if let Some((plan, mode, ids)) = dev_request {
+            let ids = self.resolve_dev_prompt(req, &plan, mode, ids, on_progress)?;
+            let images = self.render_dev(req, &plan, &ids, on_progress)?;
+            if let Some(receipt) = &self.load_receipt {
+                receipt.ensure_unchanged()?;
+            }
+            images
+        } else if memory.stage_residency {
             if let Some(warm) = candle_gen::lock_recover(&self.components).take() {
                 synchronized_release(warm, || {
                     candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
@@ -486,6 +713,76 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
     route
 }
 
+/// Ideogram 4.6 Dev uses the same native trunk with a separate weight and conditioning contract.
+pub(crate) fn route_dev() -> gen_core::RouteRecord {
+    let mut route = route_quality();
+    route.route_id = MODEL_ID_DEV;
+    route.structure.text_encoders.supports_prompt_enhancement = true;
+    route.structure.text_encoders.max_enhance_tokens = Some(MAX_NEW_TOKENS);
+    route.structure.conditioning.kinds = vec![
+        ConditioningKind::Reference,
+        ConditioningKind::MultiReference,
+    ];
+    route.structure.sampling.supports_guidance = false;
+    route.structure.supported_family_extensions = vec![gen_core::FamilyExtensionKind::Ideogram46];
+    route.structure.denoiser = gen_core::ModelBinding::family_driver(
+        gen_core::FamilyDriverSpec::new(pipeline::euler_driver_support(pipeline::dev::DRIVER_ID)),
+    );
+    route.structure.latent_codec.codec_id = Some("ideogram_4_6_autoencoder");
+    // The upstream channel order and statistics are specific to this route.
+    route.structure.latent_codec.output_latent_space = None;
+    route.structure.upsamplers = Default::default();
+    route.structure.residency.lifetime_graph = vec![
+        gen_core::ResidencyPhaseNode::new(
+            gen_core::ResidencyPhaseKind::PromptEncode,
+            ["qwen3_vl"],
+            true,
+        ),
+        gen_core::ResidencyPhaseNode::new(
+            gen_core::ResidencyPhaseKind::ConditioningEncode,
+            ["ideogram_4_6_reference_encoder"],
+            true,
+        ),
+        gen_core::ResidencyPhaseNode::new(
+            gen_core::ResidencyPhaseKind::Denoise,
+            ["ideogram_4_6_dit"],
+            true,
+        ),
+        gen_core::ResidencyPhaseNode::new(
+            gen_core::ResidencyPhaseKind::Decode,
+            ["ideogram_4_6_vae_decoder"],
+            false,
+        ),
+    ];
+    route.structure.weight_plan.supported_quants = &[Quant::Q4, Quant::Q8];
+    route.structure.weight_plan.plan = Some(crate::weight_plan::ideogram_dev_weight_plan());
+    let mut memory = memory_strategy::memory_contract_spec();
+    memory.load_rules.validate_supported_quants_from_weight_plan = true;
+    memory.load_rules.allow_pid_when_clean_base = false;
+    route.structure.memory_contract = Some(memory);
+    route.limits.max_size = gen_core_family::ideogram_4_6::MAX_IMAGE_SIDE;
+    route.limits.size_floor = gen_core::SizeFloor::ResolvedDownstreamExplicitGrid {
+        multiple: SIZE_MULTIPLE,
+    };
+    route.defaults.steps = Some(gen_core_family::ideogram_4_6::DEFAULT_STEPS);
+    route.defaults.guidance = None;
+    route.defaults.dimensions = None;
+    route.bindings = gen_core::RouteBindings::generator(descriptor_dev, load_dev)
+        .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+        .with_memory_runtime_facts(|provider_id, spec| {
+            let receipt = memory_strategy::IdeogramLoadReceipt::capture(provider_id, spec)?;
+            Ok(memory_strategy::receipt_runtime_facts(spec, &receipt))
+        })
+        .with_reference_workspace(memory_strategy::reference_workspace_bytes)
+        .with_memory_registration(DEV_MEMORY_REGISTRATION)
+        .with_memory_execution_registration(DEV_MEMORY_EXECUTION);
+    route
+}
+
+pub fn descriptor_dev() -> ModelDescriptor {
+    route_dev().compute_descriptor()
+}
+
 /// Ideogram 4 (quality) descriptor, computed from `route_quality`.
 pub fn descriptor() -> ModelDescriptor {
     route_quality().compute_descriptor()
@@ -530,7 +827,13 @@ fn build(
             descriptor.id
         )));
     }
+    if provider_id == MODEL_ID_DEV {
+        adapters_dev::validate_adapters(&spec.adapters)?;
+    }
     let device = candle_gen::default_device()?;
+    if provider_id == MODEL_ID_DEV {
+        memory_strategy::dev_weights::selected_tier(spec)?.validate_device(&device)?;
+    }
     let (load_receipt, memory_contract) =
         match memory_strategy::IdeogramLoadReceipt::capture(provider_id, spec) {
             Ok(receipt) => {
@@ -548,6 +851,16 @@ fn build(
             }
             Err(error) => return Err(error),
         };
+    let dev_tokenizer = (provider_id == MODEL_ID_DEV)
+        .then(|| {
+            load_receipt
+                .as_ref()
+                .ok_or_else(|| {
+                    gen_core::Error::Msg("Ideogram 4.6 requires a sealed tokenizer".into())
+                })?
+                .read_dev_tokenizer(|path| pipeline::build_tokenizer_file(path).map_err(Into::into))
+        })
+        .transpose()?;
     Ok(Box::new(Ideogram4Generator {
         descriptor,
         root,
@@ -559,6 +872,8 @@ fn build(
         pid_spec: spec.pid.clone(),
         adapters: spec.adapters.clone(),
         components: Mutex::new(None),
+        dev_tokenizer,
+        dev_components: Mutex::new(None),
         lifecycle: Mutex::new(()),
         memory_contract,
         load_receipt,
@@ -578,6 +893,13 @@ pub fn load_turbo(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
     build(spec, descriptor_turbo(), true)
 }
 
+/// Load an exact Ideogram 4.6 Dev artifact selection and its pinned BF16 companion.
+pub fn load_dev(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
+    let mut descriptor = descriptor_dev();
+    descriptor.capabilities.supports_guidance = !spec.adapters.is_empty();
+    build(spec, descriptor, false)
+}
+
 /// Add all Candle Ideogram providers to an explicit media registry builder via one-call
 /// [`ProviderRegistryBuilder::register_route`](candle_gen::gen_core::ProviderRegistryBuilder::register_route)
 /// (`SW-6979`, `REG-1`).
@@ -587,6 +909,8 @@ pub fn register_providers(
     registry
         .register_route(route_quality())
         .register_route(route_turbo())
+        .register_route(route_dev())
+        .register_trainer(training::TRAINER_REGISTRATION)
 }
 
 fn quality_memory_contract(spec: &LoadSpec) -> gen_core::Result<gen_core::MemoryProviderContract> {
@@ -596,6 +920,21 @@ fn quality_memory_contract(spec: &LoadSpec) -> gen_core::Result<gen_core::Memory
 fn turbo_memory_contract(spec: &LoadSpec) -> gen_core::Result<gen_core::MemoryProviderContract> {
     memory_strategy::provider_contract(MODEL_ID_TURBO, spec)
 }
+
+const DEV_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
+    provider_id: MODEL_ID_DEV,
+    contract: |spec| memory_strategy::provider_contract(MODEL_ID_DEV, spec),
+    safety_check: memory_strategy::registered_safety_check,
+};
+
+const DEV_MEMORY_EXECUTION: gen_core::MemoryExecutionRegistration =
+    gen_core::MemoryExecutionRegistration {
+        provider_id: MODEL_ID_DEV,
+        valid_fixtures: memory_strategy::registered_valid_fixture,
+        prepare_execution: |spec, contract, context| {
+            memory_strategy::registered_prepare_execution(MODEL_ID_DEV, spec, contract, context)
+        },
+    };
 
 const QUALITY_MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
     provider_id: MODEL_ID,
@@ -635,6 +974,8 @@ pub fn register_memory_contract_surfaces(
         .register_memory_execution(QUALITY_MEMORY_EXECUTION)
         .register_memory_strategy(TURBO_MEMORY_REGISTRATION)
         .register_memory_execution(TURBO_MEMORY_EXECUTION)
+        .register_memory_strategy(DEV_MEMORY_REGISTRATION)
+        .register_memory_execution(DEV_MEMORY_EXECUTION)
 }
 
 /// Build the complete explicit Candle Ideogram provider catalog.
@@ -647,7 +988,7 @@ mod sw6979_route_conformance_tests {
     #[test]
     fn sw6979_route_records_pass_tier0_conformance() {
         let registry = super::provider_registry().unwrap();
-        assert_eq!(registry.route_records().len(), 2);
+        assert_eq!(registry.route_records().len(), 3);
         assert!(
             registry.route_conformance_errors().is_empty(),
             "route conformance errors: {:?}",
@@ -671,7 +1012,10 @@ mod explicit_registry_tests {
             .map(|registration| (registration.descriptor)().id.to_string())
             .collect();
 
-        assert_eq!(explicit, ["ideogram_4", "ideogram_4_turbo"]);
+        assert_eq!(
+            explicit,
+            ["ideogram_4", "ideogram_4_turbo", "ideogram_4_6_dev"]
+        );
     }
 
     /// The registry-level memory lifecycle seams must be reachable on a build with no CUDA
@@ -692,13 +1036,19 @@ mod explicit_registry_tests {
             .map(|registration| registration.provider_id)
             .collect();
 
-        assert_eq!(strategies, ["ideogram_4", "ideogram_4_turbo"]);
-        for id in ["ideogram_4", "ideogram_4_turbo"] {
+        assert_eq!(
+            strategies,
+            ["ideogram_4", "ideogram_4_turbo", "ideogram_4_6_dev"]
+        );
+        for id in ["ideogram_4", "ideogram_4_turbo", "ideogram_4_6_dev"] {
             assert!(registry
                 .route_record(id)
                 .is_some_and(|route| route.structure.memory_contract.is_some()));
         }
-        assert_eq!(executions, ["ideogram_4", "ideogram_4_turbo"]);
+        assert_eq!(
+            executions,
+            ["ideogram_4", "ideogram_4_turbo", "ideogram_4_6_dev"]
+        );
     }
 }
 
@@ -823,6 +1173,28 @@ mod tests {
         assert!(!t.capabilities.supports_guidance);
         // Turbo shares the edit surface.
         assert!(t.capabilities.accepts(ConditioningKind::Reference));
+    }
+
+    #[test]
+    fn ideogram_46_has_its_own_registered_request_surface() {
+        let registry = provider_registry().unwrap();
+        let route = registry.route_record(MODEL_ID_DEV).unwrap();
+        let descriptor = route.compute_descriptor();
+        assert_eq!(route.defaults.steps, Some(12));
+        assert_eq!(route.defaults.dimensions, None);
+        assert!(descriptor.capabilities.accepts(ConditioningKind::Reference));
+        assert!(descriptor
+            .capabilities
+            .accepts(ConditioningKind::MultiReference));
+        assert!(!descriptor.capabilities.accepts(ConditioningKind::Mask));
+        assert!(!descriptor.capabilities.supports_guidance);
+        assert!(!descriptor.capabilities.supports_negative_prompt);
+        assert!(descriptor
+            .capabilities
+            .supports_family_extension(gen_core::FamilyExtensionKind::Ideogram46));
+        assert!(!descriptor_turbo()
+            .capabilities
+            .supports_family_extension(gen_core::FamilyExtensionKind::Ideogram46));
     }
 
     #[test]

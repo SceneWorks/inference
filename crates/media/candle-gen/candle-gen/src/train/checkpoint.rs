@@ -68,6 +68,32 @@ pub fn save_resume(
     cfg: &TrainingConfig,
     request_fingerprint: &str,
 ) -> Result<PathBuf> {
+    save_resume_with_state(
+        dir,
+        stem,
+        step,
+        update_idx,
+        opt,
+        set,
+        cfg,
+        request_fingerprint,
+        &HashMap::new(),
+    )
+}
+
+/// Save provider optimizer auxiliaries such as EMA shadows atomically with the raw train state.
+#[allow(clippy::too_many_arguments)]
+pub fn save_resume_with_state(
+    dir: &Path,
+    stem: &str,
+    step: u32,
+    update_idx: u32,
+    opt: &TrainOptimizer,
+    set: &LoraSet,
+    cfg: &TrainingConfig,
+    request_fingerprint: &str,
+    state: &HashMap<String, Tensor>,
+) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)
         .map_err(|e| CandleError::Msg(format!("resume: create {}: {e}", dir.display())))?;
     let mut tensors: HashMap<String, Tensor> = set
@@ -77,6 +103,11 @@ pub fn save_resume(
         .collect();
     let (optim_tensors, mut meta) = opt.snapshot()?;
     tensors.extend(optim_tensors);
+    tensors.extend(
+        state
+            .iter()
+            .map(|(name, tensor)| (format!("provider.{name}"), tensor.clone())),
+    );
     meta.insert("step".into(), step.to_string());
     meta.insert("update_idx".into(), update_idx.to_string());
     meta.insert("format".into(), "candle-gen-resume-v1".into());
@@ -130,6 +161,17 @@ pub fn load_resume(
     cfg: &TrainingConfig,
     request_fingerprint: &str,
 ) -> Result<ResumeMeta> {
+    load_resume_with_state(path, opt, set, cfg, request_fingerprint).map(|(resume, _)| resume)
+}
+
+/// Restore the raw state and return provider-specific tensors under the reserved namespace.
+pub fn load_resume_with_state(
+    path: &Path,
+    opt: &mut TrainOptimizer,
+    set: &LoraSet,
+    cfg: &TrainingConfig,
+    request_fingerprint: &str,
+) -> Result<(ResumeMeta, HashMap<String, Tensor>)> {
     // Header-only (capped) metadata read, so the full file is read exactly once — by the tensor load
     // below — instead of once into a transient buffer and again by `load` (sc-27376).
     let meta: HashMap<String, String> = crate::gen_core::safetensors_file_metadata(path)
@@ -158,10 +200,20 @@ pub fn load_resume(
         .collect();
     set.restore_named(&factors)?;
     opt.restore(&tensors, &meta)?;
-    Ok(ResumeMeta {
-        step: parse("step")?,
-        update_idx: parse("update_idx")?,
-    })
+    let state = tensors
+        .into_iter()
+        .filter_map(|(name, tensor)| {
+            name.strip_prefix("provider.")
+                .map(|name| (name.to_owned(), tensor))
+        })
+        .collect();
+    Ok((
+        ResumeMeta {
+            step: parse("step")?,
+            update_idx: parse("update_idx")?,
+        },
+        state,
+    ))
 }
 
 fn training_fingerprint(cfg: &TrainingConfig) -> String {

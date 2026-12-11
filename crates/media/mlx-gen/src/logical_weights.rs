@@ -609,6 +609,9 @@ fn decode(
         )));
     }
     match &tensor.codec {
+        TensorCodecSpec::WeightOnly { .. } => Err(Error::Msg(
+            "publisher weight-only operator unavailable on MLX".into(),
+        )),
         TensorCodecSpec::ConvRotInt8 { .. } => Err(Error::Msg(
             "ConvRot operands cannot be decoded into a dense tensor".into(),
         )),

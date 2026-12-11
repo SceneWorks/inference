@@ -47,7 +47,7 @@ class PinnedHubSource(unittest.TestCase):
             root = Path(temporary)
             (root / "model.safetensors").write_bytes(b"payload")
             sibling = {"rfilename": "model.safetensors", "size": 7}
-            with self.assertRaisesRegex(ValueError, "public pinned source"):
+            with self.assertRaisesRegex(ValueError, "pinned source and expected gate"):
                 self.verify(root, sibling, "0" * 40)
             with self.assertRaisesRegex(ValueError, "Git blob metadata invalid"):
                 self.verify(root, sibling)

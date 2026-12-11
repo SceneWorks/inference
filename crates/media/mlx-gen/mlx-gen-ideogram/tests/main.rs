@@ -28,6 +28,9 @@ mod edit_smoke;
 #[path = "generator.rs"]
 mod generator;
 
+#[path = "ideogram_4_6_real_weights.rs"]
+mod ideogram_4_6_real_weights;
+
 #[path = "memprofile.rs"]
 mod memprofile;
 

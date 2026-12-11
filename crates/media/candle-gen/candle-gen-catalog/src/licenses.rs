@@ -236,6 +236,10 @@ pub const PROVIDER_COMPONENTS: &[ProviderComponents] = &[
         components: &["ideogram_4_fp8"],
     },
     ProviderComponents {
+        provider_id: "ideogram_4_6_dev",
+        components: &["ideogram_4_6_dev"],
+    },
+    ProviderComponents {
         provider_id: "ideogram_4_turbo",
         components: &["ideogram_4_fp8", "ideogram_4_turbotime_lora"],
     },
@@ -712,7 +716,7 @@ mod tests {
     /// failing.
     #[test]
     fn mapping_is_sorted_and_every_key_resolves() {
-        assert_eq!(PROVIDER_COMPONENTS.len(), 78);
+        assert_eq!(PROVIDER_COMPONENTS.len(), 79);
         let ids: Vec<&str> = PROVIDER_COMPONENTS.iter().map(|p| p.provider_id).collect();
         let mut sorted = ids.clone();
         sorted.sort_unstable();
@@ -744,8 +748,8 @@ mod tests {
         let registered = registered_ids();
         assert_eq!(
             registered.len(),
-            82,
-            "82 distinct Candle provider ids: 75 generators (including SW-6982 bespoke & Qwen Edit \
+            83,
+            "83 distinct Candle provider ids: 76 generators (including SW-6982 bespoke & Qwen Edit \
              registrations) + 20 trainers (16 also generator ids) + 1 captioner + 2 embedders + \
              1 transform (iris_3b_restore)"
         );
@@ -938,6 +942,7 @@ mod tests {
                 "chroma1_hd",
                 "flux3_klein",
                 "flux3_klein_base",
+                "ideogram_4_6_dev",
                 "iris_3b",
                 "iris_3b_depth",
                 "iris_3b_restore",

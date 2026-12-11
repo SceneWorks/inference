@@ -23,6 +23,7 @@ use crate::quant::{QEmbedding, QLinear};
 /// Token role constants (upstream `ideogram4.constants`).
 const OUTPUT_IMAGE_INDICATOR: i64 = 2;
 const LLM_TOKEN_INDICATOR: i64 = 3;
+pub(crate) const REFERENCE_INDICATOR: i64 = 5;
 
 /// `llm_cond_norm` and the final LayerNorm both use eps 1e-6 (upstream).
 const COND_NORM_EPS: f64 = 1e-6;
@@ -82,6 +83,7 @@ pub struct Ideogram4Transformer {
     t_mlp_out: QLinear,
     adaln_proj: QLinear,
     embed_image_indicator: QEmbedding,
+    reference: Option<ReferenceProjections>,
     rotary_emb: Ideogram4MRoPE,
     layers: TransformerLayers,
     final_adaln: QLinear,
@@ -90,6 +92,11 @@ pub struct Ideogram4Transformer {
     t_freqs: Tensor,
     dtype: DType,
     load_id: u64,
+}
+
+struct ReferenceProjections {
+    latent: QLinear,
+    indicator: QEmbedding,
 }
 
 enum TransformerLayers {
@@ -103,6 +110,7 @@ struct StreamedLayers {
     window_size: usize,
     turbo_adapter: Option<PathBuf>,
     user_adapters: Vec<AdapterSpec>,
+    dev: bool,
 }
 
 struct MaterializedWindow {
@@ -182,7 +190,7 @@ impl PreparedConditioningRequest {
         let (b, l, _) = input.dims3()?;
         let (llm_b, llm_l, _) = llm_features.dims3()?;
         let (position_b, position_l, axes) = position_ids.dims3()?;
-        if (llm_b, llm_l) != (b, l) || (position_b, position_l, axes) != (b, l, 3) {
+        if llm_b != b || llm_l > l || (position_b, position_l, axes) != (b, l, 3) {
             return Err(candle_gen::candle_core::Error::Msg(format!(
                 "ideogram: conditioning geometry does not match input [batch={b}, tokens={l}]"
             )));
@@ -236,12 +244,18 @@ pub(crate) struct PreparedConditioning {
     seg_mask: Option<Tensor>,
     llm: Tensor,
     indicator_emb: Tensor,
+    ref_features: Option<Tensor>,
+    ref_indicator_emb: Option<Tensor>,
 }
 
 impl Ideogram4Transformer {
     /// Load a DiT from a component dir of `.safetensors` (top-level keys: `input_proj.*`,
     /// `layers.{i}.*`, `final_layer.*`, …). `w`'s dtype is the DiT compute dtype (bf16).
     pub fn load(w: &Weights, cfg: &Ideogram4DitConfig) -> Result<Self> {
+        Self::load_resident(w, cfg, false)
+    }
+
+    pub(crate) fn load_resident(w: &Weights, cfg: &Ideogram4DitConfig, dev: bool) -> Result<Self> {
         let head_dim = cfg.emb_dim / cfg.num_heads;
         let mut layers = Vec::with_capacity(cfg.num_layers);
         for i in 0..cfg.num_layers {
@@ -253,35 +267,7 @@ impl Ideogram4Transformer {
                 cfg.norm_eps,
             )?);
         }
-        // Sinusoidal freqs: half = emb_dim/2, lf = ln(1e4)/(half-1), f[d] = exp(-lf·d).
-        let half = cfg.emb_dim / 2;
-        let lf = (1e4f32).ln() / (half as f32 - 1.0);
-        let t_freqs: Vec<f32> = (0..half).map(|d| (-lf * d as f32).exp()).collect();
-        let t_freqs = Tensor::from_vec(t_freqs, (1, half), w.device())?;
-
-        let embed_image_indicator = embedding_detect(w, "embed_image_indicator")?;
-
-        Ok(Self {
-            input_proj: linear_detect(w, "input_proj", true)?,
-            llm_cond_norm: w.get("llm_cond_norm.weight")?,
-            llm_cond_proj: linear_detect(w, "llm_cond_proj", true)?,
-            t_mlp_in: linear_detect(w, "t_embedding.mlp_in", true)?,
-            t_mlp_out: linear_detect(w, "t_embedding.mlp_out", true)?,
-            adaln_proj: linear_detect(w, "adaln_proj", true)?,
-            embed_image_indicator,
-            rotary_emb: Ideogram4MRoPE::new(
-                head_dim,
-                cfg.rope_theta,
-                cfg.mrope_section,
-                w.device(),
-            )?,
-            layers: TransformerLayers::Resident(layers),
-            final_adaln: linear_detect(w, "final_layer.adaln_modulation", true)?,
-            final_linear: linear_detect(w, "final_layer.linear", true)?,
-            t_freqs,
-            dtype: w.dtype(),
-            load_id: next_ideogram_load_id(),
-        })
+        Self::load_top(w, cfg, TransformerLayers::Resident(layers), dev)
     }
 
     /// Build the exact deferred-materialization form: top-level projections remain resident for the
@@ -293,6 +279,24 @@ impl Ideogram4Transformer {
         window_size: usize,
         turbo_adapter: Option<&Path>,
         user_adapters: &[AdapterSpec],
+    ) -> Result<Self> {
+        Self::load_streamed_variant(
+            weights,
+            cfg,
+            window_size,
+            turbo_adapter,
+            user_adapters,
+            false,
+        )
+    }
+
+    pub(crate) fn load_streamed_variant(
+        weights: Weights,
+        cfg: &Ideogram4DitConfig,
+        window_size: usize,
+        turbo_adapter: Option<&Path>,
+        user_adapters: &[AdapterSpec],
+        dev: bool,
     ) -> Result<Self> {
         if window_size == 0 || window_size > cfg.num_layers {
             return Err(candle_gen::candle_core::Error::Msg(format!(
@@ -310,13 +314,20 @@ impl Ideogram4Transformer {
                 window_size,
                 turbo_adapter: turbo_adapter.map(Path::to_path_buf),
                 user_adapters: user_adapters.to_vec(),
+                dev,
             }),
+            dev,
         )?;
         transformer.install_top_adapters()?;
         Ok(transformer)
     }
 
-    fn load_top(w: &Weights, cfg: &Ideogram4DitConfig, layers: TransformerLayers) -> Result<Self> {
+    fn load_top(
+        w: &Weights,
+        cfg: &Ideogram4DitConfig,
+        layers: TransformerLayers,
+        dev: bool,
+    ) -> Result<Self> {
         let head_dim = cfg.emb_dim / cfg.num_heads;
         let half = cfg.emb_dim / 2;
         let lf = (1e4f32).ln() / (half as f32 - 1.0);
@@ -327,6 +338,19 @@ impl Ideogram4Transformer {
             (1, half),
             w.device(),
         )?;
+        let reference = if dev {
+            Some(ReferenceProjections {
+                latent: linear_detect(w, "ref_latent_proj", true)?,
+                indicator: embedding_detect(w, "reference_latent_indicator")?,
+            })
+        } else {
+            None
+        };
+        let make_rope = if dev {
+            Ideogram4MRoPE::for_dev
+        } else {
+            Ideogram4MRoPE::new
+        };
         Ok(Self {
             input_proj: linear_detect(w, "input_proj", true)?,
             llm_cond_norm: w.get("llm_cond_norm.weight")?,
@@ -335,12 +359,8 @@ impl Ideogram4Transformer {
             t_mlp_out: linear_detect(w, "t_embedding.mlp_out", true)?,
             adaln_proj: linear_detect(w, "adaln_proj", true)?,
             embed_image_indicator: embedding_detect(w, "embed_image_indicator")?,
-            rotary_emb: Ideogram4MRoPE::new(
-                head_dim,
-                cfg.rope_theta,
-                cfg.mrope_section,
-                w.device(),
-            )?,
+            reference,
+            rotary_emb: make_rope(head_dim, cfg.rope_theta, cfg.mrope_section, w.device())?,
             layers,
             final_adaln: linear_detect(w, "final_layer.adaln_modulation", true)?,
             final_linear: linear_detect(w, "final_layer.linear", true)?,
@@ -355,6 +375,9 @@ impl Ideogram4Transformer {
         f: &mut dyn FnMut(&str, &mut QLinear) -> Result<()>,
     ) -> Result<()> {
         f("input_proj", &mut self.input_proj)?;
+        if let Some(reference) = &mut self.reference {
+            f("ref_latent_proj", &mut reference.latent)?;
+        }
         f("llm_cond_proj", &mut self.llm_cond_proj)?;
         f("t_embedding.mlp_in", &mut self.t_mlp_in)?;
         f("t_embedding.mlp_out", &mut self.t_mlp_out)?;
@@ -367,6 +390,16 @@ impl Ideogram4Transformer {
         let TransformerLayers::Streamed(streamed) = &self.layers else {
             return Ok(());
         };
+        if streamed.dev {
+            let specs = streamed.user_adapters.clone();
+            return crate::adapters_dev::install(
+                &specs,
+                &self.device(),
+                |path| adapter_layer_index(path).is_none(),
+                |visitor| self.visit_top_adaptable_mut(visitor),
+            )
+            .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()));
+        }
         let turbo = streamed
             .turbo_adapter
             .as_ref()
@@ -416,6 +449,9 @@ impl Ideogram4Transformer {
         f: &mut dyn FnMut(&str, &mut QLinear) -> Result<()>,
     ) -> Result<()> {
         f("input_proj", &mut self.input_proj)?;
+        if let Some(reference) = &mut self.reference {
+            f("ref_latent_proj", &mut reference.latent)?;
+        }
         f("llm_cond_proj", &mut self.llm_cond_proj)?;
         f("t_embedding.mlp_in", &mut self.t_mlp_in)?;
         f("t_embedding.mlp_out", &mut self.t_mlp_out)?;
@@ -480,6 +516,30 @@ impl Ideogram4Transformer {
         position_ids: &Tensor,
         host: HostConditioningIdentity,
     ) -> Result<PreparedConditioning> {
+        self.prepare_conditioning(
+            input,
+            llm_features,
+            None,
+            indicator,
+            segment_ids,
+            position_ids,
+            host,
+        )
+    }
+
+    /// 4.6 conditioning holds only real prompt and reference latents until projection. It never
+    /// materializes the wide Qwen features or 512-channel reference tensor for output positions.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_conditioning(
+        &self,
+        input: &Tensor,
+        llm_features: &Tensor,
+        reference_latents: Option<&Tensor>,
+        indicator: &[i64],
+        segment_ids: &[i64],
+        position_ids: &Tensor,
+        host: HostConditioningIdentity,
+    ) -> Result<PreparedConditioning> {
         let (b, l, _) = input.dims3()?;
         if indicator.len() != b * l || segment_ids.len() != b * l {
             return Err(candle_gen::candle_core::Error::Msg(format!(
@@ -506,12 +566,43 @@ impl Ideogram4Transformer {
             role_tensors(indicator, b, l, self.dtype, position_ids.device())?;
         let (cos, sin) = self.rotary_emb.forward(position_ids)?;
         let seg_mask = segment_mask(segment_ids, b, l, position_ids.device())?;
-        let llm_features = llm_features
-            .to_dtype(self.dtype)?
-            .broadcast_mul(&llm_mask)?;
-        let llm = rmsnorm(&llm_features, &self.llm_cond_norm, COND_NORM_EPS)?;
-        let llm = self.llm_cond_proj.forward(&llm)?.broadcast_mul(&llm_mask)?;
         let indicator_emb = self.embed_image_indicator.forward(&img_idx)?;
+        let (llm, ref_features, ref_indicator_emb) = match &self.reference {
+            Some(reference) => {
+                // Sequence order is text, then each reference in user order, then the output.
+                // Project each contiguous conditioning region once, adding zeros after projection
+                // (so bias only contributes to tokens of its own role).
+                let (_, text_tokens, _) = llm_features.dims3()?;
+                let llm = rmsnorm(
+                    &llm_features.to_dtype(self.dtype)?,
+                    &self.llm_cond_norm,
+                    COND_NORM_EPS,
+                )?;
+                let llm = zero_pad_tokens(
+                    reference_latents,
+                    reference,
+                    &llm,
+                    &self.llm_cond_proj,
+                    text_tokens,
+                    l,
+                )?;
+                let ref_indices = indicator
+                    .iter()
+                    .map(|&role| u32::from(role == REFERENCE_INDICATOR))
+                    .collect::<Vec<_>>();
+                let ref_indices = Tensor::from_vec(ref_indices, (b, l), position_ids.device())?;
+                let ref_indicator = reference.indicator.forward(&ref_indices)?;
+                (llm.0, llm.1, Some(ref_indicator))
+            }
+            None => {
+                let llm = llm_features
+                    .to_dtype(self.dtype)?
+                    .broadcast_mul(&llm_mask)?;
+                let llm = rmsnorm(&llm, &self.llm_cond_norm, COND_NORM_EPS)?;
+                let llm = self.llm_cond_proj.forward(&llm)?.broadcast_mul(&llm_mask)?;
+                (llm, None, None)
+            }
+        };
         Ok(PreparedConditioning {
             request,
             img_mask,
@@ -520,6 +611,8 @@ impl Ideogram4Transformer {
             seg_mask,
             llm,
             indicator_emb,
+            ref_features,
+            ref_indicator_emb,
         })
     }
 
@@ -563,19 +656,11 @@ impl Ideogram4Transformer {
             .request
             .validate(self.load_id, host, x, llm_features, position_ids)?;
         crate::observe_component_precision("dit", self.t_freqs.device(), self.dtype);
-        let img_mask = &prepared.img_mask;
         let cos = &prepared.cos;
         let sin = &prepared.sin;
         let seg_mask = &prepared.seg_mask;
 
-        let x = x.to_dtype(self.dtype)?.broadcast_mul(img_mask)?;
-        let x = self.input_proj.forward(&x)?.broadcast_mul(img_mask)?;
-
-        let t_cond = self.t_embedding(t)?.unsqueeze(1)?; // [B,1,emb]
-        let adaln_input = self.adaln_proj.forward(&t_cond)?.silu()?; // [B,1,adaln]
-
-        let mut h = (&x + &prepared.llm)?;
-        h = (h + &prepared.indicator_emb)?;
+        let (mut h, adaln_input) = self.input_hidden(x, t, prepared)?;
 
         match &self.layers {
             TransformerLayers::Resident(layers) => {
@@ -681,12 +766,132 @@ impl Ideogram4Transformer {
             }
         }
 
+        self.project_output(&h, &adaln_input)
+    }
+
+    fn input_hidden(
+        &self,
+        x: &Tensor,
+        t: &Tensor,
+        prepared: &PreparedConditioning,
+    ) -> Result<(Tensor, Tensor)> {
+        let img_mask = &prepared.img_mask;
+        let x = x.to_dtype(self.dtype)?.broadcast_mul(img_mask)?;
+        let x = self.input_proj.forward(&x)?.broadcast_mul(img_mask)?;
+
+        // The reference implementation casts time to the model dtype before constructing its
+        // sinusoid. Preserve the pre-existing 4.0 float32 time path.
+        let t_cast;
+        let t = if self.reference.is_some() {
+            t_cast = t.to_dtype(self.dtype)?;
+            &t_cast
+        } else {
+            t
+        };
+        let t_cond = self.t_embedding(t)?.unsqueeze(1)?; // [B,1,emb]
+        let adaln_input = self.adaln_proj.forward(&t_cond)?.silu()?; // [B,1,adaln]
+
+        let mut h = (&x + &prepared.llm)?;
+        if let Some(ref_features) = &prepared.ref_features {
+            h = (h + ref_features)?;
+        }
+        h = (h + &prepared.indicator_emb)?;
+        if let Some(ref_indicator) = &prepared.ref_indicator_emb {
+            h = (h + ref_indicator)?;
+        }
+
+        Ok((h, adaln_input))
+    }
+
+    fn project_output(&self, h: &Tensor, adaln_input: &Tensor) -> Result<Tensor> {
         // Final layer: scale = 1 + adaln(silu(c)); linear(layernorm_no_affine(h) · scale).
         let raw_scale = self.final_adaln.forward(&adaln_input.silu()?)?;
         let out = self
             .final_linear
-            .forward(&final_norm_scale(&h, &raw_scale)?)?;
+            .forward(&final_norm_scale(h, &raw_scale)?)?;
         out.to_dtype(DType::F32)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn training_loss_and_grads(
+        &self,
+        x: &Tensor,
+        t: &Tensor,
+        text: &Tensor,
+        references: Option<&Tensor>,
+        indicator: &[i64],
+        segment_ids: &[i64],
+        position_ids: &Tensor,
+        target: &Tensor,
+        vars: &[candle_gen::candle_core::Var],
+        checkpointed: bool,
+        cancel: &CancelFlag,
+    ) -> candle_gen::Result<(f32, candle_gen::candle_core::backprop::GradStore)> {
+        use candle_gen::train::gradient_checkpoint::{checkpointed_backward, Segment};
+        let TransformerLayers::Resident(layers) = &self.layers else {
+            return Err(candle_gen::CandleError::Unsupported(
+                "training requires a resident Dev DiT".into(),
+            ));
+        };
+        candle_gen::ensure_training_sdpa_hook();
+        let _op_mode = candle_gen::OpModeGuard::enter(candle_gen::OpMode::Composable);
+        let host = HostConditioningIdentity::new(indicator, segment_ids);
+        let prefix = text.dim(1)? + references.map(|r| r.dims()[1]).unwrap_or_default();
+        let rows = gen_core_train::ideogram_4_6::generated_rows(x.dim(1)?, prefix, target.dim(1)?)?;
+        let rotary = self.rotary_emb.forward(position_ids)?;
+        let mask = segment_mask(segment_ids, x.dim(0)?, x.dim(1)?, x.device())?;
+        let budget = candle_gen::ATTN_SCORES_BUDGET;
+        let check = || -> Result<()> {
+            cancel.check_or(|| {
+                candle_gen::candle_core::Error::Msg("Ideogram training canceled".into())
+            })
+        };
+        let input = |x: &Tensor, time: &Tensor| {
+            check()?;
+            let prepared = self.prepare_conditioning(
+                x,
+                text,
+                references,
+                indicator,
+                segment_ids,
+                position_ids,
+                host,
+            )?;
+            self.input_hidden(x, time, &prepared)
+        };
+        let block = |layer: &Ideogram4Block, x: &Tensor, modulation: &Tensor| {
+            check()?;
+            layer.forward(x, &rotary.0, &rotary.1, mask.as_ref(), modulation, budget)
+        };
+        let loss = |h: &Tensor, modulation: &Tensor| -> Result<Tensor> {
+            check()?;
+            let generated = h.narrow(1, rows.start, rows.len())?;
+            let prediction = self.project_output(&generated, modulation)?;
+            candle_gen::train::flow_match::velocity_loss(&prediction, target, false)
+        };
+
+        // The first segment recomputes trainable conditioning and time projections. Carry time
+        // modulation through each block's boundary so its full upstream gradient is retained.
+        if checkpointed {
+            let mut segments: Vec<Segment<'_>> = Vec::with_capacity(layers.len() + 2);
+            segments.push(Box::new(|state| {
+                let (h, modulation) = input(&state[0], &state[1])?;
+                Ok(vec![h, modulation])
+            }));
+            for layer in layers {
+                segments.push(Box::new(|state| {
+                    Ok(vec![block(layer, &state[0], &state[1])?, state[1].clone()])
+                }));
+            }
+            segments.push(Box::new(|state| Ok(vec![loss(&state[0], &state[1])?])));
+            return checkpointed_backward(&segments, &[x.clone(), t.clone()], vars);
+        }
+        let (mut h, modulation) = input(x, t)?;
+        for layer in layers {
+            h = block(layer, &h, &modulation)?;
+        }
+        let loss = loss(&h, &modulation)?;
+        Ok((loss.to_scalar::<f32>()?, loss.backward()?))
     }
 }
 
@@ -726,6 +931,23 @@ fn install_window_adapters(
     };
     let count = window.layers.len();
     let device = window.device.clone();
+    if streamed.dev {
+        return crate::adapters_dev::install(
+            &streamed.user_adapters,
+            &device,
+            |path| {
+                adapter_layer_index(path)
+                    .is_some_and(|index| (first..first + count).contains(&index))
+            },
+            |visitor| {
+                for (index, layer) in &mut window.layers {
+                    layer.visit_adaptable_mut(&format!("layers.{index}"), visitor)?;
+                }
+                Ok(())
+            },
+        )
+        .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()));
+    }
     if let Some(path) = streamed
         .turbo_adapter
         .as_ref()
@@ -764,6 +986,39 @@ fn install_window_adapters(
         .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
     }
     Ok(())
+}
+
+/// Match upstream projection masking without allocating an output-sized raw conditioning tensor.
+fn zero_pad_tokens(
+    reference_latents: Option<&Tensor>,
+    reference: &ReferenceProjections,
+    llm: &Tensor,
+    llm_projection: &QLinear,
+    text_tokens: usize,
+    seq_len: usize,
+) -> Result<(Tensor, Option<Tensor>)> {
+    let llm = llm_projection.forward(llm)?;
+    let (batch, _, width) = llm.dims3()?;
+    let dtype = llm.dtype();
+    let device = llm.device();
+    let tail = Tensor::zeros((batch, seq_len - text_tokens, width), dtype, device)?;
+    let projected_references = match reference_latents {
+        Some(tokens) => {
+            let (_, length, _) = tokens.dims3()?;
+            if length > seq_len - text_tokens {
+                return Err(candle_gen::candle_core::Error::Msg(
+                    "ideogram: reference tokens exceed the conditioning sequence".into(),
+                ));
+            }
+            let head = Tensor::zeros((batch, text_tokens, width), dtype, device)?;
+            let refs = reference.latent.forward(&tokens.to_dtype(dtype)?)?;
+            let tail = tail.narrow(1, 0, seq_len - text_tokens - length)?;
+            Some(Tensor::cat(&[&head, &refs, &tail], 1)?)
+        }
+        None => None,
+    };
+    let llm = Tensor::cat(&[&llm, &tail], 1)?;
+    Ok((llm, projected_references))
 }
 
 /// No-affine LayerNorm over the last dim (computed in f32 for stability, cast back to `x`'s dtype):

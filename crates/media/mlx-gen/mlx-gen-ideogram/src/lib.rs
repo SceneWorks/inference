@@ -26,13 +26,16 @@
 pub mod adapters;
 pub mod config;
 pub mod convert;
+pub mod dev;
 pub mod loader;
+mod magic_prompt;
 pub mod memory_strategy;
 pub mod model;
 pub mod pipeline;
 mod residency;
 pub mod scheduler;
 pub mod text_encoder;
+mod training;
 pub mod transformer;
 pub mod weight_plan;
 
@@ -45,9 +48,11 @@ pub use config::{
     DEFAULT_STEPS, DEFAULT_TURBO_STEPS, DEFAULT_WIDTH, EXTRACTED_LAYERS, IDEOGRAM_4_FP8_REPO,
     IDEOGRAM_4_ID, IDEOGRAM_4_TURBO_ID, RES_MULTIPLE, TURBO_LORA_FILE, TURBO_LORA_SCALE,
 };
+pub use dev::prompt_token_count;
 pub use loader::{
     load_text_encoder, load_tokenizer, load_transformer, load_unconditional_transformer, load_vae,
 };
+pub use memory_strategy::memory_admission_files;
 pub use model::{
     descriptor, descriptor_turbo, load, load_turbo, Ideogram4, MODEL_ID, MODEL_ID_TURBO,
 };
@@ -63,6 +68,8 @@ pub fn register_providers(
     registry
         .register_route(model::route_quality())
         .register_route(model::route_turbo())
+        .register_route(dev::route())
+        .register_trainer(training::TRAINER_REGISTRATION)
 }
 
 /// Build the complete explicit MLX Ideogram provider catalog.
@@ -72,6 +79,8 @@ pub fn provider_registry() -> mlx_gen::gen_core::Result<mlx_gen::gen_core::Provi
 
 #[cfg(test)]
 mod explicit_registry_tests {
+    use super::dev;
+
     #[test]
     fn explicit_catalog_has_stable_surface() {
         let registry = super::provider_registry().unwrap();
@@ -80,7 +89,22 @@ mod explicit_registry_tests {
             .map(|registration| (registration.descriptor)().id.to_string())
             .collect();
 
-        assert_eq!(explicit, ["ideogram_4", "ideogram_4_turbo"]);
+        assert_eq!(explicit, ["ideogram_4", "ideogram_4_turbo", dev::MODEL_ID]);
+        let enhanced: Vec<_> = registry
+            .generators()
+            .filter_map(|registration| {
+                let descriptor = (registration.descriptor)();
+                descriptor
+                    .capabilities
+                    .supports_prompt_enhancement
+                    .then_some((descriptor.id, descriptor.capabilities.max_enhance_tokens))
+            })
+            .collect();
+        assert_eq!(enhanced, [(dev::MODEL_ID, Some(4096))]);
+        let trainers: Vec<_> = registry.trainers().map(|reg| (reg.descriptor)()).collect();
+        assert_eq!(trainers.len(), 1);
+        assert_eq!(trainers[0].id, dev::MODEL_ID);
+        assert_eq!(trainers[0].max_reference_images, 1);
         let preview_ids: Vec<_> = registry
             .generators()
             .filter_map(|registration| {
@@ -92,8 +116,9 @@ mod explicit_registry_tests {
             })
             .collect();
         assert_eq!(
-            preview_ids, explicit,
-            "every and only Ideogram 4 route previews"
+            preview_ids,
+            ["ideogram_4", "ideogram_4_turbo"],
+            "the Ideogram 4.0 routes retain their latent previews"
         );
         assert_eq!(registry.route_conformance_errors(), Vec::<String>::new());
     }
@@ -111,5 +136,5 @@ mod explicit_registry_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "model-inference-proof"))]
 pub(crate) mod model_inference_device;

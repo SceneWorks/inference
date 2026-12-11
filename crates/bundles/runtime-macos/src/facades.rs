@@ -158,7 +158,9 @@ pub mod memory_helpers {
         pub use mlx_gen_catalog::providers::flux3::memory_strategy;
     }
     pub mod ideogram {
-        pub use mlx_gen_catalog::providers::ideogram::memory_strategy;
+        pub use mlx_gen_catalog::providers::ideogram::{
+            memory_admission_files, memory_strategy, prompt_token_count,
+        };
     }
     pub mod instantid {
         pub use mlx_gen_catalog::providers::instantid::memory_strategy;

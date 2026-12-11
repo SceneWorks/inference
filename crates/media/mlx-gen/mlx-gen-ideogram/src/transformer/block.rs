@@ -18,8 +18,9 @@ use mlx_gen::Result;
 use super::{join, lin};
 
 // ── Attention ────────────────────────────────────────────────────────────────────────────
+#[derive(Clone)]
 pub struct Ideogram4Attention {
-    qkv: AdaptableLinear,
+    qkv: AttentionProjections,
     o: AdaptableLinear,
     norm_q: Array,
     norm_k: Array,
@@ -29,11 +30,43 @@ pub struct Ideogram4Attention {
     eps: f32,
 }
 
+#[derive(Clone)]
+enum AttentionProjections {
+    Fused(Box<AdaptableLinear>),
+    Split(Box<[AdaptableLinear; 3]>),
+}
+
 impl Ideogram4Attention {
     pub fn from_weights(w: &Weights, prefix: &str, num_heads: i32, head_dim: i32) -> Result<Self> {
+        Self::from_layout(w, prefix, num_heads, head_dim, false)
+    }
+
+    fn from_layout(
+        w: &Weights,
+        prefix: &str,
+        num_heads: i32,
+        head_dim: i32,
+        diffusers: bool,
+    ) -> Result<Self> {
+        let proj = |name| lin(w, &join(prefix, name), false);
+        let (qkv, o) = if diffusers {
+            (
+                AttentionProjections::Split(Box::new([
+                    proj("to_q")?,
+                    proj("to_k")?,
+                    proj("to_v")?,
+                ])),
+                proj("to_out.0")?,
+            )
+        } else {
+            (
+                AttentionProjections::Fused(Box::new(proj("qkv")?)),
+                proj("o")?,
+            )
+        };
         Ok(Self {
-            qkv: lin(w, &join(prefix, "qkv"), false)?,
-            o: lin(w, &join(prefix, "o"), false)?,
+            qkv,
+            o,
             norm_q: w.require(&join(prefix, "norm_q.weight"))?.clone(),
             norm_k: w.require(&join(prefix, "norm_k.weight"))?.clone(),
             num_heads,
@@ -81,7 +114,19 @@ impl Ideogram4Attention {
                 ..RopeSpec::default()
             })
             .with_rotation_axes(RotationAxes::HeadMajor);
-        let heads = qkv::prepare(QkvSource::Packed(&self.qkv.forward(x)?), &spec)?;
+        let heads = match &self.qkv {
+            AttentionProjections::Fused(qkv) => {
+                qkv::prepare(QkvSource::Packed(&qkv.forward(x)?), &spec)?
+            }
+            AttentionProjections::Split(proj) => qkv::prepare(
+                QkvSource::Separate {
+                    q: &proj[0].forward(x)?,
+                    k: &proj[1].forward(x)?,
+                    v: &proj[2].forward(x)?,
+                },
+                &spec,
+            )?,
+        };
         let (q, k, v) = (heads.q, heads.k, heads.v);
 
         let mask = mask.map(|m| m.as_dtype(q.dtype())).transpose()?;
@@ -94,11 +139,22 @@ impl Ideogram4Attention {
     }
 
     pub fn is_quantized(&self) -> bool {
-        self.qkv.is_quantized() || self.o.is_quantized()
+        let qkv = match &self.qkv {
+            AttentionProjections::Fused(proj) => proj.is_quantized(),
+            AttentionProjections::Split(proj) => proj.iter().any(AdaptableLinear::is_quantized),
+        };
+        qkv || self.o.is_quantized()
     }
 
     pub fn quantize(&mut self, bits: i32) -> Result<()> {
-        self.qkv.quantize(bits, None)?;
+        match &mut self.qkv {
+            AttentionProjections::Fused(proj) => proj.quantize(bits, None)?,
+            AttentionProjections::Split(proj) => {
+                for linear in proj.iter_mut() {
+                    linear.quantize(bits, None)?;
+                }
+            }
+        };
         self.o.quantize(bits, None)?;
         Ok(())
     }
@@ -106,15 +162,22 @@ impl Ideogram4Attention {
 
 impl AdaptableHost for Ideogram4Attention {
     fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
-        match path {
-            ["qkv"] => Some(&mut self.qkv),
-            ["o"] => Some(&mut self.o),
+        match (&mut self.qkv, path) {
+            (AttentionProjections::Fused(proj), ["qkv"]) => Some(proj),
+            (AttentionProjections::Split(proj), ["to_q"]) => Some(&mut proj[0]),
+            (AttentionProjections::Split(proj), ["to_k"]) => Some(&mut proj[1]),
+            (AttentionProjections::Split(proj), ["to_v"]) => Some(&mut proj[2]),
+            (_, ["o"] | ["to_out", "0"]) => Some(&mut self.o),
             _ => None,
         }
     }
 
     fn adaptable_paths(&self) -> Vec<String> {
-        ["qkv", "o"].into_iter().map(String::from).collect()
+        let paths: &[&str] = match self.qkv {
+            AttentionProjections::Fused(_) => &["qkv", "o"],
+            AttentionProjections::Split(_) => &["to_q", "to_k", "to_v", "to_out.0"],
+        };
+        paths.iter().map(|path| (*path).to_owned()).collect()
     }
 }
 
@@ -123,6 +186,7 @@ impl AdaptableHost for Ideogram4Attention {
 // the identical `x·cos + rotate_half(x)·sin` expression over a full-width table.
 
 // ── SwiGLU MLP ───────────────────────────────────────────────────────────────────────────
+#[derive(Clone)]
 pub struct Ideogram4Mlp(mlx_gen::mlp::SwiGluMlp);
 
 impl Ideogram4Mlp {
@@ -160,6 +224,7 @@ impl AdaptableHost for Ideogram4Mlp {
 }
 
 // ── Block ────────────────────────────────────────────────────────────────────────────────
+#[derive(Clone)]
 pub struct Ideogram4Block {
     attention: Ideogram4Attention,
     feed_forward: Ideogram4Mlp,
@@ -179,12 +244,24 @@ impl Ideogram4Block {
         head_dim: i32,
         norm_eps: f32,
     ) -> Result<Self> {
+        Self::from_layout(w, prefix, num_heads, head_dim, norm_eps, false)
+    }
+
+    pub(crate) fn from_layout(
+        w: &Weights,
+        prefix: &str,
+        num_heads: i32,
+        head_dim: i32,
+        norm_eps: f32,
+        diffusers: bool,
+    ) -> Result<Self> {
         Ok(Self {
-            attention: Ideogram4Attention::from_weights(
+            attention: Ideogram4Attention::from_layout(
                 w,
                 &join(prefix, "attention"),
                 num_heads,
                 head_dim,
+                diffusers,
             )?,
             feed_forward: Ideogram4Mlp::from_weights(w, &join(prefix, "feed_forward"))?,
             attention_norm1: w.require(&join(prefix, "attention_norm1.weight"))?.clone(),

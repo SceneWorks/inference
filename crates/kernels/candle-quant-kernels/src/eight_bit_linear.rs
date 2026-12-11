@@ -209,6 +209,22 @@ impl Int8Linear {
         })
     }
 
+    /// Decode just the requested signed rows of a Kitchen matrix in its stored basis.
+    pub(crate) fn gather_kitchen_rows(&self, ids: &Tensor) -> Result<Tensor> {
+        let (Some(staged), WeightScale::Kitchen(scales)) = (&self.w_staged, &self.scale_w) else {
+            candle_core::bail!("row lookup requires native Kitchen codes and per-row scales");
+        };
+        let ids = ids.flatten_all()?.contiguous()?;
+        let codes = staged
+            .codes()
+            .reshape(self.shape)?
+            .index_select(&ids, 0)?
+            .to_dtype(candle_core::DType::F32)?;
+        let sign = codes.ge(128f32)?.to_dtype(candle_core::DType::F32)?;
+        let signed = codes.sub(&sign.affine(256., 0.)?)?;
+        signed.broadcast_mul(&scales.reshape((self.shape.0, 1))?.index_select(&ids, 0)?)
+    }
+
     /// The cuBLASLt handle this projection runs on.
     pub(crate) fn context(&self) -> &Arc<CublasLt> {
         &self.lt

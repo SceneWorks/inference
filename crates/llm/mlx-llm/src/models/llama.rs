@@ -566,6 +566,20 @@ impl CausalLm {
         quant: Option<QuantSpec>,
         options: &EncoderLoadOptions,
     ) -> Result<Self> {
+        Self::from_weights_with_options_and_cancel(w, prefix, cfg, quant, options, None)
+    }
+
+    /// Construct and materialize the same caller-owned weight map with cooperative cancellation.
+    pub fn from_weights_with_options_and_cancel(
+        w: &Weights,
+        prefix: &str,
+        cfg: ModelConfig,
+        quant: Option<QuantSpec>,
+        options: &EncoderLoadOptions,
+        cancel: Option<&core_llm::CancelFlag>,
+    ) -> Result<Self> {
+        use crate::primitives::weights::{check_cancel, eval_groups_with_cancel};
+        check_cancel(cancel)?;
         let (weight_dtype, compute_dtype) = resolve_mlx_dtypes(options.compute_precision);
         let model = Self::build_with_options(
             w,
@@ -580,8 +594,8 @@ impl CausalLm {
         // The caller-owned-map load boundary: every source verified resident (sc-22414), then
         // every derived array evaluated (sc-24446), so no forward reads a weight or builds one
         // inside its command stream (sc-24245).
-        w.verify_accessed_gpu_view()?;
-        crate::primitives::weights::eval_groups(&model.param_groups())?;
+        w.verify_accessed_gpu_view_with_cancel(cancel)?;
+        eval_groups_with_cancel(&model.param_groups(), cancel)?;
         Ok(model)
     }
 
@@ -5159,11 +5173,11 @@ impl LayerPlan {
                              quantize_on_load: Option<QuantSpec>|
          -> Result<Projection> {
             if let Some(native) = Projection::native(w, key, bias.is_some())? {
-                return Ok(native);
+                return native.with_source_peft_lora(w, key);
             }
             let base = key.strip_suffix(".weight").unwrap_or(key);
             let scales_key = format!("{base}.scales");
-            if w.peek(&scales_key).is_some() {
+            let projection = if w.peek(&scales_key).is_some() {
                 let weight = req(key)?;
                 let scales = req(&scales_key)?;
                 let biases = req(&format!("{base}.biases"))?;
@@ -5175,7 +5189,7 @@ impl LayerPlan {
                     expected_in_dim,
                     cfg.tensor_quant(key, stored_quant),
                 )?;
-                Ok(Projection::Quantized(QuantizedLinear::from_stored(
+                Projection::Quantized(QuantizedLinear::from_stored(
                     weight.clone(),
                     scales.clone(),
                     biases.clone(),
@@ -5183,14 +5197,15 @@ impl LayerPlan {
                     spec.bits,
                     bias,
                     weight_dtype,
-                )?))
+                )?)
             } else {
                 Projection::load_with_bias(
                     cast_if_needed(req(key)?, weight_dtype)?,
                     bias,
                     quantize_on_load,
-                )
-            }
+                )?
+            };
+            projection.with_source_peft_lora(w, key)
         };
         let load_proj =
             |key: &str, bias: Option<Array>, expected_in_dim: Option<i32>| -> Result<Projection> {

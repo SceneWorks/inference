@@ -164,6 +164,9 @@ pub enum FamilyExtensionKind {
     MossImage,
     /// FLUX 3 reference-output sizing and caption-only spatial layout controls (`Flux3Extension`).
     Flux3,
+    /// Ideogram 4.6 edit compositing and logit-normal sampler controls.
+    #[serde(rename = "ideogram_4_6")]
+    Ideogram46,
     /// MiniMax-H3-Image explicit sampler parameters (`H3Extension::image_sampler`).
     H3ImageSampler,
     /// MiniMax-H3 learned sparse attention (`H3Extension::veda`).
@@ -600,11 +603,48 @@ impl VectorExtension {
     }
 }
 
+/// Request overrides for Ideogram 4.6 Dev. A missing field uses the published default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Ideogram46Extension {
+    /// Restore unchanged RGB pixels from the first reference when output sizes match (default on).
+    pub snapback: Option<bool>,
+    /// Logit-normal mean at 512 × 512 pixels (default 1.25).
+    pub mu: Option<f32>,
+    /// Logit-normal standard deviation (default 2.25).
+    pub std: Option<f32>,
+    /// Logit-normal resolution shift coefficient (default 0.25).
+    pub alpha: Option<f32>,
+}
+
+impl Ideogram46Extension {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn first_nonfinite_float(&self) -> Option<(&'static str, f32)> {
+        let Self {
+            snapback: _,
+            mu,
+            std,
+            alpha,
+        } = *self;
+        [
+            ("ideogram_4_6.mu", mu),
+            ("ideogram_4_6.std", std),
+            ("ideogram_4_6.alpha", alpha),
+        ]
+        .into_iter()
+        .find_map(|(field, value)| value.filter(|v| !v.is_finite()).map(|v| (field, v)))
+    }
+}
+
 /// Single typed family extension block (`REG-4`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum FamilyExtension {
     MossImage(Box<MossImageExtension>),
     Flux3(Flux3Extension),
+    Ideogram46(Ideogram46Extension),
     H3(H3Extension),
     Ltx(LtxExtension),
     Svd(SvdExtension),
@@ -624,6 +664,7 @@ pub enum FamilyExtension {
 pub struct FamilyExtensions {
     pub moss_image: Option<MossImageExtension>,
     pub flux3: Option<Flux3Extension>,
+    pub ideogram_4_6: Option<Ideogram46Extension>,
     pub h3: Option<H3Extension>,
     pub ltx: Option<LtxExtension>,
     pub svd: Option<SvdExtension>,
@@ -639,6 +680,7 @@ impl FamilyExtensions {
         let Self {
             moss_image,
             flux3,
+            ideogram_4_6,
             h3,
             ltx,
             svd,
@@ -650,6 +692,9 @@ impl FamilyExtensions {
         } = self;
         moss_image.as_ref().is_none_or(MossImageExtension::is_empty)
             && flux3.as_ref().is_none_or(Flux3Extension::is_empty)
+            && ideogram_4_6
+                .as_ref()
+                .is_none_or(Ideogram46Extension::is_empty)
             && h3.as_ref().is_none_or(H3Extension::is_empty)
             && ltx.as_ref().is_none_or(LtxExtension::is_empty)
             && svd.as_ref().is_none_or(SvdExtension::is_empty)
@@ -665,6 +710,7 @@ impl FamilyExtensions {
         match extension {
             FamilyExtension::MossImage(v) => self.moss_image = Some(*v),
             FamilyExtension::Flux3(v) => self.flux3 = Some(v),
+            FamilyExtension::Ideogram46(v) => self.ideogram_4_6 = Some(v),
             FamilyExtension::H3(v) => self.h3 = Some(v),
             FamilyExtension::Ltx(v) => self.ltx = Some(v),
             FamilyExtension::Svd(v) => self.svd = Some(v),
@@ -684,6 +730,11 @@ impl FamilyExtensions {
     /// Mutable access to the FLUX.3 extension block, initializing with defaults if absent.
     pub fn flux3_mut(&mut self) -> &mut Flux3Extension {
         self.flux3.get_or_insert_with(Default::default)
+    }
+
+    /// Mutable access to the Ideogram 4.6 extension block, initializing with defaults if absent.
+    pub fn ideogram_4_6_mut(&mut self) -> &mut Ideogram46Extension {
+        self.ideogram_4_6.get_or_insert_with(Default::default)
     }
 
     /// Mutable access to the MiniMax-H3 extension block, initializing with defaults if absent.
@@ -731,6 +782,7 @@ impl FamilyExtensions {
         let Self {
             moss_image,
             flux3,
+            ideogram_4_6,
             h3,
             ltx,
             svd,
@@ -749,6 +801,12 @@ impl FamilyExtensions {
         if let Some(v) = flux3
             .as_ref()
             .and_then(Flux3Extension::first_nonfinite_float)
+        {
+            return Some(v);
+        }
+        if let Some(v) = ideogram_4_6
+            .as_ref()
+            .and_then(Ideogram46Extension::first_nonfinite_float)
         {
             return Some(v);
         }

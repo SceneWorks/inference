@@ -15,11 +15,14 @@ use std::collections::BTreeMap;
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, AdapterStack, LinearFacts};
 use mlx_gen::weights::{join, Weights};
-use mlx_gen::{Error, Result, WeightsSource};
+#[cfg(test)]
+use mlx_gen::WeightsSource;
+use mlx_gen::{Error, Result};
 #[cfg(test)]
 use mlx_rs::Array;
 
 use crate::config::Ideogram4DitConfig;
+use crate::loader::ComponentSource;
 use crate::transformer::Ideogram4Block;
 
 const BLOCK_LEAVES: [&str; 6] = [
@@ -38,7 +41,8 @@ fn block_leaf_shape(cfg: &Ideogram4DitConfig, leaf: &str) -> Option<[i32; 2]> {
     let adaln = cfg.adaln_dim;
     match leaf {
         "attention.qkv" => Some([3 * emb, emb]),
-        "attention.o" => Some([emb, emb]),
+        "attention.o" | "attention.to_q" | "attention.to_k" | "attention.to_v"
+        | "attention.to_out.0" => Some([emb, emb]),
         "feed_forward.w1" => Some([mlp, emb]),
         "feed_forward.w2" => Some([emb, mlp]),
         "feed_forward.w3" => Some([mlp, emb]),
@@ -57,11 +61,12 @@ struct CapturedSlot {
 /// Re-openable description of an Ideogram 4 DiT's `layers.{i}` stack.
 #[derive(Clone)]
 pub(crate) struct IdeogramBlockStream {
-    source: WeightsSource,
+    source: ComponentSource,
     prefix: String,
     cfg: Ideogram4DitConfig,
     quant_bits: Option<i32>,
     on_disk_quantized: bool,
+    diffusers: bool,
     /// Compacted per-target adapter stacks (residuals + ordered folds) without retained
     /// placeholder base weights.
     adapters: BTreeMap<(usize, String), CapturedSlot>,
@@ -71,11 +76,28 @@ pub(crate) struct IdeogramBlockStream {
 }
 
 impl IdeogramBlockStream {
+    #[cfg(test)]
     pub(crate) fn new(
         source: WeightsSource,
         prefix: impl Into<String>,
         cfg: Ideogram4DitConfig,
         on_disk_quantized: bool,
+    ) -> Self {
+        Self::from_layout(
+            ComponentSource::Legacy(source),
+            prefix,
+            cfg,
+            on_disk_quantized,
+            false,
+        )
+    }
+
+    pub(crate) fn from_layout(
+        source: ComponentSource,
+        prefix: impl Into<String>,
+        cfg: Ideogram4DitConfig,
+        on_disk_quantized: bool,
+        diffusers: bool,
     ) -> Self {
         Self {
             source,
@@ -83,6 +105,7 @@ impl IdeogramBlockStream {
             cfg,
             quant_bits: None,
             on_disk_quantized,
+            diffusers,
             adapters: BTreeMap::new(),
             adapter_slots: BTreeMap::new(),
         }
@@ -121,11 +144,9 @@ impl IdeogramBlockStream {
     }
 
     pub(crate) fn open(&self) -> Result<Weights> {
-        match &self.source {
-            WeightsSource::Dir(path) => Weights::from_dir(path),
-            WeightsSource::File(path) => Weights::from_file(path),
-        }
-        .map_err(|error| Error::Msg(format!("ideogram block stream: open snapshot: {error}")))
+        self.source
+            .open()
+            .map_err(|error| Error::Msg(format!("ideogram block stream: open snapshot: {error}")))
     }
 
     pub(crate) fn materialize(&self, view: &mut Weights, index: usize) -> Result<Ideogram4Block> {
@@ -137,12 +158,13 @@ impl IdeogramBlockStream {
         }
         let layer_prefix = join(&self.prefix, &format!("layers.{index}"));
         let head_dim = self.cfg.emb_dim / self.cfg.num_heads;
-        let mut block = Ideogram4Block::from_weights(
+        let mut block = Ideogram4Block::from_layout(
             view,
             &layer_prefix,
             self.cfg.num_heads,
             head_dim,
             self.cfg.norm_eps,
+            self.diffusers,
         )?;
         // Drain every accessed handle so dropping a finished window frees its materialized buffers.
         view.remove_accessed();

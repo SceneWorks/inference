@@ -524,7 +524,8 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
 
             captured_snapshots: dict = {}
 
-            def _fake_stage(snapshots: dict, hub: Path, *, native_home=None) -> dict:
+            def _fake_stage(snapshots: dict, hub: Path, *, native_home=None, gated_token) -> dict:
+                self.assertIsNone(gated_token)
                 captured_snapshots.update(snapshots)
                 return {
                     name: {
@@ -544,6 +545,7 @@ class WorkflowAndPairedComparisonTests(unittest.TestCase):
                 "GITHUB_ENV": str(github_env),
                 "RUNNER_TEMP": str(runner_temp),
                 "MODEL_PROOF_HUB_ROOT": str(hub_dir),
+                "MODEL_PROOF_HF_TOKEN": "example-credential",
             }
             with (
                 mock.patch.object(sys, "argv", ["stage_pinned_hub_snapshots.py", "--plan", str(plan_path)]),

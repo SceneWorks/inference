@@ -106,7 +106,7 @@ impl FitGeometry {
         } else {
             pixels
         };
-        let samples = super::resize_u8_window(
+        let samples = super::resize_u8_window::<u8, false>(
             input,
             (sw, sh),
             (self.resized.0 as usize, self.resized.1 as usize),
@@ -131,9 +131,7 @@ impl FitGeometry {
             for x in 0..rw {
                 let src = &samples[(y * rw + x) * channels..][..channels];
                 let dst = &mut out[((y + top) * w + x + left) * channels..][..channels];
-                for c in 0..channels {
-                    dst[c] = src[c] as u8;
-                }
+                dst.copy_from_slice(src);
                 if premultiply && dst[3] > 0 {
                     for c in 0..3 {
                         dst[c] = (u32::from(dst[c]) * 255 / u32::from(dst[3])).min(255) as u8;

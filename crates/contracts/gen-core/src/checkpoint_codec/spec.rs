@@ -27,6 +27,11 @@ pub enum TensorCodecSpec {
         /// This does not require persistent dense weights when a backend has a weight-only kernel.
         full_precision_matrix_mult: bool,
     },
+    /// Unquantized activations with original E4M3FN row scales or bitsandbytes block scales.
+    WeightOnly {
+        scale: String,
+        nf4_source: Option<Nf4SourceDtype>,
+    },
     /// Dynamic per-token activation quantization and one original F32 weight scale per output row.
     RowwiseFp8 { scale: String },
     /// MXFP8: stored 32×32-padded E4M3 values + swizzled E8M0 block scales.
@@ -75,6 +80,7 @@ pub enum TensorCodecSpec {
 impl TensorCodecSpec {
     pub fn full_precision_matrix_mult(&self) -> bool {
         match self {
+            Self::WeightOnly { .. } => true,
             Self::Dense | Self::RowwiseFp8 { .. } | Self::ConvRotInt8 { .. } => false,
             Self::ScalarFp8 {
                 full_precision_matrix_mult,

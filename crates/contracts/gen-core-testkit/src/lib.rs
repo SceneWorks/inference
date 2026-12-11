@@ -48,6 +48,8 @@ pub mod captioner;
 pub mod h3_image_refmod_probe;
 pub mod h3_memory;
 pub mod host;
+pub mod ideogram_4_6_probe;
+pub mod ideogram_4_6_training_probe;
 pub mod memory_strategy;
 pub mod moss_training_fixture;
 pub mod moss_training_probe;

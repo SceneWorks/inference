@@ -6,6 +6,48 @@
     "candle-audio-yue2::snapshot::verify_component"
   ],
   "readers": {
+    "candle-gen::train::dataset::decode_rgb_oriented/ImageReader::open": {
+      "role": "reference",
+      "grades": [
+        "reader-binding"
+      ]
+    },
+    "candle-gen-ideogram::adapters_dev::open_adapter/File::open": {
+      "role": "model-weights",
+      "grades": [
+        "reader-binding"
+      ]
+    },
+    "mlx-gen-ideogram::DevAdapters::install": {
+      "role": "artifact-input",
+      "grades": [
+        "reader-binding"
+      ]
+    },
+    "gen-core-family::ideogram_4_6::magic_prompt::read_metadata": {
+      "role": "configuration",
+      "grades": [
+        "reader-binding"
+      ]
+    },
+    "mlx-gen-ideogram::magic_prompt::read_json": {
+      "role": "configuration",
+      "grades": [
+        "reader-binding"
+      ]
+    },
+    "mlx-gen-ideogram::magic_prompt::load/chat_template": {
+      "role": "tokenizer",
+      "grades": [
+        "reader-binding"
+      ]
+    },
+    "core-llm::template::JinjaChatTemplate::from_template_file/read_to_string": {
+      "role": "tokenizer",
+      "grades": [
+        "reader-binding"
+      ]
+    },
     "candle-audio-acestep::config::read_json": {
       "role": "configuration",
       "grades": [

@@ -459,6 +459,13 @@ impl CheckpointReadAccounting {
                     "fp8_e5m2"
                 }
                 TensorCodecSpec::ScalarFp8 { .. } => "fp8_e4m3",
+                TensorCodecSpec::WeightOnly {
+                    nf4_source: None, ..
+                } => "fp8_e4m3_rowwise_w8a16",
+                TensorCodecSpec::WeightOnly {
+                    nf4_source: Some(_),
+                    ..
+                } => "bitsandbytes_nf4",
                 TensorCodecSpec::RowwiseFp8 { .. } => "fp8_e4m3_rowwise",
                 TensorCodecSpec::Mxfp8 { .. } => "mxfp8",
                 TensorCodecSpec::ConvRotInt8 { .. } => "convrot_int8",

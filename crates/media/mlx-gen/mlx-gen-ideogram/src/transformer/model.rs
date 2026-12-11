@@ -6,8 +6,8 @@
 //! positions carry the patchified noise latents (`input_proj`). Both streams live in one sequence,
 //! mixed every block by full (segment-masked) attention + interleaved 3D MRoPE.
 
-use mlx_rs::ops::{add, multiply};
-use mlx_rs::Array;
+use mlx_rs::ops::{add, concatenate_axis, multiply, split_sections, zeros};
+use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear, LinearFacts};
 use mlx_gen::array::host_i32;
@@ -26,6 +26,7 @@ use super::block::Ideogram4Block;
 use super::mrope::Ideogram4MRoPE;
 use super::{join, lin};
 use crate::config::Ideogram4DitConfig;
+use crate::loader::ComponentSource;
 
 /// Token role constants (upstream `ideogram4.constants`).
 const OUTPUT_IMAGE_INDICATOR: i32 = 2;
@@ -39,6 +40,7 @@ pub struct Ideogram4Transformer {
     t_mlp_out: mlx_gen::adapters::AdaptableLinear,
     adaln_proj: mlx_gen::adapters::AdaptableLinear,
     embed_image_indicator: TokenEmbedding,
+    reference: Option<ReferenceProjection>,
     rotary_emb: Ideogram4MRoPE,
     layers: Vec<Ideogram4Block>,
     num_layers: usize,
@@ -50,55 +52,76 @@ pub struct Ideogram4Transformer {
     t_emb_dim: usize,
 }
 
+struct ReferenceProjection {
+    latent: AdaptableLinear,
+    indicator: TokenEmbedding,
+}
+
 impl Ideogram4Transformer {
     pub fn from_weights(w: &Weights, prefix: &str, cfg: &Ideogram4DitConfig) -> Result<Self> {
-        let p = |n: &str| join(prefix, n);
-        let head_dim = cfg.emb_dim / cfg.num_heads;
-        let mut layers = Vec::with_capacity(cfg.num_layers as usize);
-        for i in 0..cfg.num_layers {
-            layers.push(Ideogram4Block::from_weights(
-                w,
-                &p(&format!("layers.{i}")),
-                cfg.num_heads,
-                head_dim,
-                cfg.norm_eps,
-            )?);
-        }
-        Ok(Self {
-            input_proj: lin(w, &p("input_proj"), true)?,
-            llm_cond_norm: w.require(&p("llm_cond_norm.weight"))?.clone(),
-            llm_cond_proj: lin(w, &p("llm_cond_proj"), true)?,
-            t_mlp_in: lin(w, &p("t_embedding.mlp_in"), true)?,
-            t_mlp_out: lin(w, &p("t_embedding.mlp_out"), true)?,
-            adaln_proj: lin(w, &p("adaln_proj"), true)?,
-            embed_image_indicator: TokenEmbedding::Dense(
-                w.require(&p("embed_image_indicator.weight"))?.clone(),
-            ),
-            rotary_emb: Ideogram4MRoPE::new(head_dim, cfg.rope_theta, cfg.mrope_section),
-            num_layers: layers.len(),
-            layers,
-            block_stream: None,
-            final_norm_eps: 1e-6,
-            final_adaln: lin(w, &p("final_layer.adaln_modulation"), true)?,
-            final_linear: lin(w, &p("final_layer.linear"), true)?,
-            t_emb_dim: cfg.emb_dim as usize,
-        })
+        Self::from_layout(w, None, prefix, cfg, false)
     }
 
-    /// Construct a deferred/streamed [`Ideogram4Transformer`] whose non-block trunk is loaded from
-    /// `w` while `layers.{0..cfg.num_layers}` remain un-materialized and are reopened window by
-    /// window from `source` through [`MlxBlockStack`] (OPT-10).
+    /// Construct a deferred transformer. Non-block weights stay resident while the layer stack
+    /// is reopened window by window through the shared MLX block runner.
     pub fn from_weights_streamed(
         w: &Weights,
         source: WeightsSource,
         prefix: &str,
         cfg: &Ideogram4DitConfig,
     ) -> Result<Self> {
+        Self::from_layout(w, Some(ComponentSource::Legacy(source)), prefix, cfg, false)
+    }
+
+    pub(crate) fn from_layout(
+        w: &Weights,
+        source: Option<ComponentSource>,
+        prefix: &str,
+        cfg: &Ideogram4DitConfig,
+        ideogram_46: bool,
+    ) -> Result<Self> {
         let p = |n: &str| join(prefix, n);
         let head_dim = cfg.emb_dim / cfg.num_heads;
-        let on_disk_quantized = crate::residency::has_packed_layer_weights(w, prefix);
-        let stream =
-            crate::residency::IdeogramBlockStream::new(source, prefix, *cfg, on_disk_quantized);
+        let num_layers = cfg.num_layers as usize;
+        let (layers, block_stream) = if let Some(source) = source {
+            let on_disk_quantized = crate::residency::has_packed_layer_weights(w, prefix);
+            let stream = crate::residency::IdeogramBlockStream::from_layout(
+                source,
+                prefix,
+                *cfg,
+                on_disk_quantized,
+                ideogram_46,
+            );
+            (Vec::new(), Some(stream))
+        } else {
+            let mut layers = Vec::with_capacity(num_layers);
+            for i in 0..num_layers {
+                layers.push(Ideogram4Block::from_layout(
+                    w,
+                    &p(&format!("layers.{i}")),
+                    cfg.num_heads,
+                    head_dim,
+                    cfg.norm_eps,
+                    ideogram_46,
+                )?);
+            }
+            (layers, None)
+        };
+        let reference = if ideogram_46 {
+            Some(ReferenceProjection {
+                latent: lin(w, &p("ref_latent_proj"), true)?,
+                indicator: TokenEmbedding::Dense(
+                    w.require(&p("reference_latent_indicator.weight"))?.clone(),
+                ),
+            })
+        } else {
+            None
+        };
+        let rotary_emb = if ideogram_46 {
+            Ideogram4MRoPE::new_46(head_dim, cfg.rope_theta, cfg.mrope_section)
+        } else {
+            Ideogram4MRoPE::new(head_dim, cfg.rope_theta, cfg.mrope_section)
+        };
         Ok(Self {
             input_proj: lin(w, &p("input_proj"), true)?,
             llm_cond_norm: w.require(&p("llm_cond_norm.weight"))?.clone(),
@@ -109,10 +132,11 @@ impl Ideogram4Transformer {
             embed_image_indicator: TokenEmbedding::Dense(
                 w.require(&p("embed_image_indicator.weight"))?.clone(),
             ),
-            rotary_emb: Ideogram4MRoPE::new(head_dim, cfg.rope_theta, cfg.mrope_section),
-            num_layers: stream.num_layers(),
-            layers: Vec::new(),
-            block_stream: Some(stream),
+            reference,
+            rotary_emb,
+            num_layers,
+            layers,
+            block_stream,
             final_norm_eps: 1e-6,
             final_adaln: lin(w, &p("final_layer.adaln_modulation"), true)?,
             final_linear: lin(w, &p("final_layer.linear"), true)?,
@@ -192,6 +216,14 @@ impl Ideogram4Transformer {
             .with_downscale_freq_shift(1.0)
             .with_scale(1e4);
         let emb = timestep_sincos_with_spec(t, self.t_emb_dim, &spec)?;
+        let emb = match self
+            .reference
+            .as_ref()
+            .and_then(|_| self.t_mlp_in.compute_dtype())
+        {
+            Some(dtype) => emb.as_dtype(dtype)?,
+            None => emb,
+        };
         let h = silu(&self.t_mlp_in.forward(&emb)?)?;
         self.t_mlp_out.forward(&h)
     }
@@ -257,9 +289,68 @@ impl Ideogram4Transformer {
         Ok(PreparedConditioning {
             cos,
             sin,
-            img_mask,
+            image_input: ImageInput::Masked(img_mask),
             llm_stream,
             indicator_emb,
+            reference: None,
+        })
+    }
+
+    /// Build [text, ordered references, output image] conditioning for one unpadded sample.
+    /// Each projection only sees its own tokens. Padding after projection keeps masked bias
+    /// rows zero without ever allocating an L × 53,248 padded text tensor.
+    pub(crate) fn prepare_46(
+        &self,
+        text: &Array,
+        reference_tokens: Option<&Array>,
+        position_ids: &Array,
+        image_tokens: i32,
+    ) -> Result<PreparedConditioning> {
+        let ref_projection = self.reference.as_ref().ok_or_else(|| {
+            Error::Unsupported("Ideogram 4.6 reference projections were not loaded".into())
+        })?;
+        let dtype = self.input_proj.compute_dtype().unwrap_or(Dtype::Bfloat16);
+        let num_text = text.shape()[1];
+        let num_ref = reference_tokens.map_or(0, |array| array.shape()[1]);
+        let cond_tokens = num_text + num_ref;
+        let num_all = cond_tokens + image_tokens;
+        let hidden = self.t_emb_dim as i32;
+        let padding = |n| -> Result<Array> { Ok(zeros::<f32>(&[1, n, hidden])?.as_dtype(dtype)?) };
+
+        let text = rms_norm(&text.as_dtype(dtype)?, &self.llm_cond_norm, 1e-6)?;
+        let text = self.llm_cond_proj.forward(&text)?;
+        let llm_stream = concatenate_axis(&[&text, &padding(num_ref + image_tokens)?], 1)?;
+        let ref_stream = match reference_tokens {
+            Some(latents) => {
+                let latents = ref_projection.latent.forward(&latents.as_dtype(dtype)?)?;
+                Some(concatenate_axis(
+                    &[&padding(num_text)?, &latents, &padding(image_tokens)?],
+                    1,
+                )?)
+            }
+            None => None,
+        };
+        let role_ids = |start, end| {
+            let ids: Vec<i32> = (0..num_all)
+                .map(|i| i32::from(i >= start && i < end))
+                .collect();
+            Array::from_slice(&ids, &[1, num_all])
+        };
+        let (cos, sin) = self.rotary_emb.forward(position_ids)?;
+        Ok(PreparedConditioning {
+            cos: cos.as_dtype(dtype)?,
+            sin: sin.as_dtype(dtype)?,
+            image_input: ImageInput::Suffix { cond_tokens, dtype },
+            llm_stream,
+            indicator_emb: self
+                .embed_image_indicator
+                .forward(&role_ids(cond_tokens, num_all))?,
+            reference: Some(PreparedReference {
+                stream: ref_stream,
+                indicator: ref_projection
+                    .indicator
+                    .forward(&role_ids(num_text, cond_tokens))?,
+            }),
         })
     }
 
@@ -287,19 +378,66 @@ impl Ideogram4Transformer {
         attention_plan: AttentionPlan<'_>,
         block_window: Option<(usize, &CancelFlag)>,
     ) -> Result<Array> {
-        let x = multiply(x, &prep.img_mask)?;
-        let x = multiply(&self.input_proj.forward(&x)?, &prep.img_mask)?;
+        self.forward_with_training(x, t, prep, mask, attention_plan, block_window, None)
+    }
 
-        let t_cond = self.t_embedding(t)?.expand_dims(1)?; // [B,1,emb]
+    // Keep the established forward inputs intact for both autograd and inference.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_with_training(
+        &self,
+        x: &Array,
+        t: &Array,
+        prep: &PreparedConditioning,
+        mask: Option<&Array>,
+        attention_plan: AttentionPlan<'_>,
+        block_window: Option<(usize, &CancelFlag)>,
+        checkpoint: Option<&crate::training::step::Checkpoint<'_>>,
+    ) -> Result<Array> {
+        let (x, t) = match &prep.image_input {
+            ImageInput::Masked(mask) => {
+                let masked = multiply(x, mask)?;
+                (
+                    multiply(&self.input_proj.forward(&masked)?, mask)?,
+                    t.clone(),
+                )
+            }
+            ImageInput::Suffix { cond_tokens, dtype } => {
+                let x = self.input_proj.forward(&x.as_dtype(*dtype)?)?;
+                let padding =
+                    zeros::<f32>(&[1, *cond_tokens, self.t_emb_dim as i32])?.as_dtype(*dtype)?;
+                (concatenate_axis(&[&padding, &x], 1)?, t.as_dtype(*dtype)?)
+            }
+        };
+
+        let t_cond = self.t_embedding(&t)?.expand_dims(1)?; // [B,1,emb]
         let adaln_input = silu(&self.adaln_proj.forward(&t_cond)?)?; // [B,1,adaln]
 
         // `(x + llm_stream) + indicator_emb` — the exact addition order the pre-hoist body used, now
         // reading the once-built step-invariant tensors from `prep` (F-151).
         let mut h = add(&x, &prep.llm_stream)?;
+        if let Some(stream) = prep
+            .reference
+            .as_ref()
+            .and_then(|reference| reference.stream.as_ref())
+        {
+            h = add(&h, stream)?;
+        }
         h = add(&h, &prep.indicator_emb)?;
+        if let Some(reference) = &prep.reference {
+            h = add(&h, &reference.indicator)?;
+        }
 
         let stack_layout = self.block_stack_layout();
-        if stack_layout.total_blocks() > 0 {
+        if let Some(train) = checkpoint {
+            h = train.blocks(
+                &self.layers,
+                h,
+                &adaln_input,
+                &prep.cos,
+                &prep.sin,
+                attention_plan.budget,
+            )?;
+        } else if stack_layout.total_blocks() > 0 {
             let stack = MlxBlockStack::new(stack_layout)?;
             let default_cancel = CancelFlag::default();
             // A deferred/streamed transformer whose caller passes `block_window = None` defaults
@@ -320,7 +458,7 @@ impl Ideogram4Transformer {
                         0,
                         &self.layers,
                         &BlockStackConfig::resident_default(),
-                        &default_cancel,
+                        attention_plan.cancel.unwrap_or(&default_cancel),
                         h,
                         &mut hooks,
                         |layer, hidden, _kv, _ctx| {
@@ -373,6 +511,11 @@ impl Ideogram4Transformer {
             };
         }
 
+        // 4.6 only uses the output image velocities. The final layer is token-local, so
+        // discard the other rows after the last attention block and before projecting.
+        if let ImageInput::Suffix { cond_tokens, .. } = &prep.image_input {
+            h = split_sections(&h, &[*cond_tokens], 1)?.swap_remove(1);
+        }
         // Final layer: scale = 1 + adaln(silu(c)); linear(layernorm_no_affine(h) · scale).
         let scale = self.final_adaln.forward(&silu(&adaln_input)?)?;
         let normed = layer_norm_no_affine(&h, self.final_norm_eps)?;
@@ -388,9 +531,20 @@ impl Ideogram4Transformer {
 pub struct PreparedConditioning {
     cos: Array,
     sin: Array,
-    img_mask: Array,
+    image_input: ImageInput,
     llm_stream: Array,
     indicator_emb: Array,
+    reference: Option<PreparedReference>,
+}
+
+struct PreparedReference {
+    stream: Option<Array>,
+    indicator: Array,
+}
+
+enum ImageInput {
+    Masked(Array),
+    Suffix { cond_tokens: i32, dtype: Dtype },
 }
 
 /// Adapter (LoRA) host map for the Ideogram 4 DiT — the key→`AdaptableLinear` resolution the shared
@@ -414,6 +568,10 @@ impl AdaptableHost for Ideogram4Transformer {
             }
             // Globals (not TurboTime targets; covered for a full-surface Ideogram LoRA).
             ["input_proj"] => Some(&mut self.input_proj),
+            ["ref_latent_proj"] => self
+                .reference
+                .as_mut()
+                .map(|reference| &mut reference.latent),
             ["llm_cond_proj"] => Some(&mut self.llm_cond_proj),
             ["t_embedding", "mlp_in"] => Some(&mut self.t_mlp_in),
             ["t_embedding", "mlp_out"] => Some(&mut self.t_mlp_out),
@@ -441,6 +599,9 @@ impl AdaptableHost for Ideogram4Transformer {
             for (i, layer) in self.layers.iter().enumerate() {
                 out.extend(prefixed_paths(&format!("layers.{i}"), layer));
             }
+        }
+        if self.reference.is_some() {
+            out.push("ref_latent_proj".to_owned());
         }
         out.extend(
             [

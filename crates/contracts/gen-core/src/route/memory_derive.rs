@@ -630,6 +630,7 @@ impl RoutePhaseFactsSpec {
             architecture: self.architecture,
             staged_weights: self.staged_weights,
             transformer_stream: None,
+            autoencoder: None,
             decoder_workspace: self.decoder_workspace.map(|w| w.to_facts()),
             native_quant: None,
         }

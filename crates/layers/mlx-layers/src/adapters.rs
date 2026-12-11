@@ -818,10 +818,19 @@ impl LinearBase {
 
 type PhaseAdapterBinding = (PhaseAdapterScale, std::ops::Range<usize>);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PeftPrecision {
+    #[default]
+    Base,
+    FactorInput,
+    FactorSum,
+}
+
 /// Frozen inference residuals, optional phase bindings, and ordered dense folds (`WGT-3`) for a
 /// re-opened projection in a block-streamed model.
 #[derive(Clone)]
 pub struct AdapterStack {
+    peft_precision: PeftPrecision,
     adapters: Vec<Adapter>,
     phase_bindings: Vec<PhaseAdapterBinding>,
     ordered_folds: Vec<OrderedFoldOp>,
@@ -882,9 +891,8 @@ pub struct AdaptableLinear {
     /// `install_training_lokr`) and every family's gradient-checkpoint recompute go through this
     /// method, so the train/recompute consistency invariant is preserved by construction.
     training_residual: bool,
-    /// When true (`push_peft_lora`), cast `x` to each LoRA adapter `A`'s dtype before running the
-    /// low-rank residual, matching HuggingFace PEFT `LoraLayer.forward`.
-    peft_input_cast: bool,
+    /// Each PEFT path selects its input and accumulation dtype explicitly.
+    peft_precision: PeftPrecision,
 }
 
 impl std::fmt::Debug for AdaptableLinear {
@@ -894,7 +902,7 @@ impl std::fmt::Debug for AdaptableLinear {
             .field("quantized", &self.is_quantized())
             .field("adapter_count", &self.adapters.len())
             .field("ordered_fold_count", &self.ordered_folds().len())
-            .field("peft_input_cast", &self.peft_input_cast)
+            .field("peft_precision", &self.peft_precision)
             .finish()
     }
 }
@@ -913,7 +921,7 @@ impl AdaptableLinear {
             extras: None,
             active_pass: std::cell::Cell::new(0),
             training_residual: false,
-            peft_input_cast: false,
+            peft_precision: PeftPrecision::Base,
         }
     }
 
@@ -1027,7 +1035,14 @@ impl AdaptableLinear {
     /// Stack a PEFT LoRA residual (`a = Aᵀ [in, rank]`, `b = Bᵀ [rank, out]`, `scale`) and cast
     /// forward inputs to each `A` factor's dtype, matching HuggingFace PEFT `LoraLayer.forward`.
     pub fn push_peft_lora(&mut self, a: Array, b: Array, scale: f32) {
-        self.peft_input_cast = true;
+        self.peft_precision = PeftPrecision::FactorInput;
+        self.push(Adapter::Lora { a, b, scale });
+    }
+
+    /// PyTorch PEFT computes its learned projection and sum in factor precision before
+    /// converting the final result back to the frozen base output dtype.
+    pub fn push_peft_lora_fp32(&mut self, a: Array, b: Array, scale: f32) {
+        self.peft_precision = PeftPrecision::FactorSum;
         self.push(Adapter::Lora { a, b, scale });
     }
 
@@ -1068,7 +1083,7 @@ impl AdaptableLinear {
         }
         self.active_pass.set(0);
         self.training_residual = false;
-        self.peft_input_cast = false;
+        self.peft_precision = PeftPrecision::Base;
     }
 
     /// Clear all installed adapters and reset pass state back to the bare frozen base.
@@ -1077,7 +1092,7 @@ impl AdaptableLinear {
         self.extras = None;
         self.active_pass.set(0);
         self.training_residual = false;
-        self.peft_input_cast = false;
+        self.peft_precision = PeftPrecision::Base;
     }
 
     /// Select the active multi-pass index (e.g. distilled stage pass) when no explicit
@@ -1145,7 +1160,7 @@ impl AdaptableLinear {
         }
         self.active_pass.set(0);
         self.training_residual = true;
-        self.peft_input_cast = false;
+        self.peft_precision = PeftPrecision::Base;
     }
 
     pub fn adapters(&self) -> &[Adapter] {
@@ -1174,6 +1189,7 @@ impl AdaptableLinear {
     /// weights for windowed execution.
     pub fn snapshot_adapter_stack(&self) -> AdapterStack {
         AdapterStack {
+            peft_precision: self.peft_precision,
             adapters: self.adapters.clone(),
             phase_bindings: self.phase_bindings().to_vec(),
             ordered_folds: self.ordered_folds().to_vec(),
@@ -1192,6 +1208,7 @@ impl AdaptableLinear {
     /// Restore inference residuals on a reopened base, retaining their slot bindings.
     pub fn restore_adapter_stack(&mut self, stack: &AdapterStack) {
         self.set_adapters(stack.adapters.clone());
+        self.peft_precision = stack.peft_precision;
         if !stack.phase_bindings.is_empty() {
             self.extras_mut()
                 .phase_bindings
@@ -1725,6 +1742,7 @@ impl AdaptableLinear {
         mut out: Array,
         scales: Option<&ScaleContext<'_>>,
     ) -> Result<Array> {
+        let base_dtype = out.dtype();
         let pass = scales.map_or_else(|| self.active_pass.get(), |ctx| ctx.pass);
         for (idx, adapter) in self.adapters.iter().enumerate() {
             // sc-15265 rule 0 — the TRAINING exemption. A training stack
@@ -1769,6 +1787,9 @@ impl AdaptableLinear {
             let eff_scale = scales.map_or(base_scale, |ctx| ctx.scale_for(idx, base_scale));
             out = self.accumulate_residual(x, out, adapter, eff_scale)?;
         }
+        if self.peft_precision == PeftPrecision::FactorSum {
+            return Ok(out.as_dtype(base_dtype)?);
+        }
         Ok(out)
     }
 
@@ -1786,19 +1807,22 @@ impl AdaptableLinear {
             return Ok(out);
         }
         let casted;
-        let adapter_x = match (self.peft_input_cast, adapter) {
-            (true, Adapter::Lora { a, .. }) if x.dtype() != a.dtype() => {
+        let adapter_x = match (self.peft_precision, adapter) {
+            (PeftPrecision::FactorInput | PeftPrecision::FactorSum, Adapter::Lora { a, .. })
+                if x.dtype() != a.dtype() =>
+            {
                 casted = x.as_dtype(a.dtype())?;
                 &casted
             }
             _ => x,
         };
         let residual = adapter.residual_with_scale(adapter_x, scale)?;
-        let residual = if residual.dtype() == out.dtype() {
-            residual
-        } else {
-            residual.as_dtype(out.dtype())?
-        };
+        let residual =
+            if self.peft_precision == PeftPrecision::FactorSum || residual.dtype() == out.dtype() {
+                residual
+            } else {
+                residual.as_dtype(out.dtype())?
+            };
         Ok(add(&out, &residual)?)
     }
 
@@ -1815,9 +1839,13 @@ impl AdaptableLinear {
             return self.forward(x);
         };
         let mut out = self.base.forward(x)?;
+        let base_dtype = out.dtype();
         for index in selected_adapter_indices(self.phase_bindings(), selection) {
             let adapter = &self.adapters[index];
             out = self.accumulate_residual(x, out, adapter, adapter.default_scale())?;
+        }
+        if self.peft_precision == PeftPrecision::FactorSum {
+            return Ok(out.as_dtype(base_dtype)?);
         }
         Ok(out)
     }

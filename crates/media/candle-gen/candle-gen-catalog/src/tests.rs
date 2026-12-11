@@ -503,6 +503,7 @@ fn every_registered_generator_advertises_its_exact_latent_space() {
             "flux" | "chroma" | "z-image" | "pulid" => Some(&FLUX1_LATENT_SPACE),
             "stable-diffusion-3" => Some(&SD3_LATENT_SPACE),
             "sdxl" | "kolors" | "instantid" => Some(&SDXL_LATENT_SPACE),
+            "ideogram" if descriptor.id == "ideogram_4_6_dev" => None,
             "flux2" | "ideogram" => Some(&FLUX2_PACKED_LATENT_SPACE),
             // FLUX 3's packed 16× latent (its own autoencoder with BatchNorm-stat tokens)
             // has no shared decoder consumer, so nothing is advertised (sc-26235).
@@ -1180,6 +1181,7 @@ fn complete_catalog_has_stable_conforming_surface() {
             "flux3_klein_base",
             "ideogram_4",
             "ideogram_4_turbo",
+            "ideogram_4_6_dev",
             "instantid",
             "iris_3b",
             "kolors",
@@ -1298,8 +1300,8 @@ fn complete_catalog_has_stable_conforming_surface() {
         .chain(&text_embedders)
         .chain(&transforms)
         .collect();
-    assert_eq!(distinct.len(), 82);
-    assert_eq!(super::provider_components().len(), 78);
+    assert_eq!(distinct.len(), 83);
+    assert_eq!(super::provider_components().len(), 79);
 }
 
 /// The manifest emitter runs on **this** catalog's three slices, and its output is
@@ -1501,6 +1503,7 @@ fn catalog_attention_routing_covers_every_provider() {
         ("mochi_1", Some((false, false))),
         ("sensenova_u1_8b", Some((false, false))),
         ("ideogram_4", Some((false, false))),
+        ("ideogram_4_6_dev", Some((false, false))),
         ("qwen_image_2_1", Some((true, false))),
         ("kolors", Some((true, true))),
         // The control / edit / IP-Adapter routes ride their base model's shared attention.
@@ -2564,6 +2567,7 @@ fn slice_c_migrated_routes_derive_memory_contracts_without_legacy_fixtures() {
         "flux3_klein",
         "flux3_klein_base",
         "ideogram_4",
+        "ideogram_4_6_dev",
         "ideogram_4_turbo",
         "iris_3b",
         "iris_3b_depth",

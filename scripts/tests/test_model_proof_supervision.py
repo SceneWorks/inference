@@ -1,4 +1,6 @@
 """CPU-only host policy and inherited lease supervision; no NN/device/model execution."""
+from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,6 +12,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts import media_campaign_supervisor as safety
+from scripts.ci.model_inference_proofs import prepare_ideogram_affine
 from scripts.tests.test_media_campaign_supervisor import Probe, FixtureDeadlineClock, published_fixture_pid
 
 
@@ -59,6 +62,42 @@ class HostOnlyPolicies(unittest.TestCase):
                 self.assertIsNone(result.gpu_free_at_launch)
             finally:
                 os.close(fd)
+
+    def test_ideogram_affine_pack_precedes_the_device_claim(self):
+        @dataclass
+        class CpuCompletion:
+            returncode: int = 0
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            work = root / 'private'
+            work.mkdir()
+            path = root / 'policy.json'
+            path.write_text(json.dumps(data('windows-cpu')), encoding='utf-8')
+            policy = safety.load_policy(path)
+            source = root / 'pinned-bf16'
+            env = {'IDEOGRAM_4_6_SNAPSHOT': str(source), 'CUDA_VISIBLE_DEVICES': 'original-card'}
+            row = {'package': 'candle-gen-ideogram', 'target': 'integration',
+                   'fqn': 'ideogram_4_6_real_weights::verifies_registered_q8_generation_and_edit'}
+            manifest = b'{"tier":"q8"}'
+
+            def stage(argv, **options):
+                self.assertEqual(argv[-3:], [str(source), str(work / 'ideogram-affine-pack'), 'q8'])
+                self.assertEqual(options['policy'].backend, 'windows-cpu')
+                self.assertEqual(options['env']['CUDA_VISIBLE_DEVICES'], '-1')
+                self.assertFalse(options['require_gpu_sample'])
+                self.assertTrue(options['reap_metadata_descendants'])
+                pack = Path(argv[-2])
+                pack.mkdir()
+                (pack / 'ideogram-affine-pack.json').write_bytes(manifest)
+                return CpuCompletion()
+
+            receipt = prepare_ideogram_affine(row, env, work, policy, stage)
+            self.assertEqual(env['CUDA_VISIBLE_DEVICES'], 'original-card')
+            self.assertEqual(env['IDEOGRAM_4_6_AFFINE_PACK'], str(work / 'ideogram-affine-pack'))
+            self.assertEqual(receipt['manifest_sha256'], hashlib.sha256(manifest).hexdigest())
+            other = dict(row, fqn='ideogram_4_6_real_weights::verifies_registered_generation_and_edit')
+            self.assertIsNone(prepare_ideogram_affine(other, env, work, policy, stage))
 
     def test_gpu_sample_requirement_is_explicit_boolean(self):
         with tempfile.TemporaryDirectory() as temporary:

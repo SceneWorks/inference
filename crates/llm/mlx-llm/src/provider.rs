@@ -3522,6 +3522,52 @@ impl LlamaProvider {
         }
     }
 
+    /// Build a Qwen3-VL image/text provider from independently bound decoder and vision
+    /// weights. The caller supplies the exact packaged chat template, processor and EOS ids.
+    pub fn from_qwen3_vl_parts(
+        model: CausalLm,
+        tower: Qwen35VisionModel,
+        processor: Qwen35ImageProcessor,
+        tokenizer: Tokenizer,
+        template: JinjaChatTemplate,
+        stop_tokens: Vec<i32>,
+    ) -> CoreResult<Self> {
+        if model.config().architecture != Architecture::Qwen3Vl {
+            return Err(CoreError::Load(
+                "expected an independently bound Qwen3-VL decoder".into(),
+            ));
+        }
+        let token = |text: &str| -> CoreResult<i32> {
+            let ids = tokenizer.encode(text, false)?;
+            match ids.as_slice() {
+                &[id] => {
+                    i32::try_from(id).map_err(|_| CoreError::Load(format!("invalid token {text}")))
+                }
+                _ => Err(CoreError::Load(format!("missing single token {text}"))),
+            }
+        };
+        let image_token_id = token("<|image_pad|>")?;
+        let vision_start_token_id = token("<|vision_start|>")?;
+        let video_token_id = token("<|video_pad|>")?;
+        let spatial_merge_size = tower.config().spatial_merge_size;
+        let mut descriptor = descriptor_for(model.config());
+        descriptor.capabilities.supports_vision = true;
+        descriptor.capabilities.supports_lora_adapter = false;
+        let mut provider = Self::from_parts(model, tokenizer, stop_tokens);
+        provider.descriptor = descriptor;
+        provider.template = Box::new(template);
+        provider.prefix = RefCell::new(PrefixCache::with_budget(0));
+        provider.vision = Some(Qwen35Vision {
+            tower: VisionTower::resident(tower),
+            processor,
+            vision_start_token_id: Some(vision_start_token_id),
+            image_token_id,
+            video_token_id,
+            spatial_merge_size,
+        });
+        Ok(provider)
+    }
+
     /// Build the multimodal prefill: encode each visual (image or video) in **document order**
     /// (preprocess → ViT → merged rows), expand the rendered `image_pad` / `video_pad` placeholders to
     /// the per-visual / per-frame token counts, splice the features into the token embeds, and compute

@@ -24,22 +24,13 @@
 //! IDEOGRAM_PREVIEW_VAE=...\bf16\vae\model.safetensors
 //! IDEOGRAM_FLUX2_FIT_VAE=...\models--black-forest-labs--FLUX.2-klein-9B\snapshots\<rev>\vae\diffusion_pytorch_model.safetensors
 //! IDEOGRAM_PREVIEW_ARTIFACT_DIR=E:\out\sc-16955
-//!   cargo test -p candle-gen-ideogram --release --features cuda --test preview_real_weights
-//!     -- --ignored --nocapture
+//!   cargo test -p candle-gen-ideogram --release --features cuda --test integration \
+//!     -- preview_real_weights:: --ignored --nocapture
 //! ```
 //!
 //! Every input is **required** by the row that uses it: a row that early-returns on an unset variable
 //! still reports SUCCESS, and in a run log a skipped gate is indistinguishable from one that ran and
 //! proved something. Asking for `--ignored` is already the opt-in.
-// Private opt-in model-proof plumbing; feature-OFF observers expand to the original expression.
-#[macro_use]
-#[path = "../../../../llm/test-support/model_proof.rs"]
-mod model_proof;
-const _: fn() = || {
-    let _: std::result::Result<candle_gen::candle_core::Tensor, ()> =
-        __model_proof_output!(std::result::Result::<candle_gen::candle_core::Tensor, ()>::Err(()));
-};
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -506,6 +497,6 @@ fn ideogram_preview_frames_evolve_toward_the_final_image() {
 
     #[cfg(feature = "model-inference-proof")]
     println!(
-        "\nMODEL_INFERENCE_BODY_COMPLETED ideogram_preview_frames_evolve_toward_the_final_image"
+        "\nMODEL_INFERENCE_BODY_COMPLETED preview_real_weights::ideogram_preview_frames_evolve_toward_the_final_image"
     );
 }

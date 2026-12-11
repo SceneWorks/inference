@@ -1,3 +1,4 @@
+#if __CUDA_ARCH__ >= 890 && !defined(SCENEWORKS_NF4_ONLY)
 // E4M3FN saturating round-to-nearest-even, available on sm_89 and later.
 extern "C" __global__ void scalar_fp8_quantize(const float* x, unsigned char* codes,
                                                 float scale, unsigned int len) {
@@ -65,6 +66,8 @@ __device__ __forceinline__ unsigned fp8_pair_to_f16(unsigned short codes, unsign
     return value;
 }
 
+#endif
+
 __device__ __forceinline__ float f16_bits_to_f32(unsigned short bits) {
     float value;
     asm("cvt.f32.f16 %0, %1;" : "=f"(value) : "h"(bits));
@@ -82,6 +85,7 @@ __device__ __forceinline__ unsigned short round_to_16(float value) {
     return bits;
 }
 
+#if __CUDA_ARCH__ >= 890 && !defined(SCENEWORKS_NF4_ONLY)
 template <bool BF16>
 __device__ __forceinline__ unsigned weight_pair_16(const unsigned char* codes, float scale,
                                                    unsigned e5m2) {
@@ -227,3 +231,97 @@ extern "C" __global__ void mxfp8_activation(const float* x, unsigned char* codes
         scales[atom*512 + (row%32)*16 + ((row%128)/32)*4 + col_block%4] = amax == 0.f ? 0 : (unsigned char)exp;
     }
 }
+
+#endif
+
+// Complete rows from a packed matrix feed the ordinary floating GEMM.
+// mode: 0 E4M3FN W8A16, 1 NF4 batched.
+__device__ __forceinline__ float publisher_round(float value, unsigned dtype) {
+    if (dtype == 0) return value;
+    if (dtype == 1) return __uint_as_float((unsigned)round_to_16<true>(value) << 16);
+    return f16_bits_to_f32(round_to_16<false>(value));
+}
+
+__device__ __forceinline__ unsigned publisher_nf4_code(const unsigned char* codes, unsigned long long pos) {
+    const unsigned byte = codes[pos / 2];
+    return (pos & 1) ? (byte & 15) : (byte >> 4);
+}
+
+__device__ __forceinline__ void publisher_store(void* output, unsigned index, float value, unsigned dtype) {
+    if (dtype == 0) static_cast<float*>(output)[index] = value;
+    else static_cast<unsigned short*>(output)[index] = dtype == 1
+        ? round_to_16<true>(value) : round_to_16<false>(value);
+}
+
+extern "C" __global__ void publisher_weight_tile(const unsigned char* codes, const float* scales,
+    const float* codebook, void* output, unsigned long long start, unsigned count, unsigned cols,
+    unsigned mode, unsigned source_dtype, unsigned output_dtype) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const unsigned long long pos = start + i;
+    float value;
+    if (mode == 0) {
+#if __CUDA_ARCH__ >= 890 && !defined(SCENEWORKS_NF4_ONLY)
+        const unsigned pair = fp8_pair_to_f16(codes[pos], 0);
+        value = f16_bits_to_f32((unsigned short)pair) * publisher_round(scales[pos / cols], output_dtype);
+#else
+        // The host only selects the E4M3 mode when the device supports it.
+        asm volatile("trap;");
+        return;
+#endif
+    } else {
+        const float c = codebook[publisher_nf4_code(codes, pos)];
+        value = publisher_round(c * scales[pos / 64], source_dtype);
+    }
+    publisher_store(output, i, value, output_dtype);
+}
+
+#if defined(SCENEWORKS_NF4_ONLY)
+
+__device__ __forceinline__ float publisher_activation(const void* input, unsigned col, unsigned dtype) {
+    if (dtype == 0) return static_cast<const float*>(input)[col];
+    const unsigned short bits = static_cast<const unsigned short*>(input)[col];
+    if (dtype == 1) return __uint_as_float((unsigned)bits << 16);
+    return f16_bits_to_f32(bits);
+}
+
+// bitsandbytes 0.49.2 (f0e6ca31), kgemm_4bit_inference_naive:
+// one warp per output, 32 consecutive coefficients per lane per iteration.
+// For the low-precision types, both multiplications round to the activation
+// dtype before the CUB-style F32 reduction. K is a multiple of the NF4 block
+// width (64), so each lane's chunk uses one scale and has no partial tail.
+__device__ __forceinline__ float publisher_nf4_lane_sum(const void* input, const unsigned char* codes,
+    const float* scales, const float* codebook, unsigned long long row_start,
+    unsigned cols, unsigned lane, unsigned dtype) {
+    float sum = 0.0f;
+    for (unsigned long long first = lane * 32; first < cols; first += 32 * 32) {
+        const float scale = publisher_round(scales[(row_start + first) / 64], dtype);
+        for (unsigned j = 0; j < 32; ++j) {
+            const unsigned col = (unsigned)first + j;
+            const float code = publisher_round(codebook[publisher_nf4_code(codes, row_start + col)], dtype);
+            const float weight = publisher_round(code * scale, dtype);
+            const float activation = publisher_activation(input, col, dtype);
+            sum = dtype == 0 ? fmaf(activation, weight, sum)
+                             : sum + publisher_round(activation * weight, dtype);
+        }
+    }
+    return sum;
+}
+
+extern "C" __global__ void publisher_nf4_gemv(const void* input, const unsigned char* codes,
+    const float* scales, const float* codebook, void* output, unsigned rows, unsigned cols,
+    unsigned dtype) {
+    const unsigned row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (row >= rows) return;
+    const unsigned lane = threadIdx.x % 32;
+    float sum = publisher_nf4_lane_sum(input, codes, scales, codebook,
+        (unsigned long long)row * cols, cols, lane, dtype);
+    // CUB WarpReduce<float> combines lane pairs in ascending shuffle distance.
+    for (unsigned offset = 1; offset < 32; offset *= 2) {
+        const float right = __shfl_down_sync(0xffffffff, sum, offset);
+        if (lane + offset < 32) sum += right;
+    }
+    if (lane == 0) publisher_store(output, row, sum, dtype);
+}
+
+#endif

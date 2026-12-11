@@ -4285,6 +4285,18 @@ fn prepared_memory_execution_separates_request_reference_count_from_exact_hook_g
     assert!(observer
         .on_enter_phase(MemoryPhase::Denoise, &wrong_id)
         .is_err());
+
+    drop(observer);
+    let handle = MemoryRunHandle::noop(execution).with_request_size((0, 0), (1025, 1023));
+    let auto_sized = GenerationRequest {
+        width: 0,
+        height: 0,
+        ..req.clone()
+    };
+    assert!(handle.execution().validate_request(&auto_sized).is_ok());
+    assert!(handle.execution().validate_request(&req).is_err());
+    assert_eq!(handle.execution().geometry, clip_geometry);
+    assert_eq!(handle.execution().request_output_size, Some((1025, 1023)));
 }
 
 #[test]

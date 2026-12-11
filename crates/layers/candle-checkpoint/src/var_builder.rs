@@ -7,8 +7,8 @@ use candle_core::{DType, Device, Error, Result, Shape, Tensor};
 use candle_nn::linear::NativeLinearWeight;
 use candle_nn::var_builder::SimpleBackend;
 use candle_nn::{Init, VarBuilder};
-use gen_core::checkpoint_codec::LogicalKeyMapping;
 use gen_core::checkpoint_codec::ProjectionSourceHeaders;
+use gen_core::checkpoint_codec::{LogicalKeyMapping, LogicalWeightPlan, WeightOnlyDialect};
 use safetensors::Dtype;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -46,24 +46,38 @@ impl LogicalKeyMapping for SourceMapping {
 /// The same source can serve stock builders and typed models that collect a raw tensor map.
 #[derive(Clone)]
 pub struct ProjectionSource(Arc<LogicalWeightReader>, Arc<SourcePlan>);
+#[derive(Clone)]
+enum SourceHeaders {
+    Conventional(ProjectionSourceHeaders),
+    WeightOnly(WeightOnlyDialect, LogicalWeightPlan),
+}
+
 struct SourcePlan {
     mapping: SourceMapping,
     files: Vec<PathBuf>,
-    headers: ProjectionSourceHeaders,
+    headers: SourceHeaders,
     other_devices: std::sync::Mutex<Vec<Arc<LogicalWeightReader>>>,
 }
 impl SourcePlan {
     fn open(&self, st: Arc<MmapedSafetensors>, dev: &Device) -> Result<Arc<LogicalWeightReader>> {
-        let policy = CandleCodecResidency::probe(dev);
-        let plan = self
-            .headers
-            .compile(&self.mapping, baseline_codec_registry(), &policy)
-            .map_err(Error::wrap)?;
+        let (plan, capability) = match &self.headers {
+            SourceHeaders::Conventional(headers) => {
+                let policy = CandleCodecResidency::probe(dev);
+                let plan = headers
+                    .compile(&self.mapping, baseline_codec_registry(), &policy)
+                    .map_err(Error::wrap)?;
+                (plan, policy.native_execution_capability())
+            }
+            SourceHeaders::WeightOnly(dialect, plan) => (
+                plan.clone(),
+                CandleCodecResidency::weight_only_capability(dev, *dialect)?,
+            ),
+        };
         Ok(Arc::new(LogicalWeightReader::from_mapped(
             st,
             plan,
             dev,
-            policy.native_execution_capability(),
+            capability,
             &self.files,
         )))
     }
@@ -93,6 +107,9 @@ impl ProjectionSource {
     /// Reuses the existing logical transform compiler for every codec, including ConvRot.
     pub fn split_projection_rows(&self, key: &str, targets: &[String]) -> Result<Self> {
         use gen_core::checkpoint_codec::{LogicalTransformDeclaration, LogicalTransformOutput};
+        if matches!(&self.1.headers, SourceHeaders::WeightOnly(..)) {
+            candle_core::bail!("{key}: this weight-only source exposes the original matrix");
+        }
         let shape = self
             .reader()
             .planned(key)
@@ -288,7 +305,7 @@ impl ProjectionSource {
         dev: &Device,
         selected: impl Fn(&str) -> bool,
     ) -> Result<std::result::Result<Self, MmapedSafetensors>> {
-        Self::from_mapped_for(st, files, dev, selected, SourceMapping::default())
+        Self::from_mapped_for(st, files, dev, selected, SourceMapping::default(), None)
     }
     fn from_mapped_for(
         mut st: MmapedSafetensors,
@@ -296,23 +313,52 @@ impl ProjectionSource {
         dev: &Device,
         selected: impl Fn(&str) -> bool,
         mapping: SourceMapping,
+        dialect: Option<WeightOnlyDialect>,
     ) -> Result<std::result::Result<Self, MmapedSafetensors>> {
         st.bind_source_paths(files);
         // A plain checkpoint needs only the mmap's existing index. This is a conservative
         // fast path: only the portable selector resolves companion ownership, metadata and
         // physical key spelling across shards.
         let tensors = st.tensors();
-        if !tensors.iter().any(|(name, view)| {
-            (selected(name)
-                && matches!(
-                    view.dtype(),
-                    Dtype::F8_E4M3 | Dtype::F8_E5M2 | Dtype::I8 | Dtype::U8
-                ))
-                || gen_core::checkpoint_codec::projection_companion_base(name).is_some()
-        }) {
+        for (name, view) in &tensors {
+            if let Some(owner) = name.strip_suffix(".quant_state.bitsandbytes__nf4") {
+                if selected(owner) && dialect != Some(WeightOnlyDialect::BitsAndBytesNf4) {
+                    candle_core::bail!(
+                        "{name}: NF4 codes require an explicitly selected bitsandbytes source"
+                    );
+                }
+            }
+            if name.ends_with(".comfy_attention.config") && selected(name) {
+                if view.data().len() > 65_536 {
+                    candle_core::bail!("{name}: oversized attention configuration");
+                }
+                candle_core::safetensors::read_tensor_bytes(view, |payload| {
+                    gen_core::checkpoint_codec::checkpoint_execution_metadata(
+                        name,
+                        &format!("{:?}", view.dtype()),
+                        view.shape(),
+                        payload,
+                    )
+                })
+                .map_err(Error::wrap)?;
+            }
+        }
+        if dialect.is_none()
+            && !tensors.iter().any(|(name, view)| {
+                (selected(name)
+                    && matches!(
+                        view.dtype(),
+                        Dtype::F8_E4M3 | Dtype::F8_E5M2 | Dtype::I8 | Dtype::U8
+                    ))
+                    || gen_core::checkpoint_codec::projection_companion_base(name).is_some()
+            })
+        {
             return Ok(Err(st));
         }
         let tables = st.quantization_tables()?;
+        if dialect.is_some() && !tables.is_empty() {
+            candle_core::bail!("weight-only source conflicts with Comfy quantization metadata");
+        }
         let mut headers = BTreeMap::new();
         for (name, view) in tensors {
             let header = gen_core::weightsmeta::SafetensorsTensorHeader {
@@ -331,23 +377,51 @@ impl ProjectionSource {
                 candle_core::bail!("duplicate tensor across checkpoint shards: {name}")
             }
         }
-        let Some(headers) = ProjectionSourceHeaders::select(headers, selected, &tables, |names| {
-            names
-                .iter()
-                .map(|&name| {
-                    let view = st
-                        .get(name)
-                        .map_err(|e| gen_core::Error::Msg(e.to_string()))?;
-                    if view.data().len() > 65_536 {
-                        return Err(format!("{name}: descriptor exceeds 65536 bytes").into());
-                    }
-                    Ok((name.to_owned(), view.data().to_vec()))
+        let headers = if let Some(dialect) = dialect {
+            SourceHeaders::WeightOnly(
+                dialect,
+                gen_core::checkpoint_codec::plan_weight_only_projections(
+                    dialect,
+                    baseline_codec_registry(),
+                    &headers,
+                    selected,
+                    |name| {
+                        let view = st
+                            .get(name)
+                            .map_err(|e| gen_core::Error::Msg(e.to_string()))?;
+                        if view.data().len() > 4096 {
+                            return Err(format!("{name}: oversized descriptor").into());
+                        }
+                        Ok(candle_core::safetensors::read_tensor_bytes(&view, |b| {
+                            b.to_vec()
+                        }))
+                    },
+                )
+                .map_err(Error::wrap)?,
+            )
+        } else {
+            let Some(headers) =
+                ProjectionSourceHeaders::select(headers, selected, &tables, |names| {
+                    names
+                        .iter()
+                        .map(|&name| {
+                            let view = st
+                                .get(name)
+                                .map_err(|e| gen_core::Error::Msg(e.to_string()))?;
+                            if view.data().len() > 65_536 {
+                                return Err(
+                                    format!("{name}: descriptor exceeds 65536 bytes").into()
+                                );
+                            }
+                            Ok((name.to_owned(), view.data().to_vec()))
+                        })
+                        .collect()
                 })
-                .collect()
-        })
-        .map_err(Error::wrap)?
-        else {
-            return Ok(Err(st));
+                .map_err(Error::wrap)?
+            else {
+                return Ok(Err(st));
+            };
+            SourceHeaders::Conventional(headers)
         };
         let definition = Arc::new(SourcePlan {
             mapping,
@@ -368,6 +442,7 @@ enum NativeOp {
     },
     Fp8(candle_quant_kernels::fp8_linear::Fp8Linear),
     ConvRot(candle_quant_kernels::convrot_int8::ConvRotLinear),
+    WeightOnly(candle_quant_kernels::weight_only::WeightOnlyLinear),
 }
 
 #[cfg(feature = "cuda")]
@@ -408,6 +483,16 @@ impl NativeLinearWeight for SourceLinear {
                 None => op.forward(x),
             },
             NativeOp::Fp8(op) => op.forward_with_bias(x, bias),
+            NativeOp::WeightOnly(op) => op.forward(x, bias),
+        }
+    }
+    fn supports_embedding_lookup(&self) -> bool {
+        matches!(self.op, NativeOp::ConvRot(_))
+    }
+    fn embedding_lookup(&self, ids: &Tensor, dtype: DType) -> Result<Tensor> {
+        match &self.op {
+            NativeOp::ConvRot(op) => op.embedding_lookup(ids, dtype),
+            _ => candle_core::bail!("{} does not support bounded embedding lookup", self.key),
         }
     }
     fn prepare_input(&self, x: &Tensor) -> Result<Option<candle_nn::linear::PreparedInput>> {
@@ -528,6 +613,7 @@ impl NativeLinearWeight for SourceLinear {
         match &self.op {
             NativeOp::HostFp8 { dims, .. } => *dims,
             NativeOp::Fp8(op) => op.dims(),
+            NativeOp::WeightOnly(op) => op.dims(),
             NativeOp::ConvRot(op) => (op.descriptor().out_features, op.descriptor().in_features),
         }
     }
@@ -535,6 +621,7 @@ impl NativeLinearWeight for SourceLinear {
         match &self.op {
             NativeOp::HostFp8 { .. } => &Device::Cpu,
             NativeOp::Fp8(op) => op.device(),
+            NativeOp::WeightOnly(op) => op.device(),
             NativeOp::ConvRot(op) => op.device(),
         }
     }
@@ -561,7 +648,14 @@ impl ProjectionSource {
             } else {
                 self.0.convrot_projection(name, None)?
             };
-            let op = if let Some(base) = convrot {
+            let op = if let Some(base) = self.0.weight_only_projection(name, shape)? {
+                if transpose {
+                    candle_core::bail!(
+                        "{name}: transposed packed weight-only operation is unsupported"
+                    );
+                }
+                NativeOp::WeightOnly(base)
+            } else if let Some(base) = convrot {
                 NativeOp::ConvRot(base)
             } else if let Some(base) = self
                 .0
@@ -716,6 +810,34 @@ pub enum MappedWeights {
 }
 
 impl MappedWeights {
+    pub fn new_weight_only(
+        st: MmapedSafetensors,
+        files: &[PathBuf],
+        device: &Device,
+        dialect: WeightOnlyDialect,
+        selected: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
+        match ProjectionSource::from_mapped_for(
+            st,
+            files,
+            device,
+            selected,
+            SourceMapping::default(),
+            Some(dialect),
+        )? {
+            Ok(source) => Ok(Self::Checkpoint(source)),
+            Err(_) => candle_core::bail!("selected component has no {} projections", dialect.id()),
+        }
+    }
+
+    pub fn into_var_builder(self, dtype: DType, device: &Device) -> VarBuilder<'static> {
+        let backend: Box<dyn SimpleBackend> = match self {
+            Self::Plain(st) => Box::new(st),
+            Self::Checkpoint(source) => Box::new(source),
+        };
+        VarBuilder::from_backend(backend, dtype, device.clone())
+    }
+
     pub fn new(st: MmapedSafetensors, paths: &[PathBuf], device: &Device) -> Result<Self> {
         Ok(match ProjectionSource::from_mapped(st, paths, device)? {
             Ok(source) => Self::Checkpoint(source),
@@ -1084,6 +1206,7 @@ pub fn remapped_var_builder_with_source(
         dev,
         |k| views.contains_key(k),
         mapping,
+        None,
     )? {
         Ok(src) => MappedWeights::Checkpoint(src),
         Err(st) => MappedWeights::Plain(st),
@@ -1119,6 +1242,7 @@ pub fn mmap_var_builder_with_geometry(
             legacy_convrot,
             ..Default::default()
         },
+        None,
     )? {
         Ok(source) => Box::new(source),
         Err(plain) => Box::new(plain),
@@ -1369,9 +1493,10 @@ mod tests {
                     .ok()
                     .unwrap();
                 let policy = CandleCodecResidency::from_cuda_compute_cap((12, 0));
-                let plan = cpu
-                    .1
-                    .headers
+                let SourceHeaders::Conventional(headers) = &cpu.1.headers else {
+                    panic!("expected conventional scalar FP8 metadata");
+                };
+                let plan = headers
                     .compile(&cpu.1.mapping, baseline_codec_registry(), &policy)
                     .unwrap();
                 let target = ProjectionSource(

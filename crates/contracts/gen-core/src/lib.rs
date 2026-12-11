@@ -180,7 +180,9 @@ pub use load_activity::{
     LoadActivity, LoadActivityContext, LoadActivityFile, LoadActivityObserver, LoadActivityPhase,
     LoadActivityScope,
 };
+pub mod quant_affine;
 pub mod safetensors_shards;
+pub mod safetensors_stream;
 pub mod sampling;
 pub mod step_cache;
 pub mod stored_ggml;
@@ -323,14 +325,14 @@ pub use generator::{
     ExecutionReport, FamilyExecutionReport, FamilyExtension, FamilyExtensionKind, FamilyExtensions,
     FeatureParams, Flux3Extension, GenerationMemory, GenerationOutput, GenerationPhase,
     GenerationReport, GenerationRequest, GenerationWarning, Generator, GuidanceMethodId,
-    H3Checkpoint, H3Extension, HdrRequest, KeyframeRef, KreaExtension, LtxExtension, Modality,
-    ModelDescriptor, MossImageExtension, OutputChannels, OutputLimiter, PhaseAdapter, PidParams,
-    PrecisionFloorComponent, PulidExtension, ReplacementMode, RequestWorkspaceBound, SavedPlan,
-    ScheduleId, SeedVr2Extension, SizeFloor, SolverId, SongCover, SongCoverMode, SongCoverVoice,
-    SongDecoder, SongParams, SongPlanning, SpeechSegment, StagedResidencyAvailability, StepSupport,
-    SvdExtension, TimeRegion, TokenSampling, VectorExtension, VectorFinishReason, VectorOutput,
-    VectorTerminalMetadata, VideoClipRef, VideoMode, WanExtension,
-    REFERENCE_IMAGE_SHORT_EDGE_DEFAULT, REFERENCE_IMAGE_SHORT_EDGE_MAX,
+    H3Checkpoint, H3Extension, HdrRequest, Ideogram46Extension, KeyframeRef, KreaExtension,
+    LtxExtension, Modality, ModelDescriptor, MossImageExtension, OutputChannels, OutputLimiter,
+    PhaseAdapter, PidParams, PrecisionFloorComponent, PulidExtension, ReplacementMode,
+    RequestWorkspaceBound, SavedPlan, ScheduleId, SeedVr2Extension, SizeFloor, SolverId, SongCover,
+    SongCoverMode, SongCoverVoice, SongDecoder, SongParams, SongPlanning, SpeechSegment,
+    StagedResidencyAvailability, StepSupport, SvdExtension, TimeRegion, TokenSampling,
+    VectorExtension, VectorFinishReason, VectorOutput, VectorTerminalMetadata, VideoClipRef,
+    VideoMode, WanExtension, REFERENCE_IMAGE_SHORT_EDGE_DEFAULT, REFERENCE_IMAGE_SHORT_EDGE_MAX,
     REFERENCE_IMAGE_SHORT_EDGE_MIN,
 };
 pub use h3_reference::{effective_reference_image_resize_mode, ReferenceImageResizeMode};
@@ -367,8 +369,8 @@ pub use license::{
 };
 pub use media::{AudioChunk, AudioStem, AudioTrack, HdrFrame, Image, RgbaImage};
 pub use memory_phases::{
-    DecoderTilingRealization, DecoderWorkspaceFacts, ImagePipelineArchitecture, MemoryPhaseFacts,
-    StagedWeightSchedule, StreamedWeightFacts,
+    AutoencoderWeightFacts, DecoderTilingRealization, DecoderWorkspaceFacts,
+    ImagePipelineArchitecture, MemoryPhaseFacts, StagedWeightSchedule, StreamedWeightFacts,
 };
 pub use memory_strategy::{
     adapter_stack_identity, adapter_stack_resident_bytes, adapter_stack_upcast_resident_bytes,

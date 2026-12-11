@@ -61,6 +61,14 @@ use mlx_gen::{
 
 use crate::config::Ideogram4DitConfig;
 
+mod dev_assets;
+
+/// Enumerate the validated Dev source files the caller can seal before deriving admission facts.
+pub fn memory_admission_files(spec: &LoadSpec) -> CoreResult<Vec<std::path::PathBuf>> {
+    let snapshot = crate::loader::DevSnapshot::from_spec(spec)?;
+    Ok(snapshot.admission_files()?)
+}
+
 /// Cross-backend bounded-decode tile edge (matches `candle-gen-ideogram`).
 pub const DECODE_TILE_EDGE: u32 = 512;
 /// Cross-backend bounded-decode overlap (matches `candle-gen-ideogram`).
@@ -134,7 +142,10 @@ pub const STATIC_BEHAVIOR_FINGERPRINT: &str = "ideogram4-mlx-registry-behavior-v
 /// Fail closed on an id this crate does not register: the rungs below are claims about the Ideogram
 /// engine specifically, and nothing else is entitled to them.
 fn validate_provider(provider_id: &str) -> CoreResult<()> {
-    if matches!(provider_id, crate::MODEL_ID | crate::MODEL_ID_TURBO) {
+    if matches!(
+        provider_id,
+        crate::MODEL_ID | crate::MODEL_ID_TURBO | crate::dev::MODEL_ID
+    ) {
         Ok(())
     } else {
         Err(CoreError::Unsupported(format!(
@@ -162,6 +173,7 @@ const MEMORY_PROFILE: ProviderMemoryProfile = ProviderMemoryProfile {
         routes: &[
             (crate::MODEL_ID, "ideogram-4"),
             (crate::MODEL_ID_TURBO, "ideogram-4-turbo"),
+            (crate::dev::MODEL_ID, "ideogram-4-6-dev"),
         ],
         pins: &[],
     }),
@@ -209,15 +221,18 @@ pub fn stages_residency(spec: &LoadSpec) -> bool {
 /// `root.join(TURBO_LORA_FILE)` inside `load_heavy_owned` — it never travels through
 /// `spec.adapters` — so it is part of the turbo route's own identity rather than a user overlay, and
 /// the turbo cells stay publishable.
-fn clean_base(spec: &LoadSpec) -> bool {
-    spec.adapters.is_empty()
-        && spec.pid.is_none()
+pub(crate) fn clean_base(spec: &LoadSpec) -> bool {
+    spec.adapters.is_empty() && spec.components.is_empty() && dev_overlays_supported(spec)
+}
+
+/// DevSnapshot independently authenticates tier-specific named components.
+pub(crate) fn dev_overlays_supported(spec: &LoadSpec) -> bool {
+    spec.pid.is_none()
         && spec.control.is_none()
         && spec.extra_controls.is_empty()
         && spec.ip_adapter.is_none()
         && spec.identity.is_none()
         && spec.text_encoder.is_none()
-        && spec.components.is_empty()
 }
 
 /// The component subdirectories whose packed width proves the tier.
@@ -362,6 +377,16 @@ pub fn production_calibration_fingerprint(
     provider_id: &str,
     artifact_tier: Option<Quant>,
 ) -> Option<String> {
+    if provider_id == crate::dev::MODEL_ID && artifact_tier.is_some() {
+        let tier = match artifact_tier? {
+            Quant::Q4 => "q4",
+            Quant::Q8 => "q8",
+            _ => return None,
+        };
+        return Some(format!(
+            "ideogram4-mlx-registry-behavior-v1-dev-bf16-{tier}-affine-g64"
+        ));
+    }
     MEMORY_PROFILE
         .fingerprint?
         .fingerprint(provider_id, calibration_tier_label(artifact_tier)?)
@@ -551,6 +576,7 @@ fn route_for_provider(provider_id: &str) -> CoreResult<mlx_gen::gen_core::RouteR
     match provider_id {
         crate::MODEL_ID => Ok(crate::model::route_quality()),
         crate::MODEL_ID_TURBO => Ok(crate::model::route_turbo()),
+        crate::dev::MODEL_ID => Ok(crate::dev::route()),
         _ => Err(CoreError::Unsupported(format!(
             "unknown Ideogram provider {provider_id}"
         ))),
@@ -562,8 +588,66 @@ pub(crate) fn runtime_facts(
     spec: &LoadSpec,
 ) -> CoreResult<RouteMemoryRuntimeFacts> {
     validate_provider(provider_id)?;
-    let footprint = crate::model::component_footprint(spec)?;
-    Ok(RouteMemoryRuntimeFacts {
+    if provider_id == crate::dev::MODEL_ID {
+        let snapshot = crate::loader::DevSnapshot::from_spec(spec)?;
+        return dev_runtime_facts(spec, &snapshot);
+    }
+    Ok(runtime_facts_for_components(
+        crate::model::component_footprint(spec)?,
+        production_calibration_identity(provider_id, spec),
+    ))
+}
+
+pub(crate) fn dev_runtime_facts(
+    spec: &LoadSpec,
+    snapshot: &crate::loader::DevSnapshot,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    let calibration = if clean_base(spec) {
+        production_calibration_fingerprint(crate::dev::MODEL_ID, spec.quantize)
+            .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape))
+    } else {
+        None
+    };
+    let mut facts = dev_assets::runtime_facts(spec, snapshot)?;
+    facts.calibration_override = Some(calibration);
+    dev_overlay_facts(spec, facts)
+}
+
+fn dev_overlay_facts(
+    spec: &LoadSpec,
+    mut facts: RouteMemoryRuntimeFacts,
+) -> CoreResult<RouteMemoryRuntimeFacts> {
+    use mlx_gen::gen_core::{
+        adapter_stack_upcast_resident_bytes, AdapterResidencyMode, MemoryComponentKind,
+        MemoryComponentResidency, MemoryResidentComponent, UpcastLoraCopy,
+    };
+    // Block streaming stages the base weights, while every installed FP32 factor stays resident.
+    let bytes = adapter_stack_upcast_resident_bytes(
+        &spec.adapters,
+        AdapterResidencyMode::Additive,
+        4,
+        UpcastLoraCopy::PerForward,
+    )
+    .ok_or_else(|| CoreError::Unsupported("cannot size the requested Dev LoRA stack".into()))?;
+    if bytes > 0 {
+        facts.asset_facts.overlay_bytes = bytes;
+        facts.include_overlay_variable = Some(true);
+        facts.resident_components.push(MemoryResidentComponent {
+            id: "ideogram_4_6_dev_lora".into(),
+            kind: MemoryComponentKind::AdapterStack,
+            resident_bytes: bytes,
+            bounded_by: None,
+            residency: MemoryComponentResidency::WholeRender,
+        });
+    }
+    Ok(facts)
+}
+
+fn runtime_facts_for_components(
+    footprint: mlx_gen::PerComponentBytes,
+    calibration: Option<MemoryCalibrationIdentity>,
+) -> RouteMemoryRuntimeFacts {
+    RouteMemoryRuntimeFacts {
         asset_facts: mlx_gen::gen_core::MemoryAssetFacts {
             base_bytes: footprint
                 .text_encoder
@@ -574,9 +658,9 @@ pub(crate) fn runtime_facts(
             decoder_bytes: footprint.vae,
             overlay_bytes: 0,
         },
-        calibration_override: Some(production_calibration_identity(provider_id, spec)),
+        calibration_override: Some(calibration),
         ..Default::default()
-    })
+    }
 }
 
 /// The production contract a LOADED Ideogram generator publishes.
@@ -874,6 +958,58 @@ mod tests {
         std::fs::create_dir_all(root.join("tokenizer")).unwrap();
         std::fs::write(root.join("tokenizer/tokenizer.json"), b"{}").unwrap();
         (temp, root)
+    }
+
+    #[test]
+    fn dev_overlay_prices_the_installed_fp32_factors_even_when_streaming_the_base() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let adapter = root.join("adapter.safetensors");
+        write_safetensors(
+            &adapter,
+            &[
+                (
+                    "transformer.final_layer.linear.lora_A.weight",
+                    "BF16",
+                    &[4, 4608],
+                ),
+                (
+                    "transformer.final_layer.linear.lora_B.weight",
+                    "BF16",
+                    &[128, 4],
+                ),
+            ],
+        );
+        let spec = spec_for(root, None).with_adapters(vec![AdapterSpec::new(
+            adapter,
+            1.0,
+            AdapterKind::Lora,
+        )]);
+        for load in [
+            spec.clone(),
+            spec.with_offload_policy(OffloadPolicy::Sequential)
+                .with_load_shape(LoadShape::DeferredMaterialization),
+        ] {
+            let facts = dev_overlay_facts(
+                &load,
+                runtime_facts_for_components(Default::default(), None),
+            )
+            .unwrap();
+            let contract = crate::dev::route()
+                .derive_memory_contract_with_overrides(
+                    &load,
+                    RouteMemoryDerivationMode::Production,
+                    facts,
+                )
+                .unwrap();
+            let bytes = (4608 + 128) * 4 * 4;
+            assert_eq!(contract.asset_facts.overlay_bytes, bytes);
+            assert!(contract.formula.uses(MemoryFormulaVariable::OverlayBytes));
+            assert!(contract
+                .resident_components()
+                .iter()
+                .any(|c| c.resident_bytes == bytes && c.bounded_by.is_none()));
+        }
     }
 
     fn spec_for(root: &std::path::Path, quant: Option<Quant>) -> LoadSpec {

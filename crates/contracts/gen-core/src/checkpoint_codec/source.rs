@@ -1072,9 +1072,20 @@ pub fn checkpoint_execution_metadata(
     struct AttentionMetadata {
         attention: String,
     }
-    let metadata: AttentionMetadata = serde_json::from_slice(bytes).map_err(|error| {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum AttentionConfig {
+        One(AttentionMetadata),
+        Selected([AttentionMetadata; 1]),
+        Disabled([AttentionMetadata; 0]),
+    }
+    let config: AttentionConfig = serde_json::from_slice(bytes).map_err(|error| {
         crate::Error::Msg(format!("{name}: invalid attention metadata: {error}"))
     })?;
+    let metadata = match config {
+        AttentionConfig::One(entry) | AttentionConfig::Selected([entry]) => entry,
+        AttentionConfig::Disabled([]) => return Ok(true),
+    };
     if metadata.attention != "comfy_kitchen_int8" {
         return Err(format!(
             "{name}: unknown attention metadata implementation {:?}",
@@ -1096,7 +1107,12 @@ mod execution_metadata_tests {
         assert!(!checkpoint_execution_metadata("layers.0.weight", "U8", &[35], payload).unwrap());
         assert!(checkpoint_execution_metadata(key, "BF16", &[35], payload).is_err());
         assert!(checkpoint_execution_metadata(key, "U8", &[1, 35], payload).is_err());
+        let exported = br#"[{"attention": "comfy_kitchen_int8"}]"#;
+        assert!(checkpoint_execution_metadata(key, "U8", &[exported.len()], exported).unwrap());
+        let disabled = b"[]                                   ";
+        assert!(checkpoint_execution_metadata(key, "U8", &[disabled.len()], disabled).unwrap());
         for malformed in [
+            br#"[{"attention":"comfy_kitchen_int8"},{"attention":"unknown"}]"#,
             br#"{"attention":"unknown"}"#.as_slice(),
             br#"{"attention":"comfy_kitchen_int8","weights":true}"#,
             br#"{}"#,

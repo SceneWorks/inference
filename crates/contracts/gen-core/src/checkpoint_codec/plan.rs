@@ -140,7 +140,8 @@ impl LogicalTensorPlan {
     pub fn matrix_rank_refusal(&self) -> Option<String> {
         const MATRIX_RANK: usize = 2;
         match &self.codec {
-            TensorCodecSpec::RowwiseFp8 { .. }
+            TensorCodecSpec::WeightOnly { .. }
+            | TensorCodecSpec::RowwiseFp8 { .. }
             | TensorCodecSpec::Mxfp8 { .. }
             | TensorCodecSpec::Nvfp4 { .. }
             | TensorCodecSpec::ConvRotInt8 { .. }
@@ -170,6 +171,10 @@ impl LogicalTensorPlan {
 /// What a companion tensor is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompanionRole {
+    /// Bounded bitsandbytes quantization state.
+    QuantState,
+    /// Original coefficient lookup table.
+    Codebook,
     /// `{layer}.comfy_quant` — consumed at plan time, never resident.
     Descriptor,
     /// `{layer}.weight_scale` — consumed by a dense decode; retained by a packed-native load.
@@ -185,6 +190,8 @@ impl CompanionRole {
     pub fn label(self) -> &'static str {
         match self {
             Self::Descriptor => "comfy_quant",
+            Self::QuantState => "quant_state",
+            Self::Codebook => "quant_map",
             Self::WeightScale => "weight_scale",
             Self::InputScale => "input_scale",
             Self::GlobalScale => "weight_scale_2",
@@ -344,6 +351,10 @@ impl LogicalWeightPlan {
                                 TensorCodecSpec::Nvfp4 { stored_shape, .. } => {
                                     vec![stored_shape[0], stored_shape[1] / 2]
                                 }
+                                TensorCodecSpec::WeightOnly {
+                                    nf4_source: Some(_),
+                                    ..
+                                } => vec![tensor.residency.resident_bytes as usize, 1],
                                 _ => tensor.shape.clone(),
                             };
                             // A transformed entry is resident as its *slice* of the stored grid, so

@@ -11,6 +11,8 @@
 //!     (two full DiTs — asymmetric CFG for the quality variant).
 //!   * `AutoencoderKLFlux2` VAE — the FLUX.2 VAE, reused from `candle-gen-flux2`.
 
+pub use gen_core_family::ideogram_4_6::MODEL_ID as MODEL_ID_DEV;
+
 /// Registry id for the quality variant (asymmetric two-DiT CFG, 48-step default).
 pub const MODEL_ID: &str = "ideogram_4";
 

@@ -62,8 +62,8 @@ def _digest(path: Path, algorithm: str, size: int) -> str:
     return digest.hexdigest()
 
 
-def pinned_manifest(repository: str, revision: str) -> tuple[str, bytes, dict[str, dict]]:
-    """The Hub's expanded file inventory of one public, ungated repository revision."""
+def pinned_manifest(repository: str, revision: str, *, gated: bool = False) -> tuple[str, bytes, dict[str, dict]]:
+    """Read public metadata for the exact revision and expected download gate state."""
     if (not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repository)
             or not re.fullmatch(r"[0-9a-f]{40}", revision)):
         raise ValueError("source must name one repository at an immutable revision")
@@ -74,9 +74,11 @@ def pinned_manifest(repository: str, revision: str) -> tuple[str, bytes, dict[st
     if len(raw) > MAX_MANIFEST_BYTES:
         raise ValueError("Hub pinned manifest exceeds the read bound")
     document = json.loads(raw)
+    gate = document.get("gated")
+    expected_gate = gate in ("auto", "manual") if gated else gate is False
     if (document.get("id") != repository or document.get("sha") != revision
-            or document.get("private") is not False or document.get("gated") is not False):
-        raise ValueError("Hub readback does not authenticate the public pinned source")
+            or document.get("private") is not False or not expected_gate):
+        raise ValueError("Hub readback does not authenticate the pinned source and expected gate")
     siblings = document.get("siblings")
     if not isinstance(siblings, list) or not siblings:
         raise ValueError("Hub readback lacks expanded sibling inventory")
@@ -112,11 +114,12 @@ def pinned_file_identity(relative: str, sibling: dict | None) -> dict:
 
 
 def verify_pinned_hub_files(repository: str, revision: str, snapshot: Path,
-                            relative_files: tuple[str, ...]) -> dict:
+                            relative_files: tuple[str, ...], *, gated: bool = False) -> dict:
     """Return upstream-manifest and byte receipts; download no model payload."""
     if not relative_files or len(set(relative_files)) != len(relative_files):
         raise ValueError("source verification needs unique required files")
-    url, raw, inventory = pinned_manifest(repository, revision)
+    url, raw, inventory = (pinned_manifest(repository, revision, gated=True) if gated
+                           else pinned_manifest(repository, revision))
     verified = []
     for relative in relative_files:
         if (not isinstance(relative, str) or not relative or relative.startswith("/")

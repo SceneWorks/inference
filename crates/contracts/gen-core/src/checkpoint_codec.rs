@@ -38,6 +38,9 @@ use crate::weightsmeta::{Dtype, SafetensorsTensorHeader};
 /// [`CheckpointCodecRegistration::resident_encoding`], how a codec leaves them resident).
 /// Classified from the safetensors header dtype. The *format* of a tensor is this encoding plus
 /// its optional descriptor — see [`StoredTensorFormat`].
+mod weight_only;
+pub use weight_only::*;
+
 mod encoding;
 pub use encoding::*;
 

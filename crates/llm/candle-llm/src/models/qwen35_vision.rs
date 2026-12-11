@@ -546,7 +546,8 @@ impl Qwen35VisionModel {
         Self::from_weights_dtype(w, prefix, cfg, DType::F32)
     }
 
-    pub(crate) fn from_weights_dtype(
+    /// Load with explicit compute precision, including pre-resolved projection operators.
+    pub fn from_weights_dtype(
         w: &Weights,
         prefix: &str,
         cfg: Qwen35VisionConfig,
@@ -842,7 +843,7 @@ impl Qwen35VisionModel {
     }
 
     /// The tensors of a published encoder of this geometry.
-    pub(crate) fn required_keys(prefix: &str, cfg: &Qwen35VisionConfig) -> Vec<String> {
+    pub fn required_keys(prefix: &str, cfg: &Qwen35VisionConfig) -> Vec<String> {
         let mut modules = vec!["patch_embed.proj".to_owned()];
         for block in 0..cfg.depth {
             modules.extend(
@@ -949,6 +950,7 @@ impl Qwen35VisionModel {
 
         let mut deepstack_features = Vec::with_capacity(self.deepstack_mergers.len());
         for (layer_num, blk) in self.blocks.iter().enumerate() {
+            crate::decode::cancel::check_canceled()?;
             hs = blk.forward(
                 &hs,
                 &cos,

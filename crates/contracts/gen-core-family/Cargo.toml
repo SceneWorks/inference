@@ -21,9 +21,9 @@ model-inference-proof = ["sceneworks-gen-core/model-inference-proof"]
 # The backend-neutral contract this crate builds on. Sibling crates depend on gen-core; gen-core
 # never depends on them (sc-27316). Tensor-free, like gen-core.
 sceneworks-gen-core = { workspace = true }
+regex = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
-thiserror = { workspace = true }
-
-[dev-dependencies]
+# Ideogram 4.6 captions preserve and validate the source object's key order.
+serde_json = { workspace = true, features = ["preserve_order"] }
 tempfile = { workspace = true }
+thiserror = { workspace = true }

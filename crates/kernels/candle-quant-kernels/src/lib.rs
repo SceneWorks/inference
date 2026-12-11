@@ -108,6 +108,7 @@ pub mod vae_norm_silu_pad;
 pub mod veda_int8;
 pub mod veda_score;
 pub mod w4a8_gemm;
+pub mod weight_only;
 pub mod yue2_stable_conv;
 
 pub use act_quant::{
