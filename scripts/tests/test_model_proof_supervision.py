@@ -77,8 +77,8 @@ class HostOnlyPolicies(unittest.TestCase):
             policy = safety.load_policy(path)
             source = root / 'pinned-bf16'
             env = {'IDEOGRAM_4_6_SNAPSHOT': str(source), 'CUDA_VISIBLE_DEVICES': 'original-card'}
-            row = {'package': 'candle-gen-ideogram', 'target': 'ideogram_4_6_real_weights',
-                   'fqn': 'verifies_registered_q8_generation_and_edit'}
+            row = {'package': 'candle-gen-ideogram', 'target': 'integration',
+                   'fqn': 'ideogram_4_6_real_weights::verifies_registered_q8_generation_and_edit'}
             manifest = b'{"tier":"q8"}'
 
             def stage(argv, **options):
@@ -96,7 +96,7 @@ class HostOnlyPolicies(unittest.TestCase):
             self.assertEqual(env['CUDA_VISIBLE_DEVICES'], 'original-card')
             self.assertEqual(env['IDEOGRAM_4_6_AFFINE_PACK'], str(work / 'ideogram-affine-pack'))
             self.assertEqual(receipt['manifest_sha256'], hashlib.sha256(manifest).hexdigest())
-            other = dict(row, fqn='verifies_registered_generation_and_edit')
+            other = dict(row, fqn='ideogram_4_6_real_weights::verifies_registered_generation_and_edit')
             self.assertIsNone(prepare_ideogram_affine(other, env, work, policy, stage))
 
     def test_gpu_sample_requirement_is_explicit_boolean(self):

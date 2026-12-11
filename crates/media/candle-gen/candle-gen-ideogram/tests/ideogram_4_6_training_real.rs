@@ -20,7 +20,9 @@ fn verify(mode: TrainingMode) {
 fn trains_captioned_and_reloads() {
     verify(TrainingMode::Captioned);
     #[cfg(feature = "model-inference-proof")]
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED trains_captioned_and_reloads");
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_training_real::trains_captioned_and_reloads"
+    );
 }
 
 #[test]
@@ -28,5 +30,7 @@ fn trains_captioned_and_reloads() {
 fn trains_edit_pair_and_reloads() {
     verify(TrainingMode::Edit);
     #[cfg(feature = "model-inference-proof")]
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED trains_edit_pair_and_reloads");
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_training_real::trains_edit_pair_and_reloads"
+    );
 }

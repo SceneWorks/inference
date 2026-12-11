@@ -24,7 +24,7 @@ fn verifies_registered_generation_and_edit() {
         &|request, progress| generate_staged(generator.as_ref(), None, request, progress),
     );
     #[cfg(feature = "model-inference-proof")]
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_generation_and_edit");
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_real_weights::verifies_registered_generation_and_edit");
 }
 
 #[test]
@@ -40,7 +40,7 @@ fn verifies_registered_4096_generation() {
         &|request, progress| generate_staged(generator.as_ref(), None, request, progress),
     );
     #[cfg(feature = "model-inference-proof")]
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_4096_generation");
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_real_weights::verifies_registered_4096_generation");
 }
 
 #[test]
@@ -57,7 +57,7 @@ fn verifies_registered_magic_prompt() {
         Default::default(),
     );
     #[cfg(feature = "model-inference-proof")]
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_magic_prompt");
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_real_weights::verifies_registered_magic_prompt");
 }
 
 fn snapshot(env: &str) -> WeightsSource {
@@ -188,7 +188,7 @@ fn run_variant(spec: LoadSpec, tier: &str) {
 fn verifies_registered_q4_generation_and_edit() {
     run_affine(Quant::Q4, AffineTier::Q4, "q4");
     #[cfg(feature = "model-inference-proof")]
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_q4_generation_and_edit");
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_real_weights::verifies_registered_q4_generation_and_edit");
 }
 
 #[test]
@@ -196,7 +196,7 @@ fn verifies_registered_q4_generation_and_edit() {
 fn verifies_registered_q8_generation_and_edit() {
     run_affine(Quant::Q8, AffineTier::Q8, "q8");
     #[cfg(feature = "model-inference-proof")]
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_q8_generation_and_edit");
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_real_weights::verifies_registered_q8_generation_and_edit");
 }
 
 #[test]
@@ -210,7 +210,7 @@ fn verifies_registered_fp8_generation_and_edit() {
         "fp8",
     );
     #[cfg(feature = "model-inference-proof")]
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_fp8_generation_and_edit");
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_real_weights::verifies_registered_fp8_generation_and_edit");
 }
 
 #[test]
@@ -224,7 +224,7 @@ fn verifies_registered_nf4_generation_and_edit() {
         "nf4",
     );
     #[cfg(feature = "model-inference-proof")]
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_nf4_generation_and_edit");
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_real_weights::verifies_registered_nf4_generation_and_edit");
 }
 
 #[test]
@@ -238,5 +238,5 @@ fn verifies_registered_convrot_generation_and_edit() {
         "int8-convrot",
     );
     #[cfg(feature = "model-inference-proof")]
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED verifies_registered_convrot_generation_and_edit");
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED ideogram_4_6_real_weights::verifies_registered_convrot_generation_and_edit");
 }

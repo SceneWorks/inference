@@ -44211,12 +44211,12 @@
   },
   {
     "package": "candle-gen-ideogram",
-    "target": "ideogram_4_6_real_weights",
+    "target": "integration",
     "target_kind": "test",
-    "fqn": "verifies_registered_generation_and_edit",
+    "fqn": "ideogram_4_6_real_weights::verifies_registered_generation_and_edit",
     "source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs",
     "cargo_target_metadata": {
-      "name": "ideogram_4_6_real_weights",
+      "name": "integration",
       "kind": [
         "test"
       ],
@@ -44234,7 +44234,7 @@
       "model-inference-proof"
     ],
     "fixture_identity": "ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493, official BF16 default 12 steps, seed 42, source-defined RGB references, sequential residency, 512-pixel decode tiles with 64-pixel overlap, bounded attention and a four-block DiT window",
-    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"
     ],
@@ -44261,7 +44261,7 @@
     ],
     "input_contract": {
       "fixture_kind": "mixed",
-      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_generation_and_edit",
+      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_generation_and_edit",
       "requirements": [
         {
           "slot": "ideogram-tokenizer",
@@ -44626,12 +44626,12 @@
   },
   {
     "package": "candle-gen-ideogram",
-    "target": "preview_real_weights",
+    "target": "integration",
     "target_kind": "test",
-    "fqn": "ideogram_preview_frames_evolve_toward_the_final_image",
+    "fqn": "preview_real_weights::ideogram_preview_frames_evolve_toward_the_final_image",
     "source": "crates/media/candle-gen/candle-gen-ideogram/tests/preview_real_weights.rs",
     "cargo_target_metadata": {
-      "name": "preview_real_weights",
+      "name": "integration",
       "kind": [
         "test"
       ],
@@ -44644,7 +44644,7 @@
     "expected_devices": [],
     "cargo_features": [],
     "fixture_identity": "Production BF16 activation Bernini/Boogu/Chroma/Ideogram/PuLID/Mage full numerical route; crates/media/candle-gen/candle-gen-ideogram/tests/preview_real_weights.rs::ideogram_preview_frames_evolve_toward_the_final_image",
-    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/preview_real_weights.rs::ideogram_preview_frames_evolve_toward_the_final_image",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/preview_real_weights.rs::preview_real_weights::ideogram_preview_frames_evolve_toward_the_final_image",
     "required_environment": [],
     "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
     "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
@@ -44687,7 +44687,7 @@
     "configuration_kind": "feature-only",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/preview_real_weights.rs::ideogram_preview_frames_evolve_toward_the_final_image complete selected quality/turbo resident route",
+      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/preview_real_weights.rs::preview_real_weights::ideogram_preview_frames_evolve_toward_the_final_image complete selected quality/turbo resident route",
       "requirements": [
         {
           "slot": "ideogram-tokenizer",
@@ -320064,12 +320064,12 @@
   },
   {
     "package": "candle-gen-ideogram",
-    "target": "ideogram_4_6_real_weights",
+    "target": "integration",
     "target_kind": "test",
-    "fqn": "verifies_registered_magic_prompt",
+    "fqn": "ideogram_4_6_real_weights::verifies_registered_magic_prompt",
     "source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs",
     "cargo_target_metadata": {
-      "name": "ideogram_4_6_real_weights",
+      "name": "integration",
       "kind": [
         "test"
       ],
@@ -320087,7 +320087,7 @@
       "model-inference-proof"
     ],
     "fixture_identity": "Official 4.6 BF16 at 3293483fef40536b15b2edbb9696ecb870432493 and its local Qwen3-VL PEFT factors, BF16 LM head, generation assets. Seed 42, native default 12 steps, ordered synthetic references, and the standard resident CUDA execution.",
-    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_magic_prompt and gen-core-testkit::ideogram_4_6_probe::run_magic_prompt",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_magic_prompt and gen-core-testkit::ideogram_4_6_probe::run_magic_prompt",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"
     ],
@@ -320107,7 +320107,7 @@
     ],
     "input_contract": {
       "fixture_kind": "mixed",
-      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_magic_prompt",
+      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_magic_prompt",
       "requirements": [
         {
           "slot": "ideogram-tokenizer",
@@ -320361,12 +320361,12 @@
   },
   {
     "package": "candle-gen-ideogram",
-    "target": "ideogram_4_6_real_weights",
+    "target": "integration",
     "target_kind": "test",
-    "fqn": "verifies_registered_q4_generation_and_edit",
+    "fqn": "ideogram_4_6_real_weights::verifies_registered_q4_generation_and_edit",
     "source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs",
     "cargo_target_metadata": {
-      "name": "ideogram_4_6_real_weights",
+      "name": "integration",
       "kind": [
         "test"
       ],
@@ -320384,7 +320384,7 @@
       "model-inference-proof"
     ],
     "fixture_identity": "Group-64 Q4 derived with the shared CPU converter from ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493. Native 12-step sampling, seed 42, procedural RGB reference images. Sequential residency, 512-pixel decode tiles with 64-pixel overlap, bounded attention and a four-block DiT window.",
-    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_q4_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_q4_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"
     ],
@@ -320413,7 +320413,7 @@
     ],
     "input_contract": {
       "fixture_kind": "mixed",
-      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_q4_generation_and_edit",
+      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_q4_generation_and_edit",
       "requirements": [
         {
           "slot": "ideogram-tokenizer",
@@ -320454,12 +320454,12 @@
   },
   {
     "package": "candle-gen-ideogram",
-    "target": "ideogram_4_6_real_weights",
+    "target": "integration",
     "target_kind": "test",
-    "fqn": "verifies_registered_q8_generation_and_edit",
+    "fqn": "ideogram_4_6_real_weights::verifies_registered_q8_generation_and_edit",
     "source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs",
     "cargo_target_metadata": {
-      "name": "ideogram_4_6_real_weights",
+      "name": "integration",
       "kind": [
         "test"
       ],
@@ -320477,7 +320477,7 @@
       "model-inference-proof"
     ],
     "fixture_identity": "Group-64 Q8 derived with the shared CPU converter from ideogram-ai/Ideogram-4.6-dev@3293483fef40536b15b2edbb9696ecb870432493. Native 12-step sampling, seed 42, procedural RGB reference images. Sequential residency, 512-pixel decode tiles with 64-pixel overlap, bounded attention and a four-block DiT window.",
-    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_q8_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_q8_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"
     ],
@@ -320506,7 +320506,7 @@
     ],
     "input_contract": {
       "fixture_kind": "mixed",
-      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_q8_generation_and_edit",
+      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_q8_generation_and_edit",
       "requirements": [
         {
           "slot": "ideogram-tokenizer",
@@ -320547,12 +320547,12 @@
   },
   {
     "package": "candle-gen-ideogram",
-    "target": "ideogram_4_6_real_weights",
+    "target": "integration",
     "target_kind": "test",
-    "fqn": "verifies_registered_fp8_generation_and_edit",
+    "fqn": "ideogram_4_6_real_weights::verifies_registered_fp8_generation_and_edit",
     "source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs",
     "cargo_target_metadata": {
-      "name": "ideogram_4_6_real_weights",
+      "name": "integration",
       "kind": [
         "test"
       ],
@@ -320570,7 +320570,7 @@
       "model-inference-proof"
     ],
     "fixture_identity": "ideogram-ai/Ideogram-4.6-dev-fp8@ba43c51b4e8d93cf5f191205be0aa7b4a4dd4e72 with the canonical pinned BF16 companions. Native 12-step sampling, seed 42, procedural RGB reference images. Sequential residency, 512-pixel decode tiles with 64-pixel overlap, bounded attention and a four-block DiT window.",
-    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_fp8_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_fp8_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT",
       "IDEOGRAM_4_6_FP8_SNAPSHOT"
@@ -320604,7 +320604,7 @@
     ],
     "input_contract": {
       "fixture_kind": "mixed",
-      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_fp8_generation_and_edit",
+      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_fp8_generation_and_edit",
       "requirements": [
         {
           "slot": "ideogram-tokenizer",
@@ -320645,12 +320645,12 @@
   },
   {
     "package": "candle-gen-ideogram",
-    "target": "ideogram_4_6_real_weights",
+    "target": "integration",
     "target_kind": "test",
-    "fqn": "verifies_registered_nf4_generation_and_edit",
+    "fqn": "ideogram_4_6_real_weights::verifies_registered_nf4_generation_and_edit",
     "source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs",
     "cargo_target_metadata": {
-      "name": "ideogram_4_6_real_weights",
+      "name": "integration",
       "kind": [
         "test"
       ],
@@ -320668,7 +320668,7 @@
       "model-inference-proof"
     ],
     "fixture_identity": "ideogram-ai/Ideogram-4.6-dev-nf4@9de727a4a8b9a99fc1af7cabea5eeef5e132f1bf with the canonical pinned BF16 companions. Native 12-step sampling, seed 42, procedural RGB reference images. Sequential residency, 512-pixel decode tiles with 64-pixel overlap, bounded attention and a four-block DiT window.",
-    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_nf4_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_nf4_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT",
       "IDEOGRAM_4_6_NF4_SNAPSHOT"
@@ -320702,7 +320702,7 @@
     ],
     "input_contract": {
       "fixture_kind": "mixed",
-      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_nf4_generation_and_edit",
+      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_nf4_generation_and_edit",
       "requirements": [
         {
           "slot": "ideogram-tokenizer",
@@ -320743,12 +320743,12 @@
   },
   {
     "package": "candle-gen-ideogram",
-    "target": "ideogram_4_6_real_weights",
+    "target": "integration",
     "target_kind": "test",
-    "fqn": "verifies_registered_convrot_generation_and_edit",
+    "fqn": "ideogram_4_6_real_weights::verifies_registered_convrot_generation_and_edit",
     "source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs",
     "cargo_target_metadata": {
-      "name": "ideogram_4_6_real_weights",
+      "name": "integration",
       "kind": [
         "test"
       ],
@@ -320766,7 +320766,7 @@
       "model-inference-proof"
     ],
     "fixture_identity": "ideogram-ai/Ideogram-4.6-dev-Comfy@d93b2476272e07ca999f8931ed950b7d8691c2ac with the canonical pinned BF16 companions. Native 12-step sampling, seed 42, procedural RGB reference images. Sequential residency, 512-pixel decode tiles with 64-pixel overlap, bounded attention and a four-block DiT window.",
-    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_convrot_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_convrot_generation_and_edit and gen-core-testkit::ideogram_4_6_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT",
       "IDEOGRAM_4_6_CONVROT_SNAPSHOT"
@@ -320800,7 +320800,7 @@
     ],
     "input_contract": {
       "fixture_kind": "mixed",
-      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_convrot_generation_and_edit",
+      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_convrot_generation_and_edit",
       "requirements": [
         {
           "slot": "ideogram-tokenizer",
@@ -321045,12 +321045,12 @@
   },
   {
     "package": "candle-gen-ideogram",
-    "target": "ideogram_4_6_training_real",
+    "target": "integration",
     "target_kind": "test",
-    "fqn": "trains_captioned_and_reloads",
+    "fqn": "ideogram_4_6_training_real::trains_captioned_and_reloads",
     "source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs",
     "cargo_target_metadata": {
-      "name": "ideogram_4_6_training_real",
+      "name": "integration",
       "kind": [
         "test"
       ],
@@ -321067,8 +321067,8 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "Official gated Ideogram 4.6 Dev BF16 snapshot with a procedurally generated target and caption. Four optimizer updates at native 256\u00d7256 on four independently targeted modules.",
-    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs::trains_captioned_and_reloads and gen-core-testkit::ideogram_4_6_training_probe",
+    "fixture_identity": "Official gated Ideogram 4.6 Dev BF16 snapshot with a procedurally generated target and caption. Four optimizer updates at native 256×256 on four independently targeted modules.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs::ideogram_4_6_training_real::trains_captioned_and_reloads and gen-core-testkit::ideogram_4_6_training_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"
     ],
@@ -321091,7 +321091,7 @@
     ],
     "input_contract": {
       "fixture_kind": "mixed",
-      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs::trains_captioned_and_reloads",
+      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs::ideogram_4_6_training_real::trains_captioned_and_reloads",
       "requirements": [
         {
           "slot": "ideogram-tokenizer",
@@ -321154,12 +321154,12 @@
   },
   {
     "package": "candle-gen-ideogram",
-    "target": "ideogram_4_6_training_real",
+    "target": "integration",
     "target_kind": "test",
-    "fqn": "trains_edit_pair_and_reloads",
+    "fqn": "ideogram_4_6_training_real::trains_edit_pair_and_reloads",
     "source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs",
     "cargo_target_metadata": {
-      "name": "ideogram_4_6_training_real",
+      "name": "integration",
       "kind": [
         "test"
       ],
@@ -321176,8 +321176,8 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "Official gated Ideogram 4.6 Dev BF16 snapshot with a procedurally generated ordered reference, target and edit instruction. Four optimizer updates at native 256\u00d7256 on four independently targeted modules.",
-    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs::trains_edit_pair_and_reloads and gen-core-testkit::ideogram_4_6_training_probe",
+    "fixture_identity": "Official gated Ideogram 4.6 Dev BF16 snapshot with a procedurally generated ordered reference, target and edit instruction. Four optimizer updates at native 256×256 on four independently targeted modules.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs::ideogram_4_6_training_real::trains_edit_pair_and_reloads and gen-core-testkit::ideogram_4_6_training_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"
     ],
@@ -321201,7 +321201,7 @@
     ],
     "input_contract": {
       "fixture_kind": "mixed",
-      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs::trains_edit_pair_and_reloads",
+      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs::ideogram_4_6_training_real::trains_edit_pair_and_reloads",
       "requirements": [
         {
           "slot": "ideogram-tokenizer",
@@ -321264,12 +321264,12 @@
   },
   {
     "package": "candle-gen-ideogram",
-    "target": "ideogram_4_6_real_weights",
+    "target": "integration",
     "target_kind": "test",
-    "fqn": "verifies_registered_4096_generation",
+    "fqn": "ideogram_4_6_real_weights::verifies_registered_4096_generation",
     "source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs",
     "cargo_target_metadata": {
-      "name": "ideogram_4_6_real_weights",
+      "name": "integration",
       "kind": [
         "test"
       ],
@@ -321286,8 +321286,8 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "Official Ideogram 4.6 Dev BF16, raw prompt, seed 42, 4096\u00d74096 native output and default 12-step schedule. Sequential residency, 512-pixel decode tiles with 64-pixel overlap, 67108864 attention score elements and a four-block DiT window.",
-    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_4096_generation and gen-core-testkit::ideogram_4_6_probe::run_4k",
+    "fixture_identity": "Official Ideogram 4.6 Dev BF16, raw prompt, seed 42, 4096×4096 native output and default 12-step schedule. Sequential residency, 512-pixel decode tiles with 64-pixel overlap, 67108864 attention score elements and a four-block DiT window.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_4096_generation and gen-core-testkit::ideogram_4_6_probe::run_4k",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"
     ],
@@ -321299,13 +321299,13 @@
       }
     ],
     "device_witness": "Selected device at the successful learned backend tensor boundary.",
-    "output_contract": "Complete the native schedule and save one non-uniform RGB image of exactly 4096\u00d74096.",
+    "output_contract": "Complete the native schedule and save one non-uniform RGB image of exactly 4096×4096.",
     "output_artifacts": [
       "generation-4096.png"
     ],
     "input_contract": {
       "fixture_kind": "mixed",
-      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::verifies_registered_4096_generation",
+      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_4096_generation",
       "requirements": [
         {
           "slot": "ideogram-tokenizer",

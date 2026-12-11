@@ -1788,8 +1788,8 @@ def mlx_build_deployment(row: dict) -> str:
 def prepare_ideogram_affine(row: dict, env: dict[str, str], work: Path, policy, supervise) -> dict | None:
     """Prepare private Q4 or Q8 weights under the CPU guard before claiming a CUDA device."""
     bindings = {
-        'candle-gen-ideogram/ideogram_4_6_real_weights/verifies_registered_q4_generation_and_edit': 'q4',
-        'candle-gen-ideogram/ideogram_4_6_real_weights/verifies_registered_q8_generation_and_edit': 'q8',
+        'candle-gen-ideogram/integration/ideogram_4_6_real_weights::verifies_registered_q4_generation_and_edit': 'q4',
+        'candle-gen-ideogram/integration/ideogram_4_6_real_weights::verifies_registered_q8_generation_and_edit': 'q8',
     }
     tier = bindings.get(identity(row))
     if tier is None:
