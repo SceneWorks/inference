@@ -2107,24 +2107,31 @@ fn carrier_matches_context(carrier: IdeogramCarrier, context: &MemoryRunContext)
 
 impl RequestBinding {
     fn from_request(request: &GenerationRequest, provider_id: &str) -> gen_core::Result<Self> {
-        let (width, height, output_size, carrier, reference_resources) = if provider_id == MODEL_ID_DEV {
-            let plan = plan_request(request)?;
-            let (width, height) = plan.generation_size;
-            let carrier = if plan.references.is_empty() {
-                IdeogramCarrier::PromptOnly
+        let (width, height, output_size, carrier, reference_resources) =
+            if provider_id == MODEL_ID_DEV {
+                let plan = plan_request(request)?;
+                let (width, height) = plan.generation_size;
+                let carrier = if plan.references.is_empty() {
+                    IdeogramCarrier::PromptOnly
+                } else {
+                    IdeogramCarrier::OrderedReferences(plan.references.len() as u32)
+                };
+                (
+                    width,
+                    height,
+                    plan.output_size,
+                    carrier,
+                    plan.reference_resources(),
+                )
             } else {
-                IdeogramCarrier::OrderedReferences(plan.references.len() as u32)
+                (
+                    request.width,
+                    request.height,
+                    (request.width, request.height),
+                    request_carrier(request)?,
+                    None,
+                )
             };
-            (width, height, plan.output_size, carrier, plan.reference_resources())
-        } else {
-            (
-                request.width,
-                request.height,
-                (request.width, request.height),
-                request_carrier(request)?,
-                None,
-            )
-        };
         Ok(Self {
             address: std::ptr::from_ref(request).addr(),
             request_size: (request.width, request.height),

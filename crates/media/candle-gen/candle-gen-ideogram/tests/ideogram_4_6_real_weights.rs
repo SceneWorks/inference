@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 
 use candle_gen::gen_core::{
-    GenerationOutput, GenerationRequest, Generator, LoadShape, LoadSpec, MemoryBehaviorRoute,
-    MemoryMode, MemoryNumericTier, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
-    OffloadPolicy, Precision, Progress, Quant, Result, WeightsSource,
-    standard_memory_behavior_context,
+    standard_memory_behavior_context, GenerationOutput, GenerationRequest, Generator, LoadShape,
+    LoadSpec, MemoryBehaviorRoute, MemoryMode, MemoryNumericTier, MemoryRunOutcome,
+    MemorySafetyDecision, MemoryStrategy, OffloadPolicy, Precision, Progress, Quant, Result,
+    WeightsSource,
 };
 use gen_core_family::ideogram_4_6::artifacts::{AffineComponent, AffineTier, PACK_MANIFEST};
 

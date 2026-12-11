@@ -221,7 +221,13 @@ impl Ideogram4TextEncoder {
     /// final norm is never applied; only layers up to `max(out_layers)` are run.
     pub fn prompt_embeds(&self, input_ids: &Tensor, attention_mask: &Tensor) -> Result<Tensor> {
         let (b, s) = input_ids.dims2()?;
-        let mask = build_mask(attention_mask, b, s, input_ids.device(), self.lm.compute_dtype())?;
+        let mask = build_mask(
+            attention_mask,
+            b,
+            s,
+            input_ids.device(),
+            self.lm.compute_dtype(),
+        )?;
         let output = self
             .lm
             .encode_taps(input_ids, AttnMask::Additive(&mask), &self.policy)
