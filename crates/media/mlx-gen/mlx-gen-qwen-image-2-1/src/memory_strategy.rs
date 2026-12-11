@@ -1479,6 +1479,7 @@ fn architecture_facts(tier: Tier) -> mlx_gen::gen_core::MemoryArchitectureFacts 
             derived::BF16_WIDTH => mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH,
             _ => mlx_gen::architecture_facts::FLOAT32_ACTIVATION_WIDTH,
         }),
+        attention_scores_bounded: false,
     }
 }
 

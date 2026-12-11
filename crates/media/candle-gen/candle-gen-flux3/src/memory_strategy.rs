@@ -380,6 +380,7 @@ fn architecture_facts(
         vae_spatial_scale: Some(8),
         vae_temporal_scale: None,
         activation_dtype_width: Some(compute_width(precision)),
+        attention_scores_bounded: false,
     }
 }
 

@@ -538,6 +538,7 @@ fn architecture_facts(spec: &LoadSpec) -> gen_core::MemoryArchitectureFacts {
         // Structurally absent on the image path — see the doc comment above.
         vae_temporal_scale: None,
         activation_dtype_width: af::dtype_width(ACTIVATION_DTYPE),
+        attention_scores_bounded: true,
     }
 }
 
@@ -944,6 +945,7 @@ mod tests {
                     vae_temporal_scale: None,
                     // `lib.rs: DIT_DTYPE = DType::BF16`.
                     activation_dtype_width: Some(2),
+                    attention_scores_bounded: true,
                 },
                 "{provider_id} architecture facts"
             );

@@ -1378,6 +1378,7 @@ fn architecture_facts_from_snapshot(
         vae_spatial_scale: af::declared(VAE16_STRIDE_SPATIAL as usize),
         vae_temporal_scale: af::declared(VAE16_STRIDE_TEMPORAL as usize),
         activation_dtype_width: af::dtype_width(ACTIVATION_DTYPE),
+        attention_scores_bounded: false,
     }
 }
 
@@ -2582,6 +2583,7 @@ mod tests {
             // one (latent `T = (frames - 1) / 4 + 1`).
             vae_temporal_scale: Some(4),
             activation_dtype_width: Some(2),
+            attention_scores_bounded: false,
         };
         for provider_id in [crate::pipeline::MODEL_ID, crate::bernini::MODEL_ID] {
             let contract = crate::route_for_id(provider_id)

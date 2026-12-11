@@ -241,6 +241,7 @@ pub fn architecture_facts(
             .filter(|scale| *scale != 0),
         // Both Wan trunks load and run bf16 (`lib.rs: DIT_DTYPE`).
         activation_dtype_width: af::dtype_width(crate::DIT_DTYPE),
+        attention_scores_bounded: false,
     }
 }
 
@@ -858,6 +859,7 @@ mod tests {
                 vae_spatial_scale: Some(16),
                 vae_temporal_scale: Some(4),
                 activation_dtype_width: Some(2),
+                attention_scores_bounded: false,
             }
         );
         assert_eq!(
@@ -882,6 +884,7 @@ mod tests {
                     vae_spatial_scale: Some(8),
                     vae_temporal_scale: Some(4),
                     activation_dtype_width: Some(2),
+                    attention_scores_bounded: false,
                 },
                 "{} architecture facts",
                 route.provider_id()

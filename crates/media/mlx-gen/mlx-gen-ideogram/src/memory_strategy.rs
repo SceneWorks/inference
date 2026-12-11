@@ -456,6 +456,7 @@ fn architecture_facts() -> mlx_gen::gen_core::MemoryArchitectureFacts {
         vae_spatial_scale: mlx_gen::architecture_facts::axis(crate::pipeline::AE_SCALE),
         vae_temporal_scale: None,
         activation_dtype_width: Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
+        attention_scores_bounded: false,
     }
 }
 

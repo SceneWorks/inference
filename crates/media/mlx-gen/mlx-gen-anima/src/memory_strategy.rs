@@ -537,6 +537,7 @@ fn architecture_facts() -> mlx_gen::gen_core::MemoryArchitectureFacts {
         vae_temporal_scale: None,
         // `pipeline.rs` drives the denoise loop at `Dtype::Bfloat16`.
         activation_dtype_width: Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
+        attention_scores_bounded: false,
     }
 }
 
@@ -913,6 +914,7 @@ mod tests {
                     vae_spatial_scale: Some(8),
                     vae_temporal_scale: None,
                     activation_dtype_width: Some(2),
+                    attention_scores_bounded: false,
                 },
                 "{id} architecture facts"
             );

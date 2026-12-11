@@ -575,6 +575,7 @@ pub(crate) fn architecture_facts(s: &Sources) -> MemoryArchitectureFacts {
         vae_spatial_scale: Some(16),
         vae_temporal_scale: None,
         activation_dtype_width: Some(4),
+        attention_scores_bounded: false,
     }
 }
 

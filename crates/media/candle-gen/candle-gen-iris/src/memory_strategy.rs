@@ -421,6 +421,7 @@ fn architecture_facts_from_snapshot(
         vae_spatial_scale: None,
         vae_temporal_scale: None,
         activation_dtype_width: u32::try_from(compute_dtype(spec).size_in_bytes()).ok(),
+        attention_scores_bounded: false,
     }
 }
 
@@ -1596,6 +1597,7 @@ mod tests {
                     vae_temporal_scale: None,
                     // The default bf16 compute.
                     activation_dtype_width: Some(2),
+                    attention_scores_bounded: false,
                 },
                 "{id}"
             );

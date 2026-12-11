@@ -2675,6 +2675,7 @@ fn architecture_facts(spec: &LoadSpec) -> gen_core::MemoryArchitectureFacts {
         // image path, so there is no frames-per-latent axis to declare (absent is `None`, never 0).
         vae_temporal_scale: None,
         activation_dtype_width: af::dtype_width(ACTIVATION_DTYPE),
+        attention_scores_bounded: true,
     }
 }
 
@@ -5416,6 +5417,7 @@ mod tests {
             // one frame per image here, so Krea has no frames-per-latent axis to declare.
             vae_temporal_scale: None,
             activation_dtype_width: Some(2),
+            attention_scores_bounded: true,
         };
 
         let turbo = build_krea_turbo_memory_strategy_contract(&spec);

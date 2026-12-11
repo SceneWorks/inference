@@ -207,6 +207,7 @@ fn architecture_facts() -> mlx_gen::gen_core::MemoryArchitectureFacts {
         // `pipeline.rs` seeds the latent at `Dtype::Bfloat16` and the DiT computes there; only the
         // decoded image is cast back to f32.
         activation_dtype_width: Some(arch::HALF_ACTIVATION_WIDTH),
+        attention_scores_bounded: false,
     }
 }
 
@@ -2085,6 +2086,7 @@ mod tests {
             vae_spatial_scale: Some(8),
             vae_temporal_scale: None,
             activation_dtype_width: Some(2),
+            attention_scores_bounded: false,
         };
         for provider_id in [
             crate::model::MODEL_ID,

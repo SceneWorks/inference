@@ -493,6 +493,7 @@ fn architecture_facts(spec: &LoadSpec) -> mlx_gen::gen_core::MemoryArchitectureF
         vae_temporal_scale: mlx_gen::architecture_facts::axis(temporal_stride),
         // `convert::TRANSFORMER_DTYPE` pins the reused Wan trunk to `Dtype::Bfloat16`.
         activation_dtype_width: Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
+        attention_scores_bounded: false,
     }
 }
 
@@ -1092,6 +1093,7 @@ mod tests {
                     // A video autoencoder: four frames per latent unit.
                     vae_temporal_scale: Some(4),
                     activation_dtype_width: Some(2),
+                    attention_scores_bounded: false,
                 },
                 "{} architecture facts",
                 surface.selector.id()

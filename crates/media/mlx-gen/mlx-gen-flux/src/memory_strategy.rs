@@ -152,6 +152,7 @@ fn architecture_facts() -> mlx_gen::gen_core::MemoryArchitectureFacts {
         // The DiT's main residual stream is f32; only the modulation path is bf16
         // (`transformer.rs`), so f32 is the activation width the peak is built on.
         activation_dtype_width: Some(mlx_gen::architecture_facts::FLOAT32_ACTIVATION_WIDTH),
+        attention_scores_bounded: false,
     }
 }
 
@@ -1359,6 +1360,7 @@ mod tests {
                     vae_spatial_scale: Some(8),
                     vae_temporal_scale: None,
                     activation_dtype_width: Some(4),
+                    attention_scores_bounded: false,
                 },
                 "{provider} architecture facts"
             );

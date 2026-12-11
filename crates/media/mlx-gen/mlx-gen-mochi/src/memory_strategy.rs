@@ -357,6 +357,7 @@ fn architecture_facts_from_snapshot(
         vae_spatial_scale: Some(spatial.max(1)),
         vae_temporal_scale: Some(temporal.max(1)),
         activation_dtype_width: Some(activation_dtype_width),
+        attention_scores_bounded: false,
     }
 }
 

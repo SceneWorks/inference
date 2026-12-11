@@ -143,6 +143,18 @@ pub struct MemoryArchitectureFacts {
     /// [`MemoryAssetFacts::decoder_bytes`] / [`MemoryAssetFacts::conditioning_bytes`], measured at
     /// the width that component is actually opened in.
     pub activation_dtype_width: Option<u32>,
+    /// The denoiser's attention never materializes a score workspace that grows without bound
+    /// with the request geometry: every attention call runs a fused/flash kernel or a
+    /// query-chunked SDPA whose concurrently materialized scores are capped by a fixed element
+    /// budget (`attention_budget`), independent of the image size.
+    ///
+    /// A consumer may then treat resident activation growth as at most LINEAR in tokens past the
+    /// geometries it measured: the score term stops growing once the budget is reached, so a line
+    /// through two measured resident sizes upper-bounds every larger one. `false` — the default, and
+    /// what every provider that has not audited its denoiser publishes — means a score matrix may
+    /// grow quadratically and no such extrapolation is sound. Not a byte fact, and deliberately not
+    /// part of [`Self::is_empty`] or [`Self::has_declared_architecture_axis`].
+    pub attention_scores_bounded: bool,
 }
 
 impl MemoryArchitectureFacts {

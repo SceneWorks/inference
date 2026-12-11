@@ -604,6 +604,7 @@ fn architecture_facts_from_snapshot(
         // Structurally absent: the DC-AE is an image autoencoder with no frames-per-latent axis.
         vae_temporal_scale: None,
         activation_dtype_width: af::dtype_width(ACTIVATION_DTYPE),
+        attention_scores_bounded: true,
     }
 }
 
@@ -1212,6 +1213,7 @@ mod tests {
                     vae_temporal_scale: None,
                     // `pipeline.rs` loads every component at `DType::F32`.
                     activation_dtype_width: Some(4),
+                    attention_scores_bounded: true,
                 },
                 "{variant:?} architecture facts"
             );

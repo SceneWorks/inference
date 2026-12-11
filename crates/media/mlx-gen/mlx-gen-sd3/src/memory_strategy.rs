@@ -112,6 +112,7 @@ fn architecture_facts(variant: Sd3Variant) -> mlx_gen::gen_core::MemoryArchitect
         // The MMDiT computes f32 activations over its bf16 weights (`transformer.rs`), so 4 is the
         // activation width even though the checkpoint is 16-bit.
         activation_dtype_width: Some(mlx_gen::architecture_facts::FLOAT32_ACTIVATION_WIDTH),
+        attention_scores_bounded: false,
     }
 }
 
@@ -779,6 +780,7 @@ mod tests {
             vae_temporal_scale: None,
             // f32 activations over bf16 weights.
             activation_dtype_width: Some(4),
+            attention_scores_bounded: false,
         };
         let medium = mlx_gen::gen_core::MemoryArchitectureFacts {
             attention_heads: Some(24),

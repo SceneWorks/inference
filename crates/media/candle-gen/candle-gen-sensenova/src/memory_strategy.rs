@@ -1062,6 +1062,7 @@ fn architecture_facts_from_snapshot(
         // The store dtype `backbone_vb` will load at, probed from this snapshot's own dense
         // tensors; `None` only when there is no probe tensor to read.
         activation_dtype_width: crate::snapshot_store_dtype(root).and_then(af::dtype_width),
+        attention_scores_bounded: true,
     }
 }
 
@@ -1715,6 +1716,7 @@ mod tests {
                 // This snapshot ships config.json but no shards, so there is no probe tensor and no
                 // observed store width; the load-path f32 fallback is not published as a fact.
                 activation_dtype_width: None,
+                attention_scores_bounded: true,
             }
         );
         gen_core_testkit::assert_memory_contract_facts_conform(&contract);
