@@ -1287,7 +1287,7 @@ pub fn memory_architecture_facts(cfg: &Supra2Config) -> gen_core::MemoryArchitec
         vae_spatial_scale: Some(VAE_SPATIAL_SCALE as u32),
         vae_temporal_scale: None,
         activation_dtype_width: Some(4),
-        attention_scores_bounded: false,
+        attention_score_budget_elements: None,
     }
 }
 

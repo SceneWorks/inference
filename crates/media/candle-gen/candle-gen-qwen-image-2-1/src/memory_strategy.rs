@@ -587,7 +587,7 @@ fn architecture_facts_from_snapshot(
         // scale for a pipeline that has no frames.
         vae_temporal_scale: None,
         activation_dtype_width: u32::try_from(compute_width()).ok(),
-        attention_scores_bounded: false,
+        attention_score_budget_elements: None,
     }
 }
 
@@ -1386,7 +1386,7 @@ mod tests {
                 vae_spatial_scale: Some(16),
                 vae_temporal_scale: None,
                 activation_dtype_width: u32::try_from(compute_width()).ok(),
-                attention_scores_bounded: false,
+                attention_score_budget_elements: None,
             }
         );
         gen_core_testkit::assert_memory_contract_facts_conform(&contract);

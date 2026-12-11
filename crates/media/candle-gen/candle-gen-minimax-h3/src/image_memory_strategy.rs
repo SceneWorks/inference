@@ -148,7 +148,7 @@ fn architecture_facts_from_snapshot(
         // A still image: one latent frame, no temporal compression on this route.
         vae_temporal_scale: None,
         activation_dtype_width: u32::try_from(BF16_WIDTH).ok(),
-        attention_scores_bounded: true,
+        attention_score_budget_elements: Some(candle_gen::ATTN_SCORES_BUDGET as u64),
     }
 }
 

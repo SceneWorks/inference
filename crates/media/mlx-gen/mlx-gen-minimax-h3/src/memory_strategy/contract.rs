@@ -286,7 +286,7 @@ pub(super) fn architecture_facts(spec: &LoadSpec) -> mlx_gen::gen_core::MemoryAr
             } else {
                 mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH
             }),
-            attention_scores_bounded: false,
+            attention_score_budget_elements: None,
         };
     };
     // `patch_size` is `(t, h, w)`; only the square spatial patch has a single honest scalar, and
@@ -313,7 +313,7 @@ pub(super) fn architecture_facts(spec: &LoadSpec) -> mlx_gen::gen_core::MemoryAr
         } else {
             mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH
         }),
-        attention_scores_bounded: false,
+        attention_score_budget_elements: None,
     }
 }
 

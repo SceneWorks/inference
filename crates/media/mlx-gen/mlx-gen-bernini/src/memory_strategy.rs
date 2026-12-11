@@ -900,7 +900,7 @@ fn architecture_facts(spec: &LoadSpec) -> mlx_gen::gen_core::MemoryArchitectureF
         vae_temporal_scale: mlx_gen::architecture_facts::axis(crate::VAE_TILING.temporal_scale),
         // The Wan trunk is bf16-native: every matmul runs bf16 over an f32 residual stream.
         activation_dtype_width: Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
-        attention_scores_bounded: false,
+        attention_score_budget_elements: None,
     }
 }
 
@@ -2476,7 +2476,7 @@ mod tests {
                     // A video autoencoder: four frames per latent unit.
                     vae_temporal_scale: Some(4),
                     activation_dtype_width: Some(2),
-                    attention_scores_bounded: false,
+                    attention_score_budget_elements: None,
                 },
                 "{provider_id} architecture facts"
             );

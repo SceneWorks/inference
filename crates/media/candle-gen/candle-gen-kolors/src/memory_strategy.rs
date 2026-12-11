@@ -536,7 +536,7 @@ fn architecture_facts(root: &Path) -> gen_core::MemoryArchitectureFacts {
         activation_dtype_width: af::dtype_width(ACTIVATION_DTYPE),
         // The default dense UNet is upstream `candle-transformers` `CrossAttention` in f32:
         // `query.matmul(key.t())` with no chunking, so its score matrix grows quadratically.
-        attention_scores_bounded: false,
+        attention_score_budget_elements: None,
     }
 }
 
@@ -2702,7 +2702,7 @@ mod tests {
             vae_temporal_scale: None,
             // Kolors runs f32 activations everywhere, so four bytes per element, not two.
             activation_dtype_width: Some(4),
-            attention_scores_bounded: false,
+            attention_score_budget_elements: None,
         };
         assert_eq!(contract.architecture_facts, expected);
         gen_core_testkit::assert_memory_contract_facts_conform(&contract);

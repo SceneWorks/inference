@@ -230,7 +230,7 @@ pub fn architecture_facts(
         ),
         vae_temporal_scale: None,
         activation_dtype_width: mlx_gen::architecture_facts::axis(activation_dtype_width),
-        attention_scores_bounded: false,
+        attention_score_budget_elements: None,
     }
 }
 
@@ -275,7 +275,7 @@ mod tests {
                     vae_spatial_scale: Some(8),
                     vae_temporal_scale: None,
                     activation_dtype_width: Some(2),
-                    attention_scores_bounded: false,
+                    attention_score_budget_elements: None,
                 }
             );
             assert!(facts.has_declared_architecture_axis());

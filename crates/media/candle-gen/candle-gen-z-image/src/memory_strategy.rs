@@ -119,7 +119,7 @@ fn architecture_facts_from_snapshot(
             .and_then(|downsamples| (downsamples <= 5).then(|| 1_u32 << downsamples)),
         vae_temporal_scale: None,
         activation_dtype_width: af::dtype_width(ACTIVATION_DTYPE),
-        attention_scores_bounded: true,
+        attention_score_budget_elements: Some(candle_gen::ATTN_SCORES_BUDGET as u64),
     }
 }
 
@@ -2176,7 +2176,7 @@ mod tests {
                     // Z-Image ships the FLUX.1 image VAE: no temporal axis exists to declare.
                     vae_temporal_scale: None,
                     activation_dtype_width: Some(2),
-                    attention_scores_bounded: true,
+                    attention_score_budget_elements: Some(candle_gen::ATTN_SCORES_BUDGET as u64),
                 },
                 "{id} architecture facts"
             );

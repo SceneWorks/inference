@@ -920,7 +920,7 @@ fn architecture_facts_with_compute(
         } else {
             mlx_gen::architecture_facts::FLOAT32_ACTIVATION_WIDTH
         }),
-        attention_scores_bounded: false,
+        attention_score_budget_elements: None,
     }
 }
 
@@ -1535,7 +1535,7 @@ pub(crate) mod tests {
                     vae_temporal_scale: Some(4),
                     // f32 by default; bf16 is the `SCAIL2_COMPUTE_BF16=1` opt-in (sc-5681).
                     activation_dtype_width: Some(4),
-                    attention_scores_bounded: false,
+                    attention_score_budget_elements: None,
                 },
                 "{} architecture facts",
                 surface.selector.id()

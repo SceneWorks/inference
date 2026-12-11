@@ -477,7 +477,7 @@ mod tests {
                 vae_spatial_scale: Some(8),
                 vae_temporal_scale: None,
                 activation_dtype_width: Some(2),
-                attention_scores_bounded: false,
+                attention_score_budget_elements: None,
             }
         );
         assert!(contract.architecture_facts.has_declared_architecture_axis());

@@ -1734,7 +1734,7 @@ fn architecture_facts_from_snapshot(
         // Structurally absent: an image autoencoder has no frames-per-latent axis to declare.
         vae_temporal_scale: None,
         activation_dtype_width: af::dtype_width(ACTIVATION_DTYPE),
-        attention_scores_bounded: true,
+        attention_score_budget_elements: Some(candle_gen::ATTN_SCORES_BUDGET as u64),
     }
 }
 
@@ -2655,7 +2655,7 @@ mod tests {
                     vae_temporal_scale: None,
                     // `pipeline.rs: DIT_DTYPE = DType::BF16`.
                     activation_dtype_width: Some(2),
-                    attention_scores_bounded: true,
+                    attention_score_budget_elements: Some(candle_gen::ATTN_SCORES_BUDGET as u64),
                 },
                 "{id} architecture facts"
             );

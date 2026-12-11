@@ -644,7 +644,7 @@ fn architecture_facts(provider_id: &str) -> mlx_gen::gen_core::MemoryArchitectur
         // The SANA transformer is dtype-preserving over an f32 latent, and its linear-attention
         // Q/K/V and RMSNorm seams are pinned f32 outright (`transformer.rs`).
         activation_dtype_width: Some(mlx_gen::architecture_facts::FLOAT32_ACTIVATION_WIDTH),
-        attention_scores_bounded: false,
+        attention_score_budget_elements: None,
     }
 }
 
@@ -941,7 +941,7 @@ mod tests {
                     vae_spatial_scale: Some(32),
                     vae_temporal_scale: None,
                     activation_dtype_width: Some(4),
-                    attention_scores_bounded: false,
+                    attention_score_budget_elements: None,
                 },
                 "{provider_id} architecture facts"
             );

@@ -997,7 +997,7 @@ pub fn sdxl_unet_family_architecture_facts(
         // SDXL ships the image `AutoencoderKL`: there is no temporal axis to declare.
         vae_temporal_scale: None,
         activation_dtype_width: af::dtype_width(activation_dtype),
-        attention_scores_bounded: true,
+        attention_score_budget_elements: Some(candle_gen::ATTN_SCORES_BUDGET as u64),
     }
 }
 
@@ -2430,7 +2430,7 @@ mod tests {
                 vae_temporal_scale: None,
                 // `lib.rs` pins `DType::F16` on the loaded generator.
                 activation_dtype_width: Some(2),
-                attention_scores_bounded: true,
+                attention_score_budget_elements: Some(candle_gen::ATTN_SCORES_BUDGET as u64),
             }
         );
         gen_core_testkit::assert_memory_contract_facts_conform(&contract);

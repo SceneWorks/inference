@@ -519,7 +519,7 @@ fn architecture_facts(provider_id: &str) -> mlx_gen::gen_core::MemoryArchitectur
         vae_temporal_scale: None,
         // The pipeline casts the text embeddings and drives the DiT at `Dtype::Bfloat16`.
         activation_dtype_width: Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
-        attention_scores_bounded: false,
+        attention_score_budget_elements: None,
     }
 }
 
@@ -815,7 +815,7 @@ mod tests {
             vae_spatial_scale: Some(8),
             vae_temporal_scale: None,
             activation_dtype_width: Some(2),
-            attention_scores_bounded: false,
+            attention_score_budget_elements: None,
         };
         for provider_id in ["qwen_image", "qwen_image_edit", "qwen_image_control"] {
             let contract = weights_free_memory_strategy_contract(provider_id, &spec(&tmp)).unwrap();

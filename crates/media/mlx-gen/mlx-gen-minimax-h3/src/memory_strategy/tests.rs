@@ -48,7 +48,7 @@ fn architecture_facts_follow_the_crate_dit_and_vae_constants() {
             vae_temporal_scale: Some(4),
             // The bf16 denoise loop. SC-22667 also pins the `Precision::Fp32` leg below.
             activation_dtype_width: Some(2),
-            attention_scores_bounded: false,
+            attention_score_budget_elements: None,
         }
     );
     assert!(contract.architecture_facts.has_declared_architecture_axis());

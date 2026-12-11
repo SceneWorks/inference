@@ -360,7 +360,7 @@ fn architecture_facts(spec: &LoadSpec) -> mlx_gen::gen_core::MemoryArchitectureF
         } else {
             mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH
         }),
-        attention_scores_bounded: false,
+        attention_score_budget_elements: None,
     }
 }
 

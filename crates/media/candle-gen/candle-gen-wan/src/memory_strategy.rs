@@ -891,7 +891,7 @@ fn architecture_facts_from_snapshot(
         // The 5B DiT runs bf16 unconditionally (`lib.rs: DIT_DTYPE`), so this is the activation
         // width actually materialized rather than a memory-model literal.
         activation_dtype_width: af::dtype_width(crate::DIT_DTYPE),
-        attention_scores_bounded: false,
+        attention_score_budget_elements: None,
     }
 }
 
@@ -1434,7 +1434,7 @@ mod tests {
                 vae_temporal_scale: Some(4),
                 // `lib.rs: DIT_DTYPE = DType::BF16`.
                 activation_dtype_width: Some(2),
-                attention_scores_bounded: false,
+                attention_score_budget_elements: None,
             }
         );
         assert!(contract.architecture_facts.has_declared_architecture_axis());

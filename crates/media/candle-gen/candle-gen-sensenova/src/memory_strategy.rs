@@ -1062,7 +1062,10 @@ fn architecture_facts_from_snapshot(
         // The store dtype `backbone_vb` will load at, probed from this snapshot's own dense
         // tensors; `None` only when there is no probe tensor to read.
         activation_dtype_width: crate::snapshot_store_dtype(root).and_then(af::dtype_width),
-        attention_scores_bounded: true,
+        // SenseNova's T2I rope mask (`qwen3::cached_block_mask`) is a full f32
+        // `[1, 1, q, past + q]` tensor held through denoise: it grows quadratically with image
+        // tokens regardless of the score budget, so no budget bounds this provider.
+        attention_score_budget_elements: None,
     }
 }
 
@@ -1716,7 +1719,10 @@ mod tests {
                 // This snapshot ships config.json but no shards, so there is no probe tensor and no
                 // observed store width; the load-path f32 fallback is not published as a fact.
                 activation_dtype_width: None,
-                attention_scores_bounded: true,
+                // SenseNova's T2I rope mask (`qwen3::cached_block_mask`) is a full f32
+                // `[1, 1, q, past + q]` tensor held through denoise: it grows quadratically with image
+                // tokens regardless of the score budget, so no budget bounds this provider.
+                attention_score_budget_elements: None,
             }
         );
         gen_core_testkit::assert_memory_contract_facts_conform(&contract);

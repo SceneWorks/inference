@@ -1093,7 +1093,7 @@ fn architecture_facts_from_snapshot(
         // SD3.5 ships the image `AutoencoderKL`: there is no temporal axis to declare at all.
         vae_temporal_scale: None,
         activation_dtype_width: af::dtype_width(ACTIVATION_DTYPE),
-        attention_scores_bounded: true,
+        attention_score_budget_elements: Some(candle_gen::ATTN_SCORES_BUDGET as u64),
     }
 }
 
@@ -2316,7 +2316,7 @@ mod tests {
                     vae_temporal_scale: None,
                     // `lib.rs` pins `DType::BF16` on every route.
                     activation_dtype_width: Some(2),
-                    attention_scores_bounded: true,
+                    attention_score_budget_elements: Some(candle_gen::ATTN_SCORES_BUDGET as u64),
                 },
                 "{} architecture facts",
                 route.provider_id()

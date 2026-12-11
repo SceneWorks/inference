@@ -647,7 +647,7 @@ pub(crate) fn architecture_facts(spec: &LoadSpec) -> mlx_gen::gen_core::MemoryAr
             vae_spatial_scale: mlx_gen::architecture_facts::axis(crate::vae::VAE_COMPRESSION),
             vae_temporal_scale: None,
             activation_dtype_width: Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
-            attention_scores_bounded: false,
+            attention_score_budget_elements: None,
         };
     };
     mlx_gen::gen_core::MemoryArchitectureFacts {
@@ -660,7 +660,7 @@ pub(crate) fn architecture_facts(spec: &LoadSpec) -> mlx_gen::gen_core::MemoryAr
         vae_temporal_scale: None,
         // The loader gates on `Precision::Bf16` and the DiT computes there.
         activation_dtype_width: Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
-        attention_scores_bounded: false,
+        attention_score_budget_elements: None,
     }
 }
 
@@ -2230,7 +2230,7 @@ mod tests {
             vae_spatial_scale: Some(8),
             vae_temporal_scale: None,
             activation_dtype_width: Some(2),
-            attention_scores_bounded: false,
+            attention_score_budget_elements: None,
         };
         for provider_id in [
             crate::model::KREA_2_TURBO_ID,

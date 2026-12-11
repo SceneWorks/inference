@@ -151,7 +151,7 @@ fn architecture_facts_from_snapshot(
         // Structurally absent: still-image family, single-frame Qwen-Image VAE decode.
         vae_temporal_scale: None,
         activation_dtype_width: u32::try_from(FLOAT_WIDTH).ok(),
-        attention_scores_bounded: false,
+        attention_score_budget_elements: None,
     }
 }
 
@@ -665,7 +665,7 @@ mod tests {
             vae_temporal_scale: None,
             // bf16: `resolved_numeric_tier` admits only `Precision::Bf16`.
             activation_dtype_width: Some(2),
-            attention_scores_bounded: false,
+            attention_score_budget_elements: None,
         };
         for provider in IDS {
             let contract = weights_free_contract(provider, &spec).unwrap();

@@ -922,7 +922,7 @@ fn architecture_facts(spec: &LoadSpec) -> mlx_gen::gen_core::MemoryArchitectureF
         // per-component byte fact, so the f32 autoencoder and the f32 UMT5-XXL activations do NOT
         // widen it. Wan is bf16-native: every denoise matmul runs bf16 over an f32 residual stream.
         activation_dtype_width: Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
-        attention_scores_bounded: false,
+        attention_score_budget_elements: None,
     }
 }
 
@@ -1493,7 +1493,7 @@ mod tests {
                     // A video autoencoder: four frames per latent unit.
                     vae_temporal_scale: Some(4),
                     activation_dtype_width: Some(2),
-                    attention_scores_bounded: false,
+                    attention_score_budget_elements: None,
                 },
                 "{} architecture facts",
                 surface.selector.id()

@@ -324,7 +324,7 @@ pub(crate) fn architecture_facts_from_snapshot(
             .filter(|scale| *scale != 0),
         // f32, not bf16 — see the note above.
         activation_dtype_width: af::dtype_width(candle_gen::candle_core::DType::F32),
-        attention_scores_bounded: false,
+        attention_score_budget_elements: None,
     }
 }
 
@@ -1611,7 +1611,7 @@ pub(crate) mod tests {
                 // f32, not bf16: `pipeline::transformer_vb` loads the DiT at `DType::F32` because
                 // bf16 overflows to NaN at high token length.
                 activation_dtype_width: Some(4),
-                attention_scores_bounded: false,
+                attention_score_budget_elements: None,
             }
         );
         assert!(contract.architecture_facts.has_declared_architecture_axis());

@@ -507,7 +507,7 @@ fn architecture_source_guards_the_weights_free_sentinel() {
         vae_spatial_scale: Some(16),
         vae_temporal_scale: None,
         activation_dtype_width: Some(4),
-        attention_scores_bounded: false,
+        attention_score_budget_elements: None,
     };
     fn from_snapshot(provider_id: &str, root: &Path, _: &LoadSpec) -> MemoryArchitectureFacts {
         assert_eq!(provider_id, "p");

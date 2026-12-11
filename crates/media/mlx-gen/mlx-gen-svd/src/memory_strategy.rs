@@ -368,7 +368,7 @@ fn architecture_facts() -> mlx_gen::gen_core::MemoryArchitectureFacts {
         vae_temporal_scale: mlx_gen::architecture_facts::axis(TEMPORAL_SCALE),
         // `model.rs` maps `Precision::Bf16` to `Dtype::Float16` for the U-Net and image encoder.
         activation_dtype_width: Some(mlx_gen::architecture_facts::HALF_ACTIVATION_WIDTH),
-        attention_scores_bounded: false,
+        attention_score_budget_elements: None,
     }
 }
 
@@ -1391,7 +1391,7 @@ mod tests {
                     vae_spatial_scale: Some(8),
                     vae_temporal_scale: Some(1),
                     activation_dtype_width: Some(2),
-                    attention_scores_bounded: false,
+                    attention_score_budget_elements: None,
                 },
                 "{} architecture facts",
                 surface.selector.id()
