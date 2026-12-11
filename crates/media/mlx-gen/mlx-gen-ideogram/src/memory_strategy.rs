@@ -602,15 +602,18 @@ pub(crate) fn dev_runtime_facts(
     spec: &LoadSpec,
     snapshot: &crate::loader::DevSnapshot,
 ) -> CoreResult<RouteMemoryRuntimeFacts> {
-    let calibration = if clean_base(spec) {
-        production_calibration_fingerprint(crate::dev::MODEL_ID, spec.quantize)
-            .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape))
-    } else {
-        None
-    };
     let mut facts = dev_assets::runtime_facts(spec, snapshot)?;
-    facts.calibration_override = Some(calibration);
+    facts.calibration_override = Some(dev_calibration_identity(spec));
     dev_overlay_facts(spec, facts)
+}
+
+/// DevSnapshot has already authenticated the optional affine package components.
+fn dev_calibration_identity(spec: &LoadSpec) -> Option<MemoryCalibrationIdentity> {
+    if !spec.adapters.is_empty() || !dev_overlays_supported(spec) {
+        return None;
+    }
+    production_calibration_fingerprint(crate::dev::MODEL_ID, spec.quantize)
+        .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape))
 }
 
 fn dev_overlay_facts(
@@ -1225,6 +1228,29 @@ mod tests {
                     .is_none(),
                 "{provider}: a PiD overlay must publish no identity"
             );
+        }
+    }
+
+    #[test]
+    fn dev_calibration_accepts_affine_source_components_and_excludes_adapters() {
+        let root = std::path::Path::new("installed-model");
+        for (tier, quant) in [("q4", Quant::Q4), ("q8", Quant::Q8)] {
+            let source = |member| WeightsSource::Dir(root.join(member));
+            let spec = LoadSpec::new(source("bf16"))
+                .with_quant(quant)
+                .with_component("text_encoder", source("text_encoder"))
+                .with_component("transformer", source("transformer"))
+                .with_component("ideogram_4_6_affine_pack", source("pack"));
+            assert_eq!(
+                dev_calibration_identity(&spec).unwrap().fingerprint,
+                format!("ideogram4-mlx-registry-behavior-v1-dev-bf16-{tier}-affine-g64"),
+            );
+            let adapted = spec.with_adapters(vec![AdapterSpec::new(
+                root.join("adapter.safetensors"),
+                1.0,
+                AdapterKind::Lora,
+            )]);
+            assert!(dev_calibration_identity(&adapted).is_none());
         }
     }
 
