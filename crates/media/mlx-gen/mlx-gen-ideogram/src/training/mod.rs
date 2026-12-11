@@ -130,7 +130,7 @@ impl DevTrainer {
         let check = || req.cancel.check_or(|| Error::Canceled);
         check()?;
         on(TrainingProgress::Preparing);
-        let fingerprint = mlx_gen::train::resume::request_fingerprint(req)?;
+        let fingerprint = plan.mlx_resume_fingerprint(req)?;
         std::fs::create_dir_all(&req.output_dir)?;
         let stem = mlx_gen::train::output_stem(&req.file_name)?;
         let is_edit = plan.mode == adapters::TrainingMode::Edit;

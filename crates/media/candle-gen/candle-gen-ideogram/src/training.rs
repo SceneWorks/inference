@@ -24,8 +24,8 @@ use candle_gen::train::{
     },
     dataset::decode_rgb_oriented,
     flow_match::{
-        create_output_dir, device_training_budget_bytes, item_major_schedule, request_fingerprint,
-        sample_noise, sample_seed,
+        create_output_dir, device_training_budget_bytes, item_major_schedule, sample_noise,
+        sample_seed,
     },
     lora::{build_adapt_peft_lora_targets, AdaptLoraHost, LoraSet},
     optim::{accumulate_grads, clip_grad_norm, scale_grads, TrainOptimizer},
@@ -668,15 +668,7 @@ impl Ideogram46Trainer {
             None
         };
         self.admit(cfg, &plan)?;
-        // The shared checkpoint binds the input files, training config and optimizer. Include
-        // the Dev trajectory settings that differ from the generic sampler's config surface.
-        let fingerprint = format!(
-            "{TRAINER_ID}/v1;{};{};{};{:?}",
-            request_fingerprint(req)?,
-            self.receipt.route.revision,
-            cfg.batch_size,
-            plan.recipe,
-        );
+        let fingerprint = plan.resume_fingerprint(req, self.receipt.route.revision)?;
         on_progress(TrainingProgress::LoadingModel);
         let (cache, empty, mut live_vae) = self.cache(req, &plan, on_progress)?;
         candle_gen::check_cancel(&req.cancel)?;

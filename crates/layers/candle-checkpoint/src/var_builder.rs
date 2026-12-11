@@ -1493,9 +1493,10 @@ mod tests {
                     .ok()
                     .unwrap();
                 let policy = CandleCodecResidency::from_cuda_compute_cap((12, 0));
-                let plan = cpu
-                    .1
-                    .headers
+                let SourceHeaders::Conventional(headers) = &cpu.1.headers else {
+                    panic!("expected conventional scalar FP8 metadata");
+                };
+                let plan = headers
                     .compile(&cpu.1.mapping, baseline_codec_registry(), &policy)
                     .unwrap();
                 let target = ProjectionSource(

@@ -13,7 +13,7 @@ pub use gen_core_family::ideogram_4_6::adapters::{
 pub use gen_core_family::ideogram_4_6::MODEL_ID as TRAINER_ID;
 use gen_core_family::{
     ideogram_4_6::{
-        artifacts::{bind_bf16_file, CONVERSION_SOURCE_FILES},
+        artifacts::{bind_bf16_file, BF16_SOURCE_REVISION, CONVERSION_SOURCE_FILES},
         MAX_TEXT_TOKENS, OUTPUT_GRID,
     },
     ideogram_scheduler::LogitNormalSchedule,
@@ -324,6 +324,28 @@ pub struct TrainingPlan {
     pub targets: Vec<Target>,
 }
 
+impl TrainingPlan {
+    /// Bind the Dev trajectory to the dataset digest, keeping the existing Candle bundle format.
+    pub fn resume_fingerprint(&self, req: &TrainingRequest, base_revision: &str) -> Result<String> {
+        Ok(format!(
+            "{TRAINER_ID}/v1;{};{base_revision};{};{:?}",
+            super::resume::request_fingerprint(req)?,
+            req.config.batch_size,
+            self.recipe,
+        ))
+    }
+
+    /// MLX restores Adam moments. Bind the rate and decay used for subsequent updates too.
+    pub fn mlx_resume_fingerprint(&self, req: &TrainingRequest) -> Result<String> {
+        Ok(format!(
+            "{};learning_rate={:?};weight_decay={:?}",
+            self.resume_fingerprint(req, BF16_SOURCE_REVISION)?,
+            req.config.learning_rate,
+            req.config.weight_decay,
+        ))
+    }
+}
+
 /// Validate the dataset, configuration, and trainable factor selection before loading any weights.
 pub fn validate_request(backend: &'static str, req: &TrainingRequest) -> Result<TrainingPlan> {
     let desc = trainer_descriptor(backend);
@@ -411,6 +433,55 @@ mod tests {
             trigger_words: vec![],
             cancel: CancelFlag::new(),
         }
+    }
+
+    #[test]
+    fn mlx_resume_refuses_changes_to_the_dev_training_trajectory() {
+        use crate::resume::{
+            check_resume_fingerprints, training_config_fingerprint, REQUEST_FINGERPRINT_KEY,
+            TRAINING_CONFIG_KEY,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = request();
+        req.items[0].image_path = dir.path().join("image.png");
+        std::fs::write(&req.items[0].image_path, b"training input").unwrap();
+        let fingerprint = |req: &TrainingRequest| {
+            validate_request("mlx", req)
+                .unwrap()
+                .mlx_resume_fingerprint(req)
+                .unwrap()
+        };
+        let metadata = [
+            (
+                TRAINING_CONFIG_KEY.to_owned(),
+                training_config_fingerprint(&req.config),
+            ),
+            (REQUEST_FINGERPRINT_KEY.to_owned(), fingerprint(&req)),
+        ]
+        .into();
+        check_resume_fingerprints(&metadata, &req.config, &fingerprint(&req)).unwrap();
+        let original = req.config.clone();
+        let rejects = |req: &TrainingRequest| {
+            assert!(check_resume_fingerprints(&metadata, &req.config, &fingerprint(req)).is_err());
+        };
+
+        req.config.batch_size += 1;
+        rejects(&req);
+
+        req.config = original.clone();
+        req.config.model_options.insert(
+            OPTIONS_KEY.to_owned(),
+            serde_json::json!({ "adam_beta2": 0.99, "ema_decay": null }),
+        );
+        rejects(&req);
+
+        req.config = original.clone();
+        req.config.learning_rate *= 2.;
+        rejects(&req);
+
+        req.config = original;
+        req.config.weight_decay += 0.1;
+        rejects(&req);
     }
 
     #[test]
