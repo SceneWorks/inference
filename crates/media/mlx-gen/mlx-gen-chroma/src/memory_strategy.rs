@@ -793,6 +793,7 @@ fn architecture_facts() -> mlx_gen::gen_core::MemoryArchitectureFacts {
         vae_temporal_scale: None,
         // The DiT runs f32 activations over its bf16 (or quantized) weights (`transformer.rs`).
         activation_dtype_width: Some(mlx_gen::architecture_facts::FLOAT32_ACTIVATION_WIDTH),
+        attention_score_budget_elements: None,
     }
 }
 
@@ -1263,6 +1264,7 @@ mod tests {
                     vae_spatial_scale: Some(8),
                     vae_temporal_scale: None,
                     activation_dtype_width: Some(4),
+                    attention_score_budget_elements: None,
                 },
                 "{provider} architecture facts"
             );

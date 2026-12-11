@@ -459,6 +459,7 @@ pub(crate) fn architecture_facts_from_snapshot(
             .ok()
             .filter(|scale| *scale != 0),
         activation_dtype_width: af::dtype_width(crate::dense_dtype()),
+        attention_score_budget_elements: None,
     }
 }
 
@@ -1566,6 +1567,7 @@ mod tests {
                 vae_temporal_scale: Some(1),
                 // `crate::dense_dtype()` — f32 by default; the only dtype that renders correctly.
                 activation_dtype_width: Some(4),
+                attention_score_budget_elements: None,
             }
         );
         assert!(contract.architecture_facts.has_declared_architecture_axis());

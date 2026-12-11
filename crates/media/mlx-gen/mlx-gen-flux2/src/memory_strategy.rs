@@ -58,6 +58,7 @@ fn architecture_facts(
         // Weights are bf16, but the transformer runs f32 activations over them (`model.rs`), so f32
         // is the width an activation estimate must use.
         activation_dtype_width: Some(mlx_gen::architecture_facts::FLOAT32_ACTIVATION_WIDTH),
+        attention_score_budget_elements: None,
     }
 }
 
@@ -1760,6 +1761,7 @@ mod tests {
             vae_temporal_scale: None,
             // f32 activations over bf16 weights.
             activation_dtype_width: Some(4),
+            attention_score_budget_elements: None,
         };
         let dev = mlx_gen::gen_core::MemoryArchitectureFacts {
             attention_heads: Some(48),

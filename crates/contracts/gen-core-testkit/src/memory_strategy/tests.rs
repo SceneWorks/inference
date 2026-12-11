@@ -95,6 +95,7 @@ fn facts_contract() -> MemoryProviderContract {
         vae_spatial_scale: Some(8),
         vae_temporal_scale: None,
         activation_dtype_width: Some(2),
+        attention_score_budget_elements: None,
     };
     contract
 }

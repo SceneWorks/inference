@@ -143,6 +143,20 @@ pub struct MemoryArchitectureFacts {
     /// [`MemoryAssetFacts::decoder_bytes`] / [`MemoryAssetFacts::conditioning_bytes`], measured at
     /// the width that component is actually opened in.
     pub activation_dtype_width: Option<u32>,
+    /// The most attention-score elements any single attention call of this provider — the
+    /// denoiser's AND the autoencoder's — materializes at once, whatever the request geometry:
+    /// every call runs a fused/flash kernel (no score tensor) or a query/head-chunked SDPA whose
+    /// concurrently materialized scores are capped at this many elements. `None` — the default,
+    /// and what every provider that has not audited its attention publishes — means some score
+    /// tensor (or a score-shaped mask) may grow quadratically with tokens.
+    ///
+    /// What a consumer may conclude: once a measured resident render's own attention already
+    /// reaches the cap (`heads × tokens²` and the autoencoder's `latent_tokens²` both at or above
+    /// it), larger renders add no score memory, so a line through two such measured sizes
+    /// upper-bounds every larger one. Below the cap scores still grow quadratically and a secant
+    /// through two unsaturated sizes does NOT bound a larger request. Not a byte fact, and
+    /// deliberately not part of [`Self::is_empty`] or [`Self::has_declared_architecture_axis`].
+    pub attention_score_budget_elements: Option<u64>,
 }
 
 impl MemoryArchitectureFacts {

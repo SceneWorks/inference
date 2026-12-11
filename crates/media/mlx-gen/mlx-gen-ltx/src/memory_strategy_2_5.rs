@@ -960,6 +960,7 @@ mod tests {
                 // A video autoencoder: eight frames per latent unit.
                 vae_temporal_scale: Some(8),
                 activation_dtype_width: Some(2),
+                attention_score_budget_elements: None,
             },
             "ltx_2_5 architecture facts"
         );

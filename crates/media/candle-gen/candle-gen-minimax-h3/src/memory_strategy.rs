@@ -1043,6 +1043,7 @@ fn architecture_facts(
         vae_temporal_scale: downsample_product(vae.as_ref(), "temporal_downsample_factors"),
         // `compute_dtype_bytes()` — the bf16 width the DiT actually computes in.
         activation_dtype_width: u32::try_from(compute_dtype_bytes()).ok(),
+        attention_score_budget_elements: None,
     }
 }
 
@@ -1675,6 +1676,7 @@ mod tests {
                 vae_temporal_scale: Some(4),
                 // `compute_dtype_bytes()` — bf16.
                 activation_dtype_width: Some(2),
+                attention_score_budget_elements: None,
             }
         );
         assert!(contract.architecture_facts.has_declared_architecture_axis());

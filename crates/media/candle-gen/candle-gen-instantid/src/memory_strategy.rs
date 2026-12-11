@@ -631,6 +631,8 @@ pub(crate) mod tests {
                 vae_temporal_scale: None,
                 // `model::DTYPE` is fp16, the width InstantID materializes at.
                 activation_dtype_width: Some(2),
+                // The SDXL UNet family's attention: flash at fp16, budget-chunked otherwise.
+                attention_score_budget_elements: Some(candle_gen::ATTN_SCORES_BUDGET as u64),
             }
         );
         gen_core_testkit::assert_memory_contract_facts_conform(&contract);

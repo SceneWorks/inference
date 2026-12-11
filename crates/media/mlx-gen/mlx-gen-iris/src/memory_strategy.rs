@@ -302,6 +302,7 @@ fn architecture_facts(
         vae_spatial_scale: None,
         vae_temporal_scale: None,
         activation_dtype_width: Some(compute_width(precision)),
+        attention_score_budget_elements: None,
     }
 }
 

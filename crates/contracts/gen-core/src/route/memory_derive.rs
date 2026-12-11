@@ -559,6 +559,7 @@ impl RouteStaticArchitectureFacts {
             vae_spatial_scale: self.vae_spatial_scale,
             vae_temporal_scale: self.vae_temporal_scale,
             activation_dtype_width: self.activation_dtype_width,
+            attention_score_budget_elements: None,
         }
     }
 }

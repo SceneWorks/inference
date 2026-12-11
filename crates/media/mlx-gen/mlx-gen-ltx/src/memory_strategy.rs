@@ -866,6 +866,7 @@ pub(crate) fn unreadable_trunk_architecture_facts(
         vae_spatial_scale: mlx_gen::architecture_facts::axis(crate::model::SPATIAL_SCALE),
         vae_temporal_scale: mlx_gen::architecture_facts::axis(crate::model::TEMPORAL_SCALE),
         activation_dtype_width: Some(activation_dtype_width(spec)),
+        attention_score_budget_elements: None,
     }
 }
 
@@ -890,6 +891,7 @@ pub(crate) fn architecture_facts_for(
         vae_spatial_scale: mlx_gen::architecture_facts::axis(crate::model::SPATIAL_SCALE),
         vae_temporal_scale: mlx_gen::architecture_facts::axis(crate::model::TEMPORAL_SCALE),
         activation_dtype_width: Some(activation_dtype_width(spec)),
+        attention_score_budget_elements: None,
     }
 }
 
@@ -1874,6 +1876,7 @@ mod tests {
                 // A video autoencoder: eight frames per latent unit.
                 vae_temporal_scale: Some(8),
                 activation_dtype_width: Some(2),
+                attention_score_budget_elements: None,
             },
             "ltx_2_3 architecture facts"
         );

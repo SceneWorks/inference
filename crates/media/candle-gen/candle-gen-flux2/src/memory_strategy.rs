@@ -559,6 +559,7 @@ fn architecture_facts_from_snapshot(
         // Structurally absent: the FLUX.2 image autoencoder has no frames-per-latent axis.
         vae_temporal_scale: None,
         activation_dtype_width: af::dtype_width(ACTIVATION_DTYPE),
+        attention_score_budget_elements: Some(candle_gen::ATTN_SCORES_BUDGET as u64),
     }
 }
 
@@ -1640,6 +1641,7 @@ mod tests {
                     vae_temporal_scale: None,
                     // `lib.rs: dtype: DType::F32`, the same width as `COMPUTE_DTYPE_BYTES`.
                     activation_dtype_width: Some(4),
+                    attention_score_budget_elements: Some(candle_gen::ATTN_SCORES_BUDGET as u64),
                 },
                 "{id} architecture facts"
             );
