@@ -173,7 +173,25 @@ impl TrainOptimizer {
         weight_decay: f32,
         precision: OptimizerPrecision,
     ) -> Result<Self> {
+        Self::from_config_with_options(name, vars, lr, weight_decay, precision, None)
+    }
+
+    /// [`Self::from_config_with_precision`] plus Prodigy's `d_coef` (`SW-7507`): `Some` sets it
+    /// on a Prodigy optimizer (`None` keeps the default 1) and is refused for any other optimizer.
+    pub fn from_config_with_options(
+        name: &str,
+        vars: Vec<Var>,
+        lr: f32,
+        weight_decay: f32,
+        precision: OptimizerPrecision,
+        prodigy_d_coef: Option<f32>,
+    ) -> Result<Self> {
         let canonical = normalize(name);
+        if prodigy_d_coef.is_some() && canonical != "prodigy" {
+            return Err(CandleError::Unsupported(format!(
+                "prodigy d_coef is set, but the optimizer is {canonical:?}"
+            )));
+        }
         let optimizer = match (canonical.as_str(), precision) {
             ("adamw", OptimizerPrecision::Fp32) => Ok(Self::adam(vars, lr, weight_decay, "adamw")?),
             ("adam", OptimizerPrecision::Fp32) => Ok(Self::adam(vars, lr, 0.0, "adam")?),
@@ -188,7 +206,11 @@ impl TrainOptimizer {
             }
             ("rose", OptimizerPrecision::Fp32) => Ok(Self::Rose(Rose::new(vars, lr, weight_decay))),
             ("prodigy", OptimizerPrecision::Fp32) => {
-                Ok(Self::Prodigy(Prodigy::new(vars, lr, weight_decay)))
+                let mut prodigy = Prodigy::new(vars, lr, weight_decay);
+                if let Some(d_coef) = prodigy_d_coef {
+                    prodigy.d_coef = d_coef as f64;
+                }
+                Ok(Self::Prodigy(prodigy))
             }
             (other, OptimizerPrecision::Int8) if SUPPORTED_OPTIMIZERS.contains(&other) => {
                 Err(CandleError::Unsupported(format!(
@@ -1765,6 +1787,58 @@ mod tests {
         );
         let out = p.as_tensor().to_vec2::<f32>().unwrap();
         assert!(out[0][0].is_finite() && out[0][1].is_finite());
+    }
+
+    /// SW-7507: `d_coef` reaches the Prodigy step-size estimate. Both runs take step 1 at d0 (its
+    /// numerator is 0), so step 2's estimate is `d_coef · numerator / denominator` over identical
+    /// state: d_coef 2 doubles the adapted `d`. Any other optimizer refuses a d_coef.
+    ///
+    /// *Mutation that reds this:* `from_config_with_options` ignoring `prodigy_d_coef`.
+    #[test]
+    fn prodigy_d_coef_scales_the_adapted_step_size() {
+        let run = |d_coef: Option<f32>| {
+            let p = var(&[0.5, -0.5], (1, 2));
+            let mut opt = TrainOptimizer::from_config_with_options(
+                "prodigyopt",
+                vec![p.clone()],
+                1e-4,
+                0.0,
+                OptimizerPrecision::Fp32,
+                d_coef,
+            )
+            .unwrap();
+            for _ in 0..2 {
+                let g = Tensor::from_vec(vec![0.2f32, -0.3], (1, 2), &Device::Cpu).unwrap();
+                let mut grads = GradStore::default();
+                grads.insert(p.as_tensor(), g);
+                opt.step(&grads).unwrap();
+            }
+            let TrainOptimizer::Prodigy(prodigy) = opt else {
+                panic!("prodigyopt builds Prodigy");
+            };
+            (prodigy.d_coef, prodigy.d, prodigy.d0)
+        };
+        let (default_coef, default_d, d0) = run(None);
+        let (doubled_coef, doubled_d, _) = run(Some(2.0));
+        assert_eq!((default_coef, doubled_coef), (1.0, 2.0));
+        assert!(
+            default_d > d0,
+            "step 2 must adapt d above d0, got {default_d}"
+        );
+        assert!(
+            (doubled_d / default_d - 2.0).abs() < 1e-9,
+            "d_coef 2 must double d: {doubled_d} vs {default_d}"
+        );
+        let p = var(&[0.5], (1, 1));
+        assert!(TrainOptimizer::from_config_with_options(
+            "adamw",
+            vec![p],
+            1e-4,
+            0.0,
+            OptimizerPrecision::Fp32,
+            Some(1.0),
+        )
+        .is_err());
     }
 
     #[test]

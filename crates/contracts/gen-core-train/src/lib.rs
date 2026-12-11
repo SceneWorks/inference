@@ -16,6 +16,7 @@ pub mod canvas;
 pub mod face_loss;
 pub mod h3_image;
 pub mod ideogram_4_6;
+pub mod prodigy;
 pub mod qlora;
 pub mod resume;
 pub mod subject_mask;
@@ -28,6 +29,9 @@ pub use block_residency::{
     optimized_composition_from_config, plan_trainer_block_residency,
     trainer_block_residency_from_config, ResolvedBlockResidency, TrainerBlockResidencyInput,
     TrainerBlockResidencyPlan, MODEL_OPTION_BLOCK_RESIDENCY, MODEL_OPTION_OPTIMIZED_COMPOSITION,
+};
+pub use prodigy::{
+    prodigy_d_coef_from_config, DEFAULT_PRODIGY_D_COEF, MODEL_OPTION_PRODIGY_D_COEF,
 };
 pub use qlora::{
     optimizer_precision_from_config, qlora_quantized_base_from_config, validate_qlora_load_quant,

@@ -69,6 +69,32 @@ fn full_finetune_is_opt_in_and_the_flag_discriminates() {
     );
 }
 
+/// SW-7507: every trainer's technique floor refuses a Prodigy d_coef before the model loads when
+/// the request's optimizer is not Prodigy, and accepts it on a Prodigy request.
+///
+/// *Mutation that reds this:* dropping the `prodigy_d_coef_from_config` call from
+/// `validate_training_techniques`.
+#[test]
+fn validate_training_techniques_refuses_a_d_coef_without_prodigy() {
+    let items = vec![TrainingItem::captioned(
+        PathBuf::from("a.png"),
+        "a cat".into(),
+    )];
+    let desc = trainer_desc(false);
+    let mut req = train_req(None, items);
+    req.config
+        .model_options
+        .insert(MODEL_OPTION_PRODIGY_D_COEF.into(), serde_json::json!(0.5));
+    req.config.optimizer = "adamw".into();
+    let err = validate_training_techniques(&desc, &req).unwrap_err();
+    assert!(
+        matches!(err, gen_core::Error::Unsupported(ref m) if m.contains("optimizerDCoef")),
+        "{err:?}"
+    );
+    req.config.optimizer = "prodigyopt".into();
+    validate_training_techniques(&desc, &req).unwrap();
+}
+
 #[test]
 fn validate_training_techniques_floor() {
     // sc-24826 (epic 2123 E3/E5): weight noising is refused unless the descriptor declares it,
