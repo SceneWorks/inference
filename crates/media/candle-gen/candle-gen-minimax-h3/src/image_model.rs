@@ -23,22 +23,28 @@
 //! A request whose admitted selection stages or streams (`GenerationMemory::stage_residency` /
 //! `stream_transformer_blocks`) always runs those phases. A **resident** request (no request
 //! memory, or one that neither stages nor streams) keeps components warm instead when they fit
-//! on the device: the conditioner, the DiT after its AdaLN precompute-and-evict, and the VAE
-//! decode half stay in [`MiniMaxH3Image`] between requests, so the next render reuses them rather
-//! than re-reading them from disk. "Fit" is the header-derived `admission::warm_estimate` plus a
-//! 2 GiB reserve against the device's free memory plus what is already held warm, priced for what
-//! the request will actually run (`admission::WarmPlan`): a held DiT that already serves the
-//! request's timesteps and reference presence is denoised from, so its phase carries no cold-load
-//! constructor or precompute peak. The generator tries, in order:
+//! on the device: the conditioner, the DiT after its AdaLN precompute-and-evict, the VAE decode
+//! half and, once an edit has run, the vision tower and the VAE encode half stay in
+//! [`MiniMaxH3Image`] between requests, so the next render reuses them rather than re-reading them
+//! from disk. "Fit" is the header-derived `admission::warm_estimate` plus a 2 GiB reserve against
+//! the device's free memory plus what is already held warm, priced for what the request will
+//! actually run (`admission::WarmPlan`): a held DiT that already serves the request's timesteps is
+//! denoised from, so its phase carries no cold-load constructor or precompute peak. The generator
+//! tries, in order (an edit tries 1 and 2 with its two reference encoders, then without them):
 //!
-//! 1. **full** — the conditioner, DiT and decoder all stay warm;
-//! 2. **conditioner-transient** — the DiT and decoder stay warm, and the conditioner is released
-//!    once conditioning is done, so a cold DiT load never coexists with it (the cold q8 load's
-//!    source map and derived weights alone are ~70 GB); the next request, with the DiT now
-//!    prepared, can usually take the full set;
-//! 3. **staged** — any warm components are released and the request runs staged, exactly as
-//!    before (bf16 on a 96 GB card: ~126 GB warm), which is why rung 0 is admitted at the staged
-//!    price.
+//! 1. **full**: every component stays warm, a cold DiT being loaded beside the conditioner;
+//! 2. **DiT first**: the same warm set, but a cold DiT is loaded before the conditioner is, so the
+//!    load's transient (the cold q8 load's source map and derived weights alone are ~70 GB) never
+//!    coexists with it;
+//! 3. **conditioner-transient**: the DiT and decoder stay warm, and the conditioner is released
+//!    once conditioning is done;
+//! 4. **staged**: any warm components are released and the request runs staged (bf16 on a 96 GB
+//!    card: ~126 GB warm), which is why rung 0 is admitted at the staged price.
+//!
+//! A warm DiT's modulation always holds the reference rows' timestep, so it serves text-to-image
+//! and edits alike. A host that moves to another load of this provider (another adapter stack, say)
+//! asks through [`Generator::try_reconfigure_sources`], which keeps every component both loads read
+//! from the same files; changed adapters are exchanged on the warm DiT.
 //!
 //! # Reference slots
 //!
@@ -77,6 +83,7 @@ use gen_core_h3::h3_image_refmod::H3ImageStepRows;
 use gen_core_h3::h3_schedule::SigmaSchedule;
 
 use crate::dit::{ImageDit, MiniMaxH3Dit, PreparedImageDit};
+use crate::image_memory_strategy::admission::WarmPlan;
 use crate::image_pipeline::{
     decoded_to_image, denoise_image_with_pag, initial_image_rows, latent_grid,
     reference_condition_rows, reference_noise, reference_vae_pixels, resize_reference,
@@ -279,31 +286,61 @@ pub fn image_descriptor() -> ModelDescriptor {
     route_image().compute_descriptor()
 }
 
+/// A DiT kept after the AdaLN precompute-and-evict, keyed on the timesteps its modulation was
+/// projected for (always with the reference rows' `0.999`, so it serves text-to-image and edits).
+struct WarmDit {
+    prepared: PreparedImageDit,
+    /// Whether the generator's adapter stack is on it. An in-place move to another load
+    /// ([`MiniMaxH3Image::adopt`]) removes the previous stack and leaves installing the new one to
+    /// the next request.
+    adapters_installed: bool,
+}
+
 /// The components a resident request keeps on the device between requests.
 #[derive(Default)]
 struct WarmComponents {
     /// The layer-50 conditioner.
     conditioner: Option<crate::text_encoder::MiniMaxH3TextEncoder>,
-    /// The DiT after the AdaLN precompute-and-evict, keyed on the timesteps and reference presence
-    /// its modulation was projected for.
-    dit: Option<crate::dit::PreparedImageDit>,
+    /// The vision tower an edit's references are grounded through.
+    vision: Option<crate::text_encoder::VisionTower>,
+    /// The evicted DiT.
+    dit: Option<WarmDit>,
     /// The image VAE's decode half.
     decoder: Option<MiniMaxH3ImageVae>,
+    /// The image VAE's encode half, which an edit's references are encoded through.
+    encoder: Option<MiniMaxH3ImageVaeEncoder>,
     /// The per-component warm weights of the resident request that last kept this set.
     priced: Option<crate::image_memory_strategy::admission::WarmWeights>,
 }
 
 impl WarmComponents {
     fn is_empty(&self) -> bool {
-        self.conditioner.is_none() && self.dit.is_none() && self.decoder.is_none()
+        self.conditioner.is_none()
+            && self.vision.is_none()
+            && self.dit.is_none()
+            && self.decoder.is_none()
+            && self.encoder.is_none()
+    }
+
+    fn holds_reference_encoders(&self) -> bool {
+        self.vision.is_some() || self.encoder.is_some()
     }
 
     /// The held components' bytes at `weights`.
     fn held_bytes(&self, weights: &crate::image_memory_strategy::admission::WarmWeights) -> u64 {
         [
             self.conditioner.as_ref().map(|_| weights.conditioner),
-            self.dit.as_ref().map(|_| weights.dit),
+            self.vision.as_ref().map(|_| weights.vision),
+            self.dit.as_ref().map(|dit| {
+                let adapters = if dit.adapters_installed {
+                    weights.adapters
+                } else {
+                    0
+                };
+                weights.dit.saturating_add(adapters)
+            }),
             self.decoder.as_ref().map(|_| weights.decoder),
+            self.encoder.as_ref().map(|_| weights.encoder),
         ]
         .into_iter()
         .flatten()
@@ -323,22 +360,116 @@ fn keeps_components_warm(req: &GenerationRequest, load_policy: OffloadPolicy) ->
     }
 }
 
-/// How one request treats the generator's warm components ([`MiniMaxH3Image::warm_mode_now`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WarmMode {
-    /// Every phase maps and releases its component; nothing is held afterwards.
-    Staged,
-    /// The conditioner, the prepared DiT and the VAE decoder stay warm.
-    Full,
-    /// The prepared DiT and the VAE decoder stay warm; the conditioner is released once
-    /// conditioning is done, so the DiT phase never coexists with it.
-    ConditionerTransient,
+/// The warm plans of one request, most kept first. The whole set comes before any reduced one: with
+/// a DiT that must be loaded, loading it beside the conditioner, then loading it alone before the
+/// conditioner. An edit's encoders are given up before the conditioner is.
+fn warm_plans(dit_prepared: bool, reference_encoders: bool) -> Vec<WarmPlan> {
+    let mut plans = Vec::new();
+    let encoders: &[bool] = if reference_encoders {
+        &[true, false]
+    } else {
+        &[false]
+    };
+    for &reference_encoders in encoders {
+        let beside = WarmPlan {
+            dit_prepared,
+            reference_encoders,
+            ..WarmPlan::default()
+        };
+        plans.push(beside);
+        if !dit_prepared {
+            plans.push(WarmPlan {
+                dit_first: true,
+                ..beside
+            });
+        }
+    }
+    plans.push(WarmPlan {
+        dit_prepared,
+        conditioner_transient: true,
+        ..WarmPlan::default()
+    });
+    plans
 }
 
-impl WarmMode {
-    fn keeps_any(self) -> bool {
-        self != Self::Staged
+/// What `plan` keeps resident, for the decision log.
+fn kept_components(plan: &WarmPlan) -> &'static str {
+    match (plan.conditioner_transient, plan.reference_encoders) {
+        (true, _) => "DiT and VAE decoder (the text encoder only for conditioning)",
+        (false, true) => "text encoder, vision tower, DiT, VAE encoder and VAE decoder",
+        (false, false) => "text encoder, DiT and VAE decoder",
     }
+}
+
+/// The mode `plan` is logged as.
+fn warm_mode_name(plan: &WarmPlan) -> &'static str {
+    if plan.conditioner_transient {
+        "ConditionerTransient"
+    } else if plan.dit_first && !plan.dit_prepared {
+        "DitFirst"
+    } else {
+        "Full"
+    }
+}
+
+/// The loaded components one conditioning phase may run through; `None` maps and releases that
+/// component inside the phase.
+#[derive(Clone, Copy, Default)]
+struct ConditioningModels<'a> {
+    conditioner: Option<&'a crate::text_encoder::MiniMaxH3TextEncoder>,
+    vision: Option<&'a crate::text_encoder::VisionTower>,
+    encoder: Option<&'a MiniMaxH3ImageVaeEncoder>,
+}
+
+/// The filesystem identity of a set of source files: each file's name and resolved target. `None`
+/// when one could not be read, which matches nothing.
+type SourceStamp = Option<Vec<(std::ffi::OsString, gen_core::core_llm::FileStatFingerprint)>>;
+
+/// The sources a loaded generator's components are read from, taken when the load validated them,
+/// so an in-place move to another load keeps a component only while its files are the same ones.
+#[derive(Default)]
+struct SourceStamps {
+    text_encoder: SourceStamp,
+    dit: SourceStamp,
+    vae: SourceStamp,
+    adapters: SourceStamp,
+}
+
+impl SourceStamps {
+    fn of(root: &Path, dit_dir: &Path, text_encoder_dir: &Path, spec: &LoadSpec) -> Self {
+        Self {
+            text_encoder: directory_stamp(text_encoder_dir),
+            dit: directory_stamp(dit_dir),
+            vae: directory_stamp(&root.join(IMAGE_VAE_COMPONENT)),
+            adapters: file_stamps(spec.adapters.iter().map(|adapter| adapter.path.clone())),
+        }
+    }
+}
+
+fn same_source(a: &SourceStamp, b: &SourceStamp) -> bool {
+    a.is_some() && a == b
+}
+
+/// Every file directly inside `dir`, by name.
+fn directory_stamp(dir: &Path) -> SourceStamp {
+    let mut files = std::fs::read_dir(dir)
+        .ok()?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()
+        .ok()?;
+    files.retain(|path| !path.is_dir());
+    files.sort();
+    file_stamps(files)
+}
+
+fn file_stamps(files: impl IntoIterator<Item = PathBuf>) -> SourceStamp {
+    files
+        .into_iter()
+        .map(|path| {
+            let identity = gen_core::core_llm::source::stat_fingerprint(&path, true).ok()?;
+            Some((path.file_name()?.to_owned(), identity))
+        })
+        .collect()
 }
 
 /// The loaded `minimax_h3_image` provider. A staged or streamed request maps and releases each
@@ -358,6 +489,8 @@ pub struct MiniMaxH3Image {
     load_shape: LoadShape,
     /// The header-only facts admission prices each request's phases from (SW-7095).
     memory_facts: Option<crate::image_memory_strategy::admission::ImageMemoryFacts>,
+    /// The files behind the components, as this load validated them.
+    sources: SourceStamps,
     /// The components a resident request left on the device for the next one.
     warm: std::sync::Mutex<WarmComponents>,
     /// Immutable source bytes retained in system RAM while GPU components stage by phase.
@@ -369,6 +502,12 @@ impl MiniMaxH3Image {
     /// Validate the snapshot and record the paths a render reads: `transformer_diffusers/`,
     /// `text_encoder/` and `vae_diffusers/` with shards, plus `tokenizer/`.
     pub fn load(spec: &LoadSpec) -> Result<Self> {
+        Self::load_on_device(spec, candle_gen::default_device()?)
+    }
+
+    /// [`Self::load`] on a device already held: warm components stay usable only on the device
+    /// handle they were loaded through.
+    fn load_on_device(spec: &LoadSpec, device: Device) -> Result<Self> {
         refuse_precision_override(spec)?;
         let root = match &spec.weights {
             WeightsSource::Dir(p) => p.clone(),
@@ -417,10 +556,11 @@ impl MiniMaxH3Image {
         }
         Ok(Self {
             descriptor: image_descriptor(),
+            sources: SourceStamps::of(&root, &dit_dir, &text_encoder_dir, spec),
             root,
             dit_dir,
             text_encoder_dir,
-            device: candle_gen::default_device()?,
+            device,
             contract: crate::image_memory_strategy::contract_for(spec)
                 .map_err(|e| CandleError::Msg(e.to_string()))?,
             spec: spec.clone(),
@@ -458,11 +598,12 @@ impl MiniMaxH3Image {
     /// reference (a 1024 short edge), spliced into the `Picture i: ` + vision-block presentation
     /// and run through the layer-50 conditioner; then every VAE-resized reference (a
     /// `[1024, 2048]` short edge) encoded on its own latent grid, its posterior sampled with
-    /// [`reference_noise`] stream 0. Each component is mapped, used, dropped and released in turn.
+    /// [`reference_noise`] stream 0. A component `models` does not hold is mapped, used, dropped and
+    /// released in turn.
     /// Returns the context, its per-row tags and the reference latents `[1, 24, h, w]`.
     fn encode_edit(
         &self,
-        conditioner: Option<&crate::text_encoder::MiniMaxH3TextEncoder>,
+        models: ConditioningModels<'_>,
         prompt: &str,
         references: &[&candle_gen::gen_core::Image],
         seed: u64,
@@ -473,10 +614,20 @@ impl MiniMaxH3Image {
             .map(|r| resize_reference(r, contract::reference_vision_size(r.width, r.height)))
             .collect::<Result<Vec<_>>>()?;
         let phase = PhaseLog::start("vision_tower");
-        let vision = crate::text_encoder::load_vision_tower(&self.text_encoder_dir, &self.device)?;
+        let mapped = match models.vision {
+            Some(_) => None,
+            None => Some(crate::text_encoder::load_vision_tower(
+                &self.text_encoder_dir,
+                &self.device,
+            )?),
+        };
+        let vision = models
+            .vision
+            .or(mapped.as_ref())
+            .expect("the vision tower is held or was just mapped");
         let refs: Vec<&candle_gen::gen_core::Image> = vision_images.iter().collect();
-        let grounded = crate::text_encoder::run_vision(&vision, &refs, &self.device)?;
-        drop(vision);
+        let grounded = crate::text_encoder::run_vision(vision, &refs, &self.device)?;
+        drop(mapped);
         drop(vision_images);
         crate::dit::release_device_memory(&self.device)?;
         phase.done();
@@ -484,7 +635,7 @@ impl MiniMaxH3Image {
         let phase = PhaseLog::start("text_encoder");
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
         let (ids, mask, tags) = tok.encode_image_edit(prompt, &grounded.counts, &self.device)?;
-        let context = match conditioner {
+        let context = match models.conditioner {
             Some(te) => conditioner_forward(te, &ids, &mask, Some(&grounded), on_progress)?,
             None => run_conditioner(
                 &self.text_encoder_dir,
@@ -507,7 +658,14 @@ impl MiniMaxH3Image {
 
         let phase = PhaseLog::start("image_vae_encode");
         let patch = self.dit_config()?.patch_size;
-        let encoder = MiniMaxH3ImageVaeEncoder::load(&self.root, &self.device)?;
+        let mapped = match models.encoder {
+            Some(_) => None,
+            None => Some(MiniMaxH3ImageVaeEncoder::load(&self.root, &self.device)?),
+        };
+        let encoder = models
+            .encoder
+            .or(mapped.as_ref())
+            .expect("the VAE encoder is held or was just mapped");
         let mut latents = Vec::with_capacity(references.len());
         for (i, r) in references.iter().enumerate() {
             let image = resize_reference(r, contract::reference_vae_size(r.width, r.height))?;
@@ -515,7 +673,7 @@ impl MiniMaxH3Image {
             let noise = reference_noise(seed, 0, i, posterior.mean().dims(), &self.device)?;
             latents.push(encoder.reference_latent(&posterior, &noise, (patch[1], patch[2]))?);
         }
-        drop(encoder);
+        drop(mapped);
         crate::dit::release_device_memory(&self.device)?;
         phase.done();
         Ok((context, tags, latents))
@@ -533,14 +691,20 @@ impl MiniMaxH3Image {
         seed: u64,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<ImageConditioning> {
-        self.encode_conditioning_with(None, prompt, references, seed, on_progress)
+        self.encode_conditioning_with(
+            ConditioningModels::default(),
+            prompt,
+            references,
+            seed,
+            on_progress,
+        )
     }
 
-    /// [`Self::encode_conditioning`] through `conditioner` when one is already loaded (a resident
-    /// request's warm encoder), else through a conditioner mapped and released for this call.
+    /// [`Self::encode_conditioning`] through the components `models` already holds (a resident
+    /// request's warm set), mapping and releasing the others for this call.
     fn encode_conditioning_with(
         &self,
-        conditioner: Option<&crate::text_encoder::MiniMaxH3TextEncoder>,
+        models: ConditioningModels<'_>,
         prompt: &str,
         references: &[&candle_gen::gen_core::Image],
         seed: u64,
@@ -551,7 +715,7 @@ impl MiniMaxH3Image {
             let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
             let (ids, mask) =
                 tok.encode_prompt_truncated(prompt, contract::MAX_PROMPT_TOKENS, &self.device)?;
-            let context = match conditioner {
+            let context = match models.conditioner {
                 Some(te) => conditioner_forward(te, &ids, &mask, None, on_progress)?,
                 None => run_conditioner(
                     &self.text_encoder_dir,
@@ -567,7 +731,7 @@ impl MiniMaxH3Image {
             let n = context.dims()[1];
             (context, vec![contract::TEXT_TAG as u32; n], Vec::new())
         } else {
-            self.encode_edit(conditioner, prompt, references, seed, on_progress)?
+            self.encode_edit(models, prompt, references, seed, on_progress)?
         })
     }
 
@@ -642,26 +806,58 @@ impl MiniMaxH3Image {
         &self.device
     }
 
-    /// How this request treats the warm components (see the module docs), logging the figures
-    /// the decision used. Each plan is priced against what the request will actually run: a held
-    /// DiT that already serves `timesteps` and this reference presence is denoised from, not
-    /// reloaded, so its phase carries no constructor or precompute peak. When the full warm set
-    /// does not fit, the generator still keeps the DiT and the decoder warm if they fit with the
-    /// conditioner released before the DiT phase; only when that does not fit either does it
-    /// stage. [`WarmMode::Staged`] when the sources' headers could not be read. The flag is
-    /// whether the plan priced the denoise phase at a prepared (warm, serving) DiT.
-    fn warm_mode_now(
+    /// The DiT this load renders with, ready to denoise: mapped (onto the host when the request
+    /// streams its blocks), adapted, and precomputed for `timesteps`, with the reference rows'
+    /// timestep under `reference_row`.
+    fn load_prepared_dit(
+        &self,
+        timesteps: &[f32],
+        reference_row: bool,
+    ) -> Result<PreparedImageDit> {
+        let phase = PhaseLog::start("dit_load");
+        // Streamed (rung 4): the stack is built on the host in runtime format and only the root
+        // modules (projections, refiner, the six heads) move to the device; each block is copied in
+        // for its window. The adapters are installed on the host copy first, so every window
+        // carries its block's factors.
+        let policy = crate::residency::current();
+        let load_device = if policy.is_some() {
+            &Device::Cpu
+        } else {
+            &self.device
+        };
+        let mut dit = self.load_dit(load_device, DType::BF16)?;
+        if !self.spec.adapters.is_empty() {
+            // Strict, like H3 video: an unmatched target or a file that matched nothing fails the
+            // render here rather than producing an image the LoRA barely touched. The image entry's
+            // absent-alpha fallback is `alpha = rank` (the diffusers/PEFT convention).
+            crate::adapters::apply_minimax_h3_image_adapters(&mut dit, &self.spec.adapters)?;
+        }
+        if let Some(policy) = policy {
+            if policy.cancel.is_cancelled() {
+                return Err(CandleError::Canceled);
+            }
+            dit.prepare_streamed(&self.device, policy.window)?;
+        }
+        let prepared = PreparedImageDit::prepare(dit, timesteps, reference_row)?;
+        phase.done();
+        Ok(prepared)
+    }
+
+    /// The warm plan this request runs (see the module docs), logging the figures the decision
+    /// used; `None` stages it. Each plan is priced against what the request will actually run: a
+    /// held DiT that already serves `timesteps` is denoised from, not reloaded, so its phase carries
+    /// no constructor or precompute peak. The first of [`warm_plans`] that fits wins. `None` too when
+    /// the sources' headers could not be read.
+    fn warm_plan_now(
         &self,
         req: &GenerationRequest,
         warm: &mut WarmComponents,
         timesteps: &[f32],
-    ) -> (WarmMode, bool) {
+    ) -> Option<WarmPlan> {
         use crate::image_memory_strategy::admission::{
-            ladder, warm_estimate, warm_weights, ImageRequestShape, WarmPlan,
+            decimal_gb, ladder, warm_estimate, warm_weights, ImageRequestShape,
         };
-        let Some(facts) = self.memory_facts.as_ref() else {
-            return (WarmMode::Staged, false);
-        };
+        let facts = self.memory_facts.as_ref()?;
         let tier = candle_gen::gen_core::MemoryNumericTier {
             precision: self.spec.precision,
             quant: self.spec.quantize,
@@ -676,76 +872,126 @@ impl MiniMaxH3Image {
                         "{IMAGE_MODEL_ID}: the contract offers no resident rung"
                     ))
                 })?;
-            let has_slots = shape.has_slots();
             let dit_prepared = warm
                 .dit
                 .as_ref()
-                .is_some_and(|dit| dit.serves(timesteps, has_slots));
-            let peak = |conditioner_transient| {
-                let plan = WarmPlan {
-                    dit_prepared,
-                    conditioner_transient,
-                };
-                warm_estimate(&self.contract, facts, &shape, &selection, plan)
-                    .map(|estimate| estimate.peak_device_bytes())
-            };
-            Ok((peak(false)?, peak(true)?, has_slots, dit_prepared))
+                .is_some_and(|dit| dit.prepared.serves(timesteps, shape.has_slots()));
+            let edits = !contract::edit_reference_images(&req.conditioning)?.is_empty();
+            warm_plans(dit_prepared, edits || warm.holds_reference_encoders())
+                .into_iter()
+                .map(|plan| {
+                    warm_estimate(&self.contract, facts, &shape, &selection, plan)
+                        .map(|estimate| (plan, estimate.peak_device_bytes()))
+                })
+                .collect::<candle_gen::gen_core::Result<Vec<_>>>()
         });
-        let (full_peak, transient_peak, has_slots, dit_prepared) = match priced {
-            Ok(priced) => priced,
+        let plans = match priced {
+            Ok(plans) => plans,
             Err(error) => {
                 tracing::info!(%error, "minimax-h3-image: no warm estimate; staging this request");
-                return (WarmMode::Staged, false);
+                return None;
             }
         };
-        let weights = warm_weights(facts, has_slots);
+        let weights = warm_weights(facts);
         let held = warm.held_bytes(&weights);
-        let full = crate::warm::WarmDecision::decide(full_peak, held, &self.device);
-        let mode = if full.keep_warm {
-            full.log(
-                "minimax_h3_image_warm_decision",
-                "minimax-h3-image",
-                "text encoder, DiT and VAE decoder",
-            );
-            WarmMode::Full
-        } else {
-            let transient = crate::warm::WarmDecision {
-                keep_warm: crate::warm::warm_set_fits(
-                    transient_peak,
-                    held,
-                    full.free,
-                    full.admitted,
-                ),
-                need: transient_peak,
-                ..full
-            };
-            if transient.keep_warm {
-                transient.log(
-                    "minimax_h3_image_warm_decision",
-                    "minimax-h3-image",
-                    "DiT and VAE decoder (the text encoder only for conditioning)",
-                );
-                WarmMode::ConditionerTransient
-            } else {
-                full.log(
-                    "minimax_h3_image_warm_decision",
-                    "minimax-h3-image",
-                    "text encoder, DiT and VAE decoder",
-                );
-                WarmMode::Staged
-            }
-        };
+        let (first, first_peak) = *plans.first()?;
+        let decided = crate::warm::WarmDecision::decide(first_peak, held, &self.device);
+        let chosen = plans.iter().copied().find(|(_, peak)| {
+            crate::warm::warm_set_fits(*peak, held, decided.free, decided.admitted)
+        });
+        let (logged, need) = chosen.unwrap_or((first, first_peak));
+        crate::warm::WarmDecision {
+            keep_warm: chosen.is_some(),
+            need,
+            ..decided
+        }
+        .log(
+            "minimax_h3_image_warm_decision",
+            "minimax-h3-image",
+            kept_components(&logged),
+        );
         tracing::info!(
             event = "minimax_h3_image_warm_mode",
-            mode = ?mode,
-            dit_prepared,
-            full_warm_peak_gb = crate::image_memory_strategy::admission::decimal_gb(full_peak),
-            transient_warm_peak_gb =
-                crate::image_memory_strategy::admission::decimal_gb(transient_peak),
+            mode = chosen.map_or("Staged", |(plan, _)| warm_mode_name(&plan)),
+            dit_prepared = first.dit_prepared,
+            reference_encoders = chosen.is_some_and(|(plan, _)| plan.reference_encoders),
+            full_warm_peak_gb = decimal_gb(first_peak),
+            chosen_warm_peak_gb = decimal_gb(need),
             "minimax-h3-image: warm mode"
         );
-        warm.priced = mode.keeps_any().then_some(weights);
-        (mode, dit_prepared)
+        warm.priced = chosen.is_some().then_some(weights);
+        chosen.map(|(plan, _)| plan)
+    }
+
+    /// Become the generator `next` is, keeping the warm components both loads read from the same
+    /// files. A changed adapter stack alone keeps everything: the factors are exchanged on the warm
+    /// DiT by the next request. `false`, with nothing changed, when nothing warm carries over.
+    fn adopt(&mut self, next: Self) -> bool {
+        let adapters_kept = self.spec.adapters == next.spec.adapters
+            && same_source(&self.sources.adapters, &next.sources.adapters);
+        let touches_modulation = |image: &Self| {
+            // Unreadable headers prove nothing about the stack.
+            image
+                .memory_facts
+                .as_ref()
+                .map_or(!image.spec.adapters.is_empty(), |facts| {
+                    facts.adapters_touch_modulation()
+                })
+        };
+        let keep_text = same_source(&self.sources.text_encoder, &next.sources.text_encoder);
+        let keep_vae = same_source(&self.sources.vae, &next.sources.vae);
+        let keep_dit = same_source(&self.sources.dit, &next.sources.dit)
+            && self.spec.quantize == next.spec.quantize
+            && self.load_shape == next.load_shape
+            && (adapters_kept || !(touches_modulation(self) || touches_modulation(&next)));
+        let warm = self
+            .warm
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let carries = (keep_text && (warm.conditioner.is_some() || warm.vision.is_some()))
+            || (keep_vae && (warm.decoder.is_some() || warm.encoder.is_some()))
+            || (keep_dit && warm.dit.is_some());
+        if !carries {
+            return false;
+        }
+        let mut kept = std::mem::take(warm);
+        if !keep_text {
+            kept.conditioner = None;
+            kept.vision = None;
+        }
+        if !keep_vae {
+            kept.decoder = None;
+            kept.encoder = None;
+        }
+        if !keep_dit {
+            kept.dit = None;
+        }
+        if let Some(dit) = kept.dit.as_mut().filter(|_| !adapters_kept) {
+            dit.prepared.clear_adapters();
+            dit.adapters_installed = next.spec.adapters.is_empty();
+        }
+        kept.priced = next
+            .memory_facts
+            .as_ref()
+            .map(crate::image_memory_strategy::admission::warm_weights);
+        tracing::info!(
+            event = "minimax_h3_image_warm_set_adopted",
+            conditioner_kept = kept.conditioner.is_some(),
+            dit_kept = kept.dit.is_some(),
+            decoder_kept = kept.decoder.is_some(),
+            adapters_changed = !adapters_kept,
+            "minimax-h3-image: moved to another load, keeping the components both share"
+        );
+        let device = self.device.clone();
+        *self = Self {
+            warm: std::sync::Mutex::new(kept),
+            device,
+            ..next
+        };
+        if let Err(release) = crate::dit::release_device_memory(&self.device) {
+            tracing::warn!(%release, "minimax-h3-image: releasing the components the new load replaced");
+        }
+        true
     }
 
     fn generate_impl(
@@ -813,14 +1059,15 @@ impl MiniMaxH3Image {
         // Resident requests whose warm set fits reuse (and leave behind) the warm components; any
         // other request releases them first, so its staged phases have the device to themselves.
         let mut warm = candle_gen::lock_recover(&self.warm);
-        let (mode, planned_prepared_dit) = if keeps_components_warm(req, self.spec.offload_policy)
+        let plan = if keeps_components_warm(req, self.spec.offload_policy)
             && crate::residency::current().is_none()
         {
-            self.warm_mode_now(req, &mut warm, schedule.timesteps())
+            self.warm_plan_now(req, &mut warm, schedule.timesteps())
         } else {
-            (WarmMode::Staged, false)
+            None
         };
-        let resident = mode.keeps_any();
+        let resident = plan.is_some();
+        let plan = plan.unwrap_or_default();
         candle_gen::execution::policy(
             "h3_image_residency",
             serde_json::json!({
@@ -845,10 +1092,34 @@ impl MiniMaxH3Image {
         if resident {
             tracing::info!(
                 conditioner_warm = warm.conditioner.is_some(),
+                vision_warm = warm.vision.is_some(),
                 dit_warm = warm.dit.is_some(),
                 decoder_warm = warm.decoder.is_some(),
+                encoder_warm = warm.encoder.is_some(),
                 "minimax-h3-image: resident request; reusing warm components"
             );
+            if !plan.reference_encoders && warm.holds_reference_encoders() {
+                warm.vision = None;
+                warm.encoder = None;
+                crate::dit::release_device_memory(&self.device)?;
+                tracing::info!("minimax-h3-image: released the warm reference encoders");
+            }
+        }
+
+        // --- 0. a cold DiT the plan loads before the conditioner ---------------------------
+        if resident && plan.dit_first && !plan.dit_prepared {
+            // Whatever is held of either was priced as released before this load.
+            warm.conditioner = None;
+            warm.dit = None;
+            crate::dit::release_device_memory(&self.device)?;
+            warm.dit = Some(WarmDit {
+                prepared: self.load_prepared_dit(schedule.timesteps(), true)?,
+                adapters_installed: true,
+            });
+            crate::dit::release_device_memory(&self.device)?;
+            if req.cancel.is_cancelled() {
+                return Err(CandleError::Canceled);
+            }
         }
 
         // --- 1. conditioning ---------------------------------------------------------------
@@ -860,8 +1131,27 @@ impl MiniMaxH3Image {
             )?);
             phase.done();
         }
+        if plan.reference_encoders && !references.is_empty() {
+            if warm.vision.is_none() {
+                let phase = PhaseLog::start("vision_tower_load");
+                warm.vision = Some(crate::text_encoder::load_vision_tower(
+                    &self.text_encoder_dir,
+                    &self.device,
+                )?);
+                phase.done();
+            }
+            if warm.encoder.is_none() {
+                let phase = PhaseLog::start("image_vae_encoder_load");
+                warm.encoder = Some(MiniMaxH3ImageVaeEncoder::load(&self.root, &self.device)?);
+                phase.done();
+            }
+        }
         let (context, text_tags, native_latents) = self.encode_conditioning_with(
-            warm.conditioner.as_ref(),
+            ConditioningModels {
+                conditioner: warm.conditioner.as_ref(),
+                vision: warm.vision.as_ref(),
+                encoder: warm.encoder.as_ref(),
+            },
             &req.prompt,
             &references,
             seed,
@@ -880,7 +1170,7 @@ impl MiniMaxH3Image {
         }
 
         // A conditioner-transient request priced its DiT phase without the conditioner.
-        if mode == WarmMode::ConditionerTransient && warm.conditioner.take().is_some() {
+        if plan.conditioner_transient && warm.conditioner.take().is_some() {
             crate::dit::release_device_memory(&self.device)?;
             tracing::info!("minimax-h3-image: released the text encoder before the DiT phase");
         }
@@ -891,53 +1181,35 @@ impl MiniMaxH3Image {
         let warm_dit = warm
             .dit
             .take()
-            .filter(|prepared| prepared.serves(timesteps, has_slots));
-        // A warm DiT prepared for the other reference presence was dropped by the filter above;
-        // synchronize so its memory is reusable before the reload.
+            .filter(|dit| dit.prepared.serves(timesteps, has_slots));
+        // A warm DiT prepared for other timesteps was dropped by the filter above; synchronize so
+        // its memory is reusable before the reload.
         crate::dit::release_device_memory(&self.device)?;
         let prepared = match warm_dit {
-            Some(prepared) => prepared,
+            Some(WarmDit {
+                mut prepared,
+                adapters_installed,
+            }) => {
+                if !adapters_installed {
+                    let phase = PhaseLog::start("adapter_install");
+                    prepared.replace_adapters(&self.spec.adapters)?;
+                    phase.done();
+                }
+                prepared
+            }
             None => {
                 // The plan priced a warm, serving DiT; a cold load was never priced beside the
                 // conditioner, so release it first rather than run past the estimate.
-                if planned_prepared_dit && warm.conditioner.take().is_some() {
+                if plan.dit_prepared && warm.conditioner.take().is_some() {
                     crate::dit::release_device_memory(&self.device)?;
                     tracing::warn!(
                         "minimax-h3-image: the warm DiT did not serve this request as \
                          planned; released the text encoder before reloading it"
                     );
                 }
-                let phase = PhaseLog::start("dit_load");
-                // Streamed (rung 4): the stack is built on the host in runtime format and only the
-                // root modules (projections, refiner, the six heads) move to the device; each block
-                // is copied in for its window. The adapters are installed on the host copy first,
-                // so every window carries its block's factors.
-                let policy = crate::residency::current();
-                let load_device = if policy.is_some() {
-                    &Device::Cpu
-                } else {
-                    &self.device
-                };
-                let mut dit = self.load_dit(load_device, DType::BF16)?;
-                if !self.spec.adapters.is_empty() {
-                    // Strict, like H3 video: an unmatched target or a file that matched nothing
-                    // fails the render here rather than producing an image the LoRA barely
-                    // touched. The image entry's absent-alpha fallback is `alpha = rank` (the
-                    // diffusers/PEFT convention).
-                    crate::adapters::apply_minimax_h3_image_adapters(
-                        &mut dit,
-                        &self.spec.adapters,
-                    )?;
-                }
-                if let Some(policy) = policy {
-                    if policy.cancel.is_cancelled() {
-                        return Err(CandleError::Canceled);
-                    }
-                    dit.prepare_streamed(&self.device, policy.window)?;
-                }
-                let prepared = PreparedImageDit::prepare(dit, timesteps, has_slots)?;
-                phase.done();
-                prepared
+                // A DiT that stays warm holds the reference rows' timestep whatever this request
+                // has, so the next request may be either an edit or text-to-image.
+                self.load_prepared_dit(timesteps, has_slots || resident)?
             }
         };
         let patch = prepared.dit().config().patch_size;
@@ -986,14 +1258,21 @@ impl MiniMaxH3Image {
                     total,
                 })
             },
-        )?;
+        );
         drop(curved);
-        phase.done();
+        // Back into the warm set before the outcome is read: a render cancelled mid-denoise leaves
+        // the DiT as whole as a finished one does (a failed one clears the set in
+        // `generate_with_report`).
         if resident {
-            warm.dit = Some(model.into_prepared());
+            warm.dit = Some(WarmDit {
+                prepared: model.into_prepared(),
+                adapters_installed: true,
+            });
         } else {
             drop(model);
         }
+        let rows = rows?;
+        phase.done();
         drop(initial);
         crate::dit::release_device_memory(&self.device)?;
 
@@ -1160,6 +1439,23 @@ impl Generator for MiniMaxH3Image {
         (held > 0).then_some(held)
     }
 
+    fn supports_source_reconfiguration(&self) -> bool {
+        self.spec.offload_policy == OffloadPolicy::Resident
+    }
+
+    /// Move to another load of this provider (other adapters, or another root, tier or text
+    /// encoder) without reloading the warm components both loads read from the same files.
+    fn try_reconfigure_sources(&mut self, spec: &LoadSpec) -> candle_gen::gen_core::Result<bool> {
+        if !self.supports_source_reconfiguration() || spec.offload_policy != OffloadPolicy::Resident
+        {
+            return Ok(false);
+        }
+        // Exactly what a cold load of `spec` checks.
+        check_image_spec(spec)?;
+        let next = Self::load_on_device(spec, self.device.clone())?;
+        Ok(self.adopt(next))
+    }
+
     fn validate(&self, req: &GenerationRequest) -> candle_gen::gen_core::Result<()> {
         validate_image_request(&self.descriptor, req)
     }
@@ -1288,6 +1584,12 @@ pub fn validate_image_request(
 
 /// Registry entry point: refuse every `LoadSpec` slot this provider does not read, then load.
 pub fn load_image(spec: &LoadSpec) -> candle_gen::gen_core::Result<Box<dyn Generator>> {
+    check_image_spec(spec)?;
+    Ok(Box::new(MiniMaxH3Image::load(spec)?))
+}
+
+/// Refuse every `LoadSpec` slot this provider does not read.
+fn check_image_spec(spec: &LoadSpec) -> candle_gen::gen_core::Result<()> {
     // Q4 / Q8 are the published MLX-affine tiers; NVFP4 and FP8 are different formats and are
     // refused by name rather than reconciled against a q4/q8 marker.
     crate::model::requested_tier(spec)?;
@@ -1296,8 +1598,7 @@ pub fn load_image(spec: &LoadSpec) -> candle_gen::gen_core::Result<Box<dyn Gener
         &[IMAGE_TEXT_ENCODER, IMAGE_DIT_PARTITION],
         IMAGE_MODEL_ID,
     )?;
-    crate::model::reject_unread_slots_for(spec, IMAGE_MODEL_ID)?;
-    Ok(Box::new(MiniMaxH3Image::load(spec)?))
+    crate::model::reject_unread_slots_for(spec, IMAGE_MODEL_ID)
 }
 
 /// Refuse a `precision` override: this route does not wire one.
@@ -1856,11 +2157,125 @@ mod tests {
             contract: crate::image_memory_strategy::weights_free_contract(&spec).unwrap(),
             spec,
             load_shape: LoadShape::DeferredMaterialization,
+            sources: Default::default(),
             warm: Default::default(),
             host_weights: candle_gen::loader::host_cache::HostWeightCache::new(0),
             memory_facts: None,
         };
         (tmp, model)
+    }
+
+    /// The whole warm set is tried before any reduced one, and a held DiT that serves the request
+    /// is never planned as a load.
+    #[test]
+    fn the_whole_warm_set_is_planned_before_any_reduced_one() {
+        let names = |prepared, encoders| -> Vec<(&'static str, bool)> {
+            warm_plans(prepared, encoders)
+                .iter()
+                .map(|plan| (warm_mode_name(plan), plan.reference_encoders))
+                .collect()
+        };
+        assert_eq!(
+            names(false, false),
+            [
+                ("Full", false),
+                ("DitFirst", false),
+                ("ConditionerTransient", false)
+            ]
+        );
+        assert_eq!(
+            names(false, true),
+            [
+                ("Full", true),
+                ("DitFirst", true),
+                ("Full", false),
+                ("DitFirst", false),
+                ("ConditionerTransient", false)
+            ]
+        );
+        assert_eq!(
+            names(true, true),
+            [
+                ("Full", true),
+                ("Full", false),
+                ("ConditionerTransient", false)
+            ]
+        );
+        assert!(warm_plans(true, true).iter().all(|plan| plan.dit_prepared));
+    }
+
+    /// Another load of the caption fixture's sources, with `adapters` installed.
+    fn another_load(
+        model: &MiniMaxH3Image,
+        adapters: Vec<gen_core::AdapterSpec>,
+    ) -> MiniMaxH3Image {
+        let mut spec = model.spec.clone();
+        spec.adapters = adapters;
+        MiniMaxH3Image {
+            descriptor: image_descriptor(),
+            sources: SourceStamps::of(&model.root, &model.dit_dir, &model.text_encoder_dir, &spec),
+            root: model.root.clone(),
+            dit_dir: model.dit_dir.clone(),
+            text_encoder_dir: model.text_encoder_dir.clone(),
+            device: Device::Cpu,
+            contract: crate::image_memory_strategy::weights_free_contract(&spec).unwrap(),
+            spec,
+            load_shape: model.load_shape,
+            warm: Default::default(),
+            host_weights: candle_gen::loader::host_cache::HostWeightCache::new(0),
+            memory_facts: None,
+        }
+    }
+
+    /// A changed adapter stack keeps the conditioner and takes on the new load; a conditioner whose
+    /// files changed, or an empty warm set, is an ordinary cold load that leaves the generator as it
+    /// was.
+    #[test]
+    fn another_load_keeps_only_components_read_from_the_same_files() {
+        let (tmp, fixture) = caption_fixture();
+        let mut model = another_load(&fixture, Vec::new());
+        let lora = tmp.path().join("style.safetensors");
+        std::fs::write(&lora, b"lora").unwrap();
+        let adapters = vec![gen_core::AdapterSpec::new(
+            lora,
+            0.8,
+            gen_core::AdapterKind::Lora,
+        )];
+
+        let next = another_load(&model, adapters.clone());
+        assert!(!model.adopt(next), "nothing warm carries over");
+        assert!(model.spec.adapters.is_empty());
+
+        let conditioner =
+            crate::model::load_conditioner(&model.text_encoder_dir, &Device::Cpu).unwrap();
+        model.warm.get_mut().unwrap().conditioner = Some(conditioner);
+        let next = another_load(&model, adapters.clone());
+        assert!(model.adopt(next));
+        assert_eq!(model.spec.adapters, adapters);
+        assert!(model.warm.get_mut().unwrap().conditioner.is_some());
+
+        // The same paths, rewritten: the loaded conditioner is no longer what they hold.
+        let config = model.text_encoder_dir.join("config.json");
+        let mut rewritten = std::fs::read(&config).unwrap();
+        rewritten.push(b'\n');
+        std::fs::write(&config, rewritten).unwrap();
+        let next = another_load(&model, Vec::new());
+        assert!(
+            !model.adopt(next),
+            "its only component was read from other files"
+        );
+        assert_eq!(model.spec.adapters, adapters, "a refusal changes nothing");
+        assert!(model.warm.get_mut().unwrap().conditioner.is_some());
+    }
+
+    /// A source that cannot be read matches nothing, itself included.
+    #[test]
+    fn an_unreadable_source_is_never_the_same_source() {
+        let missing = directory_stamp(Path::new("/no/such/h3/component"));
+        assert!(missing.is_none());
+        assert!(!same_source(&missing, &missing));
+        // No adapters is a readable, equal source.
+        assert!(same_source(&file_stamps([]), &file_stamps([])));
     }
 
     /// A provider that holds nothing warm grants no reclaimable credit.
@@ -1984,6 +2399,7 @@ mod tests {
             spec,
             load_shape: LoadShape::EagerMaterialization,
             memory_facts: None,
+            sources: Default::default(),
             warm: Default::default(),
             host_weights: candle_gen::loader::host_cache::HostWeightCache::new(0),
         };

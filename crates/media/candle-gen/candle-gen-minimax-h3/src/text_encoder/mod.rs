@@ -56,9 +56,9 @@ use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::gen_core::Image;
 use candle_gen::{CandleError, Result};
 use candle_llm::core_llm::vision_preprocess::Qwen35ImageProcessor;
+pub(crate) use candle_llm::models::qwen35_vision::Qwen35VisionModel as VisionTower;
 use candle_llm::models::qwen35_vision::{
-    Qwen35VisionConfig as VisionConfig, Qwen35VisionModel as VisionTower,
-    Qwen35VisionWeights as VisionWeights,
+    Qwen35VisionConfig as VisionConfig, Qwen35VisionWeights as VisionWeights,
 };
 
 /// Weight-key prefix of the text tower inside `text_encoder/`. The published checkpoint nests the

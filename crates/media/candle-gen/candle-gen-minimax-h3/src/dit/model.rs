@@ -1626,6 +1626,9 @@ pub struct ImageDit {
 /// whether reference rows are present, so a resident generator keeps one of these warm between
 /// requests ([`ImageDit::from_prepared`], [`ImageDit::into_prepared`]) instead of re-reading the
 /// DiT and re-projecting the 26 GB `adaln_proj` stack every render.
+///
+/// Tables projected with the reference rows' `0.999` timestep also serve a request without
+/// references: its rows gather only the steps' own entries.
 pub struct PreparedImageDit {
     dit: MiniMaxH3Dit,
     cache: AdaLnCache,
@@ -1678,7 +1681,26 @@ impl PreparedImageDit {
     /// Whether this modulation serves a request with `timesteps` and (or without) references —
     /// the only request inputs it was projected from.
     pub fn serves(&self, timesteps: &[f32], has_references: bool) -> bool {
-        self.has_references == has_references && self.timesteps.as_slice() == timesteps
+        (self.has_references || !has_references) && self.timesteps.as_slice() == timesteps
+    }
+
+    /// Exchange the installed adapter stack for `specs`, keeping the base weights and the
+    /// modulation tables. Every H3-Image adapter is a forward-time residual over its projection,
+    /// never a merged weight, so the result is the DiT a cold load with `specs` prepares, provided
+    /// neither stack adapts a projection the AdaLN precompute reads
+    /// ([`crate::adapters::is_modulation_path`]); the caller checks that. On an error the DiT holds
+    /// a partial stack and must be dropped.
+    pub fn replace_adapters(&mut self, specs: &[candle_gen::gen_core::AdapterSpec]) -> Result<()> {
+        self.dit.clear_adapters();
+        if !specs.is_empty() {
+            crate::adapters::apply_minimax_h3_image_adapters(&mut self.dit, specs)?;
+        }
+        Ok(())
+    }
+
+    /// Remove the installed adapter stack; see [`Self::replace_adapters`].
+    pub fn clear_adapters(&mut self) {
+        self.dit.clear_adapters();
     }
 }
 
@@ -1702,7 +1724,7 @@ impl ImageDit {
     }
 
     /// Build the velocity model for one request from an already-prepared DiT, which must have
-    /// been prepared for this layout's reference presence.
+    /// been prepared with the reference rows' timestep when this layout has reference rows.
     pub fn from_prepared(
         prepared: PreparedImageDit,
         layout: &crate::image_pipeline::ImageLayout,
@@ -1717,17 +1739,12 @@ impl ImageDit {
             timesteps,
             has_references,
         } = prepared;
-        if has_references != (layout.num_reference_rows() > 0) {
-            return Err(CandleError::Msg(format!(
-                "minimax-h3-image dit: the modulation was prepared {} reference rows but the \
-                 layout {} them",
-                if has_references { "with" } else { "without" },
-                if layout.num_reference_rows() > 0 {
-                    "has"
-                } else {
-                    "has none of"
-                },
-            )));
+        if !has_references && layout.num_reference_rows() > 0 {
+            return Err(CandleError::Msg(
+                "minimax-h3-image dit: the modulation was prepared without reference rows but \
+                 the layout has them"
+                    .into(),
+            ));
         }
         let text_rows = dit.embed_context(context)?;
         if text_rows.dims()[1] != layout.num_text_tokens() {
@@ -2957,3 +2974,7 @@ mod veda_controls_tests {
 #[cfg(test)]
 #[path = "pag_tests.rs"]
 mod pag_tests;
+
+#[cfg(test)]
+#[path = "warm_tests.rs"]
+mod warm_tests;
