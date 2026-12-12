@@ -32,10 +32,11 @@
 //! denoised from, so its phase carries no cold-load constructor or precompute peak. The generator
 //! tries, in order (an edit tries 1 and 2 with its two reference encoders, then without them):
 //!
-//! 1. **full**: every component stays warm, a cold DiT being loaded beside the conditioner;
+//! 1. **full**: every component stays warm, with the DiT already prepared or loaded beside a
+//!    conditioner that is already held;
 //! 2. **DiT first**: the same warm set, but a cold DiT is loaded before the conditioner is, so the
 //!    load's transient (the cold q8 load's source map and derived weights alone are ~70 GB) never
-//!    coexists with it;
+//!    coexists with it. With neither held this comes first;
 //! 3. **conditioner-transient**: the DiT and decoder stay warm, and the conditioner is released
 //!    once conditioning is done;
 //! 4. **staged**: any warm components are released and the request runs staged (bf16 on a 96 GB
@@ -360,10 +361,15 @@ fn keeps_components_warm(req: &GenerationRequest, load_policy: OffloadPolicy) ->
     }
 }
 
-/// The warm plans of one request, most kept first. The whole set comes before any reduced one: with
-/// a DiT that must be loaded, loading it beside the conditioner, then loading it alone before the
-/// conditioner. An edit's encoders are given up before the conditioner is.
-fn warm_plans(dit_prepared: bool, reference_encoders: bool) -> Vec<WarmPlan> {
+/// The warm plans of one request, most kept first. The whole set comes before any reduced one. A DiT
+/// that must be loaded is loaded before the conditioner, which costs nothing while neither is held
+/// and keeps the load's peak off the conditioner; only a conditioner already held is worth loading it
+/// beside, when that fits. An edit's encoders are given up before the conditioner is.
+fn warm_plans(
+    dit_prepared: bool,
+    conditioner_held: bool,
+    reference_encoders: bool,
+) -> Vec<WarmPlan> {
     let mut plans = Vec::new();
     let encoders: &[bool] = if reference_encoders {
         &[true, false]
@@ -376,7 +382,9 @@ fn warm_plans(dit_prepared: bool, reference_encoders: bool) -> Vec<WarmPlan> {
             reference_encoders,
             ..WarmPlan::default()
         };
-        plans.push(beside);
+        if dit_prepared || conditioner_held {
+            plans.push(beside);
+        }
         if !dit_prepared {
             plans.push(WarmPlan {
                 dit_first: true,
@@ -877,7 +885,8 @@ impl MiniMaxH3Image {
                 .as_ref()
                 .is_some_and(|dit| dit.prepared.serves(timesteps, shape.has_slots()));
             let edits = !contract::edit_reference_images(&req.conditioning)?.is_empty();
-            warm_plans(dit_prepared, edits || warm.holds_reference_encoders())
+            let encoders = edits || warm.holds_reference_encoders();
+            warm_plans(dit_prepared, warm.conditioner.is_some(), encoders)
                 .into_iter()
                 .map(|plan| {
                     warm_estimate(&self.contract, facts, &shape, &selection, plan)
@@ -2169,14 +2178,19 @@ mod tests {
     /// is never planned as a load.
     #[test]
     fn the_whole_warm_set_is_planned_before_any_reduced_one() {
-        let names = |prepared, encoders| -> Vec<(&'static str, bool)> {
-            warm_plans(prepared, encoders)
+        let names = |prepared, conditioner, encoders| -> Vec<(&'static str, bool)> {
+            warm_plans(prepared, conditioner, encoders)
                 .iter()
                 .map(|plan| (warm_mode_name(plan), plan.reference_encoders))
                 .collect()
         };
         assert_eq!(
-            names(false, false),
+            names(false, false, false),
+            [("DitFirst", false), ("ConditionerTransient", false)],
+            "with neither held, the DiT never loads beside the conditioner"
+        );
+        assert_eq!(
+            names(false, true, false),
             [
                 ("Full", false),
                 ("DitFirst", false),
@@ -2184,7 +2198,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            names(false, true),
+            names(false, true, true),
             [
                 ("Full", true),
                 ("DitFirst", true),
@@ -2194,14 +2208,16 @@ mod tests {
             ]
         );
         assert_eq!(
-            names(true, true),
+            names(true, true, true),
             [
                 ("Full", true),
                 ("Full", false),
                 ("ConditionerTransient", false)
             ]
         );
-        assert!(warm_plans(true, true).iter().all(|plan| plan.dit_prepared));
+        assert!(warm_plans(true, true, true)
+            .iter()
+            .all(|plan| plan.dit_prepared));
     }
 
     /// Another load of the caption fixture's sources, with `adapters` installed.

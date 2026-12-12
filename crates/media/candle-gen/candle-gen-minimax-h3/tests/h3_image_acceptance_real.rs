@@ -594,7 +594,11 @@ fn h3_image_warm_set_survives_lora_and_mode_changes_q8_cuda() {
         assert!(text_lora != first, "the LoRA must move the render");
 
         // A render cancelled mid-denoise leaves the set as whole as a finished one.
-        let cancelled = text.clone();
+        // Its own flag: a cloned request shares the original's.
+        let cancelled = GenerationRequest {
+            cancel: Default::default(),
+            ..text.clone()
+        };
         let stopped = session.generate(&cancelled, &mut |progress| {
             if matches!(
                 progress,
