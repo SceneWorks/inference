@@ -468,6 +468,15 @@ pub fn image_adapter_target_paths(cfg: &MiniMaxH3DitConfig) -> Vec<String> {
     v
 }
 
+/// Whether the image DiT's AdaLN precompute reads the projection at this canonical `path`: the
+/// timestep MLP, `norm_out` and every block's `adaln_proj`. A residual there is baked into the
+/// modulation tables, so it cannot be exchanged on a prepared DiT
+/// ([`crate::dit::PreparedImageDit::replace_adapters`]).
+pub(crate) fn is_modulation_path(path: &str) -> bool {
+    path.split('.')
+        .any(|segment| matches!(segment, "time_embedder" | "norm_out" | "adaln_proj"))
+}
+
 /// Strip a known namespace prefix and apply top-level native→diffusers aliases via
 /// `gen_core::adapter_routing::families::minimax_h3_alias_table` (`WGT-3`).
 pub fn normalize_minimax_h3_key(key: &str) -> String {

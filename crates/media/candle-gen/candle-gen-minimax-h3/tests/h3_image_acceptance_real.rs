@@ -496,6 +496,135 @@ fn h3_image_edit_draws_on_each_of_three_references_cuda() {
     }
 }
 
+// ── The warm set across a session ────────────────────────────────────────────────────────────────
+
+/// A q8 session on one loaded generator: text-to-image twice, an edit, another LoRA in place, back
+/// to text-to-image, and a cancelled render. From the first request on, the text encoder, the DiT and the decoder stay
+/// on the device (the device bytes the generator reports never drop), and each warm render equals
+/// the same request on a fresh load.
+///
+/// `MINIMAX_H3_IMAGE_Q8_DIT` is a q8 `transformer_diffusers/`, `MINIMAX_H3_Q8_TEXT_ENCODER` a q8
+/// `text_encoder/` with its vision tower, `MINIMAX_H3_IMAGE_WARM_LORA` any H3-Image LoRA that does
+/// not adapt the timestep modules. Needs a card with ~80 GB free.
+#[test]
+#[ignore = "needs MINIMAX_H3_IMAGE_SNAPSHOT, MINIMAX_H3_IMAGE_Q8_DIT, MINIMAX_H3_Q8_TEXT_ENCODER, MINIMAX_H3_IMAGE_WARM_LORA and CUDA; seven q8 renders"]
+fn h3_image_warm_set_survives_lora_and_mode_changes_q8_cuda() {
+    #[cfg(not(feature = "cuda"))]
+    panic!("the render runs on the GPU; build with --features cuda");
+    #[cfg(feature = "cuda")]
+    {
+        use candle_gen::gen_core::Quant;
+
+        let input = |name: &str| {
+            let path = PathBuf::from(std::env::var(name).unwrap_or_default());
+            assert!(path.exists(), "{name} must name an existing path");
+            path
+        };
+        let spec = |adapters: Vec<AdapterSpec>| {
+            let mut spec = LoadSpec::new(WeightsSource::Dir(image_snapshot()));
+            spec.quantize = Some(Quant::Q8);
+            spec.components.insert(
+                "transformer_diffusers".into(),
+                WeightsSource::Dir(input("MINIMAX_H3_IMAGE_Q8_DIT")),
+            );
+            spec.components.insert(
+                "text_encoder".into(),
+                WeightsSource::Dir(input("MINIMAX_H3_Q8_TEXT_ENCODER")),
+            );
+            spec.adapters = adapters;
+            spec
+        };
+        let lora = vec![AdapterSpec::new(
+            input("MINIMAX_H3_IMAGE_WARM_LORA"),
+            1.0,
+            AdapterKind::Lora,
+        )];
+        let text = t2i(1024, 1024, 7104);
+        let edit = GenerationRequest {
+            prompt: "A studio photograph of the object from <Picture 1> on a wooden table.".into(),
+            conditioning: vec![Conditioning::MultiReference {
+                images: vec![shape_reference(1)],
+            }],
+            ..t2i(1024, 1024, 7104)
+        };
+        let render = |generator: &dyn Generator, request: &GenerationRequest, label: &str| {
+            let started = std::time::Instant::now();
+            let output = generator
+                .generate(request, &mut |_| {})
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            let GenerationOutput::Images(mut images) = output else {
+                panic!("an image generator must return images")
+            };
+            let image = images.remove(0);
+            let held = generator.retained_weight_bytes().unwrap_or(0);
+            println!(
+                "WARM SESSION {label}: {:.1} s, {:.2} GB kept",
+                started.elapsed().as_secs_f64(),
+                gb(held)
+            );
+            save(&image, &format!("warm-{label}"));
+            (image.pixels, held)
+        };
+
+        let mut session = load(&spec(Vec::new()));
+        assert!(session.supports_source_reconfiguration());
+        let (first, kept) = render(&*session, &text, "1-cold");
+        assert!(
+            kept > 45_000_000_000,
+            "the first request must leave the text encoder, DiT and decoder warm: {:.2} GB kept",
+            gb(kept)
+        );
+        let (second, still) = render(&*session, &text, "2-repeat");
+        assert_eq!(still, kept);
+        assert!(second == first, "a warm repeat must equal the first render");
+        let (_, with_encoders) = render(&*session, &edit, "3-edit");
+        assert!(with_encoders > kept, "an edit also keeps its two encoders");
+
+        // Another LoRA: nothing is released by the move, and the renders are a fresh load's.
+        assert!(session
+            .try_reconfigure_sources(&spec(lora.clone()))
+            .unwrap());
+        assert_eq!(session.retained_weight_bytes(), Some(with_encoders));
+        let (edit_lora, held) = render(&*session, &edit, "4-edit-lora");
+        assert!(
+            held > with_encoders,
+            "the adapter factors joined the warm set"
+        );
+        let (text_lora, _) = render(&*session, &text, "5-text-lora");
+        assert!(text_lora != first, "the LoRA must move the render");
+
+        // A render cancelled mid-denoise leaves the set as whole as a finished one.
+        // Its own flag: a cloned request shares the original's.
+        let cancelled = GenerationRequest {
+            cancel: Default::default(),
+            ..text.clone()
+        };
+        let stopped = session.generate(&cancelled, &mut |progress| {
+            if matches!(
+                progress,
+                candle_gen::gen_core::Progress::Step { current: 2, .. }
+            ) {
+                cancelled.cancel.cancel();
+            }
+        });
+        assert!(matches!(
+            stopped,
+            Err(candle_gen::gen_core::Error::Canceled)
+        ));
+        assert_eq!(session.retained_weight_bytes(), Some(held));
+        drop(session);
+
+        let fresh = load(&spec(lora));
+        assert!(edit_lora == render(&*fresh, &edit, "6-fresh-edit-lora").0);
+        assert!(text_lora == render(&*fresh, &text, "7-fresh-text-lora").0);
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED h3_image_acceptance_real::h3_image_warm_set_survives_lora_and_mode_changes_q8_cuda"
+        );
+    }
+}
+
 // ── AT6: refusals ────────────────────────────────────────────────────────────────────────────────
 
 /// AT6: the loaded generator refuses steps ≠ 6, guidance ≠ 1, a negative prompt and 17

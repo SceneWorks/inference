@@ -24,11 +24,11 @@
 //! A resident request ([`MemoryStrategy::Resident`]) is admitted at that staged price, because the
 //! generator falls back to staging whenever its warm components do not fit. Whether they fit is
 //! [`warm_estimate`]: the same phases, each also carrying the warm weights of the components it
-//! does not itself run ([`warm_weights`]) — the conditioner, the evicted DiT and the VAE decode
-//! half the generator keeps on the device between requests. A [`WarmPlan`] says what the request
-//! will actually run: with a cold DiT the denoise phase prices its load and AdaLN precompute with
-//! the conditioner and decoder still resident; with a prepared (warm, serving) DiT it prices the
-//! denoise working set alone; and a conditioner-transient plan drops the conditioner from the
+//! does not itself run ([`warm_weights`]): the conditioner, the evicted DiT, the VAE decode half
+//! and, for edits, the vision tower and the VAE encode half. A [`WarmPlan`] says what the request
+//! will actually run: with a cold DiT the denoise phase prices its load and AdaLN precompute,
+//! beside the conditioner or (DiT-first) before it; with a prepared (warm, serving) DiT it prices
+//! the denoise working set alone; and a conditioner-transient plan drops the conditioner from the
 //! denoise and decode phases. [`decimal_gb`] and
 //! [`binary_gib`] are the only unit conversions, and every rendering names which one it uses.
 
@@ -410,6 +410,19 @@ impl ImageMemoryFacts {
     /// `phase_facts.transformer_stream`, spelled as the MLX twin spells it.
     pub fn transformer_stream(&self) -> &StreamedWeightFacts {
         &self.stream
+    }
+
+    /// Whether the load's adapter stack adapts a projection the AdaLN precompute reads
+    /// (`time_embedder`, `norm_out`, a block's `adaln_proj`). Those deltas are baked into the
+    /// modulation tables and the block projections are evicted, so such a stack can neither be
+    /// removed from nor installed on a prepared DiT.
+    pub(crate) fn adapters_touch_modulation(&self) -> bool {
+        self.task.adapter.as_ref().is_some_and(|adapter| {
+            adapter
+                .projections
+                .iter()
+                .any(|p| crate::adapters::is_modulation_path(&p.target.path))
+        })
     }
 }
 
@@ -848,16 +861,24 @@ fn estimate_at(
 /// What a resident request's warm estimate assumes about the device when it runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WarmPlan {
-    /// The held DiT already serves this request (same timesteps and reference presence), so its
-    /// denoise phase neither loads nor precomputes (see `estimate_at`). A cold or mismatched DiT
-    /// is loaded in that phase at its full constructor and precompute peak.
+    /// The held DiT already serves this request's timesteps, so its denoise phase neither loads nor
+    /// precomputes (see `estimate_at`). A cold or mismatched DiT is loaded at its full constructor
+    /// and precompute peak.
     pub dit_prepared: bool,
+    /// The DiT is loaded and precomputed before the conditioner is, so its cold-load transient
+    /// coexists with the VAE halves and the vision tower but never with the conditioner, and the
+    /// denoise phase then carries the conditioner beside a prepared DiT. This is what lets a card
+    /// that holds the whole warm set, but not the cold load on top of the conditioner, keep the
+    /// conditioner from the first request on. Meaningless with
+    /// [`dit_prepared`](Self::dit_prepared).
+    pub dit_first: bool,
     /// The conditioner is released once conditioning is done, before the DiT is mapped, so the
     /// denoise and decode phases do not carry it; the DiT and the decoder are still kept warm.
-    /// Only the cold DiT load's constructor transient coexists with nothing else then, which is
-    /// what lets a card that holds the steady warm set but not that transient on top of the
-    /// conditioner still keep the expensive DiT warm.
+    /// For a card that cannot hold the conditioner beside even a prepared DiT.
     pub conditioner_transient: bool,
+    /// The vision tower and the image VAE's encode half, which only an edit's references run
+    /// through, stay warm too. Otherwise each is mapped and released inside its own phase.
+    pub reference_encoders: bool,
 }
 
 /// The per-phase estimate of `shape` when the generator keeps its components warm: [`estimate`]
@@ -880,24 +901,67 @@ pub fn warm_estimate(
             selection.strategy
         )));
     }
-    let mut estimate = estimate_at(contract, facts, shape, selection, plan.dit_prepared)?;
-    let warm = warm_weights(facts, shape.has_slots());
+    let load_first = plan.dit_first && !plan.dit_prepared;
+    let mut estimate = estimate_at(
+        contract,
+        facts,
+        shape,
+        selection,
+        plan.dit_prepared || load_first,
+    )?;
+    let warm = warm_weights(facts);
+    let dit = add_all([warm.dit, warm.adapters])?;
+    let (vision, encoder) = if plan.reference_encoders {
+        (warm.vision, warm.encoder)
+    } else {
+        (0, 0)
+    };
     let conditioner_after = if plan.conditioner_transient {
         0
     } else {
         warm.conditioner
     };
+    // The request's own estimate prices the modulation table of the rows it has; a warm DiT's
+    // always holds the reference rows' `0.999` timestep too.
+    let reference_row = if shape.has_slots() {
+        0
+    } else {
+        facts.task.table_bytes_per_timestep
+    };
     for phase in &mut estimate.phases {
         // Everything warm that this phase does not already price as its own weights.
         let others = match phase.phase {
-            ImagePhase::Conditioning => add_all([warm.dit, warm.decoder])?,
-            ImagePhase::Denoise => add_all([conditioner_after, warm.decoder])?,
-            ImagePhase::Decode => add_all([conditioner_after, warm.dit])?,
-            ImagePhase::VisionTower | ImagePhase::ReferenceEncode => {
-                add_all([warm.conditioner, warm.dit, warm.decoder])?
-            }
+            ImagePhase::VisionTower => add_all([warm.conditioner, dit, warm.decoder, encoder])?,
+            ImagePhase::Conditioning => add_all([dit, warm.decoder, vision, encoder])?,
+            ImagePhase::ReferenceEncode => add_all([warm.conditioner, dit, warm.decoder, vision])?,
+            ImagePhase::Denoise => add_all([
+                conditioner_after,
+                warm.decoder,
+                vision,
+                encoder,
+                reference_row,
+            ])?,
+            ImagePhase::Decode => add_all([conditioner_after, dit, vision, encoder])?,
         };
         phase.device_bytes = add_all([phase.device_bytes, others])?;
+    }
+    if load_first {
+        // The load itself, before the conditioner is mapped: the cold denoise price bounds its
+        // constructor and precompute transients.
+        let cold = estimate_at(contract, facts, shape, selection, false)?;
+        let load = cold
+            .phases
+            .iter()
+            .filter(|phase| phase.phase == ImagePhase::Denoise)
+            .map(|phase| phase.device_bytes)
+            .max()
+            .unwrap_or(0);
+        let load = add_all([load, warm.decoder, vision, encoder, reference_row])?;
+        for phase in &mut estimate.phases {
+            if phase.phase == ImagePhase::Denoise {
+                phase.device_bytes = phase.device_bytes.max(load);
+            }
+        }
     }
     Ok(estimate)
 }
@@ -907,19 +971,25 @@ pub fn warm_estimate(
 pub struct WarmWeights {
     /// The layer-50 conditioner's weights.
     pub conditioner: u64,
+    /// The f32 vision tower.
+    pub vision: u64,
     /// The DiT after the AdaLN precompute-and-evict: its resident weights less the evicted
-    /// `adaln_proj` stack, plus the retained modulation table and the adapter stack.
+    /// `adaln_proj` stack, plus the retained modulation table (the schedule's timesteps and the
+    /// reference rows' `0.999`).
     pub dit: u64,
+    /// The adapter stack installed on that DiT.
+    pub adapters: u64,
     /// The image VAE's f32 decode half.
     pub decoder: u64,
+    /// The image VAE's f32 encode half.
+    pub encoder: u64,
 }
 
-/// See [`WarmWeights`]. `has_slots` (any native or RefMod reference slot) adds the reference rows'
-/// `0.999` timestep to the table.
-pub fn warm_weights(facts: &ImageMemoryFacts, has_slots: bool) -> WarmWeights {
-    let timesteps = u64::from(contract::FIXED_STEPS) + u64::from(has_slots);
+/// See [`WarmWeights`].
+pub fn warm_weights(facts: &ImageMemoryFacts) -> WarmWeights {
     WarmWeights {
         conditioner: facts.te.peak_bytes(None),
+        vision: facts.vision_bytes,
         dit: facts
             .task
             .resident_bytes
@@ -928,10 +998,11 @@ pub fn warm_weights(facts: &ImageMemoryFacts, has_slots: bool) -> WarmWeights {
                 facts
                     .task
                     .table_bytes_per_timestep
-                    .saturating_mul(timesteps),
-            )
-            .saturating_add(facts.adapter_resident),
+                    .saturating_mul(u64::from(contract::FIXED_STEPS) + 1),
+            ),
+        adapters: facts.adapter_resident,
         decoder: facts.decoder_bytes,
+        encoder: facts.encoder_bytes,
     }
 }
 
@@ -1311,7 +1382,8 @@ mod tests {
         );
         let warm_plan =
             warm_estimate(&c, &facts, &shape, &resident_selection, WarmPlan::default()).unwrap();
-        let warm = warm_weights(&facts, false);
+        let warm = warm_weights(&facts);
+        let reference_row = facts.task.table_bytes_per_timestep;
         assert!(
             warm.dit < facts.task.resident_bytes,
             "the warm DiT is the evicted one"
@@ -1319,7 +1391,7 @@ mod tests {
         for (s, w) in staged.phases.iter().zip(&warm_plan.phases) {
             let others = match s.phase {
                 ImagePhase::Conditioning => warm.dit + warm.decoder,
-                ImagePhase::Denoise => warm.conditioner + warm.decoder,
+                ImagePhase::Denoise => warm.conditioner + warm.decoder + reference_row,
                 ImagePhase::Decode => warm.conditioner + warm.dit,
                 _ => unreachable!("text-to-image has no reference phases"),
             };
@@ -1336,7 +1408,7 @@ mod tests {
         let staged = estimate(&c, &facts, &edit, &staged_selection).unwrap();
         let warm_plan =
             warm_estimate(&c, &facts, &edit, &resident_selection, WarmPlan::default()).unwrap();
-        let warm = warm_weights(&facts, true);
+        let warm = warm_weights(&facts);
         for (s, w) in staged.phases.iter().zip(&warm_plan.phases) {
             let others = match s.phase {
                 ImagePhase::VisionTower | ImagePhase::ReferenceEncode => {
@@ -1361,7 +1433,7 @@ mod tests {
         let resident = selection(&c, MemoryStrategy::Resident);
         let prepared = WarmPlan {
             dit_prepared: true,
-            conditioner_transient: false,
+            ..Default::default()
         };
         for shape in [
             ImageRequestShape::text_to_image(2048, 2048),
@@ -1413,7 +1485,7 @@ mod tests {
         let resident = selection(&c, MemoryStrategy::Resident);
         let facts = shipped_scale_facts(0);
         let shape = ImageRequestShape::with_reference_count(2048, 2048, 1);
-        let warm = warm_weights(&facts, shape.has_slots());
+        let warm = warm_weights(&facts);
         for dit_prepared in [false, true] {
             let full = warm_estimate(
                 &c,
@@ -1423,6 +1495,7 @@ mod tests {
                 WarmPlan {
                     dit_prepared,
                     conditioner_transient: false,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -1434,6 +1507,7 @@ mod tests {
                 WarmPlan {
                     dit_prepared,
                     conditioner_transient: true,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -1460,10 +1534,103 @@ mod tests {
             &selection(&c, MemoryStrategy::StagedResidency),
             WarmPlan {
                 dit_prepared: true,
-                conditioner_transient: true
+                conditioner_transient: true,
+                ..Default::default()
             }
         )
         .is_err());
+    }
+
+    /// Loading the DiT before the conditioner separates the cold load's transient from the
+    /// conditioner: the q8 shape that missed a 96 GB card by ~0.1 GB beside it (98.8 GB) is the
+    /// larger of the two alone, so the first request already leaves the whole set warm.
+    #[test]
+    fn a_dit_first_load_never_prices_its_transient_beside_the_conditioner() {
+        let c = contract(LoadShape::EagerMaterialization);
+        let resident = selection(&c, MemoryStrategy::Resident);
+        let mut facts = shipped_scale_facts(0);
+        // The q8 MLX-affine re-host's split: ~26 GB of conditioner, a 35 GB DiT whose source map
+        // and derived weights coexist at ~70 GB while it is built.
+        for block in &mut facts.te.stacks[0] {
+            *block = block.saturating_mul(44) / 100;
+        }
+        facts.task.constructor_bytes = 70 * GB;
+        facts.task.resident_bytes = 35 * GB;
+        facts.task.evicted_bytes = 14 * GB;
+        let warm = warm_weights(&facts);
+        for shape in [
+            ImageRequestShape::text_to_image(2048, 2048),
+            ImageRequestShape::with_reference_count(2048, 2048, 1),
+        ] {
+            let at = |plan| warm_estimate(&c, &facts, &shape, &resident, plan).unwrap();
+            let denoise = |e: &ImageMemoryEstimate| {
+                e.phases
+                    .iter()
+                    .find(|p| p.phase == ImagePhase::Denoise)
+                    .unwrap()
+                    .device_bytes
+            };
+            let beside = at(WarmPlan::default());
+            let first = at(WarmPlan {
+                dit_first: true,
+                ..Default::default()
+            });
+            let prepared = at(WarmPlan {
+                dit_prepared: true,
+                ..Default::default()
+            });
+            let transient = at(WarmPlan {
+                conditioner_transient: true,
+                ..Default::default()
+            });
+            assert_eq!(denoise(&beside), denoise(&transient) + warm.conditioner);
+            assert_eq!(
+                denoise(&first),
+                denoise(&transient).max(denoise(&prepared)),
+                "the larger of the load alone and the prepared denoise beside the conditioner"
+            );
+            assert!(first.peak_device_bytes() < beside.peak_device_bytes());
+            // Every other phase, and so the steady warm set, is priced the same.
+            for (f, p) in first.phases.iter().zip(&prepared.phases) {
+                if f.phase != ImagePhase::Denoise {
+                    assert_eq!(f, p);
+                }
+            }
+        }
+    }
+
+    /// Warm reference encoders are carried by every phase but their own, which already prices them.
+    #[test]
+    fn warm_reference_encoders_are_priced_in_every_other_phase() {
+        let c = contract(LoadShape::EagerMaterialization);
+        let resident = selection(&c, MemoryStrategy::Resident);
+        let facts = shipped_scale_facts(0);
+        let shape = ImageRequestShape::with_reference_count(2048, 2048, 1);
+        let warm = warm_weights(&facts);
+        assert!(warm.vision > 0 && warm.encoder > 0);
+        for dit_first in [false, true] {
+            let at = |reference_encoders| {
+                let plan = WarmPlan {
+                    dit_first,
+                    reference_encoders,
+                    ..Default::default()
+                };
+                warm_estimate(&c, &facts, &shape, &resident, plan).unwrap()
+            };
+            for (without, with) in at(false).phases.iter().zip(&at(true).phases) {
+                let held = match without.phase {
+                    ImagePhase::VisionTower => warm.encoder,
+                    ImagePhase::ReferenceEncode => warm.vision,
+                    _ => warm.vision + warm.encoder,
+                };
+                assert_eq!(
+                    with.device_bytes,
+                    without.device_bytes + held,
+                    "{:?}",
+                    with.phase
+                );
+            }
+        }
     }
 
     /// The contract's stream facts: the trunk plus one entry per block, summing to the DiT.
@@ -1699,8 +1866,6 @@ mod tests {
                 }
             }
         }
-        // The AdaLN table holds the slots' 0.999 timestep for RefMods alone.
-        assert!(warm_weights(&facts, only.has_slots()).dit > warm_weights(&facts, false).dit);
     }
 
     /// Decimal GB and binary GiB are distinct, named conversions.
