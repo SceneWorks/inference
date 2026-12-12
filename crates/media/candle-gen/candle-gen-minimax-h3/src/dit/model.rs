@@ -1688,7 +1688,7 @@ impl PreparedImageDit {
     /// modulation tables. Every H3-Image adapter is a forward-time residual over its projection,
     /// never a merged weight, so the result is the DiT a cold load with `specs` prepares, provided
     /// neither stack adapts a projection the AdaLN precompute reads
-    /// ([`crate::adapters::is_modulation_path`]); the caller checks that. On an error the DiT holds
+    /// (`crate::adapters::is_modulation_path`); the caller checks that. On an error the DiT holds
     /// a partial stack and must be dropped.
     pub fn replace_adapters(&mut self, specs: &[candle_gen::gen_core::AdapterSpec]) -> Result<()> {
         self.dit.clear_adapters();
