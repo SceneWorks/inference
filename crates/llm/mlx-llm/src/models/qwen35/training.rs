@@ -1,7 +1,7 @@
 //! Differentiable frozen-base LoRA path for Qwen4-35B-A3B and Qwen3.8-27B on Apple MLX (`SW-7295`).
 //!
-//! Operates directly on the shared [`Qwen35Model`] / [`DecoderLayer`] / [`GatedDeltaNet`] /
-//! [`Qwen35Attention`] / [`SparseMoe`] / [`qwen4`] graph under [`mlx_layers::OpMode::Composable`]
+//! Operates directly on the shared [`Qwen35Model`] / `DecoderLayer` / `GatedDeltaNet` /
+//! `Qwen35Attention` / `SparseMoe` / `qwen4` graph under [`mlx_layers::OpMode::Composable`]
 //! without duplicating base weights or mutating any frozen base tensor:
 //! - Functional LoRA overlays keyed by canonical PEFT 0.22 tensor names
 //!   (`core_llm::training::peft_tensor_keys`), supporting both dense projections (`[r, in]` /

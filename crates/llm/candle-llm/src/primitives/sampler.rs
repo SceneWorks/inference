@@ -404,7 +404,7 @@ pub fn sample_with_packed_mask(
 ///
 /// Called only when `TextLlmRequest::capture_policy_trace` is enabled so ordinary serving keeps
 /// its zero-extra-sync device / CUDA-graph fast path untouched. Uses the counted
-/// [`read_logits_rows`] seam so host-sync accounting stays accurate on both CPU and CUDA.
+/// `read_logits_rows` seam so host-sync accounting stays accurate on both CPU and CUDA.
 pub fn sample_with_processed_logprob(
     logits: &Tensor,
     history: &[i32],
