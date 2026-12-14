@@ -1466,22 +1466,59 @@ pub fn inspect_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {
 
     let mut header_bytes = vec![0u8; header_len as usize];
     reader.read_exact(&mut header_bytes)?;
-    let header_text = std::str::from_utf8(&header_bytes).map_err(|e| {
-        Error::Load(format!(
-            "safetensors `{}` header is not UTF-8: {e}",
-            path.display()
-        ))
-    })?;
+    parse_safetensors_header_json(
+        &path.display().to_string(),
+        header_len,
+        file_len,
+        &header_bytes,
+    )
+}
+
+/// Inspect the binary header and tensor table of an in-memory `.safetensors` byte buffer.
+pub fn inspect_safetensors_header_bytes(bytes: &[u8]) -> Result<SafetensorsHeader> {
+    let file_len = bytes.len() as u64;
+    if file_len < 8 {
+        return Err(Error::Load(format!(
+            "safetensors buffer is truncated ({file_len} bytes)"
+        )));
+    }
+    let header_len = u64::from_le_bytes(bytes[..8].try_into().expect("8-byte length prefix"));
+    if header_len == 0 || header_len > MAX_SAFETENSORS_HEADER_BYTES as u64 {
+        return Err(Error::Load(format!(
+            "safetensors buffer header length {header_len} exceeds 1..={MAX_SAFETENSORS_HEADER_BYTES} bytes"
+        )));
+    }
+    let header_end = 8u64
+        .checked_add(header_len)
+        .ok_or_else(|| Error::Load("safetensors header offset overflow".into()))?;
+    if header_end > file_len {
+        return Err(Error::Load(format!(
+            "safetensors buffer header ends at {header_end}, beyond buffer size {file_len}"
+        )));
+    }
+    let header_bytes = &bytes[8..header_end as usize];
+    parse_safetensors_header_json("<memory>", header_len, file_len, header_bytes)
+}
+
+fn parse_safetensors_header_json(
+    label: &str,
+    header_len: u64,
+    file_len: u64,
+    header_bytes: &[u8],
+) -> Result<SafetensorsHeader> {
+    let header_end = 8u64
+        .checked_add(header_len)
+        .ok_or_else(|| Error::Load("safetensors header offset overflow".into()))?;
+    let header_text = std::str::from_utf8(header_bytes)
+        .map_err(|e| Error::Load(format!("safetensors `{label}` header is not UTF-8: {e}")))?;
     let root: Value = serde_json::from_str(header_text).map_err(|e| {
         Error::Load(format!(
-            "safetensors `{}` header is not valid JSON: {e}",
-            path.display()
+            "safetensors `{label}` header is not valid JSON: {e}"
         ))
     })?;
     let obj = root.as_object().ok_or_else(|| {
         Error::Load(format!(
-            "safetensors `{}` header root must be a JSON object",
-            path.display()
+            "safetensors `{label}` header root must be a JSON object"
         ))
     })?;
 
@@ -1494,15 +1531,13 @@ pub fn inspect_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {
         if key == "__metadata__" {
             let meta_obj = value.as_object().ok_or_else(|| {
                 Error::Load(format!(
-                    "safetensors `{}` `__metadata__` entry must be a JSON object",
-                    path.display()
+                    "safetensors `{label}` `__metadata__` entry must be a JSON object"
                 ))
             })?;
             for (mk, mv) in meta_obj {
                 let s = mv.as_str().ok_or_else(|| {
                     Error::Load(format!(
-                        "safetensors `{}` `__metadata__.{mk}` must be a string",
-                        path.display()
+                        "safetensors `{label}` `__metadata__.{mk}` must be a string"
                     ))
                 })?;
                 metadata.insert(mk.clone(), s.to_string());
@@ -1512,14 +1547,12 @@ pub fn inspect_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {
 
         let entry = value.as_object().ok_or_else(|| {
             Error::Load(format!(
-                "safetensors `{}` tensor `{key}` entry must be an object",
-                path.display()
+                "safetensors `{label}` tensor `{key}` entry must be an object"
             ))
         })?;
         let dtype_str = entry.get("dtype").and_then(Value::as_str).ok_or_else(|| {
             Error::Load(format!(
-                "safetensors `{}` tensor `{key}` missing `dtype`",
-                path.display()
+                "safetensors `{label}` tensor `{key}` missing `dtype`"
             ))
         })?;
         let dtype = SafetensorsDType::parse(dtype_str)?;
@@ -1529,8 +1562,7 @@ pub fn inspect_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {
             .and_then(Value::as_array)
             .ok_or_else(|| {
                 Error::Load(format!(
-                    "safetensors `{}` tensor `{key}` missing `shape`",
-                    path.display()
+                    "safetensors `{label}` tensor `{key}` missing `shape`"
                 ))
             })?;
         let mut shape = Vec::with_capacity(shape_arr.len());
@@ -1538,20 +1570,17 @@ pub fn inspect_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {
         for dim_val in shape_arr {
             let dim_u64 = dim_val.as_u64().ok_or_else(|| {
                 Error::Load(format!(
-                    "safetensors `{}` tensor `{key}` has invalid shape dimension",
-                    path.display()
+                    "safetensors `{label}` tensor `{key}` has invalid shape dimension"
                 ))
             })?;
             let dim = usize::try_from(dim_u64).map_err(|_| {
                 Error::Load(format!(
-                    "safetensors `{}` tensor `{key}` dimension overflows usize",
-                    path.display()
+                    "safetensors `{label}` tensor `{key}` dimension overflows usize"
                 ))
             })?;
             elem_count = elem_count.checked_mul(dim_u64).ok_or_else(|| {
                 Error::Load(format!(
-                    "safetensors `{}` tensor `{key}` element count overflows u64",
-                    path.display()
+                    "safetensors `{label}` tensor `{key}` element count overflows u64"
                 ))
             })?;
             shape.push(dim);
@@ -1563,38 +1592,32 @@ pub fn inspect_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {
             .filter(|a| a.len() == 2)
             .ok_or_else(|| {
                 Error::Load(format!(
-                    "safetensors `{}` tensor `{key}` missing 2-element `data_offsets`",
-                    path.display()
+                    "safetensors `{label}` tensor `{key}` missing 2-element `data_offsets`"
                 ))
             })?;
         let start = offsets_arr[0].as_u64().ok_or_else(|| {
             Error::Load(format!(
-                "safetensors `{}` tensor `{key}` invalid start offset",
-                path.display()
+                "safetensors `{label}` tensor `{key}` invalid start offset"
             ))
         })?;
         let end = offsets_arr[1].as_u64().ok_or_else(|| {
             Error::Load(format!(
-                "safetensors `{}` tensor `{key}` invalid end offset",
-                path.display()
+                "safetensors `{label}` tensor `{key}` invalid end offset"
             ))
         })?;
         if start > end || end > data_len {
             return Err(Error::Load(format!(
-                "safetensors `{}` tensor `{key}` offsets [{start}, {end}] fall outside data section of size {data_len}",
-                path.display()
+                "safetensors `{label}` tensor `{key}` offsets [{start}, {end}] fall outside data section of size {data_len}"
             )));
         }
         let expected_bytes = elem_count.checked_mul(dtype.byte_size()).ok_or_else(|| {
             Error::Load(format!(
-                "safetensors `{}` tensor `{key}` byte size overflows u64",
-                path.display()
+                "safetensors `{label}` tensor `{key}` byte size overflows u64"
             ))
         })?;
         if end - start != expected_bytes {
             return Err(Error::Load(format!(
-                "safetensors `{}` tensor `{key}` offset span {} disagrees with shape {shape:?} dtype {} ({expected_bytes} bytes)",
-                path.display(),
+                "safetensors `{label}` tensor `{key}` offset span {} disagrees with shape {shape:?} dtype {} ({expected_bytes} bytes)",
                 end - start,
                 dtype.as_str()
             )));
@@ -1616,8 +1639,7 @@ pub fn inspect_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {
     for (start, end, key) in intervals {
         if start < cursor {
             return Err(Error::Load(format!(
-                "safetensors `{}` tensor `{key}` overlaps earlier byte range (start={start} < {cursor})",
-                path.display()
+                "safetensors `{label}` tensor `{key}` overlaps earlier byte range (start={start} < {cursor})"
             )));
         }
         cursor = end;
@@ -1751,6 +1773,54 @@ pub fn validate_qwen_peft_adapter(
 ) -> Result<ValidatedLlmAdapter> {
     reject_quantized_adapter_load(load_quantize)?;
     validate_adapter(base_config_path, adapter_spec, None)
+}
+
+/// Validate a pure PEFT 0.22 LoRA directory (`adapter_config.json` + `adapter_model.safetensors`)
+/// directly against an already-known [`QwenAdapterGeometry`] and base `config.json` SHA-256
+/// (used when resuming native LoRA training onto an in-memory `Qwen35Model`).
+pub fn validate_qwen_peft_dir_for_geometry(
+    peft_dir: &Path,
+    geometry: &QwenAdapterGeometry,
+    base_config_sha256: &str,
+) -> Result<ValidatedLlmAdapter> {
+    let base_sha = normalize_sha256_hex(base_config_sha256, "base_config_sha256")?;
+    let spec = LlmAdapterSpec::from_source(peft_dir.to_string_lossy().into_owned());
+    let (config_path, weights_path) = resolve_adapter_paths(&spec)?;
+    let (peft_cfg, config_sha256) =
+        PeftLoraConfig::read_config(&config_path, Some(geometry.num_experts != 0))?;
+    let weights_sha256 = stream_sha256_hex(&weights_path)?;
+    let adapter_digest = canonical_adapter_digest(&config_sha256, &weights_sha256)?;
+    let header = inspect_safetensors_header(&weights_path)?;
+    let (projections, adapter_weight_bytes) = resolve_projections(geometry, &peft_cfg, &header)?;
+    let default_scale = lora_scale(peft_cfg.lora_alpha, peft_cfg.r, peft_cfg.use_rslora);
+    let mapped_projection_count = projections.len();
+    Ok(ValidatedLlmAdapter {
+        identity: AdapterIdentity {
+            adapter_digest,
+            config_sha256,
+            weights_sha256,
+            base_config_sha256: base_sha,
+            base_model_name_or_path: peft_cfg.base_model_name_or_path,
+            peft_type: peft_cfg.peft_type,
+            default_rank: peft_cfg.r,
+            default_lora_alpha: peft_cfg.lora_alpha,
+            use_rslora: peft_cfg.use_rslora,
+            default_scale,
+            target_modules: peft_cfg
+                .target_modules
+                .into_iter()
+                .chain(peft_cfg.target_module_regex)
+                .chain(peft_cfg.target_parameters)
+                .collect(),
+            mapped_projection_count,
+            tensor_count: header.tensors.len(),
+            adapter_weight_bytes,
+        },
+        weights_path,
+        config_path,
+        geometry: geometry.clone(),
+        projections,
+    })
 }
 
 /// Validate PEFT config, safetensors header, projection mapping, shapes, and digests against

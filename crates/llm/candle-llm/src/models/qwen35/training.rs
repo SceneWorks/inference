@@ -1623,9 +1623,60 @@ impl QwenTrainableLora {
         self.param_count().saturating_mul(4)
     }
 
-    /// Export all trainable LoRA tensors as [`PeftTensorPayload`]s ready for
+    /// Canonical PEFT 0.22 `(lora_A, lora_B)` safetensors keys aligned with [`Self::targets`].
+    pub fn peft_keys(&self) -> Vec<(String, String)> {
+        let declared: BTreeSet<(usize, QwenLoraProjection)> = self
+            .targets
+            .iter()
+            .map(|t| (t.layer, t.projection))
+            .collect();
+        self.targets
+            .iter()
+            .map(|t| core_llm::training::peft_tensor_keys(t.layer, t.projection, &declared))
+            .collect()
+    }
+
+    /// Export all trainable LoRA tensors as F32 [`PeftTensorPayload`]s ready for
     /// [`core_llm::training::write_peft_adapter`].
     pub fn export_peft_payloads(&self) -> TrainingResult<Vec<PeftTensorPayload>> {
+        self.export_peft_payloads_with_dtype(SafetensorsDType::F32)
+    }
+
+    /// Export all trainable LoRA tensors as [`PeftTensorPayload`]s in `export_dtype` (`F32` or
+    /// `BF16`) ready for [`core_llm::training::write_peft_adapter`].
+    pub fn export_peft_payloads_with_dtype(
+        &self,
+        export_dtype: SafetensorsDType,
+    ) -> TrainingResult<Vec<PeftTensorPayload>> {
+        if !matches!(export_dtype, SafetensorsDType::F32 | SafetensorsDType::BF16) {
+            return Err(QwenTrainingError::Contract(
+                TrainingContractError::InvalidJobSpec {
+                    reason: format!(
+                        "unsupported PEFT export dtype `{}` (expected F32 or BF16)",
+                        export_dtype.as_str()
+                    ),
+                },
+            ));
+        }
+        let encode = |vals: &[f32]| -> Vec<u8> {
+            match export_dtype {
+                SafetensorsDType::F32 => {
+                    let mut bytes = Vec::with_capacity(vals.len() * 4);
+                    for &v in vals {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    bytes
+                }
+                SafetensorsDType::BF16 => {
+                    let mut bytes = Vec::with_capacity(vals.len() * 2);
+                    for &v in vals {
+                        bytes.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes());
+                    }
+                    bytes
+                }
+                _ => unreachable!("export_dtype validated above"),
+            }
+        };
         let mut out = Vec::with_capacity(self.targets.len());
         for t in &self.targets {
             let a_vec = t
@@ -1642,22 +1693,15 @@ impl QwenTrainableLora {
                 .to_dtype(DType::F32)?
                 .flatten_all()?
                 .to_vec1::<f32>()?;
-            let to_le = |vals: &[f32]| -> Vec<u8> {
-                let mut bytes = Vec::with_capacity(vals.len() * 4);
-                for &v in vals {
-                    bytes.extend_from_slice(&v.to_le_bytes());
-                }
-                bytes
-            };
             out.push(PeftTensorPayload {
                 layer: t.layer,
                 projection: t.projection,
-                dtype: SafetensorsDType::F32,
+                dtype: export_dtype,
                 rank: t.rank,
                 in_features: t.in_features,
                 out_features: t.out_features,
-                lora_a_bytes: to_le(&a_vec),
-                lora_b_bytes: to_le(&b_vec),
+                lora_a_bytes: encode(&a_vec),
+                lora_b_bytes: encode(&b_vec),
             });
         }
         Ok(out)
@@ -2838,6 +2882,13 @@ pub fn frozen_base_sha256_sampled(
     }
     Ok(format!("{:x}", hasher.finalize()))
 }
+
+pub mod supervised;
+
+pub use supervised::{
+    load_lora_from_peft_dir, run_supervised_lora_job_from_snapshot,
+    run_supervised_lora_job_on_model, CandleAdamW, CandleAdamWStepOutcome,
+};
 
 #[cfg(test)]
 mod tests;

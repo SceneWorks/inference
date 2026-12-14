@@ -18,8 +18,15 @@
 //!   `admit_qwen_training_before_load`) enforcing bf16-base-only training and refusing insufficient
 //!   memory BEFORE any weights are loaded.
 
+pub mod supervised;
+
 #[cfg(test)]
 mod tests;
+
+pub use supervised::{
+    load_lora_params_from_peft_dir, run_supervised_lora_job_from_snapshot,
+    run_supervised_lora_job_on_model, MlxAdamW, MlxAdamWStepOutcome,
+};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1001,7 +1008,7 @@ impl<'a> QwenTrainingSession<'a> {
         Self::new_inner(model, job_spec, options, false)
     }
 
-    fn new_inner(
+    pub(super) fn new_inner(
         model: &'a Qwen35Model,
         job_spec: &NativeTrainingJobSpec,
         options: QwenDifferentiableOptions,
@@ -1178,10 +1185,7 @@ impl<'a> QwenTrainingSession<'a> {
         })
     }
 
-    /// Compute a SHA-256 digest over the exact raw bytes of every frozen base tensor held by
-    /// `self.model` (embeddings, stream mixers, lookup tables' projections/norms/conv, sparse
-    /// indexers, routers, expert banks, shared experts, GDN, attention, norms, lm_head).
-    pub fn frozen_base_digest(&self) -> Result<String, QwenTrainingError> {
+    fn collect_frozen_base_arrays(&self) -> Result<Vec<Array>, QwenTrainingError> {
         let mut arrays = Vec::new();
         self.model.embed_tokens.push_arrays(&mut arrays);
         if let Some(streams) = &self.model.streams {
@@ -1206,6 +1210,14 @@ impl<'a> QwenTrainingSession<'a> {
         if let Some(head) = &self.model.lm_head {
             head.push_arrays(&mut arrays);
         }
+        Ok(arrays)
+    }
+
+    /// Compute a SHA-256 digest over the exact raw bytes of every frozen base tensor held by
+    /// `self.model` (embeddings, stream mixers, lookup tables' projections/norms/conv, sparse
+    /// indexers, routers, expert banks, shared experts, GDN, attention, norms, lm_head).
+    pub fn frozen_base_digest(&self) -> Result<String, QwenTrainingError> {
+        let arrays = self.collect_frozen_base_arrays()?;
         let mut hasher = Sha256::new();
         hasher.update((arrays.len() as u64).to_le_bytes());
         for arr in &arrays {
@@ -1217,6 +1229,43 @@ impl<'a> QwenTrainingSession<'a> {
             }
             hasher.update([dtype_tag(c.dtype())]);
             hash_array_raw_bytes(&c, &mut hasher)?;
+        }
+        Ok(format!("sha256:{:x}", hasher.finalize()))
+    }
+
+    /// Compute a fast head+tail SHA-256 fingerprint over every frozen base tensor in `self.model`
+    /// (up to `max_elems_per_end` elements from head and tail of each flattened tensor) so large
+    /// 35B/27B bf16 checkpoints verify frozen-base immutability without stalling on 68 GiB hashing.
+    pub fn frozen_base_digest_sampled(
+        &self,
+        max_elems_per_end: usize,
+    ) -> Result<String, QwenTrainingError> {
+        let arrays = self.collect_frozen_base_arrays()?;
+        let cap = i32::try_from(max_elems_per_end.max(1)).unwrap_or(i32::MAX);
+        let mut hasher = Sha256::new();
+        hasher.update((arrays.len() as u64).to_le_bytes());
+        for arr in &arrays {
+            hasher.update((arr.ndim() as u64).to_le_bytes());
+            for &dim in arr.shape() {
+                hasher.update((dim as i64).to_le_bytes());
+            }
+            hasher.update([dtype_tag(arr.dtype())]);
+            let flat = arr.flatten(None, None)?;
+            let total = flat.shape()[0];
+            hasher.update((total as i64).to_le_bytes());
+            if total > cap.saturating_mul(2) {
+                let head = contiguous(&flat.try_index(..cap)?)?;
+                let tail = contiguous(&flat.try_index((total - cap)..total)?)?;
+                MlxExecPolicy::new()
+                    .materialize_all([&head, &tail])
+                    .map_err(Error::from)?;
+                hash_array_raw_bytes(&head, &mut hasher)?;
+                hash_array_raw_bytes(&tail, &mut hasher)?;
+            } else {
+                let c = contiguous(&flat)?;
+                MlxExecPolicy::new().materialize(&c).map_err(Error::from)?;
+                hash_array_raw_bytes(&c, &mut hasher)?;
+            }
         }
         Ok(format!("sha256:{:x}", hasher.finalize()))
     }
@@ -1976,7 +2025,7 @@ fn list_decoder_safetensors_shards(
     Ok(shards)
 }
 
-fn is_non_decoder_tensor(name: &str) -> bool {
+pub(super) fn is_non_decoder_tensor(name: &str) -> bool {
     name.starts_with("mtp.")
         || name.starts_with("model.visual.")
         || name.starts_with("vision_tower.")

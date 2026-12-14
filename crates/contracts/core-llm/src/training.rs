@@ -16,6 +16,7 @@ pub mod grpo;
 pub mod interchange;
 pub mod job;
 pub mod peft_export;
+pub mod runtime;
 pub mod sampling;
 
 #[cfg(test)]
@@ -53,6 +54,14 @@ pub use job::{
 pub use peft_export::{
     encode_safetensors, peft_expert_stem, peft_tensor_keys, write_peft_adapter, PeftExportConfig,
     PeftExportReceipt, PeftTensorPayload, SafetensorsWriteEntry,
+};
+pub use runtime::{
+    cancelled_resume_dir_for, checkpoint_artifact_dirs, decode_adamw_state_safetensors,
+    encode_adamw_state_safetensors, validate_supervised_dataset_for_job,
+    verify_resume_peft_binding, AdamWMomentEntry, DecodedAdamWState, ResumeSource,
+    SupervisedJobOptions, SupervisedJobPlan, SupervisedJobReport, SupervisedJobStatus,
+    SupervisedStepRecord, SupervisedTrainingSample, TrainingCancelFlag, TrainingRngCursor,
+    ValidatedSupervisedSequence, ADAMW_M_PREFIX, ADAMW_V_PREFIX, TRAINING_RNG_STREAM_VERSION,
 };
 pub use sampling::{
     apply_penalties_and_mask, build_action_mask, config_has_persisted_quantization,
@@ -181,6 +190,9 @@ pub enum TrainingContractError {
     #[error("PEFT adapter digest conflict: expected `{expected}`, found `{found}`")]
     ConflictingAdapterDigest { expected: String, found: String },
 
+    #[error("training job cancelled at stage `{stage}`")]
+    Cancelled { stage: String },
+
     #[error("I/O error at `{path}`: {reason}")]
     Io { path: String, reason: String },
 }
@@ -188,6 +200,7 @@ pub enum TrainingContractError {
 impl From<TrainingContractError> for crate::Error {
     fn from(err: TrainingContractError) -> Self {
         match &err {
+            TrainingContractError::Cancelled { .. } => crate::Error::Canceled,
             TrainingContractError::UnsupportedLoraTarget { .. }
             | TrainingContractError::SealedFinalSplitForbidden
             | TrainingContractError::PermissionDenied { .. } => {
