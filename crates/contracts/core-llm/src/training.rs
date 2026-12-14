@@ -48,7 +48,7 @@ pub use interchange::{
 };
 pub use job::{
     GrpoSpec, LoraTrainingSpec, NativeTrainingJobIdentity, NativeTrainingJobSpec, OptimizerSpec,
-    TrainingBaseSpec, TrainingObjectiveKind,
+    ResolvedLoraTargetSpec, TrainingBaseSpec, TrainingObjectiveKind,
 };
 pub use peft_export::{
     encode_safetensors, peft_expert_stem, peft_tensor_keys, write_peft_adapter, PeftExportConfig,

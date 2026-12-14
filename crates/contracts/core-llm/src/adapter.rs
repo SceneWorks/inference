@@ -803,6 +803,94 @@ impl PeftLoraConfig {
         Ok(rank.unwrap_or(self.r))
     }
 
+    /// Resolve per-target `(layer, projection, rank, alpha, scale)` overrides across every
+    /// declared target using the exact same Qwen4 regex / dense suffix matching and unmatched-key
+    /// refusal rules as serving `resolve_projections`.
+    pub(crate) fn resolve_declared_target_overrides(
+        &self,
+        geometry: &QwenAdapterGeometry,
+        declared_targets: &BTreeSet<(usize, QwenLoraProjection)>,
+    ) -> Result<Vec<crate::training::ResolvedLoraTargetSpec>> {
+        let is_qwen4 = geometry.num_experts != 0;
+        let rank_rules = qwen4::patterns(&self.rank_pattern_order)?;
+        let alpha_rules = qwen4::patterns(&self.alpha_pattern_order)?;
+        let mut matched_rank_patterns = BTreeSet::new();
+        let mut matched_alpha_patterns = BTreeSet::new();
+        let mut resolved = Vec::with_capacity(declared_targets.len());
+
+        for &(layer, proj) in declared_targets {
+            let full_module = format!(
+                "base_model.model.model.language_model.layers.{layer}.{}",
+                proj.peft_suffix()
+            );
+            let rank = if is_qwen4 {
+                qwen4::pattern_override(
+                    &rank_rules,
+                    &self.rank_pattern,
+                    &full_module,
+                    &mut matched_rank_patterns,
+                )
+            } else {
+                Self::resolve_pattern_override(
+                    &self.rank_pattern,
+                    "rank_pattern",
+                    &full_module,
+                    layer,
+                    proj,
+                    &mut matched_rank_patterns,
+                )?
+            }
+            .unwrap_or(self.r);
+            let lora_alpha = if is_qwen4 {
+                qwen4::pattern_override(
+                    &alpha_rules,
+                    &self.alpha_pattern,
+                    &full_module,
+                    &mut matched_alpha_patterns,
+                )
+            } else {
+                Self::resolve_pattern_override(
+                    &self.alpha_pattern,
+                    "alpha_pattern",
+                    &full_module,
+                    layer,
+                    proj,
+                    &mut matched_alpha_patterns,
+                )?
+            }
+            .unwrap_or(self.lora_alpha);
+            let scale = lora_scale(lora_alpha, rank, self.use_rslora);
+            resolved.push(crate::training::ResolvedLoraTargetSpec {
+                layer,
+                projection: proj,
+                rank,
+                alpha: lora_alpha,
+                scale,
+            });
+        }
+
+        if resolved.is_empty() {
+            return Err(Error::Load(
+                "adapter resolved zero target projections across base decoder layers".into(),
+            ));
+        }
+        for key in self.rank_pattern.keys() {
+            if !matched_rank_patterns.contains(key) {
+                return Err(Error::Load(format!(
+                    "adapter_config.json `rank_pattern` key `{key}` matched no resolved projection"
+                )));
+            }
+        }
+        for key in self.alpha_pattern.keys() {
+            if !matched_alpha_patterns.contains(key) {
+                return Err(Error::Load(format!(
+                    "adapter_config.json `alpha_pattern` key `{key}` matched no resolved projection"
+                )));
+            }
+        }
+        Ok(resolved)
+    }
+
     fn parse(root: &Value, qwen4: Option<bool>) -> Result<Self> {
         let obj = root
             .as_object()

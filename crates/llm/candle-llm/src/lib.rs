@@ -89,8 +89,9 @@ pub use device::{compute_dtype, decode_backend, decode_defaults, select_device};
 pub use error::{Error, Result};
 pub use llava::{LlavaConfig, LlavaModel, LlavaProvider};
 pub use models::{
-    CausalLm, DeepStackFeatures, Qwen25VisionConfig, Qwen25VisionModel, Qwen35VisionConfig,
-    Qwen35VisionModel, Qwen35VisionOutput, Qwen35VisionWeights, TapOutput, TapPositions,
+    qwen_training, CausalLm, DeepStackFeatures, Qwen25VisionConfig, Qwen25VisionModel,
+    Qwen35VisionConfig, Qwen35VisionModel, Qwen35VisionOutput, Qwen35VisionWeights, TapOutput,
+    TapPositions,
 };
 pub use provider::{LlamaProvider, LoadMemoryEstimate, LoadRecord, SequenceInputs};
 pub use residency::{EncoderResidency, StreamObservation};
