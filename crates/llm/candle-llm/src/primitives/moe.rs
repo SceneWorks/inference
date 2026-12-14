@@ -1206,6 +1206,200 @@ impl SparseMoe {
             factors.record(census);
         }
     }
+
+    /// Verify every base projection and expert bank tensor in this MoE block is dense and
+    /// conforms to the requested base dtype policy (`BF16`-only unless `allow_f32` is true).
+    pub(crate) fn ensure_dense_base_dtype(&self, allow_f32: bool) -> Result<()> {
+        let check_dtype = |name: &str, dt: DType| -> Result<()> {
+            if dt == DType::BF16 || (allow_f32 && dt == DType::F32) {
+                Ok(())
+            } else {
+                Err(Error::Unsupported(format!(
+                    "native LoRA training requires dense BF16 base weights; MoE `{name}` has dtype {dt:?}"
+                )))
+            }
+        };
+        let check_proj = |name: &str, proj: &Projection| -> Result<()> {
+            match proj {
+                Projection::Dense(l) => check_dtype(name, l.weight().dtype()),
+                other => Err(Error::Unsupported(format!(
+                    "native LoRA training requires dense base weights; MoE `{name}` is {:?}",
+                    other.kind()
+                ))),
+            }
+        };
+        check_proj("router", &self.router)?;
+        if let Some(sg) = &self.shared_gate {
+            check_proj("shared_expert_gate", sg)?;
+        }
+        check_proj("shared_expert.gate_proj", &self.shared.gate)?;
+        check_proj("shared_expert.up_proj", &self.shared.up)?;
+        check_proj("shared_expert.down_proj", &self.shared.down)?;
+        match &self.bank.layout {
+            Layout::Stacked { gate, up, down } => {
+                check_dtype("experts.gate", gate.dtype())?;
+                check_dtype("experts.up", up.dtype())?;
+                check_dtype("experts.down", down.dtype())?;
+            }
+            Layout::PerExpert(experts) => {
+                for (idx, expert) in experts.iter().enumerate() {
+                    check_proj(&format!("experts.{idx}.gate_proj"), &expert.gate)?;
+                    check_proj(&format!("experts.{idx}.up_proj"), &expert.up)?;
+                    check_proj(&format!("experts.{idx}.down_proj"), &expert.down)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Append every frozen base tensor of this MoE block into `out` (in deterministic order) for
+    /// frozen-weight immutability proofs.
+    pub(crate) fn collect_frozen_tensors(&self, out: &mut Vec<Tensor>) -> Result<()> {
+        let push_proj = |proj: &Projection, out: &mut Vec<Tensor>| -> Result<()> {
+            match proj {
+                Projection::Dense(l) => {
+                    out.push(l.weight().clone());
+                    if let Some(b) = l.bias() {
+                        out.push(b.clone());
+                    }
+                    Ok(())
+                }
+                other => Err(Error::Unsupported(format!(
+                    "frozen base audit requires dense projection, got {:?}",
+                    other.kind()
+                ))),
+            }
+        };
+        push_proj(&self.router, out)?;
+        if let Some(sg) = &self.shared_gate {
+            push_proj(sg, out)?;
+        }
+        push_proj(&self.shared.gate, out)?;
+        push_proj(&self.shared.up, out)?;
+        push_proj(&self.shared.down, out)?;
+        match &self.bank.layout {
+            Layout::Stacked { gate, up, down } => {
+                out.push(gate.clone());
+                out.push(up.clone());
+                out.push(down.clone());
+            }
+            Layout::PerExpert(experts) => {
+                for expert in experts {
+                    push_proj(&expert.gate, out)?;
+                    push_proj(&expert.up, out)?;
+                    push_proj(&expert.down, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Differentiable MoE forward for LoRA training (`SW-7296`).
+    ///
+    /// - Frozen router weights; discrete top-k expert indices are detached while top-k routing
+    ///   weights remain differentiable w.r.t. `x` via composable `softmax` + `gather`.
+    /// - Pure functional `index_select` / dense `matmul` / `index_add` expert dispatch (no
+    ///   inference-only `IndexedExperts` CUDA kernels or host-detached routing weights).
+    /// - Optional trainable F32 LoRA residuals are added to shared expert and routed expert
+    ///   projections without mutating frozen base weights.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn forward_trainable(
+        &self,
+        x: &Tensor,
+        shared_residual: &dyn Fn(ExpertPart, &Tensor, DType) -> Result<Option<Tensor>>,
+        routed_gate_up_residual: &dyn Fn(usize, &Tensor, DType) -> Result<Option<Tensor>>,
+        routed_down_residual: &dyn Fn(usize, &Tensor, DType) -> Result<Option<Tensor>>,
+    ) -> Result<Tensor> {
+        let (b, s, h) = x.dims3()?;
+        let t = b * s;
+        let xf = x.reshape((t, h))?;
+        let dtype = xf.dtype();
+        let device = xf.device();
+        let k = self.top_k();
+
+        // Frozen router weight, differentiable routing weights w.r.t. `xf`, detached discrete ids.
+        let logits = self.router_logits(&xf)?;
+        let probs = candle_nn::ops::softmax(&logits.to_dtype(DType::F32)?, candle_core::D::Minus1)?;
+        let ids = probs
+            .detach()
+            .arg_sort_last_dim(false)?
+            .narrow(1, 0, k)?
+            .contiguous()?;
+        let top = probs.gather(&ids, 1)?;
+        let weights = if self.routing.norm_topk_prob {
+            normalize_top_k(&top, k)?
+        } else {
+            (top * f64::from(self.routing.routed_scaling_factor))?
+        };
+        let flat_weights = weights.flatten_all()?;
+
+        let route_rows = read_routes(&ids, &weights.detach())?;
+        let mut routed: Vec<Vec<(u32, u32)>> = vec![Vec::new(); self.num_experts];
+        for (ti, row) in route_rows.into_iter().enumerate() {
+            for (slot, (e, _)) in row.into_iter().enumerate() {
+                routed[e as usize].push((ti as u32, (ti * k + slot) as u32));
+            }
+        }
+
+        let mut out = Tensor::zeros((t, h), dtype, device)?;
+        for (e, toks) in routed.iter().enumerate() {
+            if toks.is_empty() {
+                continue;
+            }
+            let n = toks.len();
+            let tok_idx = Tensor::from_vec(
+                toks.iter().map(|&(ti, _)| ti).collect::<Vec<u32>>(),
+                (n,),
+                device,
+            )?;
+            let slot_idx = Tensor::from_vec(
+                toks.iter().map(|&(_, si)| si).collect::<Vec<u32>>(),
+                (n,),
+                device,
+            )?;
+            let wts = flat_weights
+                .index_select(&slot_idx, 0)?
+                .reshape((n, 1))?
+                .to_dtype(dtype)?;
+            let xe = xf.index_select(&tok_idx, 0)?;
+            let mut g = self.bank.project(e, ExpertPart::Gate, &xe)?;
+            let mut u = self.bank.project(e, ExpertPart::Up, &xe)?;
+            if let Some(delta) = routed_gate_up_residual(e, &xe, g.dtype())? {
+                let inter = g.dim(1)?;
+                g = (&g + delta.narrow(1, 0, inter)?)?;
+                u = (&u + delta.narrow(1, inter, inter)?)?;
+            }
+            let mid = activated_with(&g, &u, ExpertActivation::Silu, self.round_once)?;
+            let mut d = self.bank.project(e, ExpertPart::Down, &mid)?;
+            if let Some(delta) = routed_down_residual(e, &mid, d.dtype())? {
+                d = (&d + delta)?;
+            }
+            let ye = d.broadcast_mul(&wts)?;
+            out = out.index_add(&tok_idx, &ye, 0)?;
+        }
+
+        // Always-on shared expert + optional sigmoid gate.
+        let mut sg = self.shared.gate.forward(&xf)?;
+        if let Some(delta) = shared_residual(ExpertPart::Gate, &xf, sg.dtype())? {
+            sg = (&sg + delta)?;
+        }
+        let mut su = self.shared.up.forward(&xf)?;
+        if let Some(delta) = shared_residual(ExpertPart::Up, &xf, su.dtype())? {
+            su = (&su + delta)?;
+        }
+        let sh = activated_with(&sg, &su, ExpertActivation::Silu, self.round_once)?;
+        let mut sd = self.shared.down.forward(&sh)?;
+        if let Some(delta) = shared_residual(ExpertPart::Down, &sh, sd.dtype())? {
+            sd = (&sd + delta)?;
+        }
+        let gate_logits = self
+            .shared_gate
+            .as_ref()
+            .map(|gate| gate.forward(&xf))
+            .transpose()?;
+        let shared_out = gated(&sd, gate_logits.as_ref(), self.round_once)?;
+        Ok((out + shared_out)?.reshape((b, s, h))?)
+    }
 }
 
 /// Trace intermediates of a Gemma 4 MoE routing pass (for parity verification tests).
