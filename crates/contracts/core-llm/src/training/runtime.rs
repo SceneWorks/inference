@@ -15,7 +15,8 @@ use crate::adapter::{
 };
 
 use super::checkpoint::{
-    ensure_disjoint_artifact_dirs, CommittedResumeReceipt, RngResumeState, ValidatedResumeBundle,
+    ensure_disjoint_artifact_dirs, write_cancelled_resume, CommittedResumeReceipt,
+    ResumeWriteInput, RngResumeState, ValidatedResumeBundle,
 };
 use super::interchange::{DatasetSplitKind, SupervisedDatasetBundle, ValidatedSupervisedBundle};
 use super::job::{NativeTrainingJobSpec, TrainingObjectiveKind};
@@ -262,8 +263,8 @@ pub fn encode_adamw_state_safetensors(
             });
         }
 
-        let m_bytes = encode_finite_f32_le(&entry.m, &format!("{ADAMW_M_PREFIX}{key}"))?;
-        let v_bytes = encode_finite_f32_le(&entry.v, &format!("{ADAMW_V_PREFIX}{key}"))?;
+        let m_bytes = encode_finite_f32_le(&entry.m, &format!("{ADAMW_M_PREFIX}{key}"), false)?;
+        let v_bytes = encode_finite_f32_le(&entry.v, &format!("{ADAMW_V_PREFIX}{key}"), true)?;
 
         write_entries.push(SafetensorsWriteEntry {
             name: format!("{ADAMW_M_PREFIX}{key}"),
@@ -294,8 +295,9 @@ pub fn encode_adamw_state_safetensors(
 ///
 /// Validates safetensors header bounds, `__metadata__` (`optimizer_type`, `schema_version`,
 /// `optimizer_step`), exact F32 dtype, exact key coverage `{m.<k>, v.<k>}` matching
-/// `expected_shapes`, exact tensor shapes, and finite values (refusing NaN/Inf, missing/extra
-/// keys, mismatched shapes, or corrupted bytes).
+/// `expected_shapes`, exact tensor shapes, finite values, and non-negative second moments
+/// (`v >= 0.0`), refusing NaN/Inf, negative `v`, missing/extra keys, mismatched shapes, or
+/// corrupted bytes.
 pub fn decode_adamw_state_safetensors(
     bytes: &[u8],
     expected_shapes: &BTreeMap<String, Vec<usize>>,
@@ -409,8 +411,8 @@ pub fn decode_adamw_state_safetensors(
     for (param_key, expected_shape) in expected_shapes {
         let m_key = format!("{ADAMW_M_PREFIX}{param_key}");
         let v_key = format!("{ADAMW_V_PREFIX}{param_key}");
-        let m = decode_f32_tensor(&header, data_slice, &m_key, expected_shape)?;
-        let v = decode_f32_tensor(&header, data_slice, &v_key, expected_shape)?;
+        let m = decode_f32_tensor(&header, data_slice, &m_key, expected_shape, false)?;
+        let v = decode_f32_tensor(&header, data_slice, &v_key, expected_shape, true)?;
         moments.insert(
             param_key.clone(),
             AdamWMomentEntry {
@@ -453,13 +455,23 @@ fn checked_shape_elems(shape: &[usize], name: &str) -> Result<usize, TrainingCon
     Ok(elems)
 }
 
-fn encode_finite_f32_le(vals: &[f32], name: &str) -> Result<Vec<u8>, TrainingContractError> {
+fn encode_finite_f32_le(
+    vals: &[f32],
+    name: &str,
+    require_non_negative: bool,
+) -> Result<Vec<u8>, TrainingContractError> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for (idx, &v) in vals.iter().enumerate() {
         if !v.is_finite() {
             return Err(TrainingContractError::InvalidField {
                 field: name.to_string(),
                 reason: format!("non-finite f32 value {v} at index {idx}"),
+            });
+        }
+        if require_non_negative && v < 0.0 {
+            return Err(TrainingContractError::InvalidField {
+                field: name.to_string(),
+                reason: format!("negative second-moment f32 value {v} at index {idx}"),
             });
         }
         out.extend_from_slice(&v.to_le_bytes());
@@ -472,6 +484,7 @@ fn decode_f32_tensor(
     data_slice: &[u8],
     key: &str,
     expected_shape: &[usize],
+    require_non_negative: bool,
 ) -> Result<Vec<f32>, TrainingContractError> {
     let meta = header
         .tensors
@@ -535,6 +548,14 @@ fn decode_f32_tensor(
                 reason: format!("tensor `{key}` contains non-finite value {v} at index {idx}"),
             });
         }
+        if require_non_negative && v < 0.0 {
+            return Err(TrainingContractError::CorruptCheckpoint {
+                path: "optimizer_state.safetensors".to_string(),
+                reason: format!(
+                    "tensor `{key}` contains negative second-moment value {v} at index {idx}"
+                ),
+            });
+        }
         vals.push(v);
     }
     Ok(vals)
@@ -584,6 +605,10 @@ impl SupervisedJobOptions {
         }
         if let Some(src) = &self.resume_from {
             ensure_disjoint_artifact_dirs(&src.peft_dir, &src.resume_dir)?;
+            ensure_disjoint_artifact_dirs(&src.peft_dir, &self.peft_output_dir)?;
+            ensure_disjoint_artifact_dirs(&src.peft_dir, &self.resume_output_dir)?;
+            ensure_disjoint_artifact_dirs(&src.resume_dir, &self.peft_output_dir)?;
+            ensure_disjoint_artifact_dirs(&src.resume_dir, &self.resume_output_dir)?;
         }
         Ok(())
     }
@@ -703,6 +728,12 @@ pub fn validate_supervised_dataset_for_job(
 }
 
 /// Terminal status of a supervised LoRA training job.
+///
+/// When cancellation fires before the first PEFT + resume checkpoint has been committed, no
+/// partial or cancelled resume bundle is written to disk and the trainer returns
+/// `Cancelled { last_committed_step: 0, cancelled_resume_dir: None }`. When at least one
+/// checkpoint has been committed, the trainer records an atomic `CheckpointStatus::Cancelled`
+/// marker referencing that exact last-committed snapshot under a unique sibling directory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SupervisedJobStatus {
@@ -790,6 +821,97 @@ pub fn cancelled_resume_dir_for(
         &format!("cancelled-step-{step:06}"),
         "resume_output_dir",
     )
+}
+
+/// Atomically record a `CheckpointStatus::Cancelled` resume marker under a unique sibling
+/// directory derived from `resume_output_dir` and `step`, avoiding directory collisions if a job
+/// is cancelled more than once at the same `last_committed_step` against the same output path.
+///
+/// The first attempt uses [`cancelled_resume_dir_for`] (`<name>.cancelled-step-000001`). If that
+/// sibling path already exists, subsequent attempts pick `<name>.cancelled-step-000001-2`,
+/// `<name>.cancelled-step-000001-3`, etc.
+pub fn write_cancelled_resume_unique(
+    resume_output_dir: &Path,
+    step: u32,
+    job_spec: &NativeTrainingJobSpec,
+    peft_receipt: &PeftExportReceipt,
+    input: &ResumeWriteInput,
+) -> Result<CommittedResumeReceipt, TrainingContractError> {
+    const MAX_CANCELLED_DIR_ATTEMPTS: u32 = 10_000;
+    for attempt in 1..=MAX_CANCELLED_DIR_ATTEMPTS {
+        let candidate = if attempt == 1 {
+            cancelled_resume_dir_for(resume_output_dir, step)?
+        } else {
+            sibling_suffixed_dir(
+                resume_output_dir,
+                &format!("cancelled-step-{step:06}-{attempt}"),
+                "resume_output_dir",
+            )?
+        };
+        if fs::symlink_metadata(&candidate).is_ok() {
+            continue;
+        }
+        match write_cancelled_resume(&candidate, job_spec, peft_receipt, input) {
+            Ok(receipt) => return Ok(receipt),
+            Err(TrainingContractError::Io { .. }) if fs::symlink_metadata(&candidate).is_ok() => {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(TrainingContractError::Io {
+        path: resume_output_dir.display().to_string(),
+        reason: format!(
+            "exhausted {MAX_CANCELLED_DIR_ATTEMPTS} unique cancelled resume directory suffixes for step {step}"
+        ),
+    })
+}
+
+/// Enforce supervised-trainer resume invariants on a validated [`ValidatedResumeBundle`]:
+/// - `state.step < job.max_steps` (`InvalidJobSpec`)
+/// - `state.optimizer_step == state.step` (`CorruptCheckpoint`)
+/// - `state.rng_state.seed == job.seed` (`CorruptCheckpoint`)
+/// - `state.rng_state.step_cursor == u64::from(state.step)` (`CorruptCheckpoint`)
+pub fn validate_supervised_resume_invariants(
+    bundle: &ValidatedResumeBundle,
+    job: &NativeTrainingJobSpec,
+) -> Result<(), TrainingContractError> {
+    if bundle.state.step >= job.max_steps {
+        return Err(TrainingContractError::InvalidJobSpec {
+            reason: format!(
+                "resume checkpoint step {} has already reached or exceeded job.max_steps {}",
+                bundle.state.step, job.max_steps
+            ),
+        });
+    }
+    if bundle.state.optimizer_step != bundle.state.step {
+        return Err(TrainingContractError::CorruptCheckpoint {
+            path: bundle.resume_dir.display().to_string(),
+            reason: format!(
+                "resume_state optimizer_step {} disagrees with step {}",
+                bundle.state.optimizer_step, bundle.state.step
+            ),
+        });
+    }
+    if bundle.state.rng_state.seed != job.seed {
+        return Err(TrainingContractError::CorruptCheckpoint {
+            path: bundle.resume_dir.display().to_string(),
+            reason: format!(
+                "resume_state rng_state.seed {} disagrees with job.seed {}",
+                bundle.state.rng_state.seed, job.seed
+            ),
+        });
+    }
+    if bundle.state.rng_state.step_cursor != u64::from(bundle.state.step) {
+        return Err(TrainingContractError::CorruptCheckpoint {
+            path: bundle.resume_dir.display().to_string(),
+            reason: format!(
+                "resume_state rng_state.step_cursor {} disagrees with step {}",
+                bundle.state.rng_state.step_cursor, bundle.state.step
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn sibling_suffixed_dir(
@@ -1187,6 +1309,29 @@ mod tests {
             decode_adamw_state_safetensors(&inf_bytes, &expected_shapes, Some(7)),
             Err(TrainingContractError::CorruptCheckpoint { .. })
         ));
+
+        // Negative finite second moment `v < 0.0` refused on encode (while negative `m` is valid).
+        let mut neg_v_entries = entries.clone();
+        neg_v_entries[0].v[1] = -1e-6;
+        assert!(matches!(
+            encode_adamw_state_safetensors(7, &neg_v_entries),
+            Err(TrainingContractError::InvalidField { field, .. })
+                if field == format!("{ADAMW_V_PREFIX}{key_a}")
+        ));
+
+        // Negative finite second moment `v < 0.0` injected directly into payload refused on decode.
+        let header = inspect_safetensors_header_bytes(&bytes).unwrap();
+        let data_base = usize::try_from(8u64 + header.header_len).unwrap();
+        let v_key_a = format!("{ADAMW_V_PREFIX}{key_a}");
+        let v_start =
+            data_base + usize::try_from(header.tensors[&v_key_a].data_offsets[0]).unwrap();
+        let mut neg_v_bytes = bytes.clone();
+        neg_v_bytes[v_start..v_start + 4].copy_from_slice(&(-0.01f32).to_le_bytes());
+        assert!(matches!(
+            decode_adamw_state_safetensors(&neg_v_bytes, &expected_shapes, Some(7)),
+            Err(TrainingContractError::CorruptCheckpoint { reason, .. })
+                if reason.contains("negative second-moment")
+        ));
     }
 
     #[test]
@@ -1327,6 +1472,39 @@ mod tests {
             Err(TrainingContractError::InvalidJobSpec { .. })
         ));
 
+        // Options validation refuses `resume_from` overlapping or nested with output directories.
+        for bad_resume in [
+            ResumeSource {
+                peft_dir: peft_out.clone(),
+                resume_dir: tmp.path().join("other-resume"),
+            },
+            ResumeSource {
+                peft_dir: tmp.path().join("other-peft"),
+                resume_dir: resume_out.clone(),
+            },
+            ResumeSource {
+                peft_dir: resume_out.join("nested-peft"),
+                resume_dir: tmp.path().join("other-resume-2"),
+            },
+            ResumeSource {
+                peft_dir: tmp.path().join("other-peft-2"),
+                resume_dir: peft_out.join("nested-resume"),
+            },
+        ] {
+            let opts = SupervisedJobOptions {
+                peft_output_dir: peft_out.clone(),
+                resume_output_dir: resume_out.clone(),
+                resume_from: Some(bad_resume),
+                checkpoint_every_steps: 1,
+                export_dtype: SafetensorsDType::F32,
+                cancel: TrainingCancelFlag::new(),
+            };
+            assert!(matches!(
+                opts.validate(),
+                Err(TrainingContractError::OverlappingArtifactDirectories { .. })
+            ));
+        }
+
         // Verify PEFT binding against a real committed checkpoint.
         let geom = QwenAdapterGeometry {
             model_type: "qwen3_5_text".to_string(),
@@ -1397,37 +1575,73 @@ mod tests {
             }],
         )
         .unwrap();
-        write_committed_resume(
-            &step1_resume,
-            &job,
-            &peft_receipt,
-            &ResumeWriteInput {
-                step: 1,
-                optimizer_step: 1,
-                policy_state: PolicyResumeState {
-                    policy_version: "supervised-step-1".to_string(),
-                    accepted_groups: 0,
-                    rejected_groups: 0,
-                    flat_reward_groups: 0,
-                    last_committed_group_ids: vec![],
-                    last_committed_episode_ids: vec![],
-                },
-                rng_state: TrainingRngCursor::new(job.seed).state(),
-                metrics: TrainingMetricsSnapshot {
-                    loss: 1.5,
-                    mean_reward: None,
-                    kl_divergence: None,
-                    grad_norm: 0.4,
-                    tokens_processed: 6,
-                },
-                optimizer_state_safetensors: opt_bytes,
+        let mut rng_step1 = TrainingRngCursor::new(job.seed);
+        rng_step1.set_step_cursor(1);
+        let resume_input = ResumeWriteInput {
+            step: 1,
+            optimizer_step: 1,
+            policy_state: PolicyResumeState {
+                policy_version: "supervised-step-1".to_string(),
+                accepted_groups: 0,
+                rejected_groups: 0,
+                flat_reward_groups: 0,
+                last_committed_group_ids: vec![],
+                last_committed_episode_ids: vec![],
             },
-        )
-        .unwrap();
+            rng_state: rng_step1.state(),
+            metrics: TrainingMetricsSnapshot {
+                loss: 1.5,
+                mean_reward: None,
+                kl_divergence: None,
+                grad_norm: 0.4,
+                tokens_processed: 6,
+            },
+            optimizer_state_safetensors: opt_bytes,
+        };
+        write_committed_resume(&step1_resume, &job, &peft_receipt, &resume_input).unwrap();
 
         let bundle = crate::training::read_and_validate_resume(&step1_resume, &job).unwrap();
+        validate_supervised_resume_invariants(&bundle, &job).unwrap();
         let verified = verify_resume_peft_binding(&step1_peft, &bundle).unwrap();
         assert_eq!(verified.adapter_digest, peft_receipt.adapter_digest);
+
+        // Resume invariants reject mismatched rng_state.seed and rng_state.step_cursor.
+        let mut bad_seed_bundle = bundle.clone();
+        bad_seed_bundle.state.rng_state.seed ^= 1;
+        assert!(matches!(
+            validate_supervised_resume_invariants(&bad_seed_bundle, &job),
+            Err(TrainingContractError::CorruptCheckpoint { reason, .. })
+                if reason.contains("rng_state.seed")
+        ));
+        let mut bad_cursor_bundle = bundle.clone();
+        bad_cursor_bundle.state.rng_state.step_cursor = 0;
+        assert!(matches!(
+            validate_supervised_resume_invariants(&bad_cursor_bundle, &job),
+            Err(TrainingContractError::CorruptCheckpoint { reason, .. })
+                if reason.contains("rng_state.step_cursor")
+        ));
+
+        // Double cancellation at the same step against the same resume_output_dir avoids collision.
+        let c1 = write_cancelled_resume_unique(&resume_out, 1, &job, &peft_receipt, &resume_input)
+            .unwrap();
+        let c2 = write_cancelled_resume_unique(&resume_out, 1, &job, &peft_receipt, &resume_input)
+            .unwrap();
+        assert_eq!(
+            c1.resume_dir,
+            tmp.path().join("resume.cancelled-step-000001")
+        );
+        assert_eq!(
+            c2.resume_dir,
+            tmp.path().join("resume.cancelled-step-000001-2")
+        );
+        assert!(matches!(
+            crate::training::read_and_validate_resume(&c1.resume_dir, &job),
+            Err(TrainingContractError::NonResumableCheckpointStatus { .. })
+        ));
+        assert!(matches!(
+            crate::training::read_and_validate_resume(&c2.resume_dir, &job),
+            Err(TrainingContractError::NonResumableCheckpointStatus { .. })
+        ));
 
         // Extra stray file inside PEFT dir must be refused.
         fs::write(step1_peft.join("optimizer_state.safetensors"), b"stray").unwrap();

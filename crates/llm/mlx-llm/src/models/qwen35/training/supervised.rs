@@ -1,25 +1,26 @@
 //! Native MLX supervised LoRA training runner, decoupled F32 AdamW optimizer, cooperative
 //! cancellation, committed checkpoint resume, and PEFT export (`SW-7297`, `SW-F383` E4).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 use std::rc::Rc;
 
 use core_llm::adapter::validate_qwen_peft_dir_for_geometry;
 use core_llm::training::{
-    cancelled_resume_dir_for, checkpoint_artifact_dirs, decode_adamw_state_safetensors,
-    encode_adamw_state_safetensors, read_and_validate_resume, verify_resume_peft_binding,
-    write_cancelled_resume, write_committed_resume, write_peft_adapter, AdamWMomentEntry,
-    CommittedResumeReceipt, NativeTrainingJobSpec, OptimizerSpec, PeftExportConfig,
-    PeftExportReceipt, PolicyResumeState, ResumeWriteInput, SupervisedDatasetBundle,
-    SupervisedJobOptions, SupervisedJobPlan, SupervisedJobReport, SupervisedJobStatus,
-    SupervisedStepRecord, TrainingContractError, TrainingMetricsSnapshot, TrainingRngCursor,
-    ValidatedSupervisedSequence, RESUME_OPTIMIZER_FILENAME,
+    checkpoint_artifact_dirs, decode_adamw_state_safetensors, encode_adamw_state_safetensors,
+    read_and_validate_resume, sha256_bytes_hex, validate_supervised_resume_invariants,
+    verify_resume_peft_binding, write_cancelled_resume_unique, write_committed_resume,
+    write_peft_adapter, AdamWMomentEntry, CommittedResumeReceipt, NativeTrainingJobSpec,
+    OptimizerSpec, PeftExportConfig, PeftExportReceipt, PolicyResumeState, ResumeWriteInput,
+    RngResumeState, SupervisedDatasetBundle, SupervisedJobOptions, SupervisedJobPlan,
+    SupervisedJobReport, SupervisedJobStatus, SupervisedStepRecord, TrainingContractError,
+    TrainingMetricsSnapshot, TrainingRngCursor, ValidatedSupervisedSequence,
+    RESUME_OPTIMIZER_FILENAME,
 };
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
-use mlx_rs::ops::{add, divide, multiply, sqrt, subtract};
+use mlx_rs::ops::{add, divide, min, multiply, sqrt, subtract, sum};
 use mlx_rs::{Array, Dtype};
 use serde_json::Value;
 
@@ -153,6 +154,8 @@ impl MlxAdamW {
         let mut next_params = HashMap::with_capacity(params.len());
         let mut next_m = HashMap::with_capacity(self.m.len());
         let mut next_v = HashMap::with_capacity(self.v.len());
+        let mut checks: Vec<(Rc<str>, Array, Array, Array, Array)> =
+            Vec::with_capacity(params.len());
 
         for entry in plan.entries() {
             for key in [&entry.lora_a_key, &entry.lora_b_key] {
@@ -192,6 +195,12 @@ impl MlxAdamW {
                 let decayed = multiply(&p_prev, &decay_arr)?;
                 let p_new = subtract(&decayed, &step_update)?;
 
+                let p_sum = sum(&p_new, None)?;
+                let m_sum = sum(&m_new, None)?;
+                let v_sum = sum(&v_new, None)?;
+                let v_min = min(&v_new, None)?;
+                checks.push((Rc::clone(key), p_sum, m_sum, v_sum, v_min));
+
                 next_params.insert(Rc::clone(key), p_new);
                 next_m.insert(Rc::clone(key), m_new);
                 next_v.insert(Rc::clone(key), v_new);
@@ -203,9 +212,30 @@ impl MlxAdamW {
                 next_params
                     .values()
                     .chain(next_m.values())
-                    .chain(next_v.values()),
+                    .chain(next_v.values())
+                    .chain(
+                        checks
+                            .iter()
+                            .flat_map(|(_, ps, ms, vs, vm)| [ps, ms, vs, vm]),
+                    ),
             )
             .map_err(Error::from)?;
+
+        for (key, p_sum, m_sum, v_sum, v_min) in &checks {
+            let ps = p_sum.item::<f32>();
+            let ms = m_sum.item::<f32>();
+            let vs = v_sum.item::<f32>();
+            let vm = v_min.item::<f32>();
+            if !ps.is_finite() || !ms.is_finite() || !vs.is_finite() || !vm.is_finite() || vm < 0.0
+            {
+                return Err(QwenTrainingError::InvalidBatch {
+                    reason: format!(
+                        "post-update AdamW state invariant violated for `{key}` \
+                         (p_sum={ps}, m_sum={ms}, v_sum={vs}, v_min={vm}); parameter commit aborted"
+                    ),
+                });
+            }
+        }
 
         *params = next_params;
         self.m = next_m;
@@ -328,6 +358,17 @@ pub fn load_lora_params_from_peft_dir(
                 reason: format!("PEFT adapter directory validation failed: {e}"),
             })
         })?;
+    if validated.identity.use_rslora != plan.use_rslora {
+        return Err(QwenTrainingError::Contract(
+            TrainingContractError::CorruptCheckpoint {
+                path: peft_dir.display().to_string(),
+                reason: format!(
+                    "PEFT adapter use_rslora={} disagrees with training plan use_rslora={}",
+                    validated.identity.use_rslora, plan.use_rslora
+                ),
+            },
+        ));
+    }
     if validated.projections.len() != plan.entries().len() {
         return Err(QwenTrainingError::Contract(
             TrainingContractError::CorruptCheckpoint {
@@ -339,6 +380,66 @@ pub fn load_lora_params_from_peft_dir(
                 ),
             },
         ));
+    }
+    let expected_by_key: BTreeMap<(usize, core_llm::adapter::QwenLoraProjection), _> = plan
+        .entries()
+        .iter()
+        .map(|entry| ((entry.layer, entry.projection), entry))
+        .collect();
+    let mut seen_targets = BTreeSet::new();
+    for proj in &validated.projections {
+        if !seen_targets.insert((proj.layer, proj.projection)) {
+            return Err(QwenTrainingError::Contract(
+                TrainingContractError::CorruptCheckpoint {
+                    path: peft_dir.display().to_string(),
+                    reason: format!(
+                        "duplicate PEFT target layer {} `{}`",
+                        proj.layer,
+                        proj.projection.peft_suffix()
+                    ),
+                },
+            ));
+        }
+        let Some(expected) = expected_by_key.get(&(proj.layer, proj.projection)) else {
+            return Err(QwenTrainingError::Contract(
+                TrainingContractError::CorruptCheckpoint {
+                    path: peft_dir.display().to_string(),
+                    reason: format!(
+                        "unexpected PEFT target layer {} `{}` not in training plan",
+                        proj.layer,
+                        proj.projection.peft_suffix()
+                    ),
+                },
+            ));
+        };
+        if proj.rank != expected.rank
+            || (proj.lora_alpha - expected.alpha).abs() > 1e-9
+            || (proj.scale - expected.scale_f64).abs() > 1e-9
+            || proj.lora_a_key != expected.lora_a_key.as_ref()
+            || proj.lora_b_key != expected.lora_b_key.as_ref()
+        {
+            return Err(QwenTrainingError::Contract(
+                TrainingContractError::CorruptCheckpoint {
+                    path: peft_dir.display().to_string(),
+                    reason: format!(
+                        "PEFT target layer {} `{}` disagrees with training plan \
+                         (rank={} vs {}, lora_alpha={} vs {}, scale={} vs {}, keys=({}, {}) vs ({}, {}))",
+                        proj.layer,
+                        proj.projection.peft_suffix(),
+                        proj.rank,
+                        expected.rank,
+                        proj.lora_alpha,
+                        expected.alpha,
+                        proj.scale,
+                        expected.scale_f64,
+                        proj.lora_a_key,
+                        proj.lora_b_key,
+                        expected.lora_a_key,
+                        expected.lora_b_key,
+                    ),
+                },
+            ));
+        }
     }
 
     let raw_tensors = Array::load_safetensors(&weights_path).map_err(|e| {
@@ -407,6 +508,10 @@ pub fn load_lora_params_from_peft_dir(
 
 /// Admit memory pre-load, load a bf16 Qwen4 or Qwen3.8 snapshot (skipping disk-backed n-gram
 /// tables, vision tower, and MTP head), and execute a native masked supervised LoRA job on MLX.
+///
+/// Cooperative cancellation before the first PEFT + resume checkpoint is committed leaves no
+/// partial or cancelled resume bundle on disk and returns
+/// `SupervisedJobStatus::Cancelled { last_committed_step: 0, cancelled_resume_dir: None }`.
 pub fn run_supervised_lora_job_from_snapshot(
     snapshot_dir: &Path,
     job: &NativeTrainingJobSpec,
@@ -473,8 +578,27 @@ pub fn run_supervised_lora_job_from_snapshot(
     )
 }
 
+/// Snapshot of the exact last-committed PEFT + resume checkpoint state so cooperative
+/// cancellation after uncommitted steps always records a self-consistent cancelled marker
+/// (`step == optimizer_step == rng_state.step_cursor`, matching `peft_receipt`, committed
+/// `optimizer_state.safetensors`, and committed `metrics`).
+#[derive(Clone, Debug)]
+struct LastCommittedSnapshot {
+    step: u32,
+    optimizer_step: u32,
+    peft_receipt: PeftExportReceipt,
+    resume_receipt: CommittedResumeReceipt,
+    rng_state: RngResumeState,
+    metrics: TrainingMetricsSnapshot,
+    optimizer_state_sha256: String,
+}
+
 /// Run a native masked supervised LoRA job directly against an already-loaded [`Qwen35Model`]
 /// without mutating frozen base weights.
+///
+/// Cooperative cancellation before the first PEFT + resume checkpoint is committed leaves no
+/// partial or cancelled resume bundle on disk and returns
+/// `SupervisedJobStatus::Cancelled { last_committed_step: 0, cancelled_resume_dir: None }`.
 pub fn run_supervised_lora_job_on_model(
     model: &Qwen35Model,
     job: &NativeTrainingJobSpec,
@@ -509,6 +633,29 @@ fn run_supervised_lora_job_on_model_inner(
     enforce_bf16_base: bool,
     memory_estimate_device_bytes: u64,
 ) -> Result<SupervisedJobReport, QwenTrainingError> {
+    run_supervised_lora_job_on_model_with_hook(
+        model,
+        job,
+        dataset,
+        options,
+        diff_options,
+        enforce_bf16_base,
+        memory_estimate_device_bytes,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_supervised_lora_job_on_model_with_hook(
+    model: &Qwen35Model,
+    job: &NativeTrainingJobSpec,
+    dataset: &SupervisedDatasetBundle,
+    options: &SupervisedJobOptions,
+    diff_options: QwenDifferentiableOptions,
+    enforce_bf16_base: bool,
+    memory_estimate_device_bytes: u64,
+    mut on_microbatch_complete: Option<&mut dyn FnMut(u32, usize)>,
+) -> Result<SupervisedJobReport, QwenTrainingError> {
     options.validate()?;
     let job_plan = SupervisedJobPlan::build(job, dataset)?;
 
@@ -516,97 +663,58 @@ fn run_supervised_lora_job_on_model_inner(
     let frozen_base_digest_before = compute_frozen_base_digest(&session, model)?;
 
     // Fresh initialization OR strictly validated committed resume.
-    let (
-        mut params,
-        mut optimizer,
-        mut rng,
-        start_step,
-        mut total_tokens,
-        mut last_committed_step,
-        mut last_peft_receipt,
-        mut last_resume_receipt,
-        mut last_metrics,
-    ) = if let Some(src) = &options.resume_from {
-        let bundle = read_and_validate_resume(&src.resume_dir, job)?;
-        let peft_receipt = verify_resume_peft_binding(&src.peft_dir, &bundle)?;
-        if bundle.state.step >= job.max_steps {
-            return Err(QwenTrainingError::Contract(
-                TrainingContractError::InvalidJobSpec {
-                    reason: format!(
-                        "resume checkpoint step {} has already reached or exceeded job.max_steps {}",
-                        bundle.state.step, job.max_steps
-                    ),
-                },
-            ));
-        }
-        if bundle.state.optimizer_step != bundle.state.step {
-            return Err(QwenTrainingError::Contract(
-                TrainingContractError::CorruptCheckpoint {
-                    path: src.resume_dir.display().to_string(),
-                    reason: format!(
-                        "resume_state optimizer_step {} disagrees with step {}",
-                        bundle.state.optimizer_step, bundle.state.step
-                    ),
-                },
-            ));
-        }
-        let params = load_lora_params_from_peft_dir(session.plan(), &src.peft_dir)?;
-        let opt_path = src.resume_dir.join(RESUME_OPTIMIZER_FILENAME);
-        let opt_bytes = fs::read(&opt_path).map_err(|e| {
-            QwenTrainingError::Contract(TrainingContractError::Io {
-                path: opt_path.display().to_string(),
-                reason: e.to_string(),
-            })
-        })?;
-        let optimizer = MlxAdamW::from_safetensors_bytes(
-            session.plan(),
-            job.optimizer.clone(),
-            &opt_bytes,
-            bundle.state.optimizer_step,
-        )?;
-        let rng = TrainingRngCursor::from_resume(&bundle.state.rng_state)?;
-        let receipt = CommittedResumeReceipt {
-            resume_dir: bundle.resume_dir.clone(),
-            checkpoint_digest: bundle.manifest.checkpoint_digest.clone(),
-            job_identity_digest: bundle.state.job_identity_digest.clone(),
-            adapter_digest: bundle.state.adapter_digest.clone(),
-            step: bundle.state.step,
-            optimizer_step: bundle.state.optimizer_step,
+    let (mut params, mut optimizer, mut rng, start_step, mut total_tokens, mut last_committed) =
+        if let Some(src) = &options.resume_from {
+            let bundle = read_and_validate_resume(&src.resume_dir, job)?;
+            let peft_receipt = verify_resume_peft_binding(&src.peft_dir, &bundle)?;
+            validate_supervised_resume_invariants(&bundle, job)?;
+            let params = load_lora_params_from_peft_dir(session.plan(), &src.peft_dir)?;
+            let opt_path = src.resume_dir.join(RESUME_OPTIMIZER_FILENAME);
+            let opt_bytes = fs::read(&opt_path).map_err(|e| {
+                QwenTrainingError::Contract(TrainingContractError::Io {
+                    path: opt_path.display().to_string(),
+                    reason: e.to_string(),
+                })
+            })?;
+            let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
+            let optimizer = MlxAdamW::from_safetensors_bytes(
+                session.plan(),
+                job.optimizer.clone(),
+                &opt_bytes,
+                bundle.state.optimizer_step,
+            )?;
+            let rng = TrainingRngCursor::from_resume(&bundle.state.rng_state)?;
+            let receipt = CommittedResumeReceipt {
+                resume_dir: bundle.resume_dir.clone(),
+                checkpoint_digest: bundle.manifest.checkpoint_digest.clone(),
+                job_identity_digest: bundle.state.job_identity_digest.clone(),
+                adapter_digest: bundle.state.adapter_digest.clone(),
+                step: bundle.state.step,
+                optimizer_step: bundle.state.optimizer_step,
+            };
+            let committed = LastCommittedSnapshot {
+                step: bundle.state.step,
+                optimizer_step: bundle.state.optimizer_step,
+                peft_receipt,
+                resume_receipt: receipt,
+                rng_state: bundle.state.rng_state.clone(),
+                metrics: bundle.state.metrics.clone(),
+                optimizer_state_sha256,
+            };
+            (
+                params,
+                optimizer,
+                rng,
+                bundle.state.step,
+                bundle.state.metrics.tokens_processed,
+                Some(committed),
+            )
+        } else {
+            let params = session.init_params(Dtype::Float32)?;
+            let optimizer = MlxAdamW::new(session.plan(), job.optimizer.clone())?;
+            let rng = TrainingRngCursor::new(job.seed);
+            (params, optimizer, rng, 0u32, 0u64, None)
         };
-        (
-            params,
-            optimizer,
-            rng,
-            bundle.state.step,
-            bundle.state.metrics.tokens_processed,
-            bundle.state.step,
-            Some(peft_receipt),
-            Some(receipt),
-            bundle.state.metrics,
-        )
-    } else {
-        let params = session.init_params(Dtype::Float32)?;
-        let optimizer = MlxAdamW::new(session.plan(), job.optimizer.clone())?;
-        let rng = TrainingRngCursor::new(job.seed);
-        let initial_metrics = TrainingMetricsSnapshot {
-            loss: 0.0,
-            mean_reward: None,
-            kl_divergence: None,
-            grad_norm: 0.0,
-            tokens_processed: 0,
-        };
-        (
-            params,
-            optimizer,
-            rng,
-            0u32,
-            0u64,
-            0u32,
-            None,
-            None,
-            initial_metrics,
-        )
-    };
 
     let peft_export_config = PeftExportConfig {
         base_family: job.base.family,
@@ -622,24 +730,14 @@ fn run_supervised_lora_job_on_model_inner(
 
     for step_idx in start_step..job.max_steps {
         if options.cancel.is_cancelled() {
-            let cancelled_dir = record_cancelled_marker(
-                options,
-                job,
-                session.plan(),
-                &optimizer,
-                &rng,
-                last_committed_step,
-                last_peft_receipt.as_ref(),
-                &last_metrics,
-            )?;
+            let cancelled_dir = record_cancelled_marker(options, job, last_committed.as_ref())?;
             status = SupervisedJobStatus::Cancelled {
-                last_committed_step,
+                last_committed_step: last_committed.as_ref().map_or(0, |s| s.step),
                 cancelled_resume_dir: cancelled_dir,
             };
             break;
         }
 
-        let pre_step_rng = rng.clone();
         let selected_indices = rng.select_indices(job_plan.sequences.len(), grad_accum_steps);
 
         let mut accum_grads: Option<QwenLoraParams> = None;
@@ -647,7 +745,7 @@ fn run_supervised_lora_job_on_model_inner(
         let mut step_tokens = 0u64;
         let mut cancelled_mid_step = false;
 
-        for &seq_idx in &selected_indices {
+        for (micro_idx, &seq_idx) in selected_indices.iter().enumerate() {
             if options.cancel.is_cancelled() {
                 cancelled_mid_step = true;
                 break;
@@ -699,21 +797,15 @@ fn run_supervised_lora_job_on_model_inner(
                         .map_err(Error::from)?;
                 }
             }
+            if let Some(hook) = on_microbatch_complete.as_deref_mut() {
+                hook(step_idx + 1, micro_idx);
+            }
         }
 
         if cancelled_mid_step || options.cancel.is_cancelled() {
-            let cancelled_dir = record_cancelled_marker(
-                options,
-                job,
-                session.plan(),
-                &optimizer,
-                &pre_step_rng,
-                last_committed_step,
-                last_peft_receipt.as_ref(),
-                &last_metrics,
-            )?;
+            let cancelled_dir = record_cancelled_marker(options, job, last_committed.as_ref())?;
             status = SupervisedJobStatus::Cancelled {
-                last_committed_step,
+                last_committed_step: last_committed.as_ref().map_or(0, |s| s.step),
                 cancelled_resume_dir: cancelled_dir,
             };
             break;
@@ -736,7 +828,6 @@ fn run_supervised_lora_job_on_model_inner(
             grad_norm: opt_out.grad_norm,
             tokens_processed: total_tokens,
         };
-        last_metrics = metrics.clone();
 
         step_records.push(SupervisedStepRecord {
             step: completed_step,
@@ -765,9 +856,12 @@ fn run_supervised_lora_job_on_model_inner(
                 &payloads,
             )?;
             let opt_bytes = optimizer.to_safetensors_bytes(session.plan())?;
+            let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
+            let committed_rng_state = rng.state();
+            let committed_optimizer_step = optimizer.step_count();
             let resume_input = ResumeWriteInput {
                 step: completed_step,
-                optimizer_step: optimizer.step_count(),
+                optimizer_step: committed_optimizer_step,
                 policy_state: PolicyResumeState {
                     policy_version: format!("supervised-step-{completed_step}"),
                     accepted_groups: 0,
@@ -776,15 +870,21 @@ fn run_supervised_lora_job_on_model_inner(
                     last_committed_group_ids: Vec::new(),
                     last_committed_episode_ids: Vec::new(),
                 },
-                rng_state: rng.state(),
-                metrics,
+                rng_state: committed_rng_state.clone(),
+                metrics: metrics.clone(),
                 optimizer_state_safetensors: opt_bytes,
             };
             let resume_receipt =
                 write_committed_resume(&resume_dir, job, &peft_receipt, &resume_input)?;
-            last_committed_step = completed_step;
-            last_peft_receipt = Some(peft_receipt);
-            last_resume_receipt = Some(resume_receipt);
+            last_committed = Some(LastCommittedSnapshot {
+                step: completed_step,
+                optimizer_step: committed_optimizer_step,
+                peft_receipt,
+                resume_receipt,
+                rng_state: committed_rng_state,
+                metrics,
+                optimizer_state_sha256,
+            });
         }
     }
 
@@ -805,6 +905,11 @@ fn run_supervised_lora_job_on_model_inner(
         }
     };
 
+    let (peft_receipt, resume_receipt) = match last_committed {
+        Some(snap) => (Some(snap.peft_receipt), Some(snap.resume_receipt)),
+        None => (None, None),
+    };
+
     Ok(SupervisedJobReport {
         status,
         job_identity_digest: job_plan.job_identity_digest,
@@ -814,8 +919,8 @@ fn run_supervised_lora_job_on_model_inner(
         step_records,
         frozen_base_digest_before,
         frozen_base_digest_after,
-        peft_receipt: last_peft_receipt,
-        resume_receipt: last_resume_receipt,
+        peft_receipt,
+        resume_receipt,
         memory_estimate_device_bytes,
         peak_memory_bytes,
     })
@@ -849,39 +954,67 @@ fn sequence_to_mlx_batch(
     QwenTrainingBatch::from_causal_sequence(&tokens, &target_mask)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Record an atomic `CheckpointStatus::Cancelled` marker referencing the exact last-committed
+/// checkpoint snapshot (`step == optimizer_step == rng_state.step_cursor` matching
+/// `peft_receipt` and its committed `optimizer_state.safetensors`).
+///
+/// Pre-first-commit cancellation (`last_committed.is_none()`, when no PEFT checkpoint has ever
+/// been committed) writes no partial or cancelled resume bundle on disk and returns `Ok(None)`,
+/// corresponding to `SupervisedJobStatus::Cancelled { last_committed_step: 0, cancelled_resume_dir: None }`.
 fn record_cancelled_marker(
     options: &SupervisedJobOptions,
     job: &NativeTrainingJobSpec,
-    plan: &QwenLoraTargetPlan,
-    optimizer: &MlxAdamW,
-    rng: &TrainingRngCursor,
-    last_committed_step: u32,
-    last_peft_receipt: Option<&PeftExportReceipt>,
-    last_metrics: &TrainingMetricsSnapshot,
+    last_committed: Option<&LastCommittedSnapshot>,
 ) -> Result<Option<std::path::PathBuf>, QwenTrainingError> {
-    let Some(peft_receipt) = last_peft_receipt else {
+    let Some(snap) = last_committed else {
         return Ok(None);
     };
-    let cancelled_dir = cancelled_resume_dir_for(&options.resume_output_dir, last_committed_step)?;
-    let opt_bytes = optimizer.to_safetensors_bytes(plan)?;
+    let committed_opt_path = snap
+        .resume_receipt
+        .resume_dir
+        .join(RESUME_OPTIMIZER_FILENAME);
+    let opt_bytes = fs::read(&committed_opt_path).map_err(|e| {
+        QwenTrainingError::Contract(TrainingContractError::Io {
+            path: committed_opt_path.display().to_string(),
+            reason: e.to_string(),
+        })
+    })?;
+    let actual_sha = sha256_bytes_hex(&opt_bytes);
+    if actual_sha != snap.optimizer_state_sha256 {
+        return Err(QwenTrainingError::Contract(
+            TrainingContractError::CorruptCheckpoint {
+                path: committed_opt_path.display().to_string(),
+                reason: format!(
+                    "committed optimizer_state.safetensors SHA-256 mismatch while recording \
+                     cancelled marker: expected `{}`, found `{actual_sha}`",
+                    snap.optimizer_state_sha256
+                ),
+            },
+        ));
+    }
     let input = ResumeWriteInput {
-        step: last_committed_step,
-        optimizer_step: optimizer.step_count(),
+        step: snap.step,
+        optimizer_step: snap.optimizer_step,
         policy_state: PolicyResumeState {
-            policy_version: format!("supervised-cancelled-step-{last_committed_step}"),
+            policy_version: format!("supervised-cancelled-step-{}", snap.step),
             accepted_groups: 0,
             rejected_groups: 0,
             flat_reward_groups: 0,
             last_committed_group_ids: Vec::new(),
             last_committed_episode_ids: Vec::new(),
         },
-        rng_state: rng.state(),
-        metrics: last_metrics.clone(),
+        rng_state: snap.rng_state.clone(),
+        metrics: snap.metrics.clone(),
         optimizer_state_safetensors: opt_bytes,
     };
-    write_cancelled_resume(&cancelled_dir, job, peft_receipt, &input)?;
-    Ok(Some(cancelled_dir))
+    let receipt = write_cancelled_resume_unique(
+        &options.resume_output_dir,
+        snap.step,
+        job,
+        &snap.peft_receipt,
+        &input,
+    )?;
+    Ok(Some(receipt.resume_dir))
 }
 
 #[cfg(test)]
@@ -889,11 +1022,12 @@ mod tests {
     use super::*;
     use core_llm::adapter::{LlmAdapterSpec, QwenAdapterGeometry, QwenLayerKind, SafetensorsDType};
     use core_llm::training::{
-        sha256_file_hex, DataPermissionBinding, DatasetSplitKind, LoraTrainingSpec, ResumeSource,
-        SupervisedExample, TaskIdentity, TemplateIdentity, TrainingBaseFamily, TrainingBaseSpec,
-        TrainingCancelFlag, TrainingDestinationKind, TrainingObjectiveKind,
-        NATIVE_TRAINING_JOB_SCHEMA_VERSION, QWEN38_OFFICIAL_BASE_CONFIG_SHA256,
-        QWEN4_OFFICIAL_BASE_CONFIG_SHA256, ROLLOUT_INTERCHANGE_SCHEMA_VERSION,
+        sha256_file_hex, write_cancelled_resume, CheckpointStatus, DataPermissionBinding,
+        DatasetSplitKind, LoraTrainingSpec, ResumeSource, ResumeState, SupervisedExample,
+        TaskIdentity, TemplateIdentity, TrainingBaseFamily, TrainingBaseSpec, TrainingCancelFlag,
+        TrainingDestinationKind, TrainingObjectiveKind, NATIVE_TRAINING_JOB_SCHEMA_VERSION,
+        QWEN38_OFFICIAL_BASE_CONFIG_SHA256, QWEN4_OFFICIAL_BASE_CONFIG_SHA256,
+        RESUME_STATE_FILENAME, ROLLOUT_INTERCHANGE_SCHEMA_VERSION,
     };
     use core_llm::{LoadSpec, Message, Sampling, TextLlm, TextLlmRequest};
 
@@ -1122,304 +1256,412 @@ mod tests {
 
     #[test]
     fn mlx_adamw_matches_analytical_f64_parity_and_gradient_clipping() {
-        let geom = tiny_geometry();
-        let lora = LoraTrainingSpec {
-            rank: 2,
-            alpha: 4.0,
-            use_rslora: false,
-            target_modules: vec!["o_proj".to_string()],
-            target_parameters: vec![],
-            rank_pattern: BTreeMap::new(),
-            alpha_pattern: BTreeMap::new(),
-            init_seed: 123,
-        };
-        let plan =
-            QwenLoraTargetPlan::resolve(TrainingBaseFamily::Qwen38Dense, &lora, &geom).unwrap();
-        let spec = OptimizerSpec {
-            lr: 1e-2,
-            beta1: 0.9,
-            beta2: 0.99,
-            eps: 1e-8,
-            weight_decay: 0.05,
-            max_grad_norm: 0.5,
-            grad_accum_steps: 1,
-        };
-        let entry = &plan.entries()[0];
-
-        let mut params = HashMap::new();
-        let p_a_init: Vec<f32> = (0..8).map(|i| (i as f32 - 3.5) * 0.2).collect();
-        let p_b_init: Vec<f32> = (0..8).map(|i| (i as f32 - 2.0) * -0.15).collect();
-        params.insert(
-            Rc::clone(&entry.lora_a_key),
-            Array::from_slice(&p_a_init, &entry.lora_a_shape()),
-        );
-        params.insert(
-            Rc::clone(&entry.lora_b_key),
-            Array::from_slice(&p_b_init, &entry.lora_b_shape()),
-        );
-
-        let mut opt = MlxAdamW::new(&plan, spec.clone()).unwrap();
-        let mut ref_p = [
-            p_a_init.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(),
-            p_b_init.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(),
-        ];
-        let mut ref_m = [vec![0.0f64; 8], vec![0.0f64; 8]];
-        let mut ref_v = [vec![0.0f64; 8], vec![0.0f64; 8]];
-
-        for step in 1..=4i32 {
-            // Step 1 & 3 intentionally exceed max_grad_norm=0.5 to test clipping; step 2 & 4 stay below.
-            let scale = if step % 2 == 1 { 2.0f32 } else { 0.05f32 };
-            let g_a: Vec<f32> = (0..8)
-                .map(|i| ((i as f32 + step as f32) * 0.13 - 0.3) * scale)
-                .collect();
-            let g_b: Vec<f32> = (0..8)
-                .map(|i| ((i as f32 - step as f32) * -0.11 + 0.2) * scale)
-                .collect();
-            let mut grads = HashMap::new();
-            grads.insert(
-                Rc::clone(&entry.lora_a_key),
-                Array::from_slice(&g_a, &entry.lora_a_shape()),
-            );
-            grads.insert(
-                Rc::clone(&entry.lora_b_key),
-                Array::from_slice(&g_b, &entry.lora_b_shape()),
-            );
-
-            let out = opt.apply_step(&plan, &mut params, &grads).unwrap();
-            assert_eq!(out.optimizer_step, step as u32);
-
-            let ref_g = [
-                g_a.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(),
-                g_b.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(),
-            ];
-            let ref_norm = ref_g
-                .iter()
-                .flat_map(|v| v.iter())
-                .map(|x| x * x)
-                .sum::<f64>()
-                .sqrt();
-            assert!((out.grad_norm - ref_norm).abs() < 1e-5);
-            let clip = if ref_norm > spec.max_grad_norm {
-                spec.max_grad_norm / ref_norm
-            } else {
-                1.0
+        crate::primitives::kv_cache::testing::on_cpu(|| {
+            let geom = tiny_geometry();
+            let lora = LoraTrainingSpec {
+                rank: 2,
+                alpha: 4.0,
+                use_rslora: false,
+                target_modules: vec!["o_proj".to_string()],
+                target_parameters: vec![],
+                rank_pattern: BTreeMap::new(),
+                alpha_pattern: BTreeMap::new(),
+                init_seed: 123,
             };
-            assert!((out.clipped_grad_norm - ref_norm * clip).abs() < 1e-5);
-            let bc1 = 1.0 - spec.beta1.powi(step);
-            let bc2 = 1.0 - spec.beta2.powi(step);
-            for t in 0..2 {
-                for i in 0..8 {
-                    let g = ref_g[t][i] * clip;
-                    ref_m[t][i] = spec.beta1 * ref_m[t][i] + (1.0 - spec.beta1) * g;
-                    ref_v[t][i] = spec.beta2 * ref_v[t][i] + (1.0 - spec.beta2) * g * g;
-                    let mh = ref_m[t][i] / bc1;
-                    let vh = ref_v[t][i] / bc2;
-                    ref_p[t][i] = ref_p[t][i] * (1.0 - spec.lr * spec.weight_decay)
-                        - spec.lr * mh / (vh.sqrt() + spec.eps);
+            let plan =
+                QwenLoraTargetPlan::resolve(TrainingBaseFamily::Qwen38Dense, &lora, &geom).unwrap();
+            let spec = OptimizerSpec {
+                lr: 1e-2,
+                beta1: 0.9,
+                beta2: 0.99,
+                eps: 1e-8,
+                weight_decay: 0.05,
+                max_grad_norm: 0.5,
+                grad_accum_steps: 1,
+            };
+            let entry = &plan.entries()[0];
+
+            let mut params = HashMap::new();
+            let p_a_init: Vec<f32> = (0..8).map(|i| (i as f32 - 3.5) * 0.2).collect();
+            let p_b_init: Vec<f32> = (0..8).map(|i| (i as f32 - 2.0) * -0.15).collect();
+            params.insert(
+                Rc::clone(&entry.lora_a_key),
+                Array::from_slice(&p_a_init, &entry.lora_a_shape()),
+            );
+            params.insert(
+                Rc::clone(&entry.lora_b_key),
+                Array::from_slice(&p_b_init, &entry.lora_b_shape()),
+            );
+
+            let mut opt = MlxAdamW::new(&plan, spec.clone()).unwrap();
+            let mut ref_p = [
+                p_a_init.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(),
+                p_b_init.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(),
+            ];
+            let mut ref_m = [vec![0.0f64; 8], vec![0.0f64; 8]];
+            let mut ref_v = [vec![0.0f64; 8], vec![0.0f64; 8]];
+
+            for step in 1..=4i32 {
+                // Step 1 & 3 intentionally exceed max_grad_norm=0.5 to test clipping; step 2 & 4 stay below.
+                let scale = if step % 2 == 1 { 2.0f32 } else { 0.05f32 };
+                let g_a: Vec<f32> = (0..8)
+                    .map(|i| ((i as f32 + step as f32) * 0.13 - 0.3) * scale)
+                    .collect();
+                let g_b: Vec<f32> = (0..8)
+                    .map(|i| ((i as f32 - step as f32) * -0.11 + 0.2) * scale)
+                    .collect();
+                let mut grads = HashMap::new();
+                grads.insert(
+                    Rc::clone(&entry.lora_a_key),
+                    Array::from_slice(&g_a, &entry.lora_a_shape()),
+                );
+                grads.insert(
+                    Rc::clone(&entry.lora_b_key),
+                    Array::from_slice(&g_b, &entry.lora_b_shape()),
+                );
+
+                let out = opt.apply_step(&plan, &mut params, &grads).unwrap();
+                assert_eq!(out.optimizer_step, step as u32);
+
+                let ref_g = [
+                    g_a.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(),
+                    g_b.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(),
+                ];
+                let ref_norm = ref_g
+                    .iter()
+                    .flat_map(|v| v.iter())
+                    .map(|x| x * x)
+                    .sum::<f64>()
+                    .sqrt();
+                assert!((out.grad_norm - ref_norm).abs() < 1e-5);
+                let clip = if ref_norm > spec.max_grad_norm {
+                    spec.max_grad_norm / ref_norm
+                } else {
+                    1.0
+                };
+                assert!((out.clipped_grad_norm - ref_norm * clip).abs() < 1e-5);
+                let bc1 = 1.0 - spec.beta1.powi(step);
+                let bc2 = 1.0 - spec.beta2.powi(step);
+                for t in 0..2 {
+                    for i in 0..8 {
+                        let g = ref_g[t][i] * clip;
+                        ref_m[t][i] = spec.beta1 * ref_m[t][i] + (1.0 - spec.beta1) * g;
+                        ref_v[t][i] = spec.beta2 * ref_v[t][i] + (1.0 - spec.beta2) * g * g;
+                        let mh = ref_m[t][i] / bc1;
+                        let vh = ref_v[t][i] / bc2;
+                        ref_p[t][i] = ref_p[t][i] * (1.0 - spec.lr * spec.weight_decay)
+                            - spec.lr * mh / (vh.sqrt() + spec.eps);
+                    }
+                }
+
+                let got_a = contiguous(&params[&entry.lora_a_key]).unwrap();
+                let got_b = contiguous(&params[&entry.lora_b_key]).unwrap();
+                MlxExecPolicy::new()
+                    .materialize_all([&got_a, &got_b])
+                    .unwrap();
+                for (i, &v) in got_a.as_slice::<f32>().iter().enumerate() {
+                    assert!(
+                        (f64::from(v) - ref_p[0][i]).abs() < 1e-5,
+                        "step {step} A[{i}]: got={v} ref={}",
+                        ref_p[0][i]
+                    );
+                }
+                for (i, &v) in got_b.as_slice::<f32>().iter().enumerate() {
+                    assert!(
+                        (f64::from(v) - ref_p[1][i]).abs() < 1e-5,
+                        "step {step} B[{i}]: got={v} ref={}",
+                        ref_p[1][i]
+                    );
                 }
             }
-
-            let got_a = contiguous(&params[&entry.lora_a_key]).unwrap();
-            let got_b = contiguous(&params[&entry.lora_b_key]).unwrap();
-            MlxExecPolicy::new()
-                .materialize_all([&got_a, &got_b])
-                .unwrap();
-            for (i, &v) in got_a.as_slice::<f32>().iter().enumerate() {
-                assert!(
-                    (f64::from(v) - ref_p[0][i]).abs() < 1e-5,
-                    "step {step} A[{i}]: got={v} ref={}",
-                    ref_p[0][i]
-                );
-            }
-            for (i, &v) in got_b.as_slice::<f32>().iter().enumerate() {
-                assert!(
-                    (f64::from(v) - ref_p[1][i]).abs() < 1e-5,
-                    "step {step} B[{i}]: got={v} ref={}",
-                    ref_p[1][i]
-                );
-            }
-        }
+        });
     }
 
     #[test]
     fn mlx_adamw_safetensors_roundtrip_and_refusals() {
-        let geom = tiny_geometry();
-        let lora = LoraTrainingSpec {
-            rank: 2,
-            alpha: 4.0,
-            use_rslora: false,
-            target_modules: vec!["o_proj".to_string()],
-            target_parameters: vec![],
-            rank_pattern: BTreeMap::new(),
-            alpha_pattern: BTreeMap::new(),
-            init_seed: 7,
-        };
-        let plan =
-            QwenLoraTargetPlan::resolve(TrainingBaseFamily::Qwen38Dense, &lora, &geom).unwrap();
-        let spec = sample_optimizer();
-        let mut params = plan.init_params(Dtype::Float32).unwrap();
-        let mut grads = plan.init_params(Dtype::Float32).unwrap();
-        let mut opt = MlxAdamW::new(&plan, spec.clone()).unwrap();
-        opt.apply_step(&plan, &mut params, &grads).unwrap();
+        crate::primitives::kv_cache::testing::on_cpu(|| {
+            let geom = tiny_geometry();
+            let lora = LoraTrainingSpec {
+                rank: 2,
+                alpha: 4.0,
+                use_rslora: false,
+                target_modules: vec!["o_proj".to_string()],
+                target_parameters: vec![],
+                rank_pattern: BTreeMap::new(),
+                alpha_pattern: BTreeMap::new(),
+                init_seed: 7,
+            };
+            let plan =
+                QwenLoraTargetPlan::resolve(TrainingBaseFamily::Qwen38Dense, &lora, &geom).unwrap();
+            let spec = sample_optimizer();
+            let mut params = plan.init_params(Dtype::Float32).unwrap();
+            let mut grads = plan.init_params(Dtype::Float32).unwrap();
+            let mut opt = MlxAdamW::new(&plan, spec.clone()).unwrap();
+            opt.apply_step(&plan, &mut params, &grads).unwrap();
 
-        let bytes = opt.to_safetensors_bytes(&plan).unwrap();
-        let mut restored =
-            MlxAdamW::from_safetensors_bytes(&plan, spec.clone(), &bytes, 1).unwrap();
-        assert_eq!(restored.step_count(), 1);
+            let bytes = opt.to_safetensors_bytes(&plan).unwrap();
+            let mut restored =
+                MlxAdamW::from_safetensors_bytes(&plan, spec.clone(), &bytes, 1).unwrap();
+            assert_eq!(restored.step_count(), 1);
 
-        // Wrong expected step is refused.
-        assert!(MlxAdamW::from_safetensors_bytes(&plan, spec.clone(), &bytes, 2).is_err());
+            // Wrong expected step is refused.
+            assert!(MlxAdamW::from_safetensors_bytes(&plan, spec.clone(), &bytes, 2).is_err());
 
-        // Step 2 from original vs restored produces identical parameters.
-        let mut params_restored: QwenLoraParams = params
-            .iter()
-            .map(|(k, v)| (Rc::clone(k), v.clone()))
-            .collect();
-        let entry = &plan.entries()[0];
-        grads.insert(
-            Rc::clone(&entry.lora_b_key),
-            Array::from_slice(&[0.25f32; 8], &entry.lora_b_shape()),
-        );
-        opt.apply_step(&plan, &mut params, &grads).unwrap();
-        restored
-            .apply_step(&plan, &mut params_restored, &grads)
-            .unwrap();
-        for key in [&entry.lora_a_key, &entry.lora_b_key] {
-            let a = contiguous(&params[key]).unwrap();
-            let b = contiguous(&params_restored[key]).unwrap();
-            MlxExecPolicy::new().materialize_all([&a, &b]).unwrap();
-            assert_eq!(a.as_slice::<f32>(), b.as_slice::<f32>());
-        }
+            // Step 2 from original vs restored produces identical parameters.
+            let mut params_restored: QwenLoraParams = params
+                .iter()
+                .map(|(k, v)| (Rc::clone(k), v.clone()))
+                .collect();
+            let entry = &plan.entries()[0];
+            grads.insert(
+                Rc::clone(&entry.lora_b_key),
+                Array::from_slice(&[0.25f32; 8], &entry.lora_b_shape()),
+            );
+            opt.apply_step(&plan, &mut params, &grads).unwrap();
+            restored
+                .apply_step(&plan, &mut params_restored, &grads)
+                .unwrap();
+            for key in [&entry.lora_a_key, &entry.lora_b_key] {
+                let a = contiguous(&params[key]).unwrap();
+                let b = contiguous(&params_restored[key]).unwrap();
+                MlxExecPolicy::new().materialize_all([&a, &b]).unwrap();
+                assert_eq!(a.as_slice::<f32>(), b.as_slice::<f32>());
+            }
+
+            // Post-update non-finite parameter state aborts atomically without advancing step.
+            let step_before = opt.step_count();
+            let mut bad_params = params.clone();
+            bad_params.insert(
+                Rc::clone(&entry.lora_a_key),
+                Array::from_slice(&[f32::NAN; 8], &entry.lora_a_shape()),
+            );
+            assert!(matches!(
+                opt.apply_step(&plan, &mut bad_params, &grads),
+                Err(QwenTrainingError::InvalidBatch { .. })
+            ));
+            assert_eq!(opt.step_count(), step_before);
+        });
     }
 
     #[test]
     fn mlx_supervised_resume_refuses_cancelled_partial_and_mismatched_job() {
-        let tmp = tempfile::tempdir().unwrap();
-        let geom = tiny_geometry();
-        let lora = LoraTrainingSpec {
-            rank: 2,
-            alpha: 4.0,
-            use_rslora: false,
-            target_modules: vec!["o_proj".to_string()],
-            target_parameters: vec![],
-            rank_pattern: BTreeMap::new(),
-            alpha_pattern: BTreeMap::new(),
-            init_seed: 9,
-        };
-        let plan =
-            QwenLoraTargetPlan::resolve(TrainingBaseFamily::Qwen38Dense, &lora, &geom).unwrap();
-        let dataset = SupervisedDatasetBundle {
-            schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
-            producer_repo: "SceneWorks/DevWorks".to_string(),
-            producer_revision: "rev-1".to_string(),
-            dataset_manifest_digest: hex_sha('a'),
-            fixture_digest: hex_sha('b'),
-            split: DatasetSplitKind::Training,
-            permissions: sample_permissions(),
-            examples: vec![SupervisedExample {
-                example_id: "ex-0".to_string(),
-                task: sample_task("t0"),
-                token_ids: vec![1, 2, 3, 4],
-                loss_mask: vec![0, 1, 1, 1],
-                template: sample_template(),
-            }],
-        };
-        let job = NativeTrainingJobSpec {
-            schema_version: NATIVE_TRAINING_JOB_SCHEMA_VERSION.to_string(),
-            job_id: "mlx-resume-refusal-test".to_string(),
-            objective: TrainingObjectiveKind::SupervisedLora,
-            base: TrainingBaseSpec {
-                family: TrainingBaseFamily::Qwen38Dense,
-                repo_id: "proof/qwen38".to_string(),
-                revision: "rev-1".to_string(),
-                config_sha256: hex_sha('c'),
-                build_dtype: "bf16".to_string(),
-                proof_base: true,
-            },
-            lora: lora.clone(),
-            template: sample_template(),
-            dataset_digest: dataset.dataset_digest().unwrap(),
-            interchange_schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
-            producer_revision: "rev-1".to_string(),
-            optimizer: sample_optimizer(),
-            grpo: None,
-            seed: 42,
-            max_steps: 3,
-            max_seq_len: 8,
-            memory_budget_bytes: 16u64 << 30,
-        };
-
-        let peft_dir = tmp.path().join("peft-step1");
-        let params = plan.init_params(Dtype::Float32).unwrap();
-        let payloads = plan
-            .export_peft_payloads(&params, SafetensorsDType::F32)
-            .unwrap();
-        let peft_receipt = write_peft_adapter(
-            &peft_dir,
-            &PeftExportConfig {
-                base_family: TrainingBaseFamily::Qwen38Dense,
-                base_model_name_or_path: "proof/qwen38".to_string(),
-                base_revision: Some("rev-1".to_string()),
+        crate::primitives::kv_cache::testing::on_cpu(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let geom = tiny_geometry();
+            let lora = LoraTrainingSpec {
+                rank: 2,
+                alpha: 4.0,
+                use_rslora: false,
+                target_modules: vec!["o_proj".to_string()],
+                target_parameters: vec![],
+                rank_pattern: BTreeMap::new(),
+                alpha_pattern: BTreeMap::new(),
+                init_seed: 9,
+            };
+            let plan =
+                QwenLoraTargetPlan::resolve(TrainingBaseFamily::Qwen38Dense, &lora, &geom).unwrap();
+            let dataset = SupervisedDatasetBundle {
+                schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
+                producer_repo: "SceneWorks/DevWorks".to_string(),
+                producer_revision: "rev-1".to_string(),
+                dataset_manifest_digest: hex_sha('a'),
+                fixture_digest: hex_sha('b'),
+                split: DatasetSplitKind::Training,
+                permissions: sample_permissions(),
+                examples: vec![SupervisedExample {
+                    example_id: "ex-0".to_string(),
+                    task: sample_task("t0"),
+                    token_ids: vec![1, 2, 3, 4],
+                    loss_mask: vec![0, 1, 1, 1],
+                    template: sample_template(),
+                }],
+            };
+            let job = NativeTrainingJobSpec {
+                schema_version: NATIVE_TRAINING_JOB_SCHEMA_VERSION.to_string(),
+                job_id: "mlx-resume-refusal-test".to_string(),
+                objective: TrainingObjectiveKind::SupervisedLora,
+                base: TrainingBaseSpec {
+                    family: TrainingBaseFamily::Qwen38Dense,
+                    repo_id: "proof/qwen38".to_string(),
+                    revision: "rev-1".to_string(),
+                    config_sha256: hex_sha('c'),
+                    build_dtype: "bf16".to_string(),
+                    proof_base: true,
+                },
                 lora: lora.clone(),
-            },
-            &geom,
-            &payloads,
-        )
-        .unwrap();
-        let opt = MlxAdamW::new(&plan, job.optimizer.clone()).unwrap();
-        let opt_bytes = opt.to_safetensors_bytes(&plan).unwrap();
-        let input = ResumeWriteInput {
-            step: 1,
-            optimizer_step: 1,
-            policy_state: PolicyResumeState {
-                policy_version: "step-1".to_string(),
-                accepted_groups: 0,
-                rejected_groups: 0,
-                flat_reward_groups: 0,
-                last_committed_group_ids: vec![],
-                last_committed_episode_ids: vec![],
-            },
-            rng_state: TrainingRngCursor::new(job.seed).state(),
-            metrics: TrainingMetricsSnapshot {
-                loss: 1.0,
-                mean_reward: None,
-                kl_divergence: None,
-                grad_norm: 0.5,
-                tokens_processed: 3,
-            },
-            optimizer_state_safetensors: opt_bytes,
-        };
+                template: sample_template(),
+                dataset_digest: dataset.dataset_digest().unwrap(),
+                interchange_schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
+                producer_revision: "rev-1".to_string(),
+                optimizer: sample_optimizer(),
+                grpo: None,
+                seed: 42,
+                max_steps: 3,
+                max_seq_len: 8,
+                memory_budget_bytes: 16u64 << 30,
+            };
 
-        // 1. Cancelled checkpoint refused.
-        let cancelled_dir = tmp.path().join("resume-cancelled");
-        write_cancelled_resume(&cancelled_dir, &job, &peft_receipt, &input).unwrap();
-        assert!(matches!(
-            read_and_validate_resume(&cancelled_dir, &job),
-            Err(TrainingContractError::NonResumableCheckpointStatus { .. })
-        ));
+            let peft_dir = tmp.path().join("peft-step1");
+            let params = plan.init_params(Dtype::Float32).unwrap();
+            let payloads = plan
+                .export_peft_payloads(&params, SafetensorsDType::F32)
+                .unwrap();
+            let peft_receipt = write_peft_adapter(
+                &peft_dir,
+                &PeftExportConfig {
+                    base_family: TrainingBaseFamily::Qwen38Dense,
+                    base_model_name_or_path: "proof/qwen38".to_string(),
+                    base_revision: Some("rev-1".to_string()),
+                    lora: lora.clone(),
+                },
+                &geom,
+                &payloads,
+            )
+            .unwrap();
+            let opt = MlxAdamW::new(&plan, job.optimizer.clone()).unwrap();
+            let opt_bytes = opt.to_safetensors_bytes(&plan).unwrap();
+            let opt_sha = sha256_bytes_hex(&opt_bytes);
+            let mut rng_step1 = TrainingRngCursor::new(job.seed);
+            rng_step1.set_step_cursor(1);
+            let input = ResumeWriteInput {
+                step: 1,
+                optimizer_step: 1,
+                policy_state: PolicyResumeState {
+                    policy_version: "step-1".to_string(),
+                    accepted_groups: 0,
+                    rejected_groups: 0,
+                    flat_reward_groups: 0,
+                    last_committed_group_ids: vec![],
+                    last_committed_episode_ids: vec![],
+                },
+                rng_state: rng_step1.state(),
+                metrics: TrainingMetricsSnapshot {
+                    loss: 1.0,
+                    mean_reward: None,
+                    kl_divergence: None,
+                    grad_norm: 0.5,
+                    tokens_processed: 3,
+                },
+                optimizer_state_safetensors: opt_bytes,
+            };
 
-        // 2. Partial (missing complete.json) refused.
-        let partial_dir = tmp.path().join("resume-partial");
-        write_committed_resume(&partial_dir, &job, &peft_receipt, &input).unwrap();
-        fs::remove_file(partial_dir.join("complete.json")).unwrap();
-        assert!(matches!(
-            read_and_validate_resume(&partial_dir, &job),
-            Err(TrainingContractError::IncompleteCheckpoint { .. })
-        ));
+            // 1. Cancelled checkpoint refused.
+            let cancelled_dir = tmp.path().join("resume-cancelled");
+            write_cancelled_resume(&cancelled_dir, &job, &peft_receipt, &input).unwrap();
+            assert!(matches!(
+                read_and_validate_resume(&cancelled_dir, &job),
+                Err(TrainingContractError::NonResumableCheckpointStatus { .. })
+            ));
 
-        // 3. Mismatched job identity refused.
-        let committed_dir = tmp.path().join("resume-committed");
-        write_committed_resume(&committed_dir, &job, &peft_receipt, &input).unwrap();
-        let mut other_job = job.clone();
-        other_job.seed += 1;
-        assert!(matches!(
-            read_and_validate_resume(&committed_dir, &other_job),
-            Err(TrainingContractError::ConflictingJobIdentity { .. })
-        ));
+            // 2. Partial (missing complete.json) refused.
+            let partial_dir = tmp.path().join("resume-partial");
+            write_committed_resume(&partial_dir, &job, &peft_receipt, &input).unwrap();
+            fs::remove_file(partial_dir.join("complete.json")).unwrap();
+            assert!(matches!(
+                read_and_validate_resume(&partial_dir, &job),
+                Err(TrainingContractError::IncompleteCheckpoint { .. })
+            ));
 
-        // 4. Clean PEFT loading round-trip succeeds.
-        let loaded = load_lora_params_from_peft_dir(&plan, &peft_dir).unwrap();
-        assert_eq!(loaded.len(), params.len());
+            // 3. Mismatched job identity refused.
+            let committed_dir = tmp.path().join("resume-committed");
+            let committed_receipt =
+                write_committed_resume(&committed_dir, &job, &peft_receipt, &input).unwrap();
+            let mut other_job = job.clone();
+            other_job.seed += 1;
+            assert!(matches!(
+                read_and_validate_resume(&committed_dir, &other_job),
+                Err(TrainingContractError::ConflictingJobIdentity { .. })
+            ));
+
+            // 4. Clean PEFT loading round-trip succeeds.
+            let loaded = load_lora_params_from_peft_dir(&plan, &peft_dir).unwrap();
+            assert_eq!(loaded.len(), params.len());
+
+            // 5. Flipped `use_rslora` and mismatched `lora_alpha` are rejected by PEFT loader.
+            let mut rslora_spec = lora.clone();
+            rslora_spec.use_rslora = true;
+            let rslora_plan =
+                QwenLoraTargetPlan::resolve(TrainingBaseFamily::Qwen38Dense, &rslora_spec, &geom)
+                    .unwrap();
+            assert!(matches!(
+                load_lora_params_from_peft_dir(&rslora_plan, &peft_dir),
+                Err(QwenTrainingError::Contract(
+                    TrainingContractError::CorruptCheckpoint { reason, .. }
+                )) if reason.contains("use_rslora")
+            ));
+
+            let mut diff_alpha_spec = lora.clone();
+            diff_alpha_spec.alpha = 8.0;
+            let diff_alpha_plan = QwenLoraTargetPlan::resolve(
+                TrainingBaseFamily::Qwen38Dense,
+                &diff_alpha_spec,
+                &geom,
+            )
+            .unwrap();
+            assert!(matches!(
+                load_lora_params_from_peft_dir(&diff_alpha_plan, &peft_dir),
+                Err(QwenTrainingError::Contract(
+                    TrainingContractError::CorruptCheckpoint { reason, .. }
+                )) if reason.contains("lora_alpha")
+            ));
+
+            // Matching rsLoRA PEFT directory succeeds even with irrational sqrt(rank) scale.
+            let rslora_peft_dir = tmp.path().join("peft-rslora");
+            write_peft_adapter(
+                &rslora_peft_dir,
+                &PeftExportConfig {
+                    base_family: TrainingBaseFamily::Qwen38Dense,
+                    base_model_name_or_path: "proof/qwen38".to_string(),
+                    base_revision: Some("rev-1".to_string()),
+                    lora: rslora_spec,
+                },
+                &geom,
+                &payloads,
+            )
+            .unwrap();
+            let loaded_rslora =
+                load_lora_params_from_peft_dir(&rslora_plan, &rslora_peft_dir).unwrap();
+            assert_eq!(loaded_rslora.len(), params.len());
+
+            // 6. `record_cancelled_marker`: None writes nothing; Some writes consistent snapshot
+            //    and avoids directory collisions on repeated cancellation.
+            let cancel_opts = SupervisedJobOptions {
+                peft_output_dir: tmp.path().join("out-peft"),
+                resume_output_dir: tmp.path().join("out-resume"),
+                resume_from: None,
+                checkpoint_every_steps: 2,
+                export_dtype: SafetensorsDType::F32,
+                cancel: TrainingCancelFlag::new(),
+            };
+            assert!(record_cancelled_marker(&cancel_opts, &job, None)
+                .unwrap()
+                .is_none());
+            assert!(!cancel_opts.resume_output_dir.exists());
+
+            let snap = LastCommittedSnapshot {
+                step: 1,
+                optimizer_step: 1,
+                peft_receipt: peft_receipt.clone(),
+                resume_receipt: committed_receipt,
+                rng_state: rng_step1.state(),
+                metrics: input.metrics.clone(),
+                optimizer_state_sha256: opt_sha,
+            };
+            let c1 = record_cancelled_marker(&cancel_opts, &job, Some(&snap))
+                .unwrap()
+                .expect("first cancelled marker dir");
+            let c2 = record_cancelled_marker(&cancel_opts, &job, Some(&snap))
+                .unwrap()
+                .expect("second cancelled marker dir");
+            assert_ne!(c1, c2);
+            let st1: ResumeState =
+                serde_json::from_slice(&fs::read(c1.join(RESUME_STATE_FILENAME)).unwrap()).unwrap();
+            assert_eq!(st1.status, CheckpointStatus::Cancelled);
+            assert_eq!(st1.step, 1);
+            assert_eq!(st1.optimizer_step, 1);
+            assert_eq!(st1.rng_state.step_cursor, 1);
+            assert_eq!(st1.rng_state.seed, job.seed);
+        });
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1879,6 +2121,166 @@ mod tests {
 
         // 4. Load exported PEFT adapter into serving `mlx_llm::LlamaProvider::load` & run `generate()`.
         verify_serving_load_and_generate(snapshot_dir, &resumed_peft, family, label);
+
+        // 5. Verify `checkpoint_every_steps = 2` + mid-`grad_accum_steps = 2` cancellation
+        //    consistency, pre-first-commit cancellation, and double cancellation collision safety.
+        let cfg_val: Value =
+            serde_json::from_slice(&fs::read(snapshot_dir.join("config.json")).unwrap()).unwrap();
+        let tiny_model = with_compute_dtype(Dtype::Bfloat16, || {
+            let mut weights =
+                Weights::from_lookup_dir_without(snapshot_dir, is_non_decoder_tensor).unwrap();
+            let prefix = if weights.contains("model.language_model.embed_tokens.weight") {
+                "model.language_model"
+            } else {
+                "model"
+            };
+            let cfg = Qwen35Config::from_json(&cfg_val).unwrap();
+            let model = Qwen35Model::build_lazy(&weights, prefix, cfg, None).unwrap();
+            let groups = model.param_groups();
+            weights.materialize_groups(&groups).unwrap();
+            model
+        });
+
+        let mut cadence_job = job.clone();
+        cadence_job.max_steps = 4;
+
+        // 5a. Pre-first-commit mid-grad-accum cancellation: no partial/cancelled bundle on disk.
+        let pre_cancel = TrainingCancelFlag::new();
+        let pre_cancel_cb = pre_cancel.clone();
+        let pre_peft = tmp.path().join("pre-commit-peft");
+        let pre_resume = tmp.path().join("pre-commit-resume");
+        let pre_report = run_supervised_lora_job_on_model_with_hook(
+            &tiny_model,
+            &cadence_job,
+            &dataset,
+            &SupervisedJobOptions {
+                peft_output_dir: pre_peft.clone(),
+                resume_output_dir: pre_resume.clone(),
+                resume_from: None,
+                checkpoint_every_steps: 2,
+                export_dtype: SafetensorsDType::F32,
+                cancel: pre_cancel,
+            },
+            diff_opts,
+            true,
+            0,
+            Some(&mut |step, micro_idx| {
+                if step == 1 && micro_idx == 0 {
+                    pre_cancel_cb.cancel();
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            pre_report.status,
+            SupervisedJobStatus::Cancelled {
+                last_committed_step: 0,
+                cancelled_resume_dir: None,
+            }
+        );
+        assert_eq!(pre_report.steps_completed, 0);
+        assert_eq!(pre_report.optimizer_steps_completed, 0);
+        assert!(!pre_peft.exists() && !pre_resume.exists());
+
+        // 5b. `checkpoint_every_steps = 2`, commit step 2, run step 3 uncommitted, cancel
+        //     mid-`grad_accum_steps = 2` during step 4 -> step 4 NOT applied, cancelled marker
+        //     snapshots exact committed step 2 (NEVER mixes step 2 PEFT with step 3 optimizer/RNG).
+        let mid_cancel = TrainingCancelFlag::new();
+        let mid_cancel_cb = mid_cancel.clone();
+        let cadence_peft = tmp.path().join("cadence-peft");
+        let cadence_resume = tmp.path().join("cadence-resume");
+        let cadence_report = run_supervised_lora_job_on_model_with_hook(
+            &tiny_model,
+            &cadence_job,
+            &dataset,
+            &SupervisedJobOptions {
+                peft_output_dir: cadence_peft.clone(),
+                resume_output_dir: cadence_resume.clone(),
+                resume_from: None,
+                checkpoint_every_steps: 2,
+                export_dtype: SafetensorsDType::F32,
+                cancel: mid_cancel,
+            },
+            diff_opts,
+            true,
+            0,
+            Some(&mut |step, micro_idx| {
+                if step == 4 && micro_idx == 0 {
+                    mid_cancel_cb.cancel();
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(cadence_report.steps_completed, 3);
+        assert_eq!(cadence_report.optimizer_steps_completed, 3);
+        let cadence_cancelled_dir = match &cadence_report.status {
+            SupervisedJobStatus::Cancelled {
+                last_committed_step: 2,
+                cancelled_resume_dir: Some(dir),
+            } => dir.clone(),
+            other => panic!("{label}: expected Cancelled at step 2, got {other:?}"),
+        };
+        let step2_resume_dir = tmp.path().join("cadence-resume.step-000002");
+        let step2_state: ResumeState = serde_json::from_slice(
+            &fs::read(step2_resume_dir.join(RESUME_STATE_FILENAME)).unwrap(),
+        )
+        .unwrap();
+        let cancelled_state: ResumeState = serde_json::from_slice(
+            &fs::read(cadence_cancelled_dir.join(RESUME_STATE_FILENAME)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cancelled_state.status, CheckpointStatus::Cancelled);
+        assert_eq!(cancelled_state.step, 2);
+        assert_eq!(cancelled_state.optimizer_step, 2);
+        assert_eq!(cancelled_state.rng_state, step2_state.rng_state);
+        assert_eq!(cancelled_state.rng_state.step_cursor, 2);
+        assert_eq!(cancelled_state.adapter_digest, step2_state.adapter_digest);
+        assert_eq!(
+            cancelled_state.metrics.tokens_processed,
+            step2_state.metrics.tokens_processed
+        );
+        assert_eq!(
+            sha256_file_hex(&cadence_cancelled_dir.join(RESUME_OPTIMIZER_FILENAME)).unwrap(),
+            sha256_file_hex(&step2_resume_dir.join(RESUME_OPTIMIZER_FILENAME)).unwrap(),
+            "{label}: cancelled marker optimizer_state must match committed step 2 byte-for-byte"
+        );
+
+        // 5c. Second cancellation at same step 2 against same `cadence_resume` avoids collision.
+        let step2_peft_dir = tmp.path().join("cadence-peft.step-000002");
+        let second_cancel = TrainingCancelFlag::new();
+        second_cancel.cancel();
+        let second_cancel_report = run_supervised_lora_job_on_model_inner(
+            &tiny_model,
+            &cadence_job,
+            &dataset,
+            &SupervisedJobOptions {
+                peft_output_dir: cadence_peft,
+                resume_output_dir: cadence_resume,
+                resume_from: Some(ResumeSource {
+                    peft_dir: step2_peft_dir,
+                    resume_dir: step2_resume_dir,
+                }),
+                checkpoint_every_steps: 2,
+                export_dtype: SafetensorsDType::F32,
+                cancel: second_cancel,
+            },
+            diff_opts,
+            true,
+            0,
+        )
+        .unwrap();
+        let second_cancelled_dir = match &second_cancel_report.status {
+            SupervisedJobStatus::Cancelled {
+                last_committed_step: 2,
+                cancelled_resume_dir: Some(dir),
+            } => dir.clone(),
+            other => panic!("{label}: expected second Cancelled at step 2, got {other:?}"),
+        };
+        assert_ne!(cadence_cancelled_dir, second_cancelled_dir);
+        assert!(matches!(
+            read_and_validate_resume(&second_cancelled_dir, &cadence_job),
+            Err(TrainingContractError::NonResumableCheckpointStatus { .. })
+        ));
     }
 
     #[test]
@@ -1989,6 +2391,7 @@ mod tests {
         };
 
         // Load once for step 1 commit + cancel before step 2 + resume to step 2.
+        let footprint_baseline = crate::primitives::weights::footprint::current();
         let breakdown =
             admit_qwen_training_before_load(snapshot_dir, &job, 1, job.max_seq_len, 128u64 << 30)
                 .expect("pre-load admission must accept 128 GiB host");
@@ -2119,10 +2522,25 @@ mod tests {
             resumed_report.step_records[0].loss,
         );
 
-        // Drop training model and release MLX allocator cache before loading serving provider so
+        // Drop training model, synchronize Metal via MlxExecPolicy, release MLX allocator cache,
+        // and wait for macOS Metal async buffer reclamation before loading serving provider so
         // 128 GB unified memory never holds 2 copies of the 67.7 GiB / 54 GiB bf16 weights.
         drop(model);
         mlx_rs::memory::clear_cache();
+        MlxExecPolicy::new()
+            .synchronize()
+            .expect("synchronize MLX stream after dropping training model");
+        mlx_rs::memory::clear_cache();
+        let reclaim_limit = footprint_baseline
+            .saturating_add(crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES);
+        let waited = crate::primitives::weights::footprint::wait_until_at_most(
+            &mut crate::primitives::weights::footprint::current,
+            reclaim_limit,
+        );
+        println!(
+            "[{label}] post-drop Metal buffer reclamation: waited={waited:?} footprint={} baseline={footprint_baseline}",
+            crate::primitives::weights::footprint::current()
+        );
 
         let cfg_sha = sha256_file_hex(&snapshot_dir.join("config.json")).unwrap();
         let load_spec = LoadSpec::dense(snapshot_dir.to_string_lossy()).with_adapter_spec(
@@ -2138,6 +2556,14 @@ mod tests {
         );
         drop(provider);
         mlx_rs::memory::clear_cache();
+        MlxExecPolicy::new()
+            .synchronize()
+            .expect("synchronize MLX stream after dropping serving provider");
+        mlx_rs::memory::clear_cache();
+        let _ = crate::primitives::weights::footprint::wait_until_at_most(
+            &mut crate::primitives::weights::footprint::current,
+            reclaim_limit,
+        );
 
         crate::model_inference_device::record_model_inference_device();
     }
