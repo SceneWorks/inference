@@ -18,11 +18,15 @@
 //!   `admit_qwen_training_before_load`) enforcing bf16-base-only training and refusing insufficient
 //!   memory BEFORE any weights are loaded.
 
+pub mod grpo;
 pub mod supervised;
 
 #[cfg(test)]
 mod tests;
 
+pub use grpo::{
+    run_grpo_job_from_snapshot, run_grpo_job_on_model, run_grpo_job_on_model_with_provider,
+};
 pub use supervised::{
     load_lora_params_from_peft_dir, run_supervised_lora_job_from_snapshot,
     run_supervised_lora_job_on_model, MlxAdamW, MlxAdamWStepOutcome,
@@ -48,7 +52,8 @@ use mlx_rs::error::{Exception, Result as MlxResult};
 use mlx_rs::nn::log_softmax;
 use mlx_rs::ops::indexing::{take_along_axis, TryIndexOp};
 use mlx_rs::ops::{
-    add, concatenate_axis, divide, matmul, multiply, negative, sigmoid, split_sections, sum,
+    add, clip, concatenate_axis, divide, exp, matmul, multiply, negative, sigmoid, split_sections,
+    subtract, sum, zeros_dtype,
 };
 use mlx_rs::transforms::{fallible_vjp, keyed_value_and_grad};
 use mlx_rs::{Array, Dtype};
@@ -1436,7 +1441,36 @@ impl<'a> QwenTrainingSession<'a> {
             lookup_rows,
         } = self.prepare_inputs(batch, validated)?;
 
-        // 1. Forward pass: materialize and retain only each layer's input boundary state.
+        let mut saved =
+            self.forward_layers_stashed(layers, h0, &cos, &sin, &lookup_rows, params)?;
+        let h_last = saved.pop().expect("saved contains h_L");
+        let (loss, cotangent) = self.tail_loss_and_vjp(&h_last, validated)?;
+        let out_grads = self.backward_layers_checkpointed(
+            layers,
+            saved,
+            &cos,
+            &sin,
+            &lookup_rows,
+            params,
+            cotangent,
+        )?;
+
+        Ok(QwenStepOutput {
+            loss,
+            grads: out_grads,
+            mask_weight_sum: validated.mask_weight_sum,
+        })
+    }
+
+    fn forward_layers_stashed(
+        &self,
+        layers: &[DecoderLayer],
+        h0: Array,
+        cos: &Array,
+        sin: &Array,
+        lookup_rows: &[(usize, Array)],
+        params: &QwenLoraParams,
+    ) -> Result<Vec<Array>, QwenTrainingError> {
         let mut saved = Vec::with_capacity(layers.len() + 1);
         saved.push(h0);
         for (layer_idx, layer) in layers.iter().enumerate() {
@@ -1445,9 +1479,9 @@ impl<'a> QwenTrainingSession<'a> {
                 layer_idx,
                 layer,
                 &saved[layer_idx],
-                &cos,
-                &sin,
-                &lookup_rows,
+                cos,
+                sin,
+                lookup_rows,
                 &overlay,
             )?;
             MlxExecPolicy::new()
@@ -1455,12 +1489,20 @@ impl<'a> QwenTrainingSession<'a> {
                 .map_err(Error::from)?;
             saved.push(h_next);
         }
+        Ok(saved)
+    }
 
-        // 2. Tail loss + cotangent dL/dh_L (sequence-chunked when S > tail_chunk_tokens).
-        let h_last = saved.pop().expect("saved contains h_L");
-        let (loss, mut cotangent) = self.tail_loss_and_vjp(&h_last, validated)?;
-
-        // 3. Reverse pass: recompute one layer at a time inside `fallible_vjp`.
+    #[allow(clippy::too_many_arguments)]
+    fn backward_layers_checkpointed(
+        &self,
+        layers: &[DecoderLayer],
+        mut saved: Vec<Array>,
+        cos: &Array,
+        sin: &Array,
+        lookup_rows: &[(usize, Array)],
+        params: &QwenLoraParams,
+        mut cotangent: Array,
+    ) -> Result<QwenLoraParams, QwenTrainingError> {
         let mut out_grads: QwenLoraParams = HashMap::with_capacity(params.len());
         for layer_idx in (0..layers.len()).rev() {
             let h_in = saved.pop().expect("saved contains h_l");
@@ -1484,7 +1526,7 @@ impl<'a> QwenTrainingSession<'a> {
                         overlay.insert(entry, a, b).map_err(mlx_err)?;
                     }
                     let out = self
-                        .run_one_layer(layer_idx, layer, &xs[0], &cos, &sin, &lookup_rows, &overlay)
+                        .run_one_layer(layer_idx, layer, &xs[0], cos, sin, lookup_rows, &overlay)
                         .map_err(mlx_err)?;
                     Ok(vec![out])
                 },
@@ -1526,14 +1568,458 @@ impl<'a> QwenTrainingSession<'a> {
             cotangent = next_cotangent;
             out_grads.extend(layer_grads);
         }
+        Ok(out_grads)
+    }
 
-        Ok(QwenStepOutput {
-            loss,
-            grads: out_grads,
-            mask_weight_sum: validated.mask_weight_sum,
+    fn prepare_single_sequence_inputs(
+        &self,
+        input_ids: &[i32],
+    ) -> Result<PreparedInputs, QwenTrainingError> {
+        let s = i32::try_from(input_ids.len()).map_err(|_| QwenTrainingError::InvalidBatch {
+            reason: "sequence length overflows i32".to_string(),
+        })?;
+        if s == 0 || input_ids.len() > self.max_seq_len {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!(
+                    "input sequence length {} must be in 1..={}",
+                    input_ids.len(),
+                    self.max_seq_len
+                ),
+            });
+        }
+        let vocab = self.model.cfg.vocab_size;
+        for (pos, &tok) in input_ids.iter().enumerate() {
+            if tok < 0 || tok >= vocab {
+                return Err(QwenTrainingError::InvalidBatch {
+                    reason: format!("input_ids[{pos}] = {tok} out of range for vocab_size {vocab}"),
+                });
+            }
+        }
+        let dt = self.base_dtype;
+        let ids_arr = Array::from_slice(input_ids, &[1, s]);
+        let h_embed = self.model.embed_tokens.forward(&ids_arr)?.as_dtype(dt)?;
+        let h0 = match &self.model.streams {
+            Some(streams) => qwen4::copy_to_streams(&h_embed, streams.count())?,
+            None => h_embed,
+        };
+        let (cos, sin) = self.model.rope.cos_sin(s, 0, dt)?;
+        let lookup_rows = match &self.model.streams {
+            Some(streams) => streams.preload_lookup_rows(&[input_ids.to_vec()], dt)?,
+            None => Vec::new(),
+        };
+        let mut to_eval: Vec<&Array> = vec![&h0, &cos, &sin];
+        for (_, rows) in &lookup_rows {
+            to_eval.push(rows);
+        }
+        MlxExecPolicy::new()
+            .materialize_all(to_eval)
+            .map_err(Error::from)?;
+        Ok(PreparedInputs {
+            h0,
+            cos,
+            sin,
+            lookup_rows,
         })
     }
 
+    /// Compute frozen-base reference log-probabilities `log_softmax(logits / temperature)[tok]`
+    /// for the `G` generated token positions `[prompt_len - 1 .. prompt_len - 1 + G]` with zero
+    /// LoRA overlay and O(1 chunk) vocab memory.
+    pub(crate) fn grpo_turn_ref_logprobs(
+        &self,
+        input_ids: &[i32],
+        prompt_len: usize,
+        sampled_ids: &[i32],
+        temperature: f32,
+    ) -> Result<Vec<f32>, QwenTrainingError> {
+        let Qwen35Stack::Resident(layers) = &self.model.stack else {
+            unreachable!("validated in constructor");
+        };
+        let g = sampled_ids.len();
+        if prompt_len == 0 || g == 0 || prompt_len - 1 + g != input_ids.len() {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!(
+                    "invalid GRPO turn slice: prompt_len={prompt_len}, sampled={g}, input_len={}",
+                    input_ids.len()
+                ),
+            });
+        }
+        let vocab = self.model.cfg.vocab_size;
+        for (idx, &tok) in sampled_ids.iter().enumerate() {
+            if tok < 0 || tok >= vocab {
+                return Err(QwenTrainingError::InvalidBatch {
+                    reason: format!(
+                        "sampled_ids[{idx}] = {tok} out of range for vocab_size {vocab}"
+                    ),
+                });
+            }
+        }
+        with_op_mode(OpMode::Composable, || {
+            let PreparedInputs {
+                h0,
+                cos,
+                sin,
+                lookup_rows,
+            } = self.prepare_single_sequence_inputs(input_ids)?;
+
+            let empty_overlay = LayerLoraOverlay::default();
+            let mut h = h0;
+            for (layer_idx, layer) in layers.iter().enumerate() {
+                h = self.run_one_layer(
+                    layer_idx,
+                    layer,
+                    &h,
+                    &cos,
+                    &sin,
+                    &lookup_rows,
+                    &empty_overlay,
+                )?;
+                MlxExecPolicy::new().materialize(&h).map_err(Error::from)?;
+            }
+
+            let tail_start = (prompt_len - 1) as i32;
+            let chunk_size = self.options.tail_chunk_tokens.max(1);
+            let inv_temp = Array::from_f32(1.0f32 / temperature);
+            let mut out = Vec::with_capacity(g);
+            let mut offset = 0usize;
+            while offset < g {
+                let len = chunk_size.min(g - offset);
+                let s0 = tail_start + offset as i32;
+                let s1 = s0 + len as i32;
+                let h_chunk = h.try_index((.., s0..s1, ..))?;
+                let normed = self.model.output_norm(&h_chunk)?;
+                let logits = self.model.language_head()?.forward(&normed)?;
+                let scaled = multiply(&logits.as_dtype(Dtype::Float32)?, &inv_temp)?;
+                let lp = log_softmax(&scaled, -1)?;
+                let tok_arr =
+                    Array::from_slice(&sampled_ids[offset..offset + len], &[1, len as i32]);
+                let picked =
+                    take_along_axis(&lp, &tok_arr.expand_dims(-1)?, -1)?.squeeze_axes(&[0, 2])?;
+                let picked_c = contiguous(&picked)?;
+                MlxExecPolicy::new()
+                    .materialize(&picked_c)
+                    .map_err(Error::from)?;
+                out.extend_from_slice(picked_c.as_slice::<f32>());
+                offset += len;
+            }
+            Ok(out)
+        })
+    }
+
+    /// Differentiable checkpointed GRPO loss + gradient for one rollout turn, evaluating `lm_head`
+    /// ONLY over the `G` generated token positions `[prompt_len - 1 .. prompt_len - 1 + G]` in
+    /// bounded `tail_chunk_tokens` chunks.
+    pub(crate) fn grpo_turn_value_and_grad(
+        &self,
+        turn: &MlxGrpoTurnInput<'_>,
+        params: &QwenLoraParams,
+    ) -> Result<MlxGrpoTurnOutput, QwenTrainingError> {
+        self.plan.validate_params(params)?;
+        let Qwen35Stack::Resident(layers) = &self.model.stack else {
+            unreachable!("validated in constructor");
+        };
+        let g = turn.sampled_ids.len();
+        if turn.prompt_len == 0
+            || g == 0
+            || turn.prompt_len - 1 + g != turn.input_ids.len()
+            || turn.behavior_logprobs.len() != g
+            || turn.sampled_action_mask.len() != g
+        {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!(
+                    "invalid GRPO turn dimensions: prompt_len={}, sampled={}, input_len={}, old_lp={}, mask={}",
+                    turn.prompt_len,
+                    g,
+                    turn.input_ids.len(),
+                    turn.behavior_logprobs.len(),
+                    turn.sampled_action_mask.len()
+                ),
+            });
+        }
+        if let Some(refs) = turn.ref_logprobs {
+            if refs.len() != g {
+                return Err(QwenTrainingError::InvalidBatch {
+                    reason: format!("ref_logprobs len {} != sampled len {g}", refs.len()),
+                });
+            }
+        } else if turn.kl_beta > 0.0 {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: "ref_logprobs required when kl_beta > 0".to_string(),
+            });
+        }
+        let vocab = self.model.cfg.vocab_size;
+        for (idx, &tok) in turn.sampled_ids.iter().enumerate() {
+            if tok < 0 || tok >= vocab {
+                return Err(QwenTrainingError::InvalidBatch {
+                    reason: format!(
+                        "sampled_ids[{idx}] = {tok} out of range for vocab_size {vocab}"
+                    ),
+                });
+            }
+        }
+
+        with_op_mode(OpMode::Composable, || {
+            let PreparedInputs {
+                h0,
+                cos,
+                sin,
+                lookup_rows,
+            } = self.prepare_single_sequence_inputs(turn.input_ids)?;
+
+            // 1. Stash forward: retain only layer boundary tensors.
+            let mut saved =
+                self.forward_layers_stashed(layers, h0, &cos, &sin, &lookup_rows, params)?;
+            let h_last = saved.pop().expect("saved contains h_L");
+
+            // 2. Chunked GRPO tail loss + cotangent strictly over `[prompt_len - 1 .. prompt_len - 1 + G]`.
+            let tail_start = (turn.prompt_len - 1) as i32;
+            let chunk_size = self.options.tail_chunk_tokens.max(1);
+            let mut grad_chunks: Vec<Array> = Vec::new();
+            if tail_start > 0 {
+                let mut prefix_shape = h_last.shape().to_vec();
+                prefix_shape[1] = tail_start;
+                let zero_prefix = zeros_dtype(&prefix_shape, h_last.dtype())?;
+                grad_chunks.push(zero_prefix);
+            }
+
+            let mut total_loss_contrib = 0.0f64;
+            let mut policy_loss_sum = 0.0f64;
+            let mut kl_sum = 0.0f64;
+            let mut clipped_tokens = 0usize;
+
+            let mut offset = 0usize;
+            while offset < g {
+                let len = chunk_size.min(g - offset);
+                let s0 = tail_start + offset as i32;
+                let s1 = s0 + len as i32;
+                let h_chunk = h_last.try_index((.., s0..s1, ..))?;
+                let tok_chunk =
+                    Array::from_slice(&turn.sampled_ids[offset..offset + len], &[1, len as i32]);
+                let old_chunk = Array::from_slice(
+                    &turn.behavior_logprobs[offset..offset + len],
+                    &[1, len as i32],
+                );
+                let mask_chunk = Array::from_slice(
+                    &turn.sampled_action_mask[offset..offset + len],
+                    &[1, len as i32],
+                );
+                let ref_chunk = turn
+                    .ref_logprobs
+                    .map(|r| Array::from_slice(&r[offset..offset + len], &[1, len as i32]));
+
+                let (values, grads) = fallible_vjp(
+                    |xs: &[Array]| -> MlxResult<Vec<Array>> {
+                        let normed = self.model.output_norm(&xs[0]).map_err(mlx_err)?;
+                        let logits = self
+                            .model
+                            .language_head()
+                            .map_err(mlx_err)?
+                            .forward(&normed)
+                            .map_err(mlx_err)?;
+                        let breakdown = mlx_grpo_surrogate_and_kl_loss_tensors(
+                            &logits,
+                            &tok_chunk,
+                            &old_chunk,
+                            ref_chunk.as_ref(),
+                            &mask_chunk,
+                            turn.temperature,
+                            turn.advantage,
+                            turn.clip_eps_low,
+                            turn.clip_eps_high,
+                            turn.kl_beta,
+                            turn.group_token_denom,
+                        )
+                        .map_err(mlx_err)?;
+                        Ok(vec![
+                            breakdown.total_loss,
+                            breakdown.policy_loss_sum,
+                            breakdown.kl_sum,
+                            breakdown.clipped_count,
+                        ])
+                    },
+                    &[h_chunk],
+                    &[
+                        Array::from_f32(1.0),
+                        Array::from_f32(0.0),
+                        Array::from_f32(0.0),
+                        Array::from_f32(0.0),
+                    ],
+                )?;
+
+                let chunk_loss = &values[0];
+                let chunk_pol = &values[1];
+                let chunk_kl = &values[2];
+                let chunk_clip = &values[3];
+                let chunk_grad = grads.into_iter().next().ok_or_else(|| {
+                    QwenTrainingError::Backend(Error::Msg(
+                        "GRPO chunked tail vjp returned no cotangent".into(),
+                    ))
+                })?;
+                MlxExecPolicy::new()
+                    .materialize_all([chunk_loss, chunk_pol, chunk_kl, chunk_clip, &chunk_grad])
+                    .map_err(Error::from)?;
+                total_loss_contrib += f64::from(chunk_loss.item::<f32>());
+                policy_loss_sum += f64::from(chunk_pol.item::<f32>());
+                kl_sum += f64::from(chunk_kl.item::<f32>());
+                clipped_tokens += chunk_clip.item::<f32>().round().max(0.0) as usize;
+                grad_chunks.push(chunk_grad);
+                offset += len;
+            }
+
+            let refs: Vec<&Array> = grad_chunks.iter().collect();
+            let cotangent = if refs.len() == 1 {
+                grad_chunks.pop().expect("single chunk")
+            } else {
+                concatenate_axis(&refs, 1)?
+            };
+            MlxExecPolicy::new()
+                .materialize(&cotangent)
+                .map_err(Error::from)?;
+
+            // 3. Reverse per-layer checkpointed VJP.
+            let grads = self.backward_layers_checkpointed(
+                layers,
+                saved,
+                &cos,
+                &sin,
+                &lookup_rows,
+                params,
+                cotangent,
+            )?;
+
+            Ok(MlxGrpoTurnOutput {
+                total_loss_contrib,
+                policy_loss_sum,
+                kl_sum,
+                clipped_tokens,
+                grads,
+            })
+        })
+    }
+}
+
+/// Inputs for one differentiable GRPO rollout turn on MLX.
+pub(crate) struct MlxGrpoTurnInput<'a> {
+    pub input_ids: &'a [i32],
+    pub prompt_len: usize,
+    pub sampled_ids: &'a [i32],
+    pub behavior_logprobs: &'a [f32],
+    pub ref_logprobs: Option<&'a [f32]>,
+    pub sampled_action_mask: &'a [f32],
+    pub temperature: f32,
+    pub advantage: f32,
+    pub clip_eps_low: f32,
+    pub clip_eps_high: f32,
+    pub kl_beta: f32,
+    pub group_token_denom: f32,
+}
+
+/// Outputs for one differentiable GRPO rollout turn on MLX.
+pub(crate) struct MlxGrpoTurnOutput {
+    pub total_loss_contrib: f64,
+    pub policy_loss_sum: f64,
+    pub kl_sum: f64,
+    pub clipped_tokens: usize,
+    pub grads: QwenLoraParams,
+}
+
+/// Differentiable tensor breakdown of one GRPO chunk's clipped surrogate + Schulman k3 KL loss.
+pub struct MlxGrpoLossTensors {
+    pub total_loss: Array,
+    pub policy_loss_sum: Array,
+    pub kl_sum: Array,
+    pub clipped_count: Array,
+}
+
+/// Differentiable MLX GRPO clipped surrogate + optional Schulman k3 KL loss over `[B, G, V]`
+/// logits matching `core_llm::training::grpo_reference_group_loss_f64` bit-for-bit in math.
+///
+/// Uses a detached active-clip indicator so on-policy ties (`ratio == 1.0`) have exact analytical
+/// gradients without `minimum()` tie-breaking ambiguity.
+#[allow(clippy::too_many_arguments)]
+pub fn mlx_grpo_surrogate_and_kl_loss_tensors(
+    logits: &Array,
+    sampled_ids: &Array,
+    behavior_logprobs: &Array,
+    ref_logprobs: Option<&Array>,
+    sampled_action_mask: &Array,
+    temperature: f32,
+    advantage: f32,
+    clip_eps_low: f32,
+    clip_eps_high: f32,
+    kl_beta: f32,
+    token_denom: f32,
+) -> Result<MlxGrpoLossTensors, QwenTrainingError> {
+    let inv_temp = Array::from_f32(1.0f32 / temperature);
+    let logits_f32 = multiply(&logits.as_dtype(Dtype::Float32)?, &inv_temp)?;
+    let lp = log_softmax(&logits_f32, -1)?;
+    let idx = sampled_ids.expand_dims(-1)?;
+    let cur_lp = take_along_axis(&lp, &idx, -1)?.squeeze_axes(&[-1])?;
+
+    let old_lp = behavior_logprobs.as_dtype(Dtype::Float32)?;
+    let clamp_lim = core_llm::training::GRPO_LOG_RATIO_CLAMP as f32;
+    let log_ratio = clip(&subtract(&cur_lp, &old_lp)?, (-clamp_lim, clamp_lim))?;
+    let ratio = exp(&log_ratio)?;
+    let ratio_det = mlx_rs::stop_gradient(&ratio)?;
+
+    let lo = 1.0f32 - clip_eps_low;
+    let hi = 1.0f32 + clip_eps_high;
+    let clipped_ratio_det = clip(&ratio_det, (lo, hi))?;
+    let adv_arr = Array::from_f32(advantage);
+
+    let is_clipped_bool = if advantage > 0.0 {
+        ratio_det.gt(Array::from_f32(hi))?
+    } else if advantage < 0.0 {
+        ratio_det.lt(Array::from_f32(lo))?
+    } else {
+        ratio_det.lt(Array::from_f32(f32::NEG_INFINITY))?
+    };
+    let is_clipped = mlx_rs::stop_gradient(is_clipped_bool.as_dtype(Dtype::Float32)?)?;
+    let one = Array::from_f32(1.0);
+    let unclipped_weight = subtract(&one, &is_clipped)?;
+
+    let unclipped_term = multiply(&ratio, &adv_arr)?;
+    let clipped_term = multiply(&clipped_ratio_det, &adv_arr)?;
+    let surrogate = add(
+        &multiply(&unclipped_weight, &unclipped_term)?,
+        &multiply(&is_clipped, &clipped_term)?,
+    )?;
+    let policy_loss_tok = negative(&surrogate)?;
+
+    let mask_f32 = sampled_action_mask.as_dtype(Dtype::Float32)?;
+    let masked_policy = multiply(&policy_loss_tok, &mask_f32)?;
+    let policy_loss_sum = sum(&masked_policy, None)?;
+    let clipped_count = sum(&multiply(&is_clipped, &mask_f32)?, None)?;
+
+    let kl_sum = if let Some(ref_lp_arr) = ref_logprobs {
+        let ref_lp = ref_lp_arr.as_dtype(Dtype::Float32)?;
+        let kl_delta = clip(&subtract(&ref_lp, &cur_lp)?, (-clamp_lim, clamp_lim))?;
+        let kl_tok = subtract(&subtract(&exp(&kl_delta)?, &kl_delta)?, &one)?;
+        sum(&multiply(&kl_tok, &mask_f32)?, None)?
+    } else {
+        Array::from_f32(0.0)
+    };
+
+    let weighted_total = if kl_beta > 0.0 {
+        add(
+            &policy_loss_sum,
+            &multiply(Array::from_f32(kl_beta), &kl_sum)?,
+        )?
+    } else {
+        policy_loss_sum.clone()
+    };
+    let total_loss = divide(&weighted_total, Array::from_f32(token_denom))?;
+
+    Ok(MlxGrpoLossTensors {
+        total_loss,
+        policy_loss_sum,
+        kl_sum,
+        clipped_count,
+    })
+}
+
+/// Position-wise tail `output_norm -> lm_head -> masked_cross_entropy` helper for `QwenTrainingSession`.
+impl<'a> QwenTrainingSession<'a> {
     /// Position-wise tail `output_norm -> lm_head -> masked_cross_entropy` forward + VJP, chunked
     /// along the sequence axis so peak logits memory stays O(`tail_chunk_tokens * vocab_size`).
     fn tail_loss_and_vjp(

@@ -13,6 +13,7 @@
 
 pub mod checkpoint;
 pub mod grpo;
+pub mod grpo_runtime;
 pub mod interchange;
 pub mod job;
 pub mod peft_export;
@@ -37,9 +38,20 @@ pub use checkpoint::{
     RESUME_STATE_FILENAME,
 };
 pub use grpo::{
-    clipped_surrogate_token_objective, compute_group_advantages, grpo_sequence_loss,
-    importance_ratio, kl_penalty_approx, validate_grpo_group, GrpoGroupConfig,
-    GrpoGroupEligibility, GrpoLossParams, GrpoSequenceLossSummary, GrpoTokenObjective,
+    clipped_surrogate_token_objective, compute_group_advantages,
+    compute_grpo_reference_token_logprobs_f64, grpo_logprob_temperature,
+    grpo_reference_group_loss_f64, grpo_sequence_loss, importance_ratio, kl_penalty_approx,
+    validate_grpo_group, GrpoGroupConfig, GrpoGroupEligibility, GrpoLossParams,
+    GrpoReferenceLossBreakdown, GrpoSequenceLossSummary, GrpoTokenObjective,
+    GrpoTurnReferenceInput, GRPO_LOG_RATIO_CLAMP,
+};
+pub use grpo_runtime::{
+    grade_devworks_episode_in_throwaway_workspace, next_grpo_policy_version,
+    validate_grpo_job_and_bundle, validate_grpo_resume_invariants, DevWorksGrpoTaskSpec,
+    DevWorksRewardWitness, DevWorksRubricCheck, DevWorksRubricKind, GrpoGroupStepRecord,
+    GrpoJobOptions, GrpoJobReport, GrpoJobStatus, GrpoProvenanceAccumulator, GrpoProvenanceReport,
+    GrpoResourceProvenance, GrpoRewardProvenance, GrpoSamplingProvenance,
+    DEVWORKS_REWARD_WITNESS_SCHEMA_VERSION,
 };
 pub use interchange::{
     DataPermissionBinding, DatasetSplitKind, EpisodeOutcomeKind, PolicyIdentity, RewardRecord,

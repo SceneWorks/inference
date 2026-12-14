@@ -7,8 +7,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::output::FinishReason;
 
-use super::interchange::{EpisodeOutcomeKind, RolloutEpisode};
+use super::interchange::{EpisodeOutcomeKind, RolloutEpisode, SamplingSupport};
+use super::job::GrpoSpec;
 use super::{normalize_sha256_hex, require_non_empty, TrainingContractError};
+
+/// Symmetric clamp applied to `log_p_new - log_p_old` and `log_p_ref - log_p_new` inside
+/// differentiable tensor GRPO objectives so `exp(...)` never overflows `f32` (`exp(20) ~ 4.85e8`
+/// is orders of magnitude outside any valid PPO/GRPO clip bound).
+pub const GRPO_LOG_RATIO_CLAMP: f64 = 20.0;
 
 /// Validation knobs for admitting one GRPO rollout group.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -598,5 +604,222 @@ pub fn grpo_sequence_loss(
         mean_kl,
         clipped_fraction: (clipped_count as f64) / denom,
         trainable_tokens,
+    })
+}
+
+/// Effective temperature divisor used when computing differentiable policy log-probabilities
+/// `log_softmax(logits / T)[token_id]` for a rollout turn.
+///
+/// Positive finite sampling temperatures divide logits by `T` directly (matching the serving
+/// temperature scale). Greedy / zero-temperature supports fall back to `1.0` so log-softmax never
+/// divides by zero.
+#[inline]
+pub fn grpo_logprob_temperature(support: &SamplingSupport) -> f64 {
+    if support.temperature.is_finite() && support.temperature > 0.0 {
+        f64::from(support.temperature)
+    } else {
+        1.0
+    }
+}
+
+/// Compute exact `f64` reference token log-probabilities `log_softmax(logits / T)[sampled_id]`
+/// for every sampled step of one rollout turn, where `T = grpo_logprob_temperature(support)`.
+///
+/// This is the exact mathematical definition implemented in differentiable tensor ops by both
+/// `mlx-llm` and `candle-llm` GRPO trainers.
+pub fn compute_grpo_reference_token_logprobs_f64(
+    logits_rows: &[&[f32]],
+    sampled_ids: &[u32],
+    sampling_support: &SamplingSupport,
+) -> Result<Vec<f64>, TrainingContractError> {
+    if logits_rows.is_empty() || logits_rows.len() != sampled_ids.len() {
+        return Err(TrainingContractError::InvalidField {
+            field: "grpo_reference_token_logprobs".to_string(),
+            reason: format!(
+                "non-empty matching lengths required (logits_rows={}, sampled_ids={})",
+                logits_rows.len(),
+                sampled_ids.len()
+            ),
+        });
+    }
+    let temp = grpo_logprob_temperature(sampling_support);
+    let mut out = Vec::with_capacity(logits_rows.len());
+    for (step, (&row, &tok)) in logits_rows.iter().zip(sampled_ids.iter()).enumerate() {
+        if row.is_empty() {
+            return Err(TrainingContractError::InvalidField {
+                field: format!("logits_rows[{step}]"),
+                reason: "logits row must not be empty".to_string(),
+            });
+        }
+        let tok_idx = tok as usize;
+        if tok_idx >= row.len() {
+            return Err(TrainingContractError::InvalidField {
+                field: format!("sampled_ids[{step}]"),
+                reason: format!("token id {tok} out of range for vocab size {}", row.len()),
+            });
+        }
+        let mut max_scaled = f64::NEG_INFINITY;
+        for (v_idx, &z) in row.iter().enumerate() {
+            if !z.is_finite() {
+                return Err(TrainingContractError::InvalidField {
+                    field: format!("logits_rows[{step}][{v_idx}]"),
+                    reason: format!("non-finite logit `{z}`"),
+                });
+            }
+            let s = f64::from(z) / temp;
+            if s > max_scaled {
+                max_scaled = s;
+            }
+        }
+        let mut sum_exp = 0.0f64;
+        for &z in row {
+            sum_exp += ((f64::from(z) / temp) - max_scaled).exp();
+        }
+        if !sum_exp.is_finite() || sum_exp <= 0.0 {
+            return Err(TrainingContractError::InvalidField {
+                field: format!("logits_rows[{step}]"),
+                reason: format!("invalid softmax normalizer `{sum_exp}`"),
+            });
+        }
+        let target_scaled = f64::from(row[tok_idx]) / temp;
+        let lp = (target_scaled - max_scaled - sum_exp.ln()).min(0.0);
+        let lp = if lp == 0.0 { 0.0 } else { lp };
+        if !lp.is_finite() {
+            return Err(TrainingContractError::InvalidField {
+                field: format!("log_prob[{step}]"),
+                reason: format!("non-finite log-probability `{lp}`"),
+            });
+        }
+        out.push(lp);
+    }
+    Ok(out)
+}
+
+/// One rollout turn's inputs to [`grpo_reference_group_loss_f64`].
+#[derive(Clone, Copy, Debug)]
+pub struct GrpoTurnReferenceInput<'a> {
+    pub advantage: f64,
+    pub current_logprobs: &'a [f64],
+    pub behavior_logprobs: &'a [f64],
+    pub ref_logprobs: Option<&'a [f64]>,
+    pub sampled_action_mask: &'a [u8],
+}
+
+/// Exact `f64` group-level GRPO loss breakdown normalized across all active sampled tokens in a
+/// multi-episode, multi-turn group.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GrpoReferenceLossBreakdown {
+    pub total_loss: f64,
+    pub policy_loss: f64,
+    pub mean_kl: f64,
+    pub clipped_fraction: f64,
+    pub trainable_tokens: usize,
+}
+
+/// Exact deterministic `f64` group-level GRPO clipped surrogate + optional Schulman k3 KL loss
+/// averaged over all active sampled tokens across all turns of a validated group.
+pub fn grpo_reference_group_loss_f64(
+    turns: &[GrpoTurnReferenceInput<'_>],
+    grpo: &GrpoSpec,
+) -> Result<GrpoReferenceLossBreakdown, TrainingContractError> {
+    grpo.validate()?;
+    if turns.is_empty() {
+        return Err(TrainingContractError::InvalidField {
+            field: "turns".to_string(),
+            reason: "GRPO group loss requires at least one turn".to_string(),
+        });
+    }
+
+    let mut policy_loss_sum = 0.0f64;
+    let mut kl_sum = 0.0f64;
+    let mut clipped_count = 0usize;
+    let mut total_trainable = 0usize;
+
+    for (turn_idx, turn) in turns.iter().enumerate() {
+        let len = turn.current_logprobs.len();
+        if len == 0 || turn.behavior_logprobs.len() != len || turn.sampled_action_mask.len() != len
+        {
+            return Err(TrainingContractError::InvalidField {
+                field: format!("turns[{turn_idx}]"),
+                reason: format!(
+                    "non-empty matching slice lengths required (current={len}, behavior={}, mask={})",
+                    turn.behavior_logprobs.len(),
+                    turn.sampled_action_mask.len()
+                ),
+            });
+        }
+        if let Some(refs) = turn.ref_logprobs {
+            if refs.len() != len {
+                return Err(TrainingContractError::InvalidField {
+                    field: format!("turns[{turn_idx}].ref_logprobs"),
+                    reason: format!("length {} != {len}", refs.len()),
+                });
+            }
+        } else if grpo.kl_beta > 0.0 {
+            return Err(TrainingContractError::InvalidField {
+                field: format!("turns[{turn_idx}].ref_logprobs"),
+                reason: "ref_logprobs is required when grpo.kl_beta > 0".to_string(),
+            });
+        }
+
+        for i in 0..len {
+            match turn.sampled_action_mask[i] {
+                0 => continue,
+                1 => {}
+                other => {
+                    return Err(TrainingContractError::InvalidField {
+                        field: format!("turns[{turn_idx}].sampled_action_mask[{i}]"),
+                        reason: format!("expected 0 or 1, got {other}"),
+                    });
+                }
+            }
+            let cur_lp = turn.current_logprobs[i];
+            let old_lp = turn.behavior_logprobs[i];
+            let tok = clipped_surrogate_token_objective(
+                cur_lp,
+                old_lp,
+                turn.advantage,
+                grpo.clip_eps_low,
+                grpo.clip_eps_high,
+            )?;
+            policy_loss_sum += tok.loss;
+            if tok.was_clipped {
+                clipped_count += 1;
+            }
+            if grpo.kl_beta > 0.0 {
+                let ref_lp = turn.ref_logprobs.expect("checked above")[i];
+                kl_sum += kl_penalty_approx(cur_lp, ref_lp)?;
+            } else if let Some(refs) = turn.ref_logprobs {
+                kl_sum += kl_penalty_approx(cur_lp, refs[i])?;
+            }
+            total_trainable += 1;
+        }
+    }
+
+    if total_trainable == 0 {
+        return Err(TrainingContractError::InvalidField {
+            field: "turns".to_string(),
+            reason: "GRPO group contains zero trainable tokens".to_string(),
+        });
+    }
+
+    let denom = total_trainable as f64;
+    let policy_loss = policy_loss_sum / denom;
+    let mean_kl = kl_sum / denom;
+    let total_loss = policy_loss + grpo.kl_beta * mean_kl;
+    if !policy_loss.is_finite() || !mean_kl.is_finite() || !total_loss.is_finite() {
+        return Err(TrainingContractError::InvalidField {
+            field: "total_loss".to_string(),
+            reason: format!(
+                "group GRPO loss overflowed to non-finite value (policy={policy_loss}, kl={mean_kl}, total={total_loss})"
+            ),
+        });
+    }
+    Ok(GrpoReferenceLossBreakdown {
+        total_loss,
+        policy_loss,
+        mean_kl,
+        clipped_fraction: (clipped_count as f64) / denom,
+        trainable_tokens: total_trainable,
     })
 }

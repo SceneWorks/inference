@@ -2632,26 +2632,13 @@ pub fn forward_and_backward_checkpointed(
 
     with_op_mode(OpMode::Composable, || {
         // 1. Stash forward: retain ONLY detached boundary tensors across layers.
-        let mut states: Vec<Tensor> = Vec::with_capacity(num_layers + 1);
-        states.push(prep.initial_h.detach());
-        for (i, layer) in layers.iter().enumerate() {
-            let out = forward_layer_trainable(
-                layer,
-                states.last().expect("at least initial state"),
-                &prep.cos,
-                &prep.sin,
-                prep.layer_lookup_rows[i].as_ref(),
-                lora,
-                &lora.layer_slots[i],
-            )?;
-            states.push(out.detach());
-        }
+        let states = stash_forward_layers(layers, &prep, lora)?;
 
         // 2. Final segment (true per-chunk final norm/mixer + LM head + masked CE loss):
         //    runs `.backward()` per `LOSS_LM_HEAD_CHUNK_TOKENS` chunk on a fresh leaf `Var` and
         //    drops each chunk's `GradStore` before starting the next chunk so peak vocab VRAM is
         //    bounded to O(1 chunk).
-        let (loss, mut cot) = chunked_head_loss_and_cotangent(
+        let (loss, cot) = chunked_head_loss_and_cotangent(
             model,
             &states[num_layers],
             &batch.target_ids,
@@ -2660,53 +2647,7 @@ pub fn forward_and_backward_checkpointed(
         )?;
 
         // 3. Reverse per-layer recompute VJP.
-        let mut master = GradStore::default();
-        for i in (0..num_layers).rev() {
-            let in_var = Var::from_tensor(&states[i])?;
-            let out = forward_layer_trainable(
-                &layers[i],
-                in_var.as_tensor(),
-                &prep.cos,
-                &prep.sin,
-                prep.layer_lookup_rows[i].as_ref(),
-                lora,
-                &lora.layer_slots[i],
-            )?;
-            let surrogate =
-                (out.to_dtype(DType::F32)? * cot.detach().to_dtype(DType::F32)?)?.sum_all()?;
-            let local_grads = surrogate.backward()?;
-
-            // Pass boundary cotangent to layer i - 1.
-            cot = match local_grads.get(in_var.as_tensor()) {
-                Some(g) => g.detach(),
-                None => in_var.as_tensor().zeros_like()?,
-            };
-
-            // Accumulate gradients for every LoRA Var attached to layer i.
-            let slots = &lora.layer_slots[i];
-            let layer_target_indices = slots
-                .attn
-                .into_iter()
-                .chain(slots.delta)
-                .chain(slots.mlp_dense)
-                .chain(slots.moe_shared)
-                .chain([slots.moe_gate_up, slots.moe_down])
-                .flatten();
-            for target_idx in layer_target_indices {
-                let target = &lora.targets[target_idx];
-                if let Some(ga) = local_grads.get(target.lora_a.as_tensor()) {
-                    accumulate_grad(&mut master, &target.lora_a, ga)?;
-                }
-                if let Some(gb) = local_grads.get(target.lora_b.as_tensor()) {
-                    accumulate_grad(&mut master, &target.lora_b, gb)?;
-                }
-            }
-            // Drop local recompute graph and boundary state i+1 immediately to keep peak VRAM O(1 layer).
-            drop(local_grads);
-            drop(surrogate);
-            drop(out);
-            drop(in_var);
-        }
+        let master = backward_layers_checkpointed(layers, &states, &prep, lora, cot)?;
 
         let vars = lora.trainable_vars();
         let grad_norm = compute_grad_norm(&master, &vars)?;
@@ -2715,6 +2656,463 @@ pub fn forward_and_backward_checkpointed(
             grads: master,
             grad_norm,
             supervised_tokens,
+        })
+    })
+}
+
+fn stash_forward_layers(
+    layers: &[DecoderLayer],
+    prep: &PreparedInputs,
+    lora: &QwenTrainableLora,
+) -> TrainingResult<Vec<Tensor>> {
+    let mut states: Vec<Tensor> = Vec::with_capacity(layers.len() + 1);
+    states.push(prep.initial_h.detach());
+    for (i, layer) in layers.iter().enumerate() {
+        let out = forward_layer_trainable(
+            layer,
+            states.last().expect("at least initial state"),
+            &prep.cos,
+            &prep.sin,
+            prep.layer_lookup_rows[i].as_ref(),
+            lora,
+            &lora.layer_slots[i],
+        )?;
+        states.push(out.detach());
+    }
+    Ok(states)
+}
+
+fn backward_layers_checkpointed(
+    layers: &[DecoderLayer],
+    states: &[Tensor],
+    prep: &PreparedInputs,
+    lora: &QwenTrainableLora,
+    mut cot: Tensor,
+) -> TrainingResult<GradStore> {
+    let mut master = GradStore::default();
+    for i in (0..layers.len()).rev() {
+        let in_var = Var::from_tensor(&states[i])?;
+        let out = forward_layer_trainable(
+            &layers[i],
+            in_var.as_tensor(),
+            &prep.cos,
+            &prep.sin,
+            prep.layer_lookup_rows[i].as_ref(),
+            lora,
+            &lora.layer_slots[i],
+        )?;
+        let surrogate =
+            (out.to_dtype(DType::F32)? * cot.detach().to_dtype(DType::F32)?)?.sum_all()?;
+        let local_grads = surrogate.backward()?;
+
+        cot = match local_grads.get(in_var.as_tensor()) {
+            Some(g) => g.detach(),
+            None => in_var.as_tensor().zeros_like()?,
+        };
+
+        let slots = &lora.layer_slots[i];
+        let layer_target_indices = slots
+            .attn
+            .into_iter()
+            .chain(slots.delta)
+            .chain(slots.mlp_dense)
+            .chain(slots.moe_shared)
+            .chain([slots.moe_gate_up, slots.moe_down])
+            .flatten();
+        for target_idx in layer_target_indices {
+            let target = &lora.targets[target_idx];
+            if let Some(ga) = local_grads.get(target.lora_a.as_tensor()) {
+                accumulate_grad(&mut master, &target.lora_a, ga)?;
+            }
+            if let Some(gb) = local_grads.get(target.lora_b.as_tensor()) {
+                accumulate_grad(&mut master, &target.lora_b, gb)?;
+            }
+        }
+        drop(local_grads);
+        drop(surrogate);
+        drop(out);
+        drop(in_var);
+    }
+    Ok(master)
+}
+
+/// Inputs for one differentiable GRPO rollout turn on Candle CPU or CUDA.
+pub(crate) struct CandleGrpoTurnInput<'a> {
+    pub input_ids: &'a [u32],
+    pub prompt_len: usize,
+    pub sampled_ids: &'a [u32],
+    pub behavior_logprobs: &'a [f32],
+    pub ref_logprobs: Option<&'a [f32]>,
+    pub sampled_action_mask: &'a [f32],
+    pub temperature: f64,
+    pub advantage: f64,
+    pub clip_eps_low: f64,
+    pub clip_eps_high: f64,
+    pub kl_beta: f64,
+    pub group_token_denom: f64,
+}
+
+/// Outputs for one differentiable GRPO rollout turn on Candle CPU or CUDA.
+pub(crate) struct CandleGrpoTurnOutput {
+    pub total_loss_contrib: f64,
+    pub policy_loss_sum: f64,
+    pub kl_sum: f64,
+    pub clipped_tokens: usize,
+    pub grads: GradStore,
+}
+
+/// Differentiable Candle GRPO clipped surrogate + optional Schulman k3 KL loss breakdown over
+/// `[G, vocab]` logits matching `core_llm::training::grpo_reference_group_loss_f64`.
+pub struct CandleGrpoLossBreakdown {
+    pub total_loss: Tensor,
+    pub policy_loss_sum: f64,
+    pub kl_sum: f64,
+    pub clipped_tokens: usize,
+}
+
+/// Differentiable Candle GRPO clipped surrogate + optional Schulman k3 KL loss over `[G, V]`
+/// logits matching `core_llm::training::grpo_reference_group_loss_f64`.
+///
+/// Uses a detached active-clip indicator so on-policy ties (`ratio == 1.0`) have exact analytical
+/// gradients without `minimum()` tie-breaking ambiguity.
+#[allow(clippy::too_many_arguments)]
+pub fn candle_grpo_surrogate_and_kl_loss_tensors(
+    logits_2d: &Tensor,
+    sampled_ids: &[u32],
+    behavior_logprobs: &[f32],
+    ref_logprobs: Option<&[f32]>,
+    sampled_action_mask: &[f32],
+    temperature: f64,
+    advantage: f64,
+    clip_eps_low: f64,
+    clip_eps_high: f64,
+    kl_beta: f64,
+    token_denom: f64,
+) -> TrainingResult<CandleGrpoLossBreakdown> {
+    let (n, vocab) = logits_2d.dims2()?;
+    if n == 0
+        || sampled_ids.len() != n
+        || behavior_logprobs.len() != n
+        || sampled_action_mask.len() != n
+    {
+        return Err(QwenTrainingError::InvalidBatch {
+            reason: format!(
+                "GRPO chunk length mismatch: logits={n}, sampled={}, old_lp={}, mask={}",
+                sampled_ids.len(),
+                behavior_logprobs.len(),
+                sampled_action_mask.len()
+            ),
+        });
+    }
+    if let Some(refs) = ref_logprobs {
+        if refs.len() != n {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!("GRPO chunk ref_logprobs len {} != {n}", refs.len()),
+            });
+        }
+    }
+    for (idx, &tok) in sampled_ids.iter().enumerate() {
+        if tok as usize >= vocab {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!("sampled_ids[{idx}] = {tok} >= vocab_size {vocab}"),
+            });
+        }
+    }
+
+    let dev = logits_2d.device();
+    let scaled = (logits_2d.to_dtype(DType::F32)? * (1.0 / temperature))?;
+    let max_val = scaled.max_keepdim(1)?.detach();
+    let shifted = scaled.broadcast_sub(&max_val)?;
+    let lse = shifted.exp()?.sum_keepdim(1)?.log()?;
+    let log_probs = shifted.broadcast_sub(&lse)?;
+
+    let targets_col = Tensor::from_vec(sampled_ids.to_vec(), (n, 1), dev)?;
+    let cur_lp = log_probs.gather(&targets_col, 1)?.squeeze(1)?;
+
+    // Compute detached clip decisions in f64 on host for exact tie-free analytical derivatives.
+    let cur_lp_host = cur_lp.detach().to_device(&Device::Cpu)?.to_vec1::<f32>()?;
+    let clamp_lim = core_llm::training::GRPO_LOG_RATIO_CLAMP;
+    let lo = 1.0 - clip_eps_low;
+    let hi = 1.0 + clip_eps_high;
+
+    let mut unclipped_w = Vec::with_capacity(n);
+    let mut clipped_const = Vec::with_capacity(n);
+    let mut clipped_tokens = 0usize;
+    let mut policy_loss_sum = 0.0f64;
+    let mut kl_sum = 0.0f64;
+
+    for i in 0..n {
+        let mask_i = f64::from(sampled_action_mask[i]);
+        let cur_i = f64::from(cur_lp_host[i]);
+        let old_i = f64::from(behavior_logprobs[i]);
+        let log_r = (cur_i - old_i).clamp(-clamp_lim, clamp_lim);
+        let ratio_i = log_r.exp();
+        let clipped_r = ratio_i.clamp(lo, hi);
+        let is_clipped = (advantage > 0.0 && ratio_i > hi) || (advantage < 0.0 && ratio_i < lo);
+        if is_clipped {
+            unclipped_w.push(0.0f32);
+            clipped_const.push((-(clipped_r * advantage) * mask_i) as f32);
+            if mask_i > 0.0 {
+                clipped_tokens += 1;
+                policy_loss_sum += -(clipped_r * advantage) * mask_i;
+            }
+        } else {
+            unclipped_w.push(((-advantage) * mask_i) as f32);
+            clipped_const.push(0.0f32);
+            if mask_i > 0.0 {
+                policy_loss_sum += -(ratio_i * advantage) * mask_i;
+            }
+        }
+        if let Some(refs) = ref_logprobs {
+            if mask_i > 0.0 {
+                let delta = (f64::from(refs[i]) - cur_i).clamp(-clamp_lim, clamp_lim);
+                kl_sum += (delta.exp() - delta - 1.0) * mask_i;
+            }
+        }
+    }
+
+    let old_lp_t = Tensor::from_vec(behavior_logprobs.to_vec(), (n,), dev)?;
+    let log_ratio = (&cur_lp - &old_lp_t)?.clamp(-clamp_lim as f32, clamp_lim as f32)?;
+    let ratio = log_ratio.exp()?;
+    let unclipped_w_t = Tensor::from_vec(unclipped_w, (n,), dev)?;
+    let clipped_const_t = Tensor::from_vec(clipped_const, (n,), dev)?;
+    let policy_tok_loss = ((ratio * unclipped_w_t)? + clipped_const_t)?;
+    let policy_sum_t = policy_tok_loss.sum_all()?;
+
+    let total_sum_t = if kl_beta > 0.0 {
+        let refs = ref_logprobs.ok_or_else(|| QwenTrainingError::InvalidBatch {
+            reason: "ref_logprobs required when kl_beta > 0".to_string(),
+        })?;
+        let ref_lp_t = Tensor::from_vec(refs.to_vec(), (n,), dev)?;
+        let mask_t = Tensor::from_vec(sampled_action_mask.to_vec(), (n,), dev)?;
+        let kl_delta = (&ref_lp_t - &cur_lp)?.clamp(-clamp_lim as f32, clamp_lim as f32)?;
+        let kl_tok = ((kl_delta.exp()? - &kl_delta)? - 1.0)?;
+        let kl_sum_t = (kl_tok * mask_t)?.sum_all()?;
+        (&policy_sum_t + (kl_sum_t * kl_beta)?)?
+    } else {
+        policy_sum_t
+    };
+
+    let total_loss = (total_sum_t * (1.0 / token_denom))?;
+    Ok(CandleGrpoLossBreakdown {
+        total_loss,
+        policy_loss_sum,
+        kl_sum,
+        clipped_tokens,
+    })
+}
+
+/// Compute frozen-base reference log-probabilities `log_softmax(logits / temperature)[tok]` over
+/// ONLY `[prompt_len - 1 .. prompt_len - 1 + G]` with zero LoRA overlay and O(1 chunk) VRAM.
+pub(crate) fn grpo_turn_ref_logprobs(
+    model: &Qwen35Model,
+    lora: &QwenTrainableLora,
+    input_ids: &[u32],
+    prompt_len: usize,
+    sampled_ids: &[u32],
+    temperature: f64,
+) -> TrainingResult<Vec<f32>> {
+    let Qwen35Stack::Resident(layers) = &model.stack else {
+        return Err(QwenTrainingError::UnsupportedArchitecture {
+            reason: "resident decoder stack required".into(),
+        });
+    };
+    let g = sampled_ids.len();
+    if prompt_len == 0 || g == 0 || prompt_len - 1 + g != input_ids.len() {
+        return Err(QwenTrainingError::InvalidBatch {
+            reason: format!(
+                "invalid GRPO ref turn slice: prompt_len={prompt_len}, sampled={g}, input_len={}",
+                input_ids.len()
+            ),
+        });
+    }
+    let vocab = model.cfg.vocab_size as usize;
+    let prep = prepare_sequence_inputs(model, &[input_ids.to_vec()])?;
+    let empty_slots = LayerTargetSlots::default();
+
+    with_op_mode(OpMode::Composable, || {
+        let mut h = prep.initial_h.detach();
+        for (i, layer) in layers.iter().enumerate() {
+            h = forward_layer_trainable(
+                layer,
+                &h,
+                &prep.cos,
+                &prep.sin,
+                prep.layer_lookup_rows[i].as_ref(),
+                lora,
+                &empty_slots,
+            )?
+            .detach();
+        }
+
+        let tail_start = prompt_len - 1;
+        let dev = h.device();
+        let mut out = Vec::with_capacity(g);
+        let mut offset = 0usize;
+        while offset < g {
+            let len = LOSS_LM_HEAD_CHUNK_TOKENS.min(g - offset);
+            let h_chunk = h
+                .narrow(1, tail_start + offset, len)?
+                .contiguous()?
+                .detach();
+            let h_norm = match &model.qwen4 {
+                Some(q4) => q4.mixer.mix(&h_chunk)?,
+                None => model.normalize(&h_chunk)?,
+            };
+            let logits = __model_proof_output!(model.project_normalized(&h_norm))?;
+            let scaled =
+                (logits.reshape((len, vocab))?.to_dtype(DType::F32)? * (1.0 / temperature))?;
+            let max_val = scaled.max_keepdim(1)?.detach();
+            let shifted = scaled.broadcast_sub(&max_val)?;
+            let lse = shifted.exp()?.sum_keepdim(1)?.log()?;
+            let log_probs = shifted.broadcast_sub(&lse)?;
+            let targets_col =
+                Tensor::from_vec(sampled_ids[offset..offset + len].to_vec(), (len, 1), dev)?;
+            let picked = log_probs
+                .gather(&targets_col, 1)?
+                .squeeze(1)?
+                .to_device(&Device::Cpu)?
+                .to_vec1::<f32>()?;
+            out.extend_from_slice(&picked);
+            offset += len;
+        }
+        Ok(out)
+    })
+}
+
+/// Manual per-layer segmented VJP gradient-checkpointed GRPO forward + backward over one rollout
+/// turn, projecting `lm_head` ONLY over `[prompt_len - 1 .. prompt_len - 1 + G]` in bounded
+/// `LOSS_LM_HEAD_CHUNK_TOKENS` chunks.
+pub(crate) fn grpo_turn_forward_and_backward_checkpointed(
+    model: &Qwen35Model,
+    lora: &QwenTrainableLora,
+    turn: &CandleGrpoTurnInput<'_>,
+) -> TrainingResult<CandleGrpoTurnOutput> {
+    let Qwen35Stack::Resident(layers) = &model.stack else {
+        return Err(QwenTrainingError::UnsupportedArchitecture {
+            reason: "resident decoder stack required".into(),
+        });
+    };
+    if layers.len() != lora.num_layers {
+        return Err(QwenTrainingError::UnsupportedArchitecture {
+            reason: format!(
+                "LoRA layer count {} does not match model layer count {}",
+                lora.num_layers,
+                layers.len()
+            ),
+        });
+    }
+    let g = turn.sampled_ids.len();
+    if turn.prompt_len == 0
+        || g == 0
+        || turn.prompt_len - 1 + g != turn.input_ids.len()
+        || turn.behavior_logprobs.len() != g
+        || turn.sampled_action_mask.len() != g
+    {
+        return Err(QwenTrainingError::InvalidBatch {
+            reason: format!(
+                "invalid GRPO turn dimensions: prompt_len={}, sampled={}, input_len={}, old_lp={}, mask={}",
+                turn.prompt_len,
+                g,
+                turn.input_ids.len(),
+                turn.behavior_logprobs.len(),
+                turn.sampled_action_mask.len()
+            ),
+        });
+    }
+
+    let prep = prepare_sequence_inputs(model, &[turn.input_ids.to_vec()])?;
+    let num_layers = layers.len();
+    let vocab = model.cfg.vocab_size as usize;
+
+    with_op_mode(OpMode::Composable, || {
+        // 1. Stash forward: retain ONLY detached boundary tensors across layers.
+        let states = stash_forward_layers(layers, &prep, lora)?;
+        let h_last = &states[num_layers];
+        let (b, _s, stream_width) = h_last.dims3()?;
+        let h_dtype = h_last.dtype();
+        let dev = h_last.device();
+
+        // 2. Chunked GRPO tail loss + cotangent ONLY over `[prompt_len - 1 .. prompt_len - 1 + G]`.
+        let tail_start = turn.prompt_len - 1;
+        let mut cot_chunks: Vec<Tensor> = Vec::new();
+        if tail_start > 0 {
+            cot_chunks.push(Tensor::zeros((b, tail_start, stream_width), h_dtype, dev)?);
+        }
+
+        let mut total_loss_contrib = 0.0f64;
+        let mut policy_loss_sum = 0.0f64;
+        let mut kl_sum = 0.0f64;
+        let mut clipped_tokens = 0usize;
+
+        let mut offset = 0usize;
+        while offset < g {
+            let len = LOSS_LM_HEAD_CHUNK_TOKENS.min(g - offset);
+            let h_slice = h_last
+                .narrow(1, tail_start + offset, len)?
+                .contiguous()?
+                .detach();
+            let h_chunk_var = Var::from_tensor(&h_slice)?;
+            let h_norm = match &model.qwen4 {
+                Some(q4) => q4.mixer.mix(h_chunk_var.as_tensor())?,
+                None => model.normalize(h_chunk_var.as_tensor())?,
+            };
+            let logits = __model_proof_output!(model.project_normalized(&h_norm))?;
+            let logits_2d = logits.reshape((len, vocab))?;
+            let breakdown = candle_grpo_surrogate_and_kl_loss_tensors(
+                &logits_2d,
+                &turn.sampled_ids[offset..offset + len],
+                &turn.behavior_logprobs[offset..offset + len],
+                turn.ref_logprobs.map(|r| &r[offset..offset + len]),
+                &turn.sampled_action_mask[offset..offset + len],
+                turn.temperature,
+                turn.advantage,
+                turn.clip_eps_low,
+                turn.clip_eps_high,
+                turn.kl_beta,
+                turn.group_token_denom,
+            )?;
+
+            total_loss_contrib += f64::from(
+                breakdown
+                    .total_loss
+                    .to_dtype(DType::F32)?
+                    .to_scalar::<f32>()?,
+            );
+            policy_loss_sum += breakdown.policy_loss_sum;
+            kl_sum += breakdown.kl_sum;
+            clipped_tokens = clipped_tokens.saturating_add(breakdown.clipped_tokens);
+
+            let chunk_grads = breakdown.total_loss.backward()?;
+            let g_chunk = match chunk_grads.get(h_chunk_var.as_tensor()) {
+                Some(g) => g.detach().to_dtype(h_dtype)?,
+                None => h_chunk_var.as_tensor().zeros_like()?,
+            };
+            drop(chunk_grads);
+            drop(breakdown);
+            drop(logits_2d);
+            drop(logits);
+            drop(h_norm);
+            drop(h_chunk_var);
+            cot_chunks.push(g_chunk);
+            offset += len;
+        }
+
+        let cot = if cot_chunks.len() == 1 {
+            cot_chunks.pop().expect("single chunk")
+        } else {
+            Tensor::cat(&cot_chunks, 1)?
+        };
+
+        // 3. Reverse per-layer checkpointed VJP.
+        let master = backward_layers_checkpointed(layers, &states, &prep, lora, cot)?;
+
+        Ok(CandleGrpoTurnOutput {
+            total_loss_contrib,
+            policy_loss_sum,
+            kl_sum,
+            clipped_tokens,
+            grads: master,
         })
     })
 }
@@ -2883,8 +3281,12 @@ pub fn frozen_base_sha256_sampled(
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+pub mod grpo;
 pub mod supervised;
 
+pub use grpo::{
+    run_grpo_job_from_snapshot, run_grpo_job_on_model, run_grpo_job_on_model_with_provider,
+};
 pub use supervised::{
     load_lora_from_peft_dir, run_supervised_lora_job_from_snapshot,
     run_supervised_lora_job_on_model, CandleAdamW, CandleAdamWStepOutcome,
