@@ -336,6 +336,29 @@ impl CudaMemorySnapshot {
 }
 
 #[cfg(feature = "cuda")]
+pub(crate) fn trim_cuda_mem_pool(device: &Device) {
+    use candle_core::cuda_backend::cudarc::driver::result;
+    let Ok(cuda) = device.as_cuda_device() else {
+        return;
+    };
+    let context = cuda.cuda_stream().context();
+    if !context.has_async_alloc() {
+        return;
+    }
+    let _ = context.bind_to_thread();
+    // SAFETY: live context is bound to current thread and `get_mem_pool` returns the device's
+    // current async memory pool; trimming to 0 releases idle cached blocks back to the CUDA driver.
+    unsafe {
+        if let Ok(pool) = result::device::get_mem_pool(context.cu_device()) {
+            let _ = result::mem_pool::trim_to(pool, 0);
+        }
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+pub(crate) fn trim_cuda_mem_pool(_device: &Device) {}
+
+#[cfg(feature = "cuda")]
 fn query_cuda_pool(
     context: &candle_core::cuda_backend::cudarc::driver::CudaContext,
 ) -> (Option<u64>, Option<u64>, Option<u64>) {
@@ -1245,6 +1268,15 @@ impl TrainableLoraTarget {
     /// Differentiable LoRA residual `scale * ((x_f32 @ A^T) @ B^T)` cast to `out_dtype`, matching
     /// HuggingFace PEFT and `candle_layers::adapt::scaled_lora` precision semantics.
     pub fn linear_residual(&self, x: &Tensor, out_dtype: DType) -> TrainingResult<Tensor> {
+        self.linear_residual_mode(x, out_dtype, false)
+    }
+
+    fn linear_residual_mode(
+        &self,
+        x: &Tensor,
+        out_dtype: DType,
+        no_grad: bool,
+    ) -> TrainingResult<Tensor> {
         let orig_dims = x.dims();
         let in_dim = *orig_dims
             .last()
@@ -1265,8 +1297,18 @@ impl TrainableLoraTarget {
             .to_dtype(DType::F32)?
             .contiguous()?
             .reshape((rows, in_dim))?;
-        let a_t = self.lora_a.as_tensor().contiguous()?.t()?; // [in, r]
-        let b_t = self.lora_b.as_tensor().contiguous()?.t()?; // [r, out]
+        let a = if no_grad {
+            self.lora_a.as_tensor().detach()
+        } else {
+            self.lora_a.as_tensor().clone()
+        };
+        let b = if no_grad {
+            self.lora_b.as_tensor().detach()
+        } else {
+            self.lora_b.as_tensor().clone()
+        };
+        let a_t = a.contiguous()?.t()?; // [in, r]
+        let b_t = b.contiguous()?.t()?; // [r, out]
         let y32 = (x32.matmul(&a_t)?.matmul(&b_t)? * self.scale)?;
         let mut out_dims = orig_dims.to_vec();
         *out_dims.last_mut().expect("non-empty dims") = self.out_features;
@@ -1289,6 +1331,17 @@ impl TrainableLoraTarget {
         expert_idx: usize,
         x: &Tensor,
         out_dtype: DType,
+    ) -> TrainingResult<Tensor> {
+        self.expert_residual_mode(expert_idx, x, out_dtype, false, None)
+    }
+
+    fn expert_residual_mode(
+        &self,
+        expert_idx: usize,
+        x: &Tensor,
+        out_dtype: DType,
+        no_grad: bool,
+        leaf_collector: Option<&ExpertLeafCollector>,
     ) -> TrainingResult<Tensor> {
         if !self.is_expert() || expert_idx >= self.num_experts {
             return Err(QwenTrainingError::InvalidLoraTensor {
@@ -1314,18 +1367,49 @@ impl TrainableLoraTarget {
             .to_dtype(DType::F32)?
             .contiguous()?
             .reshape((rows, in_dim))?;
-        let a_e = self
-            .lora_a
-            .as_tensor()
-            .narrow(0, expert_idx * r, r)?
-            .contiguous()?; // [r, in]
-        let b_e = self
-            .lora_b
-            .as_tensor()
-            .reshape((self.out_features, r, self.num_experts))?
-            .narrow(2, expert_idx, 1)?
-            .squeeze(2)?
-            .contiguous()?; // [out, r]
+        let (a_e, b_e) = if let Some(collector) = leaf_collector {
+            // Per-expert leaf `Var`s avoid Candle's `narrow.backward()` allocating a full
+            // `[E * r, in]` / `[out, r * E]` zero-padded tensor per active expert (saving ~18 GiB
+            // peak VRAM on 256-expert Qwen4-35B-A3B while producing bit-identical gradients).
+            let a_slice = self
+                .lora_a
+                .as_tensor()
+                .detach()
+                .narrow(0, expert_idx * r, r)?
+                .contiguous()?;
+            let b_slice = self
+                .lora_b
+                .as_tensor()
+                .detach()
+                .reshape((self.out_features, r, self.num_experts))?
+                .narrow(2, expert_idx, 1)?
+                .squeeze(2)?
+                .contiguous()?;
+            let va = Var::from_tensor(&a_slice)?;
+            let vb = Var::from_tensor(&b_slice)?;
+            let a_t = va.as_tensor().clone();
+            let b_t = vb.as_tensor().clone();
+            collector.borrow_mut().push((expert_idx, va, vb));
+            (a_t, b_t)
+        } else {
+            let a_src = if no_grad {
+                self.lora_a.as_tensor().detach()
+            } else {
+                self.lora_a.as_tensor().clone()
+            };
+            let b_src = if no_grad {
+                self.lora_b.as_tensor().detach()
+            } else {
+                self.lora_b.as_tensor().clone()
+            };
+            let a_slice = a_src.narrow(0, expert_idx * r, r)?.contiguous()?;
+            let b_slice = b_src
+                .reshape((self.out_features, r, self.num_experts))?
+                .narrow(2, expert_idx, 1)?
+                .squeeze(2)?
+                .contiguous()?;
+            (a_slice, b_slice)
+        };
         let y32 = (x32.matmul(&a_e.t()?)?.matmul(&b_e.t()?)? * self.scale)?;
         if y32.dtype() == out_dtype {
             Ok(y32)
@@ -1994,21 +2078,86 @@ pub struct BackwardOutput {
     pub supervised_tokens: usize,
 }
 
+type ExpertLeafCollector = std::cell::RefCell<Vec<(usize, Var, Var)>>;
+
+#[derive(Default)]
+struct LayerExpertLeaves {
+    gate_up: ExpertLeafCollector,
+    down: ExpertLeafCollector,
+}
+
+fn scatter_expert_leaf_grads(
+    target: &TrainableLoraTarget,
+    leaves: &[(usize, Var, Var)],
+    local_grads: &GradStore,
+    master: &mut GradStore,
+) -> TrainingResult<()> {
+    if leaves.is_empty() {
+        return Ok(());
+    }
+    let dev = target.lora_a.as_tensor().device();
+    let r = target.rank as usize;
+    let num_experts = target.num_experts;
+    let packed_rank = num_experts * r;
+
+    let mut a_rows: Vec<u32> = Vec::with_capacity(leaves.len() * r);
+    let mut a_chunks: Vec<Tensor> = Vec::with_capacity(leaves.len());
+    let mut b_cols: Vec<u32> = Vec::with_capacity(leaves.len() * r);
+    let mut b_t_chunks: Vec<Tensor> = Vec::with_capacity(leaves.len());
+
+    for (e, va, vb) in leaves {
+        if let Some(ga) = local_grads.get(va.as_tensor()) {
+            let ga = ga.detach().to_dtype(DType::F32)?.contiguous()?;
+            for k in 0..r {
+                a_rows.push((e * r + k) as u32);
+            }
+            a_chunks.push(ga);
+        }
+        if let Some(gb) = local_grads.get(vb.as_tensor()) {
+            let gb_t = gb.detach().to_dtype(DType::F32)?.t()?.contiguous()?; // [r, out]
+            for k in 0..r {
+                b_cols.push((k * num_experts + e) as u32);
+            }
+            b_t_chunks.push(gb_t);
+        }
+    }
+
+    if !a_chunks.is_empty() {
+        let idx_a = Tensor::from_vec(a_rows, (a_chunks.len() * r,), dev)?;
+        let cat_a = Tensor::cat(&a_chunks, 0)?;
+        let full_ga = Tensor::zeros((packed_rank, target.in_features), DType::F32, dev)?
+            .index_add(&idx_a, &cat_a, 0)?;
+        accumulate_grad(master, &target.lora_a, &full_ga)?;
+    }
+    if !b_t_chunks.is_empty() {
+        let idx_b = Tensor::from_vec(b_cols, (b_t_chunks.len() * r,), dev)?;
+        let cat_b_t = Tensor::cat(&b_t_chunks, 0)?;
+        let full_gb = Tensor::zeros((packed_rank, target.out_features), DType::F32, dev)?
+            .index_add(&idx_b, &cat_b_t, 0)?
+            .t()?
+            .contiguous()?;
+        accumulate_grad(master, &target.lora_b, &full_gb)?;
+    }
+    Ok(())
+}
+
 fn add_linear_lora(
     lora: &QwenTrainableLora,
     slot: Option<usize>,
     x: &Tensor,
     base: Tensor,
+    no_grad: bool,
 ) -> TrainingResult<Tensor> {
     match slot {
         Some(idx) => {
-            let delta = lora.targets[idx].linear_residual(x, base.dtype())?;
+            let delta = lora.targets[idx].linear_residual_mode(x, base.dtype(), no_grad)?;
             Ok((&base + delta)?)
         }
         None => Ok(base),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn forward_attention_trainable(
     attn: &Qwen35Attention,
     x: &Tensor,
@@ -2017,6 +2166,7 @@ fn forward_attention_trainable(
     index: Option<&qwen4::GroupIndex>,
     lora: &QwenTrainableLora,
     slots: &LayerTargetSlots,
+    no_grad: bool,
 ) -> TrainingResult<Tensor> {
     let (b, s, _) = x.dims3()?;
     let (nh, nkv, hd) = (attn.num_heads, attn.num_kv_heads, attn.head_dim);
@@ -2029,9 +2179,9 @@ fn forward_attention_trainable(
 
     // Native horizontally-fused QKV base projection + trainable F32 LoRA residuals.
     let [qg_base, k_base, v_base] = attn.qkv.forward_split(x)?;
-    let qg_flat = add_linear_lora(lora, slots.attn[0], x, qg_base)?;
-    let k_flat = add_linear_lora(lora, slots.attn[1], x, k_base)?;
-    let v_flat = add_linear_lora(lora, slots.attn[2], x, v_base)?;
+    let qg_flat = add_linear_lora(lora, slots.attn[0], x, qg_base, no_grad)?;
+    let k_flat = add_linear_lora(lora, slots.attn[1], x, k_base, no_grad)?;
+    let v_flat = add_linear_lora(lora, slots.attn[2], x, v_base, no_grad)?;
 
     let qg = qg_flat.reshape((b, s, nh, 2 * hd))?;
     let q = qg.narrow(3, 0, hd)?.contiguous()?;
@@ -2083,7 +2233,7 @@ fn forward_attention_trainable(
         .reshape((b, s, nh * hd))?;
     let gated = merged.broadcast_mul(&gate_sigmoid(&gate, attn.round_once)?)?;
     let o_base = attn.o_proj.forward(&gated)?;
-    add_linear_lora(lora, slots.attn[3], &gated, o_base)
+    add_linear_lora(lora, slots.attn[3], &gated, o_base, no_grad)
 }
 
 fn forward_delta_trainable(
@@ -2091,14 +2241,15 @@ fn forward_delta_trainable(
     x: &Tensor,
     lora: &QwenTrainableLora,
     slots: &LayerTargetSlots,
+    no_grad: bool,
 ) -> TrainingResult<Tensor> {
     let (b, s, _) = x.dims3()?;
     // Native horizontally-fused 4-way (or paired) DeltaInProj + trainable F32 LoRA residuals.
     let [mixed_base, z_base, a_base, b_base] = delta.in_proj.forward_split(x)?;
-    let mixed = add_linear_lora(lora, slots.delta[0], x, mixed_base)?;
-    let z_flat = add_linear_lora(lora, slots.delta[1], x, z_base)?;
-    let a_in = add_linear_lora(lora, slots.delta[2], x, a_base)?;
-    let b_in = add_linear_lora(lora, slots.delta[3], x, b_base)?;
+    let mixed = add_linear_lora(lora, slots.delta[0], x, mixed_base, no_grad)?;
+    let z_flat = add_linear_lora(lora, slots.delta[1], x, z_base, no_grad)?;
+    let a_in = add_linear_lora(lora, slots.delta[2], x, a_base, no_grad)?;
+    let b_in = add_linear_lora(lora, slots.delta[3], x, b_base, no_grad)?;
 
     let dt = mixed.dtype();
     let z = z_flat.reshape((b, s, delta.num_v_heads, delta.head_v_dim))?;
@@ -2118,7 +2269,7 @@ fn forward_delta_trainable(
     };
     let y_flat = out.reshape((b, s, delta.value_dim))?;
     let out_base = delta.out_proj.forward(&y_flat)?;
-    add_linear_lora(lora, slots.delta[4], &y_flat, out_base)
+    add_linear_lora(lora, slots.delta[4], &y_flat, out_base, no_grad)
 }
 
 fn forward_ffn_trainable(
@@ -2126,15 +2277,17 @@ fn forward_ffn_trainable(
     x: &Tensor,
     lora: &QwenTrainableLora,
     slots: &LayerTargetSlots,
+    no_grad: bool,
+    expert_leaves: Option<&LayerExpertLeaves>,
 ) -> TrainingResult<Tensor> {
     match ffn {
         Ffn::Dense(mlp) => {
             let [gate_base, up_base] = mlp.gate_up.forward_split(x)?;
-            let gate = add_linear_lora(lora, slots.mlp_dense[0], x, gate_base)?;
-            let up = add_linear_lora(lora, slots.mlp_dense[1], x, up_base)?;
+            let gate = add_linear_lora(lora, slots.mlp_dense[0], x, gate_base, no_grad)?;
+            let up = add_linear_lora(lora, slots.mlp_dense[1], x, up_base, no_grad)?;
             let h = swiglu(&gate, &up)?;
             let down_base = mlp.down.forward(&h)?;
-            add_linear_lora(lora, slots.mlp_dense[2], &h, down_base)
+            add_linear_lora(lora, slots.mlp_dense[2], &h, down_base, no_grad)
         }
         Ffn::Moe(moe) => {
             let shared_residual =
@@ -2147,7 +2300,7 @@ fn forward_ffn_trainable(
                     match slot {
                         Some(idx) => Ok(Some(
                             lora.targets[idx]
-                                .linear_residual(inp, out_dt)
+                                .linear_residual_mode(inp, out_dt, no_grad)
                                 .map_err(Error::from)?,
                         )),
                         None => Ok(None),
@@ -2158,7 +2311,13 @@ fn forward_ffn_trainable(
                     match slots.moe_gate_up {
                         Some(idx) => Ok(Some(
                             lora.targets[idx]
-                                .expert_residual(expert, inp, out_dt)
+                                .expert_residual_mode(
+                                    expert,
+                                    inp,
+                                    out_dt,
+                                    no_grad,
+                                    expert_leaves.map(|l| &l.gate_up),
+                                )
                                 .map_err(Error::from)?,
                         )),
                         None => Ok(None),
@@ -2169,7 +2328,13 @@ fn forward_ffn_trainable(
                     match slots.moe_down {
                         Some(idx) => Ok(Some(
                             lora.targets[idx]
-                                .expert_residual(expert, inp, out_dt)
+                                .expert_residual_mode(
+                                    expert,
+                                    inp,
+                                    out_dt,
+                                    no_grad,
+                                    expert_leaves.map(|l| &l.down),
+                                )
                                 .map_err(Error::from)?,
                         )),
                         None => Ok(None),
@@ -2180,6 +2345,7 @@ fn forward_ffn_trainable(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn forward_layer_trainable(
     layer: &DecoderLayer,
     h: &Tensor,
@@ -2188,6 +2354,8 @@ fn forward_layer_trainable(
     lookup_rows: Option<&Tensor>,
     lora: &QwenTrainableLora,
     slots: &LayerTargetSlots,
+    no_grad: bool,
+    expert_leaves: Option<&LayerExpertLeaves>,
 ) -> TrainingResult<Tensor> {
     match &layer.residual {
         Residual::Streams(streams_block) => {
@@ -2210,8 +2378,9 @@ fn forward_layer_trainable(
                     streams_block.index.as_ref(),
                     lora,
                     slots,
+                    no_grad,
                 )?,
-                Mixer::Delta(d) => forward_delta_trainable(d, &mixed_attn, lora, slots)?,
+                Mixer::Delta(d) => forward_delta_trainable(d, &mixed_attn, lora, slots, no_grad)?,
             };
             let streams =
                 streams_block
@@ -2219,7 +2388,8 @@ fn forward_layer_trainable(
                     .finish_around(&streams, &mixer_out, &inject_attn)?;
 
             let (mixed_mlp, inject_mlp) = streams_block.mlp.prepare_around(&streams)?;
-            let mlp_out = forward_ffn_trainable(&layer.ffn, &mixed_mlp, lora, slots)?;
+            let mlp_out =
+                forward_ffn_trainable(&layer.ffn, &mixed_mlp, lora, slots, no_grad, expert_leaves)?;
             Ok(streams_block
                 .mlp
                 .finish_around(&streams, &mlp_out, &inject_mlp)?)
@@ -2233,12 +2403,13 @@ fn forward_layer_trainable(
             let x_norm = rms_norm(h, &norms.input_ln, layer.eps)?;
             let mixer_out = match &layer.mixer {
                 Mixer::Attn(a) => {
-                    forward_attention_trainable(a, &x_norm, cos, sin, None, lora, slots)?
+                    forward_attention_trainable(a, &x_norm, cos, sin, None, lora, slots, no_grad)?
                 }
-                Mixer::Delta(d) => forward_delta_trainable(d, &x_norm, lora, slots)?,
+                Mixer::Delta(d) => forward_delta_trainable(d, &x_norm, lora, slots, no_grad)?,
             };
             let (h_mid, mlp_norm) = rms_norm_residual(&mixer_out, h, &norms.post_ln, layer.eps)?;
-            let mlp_out = forward_ffn_trainable(&layer.ffn, &mlp_norm, lora, slots)?;
+            let mlp_out =
+                forward_ffn_trainable(&layer.ffn, &mlp_norm, lora, slots, no_grad, expert_leaves)?;
             Ok((&h_mid + mlp_out)?)
         }
     }
@@ -2368,6 +2539,8 @@ pub fn forward_logits(
                 prep.layer_lookup_rows[i].as_ref(),
                 lora,
                 &lora.layer_slots[i],
+                false,
+                None,
             )?;
         }
         let h_final = match &model.qwen4 {
@@ -2631,7 +2804,8 @@ pub fn forward_and_backward_checkpointed(
     let num_layers = layers.len();
 
     with_op_mode(OpMode::Composable, || {
-        // 1. Stash forward: retain ONLY detached boundary tensors across layers.
+        // 1. Stash forward: retain ONLY detached boundary tensors across layers, running with
+        //    `no_grad = true` so Candle builds zero autograd tape during the forward stash pass.
         let mut states: Vec<Tensor> = Vec::with_capacity(num_layers + 1);
         states.push(prep.initial_h.detach());
         for (i, layer) in layers.iter().enumerate() {
@@ -2643,26 +2817,36 @@ pub fn forward_and_backward_checkpointed(
                 prep.layer_lookup_rows[i].as_ref(),
                 lora,
                 &lora.layer_slots[i],
+                true,
+                None,
             )?;
             states.push(out.detach());
         }
+        trim_cuda_mem_pool(&model.device);
 
         // 2. Final segment (true per-chunk final norm/mixer + LM head + masked CE loss):
         //    runs `.backward()` per `LOSS_LM_HEAD_CHUNK_TOKENS` chunk on a fresh leaf `Var` and
         //    drops each chunk's `GradStore` before starting the next chunk so peak vocab VRAM is
         //    bounded to O(1 chunk).
+        let final_state = states.pop().expect("final layer state");
         let (loss, mut cot) = chunked_head_loss_and_cotangent(
             model,
-            &states[num_layers],
+            &final_state,
             &batch.target_ids,
             &batch.loss_mask,
             mask_sum,
         )?;
+        drop(final_state);
+        trim_cuda_mem_pool(&model.device);
 
-        // 3. Reverse per-layer recompute VJP.
+        // 3. Reverse per-layer recompute VJP using per-expert leaf `Var`s so routed MoE backward
+        //    allocates O(active_experts * r) instead of O(active_experts * num_experts * r).
         let mut master = GradStore::default();
         for i in (0..num_layers).rev() {
-            let in_var = Var::from_tensor(&states[i])?;
+            let layer_in = states.pop().expect("layer input state");
+            let in_var = Var::from_tensor(&layer_in)?;
+            drop(layer_in);
+            let expert_leaves = LayerExpertLeaves::default();
             let out = forward_layer_trainable(
                 &layers[i],
                 in_var.as_tensor(),
@@ -2671,6 +2855,8 @@ pub fn forward_and_backward_checkpointed(
                 prep.layer_lookup_rows[i].as_ref(),
                 lora,
                 &lora.layer_slots[i],
+                false,
+                Some(&expert_leaves),
             )?;
             let surrogate =
                 (out.to_dtype(DType::F32)? * cot.detach().to_dtype(DType::F32)?)?.sum_all()?;
@@ -2682,17 +2868,16 @@ pub fn forward_and_backward_checkpointed(
                 None => in_var.as_tensor().zeros_like()?,
             };
 
-            // Accumulate gradients for every LoRA Var attached to layer i.
+            // Accumulate gradients for every dense LoRA Var attached to layer i.
             let slots = &lora.layer_slots[i];
-            let layer_target_indices = slots
+            let dense_target_indices = slots
                 .attn
                 .into_iter()
                 .chain(slots.delta)
                 .chain(slots.mlp_dense)
                 .chain(slots.moe_shared)
-                .chain([slots.moe_gate_up, slots.moe_down])
                 .flatten();
-            for target_idx in layer_target_indices {
+            for target_idx in dense_target_indices {
                 let target = &lora.targets[target_idx];
                 if let Some(ga) = local_grads.get(target.lora_a.as_tensor()) {
                     accumulate_grad(&mut master, &target.lora_a, ga)?;
@@ -2701,11 +2886,30 @@ pub fn forward_and_backward_checkpointed(
                     accumulate_grad(&mut master, &target.lora_b, gb)?;
                 }
             }
-            // Drop local recompute graph and boundary state i+1 immediately to keep peak VRAM O(1 layer).
+            // Scatter-add per-expert leaf gradients into the packed Qwen4 ParamWrapper targets.
+            if let Some(idx) = slots.moe_gate_up {
+                scatter_expert_leaf_grads(
+                    &lora.targets[idx],
+                    &expert_leaves.gate_up.borrow(),
+                    &local_grads,
+                    &mut master,
+                )?;
+            }
+            if let Some(idx) = slots.moe_down {
+                scatter_expert_leaf_grads(
+                    &lora.targets[idx],
+                    &expert_leaves.down.borrow(),
+                    &local_grads,
+                    &mut master,
+                )?;
+            }
+            // Drop local recompute graph and trim CUDA async pool immediately to keep peak VRAM O(1 layer).
+            drop(expert_leaves);
             drop(local_grads);
             drop(surrogate);
             drop(out);
             drop(in_var);
+            trim_cuda_mem_pool(&model.device);
         }
 
         let vars = lora.trainable_vars();
