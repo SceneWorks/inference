@@ -107,6 +107,7 @@ pub mod thinking;
 pub mod token_execution;
 pub mod tokenizer;
 pub mod tool;
+pub mod training;
 pub mod vision_preprocess;
 
 pub use adapter::{
@@ -302,6 +303,28 @@ pub use text_llm::{CompletedTextLlm, StrictTextLlmOutput, TextLlm};
 pub use thinking::{ThinkingSegmenter, ThinkingSpan};
 pub use tokenizer::{Tokenizer, TokenizerDecodeStream};
 pub use tool::{ToolCall, ToolCallCompletion, ToolCallFormat, ToolCallSegmenter, ToolSpec};
+pub use training::{
+    clipped_surrogate_token_objective, compute_checkpoint_digest, compute_group_advantages,
+    encode_safetensors, ensure_disjoint_artifact_dirs, grpo_sequence_loss, importance_ratio,
+    kl_penalty_approx, peft_expert_stem, peft_tensor_keys, read_and_validate_resume,
+    read_and_validate_resume_with_pins, sha256_bytes_hex, sha256_file_hex, validate_grpo_group,
+    write_cancelled_resume, write_committed_resume, write_peft_adapter, CheckpointStatus,
+    CommittedResumeReceipt, DataPermissionBinding, DatasetSplitKind, EpisodeOutcomeKind,
+    GrpoGroupConfig, GrpoGroupEligibility, GrpoLossParams, GrpoSequenceLossSummary, GrpoSpec,
+    GrpoTokenObjective, LoraTrainingSpec, ManifestFileEntry, NativeTrainingJobIdentity,
+    NativeTrainingJobSpec, OptimizerSpec, PeftExportConfig, PeftExportReceipt, PeftTensorPayload,
+    PolicyIdentity, PolicyResumeState, ResumeManifest, ResumeState, ResumeWriteInput, RewardRecord,
+    RngResumeState, RolloutEpisode, RolloutInterchangeBundle, RolloutTurn, SafetensorsWriteEntry,
+    SamplingSupport, SamplingSupportKind, SupervisedDatasetBundle, SupervisedExample, TaskIdentity,
+    TemplateIdentity, ToolReceiptRef, TrainingBaseFamily, TrainingBaseSpec, TrainingContractError,
+    TrainingDestinationKind, TrainingMetricsSnapshot, TrainingObjectiveKind, ValidatedResumeBundle,
+    ValidatedRolloutBundle, ValidatedSupervisedBundle, NATIVE_RESUME_STATE_SCHEMA_VERSION,
+    NATIVE_TRAINING_JOB_SCHEMA_VERSION, QWEN38_OFFICIAL_BASE_CONFIG_SHA256,
+    QWEN38_OFFICIAL_BASE_REPO, QWEN38_OFFICIAL_BASE_REVISION, QWEN4_OFFICIAL_BASE_CONFIG_SHA256,
+    QWEN4_OFFICIAL_BASE_REPO, QWEN4_OFFICIAL_BASE_REVISION, RESUME_COMPLETE_FILENAME,
+    RESUME_OPTIMIZER_FILENAME, RESUME_POLICY_FILENAME, RESUME_STATE_FILENAME,
+    ROLLOUT_INTERCHANGE_SCHEMA_VERSION,
+};
 
 /// The crate version, surfaced in conformance / diagnostic messages.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
