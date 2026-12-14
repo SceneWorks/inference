@@ -16,6 +16,8 @@
 //!    media appear once.
 //! 3. **Align.** Give each text branch the text-to-media position offsets it would have alone.
 //!    [`NagTextShift`] does this when the media origin depends on the padded caption length.
+//!    [`NagTextShift::keep_positive`] is the form for negative rows appended to finished positive
+//!    position tables.
 //! 4. **Declare.** Describe the packed rows with a [`NagLayout`]. Build it in a pure function, so a
 //!    unit test can check the spans without a model: the op checks row counts, but it cannot tell
 //!    that rows were given the wrong role.
@@ -351,6 +353,12 @@ impl NagTextShift {
             negative: origin - negative_rows,
         }
     }
+
+    /// Shift of the negative caption's positions when the positive branch keeps its own. It is
+    /// negative when the negative caption is the longer one. Arguments are caption rows.
+    pub fn keep_positive(positive_rows: usize, negative_rows: usize) -> i64 {
+        positive_rows as i64 - negative_rows as i64
+    }
 }
 
 /// Backend primitives of [`normalized_attention_guidance`]. For the layer ops only.
@@ -621,6 +629,13 @@ mod tests {
         assert_eq!(NagTextShift::later_origin(64, 32), shift(0, 32));
         assert_eq!(NagTextShift::later_origin(32, 96), shift(64, 0));
         assert_eq!(NagTextShift::later_origin(32, 32), shift(0, 0));
+    }
+
+    #[test]
+    fn keep_positive_shifts_only_the_negative_caption() {
+        assert_eq!(NagTextShift::keep_positive(64, 32), 32);
+        assert_eq!(NagTextShift::keep_positive(32, 32), 0);
+        assert_eq!(NagTextShift::keep_positive(32, 96), -64);
     }
 
     struct VecOps;
