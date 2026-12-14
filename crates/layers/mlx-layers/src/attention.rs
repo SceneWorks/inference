@@ -8,6 +8,7 @@
 //! - Kernel-aware LLM prefill tiling (`vector` ≤ 8 rows, `full` 2048-row blocks, 256 MiB unfused
 //!   tile fallback, sliding-window causal tiles, Gemma-2 softcap, MLA mismatched `q_hd != v_hd`).
 //! - Perturbed-Attention Guidance (`PagPrefix`) and Spatio-Temporal Guidance (`StgBypass`).
+//! - Normalized Attention Guidance over packed prompts ([`AttnInputs::with_nag`]).
 //! - Structured sparse dispatch seam (`Veda` with automatic dense fallback).
 //! - Block-diagonal `cu_seqlens` vision attention (`attend_windowed_cu_seqlens`) and 3-D `[H, S, D]`
 //!   attention (`attend_3d_hsd`).
@@ -29,6 +30,7 @@ pub use gen_core::attention::{
     AttnKernelPreference, AttnMaskMode, AttnPerturbation, AttnPolicy, AttnScale, AttnSparseMode,
     PagPrefixPlan, CONSTRAINED_ATTN_SCORES_BUDGET,
 };
+pub use gen_core::nag::AttnNag;
 use gen_core::runtime::CancelFlag;
 
 use crate::{slice_axis, Error, Result};
@@ -101,6 +103,8 @@ pub struct AttnInputs<'a> {
     pub sinks: Option<&'a Array>,
     /// Optional additive relative-position bias `[1 | B, H, Sq, Sk]` (T5 / UMT5).
     pub rel_pos_bias: Option<&'a Array>,
+    /// Optional Normalized Attention Guidance over packed positive and negative rows.
+    pub nag: Option<AttnNag<'a>>,
 }
 
 impl<'a> AttnInputs<'a> {
@@ -113,6 +117,7 @@ impl<'a> AttnInputs<'a> {
             mask: AttnMask::None,
             sinks: None,
             rel_pos_bias: None,
+            nag: None,
         }
     }
 
@@ -131,6 +136,13 @@ impl<'a> AttnInputs<'a> {
     /// Attach a relative-position attention bias tensor.
     pub const fn with_rel_pos_bias(mut self, rel_pos_bias: &'a Array) -> Self {
         self.rel_pos_bias = Some(rel_pos_bias);
+        self
+    }
+
+    /// Declare the rows as packed positive and negative conditioning and guide the target rows (see
+    /// [`gen_core::nag`]).
+    pub const fn with_nag(mut self, nag: AttnNag<'a>) -> Self {
+        self.nag = Some(nag);
         self
     }
 }
@@ -397,6 +409,10 @@ pub struct AttentionOp;
 impl AttentionOp {
     /// Unified entry point dispatching [`AttnInputs`] under [`AttnPolicy`].
     pub fn attend(inputs: AttnInputs<'_>, policy: AttnPolicy<'_>) -> Result<Array> {
+        if let Some(nag) = inputs.nag {
+            return crate::nag::attend(nag, inputs, policy);
+        }
+
         let head_dim = inputs.q.shape().last().copied().unwrap_or(0).max(0) as usize;
         let scale = effective_scale(head_dim, policy.scale);
 

@@ -23,6 +23,7 @@ pub mod int8_gemm;
 pub mod kernel_trace;
 pub mod llm_projection;
 pub mod mlp;
+mod nag;
 pub mod norm;
 pub mod op_mode;
 pub mod patchify;
