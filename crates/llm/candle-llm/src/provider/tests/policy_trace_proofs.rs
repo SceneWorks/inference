@@ -229,6 +229,50 @@ fn write_tiny_qwen38_text_snapshot() -> tempfile::TempDir {
     dir
 }
 
+fn replay_incremental_decode_logits(
+    provider: &LlamaProvider,
+    prompt_ids: &[u32],
+    sampled_ids: &[u32],
+) -> Vec<Vec<f32>> {
+    let crate::provider::Decoder::Qwen35(model) = &provider.model else {
+        panic!("expected Qwen35 decoder in policy trace proof");
+    };
+    let mut cache = model.new_cache();
+    let prompt_i32: Vec<i32> = prompt_ids.iter().map(|&t| t as i32).collect();
+    cache.set_prompt_ids(&prompt_i32);
+    let prompt_t =
+        Tensor::from_vec(prompt_ids.to_vec(), (1, prompt_ids.len()), model.device()).unwrap();
+    let prefill = model.forward(&prompt_t, &mut cache, 0).unwrap();
+    let mut rows = Vec::with_capacity(sampled_ids.len());
+    if !sampled_ids.is_empty() {
+        let row0 = prefill
+            .narrow(1, prompt_ids.len() - 1, 1)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_dtype(candle_core::DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        rows.push(row0);
+        for (j, &tok) in sampled_ids.iter().take(sampled_ids.len() - 1).enumerate() {
+            let step_t = Tensor::from_vec(vec![tok], (1, 1), model.device()).unwrap();
+            let logits = model
+                .forward(&step_t, &mut cache, (prompt_ids.len() + j) as i32)
+                .unwrap();
+            let row = logits
+                .flatten_all()
+                .unwrap()
+                .to_dtype(candle_core::DType::F32)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            rows.push(row);
+        }
+    }
+    rows
+}
+
 fn verify_sequence_logits_parity(
     provider: &LlamaProvider,
     req: &TextLlmRequest,
@@ -583,8 +627,11 @@ fn run_policy_trace_proof(label: &str, cuda_graphs: bool, expect_cuda: bool) {
         .to_rollout_turn_from_context(Some(q38_policy))
         .unwrap();
 
-    // Independently replay JsonConstraint masks against sequence_logits to verify EVERY
-    // constrained token's processed_logprob!
+    // Independently replay JsonConstraint masks against BOTH:
+    // 1. Exact incremental decode logits (prefill prompt + 1-token-at-a-time decode, matching
+    //    `generate()`'s exact BF16 GEMV/kernel path on CUDA): must match to F32 precision (< 1e-5).
+    // 2. Full-sequence `sequence_logits` (batched prefill GEMM): exact to < 1e-4 in F32 (CPU),
+    //    and bounded within BF16 GEMM-vs-GEMV rounding (< 5e-3) on CUDA.
     let mut q38_rows: Vec<Vec<f32>> = Vec::new();
     let _ = q38_provider
         .sequence_logits(
@@ -595,6 +642,12 @@ fn run_policy_trace_proof(label: &str, cuda_graphs: bool, expect_cuda: bool) {
             },
         )
         .unwrap();
+    let inc_rows = replay_incremental_decode_logits(
+        &q38_provider,
+        &trace_q38.prompt_token_ids,
+        &trace_q38.sampled_token_ids,
+    );
+    let seq_tol = if expect_cuda { 5e-3 } else { 1e-4 };
     let tok_table = q38_provider.tokenizer.constraint_decode_table();
     let stop_u32: Vec<u32> = q38_provider.stop_tokens.iter().map(|&t| t as u32).collect();
     let mut jc = JsonConstraint::new(&tok_table, stop_u32);
@@ -615,6 +668,20 @@ fn run_policy_trace_proof(label: &str, cuda_graphs: bool, expect_cuda: bool) {
             allowed[tok as usize],
             "{label}-qwen38-json step {j}: sampled disallowed token {tok}"
         );
+        let inc_ref_lp = processed_token_logprob_f64(
+            &inc_rows[j],
+            tok,
+            &q38_history,
+            &req_q38_constrained.sampling,
+            q38_prompt_len,
+            Some(&allowed),
+        )
+        .unwrap();
+        let inc_err = (f64::from(recorded_lp) - inc_ref_lp).abs();
+        assert!(
+            inc_err < 1e-5,
+            "{label}-qwen38-json incremental step {j} tok={tok}: recorded {recorded_lp} vs inc_ref {inc_ref_lp} (err {inc_err})"
+        );
         let ref_lp = processed_token_logprob_f64(
             &q38_rows[q38_prompt_len - 1 + j],
             tok,
@@ -626,8 +693,8 @@ fn run_policy_trace_proof(label: &str, cuda_graphs: bool, expect_cuda: bool) {
         .unwrap();
         let err = (f64::from(recorded_lp) - ref_lp).abs();
         assert!(
-            err < 1e-4,
-            "{label}-qwen38-json step {j} tok={tok}: recorded {recorded_lp} vs ref {ref_lp} (err {err})"
+            err < seq_tol,
+            "{label}-qwen38-json step {j} tok={tok}: recorded {recorded_lp} vs ref {ref_lp} (err {err} >= {seq_tol})"
         );
         jc.accept(tok);
         q38_history.push(tok as i32);
@@ -682,11 +749,44 @@ fn run_policy_trace_proof(label: &str, cuda_graphs: bool, expect_cuda: bool) {
         adapted_policy.adapter_digest.as_deref(),
         Some(active_adapter_digest.as_str())
     );
+    let adapted_inc = replay_incremental_decode_logits(
+        &adapted_provider,
+        &trace_adapted.prompt_token_ids,
+        &trace_adapted.sampled_token_ids,
+    );
+    let mut adapted_history: Vec<i32> = trace_adapted
+        .prompt_token_ids
+        .iter()
+        .map(|&t| t as i32)
+        .collect();
+    let adapted_prompt_len = trace_adapted.prompt_token_ids.len();
+    for (j, (&tok, &recorded_lp)) in trace_adapted
+        .sampled_token_ids
+        .iter()
+        .zip(&trace_adapted.processed_logprobs)
+        .enumerate()
+    {
+        let inc_ref_lp = processed_token_logprob_f64(
+            &adapted_inc[j],
+            tok,
+            &adapted_history,
+            &req_adapted.sampling,
+            adapted_prompt_len,
+            None,
+        )
+        .unwrap();
+        let inc_err = (f64::from(recorded_lp) - inc_ref_lp).abs();
+        assert!(
+            inc_err < 1e-5,
+            "{label}-qwen38-lora incremental step {j} tok={tok}: recorded {recorded_lp} vs inc_ref {inc_ref_lp} (err {inc_err})"
+        );
+        adapted_history.push(tok as i32);
+    }
     verify_sequence_logits_parity(
         &adapted_provider,
         &req_adapted,
         trace_adapted,
-        1e-4,
+        seq_tol,
         &format!("{label}-qwen38-lora"),
     );
     trace_adapted

@@ -1265,8 +1265,8 @@ impl TrainableLoraTarget {
             .to_dtype(DType::F32)?
             .contiguous()?
             .reshape((rows, in_dim))?;
-        let a_t = self.lora_a.as_tensor().t()?; // [in, r]
-        let b_t = self.lora_b.as_tensor().t()?; // [r, out]
+        let a_t = self.lora_a.as_tensor().contiguous()?.t()?; // [in, r]
+        let b_t = self.lora_b.as_tensor().contiguous()?.t()?; // [r, out]
         let y32 = (x32.matmul(&a_t)?.matmul(&b_t)? * self.scale)?;
         let mut out_dims = orig_dims.to_vec();
         *out_dims.last_mut().expect("non-empty dims") = self.out_features;
@@ -1314,13 +1314,18 @@ impl TrainableLoraTarget {
             .to_dtype(DType::F32)?
             .contiguous()?
             .reshape((rows, in_dim))?;
-        let a_e = self.lora_a.as_tensor().narrow(0, expert_idx * r, r)?; // [r, in]
+        let a_e = self
+            .lora_a
+            .as_tensor()
+            .narrow(0, expert_idx * r, r)?
+            .contiguous()?; // [r, in]
         let b_e = self
             .lora_b
             .as_tensor()
             .reshape((self.out_features, r, self.num_experts))?
             .narrow(2, expert_idx, 1)?
-            .squeeze(2)?; // [out, r]
+            .squeeze(2)?
+            .contiguous()?; // [out, r]
         let y32 = (x32.matmul(&a_e.t()?)?.matmul(&b_e.t()?)? * self.scale)?;
         if y32.dtype() == out_dtype {
             Ok(y32)
