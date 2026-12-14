@@ -22,6 +22,7 @@
 
 pub(crate) mod qwen4;
 mod sensenova;
+pub mod training;
 use core_llm::qwen4::{OutputGate, Qwen4Moe};
 use core_llm::sensenova_loop::SenseNovaLoop;
 use sensenova::RoutedBlock;

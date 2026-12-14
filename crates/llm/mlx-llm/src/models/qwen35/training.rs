@@ -1,0 +1,2428 @@
+//! Differentiable frozen-base LoRA path for Qwen4-35B-A3B and Qwen3.8-27B on Apple MLX (`SW-7295`).
+//!
+//! Operates directly on the shared [`Qwen35Model`] / [`DecoderLayer`] / [`GatedDeltaNet`] /
+//! [`Qwen35Attention`] / [`SparseMoe`] / [`qwen4`] graph under [`mlx_layers::OpMode::Composable`]
+//! without duplicating base weights or mutating any frozen base tensor:
+//! - Functional LoRA overlays keyed by canonical PEFT 0.22 tensor names
+//!   (`core_llm::training::peft_tensor_keys`), supporting both dense projections (`[r, in]` /
+//!   `[out, r]`) and Qwen4 routed experts (`ParamWrapper` packed `[r * E, in]` / `[out, r * E]`).
+//! - Pure differentiable MLX ops for Gated DeltaNet (prep, conv, recurrence, gated RMS norm),
+//!   RoPE, SwiGLU, residual stream mixing, and `mlx_layers::attention::AttentionOp` for both dense
+//!   causal attention and Qwen4 sparse-gathered attention (with indexer selection frozen via
+//!   `stop_gradient` and gradients flowing cleanly through selected sparse groups, chosen experts,
+//!   and residual streams).
+//! - Per-layer reverse-mode gradient checkpointing (`mlx_rs::transforms::fallible_vjp`) and
+//!   sequence-chunked tail loss VJP so 40-layer Qwen4-35B-A3B bf16 trains with O(1) active layer
+//!   memory, alongside whole-graph `mlx_rs::transforms::keyed_value_and_grad` for parity checks.
+//! - Header-only pre-load memory admission (`estimate_qwen_training_memory` /
+//!   `admit_qwen_training_before_load`) enforcing bf16-base-only training and refusing insufficient
+//!   memory BEFORE any weights are loaded.
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use core_llm::adapter::{QwenAdapterGeometry, QwenLayerKind, QwenLoraProjection, SafetensorsDType};
+use core_llm::model_config::Architecture;
+use core_llm::qwen4::{is_table_tensor, weight_shards, Qwen4Moe};
+use core_llm::training::{
+    LoraTrainingSpec, NativeTrainingJobSpec, PeftTensorPayload, TrainingBaseFamily,
+    TrainingContractError,
+};
+use half::{bf16, f16};
+use mlx_layers::exec_policy::MlxExecPolicy;
+use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+use mlx_layers::llm_projection::Projection;
+use mlx_layers::{with_op_mode, OpMode};
+use mlx_rs::error::{Exception, Result as MlxResult};
+use mlx_rs::nn::log_softmax;
+use mlx_rs::ops::indexing::{take_along_axis, TryIndexOp};
+use mlx_rs::ops::{
+    add, concatenate_axis, divide, matmul, multiply, negative, sigmoid, split_sections, sum,
+};
+use mlx_rs::transforms::{fallible_vjp, keyed_value_and_grad};
+use mlx_rs::{Array, Dtype};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::error::{Error, Result as MlxLlmResult};
+use crate::load_memory::read_safetensors_header;
+use crate::primitives::attention::{sdpa, AttnMask};
+use crate::primitives::gated_delta::{gated_delta_recurrence, CHUNKED_PREFILL_MIN_TOKENS};
+use crate::primitives::moe::ExpertLora;
+use crate::primitives::nn::{contiguous, sigmoid_fp32};
+use crate::primitives::rope::apply_rope;
+
+use super::{
+    qwen4, zeros3, DecoderLayer, DeltaInProj, Ffn, GatedDeltaNet, HorizGroup, Mixer, Mlp,
+    OutputNorm, PrecisionProfile, Qwen35Attention, Qwen35Config, Qwen35Model, Qwen35Stack,
+    Residual, TokenEmbedding,
+};
+
+/// Default sequence chunk size for tail `output_norm -> lm_head -> masked_cross_entropy` VJP so
+/// large vocabularies (e.g. 248k tokens) stay bounded in memory during long-sequence training.
+pub const DEFAULT_TAIL_CHUNK_TOKENS: usize = 128;
+
+/// Functional LoRA parameter map keyed by canonical PEFT 0.22 tensor names.
+pub type QwenLoraParams = HashMap<Rc<str>, Array>;
+
+/// Typed fail-closed errors surfaced by the differentiable Qwen MLX path and pre-load admission.
+#[derive(Debug, Error)]
+pub enum QwenTrainingError {
+    #[error("training contract validation failed: {0}")]
+    Contract(#[from] TrainingContractError),
+
+    #[error(
+        "insufficient memory for Qwen training before weight load: required {required_bytes} bytes \
+         (base={base_weights_bytes}, lora={lora_params_bytes}, grads={lora_grads_bytes}, \
+         optimizer={optimizer_state_bytes}, activations={activation_working_set_bytes}, \
+         reserve={runtime_reserve_bytes}) exceeds effective budget {effective_budget_bytes} bytes"
+    )]
+    InsufficientMemory {
+        required_bytes: u64,
+        effective_budget_bytes: u64,
+        base_weights_bytes: u64,
+        lora_params_bytes: u64,
+        lora_grads_bytes: u64,
+        optimizer_state_bytes: u64,
+        activation_working_set_bytes: u64,
+        runtime_reserve_bytes: u64,
+    },
+
+    #[error("non-bf16 or quantized base model refused for native LoRA training: {reason}")]
+    NonBf16BaseRefused { reason: String },
+
+    #[error("unsupported training configuration or model architecture: {reason}")]
+    Unsupported { reason: String },
+
+    #[error("invalid training batch or shape: {reason}")]
+    InvalidBatch { reason: String },
+
+    #[error(
+        "empty loss mask: at least one supervised/masked token with positive weight is required"
+    )]
+    EmptyLossMask,
+
+    #[error("mlx training backend error: {0}")]
+    Backend(#[from] Error),
+}
+
+impl From<mlx_rs::error::Exception> for QwenTrainingError {
+    fn from(e: mlx_rs::error::Exception) -> Self {
+        Self::Backend(Error::Mlx(e))
+    }
+}
+
+impl From<QwenTrainingError> for Error {
+    fn from(err: QwenTrainingError) -> Self {
+        match err {
+            QwenTrainingError::Backend(e) => e,
+            QwenTrainingError::NonBf16BaseRefused { .. }
+            | QwenTrainingError::Unsupported { .. } => Error::Unsupported(err.to_string()),
+            other => Error::Config(other.to_string()),
+        }
+    }
+}
+
+/// Pre-load memory breakdown computed from `config.json` and safetensors headers alone (zero weight
+/// payload bytes loaded).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QwenTrainingMemoryBreakdown {
+    /// Frozen bf16 text decoder base weights loaded into unified memory (excludes disk-backed
+    /// Qwen4 lookup tables, vision tower, and MTP head).
+    pub base_weights_bytes: u64,
+    /// Trainable LoRA master weights (F32).
+    pub lora_params_bytes: u64,
+    /// LoRA gradient buffers (F32).
+    pub lora_grads_bytes: u64,
+    /// AdamW optimizer states: first and second moments (F32, 2x `lora_params_bytes`).
+    pub optimizer_state_bytes: u64,
+    /// Checkpointed layer boundary states + one active layer recompute + chunked logits/loss
+    /// working set.
+    pub activation_working_set_bytes: u64,
+    /// Safety reserve for Metal/MLX runtime overhead, command buffers, and allocator slack.
+    pub runtime_reserve_bytes: u64,
+    /// Sum of all components above.
+    pub total_required_bytes: u64,
+    /// Effective memory budget (`min(job_spec.memory_budget_bytes, available_memory_bytes)`).
+    pub effective_budget_bytes: u64,
+    /// Count of resolved `(layer, projection)` LoRA targets.
+    pub target_projection_count: usize,
+    /// Total scalar count across all `lora_A` and `lora_B` tensors.
+    pub trainable_parameter_count: u64,
+}
+
+/// One resolved `(layer, QwenLoraProjection)` LoRA target with exact PEFT 0.22 keys and shapes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QwenLoraTargetEntry {
+    pub layer: usize,
+    pub projection: QwenLoraProjection,
+    pub rank: u32,
+    pub alpha: f64,
+    pub scale: f32,
+    pub in_features: usize,
+    pub out_features: usize,
+    pub num_experts: usize,
+    pub packed_rank: usize,
+    pub lora_a_key: Rc<str>,
+    pub lora_b_key: Rc<str>,
+}
+
+impl QwenLoraTargetEntry {
+    /// Expected `lora_A` shape (`[packed_rank, in_features]`).
+    pub fn lora_a_shape(&self) -> [i32; 2] {
+        [self.packed_rank as i32, self.in_features as i32]
+    }
+
+    /// Expected `lora_B` shape (`[out_features, packed_rank]`).
+    pub fn lora_b_shape(&self) -> [i32; 2] {
+        [self.out_features as i32, self.packed_rank as i32]
+    }
+
+    /// Total scalar count across `lora_A` and `lora_B`.
+    pub fn parameter_count(&self) -> Option<u64> {
+        let a = u64::try_from(self.packed_rank)
+            .ok()?
+            .checked_mul(u64::try_from(self.in_features).ok()?)?;
+        let b = u64::try_from(self.out_features)
+            .ok()?
+            .checked_mul(u64::try_from(self.packed_rank).ok()?)?;
+        a.checked_add(b)
+    }
+}
+
+/// Resolved, validated LoRA target plan binding `NativeTrainingJobSpec` / `LoraTrainingSpec` to a
+/// concrete Qwen4 or Qwen3.8 geometry.
+#[derive(Clone, Debug)]
+pub struct QwenLoraTargetPlan {
+    pub family: TrainingBaseFamily,
+    pub geometry: QwenAdapterGeometry,
+    pub init_seed: u64,
+    entries: Vec<QwenLoraTargetEntry>,
+    per_layer: Vec<Vec<usize>>,
+    key_index: HashMap<Rc<str>, (usize, bool)>,
+}
+
+impl QwenLoraTargetPlan {
+    /// Resolve and validate all LoRA targets from a [`NativeTrainingJobSpec`] and base geometry.
+    pub fn from_job_spec(
+        job_spec: &NativeTrainingJobSpec,
+        geometry: &QwenAdapterGeometry,
+    ) -> Result<Self, QwenTrainingError> {
+        job_spec.validate()?;
+        Self::resolve(job_spec.base.family, &job_spec.lora, geometry)
+    }
+
+    /// Resolve and validate all LoRA targets from a [`LoraTrainingSpec`], family, and geometry.
+    pub fn resolve(
+        family: TrainingBaseFamily,
+        lora: &LoraTrainingSpec,
+        geometry: &QwenAdapterGeometry,
+    ) -> Result<Self, QwenTrainingError> {
+        lora.validate(family)?;
+        match family {
+            TrainingBaseFamily::Qwen4Moe => {
+                if geometry.num_experts == 0 || geometry.model_type != "qwen4_moe_text" {
+                    return Err(QwenTrainingError::Unsupported {
+                        reason: format!(
+                            "Qwen4 training requires qwen4_moe_text with num_experts > 0, got `{}` (num_experts={})",
+                            geometry.model_type, geometry.num_experts
+                        ),
+                    });
+                }
+            }
+            TrainingBaseFamily::Qwen38Dense => {
+                if geometry.num_experts != 0
+                    || !matches!(geometry.model_type.as_str(), "qwen3_5_text" | "qwen3_5")
+                {
+                    return Err(QwenTrainingError::Unsupported {
+                        reason: format!(
+                            "Qwen3.8 training requires dense qwen3_5_text/qwen3_5 (num_experts=0), got `{}` (num_experts={})",
+                            geometry.model_type, geometry.num_experts
+                        ),
+                    });
+                }
+            }
+        }
+
+        let resolved = lora.resolve_target_specs_for_geometry(family, geometry)?;
+        if resolved.is_empty() {
+            return Err(QwenTrainingError::Unsupported {
+                reason: "resolved LoRA target set is empty for this model geometry".to_string(),
+            });
+        }
+
+        let mut entries = Vec::with_capacity(resolved.len());
+        let mut per_layer = vec![Vec::new(); geometry.num_hidden_layers];
+        let mut key_index = HashMap::with_capacity(resolved.len() * 2);
+
+        for target in resolved {
+            let lora_a_key: Rc<str> = Rc::from(target.lora_a_key.as_str());
+            let lora_b_key: Rc<str> = Rc::from(target.lora_b_key.as_str());
+            let entry_idx = entries.len();
+            per_layer[target.layer].push(entry_idx);
+            key_index.insert(Rc::clone(&lora_a_key), (entry_idx, true));
+            key_index.insert(Rc::clone(&lora_b_key), (entry_idx, false));
+            entries.push(QwenLoraTargetEntry {
+                layer: target.layer,
+                projection: target.projection,
+                rank: target.rank,
+                alpha: target.alpha,
+                scale: target.scale as f32,
+                in_features: target.in_features,
+                out_features: target.out_features,
+                num_experts: target.num_experts,
+                packed_rank: target.packed_rank,
+                lora_a_key,
+                lora_b_key,
+            });
+        }
+
+        Ok(Self {
+            family,
+            geometry: geometry.clone(),
+            init_seed: lora.init_seed,
+            entries,
+            per_layer,
+            key_index,
+        })
+    }
+
+    /// All resolved target entries in canonical `(layer, projection)` order.
+    pub fn entries(&self) -> &[QwenLoraTargetEntry] {
+        &self.entries
+    }
+
+    /// Indices into [`Self::entries`] for `layer`.
+    pub fn layer_entry_indices(&self, layer: usize) -> &[usize] {
+        self.per_layer.get(layer).map_or(&[], Vec::as_slice)
+    }
+
+    /// Total scalar count across all `lora_A` and `lora_B` tensors.
+    pub fn total_parameter_count(&self) -> Result<u64, QwenTrainingError> {
+        let mut total = 0u64;
+        for entry in &self.entries {
+            let count = entry
+                .parameter_count()
+                .ok_or_else(|| QwenTrainingError::Unsupported {
+                    reason: "LoRA parameter count overflow".to_string(),
+                })?;
+            total = total
+                .checked_add(count)
+                .ok_or_else(|| QwenTrainingError::Unsupported {
+                    reason: "LoRA total parameter count overflow".to_string(),
+                })?;
+        }
+        Ok(total)
+    }
+
+    /// Initialize deterministic PEFT LoRA parameters (`lora_A`: seeded Kaiming-uniform in `dtype`,
+    /// `lora_B`: zeros in `dtype`) materialized via [`MlxExecPolicy`].
+    pub fn init_params(&self, dtype: Dtype) -> Result<QwenLoraParams, QwenTrainingError> {
+        if !matches!(dtype, Dtype::Float32 | Dtype::Bfloat16 | Dtype::Float16) {
+            return Err(QwenTrainingError::Unsupported {
+                reason: format!("unsupported LoRA parameter dtype {dtype:?}"),
+            });
+        }
+        let mut rng = SplitMix64::new(self.init_seed);
+        let mut params = HashMap::with_capacity(self.entries.len() * 2);
+        for entry in &self.entries {
+            let a_len = entry.packed_rank * entry.in_features;
+            let bound = (1.0f64 / (entry.in_features.max(1) as f64)).sqrt() as f32;
+            let mut a_vals = Vec::with_capacity(a_len);
+            for _ in 0..a_len {
+                a_vals.push(rng.uniform_signed() * bound);
+            }
+            let a_arr = Array::from_slice(&a_vals, &entry.lora_a_shape());
+            let a_arr = if dtype == Dtype::Float32 {
+                a_arr
+            } else {
+                a_arr.as_dtype(dtype)?
+            };
+            let b_shape = entry.lora_b_shape();
+            let b_arr = Array::zeros::<f32>(&b_shape)?;
+            let b_arr = if dtype == Dtype::Float32 {
+                b_arr
+            } else {
+                b_arr.as_dtype(dtype)?
+            };
+            params.insert(Rc::clone(&entry.lora_a_key), a_arr);
+            params.insert(Rc::clone(&entry.lora_b_key), b_arr);
+        }
+        MlxExecPolicy::new()
+            .materialize_all(params.values())
+            .map_err(Error::from)?;
+        Ok(params)
+    }
+
+    /// Validate that `params` contains every expected PEFT key with exact shapes and float dtypes
+    /// (and no unexpected keys).
+    pub fn validate_params(&self, params: &QwenLoraParams) -> Result<(), QwenTrainingError> {
+        let expected_keys = self.entries.len() * 2;
+        if params.len() != expected_keys {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!(
+                    "LoRA parameter map has {} tensors, expected {} ({} targets)",
+                    params.len(),
+                    expected_keys,
+                    self.entries.len()
+                ),
+            });
+        }
+        for key in params.keys() {
+            if !self.key_index.contains_key(key) {
+                return Err(QwenTrainingError::InvalidBatch {
+                    reason: format!("unexpected LoRA parameter key `{key}`"),
+                });
+            }
+        }
+        for entry in &self.entries {
+            let a =
+                params
+                    .get(&entry.lora_a_key)
+                    .ok_or_else(|| QwenTrainingError::InvalidBatch {
+                        reason: format!("missing LoRA A parameter `{}`", entry.lora_a_key),
+                    })?;
+            let b =
+                params
+                    .get(&entry.lora_b_key)
+                    .ok_or_else(|| QwenTrainingError::InvalidBatch {
+                        reason: format!("missing LoRA B parameter `{}`", entry.lora_b_key),
+                    })?;
+            if a.shape() != entry.lora_a_shape() {
+                return Err(QwenTrainingError::InvalidBatch {
+                    reason: format!(
+                        "LoRA A `{}` shape {:?} disagrees with expected {:?}",
+                        entry.lora_a_key,
+                        a.shape(),
+                        entry.lora_a_shape()
+                    ),
+                });
+            }
+            if b.shape() != entry.lora_b_shape() {
+                return Err(QwenTrainingError::InvalidBatch {
+                    reason: format!(
+                        "LoRA B `{}` shape {:?} disagrees with expected {:?}",
+                        entry.lora_b_key,
+                        b.shape(),
+                        entry.lora_b_shape()
+                    ),
+                });
+            }
+            if a.dtype() != b.dtype()
+                || !matches!(a.dtype(), Dtype::Float32 | Dtype::Bfloat16 | Dtype::Float16)
+            {
+                return Err(QwenTrainingError::InvalidBatch {
+                    reason: format!(
+                        "LoRA pair `{}` / `{}` must share a supported float dtype, got {:?} and {:?}",
+                        entry.lora_a_key,
+                        entry.lora_b_key,
+                        a.dtype(),
+                        b.dtype()
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Export `params` into [`PeftTensorPayload`] records ready for
+    /// [`core_llm::training::write_peft_adapter`].
+    pub fn export_peft_payloads(
+        &self,
+        params: &QwenLoraParams,
+        export_dtype: SafetensorsDType,
+    ) -> Result<Vec<PeftTensorPayload>, QwenTrainingError> {
+        self.validate_params(params)?;
+        let mut payloads = Vec::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            let a = &params[&entry.lora_a_key];
+            let b = &params[&entry.lora_b_key];
+            payloads.push(PeftTensorPayload {
+                layer: entry.layer,
+                projection: entry.projection,
+                dtype: export_dtype,
+                rank: entry.rank,
+                in_features: entry.in_features,
+                out_features: entry.out_features,
+                lora_a_bytes: encode_array_bytes(a, export_dtype)?,
+                lora_b_bytes: encode_array_bytes(b, export_dtype)?,
+            });
+        }
+        Ok(payloads)
+    }
+}
+
+/// Execution options for [`QwenTrainingSession`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QwenDifferentiableOptions {
+    /// When `true` (default), runs per-layer reverse-mode checkpointing (`fallible_vjp`) so peak
+    /// activation memory is O(1) active layer instead of O(num_layers).
+    pub gradient_checkpointing: bool,
+    /// Sequence chunk width for the tail `output_norm -> lm_head -> loss` VJP (`0` = unchunked).
+    pub tail_chunk_tokens: usize,
+}
+
+impl Default for QwenDifferentiableOptions {
+    fn default() -> Self {
+        Self {
+            gradient_checkpointing: true,
+            tail_chunk_tokens: DEFAULT_TAIL_CHUNK_TOKENS,
+        }
+    }
+}
+
+/// Supervised / masked causal LM micro-batch for the differentiable Qwen path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QwenTrainingBatch {
+    /// Input token IDs `[B, S]` (`0 <= id < vocab_size`).
+    pub input_ids: Vec<Vec<i32>>,
+    /// Target next-token IDs `[B, S]` aligned with output positions `0..S`. Positions with
+    /// `loss_mask == 0.0` may hold `-100` or any sentinel and are ignored.
+    pub target_ids: Vec<Vec<i32>>,
+    /// Non-negative finite per-position loss weights `[B, S]`. At least one entry must be `> 0.0`.
+    pub loss_mask: Vec<Vec<f32>>,
+}
+
+impl QwenTrainingBatch {
+    /// Construct a single-sequence causal next-token batch from `tokens` (`len >= 2`) and
+    /// per-token `target_mask` aligned with `tokens[1..]` (`target_mask.len() == tokens.len() - 1`).
+    pub fn from_causal_sequence(
+        tokens: &[i32],
+        target_mask: &[bool],
+    ) -> Result<Self, QwenTrainingError> {
+        if tokens.len() < 2 {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!(
+                    "causal training sequence requires at least 2 tokens, got {}",
+                    tokens.len()
+                ),
+            });
+        }
+        if target_mask.len() != tokens.len() - 1 {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!(
+                    "target_mask length {} must equal tokens.len() - 1 ({})",
+                    target_mask.len(),
+                    tokens.len() - 1
+                ),
+            });
+        }
+        Ok(Self {
+            input_ids: vec![tokens[..tokens.len() - 1].to_vec()],
+            target_ids: vec![tokens[1..].to_vec()],
+            loss_mask: vec![target_mask
+                .iter()
+                .map(|&keep| if keep { 1.0f32 } else { 0.0f32 })
+                .collect()],
+        })
+    }
+
+    /// Validate batch dimensions, sequence length against `max_seq_len`, token ID bounds against
+    /// `vocab_size`, and non-empty finite non-negative `loss_mask`.
+    fn validate(
+        &self,
+        vocab_size: usize,
+        max_seq_len: usize,
+    ) -> Result<ValidatedBatch, QwenTrainingError> {
+        let batch = self.input_ids.len();
+        if batch == 0 {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: "training batch must contain at least one sequence".to_string(),
+            });
+        }
+        if self.target_ids.len() != batch || self.loss_mask.len() != batch {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!(
+                    "batch row count mismatch: input_ids={batch}, target_ids={}, loss_mask={}",
+                    self.target_ids.len(),
+                    self.loss_mask.len()
+                ),
+            });
+        }
+        let seq_len = self.input_ids[0].len();
+        if seq_len == 0 {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: "training sequence length must be >= 1".to_string(),
+            });
+        }
+        if seq_len > max_seq_len {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!(
+                    "training sequence length {seq_len} exceeds job max_seq_len {max_seq_len}"
+                ),
+            });
+        }
+        let vocab_i32 = i32::try_from(vocab_size).unwrap_or(i32::MAX);
+        let mut flat_inputs = Vec::with_capacity(batch * seq_len);
+        let mut flat_targets = Vec::with_capacity(batch * seq_len);
+        let mut flat_mask = Vec::with_capacity(batch * seq_len);
+        let mut mask_sum = 0.0f64;
+
+        for b in 0..batch {
+            if self.input_ids[b].len() != seq_len
+                || self.target_ids[b].len() != seq_len
+                || self.loss_mask[b].len() != seq_len
+            {
+                return Err(QwenTrainingError::InvalidBatch {
+                    reason: format!(
+                        "ragged training batch at row {b}: input={}, target={}, mask={} (expected {seq_len})",
+                        self.input_ids[b].len(),
+                        self.target_ids[b].len(),
+                        self.loss_mask[b].len()
+                    ),
+                });
+            }
+            for s in 0..seq_len {
+                let inp = self.input_ids[b][s];
+                if inp < 0 || inp >= vocab_i32 {
+                    return Err(QwenTrainingError::InvalidBatch {
+                        reason: format!(
+                            "input_ids[{b}][{s}] = {inp} is outside vocab range 0..{vocab_size}"
+                        ),
+                    });
+                }
+                let w = self.loss_mask[b][s];
+                if !w.is_finite() || w < 0.0 {
+                    return Err(QwenTrainingError::InvalidBatch {
+                        reason: format!(
+                            "loss_mask[{b}][{s}] = {w} must be finite and non-negative"
+                        ),
+                    });
+                }
+                let tgt = self.target_ids[b][s];
+                let safe_tgt = if w > 0.0 {
+                    if tgt < 0 || tgt >= vocab_i32 {
+                        return Err(QwenTrainingError::InvalidBatch {
+                            reason: format!(
+                                "target_ids[{b}][{s}] = {tgt} is outside vocab range 0..{vocab_size}"
+                            ),
+                        });
+                    }
+                    tgt
+                } else {
+                    0
+                };
+                flat_inputs.push(inp);
+                flat_targets.push(safe_tgt);
+                flat_mask.push(w);
+                mask_sum += f64::from(w);
+            }
+        }
+        if mask_sum <= 0.0 {
+            return Err(QwenTrainingError::EmptyLossMask);
+        }
+        Ok(ValidatedBatch {
+            seq_len: seq_len as i32,
+            input_ids_arr: Array::from_slice(&flat_inputs, &[batch as i32, seq_len as i32]),
+            target_ids_arr: Array::from_slice(&flat_targets, &[batch as i32, seq_len as i32]),
+            loss_mask_arr: Array::from_slice(&flat_mask, &[batch as i32, seq_len as i32]),
+            mask_weight_sum: mask_sum as f32,
+        })
+    }
+}
+
+struct ValidatedBatch {
+    seq_len: i32,
+    input_ids_arr: Array,
+    target_ids_arr: Array,
+    loss_mask_arr: Array,
+    mask_weight_sum: f32,
+}
+
+struct PreparedInputs {
+    h0: Array,
+    cos: Array,
+    sin: Array,
+    lookup_rows: Vec<(usize, Array)>,
+}
+
+/// Output of one differentiable forward + backward pass.
+#[derive(Debug)]
+pub struct QwenStepOutput {
+    /// Scalar masked cross-entropy loss (Float32).
+    pub loss: f32,
+    /// Gradients keyed identically to [`QwenLoraParams`] (same shapes and dtypes).
+    pub grads: QwenLoraParams,
+    /// Total positive loss mask weight (`sum(loss_mask)`).
+    pub mask_weight_sum: f32,
+}
+
+/// Compute exact pre-load training memory requirements for `snapshot_dir` + `job_spec` from
+/// `config.json` and safetensors headers ONLY (reads zero weight payload bytes).
+///
+/// Enforces:
+/// - `job_spec.validate()` and `base.validate_against_geometry`
+/// - bf16-base-only training (refuses GGUF, `quantization`/`quantization_config`, quantized
+///   `.scales`/`.biases`/`.comfy_quant`/`.weight_scale`/FP8/INT8 tensors, and non-BF16 matrix
+///   weights such as F16 or F32)
+/// - Exact target resolution via `job_spec.lora.resolve_targets_for_geometry`
+pub fn estimate_qwen_training_memory(
+    snapshot_dir: &Path,
+    job_spec: &NativeTrainingJobSpec,
+    batch_size: usize,
+    seq_len: usize,
+    available_memory_bytes: u64,
+) -> Result<QwenTrainingMemoryBreakdown, QwenTrainingError> {
+    job_spec.validate()?;
+    if batch_size == 0 || seq_len == 0 {
+        return Err(QwenTrainingError::InvalidBatch {
+            reason: format!("batch_size ({batch_size}) and seq_len ({seq_len}) must both be >= 1"),
+        });
+    }
+    if seq_len > job_spec.max_seq_len {
+        return Err(QwenTrainingError::InvalidBatch {
+            reason: format!(
+                "seq_len ({seq_len}) exceeds job max_seq_len ({})",
+                job_spec.max_seq_len
+            ),
+        });
+    }
+    if snapshot_dir
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+    {
+        return Err(QwenTrainingError::NonBf16BaseRefused {
+            reason: "GGUF single-file checkpoints are quantized/unsupported; native LoRA training requires a dense bf16 safetensors snapshot directory".to_string(),
+        });
+    }
+    if !snapshot_dir.is_dir() {
+        return Err(QwenTrainingError::NonBf16BaseRefused {
+            reason: format!(
+                "snapshot path `{}` is not a directory containing config.json and safetensors shards",
+                snapshot_dir.display()
+            ),
+        });
+    }
+
+    let config_path = snapshot_dir.join("config.json");
+    let config_bytes = std::fs::read(&config_path).map_err(|e| {
+        QwenTrainingError::Backend(Error::Config(format!(
+            "failed to read `{}`: {e}",
+            config_path.display()
+        )))
+    })?;
+    let config_sha256 = core_llm::training::sha256_bytes_hex(&config_bytes);
+    let config_json: Value = serde_json::from_slice(&config_bytes).map_err(|e| {
+        QwenTrainingError::Backend(Error::Config(format!(
+            "failed to parse `{}`: {e}",
+            config_path.display()
+        )))
+    })?;
+
+    let arch =
+        Architecture::from_config(&config_json).map_err(|e| QwenTrainingError::Unsupported {
+            reason: format!("unsupported model architecture in config.json: {e}"),
+        })?;
+    if arch != Architecture::Qwen35 {
+        return Err(QwenTrainingError::Unsupported {
+            reason: format!(
+                "native Qwen LoRA training supports Qwen4 / Qwen3.8 only, got `{}`",
+                arch.family()
+            ),
+        });
+    }
+    if core_llm::sensenova_loop::SenseNovaLoop::from_config(&config_json)
+        .map_err(|e| QwenTrainingError::Unsupported {
+            reason: e.to_string(),
+        })?
+        .is_some()
+    {
+        return Err(QwenTrainingError::Unsupported {
+            reason: "SenseNova Loop decoders are unsupported for Qwen LoRA training".to_string(),
+        });
+    }
+
+    // Refuse any quantization declaration in config.json.
+    let text_cfg = config_json.get("text_config").unwrap_or(&config_json);
+    for section in [&config_json, text_cfg] {
+        if section.get("quantization").is_some_and(|v| !v.is_null())
+            || section
+                .get("quantization_config")
+                .is_some_and(|v| !v.is_null())
+        {
+            return Err(QwenTrainingError::NonBf16BaseRefused {
+                reason: "config.json declares quantization metadata; native training requires an unquantized bf16 base".to_string(),
+            });
+        }
+    }
+    if let Some(dtype_str) = text_cfg
+        .get("dtype")
+        .or_else(|| text_cfg.get("torch_dtype"))
+        .or_else(|| config_json.get("dtype"))
+        .or_else(|| config_json.get("torch_dtype"))
+        .and_then(Value::as_str)
+    {
+        if dtype_str.trim() != "bfloat16" {
+            return Err(QwenTrainingError::NonBf16BaseRefused {
+                reason: format!(
+                    "config.json declares dtype `{dtype_str}`; native training requires `bfloat16`"
+                ),
+            });
+        }
+    }
+
+    let geometry = QwenAdapterGeometry::from_json_value(&config_json).map_err(|e| {
+        QwenTrainingError::Unsupported {
+            reason: format!("failed to parse Qwen geometry from config.json: {e}"),
+        }
+    })?;
+    job_spec
+        .base
+        .validate_against_geometry(&geometry, &config_sha256)?;
+
+    let qwen4_cfg =
+        Qwen4Moe::from_config(&config_json).map_err(|e| QwenTrainingError::Unsupported {
+            reason: format!("invalid Qwen4 config: {e}"),
+        })?;
+    let plan = QwenLoraTargetPlan::from_job_spec(job_spec, &geometry)?;
+
+    // Header-only scan of weight shards (skipping disk-backed Qwen4 lookup tables, vision, MTP).
+    let shards = list_decoder_safetensors_shards(snapshot_dir, qwen4_cfg.is_some())?;
+    if shards.is_empty() {
+        return Err(QwenTrainingError::NonBf16BaseRefused {
+            reason: format!(
+                "no safetensors shards found in `{}`",
+                snapshot_dir.display()
+            ),
+        });
+    }
+
+    let mut base_weights_bytes = 0u64;
+    let mut matrix_weight_count = 0usize;
+    for shard in &shards {
+        let header = read_safetensors_header(shard).map_err(|e| {
+            QwenTrainingError::Backend(Error::Config(format!(
+                "failed to read safetensors header `{}`: {e}",
+                shard.display()
+            )))
+        })?;
+        let obj = header.as_object().ok_or_else(|| {
+            QwenTrainingError::Backend(Error::Config(format!(
+                "safetensors header in `{}` is not a JSON object",
+                shard.display()
+            )))
+        })?;
+        for (name, info) in obj {
+            if name == "__metadata__" {
+                if info.get("_quantization_metadata").is_some() {
+                    return Err(QwenTrainingError::NonBf16BaseRefused {
+                        reason: format!(
+                            "shard `{}` declares `_quantization_metadata`; quantized bases are refused",
+                            shard.display()
+                        ),
+                    });
+                }
+                continue;
+            }
+            if is_table_tensor(name) || is_non_decoder_tensor(name) {
+                continue;
+            }
+            if is_quantized_tensor_name(name) {
+                return Err(QwenTrainingError::NonBf16BaseRefused {
+                    reason: format!(
+                        "quantized tensor `{name}` found in `{}`; native training requires a dense bf16 base",
+                        shard.display()
+                    ),
+                });
+            }
+            let dtype_str = info.get("dtype").and_then(Value::as_str).ok_or_else(|| {
+                QwenTrainingError::Backend(Error::Config(format!(
+                    "tensor `{name}` missing dtype in `{}`",
+                    shard.display()
+                )))
+            })?;
+            let shape = info.get("shape").and_then(Value::as_array).ok_or_else(|| {
+                QwenTrainingError::Backend(Error::Config(format!(
+                    "tensor `{name}` missing shape in `{}`",
+                    shard.display()
+                )))
+            })?;
+            if is_quantized_dtype(dtype_str) {
+                return Err(QwenTrainingError::NonBf16BaseRefused {
+                    reason: format!(
+                        "quantized dtype `{dtype_str}` on tensor `{name}`; native training requires a dense bf16 base"
+                    ),
+                });
+            }
+            // All 2-D and 3-D decoder matrices / embeddings / expert banks must be stored as BF16.
+            // 1-D vectors (such as GDN `A_log` / `dt_bias` / RMSNorm weights) may be BF16 or F32.
+            if shape.len() >= 2 {
+                if dtype_str != "BF16" {
+                    return Err(QwenTrainingError::NonBf16BaseRefused {
+                        reason: format!(
+                            "decoder weight `{name}` has dtype `{dtype_str}` (shape {shape:?}); native training enforces bf16-only bases"
+                        ),
+                    });
+                }
+                matrix_weight_count += 1;
+            } else if !matches!(dtype_str, "BF16" | "F32") {
+                return Err(QwenTrainingError::NonBf16BaseRefused {
+                    reason: format!(
+                        "decoder parameter `{name}` has unsupported dtype `{dtype_str}`; expected BF16 or F32"
+                    ),
+                });
+            }
+            let elem_bytes = safetensors_dtype_bytes(dtype_str).ok_or_else(|| {
+                QwenTrainingError::NonBf16BaseRefused {
+                    reason: format!("unsupported safetensors dtype `{dtype_str}` on `{name}`"),
+                }
+            })?;
+            let mut elems = 1u64;
+            for dim in shape {
+                let d = dim.as_u64().ok_or_else(|| {
+                    QwenTrainingError::Backend(Error::Config(format!(
+                        "invalid dimension in shape of `{name}`"
+                    )))
+                })?;
+                elems = elems.checked_mul(d).ok_or_else(mem_overflow)?;
+            }
+            let tensor_bytes = elems.checked_mul(elem_bytes).ok_or_else(mem_overflow)?;
+            base_weights_bytes = base_weights_bytes
+                .checked_add(tensor_bytes)
+                .ok_or_else(mem_overflow)?;
+        }
+    }
+    if matrix_weight_count == 0 {
+        return Err(QwenTrainingError::NonBf16BaseRefused {
+            reason: "snapshot contains no bf16 text decoder matrix weights".to_string(),
+        });
+    }
+
+    let trainable_parameter_count = plan.total_parameter_count()?;
+    let lora_params_bytes = trainable_parameter_count
+        .checked_mul(4)
+        .ok_or_else(mem_overflow)?;
+    let lora_grads_bytes = lora_params_bytes;
+    let optimizer_state_bytes = lora_params_bytes.checked_mul(2).ok_or_else(mem_overflow)?;
+
+    let activation_working_set_bytes =
+        estimate_checkpointed_activation_bytes(&geometry, qwen4_cfg.as_ref(), batch_size, seq_len)?;
+
+    // Runtime reserve: scales proportionally for tiny synthetic snapshots while giving real
+    // 27B/35B models a ~3.5-4 GiB headroom for Metal command buffers and MLX allocator slack.
+    let runtime_reserve_bytes = if base_weights_bytes < (64 << 20) {
+        base_weights_bytes / 4
+    } else {
+        (base_weights_bytes / 16).clamp(64 << 20, 4u64 << 30)
+    };
+
+    let total_required_bytes = base_weights_bytes
+        .checked_add(lora_params_bytes)
+        .and_then(|v| v.checked_add(lora_grads_bytes))
+        .and_then(|v| v.checked_add(optimizer_state_bytes))
+        .and_then(|v| v.checked_add(activation_working_set_bytes))
+        .and_then(|v| v.checked_add(runtime_reserve_bytes))
+        .ok_or_else(mem_overflow)?;
+
+    let effective_budget_bytes = job_spec.memory_budget_bytes.min(available_memory_bytes);
+
+    Ok(QwenTrainingMemoryBreakdown {
+        base_weights_bytes,
+        lora_params_bytes,
+        lora_grads_bytes,
+        optimizer_state_bytes,
+        activation_working_set_bytes,
+        runtime_reserve_bytes,
+        total_required_bytes,
+        effective_budget_bytes,
+        target_projection_count: plan.entries().len(),
+        trainable_parameter_count,
+    })
+}
+
+/// Pre-load training memory admission gate: calls [`estimate_qwen_training_memory`] and refuses
+/// with [`QwenTrainingError::InsufficientMemory`] (carrying the complete byte breakdown) BEFORE
+/// any weights are loaded whenever `total_required_bytes > effective_budget_bytes`.
+pub fn admit_qwen_training_before_load(
+    snapshot_dir: &Path,
+    job_spec: &NativeTrainingJobSpec,
+    batch_size: usize,
+    seq_len: usize,
+    available_memory_bytes: u64,
+) -> Result<QwenTrainingMemoryBreakdown, QwenTrainingError> {
+    let breakdown = estimate_qwen_training_memory(
+        snapshot_dir,
+        job_spec,
+        batch_size,
+        seq_len,
+        available_memory_bytes,
+    )?;
+    if breakdown.total_required_bytes > breakdown.effective_budget_bytes {
+        return Err(QwenTrainingError::InsufficientMemory {
+            required_bytes: breakdown.total_required_bytes,
+            effective_budget_bytes: breakdown.effective_budget_bytes,
+            base_weights_bytes: breakdown.base_weights_bytes,
+            lora_params_bytes: breakdown.lora_params_bytes,
+            lora_grads_bytes: breakdown.lora_grads_bytes,
+            optimizer_state_bytes: breakdown.optimizer_state_bytes,
+            activation_working_set_bytes: breakdown.activation_working_set_bytes,
+            runtime_reserve_bytes: breakdown.runtime_reserve_bytes,
+        });
+    }
+    Ok(breakdown)
+}
+
+/// Differentiable frozen-base LoRA session borrowing an immutable [`Qwen35Model`].
+pub struct QwenTrainingSession<'a> {
+    model: &'a Qwen35Model,
+    plan: QwenLoraTargetPlan,
+    base_dtype: Dtype,
+    max_seq_len: usize,
+    options: QwenDifferentiableOptions,
+}
+
+impl<'a> QwenTrainingSession<'a> {
+    /// Construct a production differentiable training session, enforcing bf16-base-only training
+    /// and validating the loaded [`Qwen35Model`] against `job_spec`.
+    pub fn new(
+        model: &'a Qwen35Model,
+        job_spec: &NativeTrainingJobSpec,
+        options: QwenDifferentiableOptions,
+    ) -> Result<Self, QwenTrainingError> {
+        Self::new_inner(model, job_spec, options, true)
+    }
+
+    /// Construct a differentiable training session that also permits a dense `Float32` reference
+    /// base model (used exclusively for exact f32 numerical parity proofs against reference
+    /// fixtures; still enforces all target, shape, unquantized, and non-adapter invariants).
+    #[cfg(any(test, feature = "model-inference-proof"))]
+    pub fn new_for_reference_proof(
+        model: &'a Qwen35Model,
+        job_spec: &NativeTrainingJobSpec,
+        options: QwenDifferentiableOptions,
+    ) -> Result<Self, QwenTrainingError> {
+        Self::new_inner(model, job_spec, options, false)
+    }
+
+    fn new_inner(
+        model: &'a Qwen35Model,
+        job_spec: &NativeTrainingJobSpec,
+        options: QwenDifferentiableOptions,
+        enforce_bf16_base: bool,
+    ) -> Result<Self, QwenTrainingError> {
+        job_spec.validate()?;
+        if model.is_quantized() || model.resident_quant.is_some() {
+            return Err(QwenTrainingError::NonBf16BaseRefused {
+                reason: "quantized Qwen35Model is refused; native LoRA training requires a dense bf16 base".to_string(),
+            });
+        }
+        if model.is_prism() {
+            return Err(QwenTrainingError::NonBf16BaseRefused {
+                reason: "Prism ternary Qwen35Model is refused; native LoRA training requires a dense bf16 base".to_string(),
+            });
+        }
+        if model.native_projections {
+            return Err(QwenTrainingError::NonBf16BaseRefused {
+                reason: "native-packed (FP8/ConvRot) Qwen35Model is refused; native LoRA training requires a dense bf16 base".to_string(),
+            });
+        }
+        if model.cfg.sensenova_loop.is_some() {
+            return Err(QwenTrainingError::Unsupported {
+                reason: "SenseNova Loop decoders are unsupported for native Qwen LoRA training"
+                    .to_string(),
+            });
+        }
+        let Qwen35Stack::Resident(layers) = &model.stack else {
+            return Err(QwenTrainingError::Unsupported {
+                reason: "native Qwen LoRA training requires a resident decoder stack (Sequential residency is unsupported)".to_string(),
+            });
+        };
+        if model.adapter_workspace_per_token != 0 || layers.iter().any(layer_has_attached_adapters)
+        {
+            return Err(QwenTrainingError::Unsupported {
+                reason: "clear any installed inference LoRA adapters before starting a differentiable training session".to_string(),
+            });
+        }
+
+        let Some(lm_head) = &model.lm_head else {
+            return Err(QwenTrainingError::Unsupported {
+                reason: "headless Qwen35Model (`lm_head` absent) is unsupported for native LoRA training"
+                    .to_string(),
+            });
+        };
+
+        let base_dtype = inspect_loaded_base_dtype(model, lm_head, layers)?;
+        if enforce_bf16_base {
+            if base_dtype != Dtype::Bfloat16 {
+                return Err(QwenTrainingError::NonBf16BaseRefused {
+                    reason: format!(
+                        "loaded Qwen35Model base matrix dtype is {base_dtype:?}; native training enforces bf16-base-only"
+                    ),
+                });
+            }
+        } else if !matches!(base_dtype, Dtype::Bfloat16 | Dtype::Float32) {
+            return Err(QwenTrainingError::NonBf16BaseRefused {
+                reason: format!(
+                    "reference proof requires BF16 or F32 base model, got {base_dtype:?}"
+                ),
+            });
+        }
+
+        let geometry = geometry_from_qwen35_config(&model.cfg);
+        let plan = QwenLoraTargetPlan::from_job_spec(job_spec, &geometry)?;
+        if layers.len() != geometry.num_hidden_layers {
+            return Err(QwenTrainingError::Unsupported {
+                reason: format!(
+                    "loaded layer count {} disagrees with config num_hidden_layers {}",
+                    layers.len(),
+                    geometry.num_hidden_layers
+                ),
+            });
+        }
+
+        Ok(Self {
+            model,
+            plan,
+            base_dtype,
+            max_seq_len: job_spec.max_seq_len,
+            options,
+        })
+    }
+
+    /// The resolved LoRA target plan.
+    pub fn plan(&self) -> &QwenLoraTargetPlan {
+        &self.plan
+    }
+
+    /// The inspected dense base weight dtype of the loaded [`Qwen35Model`].
+    pub fn base_dtype(&self) -> Dtype {
+        self.base_dtype
+    }
+
+    /// Initialize LoRA parameters in `dtype` (typically `Dtype::Float32` master weights).
+    pub fn init_params(&self, dtype: Dtype) -> Result<QwenLoraParams, QwenTrainingError> {
+        self.plan.init_params(dtype)
+    }
+
+    /// Export trained LoRA parameters as [`PeftTensorPayload`]s for `write_peft_adapter`.
+    pub fn export_peft_payloads(
+        &self,
+        params: &QwenLoraParams,
+        export_dtype: SafetensorsDType,
+    ) -> Result<Vec<PeftTensorPayload>, QwenTrainingError> {
+        self.plan.export_peft_payloads(params, export_dtype)
+    }
+
+    /// Run a differentiable forward pass returning `[B, S, vocab]` logits (materialized via
+    /// [`MlxExecPolicy`]).
+    pub fn forward_logits(
+        &self,
+        batch: &QwenTrainingBatch,
+        params: &QwenLoraParams,
+    ) -> Result<Array, QwenTrainingError> {
+        self.plan.validate_params(params)?;
+        let validated = batch.validate(self.model.cfg.vocab_size as usize, self.max_seq_len)?;
+        let logits = with_op_mode(
+            OpMode::Composable,
+            || -> Result<Array, QwenTrainingError> {
+                let prep = self.prepare_inputs(batch, &validated)?;
+                let h_last =
+                    self.run_all_layers(&prep.h0, &prep.cos, &prep.sin, &prep.lookup_rows, params)?;
+                let normed = self.model.output_norm(&h_last)?;
+                let logits = self.model.language_head()?.forward(&normed)?;
+                Ok(logits)
+            },
+        )?;
+        MlxExecPolicy::new()
+            .materialize(&logits)
+            .map_err(Error::from)?;
+        Ok(logits)
+    }
+
+    /// Compute scalar masked cross-entropy loss without computing gradients.
+    pub fn masked_loss(
+        &self,
+        batch: &QwenTrainingBatch,
+        params: &QwenLoraParams,
+    ) -> Result<f32, QwenTrainingError> {
+        self.plan.validate_params(params)?;
+        let validated = batch.validate(self.model.cfg.vocab_size as usize, self.max_seq_len)?;
+        let loss_arr = with_op_mode(
+            OpMode::Composable,
+            || -> Result<Array, QwenTrainingError> {
+                let prep = self.prepare_inputs(batch, &validated)?;
+                let h_last =
+                    self.run_all_layers(&prep.h0, &prep.cos, &prep.sin, &prep.lookup_rows, params)?;
+                self.tail_masked_ce_loss(&h_last, &validated)
+            },
+        )?;
+        MlxExecPolicy::new()
+            .materialize(&loss_arr)
+            .map_err(Error::from)?;
+        Ok(loss_arr.item::<f32>())
+    }
+
+    /// Compute masked cross-entropy loss and exact gradients with respect to every LoRA parameter
+    /// tensor in `params`. Honors `options.gradient_checkpointing` (per-layer reverse-mode
+    /// `fallible_vjp` when `true`, whole-graph `keyed_value_and_grad` when `false`).
+    pub fn value_and_grad(
+        &self,
+        batch: &QwenTrainingBatch,
+        params: &QwenLoraParams,
+    ) -> Result<QwenStepOutput, QwenTrainingError> {
+        self.plan.validate_params(params)?;
+        let validated = batch.validate(self.model.cfg.vocab_size as usize, self.max_seq_len)?;
+        with_op_mode(OpMode::Composable, || {
+            if self.options.gradient_checkpointing {
+                self.value_and_grad_checkpointed(batch, &validated, params)
+            } else {
+                self.value_and_grad_whole_graph(batch, &validated, params)
+            }
+        })
+    }
+
+    /// Compute a SHA-256 digest over the exact raw bytes of every frozen base tensor held by
+    /// `self.model` (embeddings, stream mixers, lookup tables' projections/norms/conv, sparse
+    /// indexers, routers, expert banks, shared experts, GDN, attention, norms, lm_head).
+    pub fn frozen_base_digest(&self) -> Result<String, QwenTrainingError> {
+        let mut arrays = Vec::new();
+        self.model.embed_tokens.push_arrays(&mut arrays);
+        if let Some(streams) = &self.model.streams {
+            streams.push_arrays(&mut arrays);
+        }
+        let Qwen35Stack::Resident(layers) = &self.model.stack else {
+            return Err(QwenTrainingError::Unsupported {
+                reason: "frozen_base_digest requires a resident decoder stack".to_string(),
+            });
+        };
+        let mut groups = Vec::new();
+        for layer in layers {
+            layer.push_param_groups(&mut groups);
+        }
+        for group in groups {
+            arrays.extend(group);
+        }
+        match &self.model.norm {
+            OutputNorm::Rms(w) => arrays.push(w.clone()),
+            OutputNorm::Streams(m) => m.push_arrays(&mut arrays),
+        }
+        if let Some(head) = &self.model.lm_head {
+            head.push_arrays(&mut arrays);
+        }
+        let mut hasher = Sha256::new();
+        hasher.update((arrays.len() as u64).to_le_bytes());
+        for arr in &arrays {
+            let c = contiguous(arr)?;
+            MlxExecPolicy::new().materialize(&c).map_err(Error::from)?;
+            hasher.update((c.ndim() as u64).to_le_bytes());
+            for &dim in c.shape() {
+                hasher.update((dim as i64).to_le_bytes());
+            }
+            hasher.update([dtype_tag(c.dtype())]);
+            hash_array_raw_bytes(&c, &mut hasher)?;
+        }
+        Ok(format!("sha256:{:x}", hasher.finalize()))
+    }
+
+    /// Prepare frozen input embeddings `h0` (expanded across Qwen4 residual streams when applicable),
+    /// RoPE `(cos, sin)`, and pre-read Qwen4 disk lookup rows (read once before autograd/recompute).
+    fn prepare_inputs(
+        &self,
+        batch: &QwenTrainingBatch,
+        validated: &ValidatedBatch,
+    ) -> Result<PreparedInputs, QwenTrainingError> {
+        let dt = self.base_dtype;
+        let h_embed = self
+            .model
+            .embed_tokens
+            .forward(&validated.input_ids_arr)?
+            .as_dtype(dt)?;
+        let h0 = match &self.model.streams {
+            Some(streams) => qwen4::copy_to_streams(&h_embed, streams.count())?,
+            None => h_embed,
+        };
+        let (cos, sin) = self.model.rope.cos_sin(validated.seq_len, 0, dt)?;
+        let lookup_rows = match &self.model.streams {
+            Some(streams) => streams.preload_lookup_rows(&batch.input_ids, dt)?,
+            None => Vec::new(),
+        };
+        let mut to_eval: Vec<&Array> = vec![&h0, &cos, &sin];
+        for (_, rows) in &lookup_rows {
+            to_eval.push(rows);
+        }
+        MlxExecPolicy::new()
+            .materialize_all(to_eval)
+            .map_err(Error::from)?;
+        Ok(PreparedInputs {
+            h0,
+            cos,
+            sin,
+            lookup_rows,
+        })
+    }
+
+    fn run_all_layers(
+        &self,
+        h0: &Array,
+        cos: &Array,
+        sin: &Array,
+        lookup_rows: &[(usize, Array)],
+        params: &QwenLoraParams,
+    ) -> Result<Array, QwenTrainingError> {
+        let Qwen35Stack::Resident(layers) = &self.model.stack else {
+            unreachable!("validated in constructor");
+        };
+        let mut h = h0.clone();
+        for (layer_idx, layer) in layers.iter().enumerate() {
+            let overlay = self.layer_overlay_from_map(layer_idx, params)?;
+            h = self.run_one_layer(layer_idx, layer, &h, cos, sin, lookup_rows, &overlay)?;
+        }
+        Ok(h)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_one_layer(
+        &self,
+        layer_idx: usize,
+        layer: &DecoderLayer,
+        h_in: &Array,
+        cos: &Array,
+        sin: &Array,
+        lookup_rows: &[(usize, Array)],
+        overlay: &LayerLoraOverlay<'_>,
+    ) -> Result<Array, QwenTrainingError> {
+        let x = match &self.model.streams {
+            Some(streams) => {
+                streams.apply_preloaded_lookups(layer_idx, h_in, lookup_rows, self.model.eps)?
+            }
+            None => h_in.clone(),
+        };
+        forward_layer_differentiable(layer, &x, cos, sin, overlay).map_err(QwenTrainingError::from)
+    }
+
+    fn layer_overlay_from_map<'p>(
+        &self,
+        layer_idx: usize,
+        params: &'p QwenLoraParams,
+    ) -> Result<LayerLoraOverlay<'p>, QwenTrainingError> {
+        let mut overlay = LayerLoraOverlay::default();
+        for &entry_idx in self.plan.layer_entry_indices(layer_idx) {
+            let entry = &self.plan.entries[entry_idx];
+            let a =
+                params
+                    .get(&entry.lora_a_key)
+                    .ok_or_else(|| QwenTrainingError::InvalidBatch {
+                        reason: format!("missing LoRA A parameter `{}`", entry.lora_a_key),
+                    })?;
+            let b =
+                params
+                    .get(&entry.lora_b_key)
+                    .ok_or_else(|| QwenTrainingError::InvalidBatch {
+                        reason: format!("missing LoRA B parameter `{}`", entry.lora_b_key),
+                    })?;
+            overlay.insert(entry, a, b)?;
+        }
+        Ok(overlay)
+    }
+
+    fn tail_masked_ce_loss(
+        &self,
+        h_last: &Array,
+        validated: &ValidatedBatch,
+    ) -> Result<Array, QwenTrainingError> {
+        let normed = self.model.output_norm(h_last)?;
+        let logits = self.model.language_head()?.forward(&normed)?;
+        masked_cross_entropy_loss(&logits, &validated.target_ids_arr, &validated.loss_mask_arr)
+    }
+
+    /// Whole-graph `keyed_value_and_grad` across all layers (uncheckpointed).
+    fn value_and_grad_whole_graph(
+        &self,
+        batch: &QwenTrainingBatch,
+        validated: &ValidatedBatch,
+        params: &QwenLoraParams,
+    ) -> Result<QwenStepOutput, QwenTrainingError> {
+        let prep = self.prepare_inputs(batch, validated)?;
+        let loss_fn = |p: QwenLoraParams, _: i32| -> MlxResult<Vec<Array>> {
+            let h_last = self
+                .run_all_layers(&prep.h0, &prep.cos, &prep.sin, &prep.lookup_rows, &p)
+                .map_err(mlx_err)?;
+            let loss = self
+                .tail_masked_ce_loss(&h_last, validated)
+                .map_err(mlx_err)?;
+            Ok(vec![loss])
+        };
+        let mut vg = keyed_value_and_grad(loss_fn);
+        let (values, grads) = vg(params.clone(), 0)?;
+        let loss_arr = values
+            .into_iter()
+            .next()
+            .ok_or_else(|| QwenTrainingError::Backend(Error::Msg("empty loss output".into())))?;
+        MlxExecPolicy::new()
+            .materialize_all(std::iter::once(&loss_arr).chain(grads.values()))
+            .map_err(Error::from)?;
+        Ok(QwenStepOutput {
+            loss: loss_arr.item::<f32>(),
+            grads,
+            mask_weight_sum: validated.mask_weight_sum,
+        })
+    }
+
+    /// Per-layer reverse-mode gradient checkpointed backward (`fallible_vjp`) + sequence-chunked
+    /// tail loss VJP: peak activation memory is O(1) active layer regardless of decoder depth.
+    fn value_and_grad_checkpointed(
+        &self,
+        batch: &QwenTrainingBatch,
+        validated: &ValidatedBatch,
+        params: &QwenLoraParams,
+    ) -> Result<QwenStepOutput, QwenTrainingError> {
+        let Qwen35Stack::Resident(layers) = &self.model.stack else {
+            unreachable!("validated in constructor");
+        };
+        let PreparedInputs {
+            h0,
+            cos,
+            sin,
+            lookup_rows,
+        } = self.prepare_inputs(batch, validated)?;
+
+        // 1. Forward pass: materialize and retain only each layer's input boundary state.
+        let mut saved = Vec::with_capacity(layers.len() + 1);
+        saved.push(h0);
+        for (layer_idx, layer) in layers.iter().enumerate() {
+            let overlay = self.layer_overlay_from_map(layer_idx, params)?;
+            let h_next = self.run_one_layer(
+                layer_idx,
+                layer,
+                &saved[layer_idx],
+                &cos,
+                &sin,
+                &lookup_rows,
+                &overlay,
+            )?;
+            MlxExecPolicy::new()
+                .materialize(&h_next)
+                .map_err(Error::from)?;
+            saved.push(h_next);
+        }
+
+        // 2. Tail loss + cotangent dL/dh_L (sequence-chunked when S > tail_chunk_tokens).
+        let h_last = saved.pop().expect("saved contains h_L");
+        let (loss, mut cotangent) = self.tail_loss_and_vjp(&h_last, validated)?;
+
+        // 3. Reverse pass: recompute one layer at a time inside `fallible_vjp`.
+        let mut out_grads: QwenLoraParams = HashMap::with_capacity(params.len());
+        for layer_idx in (0..layers.len()).rev() {
+            let h_in = saved.pop().expect("saved contains h_l");
+            let entry_indices = self.plan.layer_entry_indices(layer_idx);
+            let mut primals = Vec::with_capacity(1 + entry_indices.len() * 2);
+            primals.push(h_in);
+            for &entry_idx in entry_indices {
+                let entry = &self.plan.entries[entry_idx];
+                primals.push(params[&entry.lora_a_key].clone());
+                primals.push(params[&entry.lora_b_key].clone());
+            }
+
+            let layer = &layers[layer_idx];
+            let (_, grads) = fallible_vjp(
+                |xs: &[Array]| -> MlxResult<Vec<Array>> {
+                    let mut overlay = LayerLoraOverlay::default();
+                    for (slot, &entry_idx) in entry_indices.iter().enumerate() {
+                        let entry = &self.plan.entries[entry_idx];
+                        let a = &xs[1 + slot * 2];
+                        let b = &xs[1 + slot * 2 + 1];
+                        overlay.insert(entry, a, b).map_err(mlx_err)?;
+                    }
+                    let out = self
+                        .run_one_layer(layer_idx, layer, &xs[0], &cos, &sin, &lookup_rows, &overlay)
+                        .map_err(mlx_err)?;
+                    Ok(vec![out])
+                },
+                &primals,
+                std::slice::from_ref(&cotangent),
+            )?;
+
+            let mut grad_iter = grads.into_iter();
+            let next_cotangent = grad_iter.next().ok_or_else(|| {
+                QwenTrainingError::Backend(Error::Msg(format!(
+                    "qwen training: layer {layer_idx} vjp returned no input cotangent"
+                )))
+            })?;
+            let mut layer_grads = Vec::with_capacity(entry_indices.len() * 2);
+            for &entry_idx in entry_indices {
+                let entry = &self.plan.entries[entry_idx];
+                let ga = grad_iter.next().ok_or_else(|| {
+                    QwenTrainingError::Backend(Error::Msg(format!(
+                        "qwen training: missing grad for `{}`",
+                        entry.lora_a_key
+                    )))
+                })?;
+                let gb = grad_iter.next().ok_or_else(|| {
+                    QwenTrainingError::Backend(Error::Msg(format!(
+                        "qwen training: missing grad for `{}`",
+                        entry.lora_b_key
+                    )))
+                })?;
+                layer_grads.push((Rc::clone(&entry.lora_a_key), ga));
+                layer_grads.push((Rc::clone(&entry.lora_b_key), gb));
+            }
+            let mut to_eval: Vec<&Array> = layer_grads.iter().map(|(_, g)| g).collect();
+            if layer_idx > 0 {
+                to_eval.push(&next_cotangent);
+            }
+            MlxExecPolicy::new()
+                .materialize_all(to_eval)
+                .map_err(Error::from)?;
+            cotangent = next_cotangent;
+            out_grads.extend(layer_grads);
+        }
+
+        Ok(QwenStepOutput {
+            loss,
+            grads: out_grads,
+            mask_weight_sum: validated.mask_weight_sum,
+        })
+    }
+
+    /// Position-wise tail `output_norm -> lm_head -> masked_cross_entropy` forward + VJP, chunked
+    /// along the sequence axis so peak logits memory stays O(`tail_chunk_tokens * vocab_size`).
+    fn tail_loss_and_vjp(
+        &self,
+        h_last: &Array,
+        validated: &ValidatedBatch,
+    ) -> Result<(f32, Array), QwenTrainingError> {
+        let s = validated.seq_len;
+        let chunk = self.options.tail_chunk_tokens as i32;
+        if chunk <= 0 || s <= chunk {
+            let (values, grads) = fallible_vjp(
+                |xs: &[Array]| -> MlxResult<Vec<Array>> {
+                    let loss = self
+                        .tail_masked_ce_loss(&xs[0], validated)
+                        .map_err(mlx_err)?;
+                    Ok(vec![loss])
+                },
+                std::slice::from_ref(h_last),
+                &[Array::from_f32(1.0)],
+            )?;
+            let loss_arr = &values[0];
+            let cotangent = grads.into_iter().next().ok_or_else(|| {
+                QwenTrainingError::Backend(Error::Msg("tail vjp returned no cotangent".into()))
+            })?;
+            MlxExecPolicy::new()
+                .materialize_all([loss_arr, &cotangent])
+                .map_err(Error::from)?;
+            return Ok((loss_arr.item::<f32>(), cotangent));
+        }
+
+        let inv_total = 1.0f32 / validated.mask_weight_sum;
+        let mut total_loss = 0.0f64;
+        let mut grad_chunks = Vec::new();
+        let mut start = 0;
+        while start < s {
+            let end = (start + chunk).min(s);
+            let h_chunk = h_last.try_index((.., start..end, ..))?;
+            let t_chunk = validated.target_ids_arr.try_index((.., start..end))?;
+            let m_chunk = validated.loss_mask_arr.try_index((.., start..end))?;
+            let (values, grads) = fallible_vjp(
+                |xs: &[Array]| -> MlxResult<Vec<Array>> {
+                    let normed = self.model.output_norm(&xs[0]).map_err(mlx_err)?;
+                    let logits = self
+                        .model
+                        .language_head()
+                        .map_err(mlx_err)?
+                        .forward(&normed)
+                        .map_err(mlx_err)?;
+                    let weighted_nll =
+                        masked_cross_entropy_sum(&logits, &t_chunk, &m_chunk).map_err(mlx_err)?;
+                    let scaled = multiply(&weighted_nll, Array::from_f32(inv_total))?;
+                    Ok(vec![scaled])
+                },
+                &[h_chunk],
+                &[Array::from_f32(1.0)],
+            )?;
+            let chunk_loss = &values[0];
+            let chunk_grad = grads.into_iter().next().ok_or_else(|| {
+                QwenTrainingError::Backend(Error::Msg(
+                    "chunked tail vjp returned no cotangent".into(),
+                ))
+            })?;
+            MlxExecPolicy::new()
+                .materialize_all([chunk_loss, &chunk_grad])
+                .map_err(Error::from)?;
+            total_loss += f64::from(chunk_loss.item::<f32>());
+            grad_chunks.push(chunk_grad);
+            start = end;
+        }
+        let refs: Vec<&Array> = grad_chunks.iter().collect();
+        let cotangent = concatenate_axis(&refs, 1)?;
+        MlxExecPolicy::new()
+            .materialize(&cotangent)
+            .map_err(Error::from)?;
+        Ok((total_loss as f32, cotangent))
+    }
+}
+
+/// Compute global L2 norm across all gradients in `grads` (evaluated in f64 on host after
+/// materialization via [`MlxExecPolicy`]).
+pub fn global_grad_norm(grads: &QwenLoraParams) -> Result<f64, QwenTrainingError> {
+    let mut keys: Vec<&Rc<str>> = grads.keys().collect();
+    keys.sort();
+    let mut sq_sums = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let g = grads[*key].as_dtype(Dtype::Float32)?;
+        let sq = sum(&multiply(&g, &g)?, None)?;
+        sq_sums.push(sq);
+    }
+    MlxExecPolicy::new()
+        .materialize_all(sq_sums.iter())
+        .map_err(Error::from)?;
+    let mut total_sq = 0.0f64;
+    for sq in &sq_sums {
+        let v = f64::from(sq.item::<f32>());
+        if !v.is_finite() {
+            return Ok(f64::NAN);
+        }
+        total_sq += v;
+    }
+    Ok(total_sq.sqrt())
+}
+
+/// Numerically stable masked cross-entropy loss in `Float32`:
+/// `sum(loss_mask * (-log_softmax(logits)[target_ids])) / sum(loss_mask)`.
+pub fn masked_cross_entropy_loss(
+    logits: &Array,
+    target_ids: &Array,
+    loss_mask: &Array,
+) -> Result<Array, QwenTrainingError> {
+    let weighted_sum = masked_cross_entropy_sum(logits, target_ids, loss_mask)?;
+    let mask_f32 = loss_mask.as_dtype(Dtype::Float32)?;
+    let denom = sum(&mask_f32, None)?;
+    Ok(divide(&weighted_sum, &denom)?)
+}
+
+fn masked_cross_entropy_sum(
+    logits: &Array,
+    target_ids: &Array,
+    loss_mask: &Array,
+) -> Result<Array, QwenTrainingError> {
+    let logits_f32 = logits.as_dtype(Dtype::Float32)?;
+    let lp = log_softmax(&logits_f32, -1)?;
+    let idx = target_ids.expand_dims(-1)?;
+    let picked = take_along_axis(&lp, &idx, -1)?.squeeze_axes(&[-1])?;
+    let nll = negative(&picked)?;
+    let mask_f32 = loss_mask.as_dtype(Dtype::Float32)?;
+    Ok(sum(&multiply(&nll, &mask_f32)?, None)?)
+}
+
+// -------------------------------------------------------------------------------------------------
+// Functional per-layer LoRA overlay & immutable-base differentiable layer forward
+// -------------------------------------------------------------------------------------------------
+
+type LoraRef<'a> = (&'a Array, &'a Array, f32);
+
+#[derive(Default)]
+struct LayerLoraOverlay<'a> {
+    // Full-attention projections
+    q_proj: Option<LoraRef<'a>>,
+    k_proj: Option<LoraRef<'a>>,
+    v_proj: Option<LoraRef<'a>>,
+    o_proj: Option<LoraRef<'a>>,
+    // Gated DeltaNet linear-attention projections
+    in_proj_qkv: Option<LoraRef<'a>>,
+    in_proj_z: Option<LoraRef<'a>>,
+    in_proj_a: Option<LoraRef<'a>>,
+    in_proj_b: Option<LoraRef<'a>>,
+    out_proj: Option<LoraRef<'a>>,
+    // Dense MLP (Qwen3.8)
+    mlp_gate: Option<LoraRef<'a>>,
+    mlp_up: Option<LoraRef<'a>>,
+    mlp_down: Option<LoraRef<'a>>,
+    // MoE shared expert (Qwen4)
+    shared_gate: Option<LoraRef<'a>>,
+    shared_up: Option<LoraRef<'a>>,
+    shared_down: Option<LoraRef<'a>>,
+    // MoE routed experts (Qwen4)
+    experts_gate_up: Option<ExpertLora>,
+    experts_down: Option<ExpertLora>,
+}
+
+impl<'a> LayerLoraOverlay<'a> {
+    fn insert(
+        &mut self,
+        entry: &QwenLoraTargetEntry,
+        a: &'a Array,
+        b: &'a Array,
+    ) -> Result<(), QwenTrainingError> {
+        use QwenLoraProjection as P;
+        match entry.projection {
+            P::SelfAttnQProj => self.q_proj = Some((a, b, entry.scale)),
+            P::SelfAttnKProj => self.k_proj = Some((a, b, entry.scale)),
+            P::SelfAttnVProj => self.v_proj = Some((a, b, entry.scale)),
+            P::SelfAttnOProj => self.o_proj = Some((a, b, entry.scale)),
+            P::LinearAttnInProjQkv => self.in_proj_qkv = Some((a, b, entry.scale)),
+            P::LinearAttnInProjZ => self.in_proj_z = Some((a, b, entry.scale)),
+            P::LinearAttnInProjA => self.in_proj_a = Some((a, b, entry.scale)),
+            P::LinearAttnInProjB => self.in_proj_b = Some((a, b, entry.scale)),
+            P::LinearAttnOutProj => self.out_proj = Some((a, b, entry.scale)),
+            P::MlpGateProj => self.mlp_gate = Some((a, b, entry.scale)),
+            P::MlpUpProj => self.mlp_up = Some((a, b, entry.scale)),
+            P::MlpDownProj => self.mlp_down = Some((a, b, entry.scale)),
+            P::MlpSharedExpertGateProj => self.shared_gate = Some((a, b, entry.scale)),
+            P::MlpSharedExpertUpProj => self.shared_up = Some((a, b, entry.scale)),
+            P::MlpSharedExpertDownProj => self.shared_down = Some((a, b, entry.scale)),
+            P::MlpExpertsGateUpProj => {
+                self.experts_gate_up = Some(ExpertLora::new(
+                    a,
+                    b,
+                    entry.num_experts as i32,
+                    entry.rank as i32,
+                    entry.scale,
+                )?);
+            }
+            P::MlpExpertsDownProj => {
+                self.experts_down = Some(ExpertLora::new(
+                    a,
+                    b,
+                    entry.num_experts as i32,
+                    entry.rank as i32,
+                    entry.scale,
+                )?);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn add_lora_residual(x: &Array, base: Array, lora: Option<LoraRef<'_>>) -> MlxLlmResult<Array> {
+    let Some((lora_a, lora_b, scale)) = lora else {
+        return Ok(base);
+    };
+    if scale == 0.0 {
+        return Ok(base);
+    }
+    let x_a = if x.dtype() == lora_a.dtype() {
+        x.clone()
+    } else {
+        x.as_dtype(lora_a.dtype())?
+    };
+    let low = matmul(&x_a, lora_a.t())?;
+    let delta = matmul(&low, lora_b.t())?;
+    let scaled = multiply(&delta, Array::from_f32(scale).as_dtype(delta.dtype())?)?;
+    let residual = if scaled.dtype() == base.dtype() {
+        scaled
+    } else {
+        scaled.as_dtype(base.dtype())?
+    };
+    Ok(add(&base, &residual)?)
+}
+
+fn project_with_lora(
+    projection: &Projection,
+    x: &Array,
+    precision: PrecisionProfile,
+    lora: Option<LoraRef<'_>>,
+) -> MlxLlmResult<Array> {
+    let base = precision.project(projection, x)?;
+    add_lora_residual(x, base, lora)
+}
+
+fn forward_layer_differentiable(
+    layer: &DecoderLayer,
+    x: &Array,
+    cos: &Array,
+    sin: &Array,
+    overlay: &LayerLoraOverlay<'_>,
+) -> MlxLlmResult<Array> {
+    match &layer.residual {
+        Residual::Normed {
+            input_ln,
+            post_ln,
+            routed,
+        } => {
+            if routed.is_some() {
+                return Err(Error::Unsupported(
+                    "routed SenseNova residual blocks are unsupported for Qwen training".into(),
+                ));
+            }
+            let norm_in = layer.precision.norm(x, input_ln, layer.eps)?;
+            let mixed = forward_mixer_differentiable(&layer.mixer, &norm_in, cos, sin, overlay)?;
+            let h = add(x, &mixed)?;
+            let norm_post = layer.precision.norm(&h, post_ln, layer.eps)?;
+            let ffn_out =
+                forward_ffn_differentiable(&layer.ffn, &norm_post, layer.precision, overlay)?;
+            Ok(add(&h, &ffn_out)?)
+        }
+        Residual::Streams { attention, ffn } => {
+            let (attn_in, attn_normed) = attention.read(x, layer.eps)?;
+            let mixed = forward_mixer_differentiable(&layer.mixer, &attn_in, cos, sin, overlay)?;
+            let h = attention.write(x, &attn_normed, &mixed)?;
+            let (ffn_in, ffn_normed) = ffn.read(&h, layer.eps)?;
+            let ffn_out =
+                forward_ffn_differentiable(&layer.ffn, &ffn_in, layer.precision, overlay)?;
+            ffn.write(&h, &ffn_normed, &ffn_out)
+        }
+    }
+}
+
+fn forward_mixer_differentiable(
+    mixer: &Mixer,
+    x: &Array,
+    cos: &Array,
+    sin: &Array,
+    overlay: &LayerLoraOverlay<'_>,
+) -> MlxLlmResult<Array> {
+    match mixer {
+        Mixer::Delta(delta) => forward_gdn_differentiable(delta, x, overlay),
+        Mixer::Attn(attn) => forward_attn_differentiable(attn, x, cos, sin, overlay),
+    }
+}
+
+fn forward_gdn_differentiable(
+    delta: &GatedDeltaNet,
+    x: &Array,
+    overlay: &LayerLoraOverlay<'_>,
+) -> MlxLlmResult<Array> {
+    let sh = x.shape();
+    let (b, s) = (sh[0], sh[1]);
+    let [base_qkv, base_z, base_a, base_b] = delta.in_proj.forward_split(x, delta.precision)?;
+    let mixed = add_lora_residual(x, base_qkv, overlay.in_proj_qkv)?;
+    let z_flat = add_lora_residual(x, base_z, overlay.in_proj_z)?;
+    let a_in = add_lora_residual(x, base_a, overlay.in_proj_a)?;
+    let b_in = add_lora_residual(x, base_b, overlay.in_proj_b)?;
+
+    let dt = mixed.dtype();
+    let z = z_flat.reshape(&[b, s, delta.num_v_heads, delta.head_v_dim])?;
+    let conv_state = zeros3(b, delta.conv_kernel - 1, delta.conv_dim, dt)?;
+    let (conv_out, _) = delta
+        .precision
+        .convolve(&mixed, &delta.conv_weight, &conv_state)?;
+    let (q32, k32, v32, g32, beta32) =
+        delta.prepare_recurrence_inputs(&conv_out, &a_in, &b_in, b, s)?;
+    let (y, _final_state) = gated_delta_recurrence(&q32, &k32, &v32, &g32, &beta32, None)?;
+    let normed = delta.normalize_output(&y, &z)?;
+    project_with_lora(
+        &delta.out_proj,
+        &normed.reshape(&[b, s, delta.value_dim])?,
+        delta.precision,
+        overlay.out_proj,
+    )
+}
+
+fn forward_attn_differentiable(
+    attn: &Qwen35Attention,
+    x: &Array,
+    cos: &Array,
+    sin: &Array,
+    overlay: &LayerLoraOverlay<'_>,
+) -> MlxLlmResult<Array> {
+    let sh = x.shape();
+    let (b, s) = (sh[0], sh[1]);
+    let [base_qg, base_k, base_v] = attn.qkv.forward_split(x, attn.precision)?;
+    let qg_flat = add_lora_residual(x, base_qg, overlay.q_proj)?;
+    let k_flat = add_lora_residual(x, base_k, overlay.k_proj)?;
+    let v_flat = add_lora_residual(x, base_v, overlay.v_proj)?;
+
+    let qg = qg_flat.reshape(&[b, s, attn.num_heads, 2 * attn.head_dim])?;
+    let qp = split_sections(&qg, &[attn.head_dim], 3)?;
+    let q = attn.precision.norm(&qp[0], &attn.q_norm, attn.eps)?;
+    let gate = qp[1].reshape(&[b, s, attn.num_heads * attn.head_dim])?;
+
+    let k = attn.precision.norm(
+        &k_flat.reshape(&[b, s, attn.num_kv_heads, attn.head_dim])?,
+        &attn.k_norm,
+        attn.eps,
+    )?;
+    let v = v_flat.reshape(&[b, s, attn.num_kv_heads, attn.head_dim])?;
+
+    let q = apply_rope(&q, cos, sin, false)?.transpose_axes(&[0, 2, 1, 3])?;
+    let k = apply_rope(&k, cos, sin, false)?.transpose_axes(&[0, 2, 1, 3])?;
+    let v = v.transpose_axes(&[0, 2, 1, 3])?;
+
+    let attended = match &attn.index {
+        Some(index) => index.attend_differentiable(x, &q, &k, &v, (cos, sin), attn.scale)?,
+        None => sdpa(&q, &k, &v, attn.scale, AttnMask::Causal)?,
+    };
+
+    let merged =
+        attended
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[b, s, attn.num_heads * attn.head_dim])?;
+    let gated = if attn.precision.is_qwen4() {
+        multiply(&merged, &sigmoid_fp32(&gate)?)?
+    } else {
+        multiply(&merged, &sigmoid(&gate)?)?
+    };
+    project_with_lora(&attn.o_proj, &gated, attn.precision, overlay.o_proj)
+}
+
+fn forward_ffn_differentiable(
+    ffn: &Ffn,
+    x: &Array,
+    precision: PrecisionProfile,
+    overlay: &LayerLoraOverlay<'_>,
+) -> MlxLlmResult<Array> {
+    match ffn {
+        Ffn::Dense(mlp) => forward_mlp_differentiable(mlp, x, precision, overlay),
+        Ffn::Moe(moe) => moe.forward_differentiable(
+            x,
+            overlay.experts_gate_up.as_ref(),
+            overlay.experts_down.as_ref(),
+            overlay.shared_gate,
+            overlay.shared_up,
+            overlay.shared_down,
+        ),
+    }
+}
+
+fn forward_mlp_differentiable(
+    mlp: &Mlp,
+    x: &Array,
+    precision: PrecisionProfile,
+    overlay: &LayerLoraOverlay<'_>,
+) -> MlxLlmResult<Array> {
+    let [base_gate, base_up] = mlp.gate_up.forward_split(x, precision)?;
+    let gate = add_lora_residual(x, base_gate, overlay.mlp_gate)?;
+    let up = add_lora_residual(x, base_up, overlay.mlp_up)?;
+    let act = multiply(&precision.silu(&gate)?, &up)?;
+    project_with_lora(&mlp.down, &act, precision, overlay.mlp_down)
+}
+
+// -------------------------------------------------------------------------------------------------
+// Geometry, base-model inspection, memory accounting, and byte-encoding helpers
+// -------------------------------------------------------------------------------------------------
+
+fn mlx_err(e: impl std::fmt::Display) -> Exception {
+    Exception::custom(e.to_string())
+}
+
+fn mem_overflow() -> QwenTrainingError {
+    QwenTrainingError::Backend(Error::Config(
+        "Qwen training memory estimate arithmetic overflow".to_string(),
+    ))
+}
+
+fn geometry_from_qwen35_config(cfg: &Qwen35Config) -> QwenAdapterGeometry {
+    let is_qwen4 = cfg.qwen4.is_some();
+    let (num_experts, moe_intermediate_size, intermediate_size) = match cfg.moe {
+        Some(moe) => (
+            moe.num_experts as usize,
+            moe.moe_intermediate_size as usize,
+            moe.shared_expert_intermediate_size as usize,
+        ),
+        None => (0, 0, cfg.intermediate_size as usize),
+    };
+    let layer_types = (0..cfg.num_layers)
+        .map(|i| {
+            if cfg.is_linear(i) {
+                QwenLayerKind::LinearAttention
+            } else {
+                QwenLayerKind::FullAttention
+            }
+        })
+        .collect();
+    QwenAdapterGeometry {
+        model_type: if is_qwen4 {
+            "qwen4_moe_text".to_string()
+        } else {
+            "qwen3_5_text".to_string()
+        },
+        base_name_or_path: None,
+        num_hidden_layers: cfg.num_layers,
+        hidden_size: cfg.hidden_size as usize,
+        intermediate_size,
+        num_experts,
+        moe_intermediate_size,
+        num_attention_heads: cfg.num_heads as usize,
+        num_key_value_heads: cfg.num_kv_heads as usize,
+        head_dim: cfg.head_dim as usize,
+        attn_output_gate: true,
+        linear_num_key_heads: cfg.linear_num_key_heads as usize,
+        linear_num_value_heads: cfg.linear_num_value_heads as usize,
+        linear_key_head_dim: cfg.linear_key_head_dim as usize,
+        linear_value_head_dim: cfg.linear_value_head_dim as usize,
+        linear_conv_kernel_dim: cfg.linear_conv_kernel_dim as usize,
+        vocab_size: cfg.vocab_size as usize,
+        rms_norm_eps: f64::from(cfg.rms_norm_eps),
+        rope_theta: f64::from(cfg.rope_theta),
+        partial_rotary_factor: f64::from(cfg.partial_rotary_factor),
+        layer_types,
+    }
+}
+
+fn list_decoder_safetensors_shards(
+    snapshot_dir: &Path,
+    is_qwen4: bool,
+) -> Result<Vec<PathBuf>, QwenTrainingError> {
+    if is_qwen4 {
+        return weight_shards(snapshot_dir).map_err(|e| {
+            QwenTrainingError::Backend(Error::Config(format!(
+                "failed to enumerate Qwen4 weight shards in `{}`: {e}",
+                snapshot_dir.display()
+            )))
+        });
+    }
+    let mut shards = Vec::new();
+    for entry in std::fs::read_dir(snapshot_dir).map_err(|e| {
+        QwenTrainingError::Backend(Error::Config(format!(
+            "failed to read snapshot directory `{}`: {e}",
+            snapshot_dir.display()
+        )))
+    })? {
+        let path = entry
+            .map_err(|e| QwenTrainingError::Backend(Error::Config(e.to_string())))?
+            .path();
+        if path.extension().and_then(|s| s.to_str()) == Some("safetensors") {
+            shards.push(path);
+        }
+    }
+    shards.sort();
+    Ok(shards)
+}
+
+fn is_non_decoder_tensor(name: &str) -> bool {
+    name.starts_with("mtp.")
+        || name.starts_with("model.visual.")
+        || name.starts_with("vision_tower.")
+        || name.starts_with("visual.")
+        || name.contains(".visual.")
+        || name.contains("multi_modal_projector.")
+}
+
+fn is_quantized_tensor_name(name: &str) -> bool {
+    name.ends_with(".scales")
+        || name.ends_with(".biases")
+        || name.ends_with(".comfy_quant")
+        || name.ends_with(".weight_scale")
+        || name.ends_with(".input_scale")
+}
+
+fn is_quantized_dtype(dtype: &str) -> bool {
+    matches!(
+        dtype,
+        "U8" | "I8" | "U16" | "I16" | "U32" | "I32" | "F8_E4M3" | "F8_E5M2"
+    )
+}
+
+fn safetensors_dtype_bytes(dtype: &str) -> Option<u64> {
+    match dtype {
+        "F64" | "I64" | "U64" => Some(8),
+        "F32" | "I32" | "U32" => Some(4),
+        "BF16" | "F16" | "I16" | "U16" => Some(2),
+        "U8" | "I8" | "BOOL" | "F8_E4M3" | "F8_E5M2" => Some(1),
+        _ => None,
+    }
+}
+
+fn estimate_checkpointed_activation_bytes(
+    geometry: &QwenAdapterGeometry,
+    qwen4: Option<&Qwen4Moe>,
+    batch_size: usize,
+    seq_len: usize,
+) -> Result<u64, QwenTrainingError> {
+    let b = batch_size as u64;
+    let s = seq_len as u64;
+    let tokens = b.checked_mul(s).ok_or_else(mem_overflow)?;
+    let hidden = geometry.hidden_size as u64;
+    let layers = geometry.num_hidden_layers as u64;
+    let streams = qwen4.map_or(1u64, |q| q.residual_streams.count as u64);
+
+    // 1. Saved boundary activations across all layers: (L + 1) * B * S * streams * hidden * 2 bytes (bf16).
+    let boundary_bytes = layers
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(tokens))
+        .and_then(|v| v.checked_mul(streams))
+        .and_then(|v| v.checked_mul(hidden))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(mem_overflow)?;
+
+    // 2. Active single-layer recompute working set (forward + backward intermediates for 1 layer):
+    //    - Mixer projections + FFN / MoE routed expert activations (top_k * 2 * moe_inter) + shared expert
+    //    - Full-attention score / softmax / VJP working set (quadratic O(B * H * S^2) for dense or
+    //      below Qwen4 sparse limit; capped at O(B * H * S * sparse_limit) + gathered K/V tiles
+    //      above Qwen4 sparse limit)
+    //    - Sequence-length-dependent GDN VJP working set (`ops_recurrence` sequential states for
+    //      S < CHUNKED_PREFILL_MIN_TOKENS vs `gated_delta_chunked` chunk states + [B, Hv, n_chunks, 64, 64]
+    //      chunk matrices + intra-chunk projections for S >= CHUNKED_PREFILL_MIN_TOKENS)
+    let attn_dim = (geometry.num_attention_heads as u64)
+        .checked_mul(geometry.head_dim as u64)
+        .ok_or_else(mem_overflow)?;
+    let gdn_v = (geometry.linear_num_value_heads as u64)
+        .checked_mul(geometry.linear_value_head_dim as u64)
+        .ok_or_else(mem_overflow)?;
+    let has_full_attn = geometry.layer_types.contains(&QwenLayerKind::FullAttention);
+    let has_linear_attn = geometry
+        .layer_types
+        .contains(&QwenLayerKind::LinearAttention);
+
+    let attn_vjp_bytes = if has_full_attn {
+        let sparse_limit = match qwen4.map(|q| q.sparse_attention) {
+            Some(sa) if sa.group_size > 0 => {
+                let limit = (sa.budget_groups() as u64)
+                    .checked_add(1)
+                    .and_then(|v| v.checked_mul(sa.group_size as u64))
+                    .and_then(|v| v.checked_sub(1))
+                    .ok_or_else(mem_overflow)?;
+                Some(limit)
+            }
+            _ => None,
+        };
+        let effective_kv_len = sparse_limit.map_or(s, |limit| s.min(limit));
+        // F32 softmax probabilities + F32 dScores = 8 bytes per (B, H, S, effective_kv_len) entry.
+        let score_vjp_bytes = tokens
+            .checked_mul(geometry.num_attention_heads as u64)
+            .and_then(|v| v.checked_mul(effective_kv_len))
+            .and_then(|v| v.checked_mul(8))
+            .ok_or_else(mem_overflow)?;
+        // Above Qwen4's sparse limit, `attend_differentiable` gathers per-query K and V rows of
+        // width `effective_kv_len` (bf16 K + V = 4 bytes/elem) for the sparse suffix `s - limit`.
+        let sparse_gather_bytes = match sparse_limit {
+            Some(limit) if s > limit => {
+                let sparse_queries = s - limit;
+                b.checked_mul(geometry.num_key_value_heads as u64)
+                    .and_then(|v| v.checked_mul(sparse_queries))
+                    .and_then(|v| v.checked_mul(effective_kv_len))
+                    .and_then(|v| v.checked_mul(geometry.head_dim as u64))
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(mem_overflow)?
+            }
+            _ => 0,
+        };
+        score_vjp_bytes
+            .checked_add(sparse_gather_bytes)
+            .ok_or_else(mem_overflow)?
+    } else {
+        0
+    };
+
+    let gdn_vjp_bytes = if has_linear_attn {
+        let hv = geometry.linear_num_value_heads as u64;
+        let dv = geometry.linear_value_head_dim as u64;
+        let dk = geometry.linear_key_head_dim as u64;
+        let gdn_state_bytes = b
+            .checked_mul(hv)
+            .and_then(|v| v.checked_mul(dv))
+            .and_then(|v| v.checked_mul(dk))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(mem_overflow)?;
+        let chunk_min = CHUNKED_PREFILL_MIN_TOKENS as u64;
+        if s < chunk_min {
+            // `gated_delta_recurrence_ops`: saves per-token F32 state + backward state adjoint.
+            s.checked_mul(gdn_state_bytes)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(mem_overflow)?
+        } else {
+            // `gated_delta_chunked`: saves per-chunk F32 state (+ adjoint), [B, Hv, n_chunks, 64, 64]
+            // triangular/attention chunk matrices, and [B, Hv, n_chunks, 64, dk + dv] intermediates.
+            let n_chunks = s.div_ceil(chunk_min);
+            let chunk_state_bytes = n_chunks
+                .checked_mul(gdn_state_bytes)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(mem_overflow)?;
+            let chunk_mat_bytes = b
+                .checked_mul(hv)
+                .and_then(|v| v.checked_mul(n_chunks))
+                .and_then(|v| v.checked_mul(chunk_min))
+                .and_then(|v| v.checked_mul(chunk_min))
+                .and_then(|v| v.checked_mul(16))
+                .ok_or_else(mem_overflow)?;
+            let dk_plus_dv = dk.checked_add(dv).ok_or_else(mem_overflow)?;
+            let chunk_proj_bytes = b
+                .checked_mul(hv)
+                .and_then(|v| v.checked_mul(n_chunks))
+                .and_then(|v| v.checked_mul(chunk_min))
+                .and_then(|v| v.checked_mul(dk_plus_dv))
+                .and_then(|v| v.checked_mul(16))
+                .ok_or_else(mem_overflow)?;
+            chunk_state_bytes
+                .checked_add(chunk_mat_bytes)
+                .and_then(|v| v.checked_add(chunk_proj_bytes))
+                .ok_or_else(mem_overflow)?
+        }
+    } else {
+        0
+    };
+
+    let ffn_width = if geometry.num_experts > 0 {
+        // MoE routed experts (assume up to 8 active experts * 2 * moe_inter) + shared expert
+        let routed = (geometry.moe_intermediate_size as u64)
+            .checked_mul(16)
+            .ok_or_else(mem_overflow)?;
+        let shared = (geometry.intermediate_size as u64)
+            .checked_mul(2)
+            .ok_or_else(mem_overflow)?;
+        routed.checked_add(shared).ok_or_else(mem_overflow)?
+    } else {
+        (geometry.intermediate_size as u64)
+            .checked_mul(3)
+            .ok_or_else(mem_overflow)?
+    };
+    let per_token_layer_elems = hidden
+        .checked_mul(streams)
+        .and_then(|v| v.checked_mul(4))
+        .and_then(|v| v.checked_add(attn_dim.checked_mul(4)?))
+        .and_then(|v| v.checked_add(gdn_v.checked_mul(4)?))
+        .and_then(|v| v.checked_add(ffn_width))
+        .ok_or_else(mem_overflow)?;
+    // Factor 2 for bf16 + factor 2 for forward/backward adjoints = 4 bytes per element.
+    let single_layer_recompute_bytes = tokens
+        .checked_mul(per_token_layer_elems)
+        .and_then(|v| v.checked_mul(4))
+        .and_then(|v| v.checked_add(attn_vjp_bytes))
+        .and_then(|v| v.checked_add(gdn_vjp_bytes))
+        .ok_or_else(mem_overflow)?;
+
+    // 3. Chunked tail logits + log_softmax + dL/dlogits working set (capped at DEFAULT_TAIL_CHUNK_TOKENS).
+    let tail_rows = b
+        .checked_mul(s.min(DEFAULT_TAIL_CHUNK_TOKENS as u64))
+        .ok_or_else(mem_overflow)?;
+    let tail_logits_bytes = tail_rows
+        .checked_mul(geometry.vocab_size as u64)
+        .and_then(|v| v.checked_mul(12)) // bf16 logits + f32 log_softmax + f32 dlogits
+        .ok_or_else(mem_overflow)?;
+
+    boundary_bytes
+        .checked_add(single_layer_recompute_bytes)
+        .and_then(|v| v.checked_add(tail_logits_bytes))
+        .ok_or_else(mem_overflow)
+}
+
+fn horiz_group_has_adapters<const N: usize>(g: &HorizGroup<N>) -> bool {
+    match g {
+        HorizGroup::Fused { proj, .. } => proj.adapter_count() > 0,
+        HorizGroup::Separate(parts) => parts.iter().any(|p| p.adapter_count() > 0),
+    }
+}
+
+fn delta_in_has_adapters(p: &DeltaInProj) -> bool {
+    match p {
+        DeltaInProj::FusedAll(g) => horiz_group_has_adapters(g),
+        DeltaInProj::Paired { qkvz, ab } => {
+            horiz_group_has_adapters(qkvz) || horiz_group_has_adapters(ab)
+        }
+    }
+}
+
+fn layer_has_attached_adapters(layer: &DecoderLayer) -> bool {
+    let mixer = match &layer.mixer {
+        Mixer::Delta(d) => delta_in_has_adapters(&d.in_proj) || d.out_proj.adapter_count() > 0,
+        Mixer::Attn(a) => horiz_group_has_adapters(&a.qkv) || a.o_proj.adapter_count() > 0,
+    };
+    let ffn = match &layer.ffn {
+        Ffn::Dense(m) => horiz_group_has_adapters(&m.gate_up) || m.down.adapter_count() > 0,
+        Ffn::Moe(m) => m.has_attached_adapters(),
+    };
+    mixer || ffn
+}
+
+fn proj_is_dense_dtype(p: &Projection, dtype: Dtype) -> bool {
+    matches!(p, Projection::Dense { weight, .. } if weight.dtype() == dtype)
+}
+
+fn horiz_group_is_dense_dtype<const N: usize>(g: &HorizGroup<N>, dtype: Dtype) -> bool {
+    match g {
+        HorizGroup::Fused { proj, .. } => proj_is_dense_dtype(proj, dtype),
+        HorizGroup::Separate(parts) => parts.iter().all(|p| proj_is_dense_dtype(p, dtype)),
+    }
+}
+
+/// Inspect the actual loaded base weight tensors (independent of any thread-local `compute_dtype`)
+/// across embeddings, `lm_head`, Qwen4 lookup streams, output/residual stream mixers, sparse
+/// indexers, GDN, attention, and FFN/MoE weights, returning their common dense dtype or refusing
+/// mixed/non-dense weights.
+fn inspect_loaded_base_dtype(
+    model: &Qwen35Model,
+    lm_head: &Projection,
+    layers: &[DecoderLayer],
+) -> Result<Dtype, QwenTrainingError> {
+    let TokenEmbedding::Dense(embed_weight) = &model.embed_tokens else {
+        return Err(QwenTrainingError::NonBf16BaseRefused {
+            reason: "non-dense token embedding table is refused; native LoRA training requires dense base weights"
+                .to_string(),
+        });
+    };
+    let dtype = embed_weight.dtype();
+
+    if !proj_is_dense_dtype(lm_head, dtype) {
+        return Err(QwenTrainingError::NonBf16BaseRefused {
+            reason: format!(
+                "loaded `lm_head` is not a dense {dtype:?} projection; native LoRA training requires uniform dense base weights"
+            ),
+        });
+    }
+    if let Some(streams) = &model.streams {
+        if !streams.is_dense_dtype(dtype) {
+            return Err(QwenTrainingError::NonBf16BaseRefused {
+                reason: format!(
+                    "loaded Qwen4 lookup stream projections/conv are not dense {dtype:?}; native LoRA training requires uniform dense base weights"
+                ),
+            });
+        }
+    }
+    if let OutputNorm::Streams(mixer) = &model.norm {
+        if !mixer.is_dense_dtype(dtype) {
+            return Err(QwenTrainingError::NonBf16BaseRefused {
+                reason: format!(
+                    "loaded Qwen4 output stream mixer is not dense {dtype:?}; native LoRA training requires uniform dense base weights"
+                ),
+            });
+        }
+    }
+    for (layer_idx, layer) in layers.iter().enumerate() {
+        let residual_ok = match &layer.residual {
+            Residual::Normed { .. } => true,
+            Residual::Streams { attention, ffn } => {
+                attention.is_dense_dtype(dtype) && ffn.is_dense_dtype(dtype)
+            }
+        };
+        let mixer_ok = match &layer.mixer {
+            Mixer::Delta(d) => {
+                let in_ok = match &d.in_proj {
+                    DeltaInProj::FusedAll(g) => horiz_group_is_dense_dtype(g, dtype),
+                    DeltaInProj::Paired { qkvz, ab } => {
+                        horiz_group_is_dense_dtype(qkvz, dtype)
+                            && horiz_group_is_dense_dtype(ab, dtype)
+                    }
+                };
+                in_ok && proj_is_dense_dtype(&d.out_proj, dtype) && d.conv_weight.dtype() == dtype
+            }
+            Mixer::Attn(a) => {
+                horiz_group_is_dense_dtype(&a.qkv, dtype)
+                    && proj_is_dense_dtype(&a.o_proj, dtype)
+                    && a.index.as_ref().is_none_or(|idx| idx.is_dense_dtype(dtype))
+            }
+        };
+        let ffn_ok = match &layer.ffn {
+            Ffn::Dense(m) => {
+                horiz_group_is_dense_dtype(&m.gate_up, dtype) && proj_is_dense_dtype(&m.down, dtype)
+            }
+            Ffn::Moe(m) => m.is_dense_dtype(dtype),
+        };
+        if !residual_ok || !mixer_ok || !ffn_ok {
+            return Err(QwenTrainingError::NonBf16BaseRefused {
+                reason: format!(
+                    "loaded decoder layer {layer_idx} contains non-dense or non-{dtype:?} base weights"
+                ),
+            });
+        }
+    }
+    Ok(dtype)
+}
+
+fn encode_array_bytes(
+    arr: &Array,
+    target_dtype: SafetensorsDType,
+) -> Result<Vec<u8>, QwenTrainingError> {
+    let f32_arr = contiguous(&arr.as_dtype(Dtype::Float32)?)?;
+    MlxExecPolicy::new()
+        .materialize(&f32_arr)
+        .map_err(Error::from)?;
+    let slice = f32_arr.as_slice::<f32>();
+    let mut bytes = Vec::with_capacity(slice.len() * (target_dtype.byte_size() as usize));
+    match target_dtype {
+        SafetensorsDType::F32 => {
+            for &v in slice {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        SafetensorsDType::BF16 => {
+            for &v in slice {
+                bytes.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+            }
+        }
+        SafetensorsDType::F16 => {
+            for &v in slice {
+                bytes.extend_from_slice(&f16::from_f32(v).to_le_bytes());
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+fn dtype_tag(dtype: Dtype) -> u8 {
+    match dtype {
+        Dtype::Bool => 1,
+        Dtype::Uint8 => 2,
+        Dtype::Uint16 => 3,
+        Dtype::Uint32 => 4,
+        Dtype::Uint64 => 5,
+        Dtype::Int8 => 6,
+        Dtype::Int16 => 7,
+        Dtype::Int32 => 8,
+        Dtype::Int64 => 9,
+        Dtype::Float16 => 10,
+        Dtype::Float32 => 11,
+        Dtype::Float64 => 12,
+        Dtype::Bfloat16 => 13,
+        Dtype::Complex64 => 14,
+    }
+}
+
+fn hash_array_raw_bytes(arr: &Array, hasher: &mut Sha256) -> Result<(), QwenTrainingError> {
+    match arr.dtype() {
+        Dtype::Float32 => {
+            for &v in arr.as_slice::<f32>() {
+                hasher.update(v.to_le_bytes());
+            }
+        }
+        Dtype::Bfloat16 => {
+            for &v in arr.as_slice::<bf16>() {
+                hasher.update(v.to_le_bytes());
+            }
+        }
+        Dtype::Float16 => {
+            for &v in arr.as_slice::<f16>() {
+                hasher.update(v.to_le_bytes());
+            }
+        }
+        Dtype::Int32 => {
+            for &v in arr.as_slice::<i32>() {
+                hasher.update(v.to_le_bytes());
+            }
+        }
+        Dtype::Uint32 => {
+            for &v in arr.as_slice::<u32>() {
+                hasher.update(v.to_le_bytes());
+            }
+        }
+        Dtype::Int64 => {
+            for &v in arr.as_slice::<i64>() {
+                hasher.update(v.to_le_bytes());
+            }
+        }
+        Dtype::Uint8 => {
+            hasher.update(arr.as_slice::<u8>());
+        }
+        other => {
+            let f32_arr = contiguous(&arr.as_dtype(Dtype::Float32)?)?;
+            MlxExecPolicy::new()
+                .materialize(&f32_arr)
+                .map_err(Error::from)?;
+            hasher.update([dtype_tag(other)]);
+            for &v in f32_arr.as_slice::<f32>() {
+                hasher.update(v.to_le_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic SplitMix64 PRNG for LoRA initialization (zero external crate dependencies).
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in `[-1.0, 1.0)`.
+    fn uniform_signed(&mut self) -> f32 {
+        let bits = self.next_u64() >> 40; // 24 bits of mantissa
+        let u01 = (bits as f32) / ((1u32 << 24) as f32);
+        u01 * 2.0 - 1.0
+    }
+}

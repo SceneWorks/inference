@@ -321996,5 +321996,161 @@
       "source_identity": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs::provider::tests::policy_trace_proofs::candle_cuda_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
       "requirements": []
     }
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::qwen35::training::tests::qwen4_tiny_differentiable_parity_below_sparse_limit_mlx",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_differentiable_parity_below_sparse_limit_mlx; checked-in tiny Qwen4 checkpoint and HF reference in crates/llm/testdata/qwen4 (S=12 below sparse limit, all QwenLoraProjection::QWEN4 targets + central FD oracle + bf16 step)",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_differentiable_parity_below_sparse_limit_mlx",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_differentiable_parity_below_sparse_limit_mlx",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::qwen35::training::tests::qwen4_tiny_differentiable_parity_above_sparse_limit_mlx",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_differentiable_parity_above_sparse_limit_mlx; checked-in tiny Qwen4 checkpoint in crates/llm/testdata/qwen4/tiny (S=64 above sparse attention limit and sorted MoE dispatch, all QwenLoraProjection::QWEN4 targets + central FD oracle)",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_differentiable_parity_above_sparse_limit_mlx",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_differentiable_parity_above_sparse_limit_mlx",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::qwen35::training::tests::qwen38_micro_differentiable_parity_mlx",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen38_micro_differentiable_parity_mlx; checked-in Qwen3.8 micro reference in release/qwen38-lora-micro-reference.json (all_projections_rslora across QwenLoraProjection::ALL + central FD oracle)",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen38_micro_differentiable_parity_mlx",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen38_micro_differentiable_parity_mlx",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "Pre-load admission refusal (64 GiB) and acceptance (128 GiB), checkpointed bf16 forward + masked CE loss + backward over QwenLoraProjection::QWEN4, measured base/active/peak/cache memory, finite grad norm, frozen base checksum parity, late static actual-FQN BODY, and runtime-stream device witness.",
+    "fqn": "models::qwen35::training::tests::qwen4_35b_a3b_bf16_training_memory_and_step_proof_mlx",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs",
+    "fixture_identity": "Product-pinned bf16 Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920 base snapshot (MLX_LLM_QWEN4_TRAINING_SNAPSHOT); verifies pre-load memory refusal/admission and per-layer gradient checkpointed bf16 LoRA training step within 128 GB Mac unified memory",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_35b_a3b_bf16_training_memory_and_step_proof_mlx",
+    "required_environment": [
+      "MLX_LLM_QWEN4_TRAINING_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "MLX_LLM_QWEN4_TRAIN_SEQ_LEN"
+    ],
+    "external_asset_environment": [
+      "MLX_LLM_QWEN4_TRAINING_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "MLX_LLM_QWEN4_TRAINING_SNAPSHOT",
+        "pin": "Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_35b_a3b_bf16_training_memory_and_step_proof_mlx",
+      "requirements": [
+        {
+          "slot": "base-model-weight-collections",
+          "role": "model-weights",
+          "readers": [
+            "mlx-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
   }
 ]

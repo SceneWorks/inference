@@ -116,6 +116,7 @@ pub use decode::{
 };
 pub use error::{Error, Result};
 pub use joycaption::{JoyCaptionModel, JoyCaptionProvider};
+pub use models::qwen35::training as qwen_training;
 pub use models::{
     CausalLm, DecoderLayer, DeepStackFeatures, Qwen25VisionConfig, Qwen25VisionModel,
     Qwen35VisionConfig, Qwen35VisionModel, Qwen35VisionOutput, TapOutput, TapPositions,

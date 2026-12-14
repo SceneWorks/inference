@@ -223,17 +223,6 @@ pub struct LoraTrainingSpec {
     pub init_seed: u64,
 }
 
-/// Resolved per-target LoRA rank, alpha, and effective scaling factor derived through the exact
-/// serving [`PeftLoraConfig`] pattern matcher (`rank_pattern`, `alpha_pattern`, and `use_rslora`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ResolvedLoraTargetSpec {
-    pub layer: usize,
-    pub projection: QwenLoraProjection,
-    pub rank: u32,
-    pub alpha: f64,
-    pub scale: f64,
-}
-
 impl LoraTrainingSpec {
     /// Validate rank, alpha, patterns, and every declared `target_modules` / `target_parameters`
     /// entry against the serving contract for `family`.
@@ -362,26 +351,30 @@ impl LoraTrainingSpec {
             init_seed: self.init_seed,
         }
     }
+}
 
-    /// Resolve exact `(layer, QwenLoraProjection)` pairs using the exact same serving target
-    /// resolution logic as `core_llm::adapter`.
-    pub fn resolve_targets_for_geometry(
+/// One resolved `(layer, QwenLoraProjection)` training target with canonical PEFT 0.22 keys,
+/// per-target `rank`/`alpha`/`scale`, and exact projection shapes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedTrainingTarget {
+    pub layer: usize,
+    pub projection: QwenLoraProjection,
+    pub rank: u32,
+    pub alpha: f64,
+    pub scale: f64,
+    pub in_features: usize,
+    pub out_features: usize,
+    pub num_experts: usize,
+    pub packed_rank: usize,
+    pub lora_a_key: String,
+    pub lora_b_key: String,
+}
+
+impl LoraTrainingSpec {
+    fn to_peft_config(
         &self,
         family: TrainingBaseFamily,
-        geometry: &QwenAdapterGeometry,
-    ) -> Result<BTreeSet<(usize, QwenLoraProjection)>, TrainingContractError> {
-        let specs = self.resolve_target_specs_for_geometry(family, geometry)?;
-        Ok(specs.into_iter().map(|s| (s.layer, s.projection)).collect())
-    }
-
-    /// Resolve every declared `(layer, projection)` target together with its exact `(rank, alpha,
-    /// scale)` override through [`PeftLoraConfig`], enforcing serving regex/suffix pattern
-    /// semantics and refusing any unmatched `rank_pattern` or `alpha_pattern` key.
-    pub fn resolve_target_specs_for_geometry(
-        &self,
-        family: TrainingBaseFamily,
-        geometry: &QwenAdapterGeometry,
-    ) -> Result<Vec<ResolvedLoraTargetSpec>, TrainingContractError> {
+    ) -> Result<(PeftLoraConfig, Self), TrainingContractError> {
         self.validate(family)?;
         let normalized = self.normalized();
         let is_qwen4 = matches!(family, TrainingBaseFamily::Qwen4Moe);
@@ -403,7 +396,45 @@ impl LoraTrainingSpec {
                 reason: e.to_string(),
             }
         })?;
-        let targets = crate::adapter::qwen4::declared_targets(geometry, &cfg).map_err(|e| {
+        Ok((cfg, normalized))
+    }
+
+    /// Resolve exact `(layer, QwenLoraProjection)` pairs using the exact same serving target
+    /// resolution logic as `core_llm::adapter`, including `rank_pattern` and `alpha_pattern`
+    /// validation.
+    pub fn resolve_targets_for_geometry(
+        &self,
+        family: TrainingBaseFamily,
+        geometry: &QwenAdapterGeometry,
+    ) -> Result<BTreeSet<(usize, QwenLoraProjection)>, TrainingContractError> {
+        let specs = self.resolve_target_specs_for_geometry(family, geometry)?;
+        Ok(specs.into_iter().map(|s| (s.layer, s.projection)).collect())
+    }
+
+    /// Resolve every `(layer, QwenLoraProjection)` target together with its exact serving/PEFT 0.22
+    /// `rank`, `alpha`, `scale`, shapes, and canonical PEFT tensor keys, refusing any unmatched
+    /// `rank_pattern` or `alpha_pattern` keys up front.
+    pub fn resolve_target_specs_for_geometry(
+        &self,
+        family: TrainingBaseFamily,
+        geometry: &QwenAdapterGeometry,
+    ) -> Result<Vec<ResolvedTrainingTarget>, TrainingContractError> {
+        let (cfg, normalized) = self.to_peft_config(family)?;
+        let is_qwen4 = matches!(family, TrainingBaseFamily::Qwen4Moe);
+        if is_qwen4 && geometry.num_experts == 0 {
+            return Err(TrainingContractError::InvalidLoraSpec {
+                reason:
+                    "Qwen4 LoRA target resolution requires Qwen4 MoE geometry (num_experts > 0)"
+                        .to_string(),
+            });
+        }
+        if !is_qwen4 && geometry.num_experts != 0 {
+            return Err(TrainingContractError::InvalidLoraSpec {
+                reason: "Qwen3.8 LoRA target resolution requires dense geometry (num_experts == 0)"
+                    .to_string(),
+            });
+        }
+        let declared = crate::adapter::qwen4::declared_targets(geometry, &cfg).map_err(|e| {
             TrainingContractError::UnsupportedLoraTarget {
                 family,
                 target: format!(
@@ -413,10 +444,49 @@ impl LoraTrainingSpec {
                 reason: e.to_string(),
             }
         })?;
-        cfg.resolve_declared_target_overrides(geometry, &targets)
+        let rank_alpha = cfg
+            .resolve_rank_and_alpha_for_targets(is_qwen4, &declared)
             .map_err(|e| TrainingContractError::InvalidLoraSpec {
                 reason: e.to_string(),
-            })
+            })?;
+
+        let mut out = Vec::with_capacity(declared.len());
+        for &(layer, projection) in &declared {
+            let (rank, alpha) = rank_alpha[&(layer, projection)];
+            let scale = crate::adapter::lora_scale(alpha, rank, cfg.use_rslora);
+            let (out_features, in_features) =
+                projection.projection_shape(geometry).map_err(|e| {
+                    TrainingContractError::InvalidLoraSpec {
+                        reason: e.to_string(),
+                    }
+                })?;
+            let num_experts = if projection.is_expert_parameter() {
+                geometry.num_experts
+            } else {
+                1
+            };
+            let packed_rank = (rank as usize).checked_mul(num_experts).ok_or_else(|| {
+                TrainingContractError::InvalidLoraSpec {
+                    reason: "packed LoRA rank overflow".to_string(),
+                }
+            })?;
+            let (lora_a_key, lora_b_key) =
+                super::peft_export::peft_tensor_keys(layer, projection, &declared);
+            out.push(ResolvedTrainingTarget {
+                layer,
+                projection,
+                rank,
+                alpha,
+                scale,
+                in_features,
+                out_features,
+                num_experts,
+                packed_rank,
+                lora_a_key,
+                lora_b_key,
+            });
+        }
+        Ok(out)
     }
 }
 

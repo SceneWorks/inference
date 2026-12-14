@@ -872,7 +872,7 @@ fn target_mapping_honors_job_spec_patterns_and_refuses_forbidden_targets() {
         resolved
             .iter()
             .find(|s| s.layer == layer && s.projection == proj)
-            .copied()
+            .cloned()
             .unwrap()
     };
     let s_exp = find_spec(0, QwenLoraProjection::MlpExpertsGateUpProj);
