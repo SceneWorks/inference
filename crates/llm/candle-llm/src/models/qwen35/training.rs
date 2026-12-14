@@ -335,28 +335,9 @@ impl CudaMemorySnapshot {
     }
 }
 
-#[cfg(feature = "cuda")]
 pub(crate) fn trim_cuda_mem_pool(device: &Device) {
-    use candle_core::cuda_backend::cudarc::driver::result;
-    let Ok(cuda) = device.as_cuda_device() else {
-        return;
-    };
-    let context = cuda.cuda_stream().context();
-    if !context.has_async_alloc() {
-        return;
-    }
-    let _ = context.bind_to_thread();
-    // SAFETY: live context is bound to current thread and `get_mem_pool` returns the device's
-    // current async memory pool; trimming to 0 releases idle cached blocks back to the CUDA driver.
-    unsafe {
-        if let Ok(pool) = result::device::get_mem_pool(context.cu_device()) {
-            let _ = result::mem_pool::trim_to(pool, 0);
-        }
-    }
+    crate::tp::trim_cuda_mem_pools(std::slice::from_ref(device));
 }
-
-#[cfg(not(feature = "cuda"))]
-pub(crate) fn trim_cuda_mem_pool(_device: &Device) {}
 
 #[cfg(feature = "cuda")]
 fn query_cuda_pool(
