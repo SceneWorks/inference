@@ -2255,3 +2255,417 @@ fn policy_sample_trace_multiturn_context_epoch_and_refusals() {
         TrainingContractError::InvalidRolloutTurn { .. }
     ));
 }
+
+#[test]
+fn observed_base_policy_refuses_conflicting_template_override() {
+    use crate::{FinishReason, PolicySampleTrace, PolicyTraceContext, Sampling};
+
+    let observed_tpl = TemplateIdentity {
+        tokenizer_sha256: hex64('a'),
+        chat_template_sha256: hex64('b'),
+        renderer_id: "jinja_tokenizer_config".to_string(),
+        renderer_revision: format!("core_llm/{}", crate::VERSION),
+    };
+    let base = ObservedBasePolicy {
+        base_family: TrainingBaseFamily::Qwen38Dense,
+        base_model_repo: QWEN38_OFFICIAL_BASE_REPO.to_string(),
+        base_model_revision: QWEN38_OFFICIAL_BASE_REVISION.to_string(),
+        base_config_sha256: QWEN38_OFFICIAL_BASE_CONFIG_SHA256.to_string(),
+        template: Some(observed_tpl.clone()),
+    };
+
+    // No override: uses observed template identity.
+    let id_default = base
+        .to_policy_identity(Some("v1"), None, None)
+        .expect("observed template without override");
+    assert_eq!(id_default.template, observed_tpl);
+
+    // Identical / compatible override: succeeds and preserves observed template.
+    let id_same = base
+        .to_policy_identity(Some("v1"), None, Some(&observed_tpl))
+        .expect("matching template override succeeds");
+    assert_eq!(id_same.template, observed_tpl);
+
+    // Mismatched chat_template_sha256, tokenizer_sha256, renderer_id, or renderer_revision:
+    // MUST fail closed (`None`) instead of overwriting observed template identity.
+    let mut wrong_chat = observed_tpl.clone();
+    wrong_chat.chat_template_sha256 = hex64('9');
+    assert!(base
+        .to_policy_identity(Some("v1"), None, Some(&wrong_chat))
+        .is_none());
+
+    let mut wrong_tok = observed_tpl.clone();
+    wrong_tok.tokenizer_sha256 = hex64('8');
+    assert!(base
+        .to_policy_identity(Some("v1"), None, Some(&wrong_tok))
+        .is_none());
+
+    let mut wrong_renderer = observed_tpl.clone();
+    wrong_renderer.renderer_id = "different_renderer".to_string();
+    assert!(base
+        .to_policy_identity(Some("v1"), None, Some(&wrong_renderer))
+        .is_none());
+
+    // Downstream PolicySampleTrace built with the fail-closed `None` identity cannot train.
+    let ctx = PolicyTraceContext {
+        policy_version: Some("v1".to_string()),
+        attempt_id: Some("att-mismatch".to_string()),
+        turn_index: 0,
+        context_epoch: 0,
+        template: Some(wrong_chat),
+        tool_receipts: Vec::new(),
+    };
+    let trace = PolicySampleTrace {
+        prompt_token_ids: vec![1, 2],
+        sampled_token_ids: vec![3],
+        processed_logprobs: vec![-0.2],
+        sampling_support: SamplingSupport::from_sampling(&Sampling::default(), None),
+        action_mask: build_action_mask(2, 1),
+        policy_identity: base.to_policy_identity(
+            ctx.policy_version.as_deref(),
+            None,
+            ctx.template.as_ref(),
+        ),
+        finish_reason: FinishReason::Stop,
+        trace_context: Some(ctx),
+    };
+    assert!(trace.policy_identity.is_none());
+    assert!(matches!(
+        trace
+            .to_rollout_turn_from_context(Some(&id_default))
+            .unwrap_err(),
+        TrainingContractError::InvalidField { ref field, .. } if field == "policy_trace.policy_identity"
+    ));
+}
+
+#[test]
+fn processed_sampling_fails_closed_on_non_finite_or_all_neg_inf_allowed_logits() {
+    use crate::Sampling;
+
+    let greedy = Sampling::greedy();
+    let stochastic = Sampling {
+        temperature: 0.8,
+        top_p: 0.9,
+        top_k: 2,
+        ..Sampling::greedy()
+    };
+    let allowed_only_1 = [false, true];
+
+    // Allowed token 1 is NaN -> must fail closed (never emit forbidden token 0 with logprob 0.0).
+    for sampling in [&greedy, &stochastic] {
+        let err_lp =
+            processed_log_probs_f64(&[0.0, f32::NAN], &[], sampling, 0, Some(&allowed_only_1))
+                .unwrap_err();
+        assert!(matches!(
+            err_lp,
+            TrainingContractError::InvalidField { ref field, .. } if field == "logits"
+        ));
+        let err_sample = sample_processed_with_logprob(
+            &[0.0, f32::NAN],
+            &[],
+            sampling,
+            0,
+            Some(&allowed_only_1),
+            || 0.5,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_sample,
+            TrainingContractError::InvalidField { ref field, .. } if field == "logits"
+        ));
+    }
+
+    // Allowed token 1 is +inf -> must fail closed.
+    for sampling in [&greedy, &stochastic] {
+        let err = sample_processed_with_logprob(
+            &[0.0, f32::INFINITY],
+            &[],
+            sampling,
+            0,
+            Some(&allowed_only_1),
+            || 0.5,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            TrainingContractError::InvalidField { ref field, .. } if field == "logits"
+        ));
+    }
+
+    // All allowed logits are -inf -> must fail closed (never emit forbidden token 0).
+    for sampling in [&greedy, &stochastic] {
+        let err_lp = processed_log_probs_f64(
+            &[5.0, f32::NEG_INFINITY],
+            &[],
+            sampling,
+            0,
+            Some(&allowed_only_1),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_lp,
+            TrainingContractError::InvalidField { ref field, .. } if field == "logits"
+        ));
+        let err_sample = sample_processed_with_logprob(
+            &[5.0, f32::NEG_INFINITY],
+            &[],
+            sampling,
+            0,
+            Some(&allowed_only_1),
+            || 0.5,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_sample,
+            TrainingContractError::InvalidField { ref field, .. } if field == "logits"
+        ));
+    }
+
+    // Disallowed token 0 has NaN/+inf while allowed tokens 1 & 2 tie at -1.0 -> greedy tie-break
+    // initializes from first allowed index (1), never forbidden 0.
+    let allowed_1_2 = [false, true, true];
+    let (tok, lp) = sample_processed_with_logprob(
+        &[f32::NAN, -1.0, -1.0],
+        &[],
+        &greedy,
+        0,
+        Some(&allowed_1_2),
+        || unreachable!("greedy must not invoke RNG"),
+    )
+    .unwrap();
+    assert_eq!(tok, 1);
+    assert_eq!(lp, 0.0);
+
+    // One allowed token finite and another allowed token -inf -> selects the finite allowed token.
+    let (tok_s, lp_s) = sample_processed_with_logprob(
+        &[100.0, -10.0, f32::NEG_INFINITY],
+        &[],
+        &stochastic,
+        0,
+        Some(&allowed_1_2),
+        || 0.25,
+    )
+    .unwrap();
+    assert_eq!(tok_s, 1);
+    assert_eq!(lp_s, 0.0);
+}
+
+#[test]
+fn observe_snapshot_policy_base_handles_array_form_chat_template() {
+    // Array-form chat_template with a named "default" entry matches JinjaChatTemplate selection.
+    let dir_default = tempfile::tempdir().unwrap();
+    fs::write(
+        dir_default.path().join("config.json"),
+        b"{\"model_type\":\"qwen3_5\"}",
+    )
+    .unwrap();
+    fs::write(
+        dir_default.path().join("tokenizer.json"),
+        b"{\"version\":\"1.0\"}",
+    )
+    .unwrap();
+    let default_tpl = "{% for m in messages %}{{ m['role'] }}:{{ m['content'] }}{% endfor %}";
+    let tok_cfg_default = serde_json::json!({
+        "chat_template": [
+            {"name": "rag", "template": "RAG_ONLY"},
+            {"name": "default", "template": default_tpl}
+        ]
+    });
+    fs::write(
+        dir_default.path().join("tokenizer_config.json"),
+        tok_cfg_default.to_string(),
+    )
+    .unwrap();
+    let obs_default = observe_snapshot_policy_base(
+        dir_default.path(),
+        "local/qwen38",
+        TrainingBaseFamily::Qwen38Dense,
+        false,
+    )
+    .expect("observed policy");
+    let tpl_default = obs_default.template.expect("observed template");
+    assert_eq!(tpl_default.renderer_id, "jinja_tokenizer_config");
+    assert_eq!(
+        tpl_default.chat_template_sha256,
+        sha256_bytes_hex(default_tpl.as_bytes())
+    );
+
+    // Array-form chat_template without a "default" entry falls back to the first entry, matching
+    // `template::extract_chat_template`.
+    let dir_first = tempfile::tempdir().unwrap();
+    fs::write(
+        dir_first.path().join("config.json"),
+        b"{\"model_type\":\"qwen3_5\"}",
+    )
+    .unwrap();
+    fs::write(
+        dir_first.path().join("tokenizer.json"),
+        b"{\"version\":\"1.0\"}",
+    )
+    .unwrap();
+    let first_tpl = "FIRST_ENTRY_TEMPLATE";
+    let tok_cfg_first = serde_json::json!({
+        "chat_template": [
+            {"name": "custom", "template": first_tpl},
+            {"name": "other", "template": "SECOND_ENTRY"}
+        ]
+    });
+    fs::write(
+        dir_first.path().join("tokenizer_config.json"),
+        tok_cfg_first.to_string(),
+    )
+    .unwrap();
+    let obs_first = observe_snapshot_policy_base(
+        dir_first.path(),
+        "local/qwen38",
+        TrainingBaseFamily::Qwen38Dense,
+        false,
+    )
+    .expect("observed policy");
+    let tpl_first = obs_first.template.expect("observed template");
+    assert_eq!(tpl_first.renderer_id, "jinja_tokenizer_config");
+    assert_eq!(
+        tpl_first.chat_template_sha256,
+        sha256_bytes_hex(first_tpl.as_bytes())
+    );
+}
+
+#[test]
+fn processed_sampling_refuses_invalid_sampling_parameters() {
+    use crate::Sampling;
+
+    let base_logits = [1.0f32, 0.5, -0.25];
+    let bad_cases: [(&str, Sampling); 14] = [
+        (
+            "sampling.repetition_penalty",
+            Sampling {
+                repetition_penalty: 0.0,
+                ..Sampling::default()
+            },
+        ),
+        (
+            "sampling.repetition_penalty",
+            Sampling {
+                repetition_penalty: -1.0,
+                ..Sampling::default()
+            },
+        ),
+        (
+            "sampling.repetition_penalty",
+            Sampling {
+                repetition_penalty: f32::NAN,
+                ..Sampling::default()
+            },
+        ),
+        (
+            "sampling.repetition_penalty",
+            Sampling {
+                repetition_penalty: f32::INFINITY,
+                ..Sampling::default()
+            },
+        ),
+        (
+            "sampling.presence_penalty",
+            Sampling {
+                presence_penalty: f32::NAN,
+                ..Sampling::default()
+            },
+        ),
+        (
+            "sampling.presence_penalty",
+            Sampling {
+                presence_penalty: f32::INFINITY,
+                ..Sampling::default()
+            },
+        ),
+        (
+            "sampling.presence_penalty",
+            Sampling {
+                presence_penalty: f32::NEG_INFINITY,
+                ..Sampling::default()
+            },
+        ),
+        (
+            "sampling.temperature",
+            Sampling {
+                temperature: -0.1,
+                ..Sampling::default()
+            },
+        ),
+        (
+            "sampling.temperature",
+            Sampling {
+                temperature: f32::NAN,
+                ..Sampling::default()
+            },
+        ),
+        (
+            "sampling.temperature",
+            Sampling {
+                temperature: f32::INFINITY,
+                ..Sampling::default()
+            },
+        ),
+        (
+            "sampling.top_p",
+            Sampling {
+                top_p: 0.0,
+                ..Sampling::default()
+            },
+        ),
+        (
+            "sampling.top_p",
+            Sampling {
+                top_p: -0.5,
+                ..Sampling::default()
+            },
+        ),
+        (
+            "sampling.top_p",
+            Sampling {
+                top_p: 1.01,
+                ..Sampling::default()
+            },
+        ),
+        (
+            "sampling.top_p",
+            Sampling {
+                top_p: f32::NAN,
+                ..Sampling::default()
+            },
+        ),
+    ];
+
+    for (expected_field, sampling) in bad_cases {
+        let mut scratch = base_logits;
+        let err_apply =
+            apply_penalties_and_mask(&mut scratch, &[0], &sampling, 1, None).unwrap_err();
+        assert!(
+            matches!(
+                err_apply,
+                TrainingContractError::InvalidField { ref field, .. } if field == expected_field
+            ),
+            "apply_penalties_and_mask expected InvalidField({expected_field}), got {err_apply:?}"
+        );
+
+        let err_lp = processed_log_probs_f64(&base_logits, &[0], &sampling, 1, None).unwrap_err();
+        assert!(
+            matches!(
+                err_lp,
+                TrainingContractError::InvalidField { ref field, .. } if field == expected_field
+            ),
+            "processed_log_probs_f64 expected InvalidField({expected_field}), got {err_lp:?}"
+        );
+
+        let err_sample =
+            sample_processed_with_logprob(&base_logits, &[0], &sampling, 1, None, || 0.5)
+                .unwrap_err();
+        assert!(
+            matches!(
+                err_sample,
+                TrainingContractError::InvalidField { ref field, .. } if field == expected_field
+            ),
+            "sample_processed_with_logprob expected InvalidField({expected_field}), got {err_sample:?}"
+        );
+    }
+}

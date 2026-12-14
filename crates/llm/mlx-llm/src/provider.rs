@@ -637,6 +637,40 @@ impl Decoder {
     }
 }
 
+/// Strictly gate `observed_policy` to unquantized native training bases (`SW-7298`):
+/// - Unquantized dense Qwen3.8 (`cfg.moe.is_none()`, `!is_prism`, `cfg.sensenova_loop.is_none()`,
+///   `requested_quantize.is_none()`, unquantized resident weights, no persisted quantization).
+/// - Unquantized Qwen4 MoE (`is_qwen4`, `!is_prism`, `requested_quantize.is_none()`, unquantized
+///   resident weights, no persisted quantization).
+///
+/// Any quantized or non-training load returns `None` so trace conversion fails closed on missing
+/// policy identity instead of stamping a dense-BF16 `PolicyIdentity`.
+fn eligible_observed_policy_family(
+    cfg: &Qwen35Config,
+    is_prism: bool,
+    is_qwen4: bool,
+    requested_quantize: Option<Quantize>,
+    model_is_quantized: bool,
+    resident_quantization: core_llm::ResidentQuantization,
+    has_persisted_quant: bool,
+) -> Option<core_llm::TrainingBaseFamily> {
+    if requested_quantize.is_some()
+        || model_is_quantized
+        || resident_quantization != core_llm::ResidentQuantization::Dense
+        || has_persisted_quant
+        || is_prism
+    {
+        return None;
+    }
+    if is_qwen4 {
+        Some(core_llm::TrainingBaseFamily::Qwen4Moe)
+    } else if cfg.moe.is_none() && cfg.sensenova_loop.is_none() {
+        Some(core_llm::TrainingBaseFamily::Qwen38Dense)
+    } else {
+        None
+    }
+}
+
 /// [`Decoder::memory_geometry`] of a Qwen3.5 decoder whose activations are priced at `element_bytes`.
 fn qwen35_memory_geometry(c: &Qwen35Config, element_bytes: u64) -> LlmMemoryGeometry {
     let (attention, recurrent) = if c.sensenova_loop.is_some() || c.qwen4.is_some() {
@@ -2944,6 +2978,18 @@ impl LlamaProvider {
             Weights::from_configured_dir(dir, &cfg_value).map_err(to_core)?
         };
 
+        let has_persisted_quant_tensors = weights
+            .keys()
+            .any(core_llm::tensor_key_indicates_quantization)
+            || (stream_source.is_some()
+                && Weights::dir_shards(dir)
+                    .ok()
+                    .and_then(|shards| crate::load_memory::snapshot_header_keys(&shards).ok())
+                    .is_some_and(|keys| {
+                        keys.iter()
+                            .any(|k| core_llm::tensor_key_indicates_quantization(k))
+                    }));
+
         let mut prism_vision_weights = None;
         // What the decoder's own load could not attach (E2): a configured native MTP head the
         // snapshot does not carry, or a variant this runtime does not run.
@@ -3191,15 +3237,27 @@ impl LlamaProvider {
             weights.materialize_accessed().map_err(to_core)?;
         }
         let adapter_identity = validated_adapter.map(|v| v.identity.clone());
-        let observed_policy = if arch == Architecture::Qwen35 {
-            let family = if qwen4.is_some() {
-                core_llm::TrainingBaseFamily::Qwen4Moe
-            } else {
-                core_llm::TrainingBaseFamily::Qwen38Dense
-            };
-            core_llm::observe_snapshot_policy_base(dir, &spec.source, family, qwen4.is_some())
-        } else {
-            None
+        let has_persisted_quant =
+            core_llm::config_has_persisted_quantization(&cfg_value) || has_persisted_quant_tensors;
+        let observed_policy = match &model {
+            Decoder::Qwen35(m) if arch == Architecture::Qwen35 => eligible_observed_policy_family(
+                m.config(),
+                is_prism || m.is_prism(),
+                qwen4.is_some(),
+                spec.quantize,
+                m.is_quantized(),
+                model.resident_quantization(),
+                has_persisted_quant,
+            )
+            .and_then(|family| {
+                core_llm::observe_snapshot_policy_base(
+                    dir,
+                    &spec.source,
+                    family,
+                    family == core_llm::TrainingBaseFamily::Qwen4Moe,
+                )
+            }),
+            _ => None,
         };
         let prefix_adapter = core_llm::prefix::prefix_adapter_key(adapter_identity.as_ref());
         Ok(Self {

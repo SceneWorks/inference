@@ -37,6 +37,45 @@ pub fn build_action_mask(prompt_len: usize, sampled_len: usize) -> Vec<u8> {
     mask
 }
 
+/// Validate sampling hyperparameters before applying penalties or constructing a processed
+/// distribution.
+fn validate_sampling_params(sampling: &Sampling) -> Result<(), TrainingContractError> {
+    if !sampling.repetition_penalty.is_finite() || sampling.repetition_penalty <= 0.0 {
+        return Err(TrainingContractError::InvalidField {
+            field: "sampling.repetition_penalty".to_string(),
+            reason: format!(
+                "repetition_penalty must be finite and > 0.0, got {}",
+                sampling.repetition_penalty
+            ),
+        });
+    }
+    if !sampling.presence_penalty.is_finite() {
+        return Err(TrainingContractError::InvalidField {
+            field: "sampling.presence_penalty".to_string(),
+            reason: format!(
+                "presence_penalty must be finite, got {}",
+                sampling.presence_penalty
+            ),
+        });
+    }
+    if !sampling.temperature.is_finite() || sampling.temperature < 0.0 {
+        return Err(TrainingContractError::InvalidField {
+            field: "sampling.temperature".to_string(),
+            reason: format!(
+                "temperature must be finite and >= 0.0, got {}",
+                sampling.temperature
+            ),
+        });
+    }
+    if !sampling.top_p.is_finite() || sampling.top_p <= 0.0 || sampling.top_p > 1.0 {
+        return Err(TrainingContractError::InvalidField {
+            field: "sampling.top_p".to_string(),
+            reason: format!("top_p must be finite in (0.0, 1.0], got {}", sampling.top_p),
+        });
+    }
+    Ok(())
+}
+
 /// Apply constraint mask, CTRL repetition penalty, and presence penalty to a mutable `f32` logits
 /// row in place — the exact pre-temperature shaping order shared by MLX and Candle:
 ///
@@ -52,6 +91,7 @@ pub fn apply_penalties_and_mask(
     prompt_len: usize,
     allowed: Option<&[bool]>,
 ) -> Result<(), TrainingContractError> {
+    validate_sampling_params(sampling)?;
     if logits.is_empty() {
         return Err(TrainingContractError::InvalidField {
             field: "logits".to_string(),
@@ -108,17 +148,42 @@ pub fn apply_penalties_and_mask(
     Ok(())
 }
 
-/// Host argmax over `v` (first maximum wins; ties break to the lowest index).
-fn argmax_lowest_index(v: &[f32]) -> usize {
-    let mut best = 0usize;
-    let mut best_val = f32::NEG_INFINITY;
+#[inline]
+fn is_token_allowed(index: usize, allowed: Option<&[bool]>) -> bool {
+    match allowed {
+        Some(mask) => mask.get(index).copied().unwrap_or(false),
+        None => true,
+    }
+}
+
+/// Validate allowed logits and return `(argmax_index, max_value)` over finite allowed tokens.
+///
+/// Fails closed with [`TrainingContractError::InvalidField`] if any allowed logit is `NaN` or
+/// `+inf`, or if all allowed logits are `-inf` (leaving zero finite candidates). Initializes
+/// tie-breaking from the first finite allowed token rather than unconditional index `0`.
+fn validate_allowed_logits_and_argmax(
+    v: &[f32],
+    allowed: Option<&[bool]>,
+) -> Result<(usize, f32), TrainingContractError> {
+    let mut best: Option<(usize, f32)> = None;
     for (i, &x) in v.iter().enumerate() {
-        if x > best_val {
-            best_val = x;
-            best = i;
+        if !is_token_allowed(i, allowed) {
+            continue;
+        }
+        if x.is_nan() || x == f32::INFINITY {
+            return Err(TrainingContractError::InvalidField {
+                field: "logits".to_string(),
+                reason: format!("allowed token {i} has non-finite logit ({x})"),
+            });
+        }
+        if x.is_finite() && best.is_none_or(|(_, best_val)| x > best_val) {
+            best = Some((i, x));
         }
     }
-    best
+    best.ok_or_else(|| TrainingContractError::InvalidField {
+        field: "logits".to_string(),
+        reason: "all allowed logits are -inf (no finite candidate tokens)".to_string(),
+    })
 }
 
 /// Whether a positive temperature has no finite non-zero `f32` reciprocal.
@@ -153,19 +218,14 @@ fn build_processed_support(
     prompt_len: usize,
     allowed: Option<&[bool]>,
 ) -> Result<ProcessedSupport, TrainingContractError> {
+    validate_sampling_params(sampling)?;
     let mut v = raw_logits.to_vec();
     apply_penalties_and_mask(&mut v, history, sampling, prompt_len, allowed)?;
 
-    if sampling.temperature <= 0.0
-        || degenerate_temperature(sampling.temperature)
-        || v.iter().any(|x| x.is_nan())
-    {
-        return Ok(ProcessedSupport::PointMass(argmax_lowest_index(&v)));
-    }
+    let (argmax_idx, max) = validate_allowed_logits_and_argmax(&v, allowed)?;
 
-    let max = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    if !max.is_finite() {
-        return Ok(ProcessedSupport::PointMass(argmax_lowest_index(&v)));
+    if sampling.temperature <= 0.0 || degenerate_temperature(sampling.temperature) {
+        return Ok(ProcessedSupport::PointMass(argmax_idx));
     }
 
     let max_f64 = f64::from(max);
@@ -175,7 +235,7 @@ fn build_processed_support(
         .iter()
         .enumerate()
         .map(|(i, &x)| {
-            if x.is_finite() {
+            if is_token_allowed(i, allowed) && x.is_finite() {
                 let scaled = (f64::from(x) - max_f64) / temp_f64;
                 (i, scaled.exp())
             } else {
@@ -196,7 +256,7 @@ fn build_processed_support(
     if sampling.top_p < 1.0 {
         weights.sort_unstable_by(|a, b| weight_desc_index_asc_f64(*a, *b));
         let total: f64 = weights.iter().map(|x| x.1).sum();
-        let threshold = f64::from(sampling.top_p.max(0.0)) * total;
+        let threshold = f64::from(sampling.top_p) * total;
         let mut cum = 0.0f64;
         let mut keep_len = 0usize;
         for &(_, w) in &weights {
@@ -212,14 +272,21 @@ fn build_processed_support(
     // Drop zero-weight / masked entries so impossible tokens are never in the positive support.
     weights.retain(|&(_, w)| w > 0.0 && w.is_finite());
     if weights.is_empty() {
-        return Ok(ProcessedSupport::PointMass(argmax_lowest_index(&v)));
+        return Err(TrainingContractError::InvalidField {
+            field: "logits".to_string(),
+            reason: "processed sampling support collapsed to zero positive-weight tokens"
+                .to_string(),
+        });
     }
 
     // Index order for deterministic inverse-CDF draw matching MLX and Candle device/host samplers.
     weights.sort_unstable_by_key(|x| x.0);
     let sum_w: f64 = weights.iter().map(|x| x.1).sum();
     if !(sum_w > 0.0 && sum_w.is_finite()) {
-        return Ok(ProcessedSupport::PointMass(argmax_lowest_index(&v)));
+        return Err(TrainingContractError::InvalidField {
+            field: "logits".to_string(),
+            reason: format!("processed sampling support has invalid normalizer ({sum_w})"),
+        });
     }
     let log_z = sum_w.ln();
 
@@ -365,17 +432,26 @@ impl ObservedBasePolicy {
     /// checkpoint identity, the currently active adapter digest (if any), and optional caller
     /// `policy_version` / `template_override`.
     ///
-    /// Returns `None` if template identity is unavailable or if the resulting [`PolicyIdentity`]
-    /// fails validation.
+    /// Never allows a caller-supplied `template_override` to overwrite an observed template
+    /// identity: when both `self.template` and `template_override` are `Some`, they must pass
+    /// [`TemplateIdentity::check_compatible`] or this method fails closed (`None`). Also returns
+    /// `None` if template identity is unavailable or if the resulting [`PolicyIdentity`] fails
+    /// validation.
     pub fn to_policy_identity(
         &self,
         policy_version: Option<&str>,
         adapter_digest: Option<&str>,
         template_override: Option<&TemplateIdentity>,
     ) -> Option<PolicyIdentity> {
-        let template = template_override
-            .cloned()
-            .or_else(|| self.template.clone())?;
+        let template = match (&self.template, template_override) {
+            (Some(observed), Some(override_tpl)) => {
+                observed.check_compatible(override_tpl).ok()?;
+                observed.clone()
+            }
+            (Some(observed), None) => observed.clone(),
+            (None, Some(override_tpl)) => override_tpl.clone(),
+            (None, None) => return None,
+        };
         let policy_version = policy_version
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -393,6 +469,31 @@ impl ObservedBasePolicy {
         identity.validate().ok()?;
         Some(identity)
     }
+}
+
+/// Whether a checkpoint's parsed `config.json` declares a persisted quantization block
+/// (`quantization` or `quantization_config` at root or under `text_config`).
+pub fn config_has_persisted_quantization(cfg: &serde_json::Value) -> bool {
+    cfg.get("quantization").is_some_and(|v| !v.is_null())
+        || cfg.get("quantization_config").is_some_and(|v| !v.is_null())
+        || cfg
+            .pointer("/text_config/quantization")
+            .is_some_and(|v| !v.is_null())
+        || cfg
+            .pointer("/text_config/quantization_config")
+            .is_some_and(|v| !v.is_null())
+}
+
+/// Whether a checkpoint safetensors tensor key indicates persisted quantization scales, biases,
+/// or packed quantization metadata (MLX affine, ModelOpt FP8/NVFP4, Comfy/GGML quantization).
+pub fn tensor_key_indicates_quantization(key: &str) -> bool {
+    key.ends_with(".scales")
+        || key.ends_with(".biases")
+        || key.ends_with(".weight_scale")
+        || key.ends_with(".weight_scale_inv")
+        || key.ends_with(".weight_scale_2")
+        || key.ends_with(".input_scale")
+        || key.ends_with(".comfy_quant")
 }
 
 /// Deterministic fallback policy version label when `PolicyTraceContext::policy_version` is unset.
@@ -492,7 +593,7 @@ fn observe_chat_template_identity(dir: &Path, is_qwen4: bool) -> (String, &'stat
     let tok_cfg = dir.join("tokenizer_config.json");
     if let Ok(raw) = std::fs::read_to_string(&tok_cfg) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(tpl) = val.get("chat_template").and_then(|v| v.as_str()) {
+            if let Some(tpl) = crate::template::extract_chat_template(&val) {
                 if !tpl.trim().is_empty() {
                     return (sha256_bytes_hex(tpl.as_bytes()), "jinja_tokenizer_config");
                 }
