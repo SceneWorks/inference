@@ -82,6 +82,7 @@ pub mod control;
 pub mod convrot_int8;
 pub mod driver;
 pub mod multistream;
+pub mod nag;
 pub use driver::{
     run_driver_slices, DriverEvaluationKind, DriverHistoryPolicy, DriverRefusalReasons,
     DriverRunState, DriverStepInfo, DriverSupport, FamilyDriver, GlobalRngTrajectoryGate,
@@ -561,7 +562,8 @@ pub use transform::{
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use gen_core_nag_policy::{
-    resolve_nag, NagCapability, NagConfig, NagExecutionReport, NagPolicyError, NagWorkspace,
+    resolve_nag, resolve_nag_guided, NagCapability, NagConfig, NagExecutionReport, NagGuidance,
+    NagPolicyError, NagWorkspace, NAG_COMBINE_ROWS,
 };
 
 pub mod pag;
