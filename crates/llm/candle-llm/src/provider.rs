@@ -34,14 +34,14 @@ use serde_json::Value;
 
 use crate::config::{Architecture, ModelConfig};
 use crate::decode::{
-    cuda_graphs_enabled, generate_from_prefill_with_stop, generate_speculative_adaptive,
-    graph_workspace_admission_bytes_with_hidden_row, prefill_restored_with_plan,
-    tree_extra_positions, AdaptiveEngineConfig, BlockDraftProposer, Boundary, ConstraintMask,
-    CountingDecode, Decode, DecodePath, DecodeRecord, DraftModelProposer, FinishReason,
-    Gemma4AssistantProposer, GenerationConfig, GraphRunner, GraphTally, MtpProposer, NgramProposer,
-    NoProposer, PrefixCache, PrefixRestoreOutcome, PrefixStats, Proposer, RequestSpan,
-    RewindableConstraintMask, SpeculativePrompt, StepModel, StreamEvent, TappedCausalLm,
-    TappedQwen35,
+    cuda_graphs_enabled, generate_from_prefill_with_stop,
+    generate_speculative_adaptive_with_sampler, graph_workspace_admission_bytes_with_hidden_row,
+    prefill_restored_with_plan, tree_extra_positions, AdaptiveEngineConfig, BlockDraftProposer,
+    Boundary, ConstraintMask, CountingDecode, Decode, DecodePath, DecodeRecord, DraftModelProposer,
+    FinishReason, Gemma4AssistantProposer, GenerationConfig, GraphRunner, GraphTally, MtpProposer,
+    NgramProposer, NoProposer, PrefixCache, PrefixRestoreOutcome, PrefixStats, Proposer,
+    RequestSpan, RewindableConstraintMask, SpeculativePrompt, StepModel, StreamEvent,
+    TappedCausalLm, TappedQwen35,
 };
 use crate::device::select_device;
 use crate::error::to_core;
@@ -1466,6 +1466,10 @@ pub struct LlamaProvider {
     kv_family: Option<core_llm::KvModelFamily>,
     /// Validated external PEFT LoRA adapter identity bound to this loaded provider, if any.
     adapter_identity: Option<core_llm::AdapterIdentity>,
+    /// Snapshot-observed base checkpoint and template identity used when capturing native RL
+    /// policy traces (`SW-7298`). `None` for non-Qwen architectures or `from_parts` loads without
+    /// snapshot files.
+    observed_policy: Option<core_llm::ObservedBasePolicy>,
     /// Component-residency policy selected at load (`SW-7429` / `OPT-2`).
     offload_policy: core_llm::OffloadPolicy,
 }
@@ -2569,14 +2573,29 @@ impl LlamaProvider {
                     "an external projector is only valid with a GGUF language checkpoint; safetensors vision must be embedded".into(),
                 ));
             }
-            Self::load_dir(
+            let mut prov = Self::load_dir(
                 source_path,
                 &devices,
                 requested.as_ref(),
                 native_head,
                 spec.offload_policy,
                 spec.layer_residency,
-            )?
+            )?;
+            if prov.architecture == Architecture::Qwen35 {
+                let is_qwen4 = prov.model.qwen4().is_some();
+                let family = if is_qwen4 {
+                    core_llm::TrainingBaseFamily::Qwen4Moe
+                } else {
+                    core_llm::TrainingBaseFamily::Qwen38Dense
+                };
+                prov.observed_policy = core_llm::observe_snapshot_policy_base(
+                    source_path,
+                    &spec.source,
+                    family,
+                    is_qwen4,
+                );
+            }
+            prov
         };
         provider.load_record.requested = spec.quantize;
         provider.load_record.cuda_graphs = Some(cuda_graphs);
@@ -4400,6 +4419,7 @@ impl LlamaProvider {
             block_draft_report: None,
             kv_family: kv_family_of(arch, &cfg_value),
             adapter_identity: None,
+            observed_policy: None,
             offload_policy,
             vision,
             gemma4,
@@ -4535,6 +4555,7 @@ impl LlamaProvider {
                 // The Prism/Bonsai hybrid has no table family.
                 kv_family: None,
                 adapter_identity: None,
+                observed_policy: None,
                 offload_policy: core_llm::OffloadPolicy::Resident,
                 constraint_table: OnceCell::new(),
                 vision,
@@ -4608,6 +4629,7 @@ impl LlamaProvider {
             // cannot be told to be the Llama family the evidence measured (as `from_parts`).
             kv_family: None,
             adapter_identity: None,
+            observed_policy: None,
             offload_policy: core_llm::OffloadPolicy::Resident,
             constraint_table: OnceCell::new(),
             vision: None, // GGUF is the dense Llama-family path only — no Qwen3.6 VLM.
@@ -4672,6 +4694,24 @@ impl LlamaProvider {
     /// projection kind (sc-24135).
     pub fn load_record(&self) -> LoadRecord {
         self.load_record.clone()
+    }
+
+    /// Provider-observed [`PolicyIdentity`](core_llm::PolicyIdentity) combining snapshot base
+    /// identity, currently active adapter digest (if any), and active tokenizer/chat-template
+    /// digests (`SW-7298`).
+    pub fn observed_policy_identity(
+        &self,
+        policy_version: Option<&str>,
+        template_override: Option<&core_llm::TemplateIdentity>,
+    ) -> Option<core_llm::PolicyIdentity> {
+        let base = self.observed_policy.as_ref()?;
+        base.to_policy_identity(
+            policy_version,
+            self.adapter_identity
+                .as_ref()
+                .map(|a| a.adapter_digest.as_str()),
+            template_override,
+        )
     }
 
     /// The loaded decoder's compressed-KV table family (sc-20683); `None` for a model the
@@ -4746,6 +4786,7 @@ impl LlamaProvider {
             // be told from a Mistral or dense Qwen2 one (as MLX's `from_parts`).
             kv_family: None,
             adapter_identity: None,
+            observed_policy: None,
             offload_policy: core_llm::OffloadPolicy::Resident,
             descriptor,
             architecture,

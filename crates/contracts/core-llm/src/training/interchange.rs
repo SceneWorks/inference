@@ -384,6 +384,50 @@ pub struct SamplingSupport {
 }
 
 impl SamplingSupport {
+    /// Derive the exact [`SamplingSupport`] descriptor from a serving [`Sampling`](crate::Sampling)
+    /// policy and optional constraint SHA-256 digest (`SW-7298`).
+    ///
+    /// - Any active constraint maps to [`SamplingSupportKind::Constrained`].
+    /// - Otherwise `temperature <= 0.0` maps to [`SamplingSupportKind::Greedy`] (with `temperature`
+    ///   normalized to `0.0`).
+    /// - Otherwise `top_k > 0` or `top_p < 1.0` maps to [`SamplingSupportKind::TopKTopPFiltered`].
+    /// - Otherwise maps to [`SamplingSupportKind::FullSoftmax`].
+    ///
+    /// `top_p >= 1.0` (disabled) is normalized to `1.0` to satisfy the `(0, 1]` interchange
+    /// invariant.
+    pub fn from_sampling(sampling: &crate::Sampling, constraint_digest: Option<String>) -> Self {
+        let temperature = if sampling.temperature <= 0.0 {
+            0.0
+        } else {
+            sampling.temperature
+        };
+        let top_p = if sampling.top_p >= 1.0 {
+            1.0
+        } else {
+            sampling.top_p
+        };
+        let support_kind = if constraint_digest.is_some() {
+            SamplingSupportKind::Constrained
+        } else if temperature == 0.0 {
+            SamplingSupportKind::Greedy
+        } else if sampling.top_k > 0 || top_p < 1.0 {
+            SamplingSupportKind::TopKTopPFiltered
+        } else {
+            SamplingSupportKind::FullSoftmax
+        };
+        Self {
+            support_kind,
+            temperature,
+            top_p,
+            top_k: sampling.top_k,
+            presence_penalty: sampling.presence_penalty,
+            presence_penalty_generated_only: sampling.presence_penalty_generated_only,
+            repetition_penalty: sampling.repetition_penalty,
+            repetition_context: sampling.repetition_context,
+            constraint_digest,
+        }
+    }
+
     /// Validate numerical invariants and support-kind consistency.
     pub fn validate(&self, turn_index: u32) -> Result<(), TrainingContractError> {
         if !self.temperature.is_finite() || self.temperature < 0.0 {

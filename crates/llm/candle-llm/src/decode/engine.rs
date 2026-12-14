@@ -76,8 +76,9 @@ use crate::primitives::input_ids;
 use crate::primitives::sampler::{
     acceptance_target_host, argmax_masked_rows_device, argmax_rows_tensor, host_row_reason,
     logits_rows_host, sample, sample_row_host, sample_sparse_candidates, sample_with_packed_mask,
-    sampler_path, shape_sparse_candidates, shaped_candidates, verify_linear_device,
-    verify_tree_device, DeviceDraftDist, PackedMaskSlice, SplitMix64, TokenRng,
+    sample_with_processed_logprob, sampler_path, shape_sparse_candidates, shaped_candidates,
+    verify_linear_device, verify_tree_device, DeviceDraftDist, PackedMaskSlice, SamplingParams,
+    SplitMix64, TokenRng,
 };
 
 /// Constraint state that can be rewound after speculative exploration. The committed state is
@@ -822,7 +823,7 @@ pub fn generate_speculative_adaptive<M: StepModel + ?Sized, P: Proposer + ?Sized
     tree_rows: usize,
     adaptive: AdaptiveEngineConfig,
 ) -> Result<SpeculativeRun> {
-    run_engine(
+    generate_speculative_adaptive_with_sampler(
         model,
         proposer,
         prompt,
@@ -838,6 +839,99 @@ pub fn generate_speculative_adaptive<M: StepModel + ?Sized, P: Proposer + ?Sized
         tree_rows,
         adaptive,
     )
+}
+
+/// [`generate_speculative_adaptive`] accepting an optional custom [`TokenSampler`] (such as
+/// [`PolicyTraceSampler`]) for token-at-a-time runs (`drafts == 0`, `ProposerKind::None`).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_speculative_adaptive_with_sampler<M: StepModel + ?Sized, P: Proposer + ?Sized>(
+    model: &M,
+    proposer: &mut P,
+    prompt: SpeculativePrompt<'_, M::Cache>,
+    config: &GenerationConfig,
+    drafts: usize,
+    cancel: &CancelFlag,
+    on_event: &mut dyn FnMut(StreamEvent),
+    constraint: Option<&mut dyn RewindableConstraintMask>,
+    should_stop: Option<&dyn Fn() -> bool>,
+    on_prefill_complete: Option<&mut dyn FnMut() -> Result<()>>,
+    sampler: Option<&mut dyn TokenSampler>,
+    speculative_mode: Speculative,
+    tree_rows: usize,
+    adaptive: AdaptiveEngineConfig,
+) -> Result<SpeculativeRun> {
+    run_engine(
+        model,
+        proposer,
+        prompt,
+        config,
+        drafts,
+        cancel,
+        on_event,
+        constraint,
+        should_stop,
+        on_prefill_complete,
+        sampler,
+        speculative_mode,
+        tree_rows,
+        adaptive,
+    )
+}
+
+/// Opt-in policy-sample recording sampler for RL rollout capture (`SW-7298`).
+///
+/// Installed on the engine's token-at-a-time loop only when `TextLlmRequest::capture_policy_trace`
+/// is enabled. Records exact `(sampled_token_id, ln P_processed(sampled_token_id))` from the
+/// identical post-constraint / post-penalty / post-temperature / post-top-k / post-top-p
+/// distribution used to sample each token (including any sampled terminating EOS/stop token).
+#[derive(Clone, Debug)]
+pub struct PolicyTraceSampler {
+    params: SamplingParams,
+    rng: SplitMix64,
+    sampled_token_ids: Vec<u32>,
+    processed_logprobs: Vec<f32>,
+}
+
+impl PolicyTraceSampler {
+    /// Build a policy trace sampler from a [`GenerationConfig`], observing the execution seed once.
+    pub fn from_config(config: &GenerationConfig) -> Self {
+        Self {
+            params: config.sampling,
+            rng: SplitMix64::new(config.execution_seed()),
+            sampled_token_ids: Vec::with_capacity(config.max_new_tokens.min(4096)),
+            processed_logprobs: Vec::with_capacity(config.max_new_tokens.min(4096)),
+        }
+    }
+
+    /// Consume the sampler and return `(sampled_token_ids, processed_logprobs)` in draw order.
+    pub fn into_samples(self) -> (Vec<u32>, Vec<f32>) {
+        (self.sampled_token_ids, self.processed_logprobs)
+    }
+}
+
+impl TokenSampler for PolicyTraceSampler {
+    fn begin_generation(&mut self, prompt_len: usize, generated_only: bool) -> Result<()> {
+        self.params.presence_penalty_prompt_len = prompt_len;
+        self.params.presence_penalty_generated_only = generated_only;
+        core_llm::token_execution::observe_token_prompt_boundary(prompt_len);
+        Ok(())
+    }
+
+    fn sample(
+        &mut self,
+        logits: &Tensor,
+        history: &[i32],
+        allowed: Option<&[bool]>,
+    ) -> Result<(i32, SamplerPath)> {
+        let (tok, logprob) =
+            sample_with_processed_logprob(logits, history, &self.params, &mut self.rng, allowed)?;
+        self.sampled_token_ids.push(tok as u32);
+        self.processed_logprobs.push(logprob);
+        Ok((
+            tok,
+            SamplerPath::Host(core_llm::HostSampleReason::Reference),
+        ))
+    }
 }
 
 /// A caller's own token draw on the engine's sampler seam (epic sc-24432 E8, sc-24446): the
@@ -1121,7 +1215,11 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             ..TreeVerifyReport::default()
         });
     }
-    let mut rng = SplitMix64::new(config.execution_seed());
+    let mut rng = if sampler.is_some() {
+        SplitMix64::new(0)
+    } else {
+        SplitMix64::new(config.execution_seed())
+    };
     let greedy = config.sampling.temperature <= 0.0;
     let plain_greedy = config.sampling.is_plain_greedy();
     let mut generated: Vec<i32> = Vec::new();

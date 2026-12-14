@@ -174,7 +174,8 @@ pub use mtp_head::{
     COMPANION_MTP_FAMILY_REFUSAL, COMPANION_MTP_MODEL_TYPE, COMPANION_MTP_MOE_REFUSAL,
 };
 pub use output::{
-    Channel, FinishReason, GenerationTimings, MtpStats, StreamEvent, TextLlmOutput, Usage,
+    Channel, FinishReason, GenerationTimings, MtpStats, PolicySampleTrace, StreamEvent,
+    TextLlmOutput, Usage,
 };
 pub use paging::BlockAllocator;
 pub use prefix::{
@@ -218,9 +219,9 @@ pub use report::{
     LoadReport, PathReport, PrefixCheckpointReport, ProjectionReport, TreeVerifyReport,
 };
 pub use request::{
-    HostSampleReason, LoadSpec, MtpMode, PrefixCheckpointMode, PrefixCheckpointPolicy,
-    PrefixDocumentSpan, Quantize, ReasoningEffort, SamplerPath, Sampling, Speculative,
-    SpeculativeProposer, SpeculativeVerify, TextLlmRequest, ThinkingMode,
+    HostSampleReason, LoadSpec, MtpMode, PolicyTraceContext, PrefixCheckpointMode,
+    PrefixCheckpointPolicy, PrefixDocumentSpan, Quantize, ReasoningEffort, SamplerPath, Sampling,
+    Speculative, SpeculativeProposer, SpeculativeVerify, TextLlmRequest, ThinkingMode,
 };
 pub use resource::{
     admit_draft_load, admit_load_memory, admit_request_memory, admit_request_memory_with_geometry,
@@ -304,18 +305,21 @@ pub use thinking::{ThinkingSegmenter, ThinkingSpan};
 pub use tokenizer::{Tokenizer, TokenizerDecodeStream};
 pub use tool::{ToolCall, ToolCallCompletion, ToolCallFormat, ToolCallSegmenter, ToolSpec};
 pub use training::{
-    clipped_surrogate_token_objective, compute_checkpoint_digest, compute_group_advantages,
+    apply_penalties_and_mask, build_action_mask, clipped_surrogate_token_objective,
+    compute_checkpoint_digest, compute_group_advantages, default_policy_version,
     encode_safetensors, ensure_disjoint_artifact_dirs, grpo_sequence_loss, importance_ratio,
-    kl_penalty_approx, peft_expert_stem, peft_tensor_keys, read_and_validate_resume,
-    read_and_validate_resume_with_pins, sha256_bytes_hex, sha256_file_hex, validate_grpo_group,
-    write_cancelled_resume, write_committed_resume, write_peft_adapter, CheckpointStatus,
-    CommittedResumeReceipt, DataPermissionBinding, DatasetSplitKind, EpisodeOutcomeKind,
-    GrpoGroupConfig, GrpoGroupEligibility, GrpoLossParams, GrpoSequenceLossSummary, GrpoSpec,
-    GrpoTokenObjective, LoraTrainingSpec, ManifestFileEntry, NativeTrainingJobIdentity,
-    NativeTrainingJobSpec, OptimizerSpec, PeftExportConfig, PeftExportReceipt, PeftTensorPayload,
-    PolicyIdentity, PolicyResumeState, ResumeManifest, ResumeState, ResumeWriteInput, RewardRecord,
-    RngResumeState, RolloutEpisode, RolloutInterchangeBundle, RolloutTurn, SafetensorsWriteEntry,
-    SamplingSupport, SamplingSupportKind, SupervisedDatasetBundle, SupervisedExample, TaskIdentity,
+    kl_penalty_approx, observe_snapshot_policy_base, peft_expert_stem, peft_tensor_keys,
+    processed_log_probs_f64, processed_token_logprob_f64, read_and_validate_resume,
+    read_and_validate_resume_with_pins, sample_processed_with_logprob, sha256_bytes_hex,
+    sha256_file_hex, validate_grpo_group, write_cancelled_resume, write_committed_resume,
+    write_peft_adapter, CheckpointStatus, CommittedResumeReceipt, DataPermissionBinding,
+    DatasetSplitKind, EpisodeOutcomeKind, GrpoGroupConfig, GrpoGroupEligibility, GrpoLossParams,
+    GrpoSequenceLossSummary, GrpoSpec, GrpoTokenObjective, LoraTrainingSpec, ManifestFileEntry,
+    NativeTrainingJobIdentity, NativeTrainingJobSpec, ObservedBasePolicy, OptimizerSpec,
+    PeftExportConfig, PeftExportReceipt, PeftTensorPayload, PolicyIdentity, PolicyResumeState,
+    ResumeManifest, ResumeState, ResumeWriteInput, RewardRecord, RngResumeState, RolloutEpisode,
+    RolloutInterchangeBundle, RolloutTurn, SafetensorsWriteEntry, SamplingSupport,
+    SamplingSupportKind, SupervisedDatasetBundle, SupervisedExample, TaskIdentity,
     TemplateIdentity, ToolReceiptRef, TrainingBaseFamily, TrainingBaseSpec, TrainingContractError,
     TrainingDestinationKind, TrainingMetricsSnapshot, TrainingObjectiveKind, ValidatedResumeBundle,
     ValidatedRolloutBundle, ValidatedSupervisedBundle, NATIVE_RESUME_STATE_SCHEMA_VERSION,

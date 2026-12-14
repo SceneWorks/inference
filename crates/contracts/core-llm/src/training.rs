@@ -16,6 +16,7 @@ pub mod grpo;
 pub mod interchange;
 pub mod job;
 pub mod peft_export;
+pub mod sampling;
 
 #[cfg(test)]
 mod tests;
@@ -52,6 +53,11 @@ pub use job::{
 pub use peft_export::{
     encode_safetensors, peft_expert_stem, peft_tensor_keys, write_peft_adapter, PeftExportConfig,
     PeftExportReceipt, PeftTensorPayload, SafetensorsWriteEntry,
+};
+pub use sampling::{
+    apply_penalties_and_mask, build_action_mask, default_policy_version,
+    observe_snapshot_policy_base, processed_log_probs_f64, processed_token_logprob_f64,
+    sample_processed_with_logprob, ObservedBasePolicy,
 };
 
 /// Schema version of the DevWorks rollout and supervised interchange format (`DW-475`).

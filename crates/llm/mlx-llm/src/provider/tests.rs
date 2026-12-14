@@ -1222,6 +1222,7 @@ fn qwen35_provider(model: Qwen35Model) -> LlamaProvider {
         block_draft: None,
         load_report: core_llm::LoadReport::default(),
         adapter_identity: None,
+        observed_policy: None,
         offload_policy: core_llm::OffloadPolicy::Resident,
     }
 }
@@ -1263,6 +1264,7 @@ fn qwen35_moe_provider() -> LlamaProvider {
         block_draft: None,
         load_report: core_llm::LoadReport::default(),
         adapter_identity: None,
+        observed_policy: None,
         offload_policy: core_llm::OffloadPolicy::Resident,
     }
 }

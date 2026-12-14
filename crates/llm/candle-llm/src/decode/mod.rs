@@ -43,10 +43,11 @@ pub use continuous::{
     BatchExactness, ContinuousConfig, ContinuousSpeculative, ContinuousSpeculativeOutput,
 };
 pub use engine::{
-    generate_speculative, generate_speculative_adaptive, generate_speculative_monitored,
+    generate_speculative, generate_speculative_adaptive,
+    generate_speculative_adaptive_with_sampler, generate_speculative_monitored,
     generate_speculative_with, generate_with_sampler, tree_extra_positions, AdaptiveEngineConfig,
-    DraftSample, DraftSampler, Drafts, NoProposer, Proposal, ProposeContext, Proposer,
-    RewindableConstraintMask, SpeculativePrompt, SpeculativeRun, TokenSampler,
+    DraftSample, DraftSampler, Drafts, NoProposer, PolicyTraceSampler, Proposal, ProposeContext,
+    Proposer, RewindableConstraintMask, SpeculativePrompt, SpeculativeRun, TokenSampler,
 };
 pub use gemma4_batch::{generate_gemma4_speculative_batch, BatchedGemma4SpeculativeOutcome};
 pub use graph::{

@@ -665,6 +665,7 @@ pub fn svg_text_output(
         kv_cache: Some(crate::KvCacheReport::without_table_family(
             request.kv_compression,
         )),
+        policy_trace: None,
     })
 }
 
