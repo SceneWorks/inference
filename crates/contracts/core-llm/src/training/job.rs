@@ -223,6 +223,17 @@ pub struct LoraTrainingSpec {
     pub init_seed: u64,
 }
 
+/// Resolved per-target LoRA rank, alpha, and effective scaling factor derived through the exact
+/// serving [`PeftLoraConfig`] pattern matcher (`rank_pattern`, `alpha_pattern`, and `use_rslora`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedLoraTargetSpec {
+    pub layer: usize,
+    pub projection: QwenLoraProjection,
+    pub rank: u32,
+    pub alpha: f64,
+    pub scale: f64,
+}
+
 impl LoraTrainingSpec {
     /// Validate rank, alpha, patterns, and every declared `target_modules` / `target_parameters`
     /// entry against the serving contract for `family`.
@@ -359,6 +370,18 @@ impl LoraTrainingSpec {
         family: TrainingBaseFamily,
         geometry: &QwenAdapterGeometry,
     ) -> Result<BTreeSet<(usize, QwenLoraProjection)>, TrainingContractError> {
+        let specs = self.resolve_target_specs_for_geometry(family, geometry)?;
+        Ok(specs.into_iter().map(|s| (s.layer, s.projection)).collect())
+    }
+
+    /// Resolve every declared `(layer, projection)` target together with its exact `(rank, alpha,
+    /// scale)` override through [`PeftLoraConfig`], enforcing serving regex/suffix pattern
+    /// semantics and refusing any unmatched `rank_pattern` or `alpha_pattern` key.
+    pub fn resolve_target_specs_for_geometry(
+        &self,
+        family: TrainingBaseFamily,
+        geometry: &QwenAdapterGeometry,
+    ) -> Result<Vec<ResolvedLoraTargetSpec>, TrainingContractError> {
         self.validate(family)?;
         let normalized = self.normalized();
         let is_qwen4 = matches!(family, TrainingBaseFamily::Qwen4Moe);
@@ -380,7 +403,7 @@ impl LoraTrainingSpec {
                 reason: e.to_string(),
             }
         })?;
-        crate::adapter::qwen4::declared_targets(geometry, &cfg).map_err(|e| {
+        let targets = crate::adapter::qwen4::declared_targets(geometry, &cfg).map_err(|e| {
             TrainingContractError::UnsupportedLoraTarget {
                 family,
                 target: format!(
@@ -389,7 +412,11 @@ impl LoraTrainingSpec {
                 ),
                 reason: e.to_string(),
             }
-        })
+        })?;
+        cfg.resolve_declared_target_overrides(geometry, &targets)
+            .map_err(|e| TrainingContractError::InvalidLoraSpec {
+                reason: e.to_string(),
+            })
     }
 }
 

@@ -3,13 +3,11 @@ use std::path::{Path, PathBuf};
 
 use candle_core::{DType, Device, Tensor};
 use core_llm::adapter::QwenLoraProjection;
-#[cfg(feature = "model-inference-proof")]
-use core_llm::training::PeftExportConfig;
 use core_llm::training::{
-    LoraTrainingSpec, NativeTrainingJobSpec, OptimizerSpec, TemplateIdentity, TrainingBaseFamily,
-    TrainingBaseSpec, TrainingObjectiveKind, NATIVE_TRAINING_JOB_SCHEMA_VERSION,
-    QWEN38_OFFICIAL_BASE_CONFIG_SHA256, QWEN4_OFFICIAL_BASE_CONFIG_SHA256,
-    ROLLOUT_INTERCHANGE_SCHEMA_VERSION,
+    LoraTrainingSpec, NativeTrainingJobSpec, OptimizerSpec, PeftExportConfig, TemplateIdentity,
+    TrainingBaseFamily, TrainingBaseSpec, TrainingObjectiveKind,
+    NATIVE_TRAINING_JOB_SCHEMA_VERSION, QWEN38_OFFICIAL_BASE_CONFIG_SHA256,
+    QWEN4_OFFICIAL_BASE_CONFIG_SHA256, ROLLOUT_INTERCHANGE_SCHEMA_VERSION,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -842,11 +840,23 @@ fn preload_admission_refuses_quantized_gguf_f16_and_non_proof_f32_bases() {
 fn target_mapping_honors_job_spec_patterns_and_refuses_forbidden_targets() {
     let tiny = qwen4_tiny_dir();
     let cfg_sha = sha256_file(&tiny.join("config.json"));
+    let cfg_raw = std::fs::read_to_string(tiny.join("config.json")).unwrap();
+    let cfg_val: Value = serde_json::from_str(&cfg_raw).unwrap();
+    let cfg = Qwen35Config::from_json(&cfg_val).unwrap();
+    let geometry = adapter_geometry_from_config(&cfg);
+
+    // Exercise Qwen4 regex `rank_pattern` / `alpha_pattern` overrides across both dense modules
+    // (`layers\.[0-2]\.linear_attn\.out_proj`, `layers\.[0-3]\.self_attn\.q_proj`) and routed
+    // expert ParamWrapper targets (`mlp\.experts\.gate_up_proj`).
     let mut lora = all_qwen4_lora_spec(4, 8.0, true);
     lora.rank_pattern
-        .insert("mlp.experts.gate_up_proj".to_string(), 8);
+        .insert(r"mlp\.experts\.gate_up_proj".to_string(), 8);
+    lora.rank_pattern
+        .insert(r"layers\.[0-3]\.self_attn\.q_proj".to_string(), 6);
     lora.alpha_pattern
-        .insert("mlp.experts.gate_up_proj".to_string(), 32.0);
+        .insert(r"mlp\.experts\.gate_up_proj".to_string(), 32.0);
+    lora.alpha_pattern
+        .insert(r"layers\.[0-3]\.self_attn\.q_proj".to_string(), 24.0);
     let job = proof_job_spec(
         TrainingBaseFamily::Qwen4Moe,
         cfg_sha.clone(),
@@ -854,18 +864,32 @@ fn target_mapping_honors_job_spec_patterns_and_refuses_forbidden_targets() {
         128,
         1u64 << 30,
     );
-    let (r_exp, a_exp, s_exp) =
-        resolve_rank_alpha_scale(&lora, 0, QwenLoraProjection::MlpExpertsGateUpProj);
-    assert_eq!(r_exp, 8);
-    assert_eq!(a_exp, 32.0);
-    assert!((s_exp - 32.0 / 8.0f64.sqrt()).abs() < 1e-12);
-    let (r_def, a_def, s_def) =
-        resolve_rank_alpha_scale(&lora, 3, QwenLoraProjection::SelfAttnQProj);
-    assert_eq!(r_def, 4);
-    assert_eq!(a_def, 8.0);
-    assert!((s_def - 8.0 / 4.0f64.sqrt()).abs() < 1e-12);
 
-    // Admission reflects the higher rank_pattern parameter count.
+    let resolved = lora
+        .resolve_target_specs_for_geometry(TrainingBaseFamily::Qwen4Moe, &geometry)
+        .unwrap();
+    let find_spec = |layer: usize, proj: QwenLoraProjection| {
+        resolved
+            .iter()
+            .find(|s| s.layer == layer && s.projection == proj)
+            .copied()
+            .unwrap()
+    };
+    let s_exp = find_spec(0, QwenLoraProjection::MlpExpertsGateUpProj);
+    assert_eq!(s_exp.rank, 8);
+    assert_eq!(s_exp.alpha, 32.0);
+    assert!((s_exp.scale - 32.0 / 8.0f64.sqrt()).abs() < 1e-12);
+    // Layer 3 full_attn q_proj matches `layers\.[0-3]\.self_attn\.q_proj`; layer 7 does NOT!
+    let s_q3 = find_spec(3, QwenLoraProjection::SelfAttnQProj);
+    assert_eq!(s_q3.rank, 6);
+    assert_eq!(s_q3.alpha, 24.0);
+    assert!((s_q3.scale - 24.0 / 6.0f64.sqrt()).abs() < 1e-12);
+    let s_q7 = find_spec(7, QwenLoraProjection::SelfAttnQProj);
+    assert_eq!(s_q7.rank, 4);
+    assert_eq!(s_q7.alpha, 8.0);
+    assert!((s_q7.scale - 8.0 / 4.0f64.sqrt()).abs() < 1e-12);
+
+    // Admission reflects the higher regex rank_pattern parameter count.
     let est_default = estimate_qwen_training_memory(
         &tiny,
         &proof_job_spec(
@@ -893,6 +917,105 @@ fn target_mapping_honors_job_spec_patterns_and_refuses_forbidden_targets() {
     )
     .unwrap();
     assert!(est_pattern.trainable_param_count > est_default.trainable_param_count);
+
+    // Round-trip through `QwenTrainableLora::init_for_spec` -> `export_peft_payloads` ->
+    // `core_llm::training::write_peft_adapter` (which validates against serving
+    // `resolve_projections`!) proving exact pattern-resolution parity.
+    let weights = Weights::from_dir(&tiny, &Device::Cpu).unwrap();
+    let model =
+        Qwen35Model::from_weights_dtype(&weights, "model.language_model", cfg, None, DType::F32)
+            .unwrap();
+    let trainable = QwenTrainableLora::init_for_spec(
+        &model,
+        TrainingBaseFamily::Qwen4Moe,
+        &lora,
+        BaseDtypePolicy::AllowF32ProofBase,
+        false,
+    )
+    .unwrap();
+    let q3_t = trainable
+        .targets()
+        .iter()
+        .find(|t| t.layer == 3 && t.projection == QwenLoraProjection::SelfAttnQProj)
+        .unwrap();
+    let q7_t = trainable
+        .targets()
+        .iter()
+        .find(|t| t.layer == 7 && t.projection == QwenLoraProjection::SelfAttnQProj)
+        .unwrap();
+    assert_eq!(q3_t.rank, 6);
+    assert_eq!(q7_t.rank, 4);
+    let tmp = tempfile::tempdir().unwrap();
+    let peft_dir = tmp.path().join("regex_override_peft");
+    let payloads = trainable.export_peft_payloads().unwrap();
+    let peft_cfg = PeftExportConfig {
+        base_family: TrainingBaseFamily::Qwen4Moe,
+        base_model_name_or_path: core_llm::training::QWEN4_OFFICIAL_BASE_REPO.to_string(),
+        base_revision: Some(core_llm::training::QWEN4_OFFICIAL_BASE_REVISION.to_string()),
+        lora: lora.clone(),
+    };
+    let receipt =
+        core_llm::training::write_peft_adapter(&peft_dir, &peft_cfg, &geometry, &payloads).unwrap();
+    assert!(receipt.adapter_digest.starts_with("sha256:"));
+    assert_eq!(receipt.adapter_digest.len(), 7 + 64);
+
+    // Unmatched `rank_pattern` AND unmatched `alpha_pattern` keys are explicitly refused BEFORE
+    // loading weights (matching serving `resolve_projections`).
+    let mut unmatched_rank = all_qwen4_lora_spec(4, 8.0, false);
+    unmatched_rank
+        .rank_pattern
+        .insert(r"layers\.99\.self_attn\.q_proj".to_string(), 8);
+    let err = estimate_qwen_training_memory(
+        &tiny,
+        &proof_job_spec(
+            TrainingBaseFamily::Qwen4Moe,
+            cfg_sha.clone(),
+            unmatched_rank,
+            128,
+            1u64 << 30,
+        ),
+        1,
+        12,
+        DType::BF16,
+        true,
+        BaseDtypePolicy::Bf16Only,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            QwenTrainingError::Contract(TrainingContractError::InvalidLoraSpec { .. })
+        ),
+        "unmatched rank_pattern must be refused with InvalidLoraSpec, got {err:?}"
+    );
+
+    let mut unmatched_alpha = all_qwen4_lora_spec(4, 8.0, false);
+    unmatched_alpha
+        .alpha_pattern
+        .insert("nonexistent_projection".to_string(), 16.0);
+    let err = estimate_qwen_training_memory(
+        &tiny,
+        &proof_job_spec(
+            TrainingBaseFamily::Qwen4Moe,
+            cfg_sha.clone(),
+            unmatched_alpha,
+            128,
+            1u64 << 30,
+        ),
+        1,
+        12,
+        DType::BF16,
+        true,
+        BaseDtypePolicy::Bf16Only,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            QwenTrainingError::Contract(TrainingContractError::InvalidLoraSpec { .. })
+        ),
+        "unmatched alpha_pattern must be refused with InvalidLoraSpec, got {err:?}"
+    );
 
     // Forbidden targets (router, indexer, residual hyper_connection, lookup table, mtp, lm_head)
     // are explicitly refused.
@@ -933,6 +1056,155 @@ fn target_mapping_honors_job_spec_patterns_and_refuses_forbidden_targets() {
             "forbidden target `{forbidden}` should fail with UnsupportedLoraTarget, got {err:?}"
         );
     }
+}
+
+#[test]
+fn memory_budget_probe_fails_closed_on_missing_memory_and_honors_operational_override() {
+    // Missing host memory fails closed on BOTH CPU and CUDA (never falls back to u64::MAX!).
+    assert!(matches!(
+        TrainingMemoryBudget::from_probed(false, None, None, None, 64u64 << 30),
+        Err(QwenTrainingError::MemoryProbeFailed { .. })
+    ));
+    assert!(matches!(
+        TrainingMemoryBudget::from_probed(true, None, Some(96u64 << 30), None, 96u64 << 30),
+        Err(QwenTrainingError::MemoryProbeFailed { .. })
+    ));
+    // Missing CUDA VRAM fails closed on CUDA.
+    assert!(matches!(
+        TrainingMemoryBudget::from_probed(true, Some(128u64 << 30), None, None, 96u64 << 30),
+        Err(QwenTrainingError::MemoryProbeFailed { .. })
+    ));
+
+    // Operational override caps device VRAM on CUDA without lowering host RAM and never inflates
+    // above live probed VRAM.
+    let cuda_capped = TrainingMemoryBudget::from_probed(
+        true,
+        Some(128u64 << 30),
+        Some(96u64 << 30),
+        Some(48u64 << 30),
+        96u64 << 30,
+    )
+    .unwrap();
+    assert_eq!(cuda_capped.available_device_bytes, Some(48u64 << 30));
+    assert_eq!(cuda_capped.available_host_bytes, 128u64 << 30);
+
+    let cuda_no_inflate = TrainingMemoryBudget::from_probed(
+        true,
+        Some(128u64 << 30),
+        Some(48u64 << 30),
+        Some(96u64 << 30),
+        96u64 << 30,
+    )
+    .unwrap();
+    assert_eq!(cuda_no_inflate.available_device_bytes, Some(48u64 << 30));
+
+    // Operational override caps host RAM on CPU and never inflates above live probed host RAM.
+    let cpu_capped = TrainingMemoryBudget::from_probed(
+        false,
+        Some(64u64 << 30),
+        None,
+        Some(16u64 << 30),
+        64u64 << 30,
+    )
+    .unwrap();
+    assert_eq!(cpu_capped.available_device_bytes, None);
+    assert_eq!(cpu_capped.available_host_bytes, 16u64 << 30);
+
+    let cpu_no_inflate = TrainingMemoryBudget::from_probed(
+        false,
+        Some(16u64 << 30),
+        None,
+        Some(64u64 << 30),
+        64u64 << 30,
+    )
+    .unwrap();
+    assert_eq!(cpu_no_inflate.available_host_bytes, 16u64 << 30);
+
+    // Live CPU probe returns positive available host memory.
+    let live = TrainingMemoryBudget::probe(&Device::Cpu, 64u64 << 30).unwrap();
+    assert_eq!(live.available_device_bytes, None);
+    assert!(live.available_host_bytes > 0);
+}
+
+#[test]
+fn preload_admission_refuses_cpu_bf16_and_non_proof_before_loading_weights() {
+    let tiny = qwen4_tiny_dir();
+    let cfg_sha = sha256_file(&tiny.join("config.json"));
+    let job = proof_job_spec(
+        TrainingBaseFamily::Qwen4Moe,
+        cfg_sha,
+        all_qwen4_lora_spec(4, 8.0, false),
+        128,
+        1u64 << 30,
+    );
+
+    // 1. CPU + BF16 is refused BEFORE reading any snapshot files!
+    let tmp = tempfile::tempdir().unwrap();
+    let missing_dir = tmp.path().join("never_read_for_cpu_bf16");
+    let err = estimate_qwen_training_memory(
+        &missing_dir,
+        &job,
+        1,
+        12,
+        DType::BF16,
+        false,
+        BaseDtypePolicy::Bf16Only,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, QwenTrainingError::UnsupportedDevice { .. }),
+        "expected UnsupportedDevice for CPU+BF16, got {err:?}"
+    );
+
+    // 2. `load_qwen_for_training` on CPU + `Bf16Only` is refused BEFORE touching disk!
+    let Err(err) = load_qwen_for_training(
+        &missing_dir,
+        &job,
+        1,
+        12,
+        &Device::Cpu,
+        BaseDtypePolicy::Bf16Only,
+        TrainingMemoryBudget {
+            available_device_bytes: None,
+            available_host_bytes: 64u64 << 30,
+            job_budget_bytes: 1u64 << 30,
+        },
+    ) else {
+        panic!("expected UnsupportedDevice for load_qwen_for_training(CPU, Bf16Only)");
+    };
+    assert!(
+        matches!(err, QwenTrainingError::UnsupportedDevice { .. }),
+        "expected UnsupportedDevice for load_qwen_for_training(CPU, Bf16Only), got {err:?}"
+    );
+
+    // 3. CPU + F32 under strict `Bf16Only` is also refused before load.
+    let err = estimate_qwen_training_memory(
+        &tiny,
+        &job,
+        1,
+        12,
+        DType::F32,
+        false,
+        BaseDtypePolicy::Bf16Only,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, QwenTrainingError::UnsupportedDevice { .. }),
+        "expected UnsupportedDevice for CPU+F32 under Bf16Only, got {err:?}"
+    );
+
+    // 4. CPU + F32 under `AllowF32ProofBase` with `proof_base = true` is admitted cleanly.
+    let est = estimate_qwen_training_memory(
+        &tiny,
+        &job,
+        1,
+        12,
+        DType::F32,
+        false,
+        BaseDtypePolicy::AllowF32ProofBase,
+    )
+    .unwrap();
+    assert!(est.base_weight_bytes > 0);
 }
 
 #[test]
@@ -1332,6 +1604,65 @@ fn run_qwen4_tiny_parity_case(case: &str) {
         base_digest_before, base_digest_after,
         "{case}: frozen base weights mutated!"
     );
+
+    // 6b. When exercising the long sparse-attention case, ALSO prove multi-chunk LM-head VJP
+    //     parity across `S = 72 > LOSS_LM_HEAD_CHUNK_TOKENS (64)` (2 LM-head chunks: 64 + 8) for
+    //     BOTH (a) both chunks supervised and (b) chunk 0 completely unmasked (zero-cotangent skip).
+    if case == "long" {
+        let mut long_seq = tokens.clone();
+        long_seq.extend_from_slice(&tokens[..9]); // 64 + 9 = 73 tokens -> S = 72 = 64 + 8
+        assert_eq!(long_seq.len(), LOSS_LM_HEAD_CHUNK_TOKENS + 9);
+
+        let mask_both: Vec<f32> = (0..long_seq.len())
+            .map(|i| if i >= 16 { 1.0 } else { 0.0 })
+            .collect();
+        let mask_chunk1_only: Vec<f32> = (0..long_seq.len())
+            .map(|i| {
+                if i > LOSS_LM_HEAD_CHUNK_TOKENS {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        for (label, m) in [
+            ("both_chunks", &mask_both),
+            ("chunk1_only", &mask_chunk1_only),
+        ] {
+            let multi_batch = TrainingBatch::from_causal_sequences(&[&long_seq], &[m]).unwrap();
+            assert_eq!(multi_batch.seq_len(), LOSS_LM_HEAD_CHUNK_TOKENS + 8);
+            let m_mono = forward_and_backward_monolithic(&model, &lora, &multi_batch).unwrap();
+            let m_ckpt = forward_and_backward_checkpointed(&model, &lora, &multi_batch).unwrap();
+            let loss_diff = (f64::from(m_mono.loss) - f64::from(m_ckpt.loss)).abs();
+            assert!(
+                loss_diff < 1e-5,
+                "multi-chunk ({label}): loss diff {loss_diff} (mono={} ckpt={})",
+                m_mono.loss,
+                m_ckpt.loss
+            );
+            let mut max_grad_diff = 0.0f32;
+            for t in lora.targets() {
+                for var in [&t.lora_a, &t.lora_b] {
+                    let gm = grad_flat_f32(&m_mono.grads, var);
+                    let gc = grad_flat_f32(&m_ckpt.grads, var);
+                    assert_eq!(gm.len(), gc.len());
+                    for (a, b) in gm.iter().zip(&gc) {
+                        assert!(a.is_finite() && b.is_finite());
+                        max_grad_diff = max_grad_diff.max((a - b).abs());
+                    }
+                }
+            }
+            println!(
+                "[long multi-chunk S={} {label}] checkpointed vs monolithic loss_diff={loss_diff:e} max_grad_diff={max_grad_diff:e}",
+                multi_batch.seq_len()
+            );
+            assert!(
+                max_grad_diff < 1e-4,
+                "multi-chunk ({label}): checkpointed vs monolithic grad diff {max_grad_diff}"
+            );
+        }
+    }
 
     // 7. On CUDA, also prove strict BF16 base + master F32 LoRA `Var`s checkpointed step!
     if device.is_cuda() {

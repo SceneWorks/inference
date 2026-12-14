@@ -24,15 +24,14 @@
 //!   (skipping disk-backed Qwen4 n-gram lookup tables, vision tower, and MTP head), refuses
 //!   quantized/non-bf16 bases and insufficient VRAM/host/job budgets **before** loading weights.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use candle_core::backprop::GradStore;
 use candle_core::{DType, Device, Tensor, Var};
 use candle_layers::op_mode::{with_op_mode, OpMode};
 use core_llm::adapter::{
-    lora_scale, QwenAdapterGeometry, QwenLayerKind, QwenLoraProjection, SafetensorsDType,
-    ValidatedLlmAdapter,
+    QwenAdapterGeometry, QwenLayerKind, QwenLoraProjection, SafetensorsDType, ValidatedLlmAdapter,
 };
 use core_llm::training::{
     LoraTrainingSpec, NativeTrainingJobSpec, PeftTensorPayload, TrainingBaseFamily,
@@ -120,30 +119,74 @@ pub struct TrainingMemoryBudget {
 }
 
 impl TrainingMemoryBudget {
-    /// Probe the live host RAM and (on CUDA) live device VRAM before loading weights.
-    pub fn probe(
-        device: &Device,
+    /// Assemble a fail-closed training memory budget from probed hardware availability and any
+    /// operational override (`SCENEWORKS_LLM_AVAILABLE_MEMORY_BYTES`).
+    ///
+    /// Fails closed whenever host memory (or device VRAM on CUDA) cannot be determined, and caps
+    /// the execution-memory domain (CUDA VRAM on CUDA, host RAM on CPU) through
+    /// [`core_llm::effective_memory_budget`], matching `provider/admission.rs`.
+    pub fn from_probed(
+        is_cuda: bool,
+        probed_host: Option<u64>,
+        probed_device: Option<u64>,
+        operational_override: Option<u64>,
         job_budget_bytes: u64,
     ) -> std::result::Result<Self, QwenTrainingError> {
-        let available_host_bytes = core_llm::available_host_memory_bytes().unwrap_or(u64::MAX);
-        let available_device_bytes = if device.is_cuda() {
-            Some(
-                CudaMemorySnapshot::query(device)?
-                    .map(|snap| snap.usable_free_bytes)
-                    .ok_or_else(|| {
-                        QwenTrainingError::Checkpoint(
-                            "unable to query CUDA device memory before load".into(),
-                        )
-                    })?,
-            )
+        let raw_host = probed_host.ok_or_else(|| QwenTrainingError::MemoryProbeFailed {
+            reason: "unable to query available host RAM before loading weights".into(),
+        })?;
+        let (available_device_bytes, available_host_bytes) = if is_cuda {
+            let raw_device = probed_device.ok_or_else(|| QwenTrainingError::MemoryProbeFailed {
+                reason: "unable to query CUDA device memory before loading weights".into(),
+            })?;
+            let capped_device =
+                core_llm::effective_memory_budget(Some(raw_device), operational_override).map_err(
+                    |e| QwenTrainingError::MemoryProbeFailed {
+                        reason: e.to_string(),
+                    },
+                )?;
+            (Some(capped_device), raw_host)
         } else {
-            None
+            let capped_host =
+                core_llm::effective_memory_budget(Some(raw_host), operational_override).map_err(
+                    |e| QwenTrainingError::MemoryProbeFailed {
+                        reason: e.to_string(),
+                    },
+                )?;
+            (None, capped_host)
         };
         Ok(Self {
             available_device_bytes,
             available_host_bytes,
             job_budget_bytes,
         })
+    }
+
+    /// Probe the live host RAM and (on CUDA) live device VRAM before loading weights, failing
+    /// closed when availability cannot be read and honoring
+    /// [`core_llm::operational_memory_override`].
+    pub fn probe(
+        device: &Device,
+        job_budget_bytes: u64,
+    ) -> std::result::Result<Self, QwenTrainingError> {
+        let operational_override = core_llm::operational_memory_override().map_err(|e| {
+            QwenTrainingError::MemoryProbeFailed {
+                reason: e.to_string(),
+            }
+        })?;
+        let probed_host = core_llm::available_host_memory_bytes();
+        let probed_device = if device.is_cuda() {
+            CudaMemorySnapshot::query(device)?.map(|snap| snap.usable_free_bytes)
+        } else {
+            None
+        };
+        Self::from_probed(
+            device.is_cuda(),
+            probed_host,
+            probed_device,
+            operational_override,
+            job_budget_bytes,
+        )
     }
 }
 
@@ -174,6 +217,12 @@ pub enum QwenTrainingError {
 
     #[error("native LoRA training requires a dense bf16 base model: {reason}")]
     NonBf16Base { reason: String },
+
+    #[error("unsupported Qwen training device: {reason}")]
+    UnsupportedDevice { reason: String },
+
+    #[error("failed to probe host/device memory before load: {reason}")]
+    MemoryProbeFailed { reason: String },
 
     #[error("unsupported Qwen training architecture: {reason}")]
     UnsupportedArchitecture { reason: String },
@@ -212,6 +261,7 @@ impl From<QwenTrainingError> for Error {
             QwenTrainingError::Engine(e) => e,
             QwenTrainingError::Candle(e) => Error::Candle(e),
             QwenTrainingError::NonBf16Base { reason }
+            | QwenTrainingError::UnsupportedDevice { reason }
             | QwenTrainingError::UnsupportedArchitecture { reason } => Error::Unsupported(reason),
             other => Error::Config(other.to_string()),
         }
@@ -363,58 +413,6 @@ pub fn adapter_geometry_from_config(cfg: &Qwen35Config) -> QwenAdapterGeometry {
         partial_rotary_factor: f64::from(cfg.partial_rotary_factor),
         layer_types,
     }
-}
-
-/// Resolve per-target `(rank, alpha, scale)` honoring `rank_pattern`, `alpha_pattern`, and
-/// `use_rslora` from [`LoraTrainingSpec`].
-fn resolve_rank_alpha_scale(
-    spec: &LoraTrainingSpec,
-    layer: usize,
-    proj: QwenLoraProjection,
-) -> (u32, f64, f64) {
-    let suffix = proj.peft_suffix();
-    let short = proj.short_name();
-    let candidates = [
-        format!("model.language_model.layers.{layer}.{suffix}"),
-        format!("model.layers.{layer}.{suffix}"),
-        format!("layers.{layer}.{suffix}"),
-        suffix.to_string(),
-        short.to_string(),
-    ];
-    let lookup_u32 = |map: &BTreeMap<String, u32>| -> Option<u32> {
-        for cand in &candidates {
-            if let Some(&v) = map.get(cand) {
-                return Some(v);
-            }
-        }
-        map.iter()
-            .find(|(k, _)| {
-                let k = k.trim();
-                candidates
-                    .iter()
-                    .any(|c| c == k || c.strip_suffix(k).is_some_and(|p| p.ends_with('.')))
-            })
-            .map(|(_, &v)| v)
-    };
-    let lookup_f64 = |map: &BTreeMap<String, f64>| -> Option<f64> {
-        for cand in &candidates {
-            if let Some(&v) = map.get(cand) {
-                return Some(v);
-            }
-        }
-        map.iter()
-            .find(|(k, _)| {
-                let k = k.trim();
-                candidates
-                    .iter()
-                    .any(|c| c == k || c.strip_suffix(k).is_some_and(|p| p.ends_with('.')))
-            })
-            .map(|(_, &v)| v)
-    };
-    let rank = lookup_u32(&spec.rank_pattern).unwrap_or(spec.rank);
-    let alpha = lookup_f64(&spec.alpha_pattern).unwrap_or(spec.alpha);
-    let scale = lora_scale(alpha, rank, spec.use_rslora);
-    (rank, alpha, scale)
 }
 
 /// Whether a checkpoint tensor is excluded from native language-model LoRA training loads:
@@ -614,12 +612,37 @@ pub fn estimate_qwen_training_memory(
             ),
         });
     }
-    if is_cuda && compute_dtype != DType::BF16 {
-        return Err(QwenTrainingError::NonBf16Base {
-            reason: format!(
-                "CUDA native LoRA training requires BF16 compute dtype, got {compute_dtype:?}"
-            ),
-        });
+    if is_cuda {
+        if compute_dtype != DType::BF16 {
+            return Err(QwenTrainingError::NonBf16Base {
+                reason: format!(
+                    "CUDA native LoRA training requires BF16 compute dtype, got {compute_dtype:?}"
+                ),
+            });
+        }
+    } else {
+        if compute_dtype == DType::BF16 {
+            return Err(QwenTrainingError::UnsupportedDevice {
+                reason: "BF16 native LoRA training requires CUDA; CPU execution only supports \
+                         F32 proof bases under BaseDtypePolicy::AllowF32ProofBase"
+                    .into(),
+            });
+        }
+        if !policy.allows_f32() || !job.base.proof_base {
+            return Err(QwenTrainingError::UnsupportedDevice {
+                reason:
+                    "CPU training requires BaseDtypePolicy::AllowF32ProofBase with a proof_base \
+                         job spec; BF16 production training requires CUDA"
+                        .into(),
+            });
+        }
+        if compute_dtype != DType::F32 {
+            return Err(QwenTrainingError::NonBf16Base {
+                reason: format!(
+                    "CPU proof LoRA training requires F32 compute dtype, got {compute_dtype:?}"
+                ),
+            });
+        }
     }
 
     let shards = collect_safetensors_shards(snapshot_dir)?;
@@ -739,13 +762,17 @@ pub fn estimate_qwen_training_memory(
         )));
     }
 
-    // Resolve LoRA targets using the exact core-llm serving contract.
+    // Resolve LoRA targets and per-target `(rank, alpha, scale)` through the exact core-llm
+    // serving `PeftLoraConfig` matcher (including Qwen4 regex overrides and unmatched-key refusal).
     let targets = job
         .lora
-        .resolve_targets_for_geometry(job.base.family, &geometry)?;
+        .resolve_target_specs_for_geometry(job.base.family, &geometry)?;
     let num_experts = geometry.num_experts.max(1) as u64;
     let mut trainable_param_count = 0u64;
-    for &(layer, proj) in &targets {
+    for target in &targets {
+        let layer = target.layer;
+        let proj = target.projection;
+        let rank = target.rank;
         let (out_dim, in_dim) =
             proj.projection_shape(&geometry)
                 .map_err(|e| QwenTrainingError::UnsupportedTarget {
@@ -753,7 +780,6 @@ pub fn estimate_qwen_training_memory(
                     projection: proj.peft_suffix().to_string(),
                     reason: e.to_string(),
                 })?;
-        let (rank, _, _) = resolve_rank_alpha_scale(&job.lora, layer, proj);
         let packed_rank = if proj.is_expert_parameter() {
             (rank as u64).checked_mul(num_experts)
         } else {
@@ -846,13 +872,17 @@ pub fn estimate_qwen_training_memory(
         .max(gdn_state.saturating_add(gdn_acts))
         .saturating_add(ffn_acts);
 
-    // 3. Chunked LM head + F32 log-softmax + loss backward working set.
+    // 3. Per-chunk LM head + F32 log-softmax + loss backward working set.
+    //    `chunked_head_loss_and_cotangent` runs `.backward()` on one `LOSS_LM_HEAD_CHUNK_TOKENS`
+    //    chunk at a time and drops its `GradStore` before starting the next chunk, so peak live
+    //    vocab-wide buffers are strictly 1 chunk: `logits` (`compute_elem`) + 4 F32 buffers
+    //    (`shifted`, `exp`, `log_probs`, and `dL/dlogits`) = `(compute_elem + 16)` bytes/entry
+    //    (~286 MB / 273 MiB on BF16 248,320 vocab).
     let loss_chunk_rows =
         bs.min((batch_size as u64).saturating_mul(LOSS_LM_HEAD_CHUNK_TOKENS as u64));
     let loss_working = loss_chunk_rows
         .saturating_mul(geometry.vocab_size as u64)
-        .saturating_mul(4)
-        .saturating_mul(3); // F32 logits + log_probs + dL/dlogits
+        .saturating_mul(compute_elem.saturating_add(16));
 
     let activation_working_bytes = stashed_boundaries
         .saturating_add(one_layer_peak)
@@ -1366,15 +1396,19 @@ impl QwenTrainableLora {
                 });
             }
         }
-        let resolved = lora_spec.resolve_targets_for_geometry(family, &geometry)?;
+        let resolved = lora_spec.resolve_target_specs_for_geometry(family, &geometry)?;
         let num_layers = geometry.num_hidden_layers;
         let mut layer_slots = vec![LayerTargetSlots::default(); num_layers];
         let mut targets = Vec::with_capacity(resolved.len());
 
-        for (target_idx, (layer, proj)) in resolved.into_iter().enumerate() {
+        for (target_idx, spec) in resolved.into_iter().enumerate() {
+            let layer = spec.layer;
+            let proj = spec.projection;
             let (out_features, in_features) =
                 verify_layer_projection_dims(model, layer, proj, &geometry)?;
-            let (rank, alpha, scale) = resolve_rank_alpha_scale(lora_spec, layer, proj);
+            let rank = spec.rank;
+            let alpha = spec.alpha;
+            let scale = spec.scale;
             if rank == 0 || !scale.is_finite() {
                 return Err(QwenTrainingError::InvalidLoraTensor {
                     key: format!("layers.{layer}.{}", proj.peft_suffix()),
@@ -2360,20 +2394,28 @@ pub fn masked_cross_entropy_loss(
     Ok((weighted_nll * (1.0 / mask_sum))?)
 }
 
-/// Chunked final norm/mixer + `lm_head` + masked cross-entropy loss over `[B, S, stream_width]`
-/// boundary state `h`, keeping peak vocab logits memory bounded to
-/// `LOSS_LM_HEAD_CHUNK_TOKENS * vocab_size * 4` bytes.
-fn chunked_head_and_loss(
+/// Chunked final norm/mixer + `lm_head` + masked cross-entropy loss and boundary cotangent over
+/// detached `[B, S, stream_width]` state `h`.
+///
+/// Runs `.backward()` **per chunk** of at most `LOSS_LM_HEAD_CHUNK_TOKENS` tokens, wrapping each
+/// detached chunk slice in a fresh leaf [`Var`], scaling `chunk_nll` by `1.0 / mask_sum`,
+/// extracting the detached chunk cotangent (or zeros for an unmasked chunk), and dropping the
+/// chunk's `GradStore` and vocab-sized intermediates before advancing to the next chunk. Peak
+/// vocab memory is strictly `O(1 chunk)` regardless of sequence length `S`.
+fn chunked_head_loss_and_cotangent(
     model: &Qwen35Model,
-    h: &Tensor,
+    h_detached: &Tensor,
     target_ids: &[Vec<u32>],
     loss_mask: &[Vec<f32>],
     mask_sum: f64,
-) -> TrainingResult<Tensor> {
-    let (b, s, _) = h.dims3()?;
+) -> TrainingResult<(f32, Tensor)> {
+    let (b, s, stream_width) = h_detached.dims3()?;
+    let h_dtype = h_detached.dtype();
     let vocab = model.cfg.vocab_size as usize;
-    let dev = h.device();
-    let mut total_weighted_nll: Option<Tensor> = None;
+    let dev = h_detached.device();
+    let mut total_loss_f64 = 0.0f64;
+    let mut any_supervised = false;
+    let mut cot_chunks: Vec<Tensor> = Vec::with_capacity(s.div_ceil(LOSS_LM_HEAD_CHUNK_TOKENS));
 
     for start in (0..s).step_by(LOSS_LM_HEAD_CHUNK_TOKENS) {
         let len = LOSS_LM_HEAD_CHUNK_TOKENS.min(s - start);
@@ -2391,12 +2433,16 @@ fn chunked_head_and_loss(
             }
         }
         if !chunk_has_weight {
+            cot_chunks.push(Tensor::zeros((b, len, stream_width), h_dtype, dev)?);
             continue;
         }
-        let h_chunk = h.narrow(1, start, len)?.contiguous()?;
+        any_supervised = true;
+
+        let h_slice = h_detached.narrow(1, start, len)?.contiguous()?.detach();
+        let h_chunk_var = Var::from_tensor(&h_slice)?;
         let h_norm = match &model.qwen4 {
-            Some(q4) => q4.mixer.mix(&h_chunk)?,
-            None => model.normalize(&h_chunk)?,
+            Some(q4) => q4.mixer.mix(h_chunk_var.as_tensor())?,
+            None => model.normalize(h_chunk_var.as_tensor())?,
         };
         let logits = __model_proof_output!(model.project_normalized(&h_norm))?;
         let n = b * len;
@@ -2409,16 +2455,39 @@ fn chunked_head_and_loss(
         let mask_vec = Tensor::from_vec(chunk_mask, (n,), dev)?;
         let picked = log_probs.gather(&targets_col, 1)?.squeeze(1)?;
         let chunk_nll = picked.neg()?.mul(&mask_vec)?.sum_all()?;
-        total_weighted_nll = Some(match total_weighted_nll {
-            None => chunk_nll,
-            Some(prev) => (prev + chunk_nll)?,
-        });
+        let chunk_loss = (chunk_nll * (1.0 / mask_sum))?;
+        total_loss_f64 += f64::from(chunk_loss.to_dtype(DType::F32)?.to_scalar::<f32>()?);
+
+        let chunk_grads = chunk_loss.backward()?;
+        let g_chunk = match chunk_grads.get(h_chunk_var.as_tensor()) {
+            Some(g) => g.detach().to_dtype(h_dtype)?,
+            None => h_chunk_var.as_tensor().zeros_like()?,
+        };
+        // Drop chunk autograd graph & vocab-sized tensors before moving to the next chunk.
+        drop(chunk_grads);
+        drop(chunk_loss);
+        drop(picked);
+        drop(log_probs);
+        drop(lse);
+        drop(shifted);
+        drop(logits_2d);
+        drop(logits);
+        drop(h_norm);
+        drop(h_chunk_var);
+        cot_chunks.push(g_chunk);
     }
 
-    let nll = total_weighted_nll.ok_or_else(|| QwenTrainingError::EmptyLossMask {
-        reason: "no supervised tokens in loss chunks".into(),
-    })?;
-    Ok((nll * (1.0 / mask_sum))?)
+    if !any_supervised {
+        return Err(QwenTrainingError::EmptyLossMask {
+            reason: "no supervised tokens in loss chunks".into(),
+        });
+    }
+    let cot = if cot_chunks.len() == 1 {
+        cot_chunks.pop().expect("single chunk")
+    } else {
+        Tensor::cat(&cot_chunks, 1)?
+    };
+    Ok((total_loss_f64 as f32, cot))
 }
 
 fn compute_grad_norm(grads: &GradStore, vars: &[Var]) -> TrainingResult<f64> {
@@ -2529,25 +2598,17 @@ pub fn forward_and_backward_checkpointed(
             states.push(out.detach());
         }
 
-        // 2. Final segment (chunked final norm/mixer + LM head + masked CE loss):
-        //    wrap states[num_layers] in a fresh leaf Var so gradients flow into the layer stack.
-        let final_in_var = Var::from_tensor(&states[num_layers])?;
-        let loss_tensor = chunked_head_and_loss(
+        // 2. Final segment (true per-chunk final norm/mixer + LM head + masked CE loss):
+        //    runs `.backward()` per `LOSS_LM_HEAD_CHUNK_TOKENS` chunk on a fresh leaf `Var` and
+        //    drops each chunk's `GradStore` before starting the next chunk so peak vocab VRAM is
+        //    bounded to O(1 chunk).
+        let (loss, mut cot) = chunked_head_loss_and_cotangent(
             model,
-            final_in_var.as_tensor(),
+            &states[num_layers],
             &batch.target_ids,
             &batch.loss_mask,
             mask_sum,
         )?;
-        let loss = loss_tensor.to_dtype(DType::F32)?.to_scalar::<f32>()?;
-        let final_grads = loss_tensor.backward()?;
-        let mut cot = match final_grads.get(final_in_var.as_tensor()) {
-            Some(g) => g.detach(),
-            None => final_in_var.as_tensor().zeros_like()?,
-        };
-        drop(final_grads);
-        drop(loss_tensor);
-        drop(final_in_var);
 
         // 3. Reverse per-layer recompute VJP.
         let mut master = GradStore::default();
