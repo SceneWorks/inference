@@ -428,12 +428,24 @@ impl SwitchLinear {
                 mlx_rs::ops::concatenate_axis(&outputs.iter().collect::<Vec<_>>(), 0)?
             }
             Self::Dense { weight } => {
-                let w = if upcast && weight.dtype() != x.dtype() {
-                    weight.as_dtype(x.dtype())?
+                // MLX's CPU backend only implements `GatherMM` in `Float32`; widen transiently on
+                // CPU streams while keeping native BF16/F16 on Metal GPU streams.
+                if x.dtype() != Dtype::Float32
+                    && !crate::primitives::stream_is_gpu(&mlx_rs::Stream::task_local_or_default())
+                {
+                    let out_dt = x.dtype();
+                    let xf32 = x.as_dtype(Dtype::Float32)?;
+                    let wf32 = weight.as_dtype(Dtype::Float32)?;
+                    gather_mm(&xf32, wf32.swap_axes(-1, -2)?, None, idx, sorted)?
+                        .as_dtype(out_dt)?
                 } else {
-                    weight.clone()
-                };
-                gather_mm(x, w.swap_axes(-1, -2)?, None, idx, sorted)?
+                    let w = if upcast && weight.dtype() != x.dtype() {
+                        weight.as_dtype(x.dtype())?
+                    } else {
+                        weight.clone()
+                    };
+                    gather_mm(x, w.swap_axes(-1, -2)?, None, idx, sorted)?
+                }
             }
             Self::Quantized {
                 weight,
@@ -568,9 +580,26 @@ impl ExpertLora {
     }
 
     fn residual(&self, x: &Array, idx: &Array, sorted: bool, dtype: Dtype) -> Result<Array> {
-        let x = x.as_dtype(self.a.dtype())?;
-        let low = gather_mm(&x, &self.a, None, idx, sorted)?;
-        let delta = gather_mm(&low, &self.b, None, idx, sorted)?;
+        let compute_dt = if self.a.dtype() != Dtype::Float32
+            && !crate::primitives::stream_is_gpu(&mlx_rs::Stream::task_local_or_default())
+        {
+            Dtype::Float32
+        } else {
+            self.a.dtype()
+        };
+        let x = x.as_dtype(compute_dt)?;
+        let a = if self.a.dtype() == compute_dt {
+            self.a.clone()
+        } else {
+            self.a.as_dtype(compute_dt)?
+        };
+        let b = if self.b.dtype() == compute_dt {
+            self.b.clone()
+        } else {
+            self.b.as_dtype(compute_dt)?
+        };
+        let low = gather_mm(&x, &a, None, idx, sorted)?;
+        let delta = gather_mm(&low, &b, None, idx, sorted)?;
         Ok(
             multiply(&delta, Array::from_f32(self.scale).as_dtype(delta.dtype())?)?
                 .as_dtype(dtype)?,
@@ -1016,6 +1045,116 @@ impl SparseMoe {
         step_profile::end(part, &[&out])?;
         Ok(out)
     }
+
+    /// Differentiable, immutable-base forward with functional LoRA overlays on routed experts
+    /// (`gate_up_lora`, `down_lora`) and shared expert projections (`shared_gate_lora`,
+    /// `shared_up_lora`, `shared_down_lora`). Base weights and router weights stay frozen; callers
+    /// run under [`mlx_layers::OpMode::Composable`] so every op stays pure differentiable MLX.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_differentiable(
+        &self,
+        x: &Array,
+        gate_up_lora: Option<&ExpertLora>,
+        down_lora: Option<&ExpertLora>,
+        shared_gate_lora: Option<(&Array, &Array, f32)>,
+        shared_up_lora: Option<(&Array, &Array, f32)>,
+        shared_down_lora: Option<(&Array, &Array, f32)>,
+    ) -> Result<Array> {
+        let sh = x.shape();
+        let (b, s, h) = (sh[0], sh[1], sh[2]);
+        let dtype = x.dtype();
+        let xf = x.reshape(&[b * s, h])?;
+
+        let (inds, weights) = self.route(&xf)?;
+        // Expert routing indices are discrete integer selections; detach them so `gather_mm`
+        // differentiates cleanly wrt activations and expert LoRA weights without requesting a
+        // VJP wrt indices.
+        let inds = mlx_rs::stop_gradient(&inds)?;
+        let y = dispatch_experts(
+            &xf,
+            &inds,
+            &self.gate_up,
+            &self.down,
+            self.num_experts,
+            self.qwen4,
+            GateUpActivation::Silu,
+            false,
+            gate_up_lora,
+            down_lora,
+        )?;
+
+        let shared_gate_out =
+            project_with_lora(&self.shared.gate, &xf, self.qwen4, shared_gate_lora)?;
+        let shared_up_out = project_with_lora(&self.shared.up, &xf, self.qwen4, shared_up_lora)?;
+        let shared_act = silu_times(&shared_gate_out, &shared_up_out, self.qwen4)?;
+        let shared =
+            project_with_lora(&self.shared.down, &shared_act, self.qwen4, shared_down_lora)?;
+
+        let gate = self
+            .shared_gate
+            .as_ref()
+            .map(|g| project(g, &xf, self.qwen4))
+            .transpose()?;
+        let w = weights.as_dtype(dtype)?.expand_dims(-1)?; // [t, k, 1]
+        let routed = sum_axis(&multiply(&y, &w)?, 1, false)?; // [t, h]
+        let shared = match &gate {
+            Some(gate) if self.qwen4 => multiply(&shared, &sigmoid_fp32(gate)?)?,
+            Some(gate) => multiply(&shared, &sigmoid(gate)?)?,
+            None => shared,
+        };
+        Ok(add(&routed, &shared)?.reshape(&[b, s, h])?)
+    }
+
+    /// Whether any inference adapter is attached to the shared or routed experts.
+    pub(crate) fn has_attached_adapters(&self) -> bool {
+        self.gate_up_lora.is_some()
+            || self.down_lora.is_some()
+            || self.shared.gate.adapter_count() > 0
+            || self.shared.up.adapter_count() > 0
+            || self.shared.down.adapter_count() > 0
+    }
+
+    /// Whether every base matrix in this MoE block is a dense BF16 tensor (unquantized).
+    pub(crate) fn is_dense_bf16(&self) -> bool {
+        let bank_bf16 = |b: &SwitchLinear| matches!(b, SwitchLinear::Dense { weight } if weight.dtype() == Dtype::Bfloat16);
+        let proj_bf16 = |p: &Projection| matches!(p, Projection::Dense { weight, .. } if weight.dtype() == Dtype::Bfloat16);
+        proj_bf16(&self.router)
+            && self.gate_up.banks().into_iter().all(|(_, b)| bank_bf16(b))
+            && bank_bf16(&self.down)
+            && proj_bf16(&self.shared.gate)
+            && proj_bf16(&self.shared.up)
+            && proj_bf16(&self.shared.down)
+            && self.shared_gate.as_ref().is_none_or(proj_bf16)
+    }
+}
+
+fn project_with_lora(
+    projection: &Projection,
+    x: &Array,
+    qwen4: bool,
+    lora: Option<(&Array, &Array, f32)>,
+) -> Result<Array> {
+    let base = project(projection, x, qwen4)?;
+    let Some((lora_a, lora_b, scale)) = lora else {
+        return Ok(base);
+    };
+    if scale == 0.0 {
+        return Ok(base);
+    }
+    let x_a = if x.dtype() == lora_a.dtype() {
+        x.clone()
+    } else {
+        x.as_dtype(lora_a.dtype())?
+    };
+    let low = mlx_rs::ops::matmul(&x_a, lora_a.t())?;
+    let delta = mlx_rs::ops::matmul(&low, lora_b.t())?;
+    let scaled = multiply(&delta, Array::from_f32(scale).as_dtype(delta.dtype())?)?;
+    let residual = if scaled.dtype() == base.dtype() {
+        scaled
+    } else {
+        scaled.as_dtype(base.dtype())?
+    };
+    Ok(add(&base, &residual)?)
 }
 
 /// Shared routed-expert gathered-matmul dispatch for both [`SparseMoe`] (SwiGLU) and
@@ -1057,12 +1196,15 @@ fn dispatch_experts(
         down.forward_with_lora(&gated, idx, sorted, offsets, upcast, down_lora)
     };
     if has_source || t * k >= SORT_THRESHOLD {
-        let flat = inds.flatten(None, None)?; // [t*k]
-        let order = argsort_axis(&flat, 0)?;
-        let inverse = argsort_axis(&order, 0)?;
-        let rows = floor_divide(&order, Array::from_int(k).as_dtype(order.dtype())?)?;
+        let flat = mlx_rs::stop_gradient(inds.flatten(None, None)?)?; // [t*k]
+        let order = mlx_rs::stop_gradient(argsort_axis(&flat, 0)?)?;
+        let inverse = mlx_rs::stop_gradient(argsort_axis(&order, 0)?)?;
+        let rows = mlx_rs::stop_gradient(floor_divide(
+            &order,
+            Array::from_int(k).as_dtype(order.dtype())?,
+        )?)?;
         let xs = xf.reshape(&[t, 1, h])?.take_axis(&rows, 0)?; // [t*k, 1, h]
-        let idx = flat.take_axis(&order, 0)?;
+        let idx = mlx_rs::stop_gradient(flat.take_axis(&order, 0)?)?;
         let boundaries = has_source
             .then(|| routed_offsets(&idx, num_experts))
             .transpose()?;

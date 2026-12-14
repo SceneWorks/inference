@@ -673,8 +673,15 @@ pub fn gated_delta_recurrence(
     // (the task-local stream when set, which need not be on the process default device).
     let stream = Stream::task_local_or_default();
     // Each route counts in the request's fused-primitive report (E3): the fused Metal kernel, or
-    // — off the GPU — the chunkwise or op-by-op reference forms.
-    let (y, next) = if stream_is_gpu(&stream) {
+    // — off the GPU or in composable/differentiable mode — the chunkwise or op-by-op reference forms.
+    let (y, next) = if mlx_layers::is_composable_mode() {
+        note_reference(REASON_DISABLED);
+        if core_llm::defaults::MLX.gdn_chunked_prefill && t > CHUNKED_PREFILL_MIN_TOKENS {
+            gated_delta_chunked(q, k, v, g, beta, state)?
+        } else {
+            return gated_delta_recurrence_ops(q, k, v, g, beta, state);
+        }
+    } else if stream_is_gpu(&stream) {
         if !crate::switches::GDN_KERNEL.enabled() {
             note_reference(REASON_DISABLED);
             return gated_delta_recurrence_ops(q, k, v, g, beta, state);
@@ -1389,7 +1396,7 @@ pub fn gated_delta_chunked(
             ys.push(y);
         }
         seg_start += n;
-        if seg_start < n_chunks {
+        if seg_start < n_chunks && !mlx_layers::is_composable_mode() {
             // Materialize this segment's outputs and the carried state so its [C, C] transients
             // free before the next segment is built.
             MlxExecPolicy::new().materialize_all(ys.iter().chain(std::iter::once(&state)))?;
@@ -1533,7 +1540,7 @@ fn ops_recurrence(
             states.push(state.expand_dims(1)?); // [B,1,Hv,Dv,Dk]
         }
         ys.push(y.expand_dims(1)?); // [B,1,Hv,Dv]
-        if (ti + 1) % EVAL_CHUNK == 0 {
+        if (ti + 1) % EVAL_CHUNK == 0 && !mlx_layers::is_composable_mode() {
             // Force this chunk's outputs + the carried state (which transitively pins every step's
             // index/intermediate arrays) so they free before the next chunk.
             MlxExecPolicy::new()

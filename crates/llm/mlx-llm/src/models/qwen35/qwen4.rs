@@ -452,6 +452,73 @@ impl Lookup {
             &dilated_causal_depthwise_conv(&join(windows, 0)?, &self.conv, self.dilation)?,
         )?)
     }
+
+    /// Read the disk-backed table rows for a full `[B, S]` training batch in one pass.
+    pub(super) fn rows_for_batch(&self, token_rows: &[Vec<i32>], dtype: Dtype) -> Result<Array> {
+        let batch = token_rows.len();
+        let len = token_rows.first().map_or(0, Vec::len);
+        let mut rows = Vec::with_capacity(batch * len);
+        for seq in token_rows {
+            if seq.len() != len {
+                return Err(Error::Msg(format!(
+                    "qwen4: lookup batch length mismatch ({} vs {len})",
+                    seq.len()
+                )));
+            }
+            let tokens: Vec<u32> = seq.iter().map(|&id| id as u32).collect();
+            let mut history = self.hasher.history_after(&[]);
+            rows.extend(self.hasher.rows(&mut history, &tokens));
+        }
+        let values = self.table.read(&rows).map_err(|e| match e {
+            core_llm::Error::FileUnreadable(e) => Error::FileUnreadable(e),
+            e => Error::Msg(e.to_string()),
+        })?;
+        let shape = [batch as i32, len as i32, self.embed_dim];
+        Ok(Array::from_slice(&values, &shape).as_dtype(dtype)?)
+    }
+
+    /// Stateless, differentiable-in-`x` lookup forward over pre-read `rows` `[B, S, embed_dim]`
+    /// starting at offset 0 (no mutable cache state and no disk I/O during backward recompute).
+    pub(super) fn forward_stateless(&self, x: &Array, rows: &Array, eps: f32) -> Result<Array> {
+        let sh = x.shape();
+        let (b, s, hidden) = (sh[0], sh[1], sh[2] / self.streams);
+        let dtype = x.dtype();
+        let per_stream = [b, s, self.streams, hidden];
+        let scalar = |value: f32| Array::from_f32(value).as_dtype(dtype);
+
+        let rows_frozen = mlx_rs::stop_gradient(rows)?;
+        let key = stream_norm(
+            &self.key.forward(&rows_frozen)?,
+            &self.key_norm,
+            self.streams,
+            eps,
+        )?;
+        let query = stream_norm(x, &self.query_norm, self.streams, eps)?;
+        let dot = sum_axis(&multiply(&key, &query)?.as_dtype(Dtype::Float32)?, -1, true)?
+            .as_dtype(dtype)?;
+        let gate = divide(&dot, &scalar((hidden as f32).sqrt())?)?;
+        let gate = multiply(
+            &sqrt(&maximum(&abs(&gate)?, &scalar(1e-6)?)?)?,
+            &sign(&gate)?,
+        )?;
+        let value = self.value.forward(&rows_frozen)?.expand_dims(-2)?;
+        let gated = multiply(&sigmoid_fp32(&gate)?, &value)?
+            .reshape(&per_stream)?
+            .reshape(sh)?;
+
+        let normed = stream_norm(&gated, &self.conv_norm, self.streams, eps)?.reshape(sh)?;
+        let history = self.history();
+        let window = if history > 0 {
+            let zeros = zeros_dtype(&[b, history, sh[2]], dtype)?;
+            concatenate_axis(&[&zeros, &normed], 1)?
+        } else {
+            normed
+        };
+        Ok(add(
+            &gated,
+            &dilated_causal_depthwise_conv(&window, &self.conv, self.dilation)?,
+        )?)
+    }
 }
 
 /// Each sequence of a batch on its own.
@@ -542,7 +609,9 @@ impl Streams {
         } else {
             // A lookup waits for the disk, so the layers before one go to the GPU too.
             let reads = self.lookups.iter().any(|lookup| lookup.layer == layer);
-            if reads || layer.is_multiple_of(LAYERS_TO_HAND_OVER) {
+            if (reads || layer.is_multiple_of(LAYERS_TO_HAND_OVER))
+                && !mlx_layers::is_composable_mode()
+            {
                 let _part = step_profile::part("hand layers to the GPU");
                 MlxExecPolicy::new().async_eval([x])?;
             }
@@ -561,6 +630,40 @@ impl Streams {
             }
         }
         Ok(x)
+    }
+
+    pub(super) fn count(&self) -> i32 {
+        self.count
+    }
+
+    /// Pre-read all disk-backed lookup rows for a full-sequence training batch before entering
+    /// autograd / checkpoint recomputation.
+    pub(super) fn preload_lookup_rows(
+        &self,
+        token_rows: &[Vec<i32>],
+        dtype: Dtype,
+    ) -> Result<Vec<(usize, Array)>> {
+        self.lookups
+            .iter()
+            .map(|lookup| Ok((lookup.layer, lookup.rows_for_batch(token_rows, dtype)?)))
+            .collect()
+    }
+
+    /// Apply any preloaded lookups attached to `layer` without disk I/O or cache mutation.
+    pub(super) fn apply_preloaded_lookups(
+        &self,
+        layer: usize,
+        x: &Array,
+        preloaded: &[(usize, Array)],
+        eps: f32,
+    ) -> Result<Array> {
+        let mut out = x.clone();
+        for (lookup, (pre_layer, rows)) in self.lookups.iter().zip(preloaded.iter()) {
+            if lookup.layer == layer && *pre_layer == layer {
+                out = add(&out, &lookup.forward_stateless(&out, rows, eps)?)?;
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -943,12 +1046,145 @@ impl SparseIndex {
                 unevaluated += rows.len();
                 #[cfg(test)]
                 tests::held::add(rows.len());
-                if unevaluated + SPARSE_TILE > SPARSE_EVAL_QUERIES {
+                if unevaluated + SPARSE_TILE > SPARSE_EVAL_QUERIES
+                    && !mlx_layers::is_composable_mode()
+                {
                     MlxExecPolicy::new().materialize_all(outputs.iter())?;
                     #[cfg(test)]
                     tests::held::evaluated();
                     unevaluated = 0;
                 }
+            }
+        }
+        let refs: Vec<&Array> = outputs.iter().collect();
+        let joined = concatenate_axis(&refs, 2)?;
+        if order.is_sorted() {
+            return Ok(joined);
+        }
+        let mut positions: Vec<i32> = (0..s).collect();
+        for (at, row) in order.iter().enumerate() {
+            positions[*row as usize] = dense + at as i32;
+        }
+        Ok(joined.take_axis(Array::from_slice(&positions, &[s]), 2)?)
+    }
+
+    /// Stateless differentiable Qwen4 sparse attention for full-sequence training (`offset = 0`).
+    ///
+    /// The indexer projection and group selection indices are explicitly detached (`stop_gradient`)
+    /// so sparse selection is frozen while gradients flow cleanly through selected sparse groups
+    /// (`queries`, gathered `keys`, and gathered `values`) via `mlx_layers::attention::AttentionOp`.
+    pub(super) fn attend_differentiable(
+        &self,
+        x: &Array,
+        queries: &Array,
+        keys: &Array,
+        values: &Array,
+        (cos, sin): (&Array, &Array),
+        scale: f32,
+    ) -> Result<Array> {
+        let batch = queries.shape()[0];
+        if batch == 1 {
+            return self.attend_differentiable_single(x, queries, keys, values, (cos, sin), scale);
+        }
+        let xs = per_sequence(x)?;
+        let qs = per_sequence(queries)?;
+        let ks = per_sequence(keys)?;
+        let vs = per_sequence(values)?;
+        let mut outs = Vec::with_capacity(batch as usize);
+        for i in 0..batch as usize {
+            outs.push(self.attend_differentiable_single(
+                &xs[i],
+                &qs[i],
+                &ks[i],
+                &vs[i],
+                (cos, sin),
+                scale,
+            )?);
+        }
+        join(outs, 0)
+    }
+
+    fn attend_differentiable_single(
+        &self,
+        x: &Array,
+        queries: &Array,
+        keys: &Array,
+        values: &Array,
+        (cos, sin): (&Array, &Array),
+        scale: f32,
+    ) -> Result<Array> {
+        let s = queries.shape()[2];
+        let dense = ((self.budget + 1) * self.group - 1).clamp(0, s);
+        let attend_dense = |rows: i32| -> Result<Array> {
+            let (q, k, v) = if rows == s {
+                (queries.clone(), keys.clone(), values.clone())
+            } else {
+                (
+                    queries.try_index((.., .., ..rows, ..))?,
+                    keys.try_index((.., .., ..rows, ..))?,
+                    values.try_index((.., .., ..rows, ..))?,
+                )
+            };
+            sdpa(&q, &k, &v, scale, AttnMask::Causal)
+        };
+        if dense == s {
+            return attend_dense(s);
+        }
+
+        // Freeze the sparse-attention indexer and group selection completely.
+        let x_frozen = mlx_rs::stop_gradient(x)?;
+        let projected = self.project(&x_frozen)?;
+        let parts = split_sections(&projected, &[self.heads * self.head_dim], 2)?;
+
+        let complete = s / self.group;
+        if complete <= 0 {
+            return attend_dense(s);
+        }
+        let key_rows = concatenate_axis(
+            &[
+                &parts[1],
+                &cos.as_dtype(parts[1].dtype())?,
+                &sin.as_dtype(parts[1].dtype())?,
+            ],
+            2,
+        )?;
+        let group_rows = key_rows
+            .try_index((.., ..complete * self.group, ..))?
+            .reshape(&[1, complete, self.group, -1])?;
+        let rotary = cos.shape()[2];
+        let gparts = split_sections(&group_rows, &[self.head_dim, self.head_dim + rotary], 3)?;
+        let mean = mean_axis(&gparts[0].as_dtype(Dtype::Float32)?, 2, true)?;
+        let group_key =
+            self.precision
+                .norm(&mean.as_dtype(parts[1].dtype())?, &self.key_norm, self.eps)?;
+        let first = |table: &Array| table.try_index((.., .., 0, ..));
+        let groups = apply_rope(&group_key, &first(&gparts[1])?, &first(&gparts[2])?, false)?
+            .reshape(&[1, complete, self.head_dim])?
+            .as_dtype(Dtype::Float32)?;
+
+        let index_queries = self.precision.norm(
+            &parts[0].reshape(&[1, s, self.heads, self.head_dim])?,
+            &self.query_norm,
+            self.eps,
+        )?;
+        let index_queries = apply_rope(&index_queries, cos, sin, false)?;
+
+        let mut outputs = Vec::new();
+        let mut order = Vec::with_capacity((s - dense) as usize);
+        if dense > 0 {
+            outputs.push(attend_dense(dense)?);
+        }
+        for tail in 0..self.group {
+            let rows: Vec<i32> = (dense..s)
+                .filter(|row| (row + 1) % self.group == tail)
+                .collect();
+            for rows in rows.chunks(SPARSE_TILE) {
+                let selected =
+                    mlx_rs::stop_gradient(&self.select(&index_queries, &groups, rows, 0, tail)?)?;
+                outputs.push(attend_selected(
+                    queries, keys, values, &selected, rows, scale,
+                )?);
+                order.extend_from_slice(rows);
             }
         }
         let refs: Vec<&Array> = outputs.iter().collect();
