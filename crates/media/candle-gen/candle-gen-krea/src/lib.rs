@@ -979,6 +979,13 @@ impl Generator for KreaGenerator {
     }
 }
 
+/// The sampler state and its clean estimate are f32 whatever dtype the DiT computes in.
+fn low_res_start_report(
+    plan: &gen_core::RenderPlan,
+) -> gen_core::Result<Option<gen_core::LowResStartExecutionReport>> {
+    plan.low_res_start_execution_report("f32", 4, "base_dit")
+}
+
 fn validate_krea_request(
     descriptor: &ModelDescriptor,
     req: &GenerationRequest,
@@ -1385,9 +1392,7 @@ impl KreaGenerator {
                 .filter(|_| run.plan().executed_steps() > 0)
                 .map(|nag| nag.execution_report(run.plan().executed_steps() as u32));
             report.pag = pag_report;
-            report.low_res_start = run
-                .plan()
-                .low_res_start_execution_report("bf16", 2, "base_dit")?;
+            report.low_res_start = low_res_start_report(run.plan())?;
             return Ok(report);
         }
 
@@ -1615,7 +1620,7 @@ impl KreaGenerator {
             .map(|nag| nag.execution_report(executed_steps));
         report.pag = pag_report;
         if let Some(plan) = plan {
-            report.low_res_start = plan.low_res_start_execution_report("bf16", 2, "base_dit")?;
+            report.low_res_start = low_res_start_report(plan)?;
         }
         Ok(report)
     }
@@ -7627,6 +7632,26 @@ mod tests {
         assert_eq!(plan.denoise_spans(), vec![0..4, 4..8]);
         assert_eq!(plan.phase_output_size(0), (832, 1248));
         assert_eq!(plan.phase_output_size(1), (1664, 2496));
+
+        let mut previous = request.clone();
+        previous.features.low_res_start = Some(
+            LowResStartSpec::new(4, Some(0.5))
+                .with_estimate_source(gen_core::EstimateSource::PreviousEvaluation),
+        );
+        let previous = registry
+            .compile_render_plan(KREA_2_TURBO_ID, &unloaded, &previous)
+            .unwrap()
+            .expect("krea_2_turbo render plan");
+        let provenance = low_res_start_report(&previous)
+            .unwrap()
+            .expect("low_res_start report")
+            .estimate_provenance;
+        assert_eq!(provenance.dtype, "f32");
+        // 16 latent channels at 832x1248 / 8, four bytes each.
+        assert_eq!(
+            provenance.retained_primary_estimate_bytes,
+            16 * 104 * 156 * 4
+        );
 
         let fixture = tempfile::tempdir().unwrap();
         let spec = valid_directory_spec(fixture.path());
