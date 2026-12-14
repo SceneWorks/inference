@@ -31,6 +31,8 @@ use candle_gen::block_stack::{
 use candle_gen::candle_core::{DType, Device, Result, Tensor};
 use candle_gen::gen_core::attention::AttnPerturbation;
 use candle_gen::gen_core::attention_budget::AttentionPlan;
+use candle_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
+use candle_gen::gen_core::NagConfig;
 use candle_gen::quant::{AdaptLinear, Nvfp4Context};
 use candle_gen::train::gradient_checkpoint::Segment;
 use candle_gen::train::lora::AdaptLoraHost;
@@ -260,7 +262,15 @@ pub(crate) struct PreparedConditioning {
     rcos: Tensor,
     rsin: Tensor,
     refs: Vec<Tensor>,
-    nag: Option<(candle_gen::gen_core::NagConfig, Tensor)>,
+    nag: Option<PreparedNag>,
+}
+
+/// The negative prompt bound to the positive conditioning of the same target.
+#[derive(Clone)]
+struct PreparedNag {
+    config: NagConfig,
+    text: Tensor,
+    layout: NagLayout,
 }
 
 impl PreparedConditioning {
@@ -268,7 +278,7 @@ impl PreparedConditioning {
     pub(crate) fn bind_negative(
         mut self,
         negative: Option<Self>,
-        nag: Option<&candle_gen::gen_core::NagConfig>,
+        nag: Option<&NagConfig>,
     ) -> candle_gen::Result<(Self, Option<Self>)> {
         let Some(config) = nag else {
             return Ok((self, negative));
@@ -284,21 +294,27 @@ impl PreparedConditioning {
             &[&self.rsin, &negative.rsin.narrow(1, 0, negative.cap_len)?],
             1,
         )?;
-        self.nag = Some((config.clone(), negative.context));
+        let layout = NagLayout::joint([
+            NagSpan::positive(self.cap_len),
+            NagSpan::shared(self.refs.len() * self.img_len),
+            NagSpan::target(self.img_len),
+            NagSpan::negative(negative.cap_len),
+        ])?;
+        self.nag = Some(PreparedNag {
+            config: config.clone(),
+            text: negative.context,
+            layout,
+        });
         Ok((self, None))
     }
 
     fn block_guidance(&self, perturb: Option<usize>) -> block::BlockGuidance<'_> {
-        if let Some((config, _)) = &self.nag {
-            let target_start = self.cap_len + self.refs.len() * self.img_len;
-            block::BlockGuidance::Nag(block::NagTokenLayout {
-                config,
-                image_start: self.cap_len,
-                target_start,
-                negative_start: target_start + self.img_len,
-            })
-        } else {
-            block::BlockGuidance::Ordinary(perturb)
+        match &self.nag {
+            Some(nag) => block::BlockGuidance::Nag(AttnNag {
+                layout: &nag.layout,
+                config: &nag.config,
+            }),
+            None => block::BlockGuidance::Ordinary(perturb),
         }
     }
 
@@ -310,8 +326,8 @@ impl PreparedConditioning {
         parts.push(&self.context);
         parts.extend(&self.refs);
         parts.push(target);
-        if let Some((_, text)) = &self.nag {
-            parts.push(text);
+        if let Some(nag) = &self.nag {
+            parts.push(&nag.text);
         }
         Tensor::cat(&parts, 1)
     }
@@ -2567,6 +2583,81 @@ mod tests {
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::streamed_output_is_identical_when_driven_from_a_worker_thread");
     }
 
+    /// The packed rows carry the role their tokens have: references are context of both prompts,
+    /// not guided media. Every token is filled with a number that names its source.
+    #[test]
+    fn nag_layout_labels_references_as_shared() {
+        let dev = Device::Cpu;
+        let tokens = |rows: usize, fill: f32| Tensor::full(fill, (1, rows, 4), &dev).unwrap();
+        // The image is 2x2 tokens; the rope of a caption row holds its fill, the image rope is 0.
+        let prepared = |cap_len: usize, fill: f32, refs: &[f32]| {
+            let image = tokens(4 * (refs.len() + 1), 0.0);
+            let rope = Tensor::cat(&[&tokens(cap_len, fill), &image], 1).unwrap();
+            PreparedConditioning {
+                context: tokens(cap_len, fill),
+                cap_len,
+                ht: 2,
+                wt: 2,
+                img_len: 4,
+                latent_ch: 1,
+                dtype: DType::F32,
+                device: dev.location(),
+                rcos: rope.clone(),
+                rsin: rope,
+                refs: refs.iter().map(|&fill| tokens(4, fill)).collect(),
+                nag: None,
+            }
+        };
+        let column = |x: &Tensor| {
+            let x = x.narrow(2, 0, 1).unwrap().flatten_all().unwrap();
+            x.to_vec1::<f32>().unwrap()
+        };
+        let config = NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        for refs in [&[][..], &[21.0, 22.0]] {
+            let (joint, separate) = prepared(3, 1.0, refs)
+                .bind_negative(Some(prepared(5, 9.0, refs)), Some(&config))
+                .unwrap();
+            assert!(separate.is_none());
+            let block::BlockGuidance::Nag(nag) = joint.block_guidance(None) else {
+                panic!("bound conditioning must declare NAG");
+            };
+            let shared = 4 * refs.len();
+            let expected = NagLayout::joint([
+                NagSpan::positive(3),
+                NagSpan::shared(shared),
+                NagSpan::target(4),
+                NagSpan::negative(5),
+            ])
+            .unwrap();
+            assert_eq!(*nag.layout, expected);
+
+            let packed = joint.joint_tokens(&tokens(4, 30.0)).unwrap();
+            let mut rows = vec![1.0; 3];
+            rows.extend(refs.iter().flat_map(|&fill| [fill; 4]));
+            rows.extend([30.0; 4]);
+            rows.extend([9.0; 5]);
+            assert_eq!(column(&packed), rows);
+            let mut rope = vec![1.0; 3];
+            rope.extend(vec![0.0; shared + 4]);
+            rope.extend([9.0; 5]);
+            assert_eq!(column(&joint.rcos), rope);
+            assert_eq!(column(&joint.rsin), rope);
+        }
+
+        // Without resolved NAG the pair stays two ordinary conditionings.
+        let (positive, negative) = prepared(3, 1.0, &[])
+            .bind_negative(Some(prepared(5, 9.0, &[])), None)
+            .unwrap();
+        assert_eq!((positive.cap_len, negative.unwrap().cap_len), (3, 5));
+        assert!(matches!(
+            positive.block_guidance(Some(3)),
+            block::BlockGuidance::Ordinary(Some(3))
+        ));
+    }
+
     /// The prepared seam owns text fusion + RoPE once for a complete request, while each seeded
     /// denoise step retains byte-identical output. The tiny CPU fixture covers the resident and the
     /// streamed storage variants without model weights or accelerator hardware.
@@ -2665,47 +2756,6 @@ mod tests {
             values(baseline),
             "changing the caption must steer the fixture"
         );
-
-        // Two single-channel heads must reduce together. The guided intermediate exceeds fp16
-        // range but the normalized result fits both storage dtypes.
-        let caption = candle_gen::gen_core::NagConfig {
-            negative_prompt: "contrast".into(),
-            phi: 4.0,
-            tau: 1.0,
-            alpha: 1.0,
-        };
-        for dtype in [DType::F16, DType::BF16] {
-            let storage = |values: [f32; 2]| {
-                Tensor::from_vec(values.to_vec(), (1, 2, 1, 1), &Device::Cpu)
-                    .unwrap()
-                    .to_dtype(dtype)
-                    .unwrap()
-            };
-            let pos = storage([32768.0, -16384.0]);
-            let neg = storage([-32768.0, 0.0]);
-            let output = candle_gen::sampler::normalized_attention_guidance_bhsd(
-                &pos,
-                &neg,
-                &caption,
-                AttentionPlan::UNBOUNDED,
-            )
-            .unwrap();
-            assert_eq!(output.dtype(), dtype);
-            assert_eq!(output.dims(), &[1, 1, 2]);
-            let factor = 49152.0_f32 / (294912.0 + 81920.0);
-            let expected = storage([294912.0 * factor, -81920.0 * factor]);
-            let fp32 = |x: Tensor| {
-                x.to_dtype(DType::F32)
-                    .unwrap()
-                    .flatten_all()
-                    .unwrap()
-                    .to_vec1::<f32>()
-                    .unwrap()
-            };
-            let actual = fp32(output);
-            assert!(actual.iter().all(|v| v.is_finite()));
-            assert_eq!(actual, fp32(expected));
-        }
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::prepared_conditioning_is_once_per_request_and_matches_unprepared_for_every_storage_variant");
     }
