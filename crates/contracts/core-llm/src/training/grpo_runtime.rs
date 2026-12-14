@@ -1651,6 +1651,211 @@ mod tests {
             validate_grpo_job_and_bundle(&short_seq_job, &base_bundle, &policy),
             Err(TrainingContractError::InvalidRolloutTurn { .. })
         ));
+
+        // 13. Unconstrained TopKTopPFiltered without penalties is admitted.
+        let mut filtered_bundle = base_bundle.clone();
+        filtered_bundle.episodes[0].turns[0].sampling_support = SamplingSupport {
+            support_kind: SamplingSupportKind::TopKTopPFiltered,
+            temperature: 0.75,
+            top_p: 0.9,
+            top_k: 4,
+            presence_penalty: 0.0,
+            presence_penalty_generated_only: true,
+            repetition_penalty: 1.0,
+            repetition_context: 64,
+            constraint_digest: None,
+        };
+        assert!(matches!(
+            validate_grpo_job_and_bundle(&job, &filtered_bundle, &policy),
+            Ok((_, GrpoGroupEligibility::Eligible { .. }))
+        ));
+
+        // 14. Greedy, Constrained, active constraint_digest, repetition_penalty != 1.0,
+        // presence_penalty != 0.0, FullSoftmax with top_k/top_p, and subnormal temperature are
+        // all refused fail-closed by shared GRPO validation.
+        let unsupported_supports = [
+            // Greedy
+            SamplingSupport {
+                support_kind: SamplingSupportKind::Greedy,
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                presence_penalty: 0.0,
+                presence_penalty_generated_only: true,
+                repetition_penalty: 1.0,
+                repetition_context: 0,
+                constraint_digest: None,
+            },
+            // Constrained
+            SamplingSupport {
+                support_kind: SamplingSupportKind::Constrained,
+                temperature: 0.8,
+                top_p: 0.95,
+                top_k: 40,
+                presence_penalty: 0.0,
+                presence_penalty_generated_only: true,
+                repetition_penalty: 1.0,
+                repetition_context: 0,
+                constraint_digest: Some(hex_sha('c')),
+            },
+            // Active constraint_digest on TopKTopPFiltered
+            SamplingSupport {
+                support_kind: SamplingSupportKind::TopKTopPFiltered,
+                temperature: 0.8,
+                top_p: 0.95,
+                top_k: 40,
+                presence_penalty: 0.0,
+                presence_penalty_generated_only: true,
+                repetition_penalty: 1.0,
+                repetition_context: 0,
+                constraint_digest: Some(hex_sha('c')),
+            },
+            // Repetition penalty != 1.0
+            SamplingSupport {
+                support_kind: SamplingSupportKind::TopKTopPFiltered,
+                temperature: 0.8,
+                top_p: 0.95,
+                top_k: 40,
+                presence_penalty: 0.0,
+                presence_penalty_generated_only: true,
+                repetition_penalty: 1.1,
+                repetition_context: 64,
+                constraint_digest: None,
+            },
+            // Presence penalty != 0.0
+            SamplingSupport {
+                support_kind: SamplingSupportKind::FullSoftmax,
+                temperature: 0.8,
+                top_p: 1.0,
+                top_k: 0,
+                presence_penalty: 0.25,
+                presence_penalty_generated_only: true,
+                repetition_penalty: 1.0,
+                repetition_context: 0,
+                constraint_digest: None,
+            },
+            // Inconsistent FullSoftmax with top_k > 0
+            SamplingSupport {
+                support_kind: SamplingSupportKind::FullSoftmax,
+                temperature: 0.8,
+                top_p: 1.0,
+                top_k: 10,
+                presence_penalty: 0.0,
+                presence_penalty_generated_only: true,
+                repetition_penalty: 1.0,
+                repetition_context: 0,
+                constraint_digest: None,
+            },
+            // Inconsistent FullSoftmax with top_p < 1.0
+            SamplingSupport {
+                support_kind: SamplingSupportKind::FullSoftmax,
+                temperature: 0.8,
+                top_p: 0.9,
+                top_k: 0,
+                presence_penalty: 0.0,
+                presence_penalty_generated_only: true,
+                repetition_penalty: 1.0,
+                repetition_context: 0,
+                constraint_digest: None,
+            },
+            // Subnormal temperature with non-finite f32 reciprocal
+            SamplingSupport {
+                support_kind: SamplingSupportKind::FullSoftmax,
+                temperature: 1e-40_f32,
+                top_p: 1.0,
+                top_k: 0,
+                presence_penalty: 0.0,
+                presence_penalty_generated_only: true,
+                repetition_penalty: 1.0,
+                repetition_context: 0,
+                constraint_digest: None,
+            },
+        ];
+        for (idx, bad_support) in unsupported_supports.into_iter().enumerate() {
+            let mut bad_bundle = base_bundle.clone();
+            bad_bundle.episodes[0].turns[0].sampling_support = bad_support;
+            let err = validate_grpo_job_and_bundle(&job, &bad_bundle, &policy).expect_err(
+                &format!("expected refusal for unsupported support case {idx}"),
+            );
+            assert!(
+                matches!(
+                    err,
+                    TrainingContractError::UnsupportedSamplingSupport { .. }
+                ),
+                "case {idx}: expected UnsupportedSamplingSupport, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn grpo_reference_logprobs_match_processed_filtered_distribution_exact() {
+        use crate::request::Sampling;
+        use crate::training::{processed_token_logprob_f64, sample_processed_with_logprob};
+
+        let row0 = [0.2f32, 2.5, -0.4, 1.8, 0.9, -1.2, 1.4, 0.1];
+        let row1 = [-0.5f32, 0.4, 1.9, 1.7, 1.6, -0.9, 0.2, 0.8];
+
+        // Case A: top_k = 1 -> selected argmax has exact processed logprob == 0.0
+        let s_top1 = Sampling {
+            temperature: 0.8,
+            top_p: 1.0,
+            top_k: 1,
+            repetition_penalty: 1.0,
+            repetition_context: 0,
+            presence_penalty: 0.0,
+            presence_penalty_generated_only: true,
+        };
+        let (tok0, lp0) =
+            sample_processed_with_logprob(&row0, &[], &s_top1, 0, None, || 0.3).unwrap();
+        let (tok1, lp1) =
+            sample_processed_with_logprob(&row1, &[], &s_top1, 0, None, || 0.7).unwrap();
+        assert_eq!(lp0, 0.0);
+        assert_eq!(lp1, 0.0);
+        let sup_top1 = SamplingSupport::from_sampling(&s_top1, None);
+        let ref_top1 = compute_grpo_reference_token_logprobs_f64(
+            &[&row0[..], &row1[..]],
+            &[tok0, tok1],
+            &sup_top1,
+        )
+        .unwrap();
+        assert_eq!(ref_top1, vec![0.0, 0.0]);
+
+        // Case B: top_k = 4, top_p = 0.9 -> matches processed_token_logprob_f64 bit-for-bit
+        let s_filt = Sampling {
+            temperature: 0.75,
+            top_p: 0.9,
+            top_k: 4,
+            repetition_penalty: 1.0,
+            repetition_context: 0,
+            presence_penalty: 0.0,
+            presence_penalty_generated_only: true,
+        };
+        let (ftok0, flp0) =
+            sample_processed_with_logprob(&row0, &[], &s_filt, 0, None, || 0.55).unwrap();
+        let (ftok1, flp1) =
+            sample_processed_with_logprob(&row1, &[], &s_filt, 0, None, || 0.85).unwrap();
+        let sup_filt = SamplingSupport::from_sampling(&s_filt, None);
+        let ref_filt = compute_grpo_reference_token_logprobs_f64(
+            &[&row0[..], &row1[..]],
+            &[ftok0, ftok1],
+            &sup_filt,
+        )
+        .unwrap();
+        let exact0 = processed_token_logprob_f64(&row0, ftok0, &[], &s_filt, 0, None).unwrap();
+        let exact1 = processed_token_logprob_f64(&row1, ftok1, &[], &s_filt, 0, None).unwrap();
+        assert!((ref_filt[0] - exact0).abs() < 1e-12);
+        assert!((ref_filt[1] - exact1).abs() < 1e-12);
+        assert!((ref_filt[0] - f64::from(flp0)).abs() < 1e-6);
+        assert!((ref_filt[1] - f64::from(flp1)).abs() < 1e-6);
+
+        // Case C: Off-policy fallback when token falls outside current top_k cut stays finite <= 0
+        let out_of_cut = compute_grpo_reference_token_logprobs_f64(
+            &[&row0[..]],
+            &[5], // lowest logit (-1.2), outside top_k = 1
+            &sup_top1,
+        )
+        .unwrap();
+        assert!(out_of_cut[0].is_finite() && out_of_cut[0] < 0.0);
     }
 
     #[test]

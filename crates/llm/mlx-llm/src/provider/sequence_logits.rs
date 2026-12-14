@@ -51,19 +51,9 @@ impl LlamaProvider {
     ) -> CoreResult<SequenceInputs> {
         let (_, mut ids) = self.render_prompt(req, &req.messages)?;
         ids.extend(continuation.iter().map(|&id| id as i32));
-        let mut cache = model.new_cache();
-        let logits = model
-            .forward(&input_ids(&ids), &mut cache, 0)
+        model
+            .each_logits_from_tokens(&ids, on_row)
             .map_err(to_core)?;
-        let rows = to_f32_host(&logits).map_err(to_core)?;
-        let vocab = if ids.is_empty() {
-            0
-        } else {
-            rows.len() / ids.len()
-        };
-        for pos in 0..ids.len() {
-            on_row(&rows[pos * vocab..(pos + 1) * vocab]);
-        }
         let pos: Vec<i32> = (0..ids.len() as i32).collect();
         Ok(SequenceInputs {
             ids,

@@ -7521,6 +7521,78 @@ fn sequence_logits_traces_an_image_request_through_a_qwen35_vision_provider() {
     );
 }
 
+/// PR #1601: `sequence_logits` for a long text-only request on a Qwen3.5 vision provider streams
+/// one vocabulary row at a time via `each_logits_from_tokens` across multiple prefill chunks
+/// without materializing `[1, S, vocab]` on device or host, matching incremental token decode.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn sequence_logits_streams_long_text_rows_without_materializing_full_vocab_matrix() {
+    use core_llm::{Content, Role};
+    let provider = qwen35_vl_provider_with_block_draft(core_llm::BlockDraftFormat::DFlash2);
+    let model = match &provider.model {
+        Decoder::Qwen35(m) => m,
+        Decoder::Causal(_) => panic!("expected Qwen35 decoder"),
+    };
+    let vocab_size = model.config().vocab_size as usize;
+    let request = TextLlmRequest {
+        messages: vec![Message {
+            role: Role::User,
+            content: vec![Content::text("t3 t7 t11 t2 t7 t11")],
+            thinking: None,
+            tool_calls: Vec::new(),
+        }],
+        max_new_tokens: 4,
+        ..Default::default()
+    };
+    // 640 continuation tokens spans multiple 512-token prefill chunks.
+    let continuation: Vec<u32> = (0..640u32).map(|i| 2 + (i % 16)).collect();
+    let sample_positions = [0usize, 15, 511, 512, 513, 640];
+    let mut captured: std::collections::BTreeMap<usize, Vec<f32>> =
+        std::collections::BTreeMap::new();
+    let mut row_count = 0usize;
+    let inputs = provider
+        .sequence_logits(&request, &continuation, &mut |row| {
+            assert_eq!(row.len(), vocab_size);
+            assert!(row.iter().all(|v| v.is_finite()));
+            if sample_positions.contains(&row_count) {
+                captured.insert(row_count, row.to_vec());
+            }
+            row_count += 1;
+        })
+        .expect("streamed text sequence_logits");
+    assert_eq!(row_count, inputs.ids.len());
+    assert!(row_count > 640);
+    assert!(inputs.pixels.is_empty());
+    assert!(inputs.image_features.is_empty());
+    assert!(inputs.positions.iter().all(|p| p.len() == row_count));
+
+    // Verify exact parity against incremental single-token forward at every sampled position,
+    // including across the 512-token chunk boundary.
+    let mut cache = model.new_cache();
+    for (pos, &tok) in inputs.ids.iter().enumerate() {
+        let logits = model
+            .forward(&Array::from_slice(&[tok], &[1, 1]), &mut cache, pos as i32)
+            .expect("single-step forward");
+        if let Some(streamed) = captured.get(&pos) {
+            let expected = crate::primitives::nn::to_f32_host(&logits).expect("row to host");
+            assert_eq!(streamed.len(), expected.len());
+            let max_err = streamed
+                .iter()
+                .zip(expected.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-4,
+                "position {pos}: streamed row diverged from single-step forward (max_err={max_err})"
+            );
+        }
+    }
+    crate::model_inference_device::record_model_inference_device();
+    println!(
+        "MODEL_INFERENCE_BODY_COMPLETED provider::tests::sequence_logits_streams_long_text_rows_without_materializing_full_vocab_matrix"
+    );
+}
+
 /// A `block_draft` request's activations — the target's tapped rows the draft reads among them —
 /// are priced at the target's compute element: an f32 element (a Prism target's priced compute)
 /// holds exactly twice a bf16 one's, and the provider passes its own geometry's element.

@@ -11,12 +11,11 @@ use candle_core::{DType, Device, Tensor};
 use candle_layers::exec_policy::CandleExecPolicy;
 use candle_layers::gen_core::exec_policy::ExecPolicy;
 use core_llm::training::{
-    checkpoint_artifact_dirs, grpo_logprob_temperature, next_grpo_policy_version,
-    read_and_validate_resume, sha256_bytes_hex, validate_grpo_job_and_bundle,
-    validate_grpo_job_spec, validate_grpo_resume_invariants, verify_resume_peft_binding,
-    write_cancelled_resume_unique, write_committed_resume, write_peft_adapter,
-    CommittedResumeReceipt, GrpoGroupEligibility, GrpoGroupStepRecord, GrpoJobOptions,
-    GrpoJobReport, GrpoJobStatus, GrpoProvenanceAccumulator, GrpoProvenanceReport,
+    checkpoint_artifact_dirs, next_grpo_policy_version, read_and_validate_resume, sha256_bytes_hex,
+    validate_grpo_job_and_bundle, validate_grpo_job_spec, validate_grpo_resume_invariants,
+    verify_resume_peft_binding, write_cancelled_resume_unique, write_committed_resume,
+    write_peft_adapter, CommittedResumeReceipt, GrpoGroupEligibility, GrpoGroupStepRecord,
+    GrpoJobOptions, GrpoJobReport, GrpoJobStatus, GrpoProvenanceAccumulator, GrpoProvenanceReport,
     GrpoResourceProvenance, NativeTrainingJobSpec, PeftExportConfig, PeftExportReceipt,
     PolicyIdentity, PolicyResumeState, ResumeWriteInput, RngResumeState, RolloutInterchangeBundle,
     TrainingContractError, TrainingMetricsSnapshot, TrainingRngCursor, RESUME_OPTIMIZER_FILENAME,
@@ -348,7 +347,6 @@ where
                             break 'episodes;
                         }
                         let (input_ids, sampled_mask) = build_turn_inputs(turn);
-                        let temp = grpo_logprob_temperature(&turn.sampling_support);
 
                         let ref_lps = if grpo.kl_beta > 0.0 {
                             Some(grpo_turn_ref_logprobs(
@@ -357,7 +355,7 @@ where
                                 &input_ids,
                                 turn.prompt_token_ids.len(),
                                 &turn.sampled_token_ids,
-                                temp,
+                                &turn.sampling_support,
                             )?)
                         } else {
                             None
@@ -370,7 +368,7 @@ where
                             behavior_logprobs: &turn.processed_logprobs,
                             ref_logprobs: ref_lps.as_deref(),
                             sampled_action_mask: &sampled_mask,
-                            temperature: temp,
+                            sampling_support: &turn.sampling_support,
                             advantage: adv,
                             clip_eps_low: grpo.clip_eps_low,
                             clip_eps_high: grpo.clip_eps_high,
@@ -825,7 +823,7 @@ mod tests {
                 &old_lps_f32,
                 Some(&ref_lps_f32),
                 &mask_f32,
-                f64::from(support.temperature),
+                &support,
                 adv,
                 grpo.clip_eps_low,
                 grpo.clip_eps_high,
@@ -1065,9 +1063,23 @@ mod tests {
             Err(TrainingContractError::ConflictingPolicyIdentity { .. })
         ));
 
-        // Guard invalid temperature (including subnormal f32 overflow) and invalid token_denom.
+        // Guard invalid temperature (including subnormal f32 overflow), unsupported supports,
+        // and invalid token_denom.
         let logits = Tensor::from_vec(vec![0.1f32, 0.2, 0.3, 0.4], (1, 4), &Device::Cpu).unwrap();
-        for bad_temp in [0.0f64, -0.5, f64::NAN, f64::INFINITY, 1e-40_f64] {
+        let full_support = SamplingSupport {
+            support_kind: SamplingSupportKind::FullSoftmax,
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            presence_penalty: 0.0,
+            presence_penalty_generated_only: true,
+            repetition_penalty: 1.0,
+            repetition_context: 0,
+            constraint_digest: None,
+        };
+        for bad_temp in [0.0f32, -0.5, f32::NAN, f32::INFINITY, 1e-40_f32] {
+            let mut bad_support = full_support.clone();
+            bad_support.temperature = bad_temp;
             assert!(matches!(
                 candle_grpo_surrogate_and_kl_loss_tensors(
                     &logits,
@@ -1075,14 +1087,17 @@ mod tests {
                     &[-1.0],
                     None,
                     &[1.0],
-                    bad_temp,
+                    &bad_support,
                     1.0,
                     0.2,
                     0.2,
                     0.0,
                     1.0
                 ),
-                Err(QwenTrainingError::InvalidBatch { .. })
+                Err(QwenTrainingError::Contract(
+                    TrainingContractError::InvalidRolloutTurn { .. }
+                        | TrainingContractError::UnsupportedSamplingSupport { .. }
+                ))
             ));
         }
         for bad_denom in [0.0f64, -2.0, f64::NAN, f64::INFINITY] {
@@ -1093,7 +1108,7 @@ mod tests {
                     &[-1.0],
                     None,
                     &[1.0],
-                    1.0,
+                    &full_support,
                     1.0,
                     0.2,
                     0.2,
@@ -1102,6 +1117,194 @@ mod tests {
                 ),
                 Err(QwenTrainingError::InvalidBatch { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn candle_grpo_filtered_sampling_unchanged_policy_ratio_one_and_exact_grad() {
+        use core_llm::training::sample_processed_with_logprob;
+
+        // 8-token vocab where the argmax has low unfiltered probability (~0.25) so unfiltered
+        // softmax would produce ratio << 1 and spuriously clip negative advantages on top_k=1.
+        let vocab = 8usize;
+        let logits_vec: Vec<f32> = vec![
+            0.2, 1.3, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, // tok 0: argmax = 1
+            0.5, 0.4, 1.4, 1.0, 0.9, 0.8, 0.7, 0.6, // tok 1: argmax = 2
+        ];
+        let seq_g = 2usize;
+        let rows: Vec<&[f32]> = logits_vec.chunks_exact(vocab).collect();
+        let mask_f32 = [1.0f32, 1.0];
+        let mask_u8 = [1u8, 1];
+        let grpo = GrpoSpec {
+            group_size: 2,
+            clip_eps_low: 0.2,
+            clip_eps_high: 0.2,
+            kl_beta: 0.05,
+            reward_std_eps: 1e-8,
+            allow_budget_exhausted: false,
+        };
+
+        // 1) top_k = 1 unchanged policy: behavior_logprob == 0.0, ratio == 1.0, kl == 0.0,
+        // zero spurious clipping for BOTH positive and negative advantages, and exact zero grad.
+        let s_top1 = Sampling {
+            temperature: 0.8,
+            top_p: 1.0,
+            top_k: 1,
+            repetition_penalty: 1.0,
+            repetition_context: 0,
+            presence_penalty: 0.0,
+            presence_penalty_generated_only: true,
+        };
+        let (t0, lp0) =
+            sample_processed_with_logprob(rows[0], &[], &s_top1, 0, None, || 0.4).unwrap();
+        let (t1, lp1) =
+            sample_processed_with_logprob(rows[1], &[], &s_top1, 0, None, || 0.6).unwrap();
+        assert_eq!(lp0, 0.0);
+        assert_eq!(lp1, 0.0);
+        let sup_top1 = SamplingSupport::from_sampling(&s_top1, None);
+        for &adv in &[-1.5f64, 1.5f64] {
+            let logits_var = Var::from_tensor(
+                &Tensor::from_vec(logits_vec.clone(), (seq_g, vocab), &Device::Cpu).unwrap(),
+            )
+            .unwrap();
+            let out = candle_grpo_surrogate_and_kl_loss_tensors(
+                logits_var.as_tensor(),
+                &[t0, t1],
+                &[lp0, lp1],
+                Some(&[lp0, lp1]),
+                &mask_f32,
+                &sup_top1,
+                adv,
+                grpo.clip_eps_low,
+                grpo.clip_eps_high,
+                grpo.kl_beta,
+                seq_g as f64,
+            )
+            .unwrap();
+            assert_eq!(
+                out.clipped_tokens, 0,
+                "top_k=1 unchanged policy must not clip (adv={adv})"
+            );
+            assert!(
+                (out.policy_loss_sum / seq_g as f64 - (-adv)).abs() < 1e-5,
+                "top_k=1 ratio must be 1.0 so policy_loss == -adv"
+            );
+            assert!(
+                (out.kl_sum / seq_g as f64).abs() < 1e-6,
+                "top_k=1 unchanged KL must be 0.0"
+            );
+            let grads = out.total_loss.backward().unwrap();
+            let got_grad = grads
+                .get(logits_var.as_tensor())
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            for (idx, &g) in got_grad.iter().enumerate() {
+                assert!(
+                    g.is_finite() && g.abs() < 1e-6,
+                    "top_k=1 grad[{idx}] = {g} != 0"
+                );
+            }
+        }
+
+        // 2) top_k = 4, top_p = 0.9 unchanged policy: ratio == 1.0, kl == 0.0, zero clipping,
+        // exact finite-difference gradient on kept tokens and exact 0.0 on excluded tokens.
+        let s_filt = Sampling {
+            temperature: 0.75,
+            top_p: 0.9,
+            top_k: 4,
+            repetition_penalty: 1.0,
+            repetition_context: 0,
+            presence_penalty: 0.0,
+            presence_penalty_generated_only: true,
+        };
+        let (ft0, flp0) =
+            sample_processed_with_logprob(rows[0], &[], &s_filt, 0, None, || 0.35).unwrap();
+        let (ft1, flp1) =
+            sample_processed_with_logprob(rows[1], &[], &s_filt, 0, None, || 0.70).unwrap();
+        let sup_filt = SamplingSupport::from_sampling(&s_filt, None);
+        let cur_lps_f64 =
+            compute_grpo_reference_token_logprobs_f64(&rows, &[ft0, ft1], &sup_filt).unwrap();
+        assert!((cur_lps_f64[0] - f64::from(flp0)).abs() < 1e-6);
+        assert!((cur_lps_f64[1] - f64::from(flp1)).abs() < 1e-6);
+
+        let old_lps_f64 = [f64::from(flp0), f64::from(flp1)];
+        for &adv in &[-1.25f64, 1.25f64] {
+            let logits_var = Var::from_tensor(
+                &Tensor::from_vec(logits_vec.clone(), (seq_g, vocab), &Device::Cpu).unwrap(),
+            )
+            .unwrap();
+            let out = candle_grpo_surrogate_and_kl_loss_tensors(
+                logits_var.as_tensor(),
+                &[ft0, ft1],
+                &[flp0, flp1],
+                Some(&[flp0, flp1]),
+                &mask_f32,
+                &sup_filt,
+                adv,
+                grpo.clip_eps_low,
+                grpo.clip_eps_high,
+                grpo.kl_beta,
+                seq_g as f64,
+            )
+            .unwrap();
+            assert_eq!(
+                out.clipped_tokens, 0,
+                "filtered unchanged policy must not clip (adv={adv})"
+            );
+            assert!(
+                (out.policy_loss_sum / seq_g as f64 - (-adv)).abs() < 1e-5,
+                "filtered ratio must be 1.0 so policy_loss == -adv (got {})",
+                out.policy_loss_sum / seq_g as f64
+            );
+            assert!(
+                (out.kl_sum / seq_g as f64).abs() < 1e-5,
+                "filtered unchanged KL must be 0.0 (got {})",
+                out.kl_sum / seq_g as f64
+            );
+
+            let grads = out.total_loss.backward().unwrap();
+            let got_grad = grads
+                .get(logits_var.as_tensor())
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let eps = 1e-4f64;
+            for idx in 0..logits_vec.len() {
+                let eval_at = |delta: f64| -> f64 {
+                    let mut perturbed = logits_vec.clone();
+                    perturbed[idx] = (f64::from(perturbed[idx]) + delta) as f32;
+                    let p_rows: Vec<&[f32]> = perturbed.chunks_exact(vocab).collect();
+                    let lps =
+                        compute_grpo_reference_token_logprobs_f64(&p_rows, &[ft0, ft1], &sup_filt)
+                            .unwrap();
+                    grpo_reference_group_loss_f64(
+                        &[GrpoTurnReferenceInput {
+                            advantage: adv,
+                            current_logprobs: &lps,
+                            behavior_logprobs: &old_lps_f64,
+                            ref_logprobs: Some(&old_lps_f64),
+                            sampled_action_mask: &mask_u8,
+                        }],
+                        &grpo,
+                    )
+                    .unwrap()
+                    .total_loss
+                };
+                let fd = (eval_at(eps) - eval_at(-eps)) / (2.0 * eps);
+                let got = f64::from(got_grad[idx]);
+                assert!(
+                    got.is_finite() && (got - fd).abs() < 2e-3,
+                    "filtered adv={adv} idx={idx}: Candle grad {got} vs f64 finite-diff {fd}"
+                );
+            }
+            // Excluded tokens (lowest logits in row 0: token 0, token 7) must have exact zero grad.
+            assert_eq!(got_grad[0], 0.0);
+            assert_eq!(got_grad[7], 0.0);
         }
     }
 

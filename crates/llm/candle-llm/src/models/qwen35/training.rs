@@ -34,7 +34,9 @@ use core_llm::adapter::{
     QwenAdapterGeometry, QwenLayerKind, QwenLoraProjection, SafetensorsDType, ValidatedLlmAdapter,
 };
 use core_llm::training::{
-    LoraTrainingSpec, NativeTrainingJobSpec, PeftTensorPayload, TrainingBaseFamily,
+    build_grpo_filtered_support_plan, grpo_logprob_temperature, grpo_support_requires_filtering,
+    validate_grpo_sampling_support, GrpoFilteredSupportPlan, LoraTrainingSpec,
+    NativeTrainingJobSpec, PeftTensorPayload, SamplingSupport, TrainingBaseFamily,
     TrainingContractError,
 };
 use serde_json::Value;
@@ -2938,12 +2940,44 @@ pub(crate) struct CandleGrpoTurnInput<'a> {
     pub behavior_logprobs: &'a [f32],
     pub ref_logprobs: Option<&'a [f32]>,
     pub sampled_action_mask: &'a [f32],
-    pub temperature: f64,
+    pub sampling_support: &'a SamplingSupport,
     pub advantage: f64,
     pub clip_eps_low: f64,
     pub clip_eps_high: f64,
     pub kl_beta: f64,
     pub group_token_denom: f64,
+}
+
+fn candle_processed_selected_logprobs(
+    scaled: &Tensor,
+    sampled_ids: &[u32],
+    plan: Option<&GrpoFilteredSupportPlan>,
+) -> TrainingResult<Tensor> {
+    let (n, _vocab) = scaled.dims2()?;
+    let dev = scaled.device();
+    match plan {
+        None => {
+            let max_val = scaled.max_keepdim(1)?.detach();
+            let shifted = scaled.broadcast_sub(&max_val)?;
+            let lse = shifted.exp()?.sum_keepdim(1)?.log()?;
+            let log_probs = shifted.broadcast_sub(&lse)?;
+            let targets_col = Tensor::from_vec(sampled_ids.to_vec(), (n, 1), dev)?;
+            Ok(log_probs.gather(&targets_col, 1)?.squeeze(1)?)
+        }
+        Some(plan) => {
+            let k_max = plan.max_support_len;
+            let idx_t = Tensor::from_vec(plan.indices_u32.clone(), (n, k_max), dev)?;
+            let valid_t = Tensor::from_vec(plan.valid_mask.clone(), (n, k_max), dev)?;
+            let target_slot_t = Tensor::from_vec(plan.target_slots_u32.clone(), (n, 1), dev)?;
+            let gathered = scaled.gather(&idx_t, 1)?;
+            let max_val = gathered.max_keepdim(1)?.detach();
+            let shifted = gathered.broadcast_sub(&max_val)?;
+            let exp_valid = (shifted.exp()? * valid_t)?;
+            let lse = exp_valid.sum_keepdim(1)?.log()?;
+            let target_shifted = shifted.gather(&target_slot_t, 1)?;
+            Ok((target_shifted - lse)?.squeeze(1)?)
+        }
+    }
 }
 
 /// Outputs for one differentiable GRPO rollout turn on Candle CPU or CUDA.
@@ -2976,25 +3010,16 @@ pub fn candle_grpo_surrogate_and_kl_loss_tensors(
     behavior_logprobs: &[f32],
     ref_logprobs: Option<&[f32]>,
     sampled_action_mask: &[f32],
-    temperature: f64,
+    sampling_support: &SamplingSupport,
     advantage: f64,
     clip_eps_low: f64,
     clip_eps_high: f64,
     kl_beta: f64,
     token_denom: f64,
 ) -> TrainingResult<CandleGrpoLossBreakdown> {
+    validate_grpo_sampling_support(sampling_support, 0)?;
+    let temperature = grpo_logprob_temperature(sampling_support);
     let (n, vocab) = logits_2d.dims2()?;
-    if !temperature.is_finite()
-        || temperature <= 0.0
-        || !(1.0 / temperature).is_finite()
-        || !(1.0_f32 / (temperature as f32)).is_finite()
-    {
-        return Err(QwenTrainingError::InvalidBatch {
-            reason: format!(
-                "GRPO temperature must be finite, > 0, and have finite f32 reciprocal, got {temperature}"
-            ),
-        });
-    }
     if !token_denom.is_finite() || token_denom <= 0.0 {
         return Err(QwenTrainingError::InvalidBatch {
             reason: format!("GRPO token_denom must be finite and > 0, got {token_denom}"),
@@ -3042,14 +3067,20 @@ pub fn candle_grpo_surrogate_and_kl_loss_tensors(
     }
 
     let dev = logits_2d.device();
-    let scaled = (logits_2d.to_dtype(DType::F32)? * (1.0 / temperature))?;
-    let max_val = scaled.max_keepdim(1)?.detach();
-    let shifted = scaled.broadcast_sub(&max_val)?;
-    let lse = shifted.exp()?.sum_keepdim(1)?.log()?;
-    let log_probs = shifted.broadcast_sub(&lse)?;
-
-    let targets_col = Tensor::from_vec(sampled_ids.to_vec(), (n, 1), dev)?;
-    let cur_lp = log_probs.gather(&targets_col, 1)?.squeeze(1)?;
+    let logits_f32 = logits_2d.to_dtype(DType::F32)?;
+    let plan = if grpo_support_requires_filtering(sampling_support) {
+        let host_logits = logits_f32
+            .detach()
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let rows: Vec<&[f32]> = host_logits.chunks_exact(vocab).collect();
+        build_grpo_filtered_support_plan(&rows, sampled_ids, sampling_support)?
+    } else {
+        None
+    };
+    let scaled = (&logits_f32 * (1.0 / temperature))?;
+    let cur_lp = candle_processed_selected_logprobs(&scaled, sampled_ids, plan.as_ref())?;
 
     // Compute detached clip decisions in f64 on host for exact tie-free analytical derivatives.
     let cur_lp_host = cur_lp.detach().to_device(&Device::Cpu)?.to_vec1::<f32>()?;
@@ -3124,33 +3155,24 @@ pub fn candle_grpo_surrogate_and_kl_loss_tensors(
     })
 }
 
-/// Compute frozen-base reference log-probabilities `log_softmax(logits / temperature)[tok]` over
-/// ONLY `[prompt_len - 1 .. prompt_len - 1 + G]` with zero LoRA overlay and O(1 chunk) VRAM.
+/// Compute frozen-base reference log-probabilities under `sampling_support` over ONLY
+/// `[prompt_len - 1 .. prompt_len - 1 + G]` with zero LoRA overlay and O(1 chunk) VRAM.
 pub(crate) fn grpo_turn_ref_logprobs(
     model: &Qwen35Model,
     lora: &QwenTrainableLora,
     input_ids: &[u32],
     prompt_len: usize,
     sampled_ids: &[u32],
-    temperature: f64,
+    sampling_support: &SamplingSupport,
 ) -> TrainingResult<Vec<f32>> {
+    validate_grpo_sampling_support(sampling_support, 0)?;
+    let temperature = grpo_logprob_temperature(sampling_support);
     let Qwen35Stack::Resident(layers) = &model.stack else {
         return Err(QwenTrainingError::UnsupportedArchitecture {
             reason: "resident decoder stack required".into(),
         });
     };
     let g = sampled_ids.len();
-    if !temperature.is_finite()
-        || temperature <= 0.0
-        || !(1.0 / temperature).is_finite()
-        || !(1.0_f32 / (temperature as f32)).is_finite()
-    {
-        return Err(QwenTrainingError::InvalidBatch {
-            reason: format!(
-                "GRPO ref temperature must be finite, > 0, and have finite f32 reciprocal, got {temperature}"
-            ),
-        });
-    }
     if prompt_len == 0 || g == 0 || prompt_len - 1 + g != input_ids.len() {
         return Err(QwenTrainingError::InvalidBatch {
             reason: format!(
@@ -3182,7 +3204,6 @@ pub(crate) fn grpo_turn_ref_logprobs(
         trim_cuda_mem_pool(&model.device);
 
         let tail_start = prompt_len - 1;
-        let dev = h.device();
         let mut out = Vec::with_capacity(g);
         let mut offset = 0usize;
         while offset < g {
@@ -3196,17 +3217,21 @@ pub(crate) fn grpo_turn_ref_logprobs(
                 None => model.normalize(&h_chunk)?,
             };
             let logits = __model_proof_output!(model.project_normalized(&h_norm))?;
-            let scaled =
-                (logits.reshape((len, vocab))?.to_dtype(DType::F32)? * (1.0 / temperature))?;
-            let max_val = scaled.max_keepdim(1)?.detach();
-            let shifted = scaled.broadcast_sub(&max_val)?;
-            let lse = shifted.exp()?.sum_keepdim(1)?.log()?;
-            let log_probs = shifted.broadcast_sub(&lse)?;
-            let targets_col =
-                Tensor::from_vec(sampled_ids[offset..offset + len].to_vec(), (len, 1), dev)?;
-            let picked = log_probs
-                .gather(&targets_col, 1)?
-                .squeeze(1)?
+            let logits_f32 = logits.reshape((len, vocab))?.to_dtype(DType::F32)?;
+            let chunk_ids = &sampled_ids[offset..offset + len];
+            let plan = if grpo_support_requires_filtering(sampling_support) {
+                let host_logits = logits_f32
+                    .detach()
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let rows: Vec<&[f32]> = host_logits.chunks_exact(vocab).collect();
+                build_grpo_filtered_support_plan(&rows, chunk_ids, sampling_support)?
+            } else {
+                None
+            };
+            let scaled = (&logits_f32 * (1.0 / temperature))?;
+            let picked = candle_processed_selected_logprobs(&scaled, chunk_ids, plan.as_ref())?
                 .to_device(&Device::Cpu)?
                 .to_vec1::<f32>()?;
             out.extend_from_slice(&picked);
@@ -3302,7 +3327,7 @@ pub(crate) fn grpo_turn_forward_and_backward_checkpointed(
                 &turn.behavior_logprobs[offset..offset + len],
                 turn.ref_logprobs.map(|r| &r[offset..offset + len]),
                 &turn.sampled_action_mask[offset..offset + len],
-                turn.temperature,
+                turn.sampling_support,
                 turn.advantage,
                 turn.clip_eps_low,
                 turn.clip_eps_high,

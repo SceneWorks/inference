@@ -40,8 +40,9 @@ use core_llm::adapter::{QwenAdapterGeometry, QwenLayerKind, QwenLoraProjection, 
 use core_llm::model_config::Architecture;
 use core_llm::qwen4::{is_table_tensor, weight_shards, Qwen4Moe};
 use core_llm::training::{
-    LoraTrainingSpec, NativeTrainingJobSpec, PeftTensorPayload, TrainingBaseFamily,
-    TrainingContractError,
+    build_grpo_filtered_support_plan, grpo_logprob_temperature, grpo_support_requires_filtering,
+    validate_grpo_sampling_support, LoraTrainingSpec, NativeTrainingJobSpec, PeftTensorPayload,
+    SamplingSupport, TrainingBaseFamily, TrainingContractError,
 };
 use half::{bf16, f16};
 use mlx_layers::exec_policy::MlxExecPolicy;
@@ -52,8 +53,8 @@ use mlx_rs::error::{Exception, Result as MlxResult};
 use mlx_rs::nn::log_softmax;
 use mlx_rs::ops::indexing::{take_along_axis, TryIndexOp};
 use mlx_rs::ops::{
-    add, clip, concatenate_axis, divide, exp, matmul, multiply, negative, sigmoid, split_sections,
-    subtract, sum, zeros_dtype,
+    add, clip, concatenate_axis, divide, exp, log, matmul, multiply, negative, sigmoid,
+    split_sections, subtract, sum, sum_axis, zeros_dtype,
 };
 use mlx_rs::transforms::{fallible_vjp, keyed_value_and_grad};
 use mlx_rs::{Array, Dtype};
@@ -67,7 +68,7 @@ use crate::load_memory::read_safetensors_header;
 use crate::primitives::attention::{sdpa, AttnMask};
 use crate::primitives::gated_delta::{gated_delta_recurrence, CHUNKED_PREFILL_MIN_TOKENS};
 use crate::primitives::moe::ExpertLora;
-use crate::primitives::nn::{contiguous, sigmoid_fp32};
+use crate::primitives::nn::{contiguous, sigmoid_fp32, to_f32_host};
 use crate::primitives::rope::apply_rope;
 
 use super::{
@@ -1622,27 +1623,22 @@ impl<'a> QwenTrainingSession<'a> {
         })
     }
 
-    /// Compute frozen-base reference log-probabilities `log_softmax(logits / temperature)[tok]`
-    /// for the `G` generated token positions `[prompt_len - 1 .. prompt_len - 1 + G]` with zero
-    /// LoRA overlay and O(1 chunk) vocab memory.
+    /// Compute frozen-base reference log-probabilities under `sampling_support` for the `G`
+    /// generated token positions `[prompt_len - 1 .. prompt_len - 1 + G]` with zero LoRA overlay
+    /// and O(1 chunk) vocab memory.
     pub(crate) fn grpo_turn_ref_logprobs(
         &self,
         input_ids: &[i32],
         prompt_len: usize,
         sampled_ids: &[i32],
-        temperature: f32,
+        sampling_support: &SamplingSupport,
     ) -> Result<Vec<f32>, QwenTrainingError> {
+        validate_grpo_sampling_support(sampling_support, 0)?;
+        let temperature = grpo_logprob_temperature(sampling_support) as f32;
         let Qwen35Stack::Resident(layers) = &self.model.stack else {
             unreachable!("validated in constructor");
         };
         let g = sampled_ids.len();
-        if !temperature.is_finite() || temperature <= 0.0 || !(1.0f32 / temperature).is_finite() {
-            return Err(QwenTrainingError::InvalidBatch {
-                reason: format!(
-                    "GRPO ref temperature must be finite, > 0, and have finite f32 reciprocal, got {temperature}"
-                ),
-            });
-        }
         if prompt_len == 0 || g == 0 || prompt_len - 1 + g != input_ids.len() {
             return Err(QwenTrainingError::InvalidBatch {
                 reason: format!(
@@ -1696,12 +1692,21 @@ impl<'a> QwenTrainingSession<'a> {
                 let h_chunk = h.try_index((.., s0..s1, ..))?;
                 let normed = self.model.output_norm(&h_chunk)?;
                 let logits = self.model.language_head()?.forward(&normed)?;
+                let chunk_ids = &sampled_ids[offset..offset + len];
+                let tok_arr = Array::from_slice(chunk_ids, &[1, len as i32]);
+                let filtered = if grpo_support_requires_filtering(sampling_support) {
+                    let sampled_u32: Vec<u32> = chunk_ids.iter().map(|&id| id as u32).collect();
+                    MlxGrpoFilteredSupport::from_logits_and_support(
+                        &logits,
+                        &sampled_u32,
+                        sampling_support,
+                    )?
+                } else {
+                    None
+                };
                 let scaled = multiply(&logits.as_dtype(Dtype::Float32)?, &inv_temp)?;
-                let lp = log_softmax(&scaled, -1)?;
-                let tok_arr =
-                    Array::from_slice(&sampled_ids[offset..offset + len], &[1, len as i32]);
-                let picked =
-                    take_along_axis(&lp, &tok_arr.expand_dims(-1)?, -1)?.squeeze_axes(&[0, 2])?;
+                let picked = mlx_processed_selected_logprobs(&scaled, &tok_arr, filtered.as_ref())?
+                    .squeeze_axes(&[0])?;
                 let picked_c = contiguous(&picked)?;
                 MlxExecPolicy::new()
                     .materialize(&picked_c)
@@ -1813,6 +1818,21 @@ impl<'a> QwenTrainingSession<'a> {
                 let ref_chunk = turn
                     .ref_logprobs
                     .map(|r| Array::from_slice(&r[offset..offset + len], &[1, len as i32]));
+                let filtered_support = if grpo_support_requires_filtering(turn.sampling_support) {
+                    let normed_det = self.model.output_norm(&h_chunk)?;
+                    let logits_det = self.model.language_head()?.forward(&normed_det)?;
+                    let sampled_u32: Vec<u32> = turn.sampled_ids[offset..offset + len]
+                        .iter()
+                        .map(|&id| id as u32)
+                        .collect();
+                    MlxGrpoFilteredSupport::from_logits_and_support(
+                        &logits_det,
+                        &sampled_u32,
+                        turn.sampling_support,
+                    )?
+                } else {
+                    None
+                };
 
                 let (values, grads) = fallible_vjp(
                     |xs: &[Array]| -> MlxResult<Vec<Array>> {
@@ -1829,7 +1849,8 @@ impl<'a> QwenTrainingSession<'a> {
                             &old_chunk,
                             ref_chunk.as_ref(),
                             &mask_chunk,
-                            turn.temperature,
+                            turn.sampling_support,
+                            filtered_support.as_ref(),
                             turn.advantage,
                             turn.clip_eps_low,
                             turn.clip_eps_high,
@@ -1914,12 +1935,107 @@ pub(crate) struct MlxGrpoTurnInput<'a> {
     pub behavior_logprobs: &'a [f32],
     pub ref_logprobs: Option<&'a [f32]>,
     pub sampled_action_mask: &'a [f32],
-    pub temperature: f32,
+    pub sampling_support: &'a SamplingSupport,
     pub advantage: f32,
     pub clip_eps_low: f32,
     pub clip_eps_high: f32,
     pub kl_beta: f32,
     pub group_token_denom: f32,
+}
+
+/// Precomputed MLX gather tensors for `TopKTopPFiltered` GRPO log-probabilities so
+/// [`mlx_grpo_surrogate_and_kl_loss_tensors`] remains 100% pure-graph inside `fallible_vjp`.
+pub struct MlxGrpoFilteredSupport {
+    pub indices: Array,
+    pub valid_mask: Array,
+    pub target_slots: Array,
+}
+
+impl MlxGrpoFilteredSupport {
+    /// Materialize detached `[B, G, V]` `logits` outside `fallible_vjp` and build the exact
+    /// padded gather plan matching `core_llm::training::sample_processed_with_logprob`.
+    /// Returns `Ok(None)` when `support` requires no top-k / top-p filtering.
+    pub fn from_logits_and_support(
+        logits: &Array,
+        sampled_ids: &[u32],
+        support: &SamplingSupport,
+    ) -> Result<Option<Self>, QwenTrainingError> {
+        validate_grpo_sampling_support(support, 0)?;
+        let shape = logits.shape();
+        if shape.len() != 3 {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!(
+                    "MlxGrpoFilteredSupport expects 3D [B, G, V] logits, got shape {shape:?}"
+                ),
+            });
+        }
+        let b = shape[0] as usize;
+        let g = shape[1] as usize;
+        let vocab = shape[2] as usize;
+        if b == 0 || g == 0 || vocab == 0 || sampled_ids.len() != b * g {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!(
+                    "MlxGrpoFilteredSupport shape/token mismatch: logits={shape:?}, sampled_ids={}",
+                    sampled_ids.len()
+                ),
+            });
+        }
+        if !grpo_support_requires_filtering(support) {
+            return Ok(None);
+        }
+        let host_logits = to_f32_host(logits)?;
+        let rows: Vec<&[f32]> = host_logits.chunks_exact(vocab).collect();
+        let Some(plan) = build_grpo_filtered_support_plan(&rows, sampled_ids, support)? else {
+            return Ok(None);
+        };
+        let k_max = plan.max_support_len as i32;
+        Ok(Some(Self {
+            indices: Array::from_slice(&plan.indices_i32, &[b as i32, g as i32, k_max]),
+            valid_mask: Array::from_slice(&plan.valid_mask, &[b as i32, g as i32, k_max]),
+            target_slots: Array::from_slice(&plan.target_slots_i32, &[b as i32, g as i32, 1]),
+        }))
+    }
+}
+
+fn mlx_processed_selected_logprobs(
+    scaled_logits: &Array,
+    sampled_ids: &Array,
+    filtered_support: Option<&MlxGrpoFilteredSupport>,
+) -> Result<Array, QwenTrainingError> {
+    match filtered_support {
+        None => {
+            let lp = log_softmax(scaled_logits, -1)?;
+            let idx = sampled_ids.expand_dims(-1)?;
+            Ok(take_along_axis(&lp, &idx, -1)?.squeeze_axes(&[-1])?)
+        }
+        Some(plan) => {
+            let l_shape = scaled_logits.shape();
+            let i_shape = plan.indices.shape();
+            let m_shape = plan.valid_mask.shape();
+            let t_shape = plan.target_slots.shape();
+            if l_shape.len() != 3
+                || i_shape.len() != 3
+                || i_shape[0] != l_shape[0]
+                || i_shape[1] != l_shape[1]
+                || i_shape[2] <= 0
+                || m_shape != i_shape
+                || t_shape != [l_shape[0], l_shape[1], 1]
+            {
+                return Err(QwenTrainingError::InvalidBatch {
+                    reason: format!(
+                        "MlxGrpoFilteredSupport shape mismatch: logits={l_shape:?}, indices={i_shape:?}, mask={m_shape:?}, target_slots={t_shape:?}"
+                    ),
+                });
+            }
+            let gathered = take_along_axis(scaled_logits, &plan.indices, -1)?;
+            let max_val = mlx_rs::stop_gradient(gathered.max_axis(-1, true)?)?;
+            let shifted = subtract(&gathered, &max_val)?;
+            let exp_valid = multiply(&exp(&shifted)?, &plan.valid_mask)?;
+            let lse = log(&sum_axis(&exp_valid, -1, true)?)?;
+            let target_shifted = take_along_axis(&shifted, &plan.target_slots, -1)?;
+            Ok(subtract(&target_shifted, &lse)?.squeeze_axes(&[-1])?)
+        }
+    }
 }
 
 /// Outputs for one differentiable GRPO rollout turn on MLX.
@@ -1951,20 +2067,29 @@ pub fn mlx_grpo_surrogate_and_kl_loss_tensors(
     behavior_logprobs: &Array,
     ref_logprobs: Option<&Array>,
     sampled_action_mask: &Array,
-    temperature: f32,
+    sampling_support: &SamplingSupport,
+    filtered_support: Option<&MlxGrpoFilteredSupport>,
     advantage: f32,
     clip_eps_low: f32,
     clip_eps_high: f32,
     kl_beta: f32,
     token_denom: f32,
 ) -> Result<MlxGrpoLossTensors, QwenTrainingError> {
-    if !temperature.is_finite() || temperature <= 0.0 || !(1.0f32 / temperature).is_finite() {
+    validate_grpo_sampling_support(sampling_support, 0)?;
+    let requires_filtering = grpo_support_requires_filtering(sampling_support);
+    if requires_filtering && filtered_support.is_none() {
         return Err(QwenTrainingError::InvalidBatch {
-            reason: format!(
-                "GRPO temperature must be finite, > 0, and have finite f32 reciprocal, got {temperature}"
-            ),
+            reason: "MlxGrpoFilteredSupport plan is required for TopKTopPFiltered GRPO loss"
+                .to_string(),
         });
     }
+    if !requires_filtering && filtered_support.is_some() {
+        return Err(QwenTrainingError::InvalidBatch {
+            reason: "unexpected MlxGrpoFilteredSupport plan for unfiltered FullSoftmax GRPO loss"
+                .to_string(),
+        });
+    }
+    let temperature = grpo_logprob_temperature(sampling_support) as f32;
     if !token_denom.is_finite() || token_denom <= 0.0 {
         return Err(QwenTrainingError::InvalidBatch {
             reason: format!("GRPO token_denom must be finite and > 0, got {token_denom}"),
@@ -1989,9 +2114,7 @@ pub fn mlx_grpo_surrogate_and_kl_loss_tensors(
     }
     let inv_temp = Array::from_f32(1.0f32 / temperature);
     let logits_f32 = multiply(&logits.as_dtype(Dtype::Float32)?, &inv_temp)?;
-    let lp = log_softmax(&logits_f32, -1)?;
-    let idx = sampled_ids.expand_dims(-1)?;
-    let cur_lp = take_along_axis(&lp, &idx, -1)?.squeeze_axes(&[-1])?;
+    let cur_lp = mlx_processed_selected_logprobs(&logits_f32, sampled_ids, filtered_support)?;
 
     let old_lp = behavior_logprobs.as_dtype(Dtype::Float32)?;
     let clamp_lim = core_llm::training::GRPO_LOG_RATIO_CLAMP as f32;

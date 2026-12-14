@@ -7,12 +7,11 @@ use std::fs;
 use std::path::Path;
 
 use core_llm::training::{
-    checkpoint_artifact_dirs, grpo_logprob_temperature, next_grpo_policy_version,
-    read_and_validate_resume, sha256_bytes_hex, validate_grpo_job_and_bundle,
-    validate_grpo_job_spec, validate_grpo_resume_invariants, verify_resume_peft_binding,
-    write_cancelled_resume_unique, write_committed_resume, write_peft_adapter,
-    CommittedResumeReceipt, GrpoGroupEligibility, GrpoGroupStepRecord, GrpoJobOptions,
-    GrpoJobReport, GrpoJobStatus, GrpoProvenanceAccumulator, GrpoProvenanceReport,
+    checkpoint_artifact_dirs, next_grpo_policy_version, read_and_validate_resume, sha256_bytes_hex,
+    validate_grpo_job_and_bundle, validate_grpo_job_spec, validate_grpo_resume_invariants,
+    verify_resume_peft_binding, write_cancelled_resume_unique, write_committed_resume,
+    write_peft_adapter, CommittedResumeReceipt, GrpoGroupEligibility, GrpoGroupStepRecord,
+    GrpoJobOptions, GrpoJobReport, GrpoJobStatus, GrpoProvenanceAccumulator, GrpoProvenanceReport,
     GrpoResourceProvenance, NativeTrainingJobSpec, PeftExportConfig, PeftExportReceipt,
     PolicyIdentity, PolicyResumeState, ResumeWriteInput, RngResumeState, RolloutInterchangeBundle,
     TrainingContractError, TrainingMetricsSnapshot, TrainingRngCursor, RESUME_OPTIMIZER_FILENAME,
@@ -403,14 +402,13 @@ where
                             sampled_ids,
                             sampled_mask,
                         } = build_turn_arrays(turn)?;
-                        let temp = grpo_logprob_temperature(&turn.sampling_support) as f32;
 
                         let ref_lps = if grpo.kl_beta > 0.0 {
                             Some(session.grpo_turn_ref_logprobs(
                                 &input_ids,
                                 turn.prompt_token_ids.len(),
                                 &sampled_ids,
-                                temp,
+                                &turn.sampling_support,
                             )?)
                         } else {
                             None
@@ -423,7 +421,7 @@ where
                             behavior_logprobs: &turn.processed_logprobs,
                             ref_logprobs: ref_lps.as_deref(),
                             sampled_action_mask: &sampled_mask,
-                            temperature: temp,
+                            sampling_support: &turn.sampling_support,
                             advantage: adv as f32,
                             clip_eps_low: grpo.clip_eps_low as f32,
                             clip_eps_high: grpo.clip_eps_high as f32,
@@ -948,7 +946,8 @@ mod tests {
                             &old_arr,
                             Some(&ref_arr),
                             &mask_arr,
-                            support.temperature,
+                            &support,
+                            None,
                             adv as f32,
                             grpo.clip_eps_low as f32,
                             grpo.clip_eps_high as f32,
@@ -1209,27 +1208,331 @@ mod tests {
             Err(TrainingContractError::ConflictingPolicyIdentity { .. })
         ));
 
-        // Guard invalid temperature (including subnormal overflow) and invalid token_denom.
+        // Guard invalid temperature (including subnormal overflow), missing filtered support plan,
+        // and invalid token_denom.
         on_cpu(|| {
             let logits = Array::from_slice(&[0.1f32, 0.2, 0.3, 0.4], &[1, 1, 4]);
             let tok = Array::from_slice(&[1i32], &[1, 1]);
             let old_lp = Array::from_slice(&[-1.0f32], &[1, 1]);
             let mask = Array::from_slice(&[1.0f32], &[1, 1]);
+            let full_support = SamplingSupport {
+                support_kind: SamplingSupportKind::FullSoftmax,
+                temperature: 1.0,
+                top_p: 1.0,
+                top_k: 0,
+                presence_penalty: 0.0,
+                presence_penalty_generated_only: true,
+                repetition_penalty: 1.0,
+                repetition_context: 0,
+                constraint_digest: None,
+            };
             for bad_temp in [0.0f32, -0.5, f32::NAN, f32::INFINITY, 1e-40_f32] {
+                let mut bad_support = full_support.clone();
+                bad_support.temperature = bad_temp;
                 assert!(matches!(
                     mlx_grpo_surrogate_and_kl_loss_tensors(
-                        &logits, &tok, &old_lp, None, &mask, bad_temp, 1.0, 0.2, 0.2, 0.0, 1.0
+                        &logits,
+                        &tok,
+                        &old_lp,
+                        None,
+                        &mask,
+                        &bad_support,
+                        None,
+                        1.0,
+                        0.2,
+                        0.2,
+                        0.0,
+                        1.0
                     ),
-                    Err(QwenTrainingError::InvalidBatch { .. })
+                    Err(QwenTrainingError::Contract(
+                        TrainingContractError::InvalidRolloutTurn { .. }
+                            | TrainingContractError::UnsupportedSamplingSupport { .. }
+                    ))
                 ));
             }
             for bad_denom in [0.0f32, -2.0, f32::NAN, f32::INFINITY] {
                 assert!(matches!(
                     mlx_grpo_surrogate_and_kl_loss_tensors(
-                        &logits, &tok, &old_lp, None, &mask, 1.0, 1.0, 0.2, 0.2, 0.0, bad_denom
+                        &logits,
+                        &tok,
+                        &old_lp,
+                        None,
+                        &mask,
+                        &full_support,
+                        None,
+                        1.0,
+                        0.2,
+                        0.2,
+                        0.0,
+                        bad_denom
                     ),
                     Err(QwenTrainingError::InvalidBatch { .. })
                 ));
+            }
+            // TopKTopPFiltered without precomputed MlxGrpoFilteredSupport must fail closed.
+            let filtered_support = SamplingSupport {
+                support_kind: SamplingSupportKind::TopKTopPFiltered,
+                temperature: 0.8,
+                top_p: 0.9,
+                top_k: 2,
+                presence_penalty: 0.0,
+                presence_penalty_generated_only: true,
+                repetition_penalty: 1.0,
+                repetition_context: 0,
+                constraint_digest: None,
+            };
+            assert!(matches!(
+                mlx_grpo_surrogate_and_kl_loss_tensors(
+                    &logits,
+                    &tok,
+                    &old_lp,
+                    None,
+                    &mask,
+                    &filtered_support,
+                    None,
+                    1.0,
+                    0.2,
+                    0.2,
+                    0.0,
+                    1.0
+                ),
+                Err(QwenTrainingError::InvalidBatch { .. })
+            ));
+        });
+    }
+
+    #[test]
+    fn mlx_grpo_filtered_sampling_unchanged_policy_ratio_one_and_exact_grad() {
+        use super::super::MlxGrpoFilteredSupport;
+        use core_llm::training::sample_processed_with_logprob;
+
+        on_cpu(|| {
+            // 8-token vocab where the argmax has low unfiltered probability (~0.25) so unfiltered
+            // softmax would produce ratio << 1 and spuriously clip negative advantages on top_k=1.
+            let vocab = 8usize;
+            let seq_g = 2usize;
+            let logits_vec: Vec<f32> = vec![
+                0.2, 1.3, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, // tok 0: argmax = 1
+                0.5, 0.4, 1.4, 1.0, 0.9, 0.8, 0.7, 0.6, // tok 1: argmax = 2
+            ];
+            let rows: Vec<&[f32]> = logits_vec.chunks_exact(vocab).collect();
+            let mask_f32 = [1.0f32, 1.0];
+            let mask_u8 = [1u8, 1];
+            let grpo = GrpoSpec {
+                group_size: 2,
+                clip_eps_low: 0.2,
+                clip_eps_high: 0.2,
+                kl_beta: 0.05,
+                reward_std_eps: 1e-8,
+                allow_budget_exhausted: false,
+            };
+
+            // 1) top_k = 1 unchanged policy: behavior_logprob == 0.0, ratio == 1.0, kl == 0.0,
+            // zero spurious clipping for BOTH positive and negative advantages, and exact zero grad.
+            let s_top1 = Sampling {
+                temperature: 0.8,
+                top_p: 1.0,
+                top_k: 1,
+                repetition_penalty: 1.0,
+                repetition_context: 0,
+                presence_penalty: 0.0,
+                presence_penalty_generated_only: true,
+            };
+            let (t0, lp0) =
+                sample_processed_with_logprob(rows[0], &[], &s_top1, 0, None, || 0.4).unwrap();
+            let (t1, lp1) =
+                sample_processed_with_logprob(rows[1], &[], &s_top1, 0, None, || 0.6).unwrap();
+            assert_eq!(lp0, 0.0);
+            assert_eq!(lp1, 0.0);
+            let sup_top1 = SamplingSupport::from_sampling(&s_top1, None);
+            let logits_arr = Array::from_slice(&logits_vec, &[1, seq_g as i32, vocab as i32]);
+            let plan_top1 =
+                MlxGrpoFilteredSupport::from_logits_and_support(&logits_arr, &[t0, t1], &sup_top1)
+                    .unwrap()
+                    .expect("top_k=1 requires filtered plan");
+            let tok_arr = Array::from_slice(&[t0 as i32, t1 as i32], &[1, seq_g as i32]);
+            let old_arr = Array::from_slice(&[lp0, lp1], &[1, seq_g as i32]);
+            let mask_arr = Array::from_slice(&mask_f32, &[1, seq_g as i32]);
+
+            for &adv in &[-1.5f64, 1.5f64] {
+                let (vals, grads) = fallible_vjp(
+                    |xs: &[Array]| -> mlx_rs::error::Result<Vec<Array>> {
+                        let out = mlx_grpo_surrogate_and_kl_loss_tensors(
+                            &xs[0],
+                            &tok_arr,
+                            &old_arr,
+                            Some(&old_arr),
+                            &mask_arr,
+                            &sup_top1,
+                            Some(&plan_top1),
+                            adv as f32,
+                            grpo.clip_eps_low as f32,
+                            grpo.clip_eps_high as f32,
+                            grpo.kl_beta as f32,
+                            seq_g as f32,
+                        )
+                        .unwrap();
+                        Ok(vec![
+                            out.total_loss,
+                            out.policy_loss_sum,
+                            out.kl_sum,
+                            out.clipped_count,
+                        ])
+                    },
+                    std::slice::from_ref(&logits_arr),
+                    &[
+                        Array::from_f32(1.0),
+                        Array::from_f32(0.0),
+                        Array::from_f32(0.0),
+                        Array::from_f32(0.0),
+                    ],
+                )
+                .unwrap();
+                let grad_c = contiguous(&grads[0]).unwrap();
+                MlxExecPolicy::new()
+                    .materialize_all([&vals[0], &vals[1], &vals[2], &vals[3], &grad_c])
+                    .unwrap();
+                assert_eq!(
+                    vals[3].item::<f32>().round() as usize,
+                    0,
+                    "top_k=1 unchanged policy must not clip (adv={adv})"
+                );
+                assert!(
+                    (f64::from(vals[1].item::<f32>()) / seq_g as f64 - (-adv)).abs() < 1e-5,
+                    "top_k=1 ratio must be 1.0 so policy_loss == -adv"
+                );
+                assert!(
+                    (f64::from(vals[2].item::<f32>()) / seq_g as f64).abs() < 1e-6,
+                    "top_k=1 unchanged KL must be 0.0"
+                );
+                for (idx, &g) in grad_c.as_slice::<f32>().iter().enumerate() {
+                    assert!(
+                        g.is_finite() && g.abs() < 1e-6,
+                        "top_k=1 MLX grad[{idx}] = {g} != 0"
+                    );
+                }
+            }
+
+            // 2) top_k = 4, top_p = 0.9 unchanged policy: ratio == 1.0, kl == 0.0, zero clipping,
+            // exact finite-difference gradient on kept tokens and exact 0.0 on excluded tokens.
+            let s_filt = Sampling {
+                temperature: 0.75,
+                top_p: 0.9,
+                top_k: 4,
+                repetition_penalty: 1.0,
+                repetition_context: 0,
+                presence_penalty: 0.0,
+                presence_penalty_generated_only: true,
+            };
+            let (ft0, flp0) =
+                sample_processed_with_logprob(rows[0], &[], &s_filt, 0, None, || 0.35).unwrap();
+            let (ft1, flp1) =
+                sample_processed_with_logprob(rows[1], &[], &s_filt, 0, None, || 0.70).unwrap();
+            let sup_filt = SamplingSupport::from_sampling(&s_filt, None);
+            let cur_lps_f64 =
+                compute_grpo_reference_token_logprobs_f64(&rows, &[ft0, ft1], &sup_filt).unwrap();
+            assert!((cur_lps_f64[0] - f64::from(flp0)).abs() < 1e-6);
+            assert!((cur_lps_f64[1] - f64::from(flp1)).abs() < 1e-6);
+
+            let plan_filt = MlxGrpoFilteredSupport::from_logits_and_support(
+                &logits_arr,
+                &[ft0, ft1],
+                &sup_filt,
+            )
+            .unwrap()
+            .expect("top_k=4 top_p=0.9 requires filtered plan");
+            let ftok_arr = Array::from_slice(&[ft0 as i32, ft1 as i32], &[1, seq_g as i32]);
+            let fold_arr = Array::from_slice(&[flp0, flp1], &[1, seq_g as i32]);
+            let old_lps_f64 = [f64::from(flp0), f64::from(flp1)];
+
+            for &adv in &[-1.25f64, 1.25f64] {
+                let (vals, grads) = fallible_vjp(
+                    |xs: &[Array]| -> mlx_rs::error::Result<Vec<Array>> {
+                        let out = mlx_grpo_surrogate_and_kl_loss_tensors(
+                            &xs[0],
+                            &ftok_arr,
+                            &fold_arr,
+                            Some(&fold_arr),
+                            &mask_arr,
+                            &sup_filt,
+                            Some(&plan_filt),
+                            adv as f32,
+                            grpo.clip_eps_low as f32,
+                            grpo.clip_eps_high as f32,
+                            grpo.kl_beta as f32,
+                            seq_g as f32,
+                        )
+                        .unwrap();
+                        Ok(vec![
+                            out.total_loss,
+                            out.policy_loss_sum,
+                            out.kl_sum,
+                            out.clipped_count,
+                        ])
+                    },
+                    std::slice::from_ref(&logits_arr),
+                    &[
+                        Array::from_f32(1.0),
+                        Array::from_f32(0.0),
+                        Array::from_f32(0.0),
+                        Array::from_f32(0.0),
+                    ],
+                )
+                .unwrap();
+                let grad_c = contiguous(&grads[0]).unwrap();
+                MlxExecPolicy::new()
+                    .materialize_all([&vals[0], &vals[1], &vals[2], &vals[3], &grad_c])
+                    .unwrap();
+                assert_eq!(
+                    vals[3].item::<f32>().round() as usize,
+                    0,
+                    "filtered unchanged policy must not clip (adv={adv})"
+                );
+                assert!(
+                    (f64::from(vals[1].item::<f32>()) / seq_g as f64 - (-adv)).abs() < 1e-5,
+                    "filtered ratio must be 1.0 so policy_loss == -adv"
+                );
+                assert!(
+                    (f64::from(vals[2].item::<f32>()) / seq_g as f64).abs() < 1e-5,
+                    "filtered unchanged KL must be 0.0"
+                );
+
+                let got_grad = grad_c.as_slice::<f32>();
+                let eps = 1e-4f64;
+                for idx in 0..logits_vec.len() {
+                    let eval_at = |delta: f64| -> f64 {
+                        let mut perturbed = logits_vec.clone();
+                        perturbed[idx] = (f64::from(perturbed[idx]) + delta) as f32;
+                        let p_rows: Vec<&[f32]> = perturbed.chunks_exact(vocab).collect();
+                        let lps = compute_grpo_reference_token_logprobs_f64(
+                            &p_rows,
+                            &[ft0, ft1],
+                            &sup_filt,
+                        )
+                        .unwrap();
+                        grpo_reference_group_loss_f64(
+                            &[GrpoTurnReferenceInput {
+                                advantage: adv,
+                                current_logprobs: &lps,
+                                behavior_logprobs: &old_lps_f64,
+                                ref_logprobs: Some(&old_lps_f64),
+                                sampled_action_mask: &mask_u8,
+                            }],
+                            &grpo,
+                        )
+                        .unwrap()
+                        .total_loss
+                    };
+                    let fd = (eval_at(eps) - eval_at(-eps)) / (2.0 * eps);
+                    let got = f64::from(got_grad[idx]);
+                    assert!(
+                        got.is_finite() && (got - fd).abs() < 2e-3,
+                        "filtered adv={adv} idx={idx}: MLX grad {got} vs f64 finite-diff {fd}"
+                    );
+                }
+                // Excluded tokens (lowest logits in row 0: token 0, token 7) must have exact zero grad.
+                assert_eq!(got_grad[0], 0.0);
+                assert_eq!(got_grad[7], 0.0);
             }
         });
     }

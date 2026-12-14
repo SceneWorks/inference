@@ -40,10 +40,10 @@ pub use checkpoint::{
 pub use grpo::{
     clipped_surrogate_token_objective, compute_group_advantages,
     compute_grpo_reference_token_logprobs_f64, grpo_logprob_temperature,
-    grpo_reference_group_loss_f64, grpo_sequence_loss, importance_ratio, kl_penalty_approx,
-    validate_grpo_group, GrpoGroupConfig, GrpoGroupEligibility, GrpoLossParams,
-    GrpoReferenceLossBreakdown, GrpoSequenceLossSummary, GrpoTokenObjective,
-    GrpoTurnReferenceInput, GRPO_LOG_RATIO_CLAMP,
+    grpo_reference_group_loss_f64, grpo_sequence_loss, grpo_support_requires_filtering,
+    importance_ratio, kl_penalty_approx, validate_grpo_group, validate_grpo_sampling_support,
+    GrpoGroupConfig, GrpoGroupEligibility, GrpoLossParams, GrpoReferenceLossBreakdown,
+    GrpoSequenceLossSummary, GrpoTokenObjective, GrpoTurnReferenceInput, GRPO_LOG_RATIO_CLAMP,
 };
 pub use grpo_runtime::{
     grade_devworks_episode_in_throwaway_workspace, next_grpo_policy_version,
@@ -78,10 +78,10 @@ pub use runtime::{
     ADAMW_M_PREFIX, ADAMW_V_PREFIX, TRAINING_RNG_STREAM_VERSION,
 };
 pub use sampling::{
-    apply_penalties_and_mask, build_action_mask, config_has_persisted_quantization,
-    default_policy_version, observe_snapshot_policy_base, processed_log_probs_f64,
-    processed_token_logprob_f64, sample_processed_with_logprob, tensor_key_indicates_quantization,
-    ObservedBasePolicy,
+    apply_penalties_and_mask, build_action_mask, build_grpo_filtered_support_plan,
+    config_has_persisted_quantization, default_policy_version, observe_snapshot_policy_base,
+    processed_log_probs_f64, processed_token_logprob_f64, sample_processed_with_logprob,
+    tensor_key_indicates_quantization, GrpoFilteredSupportPlan, ObservedBasePolicy,
 };
 
 /// Schema version of the DevWorks rollout and supervised interchange format (`DW-475`).
@@ -139,6 +139,9 @@ pub enum TrainingContractError {
 
     #[error("GRPO group `{group_id}` refused: {reason}")]
     InvalidGrpoGroup { group_id: String, reason: String },
+
+    #[error("unsupported GRPO sampling support on turn {turn_index}: {reason}")]
+    UnsupportedSamplingSupport { turn_index: u32, reason: String },
 
     #[error("invalid base model specification: {reason}")]
     InvalidBaseSpec { reason: String },
@@ -216,6 +219,7 @@ impl From<TrainingContractError> for crate::Error {
         match &err {
             TrainingContractError::Cancelled { .. } => crate::Error::Canceled,
             TrainingContractError::UnsupportedLoraTarget { .. }
+            | TrainingContractError::UnsupportedSamplingSupport { .. }
             | TrainingContractError::SealedFinalSplitForbidden
             | TrainingContractError::PermissionDenied { .. } => {
                 crate::Error::Unsupported(err.to_string())

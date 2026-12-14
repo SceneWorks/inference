@@ -20,7 +20,8 @@ use std::path::Path;
 
 use crate::request::Sampling;
 
-use super::interchange::{PolicyIdentity, TemplateIdentity, TrainingBaseFamily};
+use super::grpo::{grpo_support_requires_filtering, validate_grpo_sampling_support};
+use super::interchange::{PolicyIdentity, SamplingSupport, TemplateIdentity, TrainingBaseFamily};
 use super::{
     sha256_bytes_hex, sha256_file_hex, TrainingContractError, QWEN38_OFFICIAL_BASE_CONFIG_SHA256,
     QWEN38_OFFICIAL_BASE_REPO, QWEN38_OFFICIAL_BASE_REVISION, QWEN4_OFFICIAL_BASE_CONFIG_SHA256,
@@ -413,6 +414,175 @@ pub fn sample_processed_with_logprob(
             Ok((chosen.0 as u32, lp_f32))
         }
     }
+}
+
+/// Precomputed padded gather plan for differentiable `TopKTopPFiltered` GRPO log-probabilities
+/// over `num_rows` logit rows.
+///
+/// Every row `i` gathers its exact kept vocabulary indices matching [`processed_log_probs_f64`]
+/// and [`sample_processed_with_logprob`] bit-for-bit (and includes `sampled_ids[i]` as a finite
+/// fallback if the policy drifted off-policy so `sampled_ids[i]` fell outside the current
+/// top-k/top-p cut). Rows shorter than `max_support_len` are padded with a valid duplicate index
+/// and `valid_mask = 0.0` so `-inf` never enters the differentiable `log_softmax` graph.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GrpoFilteredSupportPlan {
+    /// Number of logit rows (`N`).
+    pub num_rows: usize,
+    /// Padded support width (`K_max >= 1`).
+    pub max_support_len: usize,
+    /// Flattened `[N, K_max]` vocabulary token indices (`u32`, guaranteed `< vocab_size`).
+    pub indices_u32: Vec<u32>,
+    /// Flattened `[N, K_max]` vocabulary token indices (`i32`, guaranteed in `0..vocab_size`).
+    pub indices_i32: Vec<i32>,
+    /// Flattened `[N, K_max]` validity mask (`1.0` for kept tokens, `0.0` for padding).
+    pub valid_mask: Vec<f32>,
+    /// Length-`N` slot index in `0..K_max` identifying `sampled_ids[i]` inside row `i`'s gathered slice.
+    pub target_slots_u32: Vec<u32>,
+    /// Length-`N` slot index in `0..K_max` as `i32` for MLX `take_along_axis`.
+    pub target_slots_i32: Vec<i32>,
+}
+
+/// Build the exact padded gather plan for a GRPO-admitted [`SamplingSupport`].
+///
+/// - Validates `support` via [`validate_grpo_sampling_support`].
+/// - Returns `Ok(None)` when no top-k / top-p truncation applies (`FullSoftmax` or
+///   `top_k == 0 && top_p >= 1.0`) so callers take the direct full-vocabulary `log_softmax` path.
+/// - Returns `Ok(Some(plan))` for `TopKTopPFiltered`, reproducing the exact kept support of
+///   [`sample_processed_with_logprob`] / [`processed_log_probs_f64`] for every row.
+pub fn build_grpo_filtered_support_plan(
+    logits_rows: &[&[f32]],
+    sampled_ids: &[u32],
+    support: &SamplingSupport,
+) -> Result<Option<GrpoFilteredSupportPlan>, TrainingContractError> {
+    validate_grpo_sampling_support(support, 0)?;
+    if logits_rows.is_empty() || logits_rows.len() != sampled_ids.len() {
+        return Err(TrainingContractError::InvalidField {
+            field: "grpo_filtered_support_plan".to_string(),
+            reason: format!(
+                "non-empty matching lengths required (logits_rows={}, sampled_ids={})",
+                logits_rows.len(),
+                sampled_ids.len()
+            ),
+        });
+    }
+    if !grpo_support_requires_filtering(support) {
+        return Ok(None);
+    }
+
+    let sampling = Sampling {
+        temperature: support.temperature,
+        top_p: support.top_p,
+        top_k: support.top_k,
+        repetition_penalty: 1.0,
+        repetition_context: 0,
+        presence_penalty: 0.0,
+        presence_penalty_generated_only: true,
+    };
+
+    let num_rows = logits_rows.len();
+    let mut row_kept: Vec<Vec<usize>> = Vec::with_capacity(num_rows);
+    let mut target_slots: Vec<usize> = Vec::with_capacity(num_rows);
+    let mut max_support_len = 0usize;
+
+    for (step, (&row, &tok)) in logits_rows.iter().zip(sampled_ids.iter()).enumerate() {
+        if row.is_empty() {
+            return Err(TrainingContractError::InvalidField {
+                field: format!("logits_rows[{step}]"),
+                reason: "logits row must not be empty".to_string(),
+            });
+        }
+        let tok_idx = tok as usize;
+        if tok_idx >= row.len() {
+            return Err(TrainingContractError::InvalidField {
+                field: format!("sampled_ids[{step}]"),
+                reason: format!("token id {tok} out of range for vocab size {}", row.len()),
+            });
+        }
+        if !row[tok_idx].is_finite() {
+            return Err(TrainingContractError::InvalidField {
+                field: format!("logits_rows[{step}][{tok_idx}]"),
+                reason: format!("non-finite target logit `{}`", row[tok_idx]),
+            });
+        }
+
+        let processed = build_processed_support(row, &[], &sampling, 0, None)?;
+        let mut kept: Vec<usize> = match processed {
+            ProcessedSupport::PointMass(idx) => vec![idx],
+            ProcessedSupport::Categorical { entries, .. } => {
+                entries.into_iter().map(|(idx, _, _)| idx).collect()
+            }
+        };
+
+        let slot = match kept.binary_search(&tok_idx) {
+            Ok(pos) => pos,
+            Err(insert_pos) => {
+                kept.insert(insert_pos, tok_idx);
+                insert_pos
+            }
+        };
+        max_support_len = max_support_len.max(kept.len());
+        row_kept.push(kept);
+        target_slots.push(slot);
+    }
+
+    let total_elems = num_rows * max_support_len;
+    let mut indices_u32 = Vec::with_capacity(total_elems);
+    let mut indices_i32 = Vec::with_capacity(total_elems);
+    let mut valid_mask = Vec::with_capacity(total_elems);
+    let mut target_slots_u32 = Vec::with_capacity(num_rows);
+    let mut target_slots_i32 = Vec::with_capacity(num_rows);
+
+    for (kept, slot) in row_kept.into_iter().zip(target_slots) {
+        let pad_idx = kept[0];
+        let pad_u32 = u32::try_from(pad_idx).map_err(|_| TrainingContractError::InvalidField {
+            field: "grpo_filtered_support_plan.indices".to_string(),
+            reason: format!("token index {pad_idx} exceeds u32::MAX"),
+        })?;
+        let pad_i32 = i32::try_from(pad_idx).map_err(|_| TrainingContractError::InvalidField {
+            field: "grpo_filtered_support_plan.indices".to_string(),
+            reason: format!("token index {pad_idx} exceeds i32::MAX"),
+        })?;
+        for &idx in &kept {
+            let idx_u32 = u32::try_from(idx).map_err(|_| TrainingContractError::InvalidField {
+                field: "grpo_filtered_support_plan.indices".to_string(),
+                reason: format!("token index {idx} exceeds u32::MAX"),
+            })?;
+            let idx_i32 = i32::try_from(idx).map_err(|_| TrainingContractError::InvalidField {
+                field: "grpo_filtered_support_plan.indices".to_string(),
+                reason: format!("token index {idx} exceeds i32::MAX"),
+            })?;
+            indices_u32.push(idx_u32);
+            indices_i32.push(idx_i32);
+            valid_mask.push(1.0f32);
+        }
+        for _ in kept.len()..max_support_len {
+            indices_u32.push(pad_u32);
+            indices_i32.push(pad_i32);
+            valid_mask.push(0.0f32);
+        }
+        target_slots_u32.push(u32::try_from(slot).map_err(|_| {
+            TrainingContractError::InvalidField {
+                field: "grpo_filtered_support_plan.target_slots".to_string(),
+                reason: format!("target slot {slot} exceeds u32::MAX"),
+            }
+        })?);
+        target_slots_i32.push(i32::try_from(slot).map_err(|_| {
+            TrainingContractError::InvalidField {
+                field: "grpo_filtered_support_plan.target_slots".to_string(),
+                reason: format!("target slot {slot} exceeds i32::MAX"),
+            }
+        })?);
+    }
+
+    Ok(Some(GrpoFilteredSupportPlan {
+        num_rows,
+        max_support_len,
+        indices_u32,
+        indices_i32,
+        valid_mask,
+        target_slots_u32,
+        target_slots_i32,
+    }))
 }
 
 /// Provider-observed base checkpoint and template provenance recorded at snapshot load time

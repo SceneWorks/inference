@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::output::FinishReason;
 
-use super::interchange::{EpisodeOutcomeKind, RolloutEpisode, SamplingSupport};
+use super::interchange::{
+    EpisodeOutcomeKind, RolloutEpisode, SamplingSupport, SamplingSupportKind,
+};
 use super::job::GrpoSpec;
+use super::sampling::build_grpo_filtered_support_plan;
 use super::{normalize_sha256_hex, require_non_empty, TrainingContractError};
 
 /// Symmetric clamp applied to `log_p_new - log_p_old` and `log_p_ref - log_p_new` inside
@@ -184,6 +187,7 @@ pub fn validate_grpo_group(
                     ),
                 });
             }
+            validate_grpo_sampling_support(&turn.sampling_support, turn.turn_index)?;
         }
 
         // Exact task consistency across the group.
@@ -607,6 +611,91 @@ pub fn grpo_sequence_loss(
     })
 }
 
+/// Whether `support` applies top-k or top-p truncation to the softmax support.
+#[inline]
+pub fn grpo_support_requires_filtering(support: &SamplingSupport) -> bool {
+    support.support_kind == SamplingSupportKind::TopKTopPFiltered
+        && (support.top_k > 0 || support.top_p < 1.0)
+}
+
+/// Fail-closed validation that a rollout turn's [`SamplingSupport`] can be reproduced
+/// differentiably and exactly by native GRPO trainers (`FullSoftmax` or `TopKTopPFiltered` with a
+/// finite positive temperature whose `f32` reciprocal is finite and non-zero, no active constraint
+/// mask, and no repetition or presence penalties).
+pub fn validate_grpo_sampling_support(
+    support: &SamplingSupport,
+    turn_index: u32,
+) -> Result<(), TrainingContractError> {
+    support.validate(turn_index)?;
+    match support.support_kind {
+        SamplingSupportKind::FullSoftmax => {
+            if support.top_k > 0 || support.top_p < 1.0 {
+                return Err(TrainingContractError::UnsupportedSamplingSupport {
+                    turn_index,
+                    reason: format!(
+                        "full_softmax sampling_support must not specify top_k ({}) or top_p ({}) filtering",
+                        support.top_k, support.top_p
+                    ),
+                });
+            }
+        }
+        SamplingSupportKind::TopKTopPFiltered => {}
+        SamplingSupportKind::Greedy => {
+            return Err(TrainingContractError::UnsupportedSamplingSupport {
+                turn_index,
+                reason: "greedy sampling_support is unsupported for GRPO training (degenerate point-mass distribution)".to_string(),
+            });
+        }
+        SamplingSupportKind::Constrained => {
+            return Err(TrainingContractError::UnsupportedSamplingSupport {
+                turn_index,
+                reason: "constrained sampling_support is unsupported for GRPO training (per-step constraint masks are unavailable during training)".to_string(),
+            });
+        }
+    }
+    if support.constraint_digest.is_some() {
+        return Err(TrainingContractError::UnsupportedSamplingSupport {
+            turn_index,
+            reason:
+                "constraint_digest is active; constrained sampling is unsupported for GRPO training"
+                    .to_string(),
+        });
+    }
+    let inv_t = 1.0_f32 / support.temperature;
+    if !support.temperature.is_finite()
+        || support.temperature <= 0.0
+        || !inv_t.is_finite()
+        || inv_t == 0.0
+    {
+        return Err(TrainingContractError::UnsupportedSamplingSupport {
+            turn_index,
+            reason: format!(
+                "sampling_support.temperature ({}) must be finite, > 0, and have a finite non-zero f32 reciprocal for GRPO training",
+                support.temperature
+            ),
+        });
+    }
+    if support.repetition_penalty != 1.0 {
+        return Err(TrainingContractError::UnsupportedSamplingSupport {
+            turn_index,
+            reason: format!(
+                "repetition_penalty ({}) != 1.0 is unsupported for GRPO training",
+                support.repetition_penalty
+            ),
+        });
+    }
+    if support.presence_penalty != 0.0 {
+        return Err(TrainingContractError::UnsupportedSamplingSupport {
+            turn_index,
+            reason: format!(
+                "presence_penalty ({}) != 0.0 is unsupported for GRPO training",
+                support.presence_penalty
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Effective temperature divisor used when computing differentiable policy log-probabilities
 /// `log_softmax(logits / T)[token_id]` for a rollout turn.
 ///
@@ -626,16 +715,19 @@ pub fn grpo_logprob_temperature(support: &SamplingSupport) -> f64 {
     }
 }
 
-/// Compute exact `f64` reference token log-probabilities `log_softmax(logits / T)[sampled_id]`
-/// for every sampled step of one rollout turn, where `T = grpo_logprob_temperature(support)`.
+/// Compute exact `f64` reference token log-probabilities under the GRPO-admitted processed
+/// sampling distribution (`FullSoftmax` or `TopKTopPFiltered` without constraints or penalties)
+/// for every sampled step of one rollout turn.
 ///
 /// This is the exact mathematical definition implemented in differentiable tensor ops by both
-/// `mlx-llm` and `candle-llm` GRPO trainers.
+/// `mlx-llm` and `candle-llm` GRPO trainers, matching `processed_token_logprob_f64` bit-for-bit
+/// whenever `sampled_ids[step]` lies in the current processed support.
 pub fn compute_grpo_reference_token_logprobs_f64(
     logits_rows: &[&[f32]],
     sampled_ids: &[u32],
     sampling_support: &SamplingSupport,
 ) -> Result<Vec<f64>, TrainingContractError> {
+    validate_grpo_sampling_support(sampling_support, 0)?;
     if logits_rows.is_empty() || logits_rows.len() != sampled_ids.len() {
         return Err(TrainingContractError::InvalidField {
             field: "grpo_reference_token_logprobs".to_string(),
@@ -647,6 +739,7 @@ pub fn compute_grpo_reference_token_logprobs_f64(
         });
     }
     let temp = grpo_logprob_temperature(sampling_support);
+    let plan = build_grpo_filtered_support_plan(logits_rows, sampled_ids, sampling_support)?;
     let mut out = Vec::with_capacity(logits_rows.len());
     for (step, (&row, &tok)) in logits_rows.iter().zip(sampled_ids.iter()).enumerate() {
         if row.is_empty() {
@@ -662,31 +755,66 @@ pub fn compute_grpo_reference_token_logprobs_f64(
                 reason: format!("token id {tok} out of range for vocab size {}", row.len()),
             });
         }
-        let mut max_scaled = f64::NEG_INFINITY;
-        for (v_idx, &z) in row.iter().enumerate() {
-            if !z.is_finite() {
-                return Err(TrainingContractError::InvalidField {
-                    field: format!("logits_rows[{step}][{v_idx}]"),
-                    reason: format!("non-finite logit `{z}`"),
-                });
+        let lp = match &plan {
+            None => {
+                let mut max_scaled = f64::NEG_INFINITY;
+                for (v_idx, &z) in row.iter().enumerate() {
+                    if !z.is_finite() {
+                        return Err(TrainingContractError::InvalidField {
+                            field: format!("logits_rows[{step}][{v_idx}]"),
+                            reason: format!("non-finite logit `{z}`"),
+                        });
+                    }
+                    let s = f64::from(z) / temp;
+                    if s > max_scaled {
+                        max_scaled = s;
+                    }
+                }
+                let mut sum_exp = 0.0f64;
+                for &z in row {
+                    sum_exp += ((f64::from(z) / temp) - max_scaled).exp();
+                }
+                if !sum_exp.is_finite() || sum_exp <= 0.0 {
+                    return Err(TrainingContractError::InvalidField {
+                        field: format!("logits_rows[{step}]"),
+                        reason: format!("invalid softmax normalizer `{sum_exp}`"),
+                    });
+                }
+                let target_scaled = f64::from(row[tok_idx]) / temp;
+                (target_scaled - max_scaled - sum_exp.ln()).min(0.0)
             }
-            let s = f64::from(z) / temp;
-            if s > max_scaled {
-                max_scaled = s;
+            Some(p) => {
+                let k = p.max_support_len;
+                let base = step * k;
+                let mut max_scaled = f64::NEG_INFINITY;
+                for j in 0..k {
+                    if p.valid_mask[base + j] == 0.0 {
+                        continue;
+                    }
+                    let v_idx = p.indices_u32[base + j] as usize;
+                    let s = f64::from(row[v_idx]) / temp;
+                    if s > max_scaled {
+                        max_scaled = s;
+                    }
+                }
+                let mut sum_exp = 0.0f64;
+                for j in 0..k {
+                    if p.valid_mask[base + j] == 0.0 {
+                        continue;
+                    }
+                    let v_idx = p.indices_u32[base + j] as usize;
+                    sum_exp += ((f64::from(row[v_idx]) / temp) - max_scaled).exp();
+                }
+                if !sum_exp.is_finite() || sum_exp <= 0.0 {
+                    return Err(TrainingContractError::InvalidField {
+                        field: format!("logits_rows[{step}]"),
+                        reason: format!("invalid filtered softmax normalizer `{sum_exp}`"),
+                    });
+                }
+                let target_scaled = f64::from(row[tok_idx]) / temp;
+                (target_scaled - max_scaled - sum_exp.ln()).min(0.0)
             }
-        }
-        let mut sum_exp = 0.0f64;
-        for &z in row {
-            sum_exp += ((f64::from(z) / temp) - max_scaled).exp();
-        }
-        if !sum_exp.is_finite() || sum_exp <= 0.0 {
-            return Err(TrainingContractError::InvalidField {
-                field: format!("logits_rows[{step}]"),
-                reason: format!("invalid softmax normalizer `{sum_exp}`"),
-            });
-        }
-        let target_scaled = f64::from(row[tok_idx]) / temp;
-        let lp = (target_scaled - max_scaled - sum_exp.ln()).min(0.0);
+        };
         let lp = if lp == 0.0 { 0.0 } else { lp };
         if !lp.is_finite() {
             return Err(TrainingContractError::InvalidField {
