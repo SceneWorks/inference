@@ -69,12 +69,13 @@ pub use peft_export::{
 };
 pub use runtime::{
     cancelled_resume_dir_for, checkpoint_artifact_dirs, decode_adamw_state_safetensors,
-    encode_adamw_state_safetensors, validate_supervised_dataset_for_job,
-    validate_supervised_resume_invariants, verify_resume_peft_binding,
-    write_cancelled_resume_unique, AdamWMomentEntry, DecodedAdamWState, ResumeSource,
-    SupervisedJobOptions, SupervisedJobPlan, SupervisedJobReport, SupervisedJobStatus,
-    SupervisedStepRecord, SupervisedTrainingSample, TrainingCancelFlag, TrainingRngCursor,
-    ValidatedSupervisedSequence, ADAMW_M_PREFIX, ADAMW_V_PREFIX, TRAINING_RNG_STREAM_VERSION,
+    encode_adamw_state_safetensors, encode_adamw_state_with_master_params_safetensors,
+    validate_supervised_dataset_for_job, validate_supervised_resume_invariants,
+    verify_master_matches_peft_values, verify_resume_peft_binding, write_cancelled_resume_unique,
+    AdamWMomentEntry, DecodedAdamWState, ResumeSource, SupervisedJobOptions, SupervisedJobPlan,
+    SupervisedJobReport, SupervisedJobStatus, SupervisedStepRecord, SupervisedTrainingSample,
+    TrainingCancelFlag, TrainingRngCursor, ValidatedSupervisedSequence, ADAMW_MASTER_PREFIX,
+    ADAMW_M_PREFIX, ADAMW_V_PREFIX, TRAINING_RNG_STREAM_VERSION,
 };
 pub use sampling::{
     apply_penalties_and_mask, build_action_mask, config_has_persisted_quantization,

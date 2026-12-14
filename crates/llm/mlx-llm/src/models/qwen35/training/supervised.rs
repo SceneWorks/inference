@@ -6,10 +6,13 @@ use std::fs;
 use std::path::Path;
 use std::rc::Rc;
 
-use core_llm::adapter::validate_qwen_peft_dir_for_geometry;
+use core_llm::adapter::{
+    inspect_safetensors_header, validate_qwen_peft_dir_for_geometry, SafetensorsDType,
+};
 use core_llm::training::{
     checkpoint_artifact_dirs, decode_adamw_state_safetensors, encode_adamw_state_safetensors,
-    read_and_validate_resume, sha256_bytes_hex, validate_supervised_resume_invariants,
+    encode_adamw_state_with_master_params_safetensors, read_and_validate_resume, sha256_bytes_hex,
+    validate_supervised_resume_invariants, verify_master_matches_peft_values,
     verify_resume_peft_binding, write_cancelled_resume_unique, write_committed_resume,
     write_peft_adapter, AdamWMomentEntry, CommittedResumeReceipt, NativeTrainingJobSpec,
     OptimizerSpec, PeftExportConfig, PeftExportReceipt, PolicyResumeState, ResumeWriteInput,
@@ -39,6 +42,9 @@ use super::{
 /// sampled SHA-256 across every frozen tensor so 35B/27B bf16 checkpoints finish in < 1s.
 const FULL_DIGEST_MAX_LAYERS: usize = 8;
 const SAMPLED_DIGEST_ELEMS_PER_END: usize = 128;
+
+/// Lossless F32 master LoRA parameter payloads keyed by PEFT safetensors name.
+pub type MasterParamMap = BTreeMap<String, Vec<f32>>;
 
 /// Scalar telemetry emitted by one [`MlxAdamW::apply_step`] optimizer update.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -254,6 +260,46 @@ impl MlxAdamW {
         &self,
         plan: &QwenLoraTargetPlan,
     ) -> Result<Vec<u8>, QwenTrainingError> {
+        let entries = self.collect_moment_entries(plan)?;
+        Ok(encode_adamw_state_safetensors(self.step, &entries)?)
+    }
+
+    /// Serialize F32 AdamW moments together with lossless F32 master LoRA parameters
+    /// (`master.<key>`) into deterministic `optimizer_state.safetensors` bytes so resuming from
+    /// a `BF16` PEFT serving export preserves exact F32 master precision.
+    pub fn to_safetensors_bytes_with_master_params(
+        &self,
+        plan: &QwenLoraTargetPlan,
+        params: &QwenLoraParams,
+    ) -> Result<Vec<u8>, QwenTrainingError> {
+        plan.validate_params(params)?;
+        let entries = self.collect_moment_entries(plan)?;
+        let mut master_params = BTreeMap::new();
+        for entry in plan.entries() {
+            for key in [&entry.lora_a_key, &entry.lora_b_key] {
+                let p_arr = params
+                    .get(key)
+                    .ok_or_else(|| QwenTrainingError::InvalidBatch {
+                        reason: format!("missing LoRA master parameter `{key}`"),
+                    })?;
+                let p_c = contiguous(&p_arr.as_dtype(Dtype::Float32)?)?;
+                MlxExecPolicy::new()
+                    .materialize(&p_c)
+                    .map_err(Error::from)?;
+                master_params.insert(key.to_string(), p_c.as_slice::<f32>().to_vec());
+            }
+        }
+        Ok(encode_adamw_state_with_master_params_safetensors(
+            self.step,
+            &entries,
+            Some(&master_params),
+        )?)
+    }
+
+    fn collect_moment_entries(
+        &self,
+        plan: &QwenLoraTargetPlan,
+    ) -> Result<Vec<AdamWMomentEntry>, QwenTrainingError> {
         let mut entries = Vec::with_capacity(plan.entries().len() * 2);
         for entry in plan.entries() {
             for (key, shape) in [
@@ -291,7 +337,7 @@ impl MlxAdamW {
                 });
             }
         }
-        Ok(encode_adamw_state_safetensors(self.step, &entries)?)
+        Ok(entries)
     }
 
     /// Fail-closed restore of AdamW moments from `optimizer_state.safetensors` bytes.
@@ -301,6 +347,19 @@ impl MlxAdamW {
         bytes: &[u8],
         expected_step: u32,
     ) -> Result<Self, QwenTrainingError> {
+        let (opt, _) =
+            Self::from_safetensors_bytes_with_master_params(plan, spec, bytes, expected_step)?;
+        Ok(opt)
+    }
+
+    /// Fail-closed restore of AdamW moments and optional lossless F32 master LoRA parameters
+    /// (`master.<key>`) from `optimizer_state.safetensors` bytes.
+    pub fn from_safetensors_bytes_with_master_params(
+        plan: &QwenLoraTargetPlan,
+        spec: OptimizerSpec,
+        bytes: &[u8],
+        expected_step: u32,
+    ) -> Result<(Self, Option<MasterParamMap>), QwenTrainingError> {
         spec.validate()?;
         let mut expected_shapes = BTreeMap::new();
         for entry in plan.entries() {
@@ -334,13 +393,98 @@ impl MlxAdamW {
         MlxExecPolicy::new()
             .materialize_all(m.values().chain(v.values()))
             .map_err(Error::from)?;
-        Ok(Self {
-            spec,
-            step: decoded.optimizer_step,
-            m,
-            v,
-        })
+        Ok((
+            Self {
+                spec,
+                step: decoded.optimizer_step,
+                m,
+                v,
+            },
+            decoded.master_params,
+        ))
     }
+}
+
+/// Fail-closed restore of trainable F32 master LoRA parameters and AdamW moments from a committed
+/// `(peft_dir, optimizer_state.safetensors)` checkpoint pair.
+///
+/// Always validates `peft_dir` against `plan`. When `master.<key>` F32 tensors are persisted in
+/// `optimizer_state.safetensors`, verifies that rounding each master tensor to the serving PEFT
+/// tensor's dtype matches `adapter_model.safetensors` and restores the exact lossless F32 master
+/// values into `params`. When `master.<key>` is absent (legacy moment-only checkpoint), fails
+/// closed unless every serving PEFT tensor is already lossless `F32`.
+pub(super) fn restore_lora_params_and_optimizer_from_resume(
+    plan: &QwenLoraTargetPlan,
+    spec: OptimizerSpec,
+    peft_dir: &Path,
+    opt_path: &Path,
+    opt_bytes: &[u8],
+    expected_step: u32,
+) -> Result<(QwenLoraParams, MlxAdamW), QwenTrainingError> {
+    let mut params = load_lora_params_from_peft_dir(plan, peft_dir)?;
+    let (optimizer, master_params) =
+        MlxAdamW::from_safetensors_bytes_with_master_params(plan, spec, opt_bytes, expected_step)?;
+    let weights_path = peft_dir.join("adapter_model.safetensors");
+    let peft_header = inspect_safetensors_header(&weights_path).map_err(|e| {
+        QwenTrainingError::Contract(TrainingContractError::CorruptCheckpoint {
+            path: weights_path.display().to_string(),
+            reason: format!("failed to inspect PEFT adapter safetensors header: {e}"),
+        })
+    })?;
+
+    match master_params {
+        Some(master_map) => {
+            for entry in plan.entries() {
+                for (key, shape) in [
+                    (&entry.lora_a_key, entry.lora_a_shape()),
+                    (&entry.lora_b_key, entry.lora_b_shape()),
+                ] {
+                    let peft_meta = peft_header.tensors.get(key.as_ref()).ok_or_else(|| {
+                        QwenTrainingError::Contract(TrainingContractError::CorruptCheckpoint {
+                            path: weights_path.display().to_string(),
+                            reason: format!("missing PEFT tensor `{key}` in header"),
+                        })
+                    })?;
+                    let master_vals = master_map.get(key.as_ref()).ok_or_else(|| {
+                        QwenTrainingError::Contract(TrainingContractError::CorruptCheckpoint {
+                            path: opt_path.display().to_string(),
+                            reason: format!("missing decoded F32 master parameter `{key}`"),
+                        })
+                    })?;
+                    let peft_vals = params[key].as_slice::<f32>();
+                    verify_master_matches_peft_values(
+                        key.as_ref(),
+                        master_vals,
+                        peft_vals,
+                        peft_meta.dtype,
+                    )?;
+                    params.insert(Rc::clone(key), Array::from_slice(master_vals, &shape));
+                }
+            }
+            MlxExecPolicy::new()
+                .materialize_all(params.values())
+                .map_err(Error::from)?;
+            plan.validate_params(&params)?;
+        }
+        None => {
+            for (key, meta) in &peft_header.tensors {
+                if meta.dtype != SafetensorsDType::F32 {
+                    return Err(QwenTrainingError::Contract(
+                        TrainingContractError::CorruptCheckpoint {
+                            path: opt_path.display().to_string(),
+                            reason: format!(
+                                "cannot losslessly resume from non-F32 PEFT tensor `{key}` ({}) \
+                                 because optimizer_state.safetensors lacks F32 master.* parameters",
+                                meta.dtype.as_str()
+                            ),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok((params, optimizer))
 }
 
 /// Load and strictly validate master F32 LoRA parameters from a pure PEFT 0.22 adapter directory
@@ -668,7 +812,6 @@ fn run_supervised_lora_job_on_model_with_hook(
             let bundle = read_and_validate_resume(&src.resume_dir, job)?;
             let peft_receipt = verify_resume_peft_binding(&src.peft_dir, &bundle)?;
             validate_supervised_resume_invariants(&bundle, job)?;
-            let params = load_lora_params_from_peft_dir(session.plan(), &src.peft_dir)?;
             let opt_path = src.resume_dir.join(RESUME_OPTIMIZER_FILENAME);
             let opt_bytes = fs::read(&opt_path).map_err(|e| {
                 QwenTrainingError::Contract(TrainingContractError::Io {
@@ -677,9 +820,11 @@ fn run_supervised_lora_job_on_model_with_hook(
                 })
             })?;
             let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
-            let optimizer = MlxAdamW::from_safetensors_bytes(
+            let (params, optimizer) = restore_lora_params_and_optimizer_from_resume(
                 session.plan(),
                 job.optimizer.clone(),
+                &src.peft_dir,
+                &opt_path,
                 &opt_bytes,
                 bundle.state.optimizer_step,
             )?;
@@ -859,7 +1004,8 @@ fn run_supervised_lora_job_on_model_with_hook(
             )?;
             drop(payloads);
             mlx_rs::memory::clear_cache();
-            let opt_bytes = optimizer.to_safetensors_bytes(session.plan())?;
+            let opt_bytes =
+                optimizer.to_safetensors_bytes_with_master_params(session.plan(), &params)?;
             let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
             let committed_rng_state = rng.state();
             let committed_optimizer_step = optimizer.step_count();
@@ -2287,6 +2433,205 @@ mod tests {
             read_and_validate_resume(&second_cancelled_dir, &cadence_job),
             Err(TrainingContractError::NonResumableCheckpointStatus { .. })
         ));
+
+        // 6. BF16-export interrupted-vs-uninterrupted exact parity (proves lossless F32 master
+        //    parameters are preserved across BF16 serving checkpoints).
+        let mut bf16_job = job.clone();
+        bf16_job.max_steps = 2;
+        let bf16_full_peft = tmp.path().join("bf16-full-peft");
+        let bf16_full_resume = tmp.path().join("bf16-full-resume");
+        let bf16_full = run_supervised_lora_job_on_model_inner(
+            &tiny_model,
+            &bf16_job,
+            &dataset,
+            &SupervisedJobOptions {
+                peft_output_dir: bf16_full_peft.clone(),
+                resume_output_dir: bf16_full_resume.clone(),
+                resume_from: None,
+                checkpoint_every_steps: 1,
+                export_dtype: SafetensorsDType::BF16,
+                cancel: TrainingCancelFlag::new(),
+            },
+            diff_opts,
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(bf16_full.status, SupervisedJobStatus::Completed);
+        let bf16_step1_peft = tmp.path().join("bf16-full-peft.step-000001");
+        let bf16_step1_resume = tmp.path().join("bf16-full-resume.step-000001");
+        assert_peft_dir_clean(&bf16_step1_peft);
+        assert_peft_dir_clean(&bf16_full_peft);
+
+        let step1_peft_header =
+            inspect_safetensors_header(&bf16_step1_peft.join("adapter_model.safetensors")).unwrap();
+        assert!(
+            step1_peft_header
+                .tensors
+                .values()
+                .all(|m| m.dtype == SafetensorsDType::BF16),
+            "{label}: expected all step-1 PEFT tensors to be BF16"
+        );
+        let step1_expected_shapes: BTreeMap<String, Vec<usize>> = step1_peft_header
+            .tensors
+            .iter()
+            .map(|(k, m)| (k.clone(), m.shape.clone()))
+            .collect();
+        let step1_opt_bytes = fs::read(bf16_step1_resume.join(RESUME_OPTIMIZER_FILENAME)).unwrap();
+        let step1_decoded =
+            decode_adamw_state_safetensors(&step1_opt_bytes, &step1_expected_shapes, Some(1))
+                .unwrap();
+        let step1_master = step1_decoded
+            .master_params
+            .as_ref()
+            .expect("step-1 optimizer_state must persist lossless F32 master.* params");
+        let step1_peft_tensors =
+            Array::load_safetensors(bf16_step1_peft.join("adapter_model.safetensors")).unwrap();
+        let mut max_bf16_rounding = 0.0f32;
+        for (k, m_vals) in step1_master {
+            let p_arr =
+                contiguous(&step1_peft_tensors[k].as_dtype(Dtype::Float32).unwrap()).unwrap();
+            MlxExecPolicy::new().materialize(&p_arr).unwrap();
+            for (&m, &p) in m_vals.iter().zip(p_arr.as_slice::<f32>()) {
+                max_bf16_rounding = max_bf16_rounding.max((m - p).abs());
+            }
+        }
+        assert!(
+            max_bf16_rounding > 0.0,
+            "{label}: BF16 export must round F32 master weights so parity test is non-vacuous"
+        );
+
+        let bf16_resumed_peft = tmp.path().join("bf16-resumed-peft");
+        let bf16_resumed_resume = tmp.path().join("bf16-resumed-resume");
+        let bf16_resumed = run_supervised_lora_job_on_model_inner(
+            &tiny_model,
+            &bf16_job,
+            &dataset,
+            &SupervisedJobOptions {
+                peft_output_dir: bf16_resumed_peft.clone(),
+                resume_output_dir: bf16_resumed_resume.clone(),
+                resume_from: Some(ResumeSource {
+                    peft_dir: bf16_step1_peft.clone(),
+                    resume_dir: bf16_step1_resume.clone(),
+                }),
+                checkpoint_every_steps: 1,
+                export_dtype: SafetensorsDType::BF16,
+                cancel: TrainingCancelFlag::new(),
+            },
+            diff_opts,
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(bf16_resumed.status, SupervisedJobStatus::Completed);
+        assert_eq!(bf16_resumed.step_records.len(), 1);
+        assert!(
+            (bf16_resumed.step_records[0].loss - bf16_full.step_records[1].loss).abs() < 1e-6,
+            "{label}: BF16 resumed step-2 loss {} vs uninterrupted {}",
+            bf16_resumed.step_records[0].loss,
+            bf16_full.step_records[1].loss
+        );
+        assert!(
+            (bf16_resumed.step_records[0].grad_norm - bf16_full.step_records[1].grad_norm).abs()
+                < 1e-6,
+            "{label}: BF16 resumed step-2 grad_norm {} vs uninterrupted {}",
+            bf16_resumed.step_records[0].grad_norm,
+            bf16_full.step_records[1].grad_norm
+        );
+
+        let full_step2_decoded = decode_adamw_state_safetensors(
+            &fs::read(bf16_full_resume.join(RESUME_OPTIMIZER_FILENAME)).unwrap(),
+            &step1_expected_shapes,
+            Some(2),
+        )
+        .unwrap();
+        let resumed_step2_decoded = decode_adamw_state_safetensors(
+            &fs::read(bf16_resumed_resume.join(RESUME_OPTIMIZER_FILENAME)).unwrap(),
+            &step1_expected_shapes,
+            Some(2),
+        )
+        .unwrap();
+        let full_step2_master = full_step2_decoded.master_params.as_ref().unwrap();
+        let resumed_step2_master = resumed_step2_decoded.master_params.as_ref().unwrap();
+        let mut max_bf16_master_diff = 0.0f32;
+        for (k, exp_vals) in full_step2_master {
+            for (&a, &b) in exp_vals.iter().zip(&resumed_step2_master[k]) {
+                max_bf16_master_diff = max_bf16_master_diff.max((a - b).abs());
+            }
+        }
+        assert!(
+            max_bf16_master_diff < 1e-6,
+            "{label}: BF16 resumed step-2 F32 master weights diverged by {max_bf16_master_diff}"
+        );
+
+        let full_step2_peft_t =
+            Array::load_safetensors(bf16_full_peft.join("adapter_model.safetensors")).unwrap();
+        let resumed_step2_peft_t =
+            Array::load_safetensors(bf16_resumed_peft.join("adapter_model.safetensors")).unwrap();
+        let mut max_bf16_peft_diff = 0.0f32;
+        for (k, exp_arr) in &full_step2_peft_t {
+            let a = contiguous(&exp_arr.as_dtype(Dtype::Float32).unwrap()).unwrap();
+            let b = contiguous(&resumed_step2_peft_t[k].as_dtype(Dtype::Float32).unwrap()).unwrap();
+            MlxExecPolicy::new().materialize_all([&a, &b]).unwrap();
+            for (&x, &y) in a.as_slice::<f32>().iter().zip(b.as_slice::<f32>()) {
+                max_bf16_peft_diff = max_bf16_peft_diff.max((x - y).abs());
+            }
+        }
+        assert!(
+            max_bf16_peft_diff < 1e-6,
+            "{label}: BF16 resumed step-2 exported PEFT weights diverged by {max_bf16_peft_diff}"
+        );
+
+        // Stripping `master.*` from a BF16 resume checkpoint must fail closed.
+        let legacy_entries: Vec<AdamWMomentEntry> =
+            step1_decoded.moments.values().cloned().collect();
+        let moment_only_opt = encode_adamw_state_safetensors(1, &legacy_entries).unwrap();
+        let legacy_resume_dir = tmp.path().join("bf16-legacy-no-master-resume");
+        let step1_bundle = read_and_validate_resume(&bf16_step1_resume, &bf16_job).unwrap();
+        let step1_peft_receipt =
+            verify_resume_peft_binding(&bf16_step1_peft, &step1_bundle).unwrap();
+        write_committed_resume(
+            &legacy_resume_dir,
+            &bf16_job,
+            &step1_peft_receipt,
+            &ResumeWriteInput {
+                step: step1_bundle.state.step,
+                optimizer_step: step1_bundle.state.optimizer_step,
+                policy_state: step1_bundle.policy_state.clone(),
+                rng_state: step1_bundle.state.rng_state.clone(),
+                metrics: step1_bundle.state.metrics.clone(),
+                optimizer_state_safetensors: moment_only_opt,
+            },
+        )
+        .unwrap();
+        let missing_master_err = run_supervised_lora_job_on_model_inner(
+            &tiny_model,
+            &bf16_job,
+            &dataset,
+            &SupervisedJobOptions {
+                peft_output_dir: tmp.path().join("bf16-legacy-out-peft"),
+                resume_output_dir: tmp.path().join("bf16-legacy-out-resume"),
+                resume_from: Some(ResumeSource {
+                    peft_dir: bf16_step1_peft,
+                    resume_dir: legacy_resume_dir,
+                }),
+                checkpoint_every_steps: 1,
+                export_dtype: SafetensorsDType::BF16,
+                cancel: TrainingCancelFlag::new(),
+            },
+            diff_opts,
+            true,
+            0,
+        );
+        assert!(
+            matches!(
+                missing_master_err,
+                Err(QwenTrainingError::Contract(
+                    TrainingContractError::CorruptCheckpoint { .. }
+                ))
+            ),
+            "{label}: BF16 resume without F32 master.* must fail closed, got {missing_master_err:?}"
+        );
     }
 
     #[test]

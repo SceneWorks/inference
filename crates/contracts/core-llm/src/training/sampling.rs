@@ -509,6 +509,14 @@ pub fn default_policy_version(adapter_digest: Option<&str>) -> String {
 /// Computes exact SHA-256 digests of `config.json`, the active tokenizer JSON, and the active chat
 /// template renderer without re-reading model weights. Returns `None` if `config.json` cannot be
 /// hashed.
+///
+/// Provenance is bound strictly to the loaded checkpoint path: official pinned base identities
+/// (`QWEN4_OFFICIAL_BASE_REPO@QWEN4_OFFICIAL_BASE_REVISION` or
+/// `QWEN38_OFFICIAL_BASE_REPO@QWEN38_OFFICIAL_BASE_REVISION`) are only assigned when BOTH the
+/// resolved HuggingFace hub snapshot layout (`models--<org>--<repo>/snapshots/<rev>`) AND the
+/// `config.json` SHA-256 match the pinned official base for `base_family`. A matching
+/// `config.json` hash alone never promotes a different repository, a different snapshot revision,
+/// or an unattested local directory to official base provenance.
 pub fn observe_snapshot_policy_base(
     dir: &Path,
     source: &str,
@@ -516,34 +524,24 @@ pub fn observe_snapshot_policy_base(
     is_qwen4: bool,
 ) -> Option<ObservedBasePolicy> {
     let base_config_sha256 = sha256_file_hex(&dir.join("config.json")).ok()?;
+    Some(observe_snapshot_policy_base_with_config_sha256(
+        dir,
+        source,
+        base_family,
+        is_qwen4,
+        base_config_sha256,
+    ))
+}
 
+fn observe_snapshot_policy_base_with_config_sha256(
+    dir: &Path,
+    source: &str,
+    base_family: TrainingBaseFamily,
+    is_qwen4: bool,
+    base_config_sha256: String,
+) -> ObservedBasePolicy {
     let (base_model_repo, base_model_revision) =
-        if base_config_sha256 == QWEN4_OFFICIAL_BASE_CONFIG_SHA256 {
-            (
-                QWEN4_OFFICIAL_BASE_REPO.to_string(),
-                QWEN4_OFFICIAL_BASE_REVISION.to_string(),
-            )
-        } else if base_config_sha256 == QWEN38_OFFICIAL_BASE_CONFIG_SHA256 {
-            (
-                QWEN38_OFFICIAL_BASE_REPO.to_string(),
-                QWEN38_OFFICIAL_BASE_REVISION.to_string(),
-            )
-        } else if let Some((repo, rev)) = parse_hf_snapshot_repo_and_revision(dir) {
-            (repo, rev)
-        } else {
-            let repo = source.trim();
-            let repo = if !repo.is_empty() {
-                repo.to_string()
-            } else {
-                dir.file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("local/model")
-                    .to_string()
-            };
-            let rev = format!("config:{}", &base_config_sha256[..16]);
-            (repo, rev)
-        };
+        resolve_snapshot_policy_identity(dir, source, base_family, &base_config_sha256);
 
     let tokenizer_path = if is_qwen4 {
         let root = dir.join("tokenizer.json");
@@ -568,13 +566,77 @@ pub fn observe_snapshot_policy_base(
             }
         });
 
-    Some(ObservedBasePolicy {
+    ObservedBasePolicy {
         base_family,
         base_model_repo,
         base_model_revision,
         base_config_sha256,
         template,
-    })
+    }
+}
+
+fn resolve_snapshot_policy_identity(
+    dir: &Path,
+    source: &str,
+    base_family: TrainingBaseFamily,
+    base_config_sha256: &str,
+) -> (String, String) {
+    if let Some((repo, rev)) = parse_hf_snapshot_repo_and_revision(dir) {
+        let repo_norm = crate::adapter::normalize_model_id(&repo);
+        if base_family == TrainingBaseFamily::Qwen4Moe
+            && repo_norm == crate::adapter::normalize_model_id(QWEN4_OFFICIAL_BASE_REPO)
+            && rev == QWEN4_OFFICIAL_BASE_REVISION
+            && base_config_sha256 == QWEN4_OFFICIAL_BASE_CONFIG_SHA256
+        {
+            return (
+                QWEN4_OFFICIAL_BASE_REPO.to_string(),
+                QWEN4_OFFICIAL_BASE_REVISION.to_string(),
+            );
+        }
+        if base_family == TrainingBaseFamily::Qwen38Dense
+            && repo_norm == crate::adapter::normalize_model_id(QWEN38_OFFICIAL_BASE_REPO)
+            && rev == QWEN38_OFFICIAL_BASE_REVISION
+            && base_config_sha256 == QWEN38_OFFICIAL_BASE_CONFIG_SHA256
+        {
+            return (
+                QWEN38_OFFICIAL_BASE_REPO.to_string(),
+                QWEN38_OFFICIAL_BASE_REVISION.to_string(),
+            );
+        }
+        return (repo, rev);
+    }
+
+    // Local directory without HuggingFace hub snapshot provenance: never claim an official
+    // pinned repository or revision, even if `config.json` bytes match an official base.
+    let raw_repo = source.trim();
+    let candidate_repo = if !raw_repo.is_empty() {
+        raw_repo.to_string()
+    } else {
+        dir.file_name()
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("local/model")
+            .to_string()
+    };
+    let candidate_norm = crate::adapter::normalize_model_id(&candidate_repo);
+    let claims_official_repo = candidate_norm
+        == crate::adapter::normalize_model_id(QWEN4_OFFICIAL_BASE_REPO)
+        || candidate_norm == crate::adapter::normalize_model_id(QWEN38_OFFICIAL_BASE_REPO);
+    let repo = if claims_official_repo {
+        let dir_label = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unattested");
+        format!("local:{dir_label}")
+    } else {
+        candidate_repo
+    };
+    let prefix_len = base_config_sha256.len().min(16);
+    let rev = format!("local-unattested:{}", &base_config_sha256[..prefix_len]);
+    (repo, rev)
 }
 
 fn observe_chat_template_identity(dir: &Path, is_qwen4: bool) -> (String, &'static str) {
@@ -607,21 +669,383 @@ fn observe_chat_template_identity(dir: &Path, is_qwen4: bool) -> (String, &'stat
 }
 
 /// Extract `(org/repo, revision)` from a standard HuggingFace hub cache path
-/// `.../models--<org>--<repo>/snapshots/<revision>`.
+/// `.../models--<org>--<repo>/snapshots/<revision>` using either POSIX (`/`) or Windows (`\`)
+/// path separators. Canonicalizes existing paths first so a symlink cannot spoof an official
+/// snapshot directory while aliases pointing into a real hub cache still resolve.
 fn parse_hf_snapshot_repo_and_revision(dir: &Path) -> Option<(String, String)> {
-    let rev = dir.file_name()?.to_str()?.trim();
-    if rev.is_empty() {
+    let effective = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    parse_hf_snapshot_repo_and_revision_str(effective.to_str()?)
+}
+
+fn parse_hf_snapshot_repo_and_revision_str(raw: &str) -> Option<(String, String)> {
+    let mut parts: Vec<&str> = raw
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    if parts.len() < 3 {
         return None;
     }
-    let snapshots_dir = dir.parent()?;
-    if snapshots_dir.file_name()?.to_str()? != "snapshots" {
+    let rev = parts.pop()?.trim();
+    let snapshots = parts.pop()?;
+    let model_dir = parts.pop()?;
+    if rev.is_empty() || rev == ".." || snapshots != "snapshots" || model_dir == ".." {
         return None;
     }
-    let model_dir = snapshots_dir.parent()?.file_name()?.to_str()?;
     let rest = model_dir.strip_prefix("models--")?;
     let (org, repo) = rest.split_once("--")?;
     if org.is_empty() || repo.is_empty() {
         return None;
     }
     Some((format!("{org}/{repo}"), rev.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use super::*;
+    use crate::training::{
+        validate_grpo_job_and_bundle, DataPermissionBinding, DatasetSplitKind, EpisodeOutcomeKind,
+        GrpoSpec, LoraTrainingSpec, NativeTrainingJobSpec, OptimizerSpec, RewardRecord,
+        RolloutEpisode, RolloutInterchangeBundle, RolloutTurn, SamplingSupport,
+        SamplingSupportKind, TaskIdentity, TrainingBaseSpec, TrainingDestinationKind,
+        TrainingObjectiveKind, NATIVE_TRAINING_JOB_SCHEMA_VERSION,
+        ROLLOUT_INTERCHANGE_SCHEMA_VERSION,
+    };
+    use crate::FinishReason;
+
+    fn make_official_qwen4_grpo_job(template: TemplateIdentity) -> NativeTrainingJobSpec {
+        let sha_a = "a".repeat(64);
+        NativeTrainingJobSpec {
+            schema_version: NATIVE_TRAINING_JOB_SCHEMA_VERSION.to_string(),
+            job_id: "test-official-qwen4-provenance".to_string(),
+            objective: TrainingObjectiveKind::Grpo,
+            base: TrainingBaseSpec::official_qwen4(),
+            lora: LoraTrainingSpec {
+                rank: 8,
+                alpha: 16.0,
+                use_rslora: false,
+                target_modules: vec!["q_proj".to_string()],
+                target_parameters: Vec::new(),
+                rank_pattern: Default::default(),
+                alpha_pattern: Default::default(),
+                init_seed: 42,
+            },
+            template,
+            dataset_digest: sha_a,
+            interchange_schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
+            producer_revision: "test-rev".to_string(),
+            optimizer: OptimizerSpec {
+                lr: 1e-4,
+                beta1: 0.9,
+                beta2: 0.999,
+                eps: 1e-8,
+                weight_decay: 0.01,
+                max_grad_norm: 1.0,
+                grad_accum_steps: 1,
+            },
+            grpo: Some(GrpoSpec {
+                group_size: 2,
+                clip_eps_low: 0.2,
+                clip_eps_high: 0.2,
+                kl_beta: 0.01,
+                reward_std_eps: 1e-8,
+                allow_budget_exhausted: false,
+            }),
+            seed: 7,
+            max_steps: 2,
+            max_seq_len: 64,
+            memory_budget_bytes: 16u64 << 30,
+        }
+    }
+
+    fn make_rollout_bundle(policy: &PolicyIdentity) -> RolloutInterchangeBundle {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let sha_c = "c".repeat(64);
+        let make_ep = |idx: u32, score: f64| RolloutEpisode {
+            episode_id: format!("ep-{idx}"),
+            group_id: "grp-prov".to_string(),
+            attempt_id: format!("att-{idx}"),
+            retry_index: 0,
+            policy: policy.clone(),
+            task: TaskIdentity {
+                task_id: "task-1".to_string(),
+                suite_id: "suite-1".to_string(),
+                suite_revision: "1".to_string(),
+                case_identity: "case-1".to_string(),
+                lineage_id: "lin-1".to_string(),
+                repo_state_digest: sha_b.clone(),
+                role_digest: sha_b.clone(),
+                tool_schema_digest: sha_b.clone(),
+                grader_digest: sha_c.clone(),
+                fixture_digest: sha_b.clone(),
+                harness_revision: "harness-1".to_string(),
+            },
+            turns: vec![RolloutTurn {
+                turn_index: 0,
+                attempt_id: format!("att-{idx}-t0"),
+                context_epoch: 0,
+                policy_version: policy.policy_version.clone(),
+                prompt_token_ids: vec![1, 2, 3],
+                sampled_token_ids: vec![4, 5],
+                action_mask: vec![0, 0, 0, 1, 1],
+                processed_logprobs: vec![-0.25, -0.5],
+                sampling_support: SamplingSupport {
+                    support_kind: SamplingSupportKind::TopKTopPFiltered,
+                    temperature: 0.8,
+                    top_k: 40,
+                    top_p: 0.95,
+                    repetition_penalty: 1.0,
+                    repetition_context: 0,
+                    presence_penalty: 0.0,
+                    presence_penalty_generated_only: true,
+                    constraint_digest: None,
+                },
+                finish_reason: FinishReason::Stop,
+                tool_receipts: Vec::new(),
+            }],
+            reward: RewardRecord {
+                score,
+                passed: score > 0.5,
+                outcome_kind: EpisodeOutcomeKind::Completed,
+                reproducible: true,
+                grader_digest: sha_c.clone(),
+                evidence_digest: sha_b.clone(),
+            },
+        };
+        RolloutInterchangeBundle {
+            schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
+            producer_repo: "SceneWorks/DevWorks".to_string(),
+            producer_revision: "test-rev".to_string(),
+            dataset_manifest_digest: sha_a,
+            fixture_digest: sha_b.clone(),
+            split: DatasetSplitKind::Training,
+            permissions: DataPermissionBinding {
+                destination: TrainingDestinationKind::LocalNativeTraining,
+                training_authorized: true,
+                derived_data_authorized: true,
+                denied_or_quarantined: false,
+                external_use_approved: false,
+                permission_digest: sha_b.clone(),
+            },
+            episodes: vec![make_ep(0, 0.0), make_ep(1, 1.0)],
+        }
+    }
+
+    #[test]
+    fn official_hf_posix_and_windows_snapshot_paths_resolve_to_official_identity() {
+        let posix_qwen4 = Path::new(
+            "/cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/849378c8db0d4537b7c6731738147378729d8920",
+        );
+        let win_qwen4 = Path::new(
+            r"E:\huggingface\hub\models--Qwen--Qwen4-35B-A3B\snapshots\849378c8db0d4537b7c6731738147378729d8920",
+        );
+        for path in [posix_qwen4, win_qwen4] {
+            let (repo, rev) = resolve_snapshot_policy_identity(
+                path,
+                QWEN4_OFFICIAL_BASE_REPO,
+                TrainingBaseFamily::Qwen4Moe,
+                QWEN4_OFFICIAL_BASE_CONFIG_SHA256,
+            );
+            assert_eq!(repo, QWEN4_OFFICIAL_BASE_REPO);
+            assert_eq!(rev, QWEN4_OFFICIAL_BASE_REVISION);
+        }
+
+        let posix_qwen38_str = format!(
+            "/cache/huggingface/hub/models--Qwen--Qwen3.8-27B/snapshots/{QWEN38_OFFICIAL_BASE_REVISION}"
+        );
+        let win_qwen38_str = format!(
+            r"E:\huggingface\hub\models--Qwen--Qwen3.8-27B\snapshots\{QWEN38_OFFICIAL_BASE_REVISION}"
+        );
+        for path_str in [&posix_qwen38_str, &win_qwen38_str] {
+            let (repo, rev) = resolve_snapshot_policy_identity(
+                Path::new(path_str),
+                QWEN38_OFFICIAL_BASE_REPO,
+                TrainingBaseFamily::Qwen38Dense,
+                QWEN38_OFFICIAL_BASE_CONFIG_SHA256,
+            );
+            assert_eq!(repo, QWEN38_OFFICIAL_BASE_REPO);
+            assert_eq!(rev, QWEN38_OFFICIAL_BASE_REVISION);
+        }
+    }
+
+    #[test]
+    fn different_snapshot_revision_with_unchanged_official_config_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let other_rev = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let snap_dir = tmp
+            .path()
+            .join("hub")
+            .join("models--Qwen--Qwen4-35B-A3B")
+            .join("snapshots")
+            .join(other_rev);
+        fs::create_dir_all(&snap_dir).unwrap();
+        fs::write(snap_dir.join("tokenizer.json"), b"{\"version\":\"1.0\"}").unwrap();
+
+        // Simulate unchanged official `config.json` bytes at a different snapshot revision.
+        let observed = observe_snapshot_policy_base_with_config_sha256(
+            &snap_dir,
+            QWEN4_OFFICIAL_BASE_REPO,
+            TrainingBaseFamily::Qwen4Moe,
+            true,
+            QWEN4_OFFICIAL_BASE_CONFIG_SHA256.to_string(),
+        );
+        assert_eq!(observed.base_model_repo, QWEN4_OFFICIAL_BASE_REPO);
+        assert_eq!(observed.base_model_revision, other_rev);
+        assert_ne!(observed.base_model_revision, QWEN4_OFFICIAL_BASE_REVISION);
+
+        let policy = observed
+            .to_policy_identity(Some("pol-v0"), None, None)
+            .expect("valid policy identity");
+        let job = make_official_qwen4_grpo_job(policy.template.clone());
+        let bundle = make_rollout_bundle(&policy);
+        let res = validate_grpo_job_and_bundle(&job, &bundle, &policy);
+        assert!(
+            matches!(res, Err(TrainingContractError::ConflictingBaseIdentity { .. })),
+            "different snapshot revision with identical official config.json must be refused, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn different_hf_repo_with_unchanged_official_config_preserves_actual_repo_and_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snap_dir = tmp
+            .path()
+            .join("hub")
+            .join("models--OtherOrg--Qwen4-Finetune")
+            .join("snapshots")
+            .join(QWEN4_OFFICIAL_BASE_REVISION);
+        fs::create_dir_all(&snap_dir).unwrap();
+        fs::write(snap_dir.join("tokenizer.json"), b"{\"version\":\"1.0\"}").unwrap();
+
+        let observed = observe_snapshot_policy_base_with_config_sha256(
+            &snap_dir,
+            "OtherOrg/Qwen4-Finetune",
+            TrainingBaseFamily::Qwen4Moe,
+            true,
+            QWEN4_OFFICIAL_BASE_CONFIG_SHA256.to_string(),
+        );
+        assert_eq!(observed.base_model_repo, "OtherOrg/Qwen4-Finetune");
+        assert_ne!(observed.base_model_repo, QWEN4_OFFICIAL_BASE_REPO);
+        assert_eq!(observed.base_model_revision, QWEN4_OFFICIAL_BASE_REVISION);
+
+        let policy = observed
+            .to_policy_identity(Some("pol-v0"), None, None)
+            .expect("valid policy identity");
+        let job = make_official_qwen4_grpo_job(policy.template.clone());
+        let bundle = make_rollout_bundle(&policy);
+        let res = validate_grpo_job_and_bundle(&job, &bundle, &policy);
+        assert!(
+            matches!(
+                res,
+                Err(TrainingContractError::ConflictingBaseIdentity { .. })
+            ),
+            "different HF repo with identical official config.json must be refused, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn arbitrary_local_dir_with_unchanged_official_config_never_claims_official_provenance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local_dir = tmp.path().join("my-unquantized-finetune");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::write(local_dir.join("tokenizer.json"), b"{\"version\":\"1.0\"}").unwrap();
+
+        // Even if caller passes official repo name as `source`, an arbitrary local directory
+        // without HF snapshot provenance must NEVER claim official repo or revision.
+        for source in [
+            local_dir.to_string_lossy().as_ref(),
+            QWEN4_OFFICIAL_BASE_REPO,
+        ] {
+            let observed = observe_snapshot_policy_base_with_config_sha256(
+                &local_dir,
+                source,
+                TrainingBaseFamily::Qwen4Moe,
+                true,
+                QWEN4_OFFICIAL_BASE_CONFIG_SHA256.to_string(),
+            );
+            assert_ne!(observed.base_model_repo, QWEN4_OFFICIAL_BASE_REPO);
+            assert_ne!(observed.base_model_revision, QWEN4_OFFICIAL_BASE_REVISION);
+            assert!(
+                observed
+                    .base_model_revision
+                    .starts_with("local-unattested:"),
+                "unexpected revision: {}",
+                observed.base_model_revision
+            );
+
+            let policy = observed
+                .to_policy_identity(Some("pol-v0"), None, None)
+                .expect("valid policy identity");
+            let job = make_official_qwen4_grpo_job(policy.template.clone());
+            let bundle = make_rollout_bundle(&policy);
+            let res = validate_grpo_job_and_bundle(&job, &bundle, &policy);
+            assert!(
+                matches!(res, Err(TrainingContractError::ConflictingBaseIdentity { .. })),
+                "arbitrary local dir with official config.json must be refused against official job, got {res:?}"
+            );
+        }
+
+        // Official HF cache directory on disk with official config SHA-256 DOES match official job.
+        let official_dir = tmp
+            .path()
+            .join("hub")
+            .join("models--Qwen--Qwen4-35B-A3B")
+            .join("snapshots")
+            .join(QWEN4_OFFICIAL_BASE_REVISION);
+        fs::create_dir_all(&official_dir).unwrap();
+        fs::write(
+            official_dir.join("tokenizer.json"),
+            b"{\"version\":\"1.0\"}",
+        )
+        .unwrap();
+        let official_obs = observe_snapshot_policy_base_with_config_sha256(
+            &official_dir,
+            QWEN4_OFFICIAL_BASE_REPO,
+            TrainingBaseFamily::Qwen4Moe,
+            true,
+            QWEN4_OFFICIAL_BASE_CONFIG_SHA256.to_string(),
+        );
+        let official_pol = official_obs
+            .to_policy_identity(Some("pol-v0"), None, None)
+            .expect("valid official policy identity");
+        let job = make_official_qwen4_grpo_job(official_pol.template.clone());
+        let bundle = make_rollout_bundle(&official_pol);
+        validate_grpo_job_and_bundle(&job, &bundle, &official_pol)
+            .expect("real official HF snapshot path + official config SHA-256 must pass");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_spoofing_official_hf_path_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_finetune = tmp.path().join("unattested-finetune");
+        fs::create_dir_all(&real_finetune).unwrap();
+        fs::write(
+            real_finetune.join("tokenizer.json"),
+            b"{\"version\":\"1.0\"}",
+        )
+        .unwrap();
+
+        let spoof_parent = tmp
+            .path()
+            .join("spoof")
+            .join("models--Qwen--Qwen4-35B-A3B")
+            .join("snapshots");
+        fs::create_dir_all(&spoof_parent).unwrap();
+        let spoof_link = spoof_parent.join(QWEN4_OFFICIAL_BASE_REVISION);
+        std::os::unix::fs::symlink(&real_finetune, &spoof_link).unwrap();
+
+        let observed = observe_snapshot_policy_base_with_config_sha256(
+            &spoof_link,
+            QWEN4_OFFICIAL_BASE_REPO,
+            TrainingBaseFamily::Qwen4Moe,
+            true,
+            QWEN4_OFFICIAL_BASE_CONFIG_SHA256.to_string(),
+        );
+        assert_ne!(observed.base_model_repo, QWEN4_OFFICIAL_BASE_REPO);
+        assert_ne!(observed.base_model_revision, QWEN4_OFFICIAL_BASE_REVISION);
+    }
 }

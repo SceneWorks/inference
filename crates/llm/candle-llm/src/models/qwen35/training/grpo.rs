@@ -23,7 +23,7 @@ use core_llm::training::{
 };
 
 use super::super::Qwen35Model;
-use super::supervised::{load_lora_from_peft_dir, CandleAdamW};
+use super::supervised::{restore_lora_and_optimizer_from_resume, CandleAdamW};
 use super::{
     adapter_geometry_from_config, frozen_base_sha256_all, frozen_base_sha256_sampled,
     grpo_turn_forward_and_backward_checkpointed, grpo_turn_ref_logprobs, load_qwen_for_training,
@@ -180,7 +180,6 @@ where
         let bundle = read_and_validate_resume(&src.resume_dir, job)?;
         let peft_receipt = verify_resume_peft_binding(&src.peft_dir, &bundle)?;
         validate_grpo_resume_invariants(&bundle, job, &options.initial_policy_version)?;
-        let lora = load_lora_from_peft_dir(model, job, &src.peft_dir, policy)?;
         let opt_path = src.resume_dir.join(RESUME_OPTIMIZER_FILENAME);
         let opt_bytes = fs::read(&opt_path).map_err(|e| {
             QwenTrainingError::Contract(TrainingContractError::Io {
@@ -189,12 +188,14 @@ where
             })
         })?;
         let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
-        let optimizer = CandleAdamW::from_safetensors_bytes(
-            &lora,
-            job.optimizer.clone(),
-            &model.device,
+        let (lora, optimizer) = restore_lora_and_optimizer_from_resume(
+            model,
+            job,
+            &src.peft_dir,
+            &opt_path,
             &opt_bytes,
             bundle.state.optimizer_step,
+            policy,
         )?;
         let rng = TrainingRngCursor::from_resume(&bundle.state.rng_state)?;
         let receipt = CommittedResumeReceipt {
@@ -489,7 +490,7 @@ where
                     let peft_receipt =
                         write_peft_adapter(&peft_dir, &peft_export_config, &geometry, &payloads)?;
                     drop(payloads);
-                    let opt_bytes = optimizer.to_safetensors_bytes()?;
+                    let opt_bytes = optimizer.to_safetensors_bytes_with_master_params(&lora)?;
                     let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
                     let committed_rng_state = rng.state();
                     let committed_policy_state = policy_state.clone();
@@ -645,6 +646,7 @@ fn record_cancelled_grpo_marker(
 
 #[cfg(test)]
 mod tests {
+    use super::super::supervised::load_lora_from_peft_dir;
     use super::*;
     use std::collections::BTreeSet;
 
@@ -2016,6 +2018,169 @@ mod tests {
         assert!(
             max_weight_diff < 1e-5,
             "{label}: resumed step 2 LoRA weights diverged by {max_weight_diff}"
+        );
+
+        // BF16-export interrupted-vs-uninterrupted exact parity (proves lossless F32 master
+        // parameters are preserved across BF16 serving checkpoints in GRPO).
+        let bf16_full_peft = tmp.path().join("peft-2step-bf16-full");
+        let bf16_full_resume = tmp.path().join("resume-2step-bf16-full");
+        let bf16_full = run_grpo_job_on_model_with_provider(
+            &model,
+            &job2,
+            &GrpoJobOptions {
+                peft_output_dir: bf16_full_peft.clone(),
+                resume_output_dir: bf16_full_resume.clone(),
+                resume_from: None,
+                checkpoint_every_steps: 1,
+                export_dtype: SafetensorsDType::BF16,
+                cancel: TrainingCancelFlag::new(),
+                initial_policy_version: init_policy.policy_version.clone(),
+            },
+            policy_dtype,
+            0,
+            |policy, rng, ordinal| {
+                let _draw = rng.next_u64();
+                let gid = if ordinal == 0 {
+                    "grp-bf16-step-1"
+                } else {
+                    "grp-bf16-step-2"
+                };
+                Ok(Some(build_fixed_reference_group(
+                    label,
+                    policy,
+                    &task,
+                    vocab,
+                    [0.0, 1.0],
+                    gid,
+                )))
+            },
+        )
+        .unwrap();
+        assert_eq!(bf16_full.status, GrpoJobStatus::Completed);
+        let bf16_step1_peft = tmp.path().join("peft-2step-bf16-full.step-000001");
+        let bf16_step1_resume = tmp.path().join("resume-2step-bf16-full.step-000001");
+        let bf16_step1_header = core_llm::adapter::inspect_safetensors_header(
+            &bf16_step1_peft.join("adapter_model.safetensors"),
+        )
+        .unwrap();
+        assert!(
+            bf16_step1_header
+                .tensors
+                .values()
+                .all(|m| m.dtype == SafetensorsDType::BF16),
+            "{label}: GRPO BF16 step-1 PEFT tensors must be BF16"
+        );
+        let bf16_shapes: BTreeMap<String, Vec<usize>> = bf16_step1_header
+            .tensors
+            .iter()
+            .map(|(k, m)| (k.clone(), m.shape.clone()))
+            .collect();
+        let bf16_step1_decoded = decode_adamw_state_safetensors(
+            &fs::read(bf16_step1_resume.join(RESUME_OPTIMIZER_FILENAME)).unwrap(),
+            &bf16_shapes,
+            Some(1),
+        )
+        .unwrap();
+        let bf16_step1_master = bf16_step1_decoded
+            .master_params
+            .as_ref()
+            .expect("GRPO BF16 step-1 optimizer_state must persist F32 master.* params");
+        let bf16_step1_peft_t = candle_core::safetensors::load(
+            bf16_step1_peft.join("adapter_model.safetensors"),
+            &Device::Cpu,
+        )
+        .unwrap();
+        let mut max_bf16_rounding = 0.0f32;
+        for (k, m_vals) in bf16_step1_master {
+            let p_vals = bf16_step1_peft_t[k]
+                .to_dtype(DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            for (&m, &p) in m_vals.iter().zip(&p_vals) {
+                max_bf16_rounding = max_bf16_rounding.max((m - p).abs());
+            }
+        }
+        assert!(
+            max_bf16_rounding > 0.0,
+            "{label}: GRPO BF16 export must round F32 master weights so parity test is non-vacuous"
+        );
+
+        let bf16_resumed_peft = tmp.path().join("peft-2step-bf16-resumed");
+        let bf16_resumed_resume = tmp.path().join("resume-2step-bf16-resumed");
+        let bf16_resumed = run_grpo_job_on_model_with_provider(
+            &model,
+            &job2,
+            &GrpoJobOptions {
+                peft_output_dir: bf16_resumed_peft.clone(),
+                resume_output_dir: bf16_resumed_resume.clone(),
+                resume_from: Some(ResumeSource {
+                    peft_dir: bf16_step1_peft,
+                    resume_dir: bf16_step1_resume,
+                }),
+                checkpoint_every_steps: 1,
+                export_dtype: SafetensorsDType::BF16,
+                cancel: TrainingCancelFlag::new(),
+                initial_policy_version: init_policy.policy_version.clone(),
+            },
+            policy_dtype,
+            0,
+            |policy, rng, _ordinal| {
+                let _draw = rng.next_u64();
+                Ok(Some(build_fixed_reference_group(
+                    label,
+                    policy,
+                    &task,
+                    vocab,
+                    [0.0, 1.0],
+                    "grp-bf16-step-2",
+                )))
+            },
+        )
+        .unwrap();
+        assert_eq!(bf16_resumed.status, GrpoJobStatus::Completed);
+        assert_eq!(bf16_resumed.policy_state, bf16_full.policy_state);
+        assert!(
+            (bf16_resumed.step_records[0].total_loss - bf16_full.step_records[1].total_loss).abs()
+                < 1e-6,
+            "{label}: GRPO BF16 resumed step-2 loss {} vs uninterrupted {}",
+            bf16_resumed.step_records[0].total_loss,
+            bf16_full.step_records[1].total_loss
+        );
+        assert!(
+            (bf16_resumed.step_records[0].grad_norm - bf16_full.step_records[1].grad_norm).abs()
+                < 1e-6,
+            "{label}: GRPO BF16 resumed step-2 grad_norm {} vs uninterrupted {}",
+            bf16_resumed.step_records[0].grad_norm,
+            bf16_full.step_records[1].grad_norm
+        );
+        let bf16_full_s2_master = decode_adamw_state_safetensors(
+            &fs::read(bf16_full_resume.join(RESUME_OPTIMIZER_FILENAME)).unwrap(),
+            &bf16_shapes,
+            Some(2),
+        )
+        .unwrap()
+        .master_params
+        .unwrap();
+        let bf16_resumed_s2_master = decode_adamw_state_safetensors(
+            &fs::read(bf16_resumed_resume.join(RESUME_OPTIMIZER_FILENAME)).unwrap(),
+            &bf16_shapes,
+            Some(2),
+        )
+        .unwrap()
+        .master_params
+        .unwrap();
+        let mut max_bf16_master_diff = 0.0f32;
+        for (k, exp_vals) in &bf16_full_s2_master {
+            for (&a, &b) in exp_vals.iter().zip(&bf16_resumed_s2_master[k]) {
+                max_bf16_master_diff = max_bf16_master_diff.max((a - b).abs());
+            }
+        }
+        assert!(
+            max_bf16_master_diff < 1e-6,
+            "{label}: GRPO BF16 resumed step-2 F32 master weights diverged by {max_bf16_master_diff}"
         );
     }
 

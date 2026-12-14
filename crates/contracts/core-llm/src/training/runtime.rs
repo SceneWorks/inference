@@ -35,6 +35,9 @@ pub const ADAMW_M_PREFIX: &str = "m.";
 /// Prefix for AdamW second-moment tensors inside `optimizer_state.safetensors`.
 pub const ADAMW_V_PREFIX: &str = "v.";
 
+/// Prefix for lossless F32 master LoRA parameter tensors inside `optimizer_state.safetensors`.
+pub const ADAMW_MASTER_PREFIX: &str = "master.";
+
 /// Cooperative cancellation handle checked between microbatches and before optimizer commits.
 #[derive(Clone, Debug, Default)]
 pub struct TrainingCancelFlag {
@@ -198,11 +201,14 @@ pub struct AdamWMomentEntry {
     pub v: Vec<f32>,
 }
 
-/// Decoded and verified AdamW optimizer state from `optimizer_state.safetensors`.
+/// Decoded and verified AdamW optimizer state from `optimizer_state.safetensors`, including
+/// optional lossless F32 master LoRA parameters (`master.<param_key>`) when persisted alongside
+/// the moments.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodedAdamWState {
     pub optimizer_step: u32,
     pub moments: BTreeMap<String, AdamWMomentEntry>,
+    pub master_params: Option<BTreeMap<String, Vec<f32>>>,
 }
 
 /// Encode F32 AdamW first and second moments into deterministic `.safetensors` bytes.
@@ -217,6 +223,25 @@ pub fn encode_adamw_state_safetensors(
     optimizer_step: u32,
     entries: &[AdamWMomentEntry],
 ) -> Result<Vec<u8>, TrainingContractError> {
+    encode_adamw_state_with_master_params_safetensors(optimizer_step, entries, None)
+}
+
+/// Encode F32 AdamW first and second moments — and, when provided, lossless F32 master LoRA
+/// parameters — into deterministic `optimizer_state.safetensors` bytes.
+///
+/// Tensor naming convention:
+/// - `m.<param_key>` (F32, exact shape)
+/// - `v.<param_key>` (F32, exact shape)
+/// - `master.<param_key>` (F32, exact shape; present for every parameter when `master_params` is
+///   `Some`, with metadata `has_master_params = "true"`)
+///
+/// Storing lossless F32 master weights inside the disjoint resume bundle allows serving PEFT
+/// exports to use `BF16` without losing sub-BF16 F32 master precision across checkpoint resume.
+pub fn encode_adamw_state_with_master_params_safetensors(
+    optimizer_step: u32,
+    entries: &[AdamWMomentEntry],
+    master_params: Option<&BTreeMap<String, Vec<f32>>>,
+) -> Result<Vec<u8>, TrainingContractError> {
     if entries.is_empty() {
         return Err(TrainingContractError::InvalidField {
             field: "optimizer_state.entries".to_string(),
@@ -225,7 +250,8 @@ pub fn encode_adamw_state_safetensors(
     }
 
     let mut seen_keys = BTreeSet::new();
-    let mut write_entries = Vec::with_capacity(entries.len() * 2);
+    let per_param_tensors = if master_params.is_some() { 3 } else { 2 };
+    let mut write_entries = Vec::with_capacity(entries.len() * per_param_tensors);
 
     for entry in entries {
         let key = entry.param_key.trim();
@@ -278,6 +304,47 @@ pub fn encode_adamw_state_safetensors(
             shape: entry.shape.clone(),
             bytes: v_bytes,
         });
+
+        if let Some(master_map) = master_params {
+            let master_vals =
+                master_map
+                    .get(key)
+                    .ok_or_else(|| TrainingContractError::InvalidField {
+                        field: format!("{ADAMW_MASTER_PREFIX}{key}"),
+                        reason: format!("missing F32 master parameter entry for `{key}`"),
+                    })?;
+            if master_vals.len() != expected_elems {
+                return Err(TrainingContractError::InvalidField {
+                    field: format!("{ADAMW_MASTER_PREFIX}{key}"),
+                    reason: format!(
+                        "master parameter length {} disagrees with shape {:?} ({expected_elems} elems)",
+                        master_vals.len(),
+                        entry.shape
+                    ),
+                });
+            }
+            let master_bytes =
+                encode_finite_f32_le(master_vals, &format!("{ADAMW_MASTER_PREFIX}{key}"), false)?;
+            write_entries.push(SafetensorsWriteEntry {
+                name: format!("{ADAMW_MASTER_PREFIX}{key}"),
+                dtype: SafetensorsDType::F32,
+                shape: entry.shape.clone(),
+                bytes: master_bytes,
+            });
+        }
+    }
+
+    if let Some(master_map) = master_params {
+        for master_key in master_map.keys() {
+            if !seen_keys.contains(master_key) {
+                return Err(TrainingContractError::InvalidField {
+                    field: format!("{ADAMW_MASTER_PREFIX}{master_key}"),
+                    reason: format!(
+                        "unexpected extra F32 master parameter key `{master_key}` without matching AdamW moments"
+                    ),
+                });
+            }
+        }
     }
 
     let mut metadata = BTreeMap::new();
@@ -287,6 +354,9 @@ pub fn encode_adamw_state_safetensors(
         "schema_version".to_string(),
         NATIVE_RESUME_STATE_SCHEMA_VERSION.to_string(),
     );
+    if master_params.is_some() {
+        metadata.insert("has_master_params".to_string(), "true".to_string());
+    }
 
     encode_safetensors(&write_entries, &metadata)
 }
@@ -294,10 +364,10 @@ pub fn encode_adamw_state_safetensors(
 /// Fail-closed decoder for `optimizer_state.safetensors`.
 ///
 /// Validates safetensors header bounds, `__metadata__` (`optimizer_type`, `schema_version`,
-/// `optimizer_step`), exact F32 dtype, exact key coverage `{m.<k>, v.<k>}` matching
-/// `expected_shapes`, exact tensor shapes, finite values, and non-negative second moments
-/// (`v >= 0.0`), refusing NaN/Inf, negative `v`, missing/extra keys, mismatched shapes, or
-/// corrupted bytes.
+/// `optimizer_step`), exact F32 dtype, exact key coverage `{m.<k>, v.<k>}` (and
+/// `{master.<k>}` when master parameters are recorded), exact tensor shapes, finite values, and
+/// non-negative second moments (`v >= 0.0`), refusing NaN/Inf, negative `v`, missing/extra/partial
+/// keys, mismatched shapes, or corrupted bytes.
 pub fn decode_adamw_state_safetensors(
     bytes: &[u8],
     expected_shapes: &BTreeMap<String, Vec<usize>>,
@@ -368,10 +438,31 @@ pub fn decode_adamw_state_safetensors(
         }
     }
 
+    let meta_has_master = match header.metadata.get("has_master_params").map(String::as_str) {
+        Some("true") => true,
+        Some("false") | None => false,
+        Some(other) => {
+            return Err(TrainingContractError::CorruptCheckpoint {
+                path: "optimizer_state.safetensors".to_string(),
+                reason: format!(
+                    "invalid `has_master_params` metadata `{other}` (expected `true` or `false`)"
+                ),
+            });
+        }
+    };
+    let any_master_key = header
+        .tensors
+        .keys()
+        .any(|k| k.starts_with(ADAMW_MASTER_PREFIX));
+    let expect_master_params = meta_has_master || any_master_key;
+
     let mut expected_tensor_keys = BTreeSet::new();
     for key in expected_shapes.keys() {
         expected_tensor_keys.insert(format!("{ADAMW_M_PREFIX}{key}"));
         expected_tensor_keys.insert(format!("{ADAMW_V_PREFIX}{key}"));
+        if expect_master_params {
+            expected_tensor_keys.insert(format!("{ADAMW_MASTER_PREFIX}{key}"));
+        }
     }
     let actual_tensor_keys: BTreeSet<String> = header.tensors.keys().cloned().collect();
     if actual_tensor_keys != expected_tensor_keys {
@@ -408,6 +499,11 @@ pub fn decode_adamw_state_safetensors(
             })?;
 
     let mut moments = BTreeMap::new();
+    let mut master_params = if expect_master_params {
+        Some(BTreeMap::new())
+    } else {
+        None
+    };
     for (param_key, expected_shape) in expected_shapes {
         let m_key = format!("{ADAMW_M_PREFIX}{param_key}");
         let v_key = format!("{ADAMW_V_PREFIX}{param_key}");
@@ -422,12 +518,75 @@ pub fn decode_adamw_state_safetensors(
                 v,
             },
         );
+        if let Some(master_map) = &mut master_params {
+            let master_key = format!("{ADAMW_MASTER_PREFIX}{param_key}");
+            let master_vals =
+                decode_f32_tensor(&header, data_slice, &master_key, expected_shape, false)?;
+            master_map.insert(param_key.clone(), master_vals);
+        }
     }
 
     Ok(DecodedAdamWState {
         optimizer_step,
         moments,
+        master_params,
     })
+}
+
+/// Verify that lossless F32 master LoRA parameter values (`master.<param_key>` in
+/// `optimizer_state.safetensors`) match the serving PEFT adapter tensor (`adapter_model.safetensors`)
+/// when cast to `peft_dtype`, failing closed on any mismatch or non-finite element.
+pub fn verify_master_matches_peft_values(
+    param_key: &str,
+    master_f32: &[f32],
+    peft_f32: &[f32],
+    peft_dtype: SafetensorsDType,
+) -> Result<(), TrainingContractError> {
+    if master_f32.len() != peft_f32.len() {
+        return Err(TrainingContractError::CorruptCheckpoint {
+            path: "optimizer_state.safetensors".to_string(),
+            reason: format!(
+                "master parameter `{param_key}` length {} disagrees with PEFT tensor length {}",
+                master_f32.len(),
+                peft_f32.len()
+            ),
+        });
+    }
+    for (idx, (&m, &p)) in master_f32.iter().zip(peft_f32.iter()).enumerate() {
+        if !m.is_finite() || !p.is_finite() {
+            return Err(TrainingContractError::CorruptCheckpoint {
+                path: "optimizer_state.safetensors".to_string(),
+                reason: format!(
+                    "non-finite value comparing master `{param_key}` ({m}) to PEFT ({p}) at index {idx}"
+                ),
+            });
+        }
+        let matches = match peft_dtype {
+            SafetensorsDType::F32 => m.to_bits() == p.to_bits() || (m == 0.0 && p == 0.0),
+            SafetensorsDType::BF16 => {
+                let m_bf16 = half::bf16::from_f32(m);
+                let p_bf16 = half::bf16::from_f32(p);
+                m_bf16.to_bits() == p_bf16.to_bits()
+                    || (m_bf16.to_f32() == 0.0 && p_bf16.to_f32() == 0.0)
+            }
+            SafetensorsDType::F16 => {
+                let m_f16 = half::f16::from_f32(m);
+                let p_f16 = half::f16::from_f32(p);
+                m_f16.to_bits() == p_f16.to_bits()
+                    || (m_f16.to_f32() == 0.0 && p_f16.to_f32() == 0.0)
+            }
+        };
+        if !matches {
+            return Err(TrainingContractError::CorruptCheckpoint {
+                path: "optimizer_state.safetensors".to_string(),
+                reason: format!(
+                    "master parameter `{param_key}` at index {idx} ({m}) disagrees with PEFT {} value ({p})",
+                    peft_dtype.as_str()
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn checked_shape_elems(shape: &[usize], name: &str) -> Result<usize, TrainingContractError> {
@@ -1332,6 +1491,122 @@ mod tests {
             Err(TrainingContractError::CorruptCheckpoint { reason, .. })
                 if reason.contains("negative second-moment")
         ));
+    }
+
+    #[test]
+    fn adamw_state_with_master_params_roundtrips_and_verifies_peft_rounding() {
+        let key_a = "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight";
+        let key_b = "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_B.weight";
+        let entries = vec![
+            AdamWMomentEntry {
+                param_key: key_a.to_string(),
+                shape: vec![2, 3],
+                m: vec![0.1, -0.2, 0.3, -0.4, 0.5, -0.6],
+                v: vec![0.01, 0.02, 0.03, 0.04, 0.05, 0.06],
+            },
+            AdamWMomentEntry {
+                param_key: key_b.to_string(),
+                shape: vec![4, 2],
+                m: vec![1.0, -1.0, 0.25, -0.25, 0.5, -0.5, 0.75, -0.75],
+                v: vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
+            },
+        ];
+        let mut expected_shapes = BTreeMap::new();
+        expected_shapes.insert(key_a.to_string(), vec![2, 3]);
+        expected_shapes.insert(key_b.to_string(), vec![4, 2]);
+
+        // Values deliberately carry sub-BF16 F32 precision so rounding loses bits.
+        let mut master = BTreeMap::new();
+        master.insert(
+            key_a.to_string(),
+            vec![
+                0.123_456_79,
+                -0.000_123_45,
+                0.333_333_34,
+                -0.777_777_8,
+                0.000_019_53,
+                -0.0,
+            ],
+        );
+        master.insert(
+            key_b.to_string(),
+            vec![
+                0.001_234_56,
+                -0.009_876_54,
+                0.012_345_67,
+                -0.045_678_9,
+                0.098_765_43,
+                -0.065_432_1,
+                0.003_141_59,
+                -0.002_718_28,
+            ],
+        );
+
+        let bytes =
+            encode_adamw_state_with_master_params_safetensors(3, &entries, Some(&master)).unwrap();
+        let decoded = decode_adamw_state_safetensors(&bytes, &expected_shapes, Some(3)).unwrap();
+        assert_eq!(decoded.optimizer_step, 3);
+        assert_eq!(decoded.master_params, Some(master.clone()));
+
+        // Verify BF16-rounded PEFT values match lossless F32 master values cleanly.
+        let peft_bf16_a: Vec<f32> = master[key_a]
+            .iter()
+            .map(|&v| half::bf16::from_f32(v).to_f32())
+            .collect();
+        assert_ne!(
+            peft_bf16_a, master[key_a],
+            "test fixture must lose precision in BF16"
+        );
+        verify_master_matches_peft_values(
+            key_a,
+            &master[key_a],
+            &peft_bf16_a,
+            SafetensorsDType::BF16,
+        )
+        .unwrap();
+
+        // Any divergence beyond BF16 rounding is refused fail-closed.
+        let mut tampered_peft = peft_bf16_a.clone();
+        tampered_peft[0] = half::bf16::from_f32(0.5).to_f32();
+        assert!(matches!(
+            verify_master_matches_peft_values(
+                key_a,
+                &master[key_a],
+                &tampered_peft,
+                SafetensorsDType::BF16,
+            ),
+            Err(TrainingContractError::CorruptCheckpoint { .. })
+        ));
+
+        // Partial master coverage (missing one key) refused on encode.
+        let mut partial_master = master.clone();
+        partial_master.remove(key_b);
+        assert!(matches!(
+            encode_adamw_state_with_master_params_safetensors(3, &entries, Some(&partial_master)),
+            Err(TrainingContractError::InvalidField { .. })
+        ));
+
+        // Extra master key refused on encode.
+        let mut extra_master = master.clone();
+        extra_master.insert("stray.weight".to_string(), vec![1.0]);
+        assert!(matches!(
+            encode_adamw_state_with_master_params_safetensors(3, &entries, Some(&extra_master)),
+            Err(TrainingContractError::InvalidField { .. })
+        ));
+
+        // NaN in master params refused on encode.
+        let mut nan_master = master.clone();
+        nan_master.get_mut(key_a).unwrap()[0] = f32::NAN;
+        assert!(matches!(
+            encode_adamw_state_with_master_params_safetensors(3, &entries, Some(&nan_master)),
+            Err(TrainingContractError::InvalidField { .. })
+        ));
+
+        // Moment-only file still decodes with `master_params == None`.
+        let moment_only = encode_adamw_state_safetensors(3, &entries).unwrap();
+        let decoded_legacy =
+            decode_adamw_state_safetensors(&moment_only, &expected_shapes, Some(3)).unwrap();
+        assert_eq!(decoded_legacy.master_params, None);
     }
 
     #[test]
