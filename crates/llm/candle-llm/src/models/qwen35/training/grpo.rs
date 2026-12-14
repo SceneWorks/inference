@@ -13,13 +13,13 @@ use candle_layers::gen_core::exec_policy::ExecPolicy;
 use core_llm::training::{
     checkpoint_artifact_dirs, grpo_logprob_temperature, next_grpo_policy_version,
     read_and_validate_resume, sha256_bytes_hex, validate_grpo_job_and_bundle,
-    validate_grpo_resume_invariants, verify_resume_peft_binding, write_cancelled_resume_unique,
-    write_committed_resume, write_peft_adapter, CommittedResumeReceipt, GrpoGroupEligibility,
-    GrpoGroupStepRecord, GrpoJobOptions, GrpoJobReport, GrpoJobStatus, GrpoProvenanceAccumulator,
-    GrpoProvenanceReport, GrpoResourceProvenance, NativeTrainingJobSpec, PeftExportConfig,
-    PeftExportReceipt, PolicyIdentity, PolicyResumeState, ResumeWriteInput, RngResumeState,
-    RolloutInterchangeBundle, TrainingContractError, TrainingMetricsSnapshot,
-    TrainingObjectiveKind, TrainingRngCursor, RESUME_OPTIMIZER_FILENAME,
+    validate_grpo_job_spec, validate_grpo_resume_invariants, verify_resume_peft_binding,
+    write_cancelled_resume_unique, write_committed_resume, write_peft_adapter,
+    CommittedResumeReceipt, GrpoGroupEligibility, GrpoGroupStepRecord, GrpoJobOptions,
+    GrpoJobReport, GrpoJobStatus, GrpoProvenanceAccumulator, GrpoProvenanceReport,
+    GrpoResourceProvenance, NativeTrainingJobSpec, PeftExportConfig, PeftExportReceipt,
+    PolicyIdentity, PolicyResumeState, ResumeWriteInput, RngResumeState, RolloutInterchangeBundle,
+    TrainingContractError, TrainingMetricsSnapshot, TrainingRngCursor, RESUME_OPTIMIZER_FILENAME,
 };
 
 use super::super::Qwen35Model;
@@ -78,16 +78,15 @@ where
         u32,
     ) -> TrainingResult<Option<RolloutInterchangeBundle>>,
 {
-    options.validate()?;
-    job.validate()?;
-    if job.objective != TrainingObjectiveKind::Grpo || job.grpo.is_none() {
-        return Err(QwenTrainingError::Contract(
-            TrainingContractError::InvalidJobSpec {
-                reason: "run_grpo_job_from_snapshot requires objective `grpo` and `job.grpo`"
+    if policy == BaseDtypePolicy::AllowF32ProofBase && !job.base.proof_base {
+        return Err(QwenTrainingError::NonBf16Base {
+            reason:
+                "BaseDtypePolicy::AllowF32ProofBase is only permitted when job.base.proof_base=true"
                     .to_string(),
-            },
-        ));
+        });
     }
+    options.validate()?;
+    validate_grpo_job_spec(job)?;
 
     let (model, estimate) = load_qwen_for_training(
         snapshot_dir,
@@ -154,27 +153,15 @@ where
         u32,
     ) -> TrainingResult<Option<RolloutInterchangeBundle>>,
 {
-    options.validate()?;
-    job.validate()?;
-    if job.objective != TrainingObjectiveKind::Grpo {
-        return Err(QwenTrainingError::Contract(
-            TrainingContractError::InvalidJobSpec {
-                reason: format!(
-                    "GRPO runner requires objective `grpo`, got `{:?}`",
-                    job.objective
-                ),
-            },
-        ));
+    if policy == BaseDtypePolicy::AllowF32ProofBase && !job.base.proof_base {
+        return Err(QwenTrainingError::NonBf16Base {
+            reason:
+                "BaseDtypePolicy::AllowF32ProofBase is only permitted when job.base.proof_base=true"
+                    .to_string(),
+        });
     }
-    let grpo = job
-        .grpo
-        .as_ref()
-        .ok_or_else(|| {
-            QwenTrainingError::Contract(TrainingContractError::InvalidJobSpec {
-                reason: "GRPO runner requires `job.grpo` specification".to_string(),
-            })
-        })?
-        .clone();
+    options.validate()?;
+    let grpo = validate_grpo_job_spec(job)?.clone();
     let job_identity_digest = job.identity_digest()?;
     validate_model_for_training(model, policy)?;
 
@@ -192,7 +179,7 @@ where
     ) = if let Some(src) = &options.resume_from {
         let bundle = read_and_validate_resume(&src.resume_dir, job)?;
         let peft_receipt = verify_resume_peft_binding(&src.peft_dir, &bundle)?;
-        validate_grpo_resume_invariants(&bundle, job)?;
+        validate_grpo_resume_invariants(&bundle, job, &options.initial_policy_version)?;
         let lora = load_lora_from_peft_dir(model, job, &src.peft_dir, policy)?;
         let opt_path = src.resume_dir.join(RESUME_OPTIMIZER_FILENAME);
         let opt_bytes = fs::read(&opt_path).map_err(|e| {
@@ -293,8 +280,6 @@ where
 
         let (validated_bundle, eligibility) =
             validate_grpo_job_and_bundle(job, &bundle, &expected_policy)?;
-        provenance_acc.record_bundle(&bundle);
-        groups_processed = groups_processed.saturating_add(1);
 
         let episode_ids: Vec<String> = bundle
             .episodes
@@ -308,6 +293,8 @@ where
                 group_id,
                 mean_reward,
             } => {
+                provenance_acc.record_bundle(&bundle);
+                groups_processed = groups_processed.saturating_add(1);
                 policy_state.flat_reward_groups = policy_state.flat_reward_groups.saturating_add(1);
                 step_records.push(GrpoGroupStepRecord {
                     step: optimizer.step_count(),
@@ -419,10 +406,14 @@ where
                                 accum_grads.insert(key, next);
                             }
                         }
+                        drop(turn_out);
+                        super::trim_cuda_mem_pool(&model.device);
                     }
                 }
 
                 if cancelled_mid_group || options.cancel.is_cancelled() {
+                    drop(accum_grads);
+                    super::trim_cuda_mem_pool(&model.device);
                     let cancelled_dir =
                         record_cancelled_grpo_marker(options, job, last_committed.as_ref())?;
                     status = GrpoJobStatus::Cancelled {
@@ -433,6 +424,11 @@ where
                 }
 
                 let opt_out = optimizer.apply_step(&lora, &accum_grads)?;
+                drop(accum_grads);
+                super::trim_cuda_mem_pool(&model.device);
+
+                provenance_acc.record_bundle(&bundle);
+                groups_processed = groups_processed.saturating_add(1);
                 let completed_step = opt_out.optimizer_step;
                 rng.set_step_cursor(u64::from(completed_step));
 
@@ -492,6 +488,7 @@ where
                     let payloads = lora.export_peft_payloads_with_dtype(options.export_dtype)?;
                     let peft_receipt =
                         write_peft_adapter(&peft_dir, &peft_export_config, &geometry, &payloads)?;
+                    drop(payloads);
                     let opt_bytes = optimizer.to_safetensors_bytes()?;
                     let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
                     let committed_rng_state = rng.state();
@@ -506,6 +503,8 @@ where
                     };
                     let resume_receipt =
                         write_committed_resume(&resume_dir, job, &peft_receipt, &resume_input)?;
+                    drop(resume_input);
+                    super::trim_cuda_mem_pool(&model.device);
                     active_adapter_digest = Some(peft_receipt.adapter_digest.clone());
                     last_committed = Some(LastCommittedGrpoSnapshot {
                         step: completed_step,
@@ -660,7 +659,7 @@ mod tests {
         DevWorksGrpoTaskSpec, EpisodeOutcomeKind, GrpoSpec, GrpoTurnReferenceInput,
         LoraTrainingSpec, OptimizerSpec, ResumeSource, RewardRecord, RolloutEpisode, RolloutTurn,
         SamplingSupport, SamplingSupportKind, TaskIdentity, TemplateIdentity, TrainingBaseFamily,
-        TrainingBaseSpec, TrainingCancelFlag, TrainingDestinationKind,
+        TrainingBaseSpec, TrainingCancelFlag, TrainingDestinationKind, TrainingObjectiveKind,
         NATIVE_TRAINING_JOB_SCHEMA_VERSION, QWEN4_OFFICIAL_BASE_CONFIG_SHA256,
         ROLLOUT_INTERCHANGE_SCHEMA_VERSION,
     };
@@ -901,9 +900,17 @@ mod tests {
 
     #[test]
     fn candle_grpo_options_and_resume_invariants_refusal_contract() {
+        use core_llm::adapter::SafetensorsHeader;
+        use core_llm::training::{
+            CheckpointStatus, ResumeManifest, ResumeState, ValidatedResumeBundle,
+            NATIVE_RESUME_STATE_SCHEMA_VERSION,
+        };
+
         let tmp = tempfile::tempdir().unwrap();
         let dir_a = tmp.path().join("a");
         let dir_b = tmp.path().join("b");
+        let dir_c = tmp.path().join("c");
+        let dir_d = tmp.path().join("d");
         let opts_overlap = GrpoJobOptions {
             peft_output_dir: dir_a.clone(),
             resume_output_dir: dir_a.clone(),
@@ -916,6 +923,35 @@ mod tests {
         assert!(matches!(
             opts_overlap.validate(),
             Err(TrainingContractError::OverlappingArtifactDirectories { .. })
+        ));
+        let opts_resume_overlap = GrpoJobOptions {
+            peft_output_dir: dir_a.clone(),
+            resume_output_dir: dir_b.clone(),
+            resume_from: Some(ResumeSource {
+                peft_dir: dir_c.clone(),
+                resume_dir: dir_b.clone(),
+            }),
+            checkpoint_every_steps: 1,
+            export_dtype: SafetensorsDType::F32,
+            cancel: TrainingCancelFlag::new(),
+            initial_policy_version: "pol-v0".to_string(),
+        };
+        assert!(matches!(
+            opts_resume_overlap.validate(),
+            Err(TrainingContractError::OverlappingArtifactDirectories { .. })
+        ));
+        let opts_bad_cadence = GrpoJobOptions {
+            peft_output_dir: dir_a.clone(),
+            resume_output_dir: dir_b.clone(),
+            resume_from: None,
+            checkpoint_every_steps: 0,
+            export_dtype: SafetensorsDType::F32,
+            cancel: TrainingCancelFlag::new(),
+            initial_policy_version: "pol-v0".to_string(),
+        };
+        assert!(matches!(
+            opts_bad_cadence.validate(),
+            Err(TrainingContractError::InvalidJobSpec { .. })
         ));
         let opts_bad_dtype = GrpoJobOptions {
             peft_output_dir: dir_a,
@@ -930,6 +966,141 @@ mod tests {
             opts_bad_dtype.validate(),
             Err(TrainingContractError::InvalidJobSpec { .. })
         ));
+
+        // Exercise validate_grpo_resume_invariants including initial_policy_version binding.
+        let tpl = sample_template();
+        let job = NativeTrainingJobSpec {
+            schema_version: NATIVE_TRAINING_JOB_SCHEMA_VERSION.to_string(),
+            job_id: "candle-grpo-resume-contract".to_string(),
+            objective: TrainingObjectiveKind::Grpo,
+            base: TrainingBaseSpec {
+                family: TrainingBaseFamily::Qwen4Moe,
+                repo_id: "proof/qwen4-tiny".to_string(),
+                revision: "rev-1".to_string(),
+                config_sha256: hex_sha('3'),
+                build_dtype: "bf16".to_string(),
+                proof_base: true,
+            },
+            lora: all_qwen4_lora_spec(2, 4.0),
+            template: tpl.clone(),
+            dataset_digest: hex_sha('a'),
+            interchange_schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
+            producer_revision: "rev-test".to_string(),
+            optimizer: OptimizerSpec {
+                lr: 1e-4,
+                beta1: 0.9,
+                beta2: 0.999,
+                eps: 1e-8,
+                weight_decay: 0.0,
+                max_grad_norm: 1.0,
+                grad_accum_steps: 1,
+            },
+            grpo: Some(GrpoSpec {
+                group_size: 2,
+                clip_eps_low: 0.2,
+                clip_eps_high: 0.2,
+                kl_beta: 0.01,
+                reward_std_eps: 1e-8,
+                allow_budget_exhausted: false,
+            }),
+            seed: 7,
+            max_steps: 2,
+            max_seq_len: 32,
+            memory_budget_bytes: 8u64 << 30,
+        };
+        let resume_bundle = ValidatedResumeBundle {
+            resume_dir: dir_d,
+            manifest: ResumeManifest {
+                schema_version: NATIVE_RESUME_STATE_SCHEMA_VERSION.to_string(),
+                checkpoint_digest: format!("sha256:{}", hex_sha('4')),
+                files: BTreeMap::new(),
+            },
+            state: ResumeState {
+                schema_version: NATIVE_RESUME_STATE_SCHEMA_VERSION.to_string(),
+                status: CheckpointStatus::Committed,
+                job_identity_digest: job.identity_digest().unwrap(),
+                base: job.base.clone(),
+                template: tpl,
+                dataset_digest: job.dataset_digest.clone(),
+                step: 1,
+                optimizer_step: 1,
+                policy_version: "pol-v0-step-1".to_string(),
+                adapter_digest: format!("sha256:{}", hex_sha('5')),
+                peft_weights_sha256: hex_sha('6'),
+                peft_config_sha256: hex_sha('7'),
+                rng_state: RngResumeState {
+                    seed: 7,
+                    step_cursor: 1,
+                    draw_counter: 2,
+                    stream_version: "splitmix64-v1".to_string(),
+                },
+                metrics: TrainingMetricsSnapshot {
+                    loss: 0.1,
+                    mean_reward: Some(0.5),
+                    kl_divergence: Some(0.01),
+                    grad_norm: 0.5,
+                    tokens_processed: 8,
+                },
+            },
+            policy_state: PolicyResumeState {
+                policy_version: "pol-v0-step-1".to_string(),
+                accepted_groups: 1,
+                rejected_groups: 0,
+                flat_reward_groups: 0,
+                last_committed_group_ids: vec!["grp-1".to_string()],
+                last_committed_episode_ids: vec!["ep-0".to_string(), "ep-1".to_string()],
+            },
+            optimizer_header: SafetensorsHeader {
+                header_len: 2,
+                file_len: 10,
+                metadata: BTreeMap::new(),
+                tensors: BTreeMap::new(),
+            },
+        };
+        validate_grpo_resume_invariants(&resume_bundle, &job, "pol-v0").unwrap();
+        assert!(matches!(
+            validate_grpo_resume_invariants(&resume_bundle, &job, "wrong-initial"),
+            Err(TrainingContractError::ConflictingPolicyIdentity { .. })
+        ));
+
+        // Guard invalid temperature (including subnormal f32 overflow) and invalid token_denom.
+        let logits = Tensor::from_vec(vec![0.1f32, 0.2, 0.3, 0.4], (1, 4), &Device::Cpu).unwrap();
+        for bad_temp in [0.0f64, -0.5, f64::NAN, f64::INFINITY, 1e-40_f64] {
+            assert!(matches!(
+                candle_grpo_surrogate_and_kl_loss_tensors(
+                    &logits,
+                    &[1],
+                    &[-1.0],
+                    None,
+                    &[1.0],
+                    bad_temp,
+                    1.0,
+                    0.2,
+                    0.2,
+                    0.0,
+                    1.0
+                ),
+                Err(QwenTrainingError::InvalidBatch { .. })
+            ));
+        }
+        for bad_denom in [0.0f64, -2.0, f64::NAN, f64::INFINITY] {
+            assert!(matches!(
+                candle_grpo_surrogate_and_kl_loss_tensors(
+                    &logits,
+                    &[1],
+                    &[-1.0],
+                    None,
+                    &[1.0],
+                    1.0,
+                    1.0,
+                    0.2,
+                    0.2,
+                    0.0,
+                    bad_denom
+                ),
+                Err(QwenTrainingError::InvalidBatch { .. })
+            ));
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1219,7 +1390,7 @@ mod tests {
             base: job_base.clone(),
             lora: lora.clone(),
             template: tpl.clone(),
-            dataset_digest: hex_sha('d'),
+            dataset_digest: hex_sha('a'),
             interchange_schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
             producer_revision: "sw-7299-ref".to_string(),
             optimizer: OptimizerSpec {
@@ -1609,9 +1780,115 @@ mod tests {
         )
         .unwrap();
         assert_eq!(full_report.optimizer_steps_completed, 2);
+        assert!(
+            full_report.step_records[0].mean_kl < 1e-6,
+            "{label}: step 1 init lora_B==0 should have ~0 KL vs frozen ref, got {}",
+            full_report.step_records[0].mean_kl
+        );
+        assert!(
+            full_report.step_records[1].mean_kl > 0.0,
+            "{label}: step 2 must have positive KL proving frozen base ref diverges from updated LoRA, got {}",
+            full_report.step_records[1].mean_kl
+        );
 
         let step1_peft = tmp.path().join("peft-2step-full.step-000001");
         let step1_resume = tmp.path().join("resume-2step-full.step-000001");
+
+        // Enforce job.base.proof_base when BaseDtypePolicy::AllowF32ProofBase is passed.
+        let mut non_proof_job = job1.clone();
+        non_proof_job.base = match family {
+            TrainingBaseFamily::Qwen4Moe => TrainingBaseSpec::official_qwen4(),
+            TrainingBaseFamily::Qwen38Dense => TrainingBaseSpec::official_qwen38(),
+        };
+        assert!(!non_proof_job.base.proof_base);
+        assert!(matches!(
+            run_grpo_job_on_model(
+                &model,
+                &non_proof_job,
+                std::slice::from_ref(&ref_group),
+                &GrpoJobOptions {
+                    peft_output_dir: tmp.path().join("peft-non-proof"),
+                    resume_output_dir: tmp.path().join("resume-non-proof"),
+                    resume_from: None,
+                    checkpoint_every_steps: 1,
+                    export_dtype: SafetensorsDType::F32,
+                    cancel: TrainingCancelFlag::new(),
+                    initial_policy_version: init_policy.policy_version.clone(),
+                },
+                BaseDtypePolicy::AllowF32ProofBase,
+            ),
+            Err(QwenTrainingError::NonBf16Base { .. })
+        ));
+
+        // Resuming with mismatched initial_policy_version fails closed with ConflictingPolicyIdentity.
+        assert!(matches!(
+            run_grpo_job_on_model_with_provider(
+                &model,
+                &job2,
+                &GrpoJobOptions {
+                    peft_output_dir: tmp.path().join("peft-2step-bad-pv"),
+                    resume_output_dir: tmp.path().join("resume-2step-bad-pv"),
+                    resume_from: Some(ResumeSource {
+                        peft_dir: step1_peft.clone(),
+                        resume_dir: step1_resume.clone(),
+                    }),
+                    checkpoint_every_steps: 1,
+                    export_dtype: SafetensorsDType::F32,
+                    cancel: TrainingCancelFlag::new(),
+                    initial_policy_version: "mismatched-base-policy".to_string(),
+                },
+                policy_dtype,
+                0,
+                |_policy, _rng, _ordinal| Ok(None),
+            ),
+            Err(QwenTrainingError::Contract(
+                TrainingContractError::ConflictingPolicyIdentity { .. }
+            ))
+        ));
+
+        // Mid-group cancellation (triggered inside provider before turn loop) must NOT pollute
+        // `groups_processed` or `report.provenance`.
+        let mid_cancel_flag = TrainingCancelFlag::new();
+        let mid_cancel_report = run_grpo_job_on_model_with_provider(
+            &model,
+            &job2,
+            &GrpoJobOptions {
+                peft_output_dir: tmp.path().join("peft-2step-mid-cancel"),
+                resume_output_dir: tmp.path().join("resume-2step-mid-cancel"),
+                resume_from: Some(ResumeSource {
+                    peft_dir: step1_peft.clone(),
+                    resume_dir: step1_resume.clone(),
+                }),
+                checkpoint_every_steps: 1,
+                export_dtype: SafetensorsDType::F32,
+                cancel: mid_cancel_flag.clone(),
+                initial_policy_version: init_policy.policy_version.clone(),
+            },
+            policy_dtype,
+            0,
+            |policy, _rng, _ordinal| {
+                mid_cancel_flag.cancel();
+                Ok(Some(build_fixed_reference_group(
+                    label,
+                    policy,
+                    &task,
+                    vocab,
+                    [0.0, 1.0],
+                    "grp-mid-cancel",
+                )))
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            mid_cancel_report.status,
+            GrpoJobStatus::Cancelled {
+                last_committed_step: 1,
+                ..
+            }
+        ));
+        assert_eq!(mid_cancel_report.groups_processed, 0);
+        assert_eq!(mid_cancel_report.provenance.sampling.total_episodes, 0);
+        assert!(mid_cancel_report.step_records.is_empty());
 
         // Cancel immediately after resuming from step 1 -> cancelled marker refused by resume reader.
         let cancel_flag = TrainingCancelFlag::new();
@@ -1925,7 +2202,7 @@ mod tests {
             },
             lora: all_qwen4_lora_spec(2, 4.0),
             template: policy.template.clone(),
-            dataset_digest: bundle.canonical_digest().unwrap(),
+            dataset_digest: bundle.dataset_manifest_digest.clone(),
             interchange_schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
             producer_revision: "sw-7299-closed-loop-v1".to_string(),
             optimizer: OptimizerSpec {
@@ -2056,12 +2333,17 @@ mod tests {
                 &format!("grp-qwen4-35b-cuda-{attempt}"),
                 "qwen4-35b-cuda-grpo-pol-v0",
                 4,
-                48,
+                96,
                 &mut sampler_rng,
             );
             let scores: Vec<f64> = bundle.episodes.iter().map(|e| e.reward.score).collect();
+            let gen_lens: Vec<usize> = bundle
+                .episodes
+                .iter()
+                .map(|e| e.turns[0].sampled_token_ids.len())
+                .collect();
             println!(
-                "[candle-cuda-qwen4-35b-grpo] sampled group attempt {attempt}: scores={scores:?}"
+                "[candle-cuda-qwen4-35b-grpo] sampled group attempt {attempt}: scores={scores:?} gen_lens={gen_lens:?}"
             );
             let elig = core_llm::training::validate_grpo_group(
                 &bundle.episodes,
@@ -2081,6 +2363,7 @@ mod tests {
         }
         drop(base_provider);
         sync_candle_device(&device).unwrap();
+        crate::tp::trim_cuda_mem_pools(std::slice::from_ref(&device));
 
         let bundle = eligible_bundle
             .expect("Qwen4-35B-A3B CUDA closed-loop sampling must produce an eligible non-flat group within 3 attempts");
@@ -2094,7 +2377,7 @@ mod tests {
             base: TrainingBaseSpec::official_qwen4(),
             lora: all_qwen4_lora_spec(8, 16.0),
             template: policy.template.clone(),
-            dataset_digest: bundle.canonical_digest().unwrap(),
+            dataset_digest: bundle.dataset_manifest_digest.clone(),
             interchange_schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
             producer_revision: "sw-7299-closed-loop-v1".to_string(),
             optimizer: OptimizerSpec {
@@ -2167,33 +2450,44 @@ mod tests {
         assert!(report.step_records[0].grad_norm > 0.0);
         assert_peft_dir_clean(&peft_dir);
 
-        // Verify exported LoRA B factors moved off zero before dropping training model.
-        let trained_lora =
-            load_lora_from_peft_dir(&model, &job, &peft_dir, BaseDtypePolicy::Bf16Only).unwrap();
+        // Drop the 67.7 GiB training model and trim CUDA pools BEFORE auditing exported LoRA B
+        // factors on CPU or loading the serving provider on CUDA.
+        drop(model);
+        sync_candle_device(&device).unwrap();
+        crate::tp::trim_cuda_mem_pools(std::slice::from_ref(&device));
+
+        // Verify exported LoRA B factors moved off zero on CPU without allocating extra CUDA VRAM.
+        let exported_tensors = candle_core::safetensors::load(
+            peft_dir.join("adapter_model.safetensors"),
+            &Device::Cpu,
+        )
+        .expect("load exported PEFT safetensors on CPU");
+        let mut b_tensor_count = 0usize;
         let mut b_norm_sq = 0.0f64;
-        for target in trained_lora.targets() {
-            let vals = target
-                .lora_b
-                .as_tensor()
-                .to_device(&Device::Cpu)
-                .unwrap()
-                .to_dtype(DType::F32)
-                .unwrap()
-                .flatten_all()
-                .unwrap()
-                .to_vec1::<f32>()
-                .unwrap();
-            for v in vals {
-                b_norm_sq += f64::from(v) * f64::from(v);
+        for (name, tensor) in &exported_tensors {
+            if name.ends_with(".lora_B.weight") || name.ends_with(".lora_B") {
+                b_tensor_count += 1;
+                let vals = tensor
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                for v in vals {
+                    b_norm_sq += f64::from(v) * f64::from(v);
+                }
             }
         }
+        assert!(
+            b_tensor_count > 0,
+            "exported PEFT safetensors must contain LoRA B tensors"
+        );
         assert!(
             b_norm_sq.sqrt() > 0.0,
             "GRPO update must mutate LoRA B factors away from zero"
         );
-        drop(trained_lora);
-        drop(model);
-        sync_candle_device(&device).unwrap();
+        drop(exported_tensors);
 
         // Phase 3: Load exported PEFT checkpoint in serving candle_llm::LlamaProvider on CUDA and generate!
         let cfg_sha = sha256_file_hex(&snapshot_dir.join("config.json")).unwrap();
@@ -2236,6 +2530,7 @@ mod tests {
         );
         drop(adapted_provider);
         sync_candle_device(&device).unwrap();
+        crate::tp::trim_cuda_mem_pools(std::slice::from_ref(&device));
 
         #[cfg(feature = "model-inference-proof")]
         println!(

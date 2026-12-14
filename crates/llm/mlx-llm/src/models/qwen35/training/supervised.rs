@@ -815,6 +815,8 @@ fn run_supervised_lora_job_on_model_with_hook(
             reason: "grad_accum_steps produced zero accumulated gradients".to_string(),
         })?;
         let opt_out = optimizer.apply_step(session.plan(), &mut params, &grads)?;
+        drop(grads);
+        mlx_rs::memory::clear_cache();
 
         let completed_step = step_idx + 1;
         rng.set_step_cursor(u64::from(completed_step));
@@ -855,6 +857,8 @@ fn run_supervised_lora_job_on_model_with_hook(
                 &session.plan().geometry,
                 &payloads,
             )?;
+            drop(payloads);
+            mlx_rs::memory::clear_cache();
             let opt_bytes = optimizer.to_safetensors_bytes(session.plan())?;
             let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
             let committed_rng_state = rng.state();
@@ -876,6 +880,8 @@ fn run_supervised_lora_job_on_model_with_hook(
             };
             let resume_receipt =
                 write_committed_resume(&resume_dir, job, &peft_receipt, &resume_input)?;
+            drop(resume_input);
+            mlx_rs::memory::clear_cache();
             last_committed = Some(LastCommittedSnapshot {
                 step: completed_step,
                 optimizer_step: committed_optimizer_step,
@@ -2577,7 +2583,7 @@ mod tests {
             "Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920",
             "qwen4-35b-a3b",
             TrainingBaseSpec::official_qwen4(),
-            all_qwen4_lora_spec(8, 16.0),
+            all_qwen4_lora_spec(4, 8.0),
         );
         #[cfg(feature = "model-inference-proof")]
         println!(

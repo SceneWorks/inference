@@ -317,7 +317,7 @@ pub use training::{
     processed_log_probs_f64, processed_token_logprob_f64, read_and_validate_resume,
     read_and_validate_resume_with_pins, sample_processed_with_logprob, sha256_bytes_hex,
     sha256_file_hex, tensor_key_indicates_quantization, validate_grpo_group,
-    validate_grpo_job_and_bundle, validate_grpo_resume_invariants,
+    validate_grpo_job_and_bundle, validate_grpo_job_spec, validate_grpo_resume_invariants,
     validate_supervised_dataset_for_job, verify_resume_peft_binding, write_cancelled_resume,
     write_committed_resume, write_peft_adapter, AdamWMomentEntry, CheckpointStatus,
     CommittedResumeReceipt, DataPermissionBinding, DatasetSplitKind, DecodedAdamWState,

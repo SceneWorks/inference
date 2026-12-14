@@ -1636,6 +1636,13 @@ impl<'a> QwenTrainingSession<'a> {
             unreachable!("validated in constructor");
         };
         let g = sampled_ids.len();
+        if !temperature.is_finite() || temperature <= 0.0 || !(1.0f32 / temperature).is_finite() {
+            return Err(QwenTrainingError::InvalidBatch {
+                reason: format!(
+                    "GRPO ref temperature must be finite, > 0, and have finite f32 reciprocal, got {temperature}"
+                ),
+            });
+        }
         if prompt_len == 0 || g == 0 || prompt_len - 1 + g != input_ids.len() {
             return Err(QwenTrainingError::InvalidBatch {
                 reason: format!(
@@ -1865,6 +1872,7 @@ impl<'a> QwenTrainingSession<'a> {
                 grad_chunks.push(chunk_grad);
                 offset += len;
             }
+            drop(h_last);
 
             let refs: Vec<&Array> = grad_chunks.iter().collect();
             let cotangent = if refs.len() == 1 {
@@ -1950,6 +1958,35 @@ pub fn mlx_grpo_surrogate_and_kl_loss_tensors(
     kl_beta: f32,
     token_denom: f32,
 ) -> Result<MlxGrpoLossTensors, QwenTrainingError> {
+    if !temperature.is_finite() || temperature <= 0.0 || !(1.0f32 / temperature).is_finite() {
+        return Err(QwenTrainingError::InvalidBatch {
+            reason: format!(
+                "GRPO temperature must be finite, > 0, and have finite f32 reciprocal, got {temperature}"
+            ),
+        });
+    }
+    if !token_denom.is_finite() || token_denom <= 0.0 {
+        return Err(QwenTrainingError::InvalidBatch {
+            reason: format!("GRPO token_denom must be finite and > 0, got {token_denom}"),
+        });
+    }
+    if !advantage.is_finite()
+        || !clip_eps_low.is_finite()
+        || !clip_eps_high.is_finite()
+        || !kl_beta.is_finite()
+        || kl_beta < 0.0
+    {
+        return Err(QwenTrainingError::InvalidBatch {
+            reason: format!(
+                "GRPO scalar hyperparameters must be finite (adv={advantage}, eps_low={clip_eps_low}, eps_high={clip_eps_high}, kl_beta={kl_beta})"
+            ),
+        });
+    }
+    if kl_beta > 0.0 && ref_logprobs.is_none() {
+        return Err(QwenTrainingError::InvalidBatch {
+            reason: "ref_logprobs required when kl_beta > 0".to_string(),
+        });
+    }
     let inv_temp = Array::from_f32(1.0f32 / temperature);
     let logits_f32 = multiply(&logits.as_dtype(Dtype::Float32)?, &inv_temp)?;
     let lp = log_softmax(&logits_f32, -1)?;

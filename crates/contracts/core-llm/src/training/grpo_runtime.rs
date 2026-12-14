@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -52,14 +52,23 @@ pub struct GrpoJobOptions {
 }
 
 impl GrpoJobOptions {
-    /// Validate pairwise directory disjointness, export dtype, and policy version before any
-    /// weights or rollout bundles are processed.
+    /// Validate pairwise directory disjointness, checkpoint cadence, export dtype, and policy
+    /// version before any weights or rollout bundles are processed.
     pub fn validate(&self) -> Result<(), TrainingContractError> {
         ensure_disjoint_artifact_dirs(&self.peft_output_dir, &self.resume_output_dir)?;
         require_non_empty(
             "grpo_options.initial_policy_version",
             &self.initial_policy_version,
         )?;
+        if self.checkpoint_every_steps != 1 {
+            return Err(TrainingContractError::InvalidJobSpec {
+                reason: format!(
+                    "online GRPO requires checkpoint_every_steps == 1 so every policy step commits \
+                     a serving adapter and advances active_adapter_digest, got {}",
+                    self.checkpoint_every_steps
+                ),
+            });
+        }
         if !matches!(
             self.export_dtype,
             SafetensorsDType::F32 | SafetensorsDType::BF16
@@ -265,7 +274,10 @@ impl GrpoProvenanceAccumulator {
                     .total_sampled_tokens
                     .saturating_add(turn.sampled_token_ids.len() as u64);
                 let prompt_len = turn.prompt_token_ids.len();
-                let trainable = turn.action_mask[prompt_len..]
+                let trainable = turn
+                    .action_mask
+                    .get(prompt_len..)
+                    .unwrap_or(&[])
                     .iter()
                     .filter(|&&b| b == 1)
                     .count() as u64;
@@ -305,13 +317,48 @@ impl GrpoProvenanceAccumulator {
     }
 }
 
+/// Fail-closed validation of GRPO-specific job requirements before loading weights or accepting
+/// rollout bundles:
+/// - `job.validate()`
+/// - `job.objective == TrainingObjectiveKind::Grpo`
+/// - `job.grpo.is_some()`
+/// - `job.optimizer.grad_accum_steps == 1` (multi-group gradient accumulation is unsupported for
+///   online per-group GRPO policy updates)
+pub fn validate_grpo_job_spec(
+    job: &NativeTrainingJobSpec,
+) -> Result<&super::job::GrpoSpec, TrainingContractError> {
+    job.validate()?;
+    if job.objective != TrainingObjectiveKind::Grpo {
+        return Err(TrainingContractError::InvalidJobSpec {
+            reason: format!(
+                "GRPO runner requires objective `grpo`, got `{:?}`",
+                job.objective
+            ),
+        });
+    }
+    if job.optimizer.grad_accum_steps != 1 {
+        return Err(TrainingContractError::InvalidJobSpec {
+            reason: format!(
+                "GRPO runner requires optimizer.grad_accum_steps == 1, got {}",
+                job.optimizer.grad_accum_steps
+            ),
+        });
+    }
+    job.grpo
+        .as_ref()
+        .ok_or_else(|| TrainingContractError::InvalidJobSpec {
+            reason: "GRPO runner requires `job.grpo` specification".to_string(),
+        })
+}
+
 /// Fail-closed validation of one [`RolloutInterchangeBundle`] forming a GRPO rollout group against
 /// `job` and the currently active `expected_policy`.
 ///
 /// Enforces:
-/// - `job.validate()`, `job.objective == TrainingObjectiveKind::Grpo`, `job.grpo.is_some()`
+/// - [`validate_grpo_job_spec`] (`objective == Grpo`, `grpo.is_some()`, `grad_accum_steps == 1`)
 /// - `bundle.split == DatasetSplitKind::Training` (`SealedFinal` returns
 ///   `SealedFinalSplitForbidden`; `Development` returns `PermissionDenied`)
+/// - `bundle.dataset_manifest_digest == job.dataset_digest` (`ConflictingDatasetIdentity`)
 /// - `bundle.validate(Some(expected_policy))` (schema version, data permissions, unique episode
 ///   IDs, exact base/template/adapter/policy-version match across every episode and turn)
 /// - `expected_policy.template` matches `job.template` and `expected_policy.base_*` matches
@@ -324,21 +371,7 @@ pub fn validate_grpo_job_and_bundle(
     bundle: &RolloutInterchangeBundle,
     expected_policy: &PolicyIdentity,
 ) -> Result<(ValidatedRolloutBundle, GrpoGroupEligibility), TrainingContractError> {
-    job.validate()?;
-    if job.objective != TrainingObjectiveKind::Grpo {
-        return Err(TrainingContractError::InvalidJobSpec {
-            reason: format!(
-                "GRPO runner requires objective `grpo`, got `{:?}`",
-                job.objective
-            ),
-        });
-    }
-    let grpo = job
-        .grpo
-        .as_ref()
-        .ok_or_else(|| TrainingContractError::InvalidJobSpec {
-            reason: "GRPO runner requires `job.grpo` specification".to_string(),
-        })?;
+    let grpo = validate_grpo_job_spec(job)?;
 
     match bundle.split {
         DatasetSplitKind::Training => {}
@@ -350,6 +383,19 @@ pub fn validate_grpo_job_and_bundle(
                 reason: "rollout split `development` is not permitted for GRPO training; only `training` split is admitted".to_string(),
             });
         }
+    }
+
+    let expected_dataset_digest =
+        super::normalize_sha256_hex("job.dataset_digest", &job.dataset_digest)?;
+    let found_dataset_digest = super::normalize_sha256_hex(
+        "bundle.dataset_manifest_digest",
+        &bundle.dataset_manifest_digest,
+    )?;
+    if found_dataset_digest != expected_dataset_digest {
+        return Err(TrainingContractError::ConflictingDatasetIdentity {
+            expected: expected_dataset_digest,
+            found: found_dataset_digest,
+        });
     }
 
     expected_policy.validate()?;
@@ -415,25 +461,22 @@ pub fn validate_grpo_job_and_bundle(
 }
 
 /// Enforce GRPO-trainer resume invariants on a validated [`ValidatedResumeBundle`]:
-/// - `job.objective == TrainingObjectiveKind::Grpo`
+/// - `job.objective == TrainingObjectiveKind::Grpo` and `job.optimizer.grad_accum_steps == 1`
 /// - `state.step < job.max_steps` (`InvalidJobSpec`)
 /// - `state.optimizer_step == state.step` (`CorruptCheckpoint`)
 /// - `state.rng_state.seed == job.seed` (`CorruptCheckpoint`)
 /// - `state.rng_state.step_cursor == u64::from(state.step)` (`CorruptCheckpoint`)
 /// - `policy_state.policy_version == state.policy_version` (`ConflictingPolicyIdentity`)
+/// - `policy_state.policy_version == next_grpo_policy_version(initial_policy_version, state.optimizer_step)`
+///   (`ConflictingPolicyIdentity`)
 /// - `policy_state.accepted_groups >= u64::from(state.optimizer_step)` (`CorruptCheckpoint`)
 pub fn validate_grpo_resume_invariants(
     bundle: &ValidatedResumeBundle,
     job: &NativeTrainingJobSpec,
+    initial_policy_version: &str,
 ) -> Result<(), TrainingContractError> {
-    if job.objective != TrainingObjectiveKind::Grpo {
-        return Err(TrainingContractError::InvalidJobSpec {
-            reason: format!(
-                "GRPO resume invariants require objective `grpo`, got `{:?}`",
-                job.objective
-            ),
-        });
-    }
+    validate_grpo_job_spec(job)?;
+    let initial_pv = require_non_empty("initial_policy_version", initial_policy_version)?;
     if bundle.state.step >= job.max_steps {
         return Err(TrainingContractError::InvalidJobSpec {
             reason: format!(
@@ -472,6 +515,13 @@ pub fn validate_grpo_resume_invariants(
     if bundle.policy_state.policy_version.trim() != bundle.state.policy_version.trim() {
         return Err(TrainingContractError::ConflictingPolicyIdentity {
             expected: bundle.state.policy_version.trim().to_string(),
+            found: bundle.policy_state.policy_version.trim().to_string(),
+        });
+    }
+    let expected_policy_version = next_grpo_policy_version(initial_pv, bundle.state.optimizer_step);
+    if bundle.policy_state.policy_version.trim() != expected_policy_version {
+        return Err(TrainingContractError::ConflictingPolicyIdentity {
+            expected: expected_policy_version,
             found: bundle.policy_state.policy_version.trim().to_string(),
         });
     }
@@ -704,6 +754,46 @@ impl Drop for ThrowawayDirGuard {
     }
 }
 
+fn validate_workspace_relative_path(rel_path: &str) -> Result<PathBuf, TrainingContractError> {
+    if rel_path.trim().is_empty() || rel_path.contains('\0') || rel_path.contains('\\') {
+        return Err(TrainingContractError::InvalidField {
+            field: "workspace_files".to_string(),
+            reason: format!(
+                "invalid workspace relative path `{rel_path}`: must be non-empty relative path without NUL or backslashes"
+            ),
+        });
+    }
+    let path = Path::new(rel_path);
+    let mut clean = PathBuf::new();
+    let mut count = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                clean.push(seg);
+                count += 1;
+            }
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => {
+                return Err(TrainingContractError::InvalidField {
+                    field: "workspace_files".to_string(),
+                    reason: format!(
+                        "workspace relative path `{rel_path}` contains forbidden path component `{comp:?}`"
+                    ),
+                });
+            }
+        }
+    }
+    if count == 0 {
+        return Err(TrainingContractError::InvalidField {
+            field: "workspace_files".to_string(),
+            reason: format!("workspace relative path `{rel_path}` has no path components"),
+        });
+    }
+    Ok(clean)
+}
+
 /// Evaluate one freshly sampled assistant completion inside a fresh throwaway tempdir workspace
 /// and emit a deterministic, content-addressed [`DevWorksRewardWitness`].
 ///
@@ -715,11 +805,18 @@ pub fn grade_devworks_episode_in_throwaway_workspace(
     assistant_text: &str,
     sampled_token_ids: &[u32],
 ) -> Result<DevWorksRewardWitness, TrainingContractError> {
+    // Validate every declared workspace path BEFORE creating or touching any files on disk.
+    let mut validated_files: Vec<(PathBuf, &str)> = Vec::with_capacity(spec.workspace_files.len());
+    for (rel_path, content) in &spec.workspace_files {
+        let clean_rel = validate_workspace_relative_path(rel_path)?;
+        validated_files.push((clean_rel, content.as_str()));
+    }
+
     let workspace = ThrowawayDirGuard::create()?;
 
     // Materialize immutable repository fixture files into the throwaway workspace.
-    for (rel_path, content) in &spec.workspace_files {
-        let target = workspace.path().join(rel_path);
+    for (clean_rel, content) in validated_files {
+        let target = workspace.path().join(clean_rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| TrainingContractError::Io {
                 path: parent.display().to_string(),
@@ -801,9 +898,40 @@ pub fn grade_devworks_episode_in_throwaway_workspace(
     })
 }
 
+fn extract_test_entry_strings<'a>(entry: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match entry {
+        serde_json::Value::String(s) => out.push(s.as_str()),
+        serde_json::Value::Object(map) => {
+            // Check canonical input keys first, then fall back to any string field in the test entry.
+            let mut found_named = false;
+            for key in ["input", "in", "case", "str", "text", "value"] {
+                if let Some(s) = map.get(key).and_then(|v| v.as_str()) {
+                    out.push(s);
+                    found_named = true;
+                }
+            }
+            if !found_named {
+                for v in map.values() {
+                    if let Some(s) = v.as_str() {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    out.push(s);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn evaluate_json_patch_rubric(candidate: &str, parser_src: &str) -> Vec<DevWorksRubricCheck> {
     let trimmed = candidate.trim();
-    let no_fence = !trimmed.contains("```") && trimmed.starts_with('{');
+    let no_fence = !trimmed.contains("```") && trimmed.starts_with('{') && trimmed.ends_with('}');
 
     // Attempt direct JSON parse first; fall back to balanced `{...}` extraction for partial credit.
     let exact_json = serde_json::from_str::<serde_json::Value>(trimmed)
@@ -820,93 +948,206 @@ fn evaluate_json_patch_rubric(candidate: &str, parser_src: &str) -> Vec<DevWorks
             None
         }
     });
+    let obj = extracted_json.as_ref().and_then(|v| v.as_object());
 
-    let c1_awarded = if no_fence { 0.15 } else { 0.0 };
-    let c2_awarded = if exact_json.is_some() {
-        0.25
-    } else if extracted_json.is_some() {
-        0.10
-    } else {
-        0.0
-    };
+    // 1. Formatting cleanliness (weight 0.10).
+    let c1_awarded = if no_fence { 0.10 } else { 0.0 };
 
-    let lower = trimmed.to_ascii_lowercase();
-    let has_parser_file = parser_src.contains("fn parse_i32")
-        && (extracted_json
-            .as_ref()
-            .and_then(|v| v.get("file"))
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| s.contains("src/parser.rs"))
-            || trimmed.contains("src/parser.rs"));
-    let has_symbol = extracted_json
+    // 2. Valid JSON object & exact schema keys {"file", "symbol", "fix", "tests"} (weight 0.20).
+    let required_keys = ["file", "symbol", "fix", "tests"];
+    let has_all_required_keys =
+        obj.is_some_and(|m| required_keys.iter().all(|k| m.contains_key(*k)));
+    let exact_schema_keys = exact_json
         .as_ref()
-        .and_then(|v| v.get("symbol").or_else(|| v.get("fn")))
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| s.contains("parse_i32"))
-        || trimmed.contains("parse_i32");
-    let c3_awarded =
-        (if has_parser_file { 0.10 } else { 0.0 }) + (if has_symbol { 0.10 } else { 0.0 });
-
-    let has_trim = lower.contains("trim()");
-    let has_parse = lower.contains("parse");
-    let c4_awarded = if has_trim && has_parse {
-        0.20
-    } else if has_trim || has_parse {
+        .and_then(|v| v.as_object())
+        .is_some_and(|m| {
+            m.len() == required_keys.len() && required_keys.iter().all(|k| m.contains_key(*k))
+        });
+    let c2_awarded = if exact_json.is_some() {
+        0.14 + if exact_schema_keys {
+            0.06
+        } else if has_all_required_keys {
+            0.03
+        } else {
+            0.0
+        }
+    } else if extracted_json.is_some() {
         0.08
     } else {
         0.0
     };
 
-    let has_neg_case = trimmed.contains('-') && trimmed.chars().any(|c| c.is_ascii_digit());
-    let has_ws_case = trimmed.contains("\" ")
-        || trimmed.contains(" \"")
-        || trimmed.contains("\\n")
-        || trimmed.contains("\\t");
-    let concise_bonus = trimmed.len() <= 160 && exact_json.is_some();
-    let c5_awarded = (if has_neg_case { 0.07 } else { 0.0 })
-        + (if has_ws_case { 0.07 } else { 0.0 })
-        + (if concise_bonus { 0.06 } else { 0.0 });
+    // 3. Structural target file and symbol verification against workspace src/parser.rs (weight 0.15).
+    let parser_has_fn = parser_src.contains("fn parse_i32");
+    let file_field = obj
+        .and_then(|m| m.get("file"))
+        .and_then(|v| v.as_str())
+        .map(str::trim);
+    let symbol_field = obj
+        .and_then(|m| m.get("symbol"))
+        .and_then(|v| v.as_str())
+        .map(str::trim);
+    let file_exact = parser_has_fn && file_field == Some("src/parser.rs");
+    let file_score = if file_exact {
+        0.075
+    } else if parser_has_fn && file_field.is_some_and(|s| s.contains("src/parser.rs")) {
+        0.04
+    } else if parser_has_fn && obj.is_none() && trimmed.contains("src/parser.rs") {
+        0.02
+    } else {
+        0.0
+    };
+    let symbol_exact = symbol_field == Some("parse_i32");
+    let symbol_score = if symbol_exact {
+        0.075
+    } else if symbol_field.is_some_and(|s| s.contains("parse_i32")) {
+        0.04
+    } else if obj.is_none() && trimmed.contains("parse_i32") {
+        0.02
+    } else {
+        0.0
+    };
+    let c3_awarded = file_score + symbol_score;
+
+    // 4. Structured "fix" string validation (weight 0.20).
+    let fix_str = obj
+        .and_then(|m| m.get("fix"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (fix_has_trim, fix_has_parse, c4_awarded) = if let Some(fix) = fix_str {
+        let fix_lower = fix.to_ascii_lowercase();
+        let has_trim = fix_lower.contains(".trim()") || fix_lower.contains("trim()");
+        let has_parse = fix_lower.contains(".parse");
+        let has_input_or_type = fix.contains("input") || fix.contains("i32");
+        let score = (if has_trim {
+            0.10
+        } else if fix_lower.contains("trim") {
+            0.04
+        } else {
+            0.0
+        }) + (if has_parse {
+            0.06
+        } else if fix_lower.contains("parse") {
+            0.03
+        } else {
+            0.0
+        }) + (if has_input_or_type { 0.04 } else { 0.0 });
+        (has_trim, has_parse, score)
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        let raw_partial = if lower.contains("trim()") && lower.contains("parse") {
+            0.03
+        } else {
+            0.0
+        };
+        (false, false, raw_partial)
+    };
+
+    // 5. Structured "tests" array verification: actual whitespace-padded integer and negative
+    //    integer cases rather than substring scans over raw text (weight 0.20).
+    let mut has_ws_test = false;
+    let mut has_neg_test = false;
+    let mut distinct_tests: BTreeSet<String> = BTreeSet::new();
+    let tests_is_array = obj
+        .and_then(|m| m.get("tests"))
+        .and_then(|v| v.as_array())
+        .is_some();
+    if let Some(tests) = obj.and_then(|m| m.get("tests")).and_then(|v| v.as_array()) {
+        for entry in tests {
+            if let Ok(canon) = serde_json::to_string(entry) {
+                distinct_tests.insert(canon);
+            }
+            let mut candidates = Vec::new();
+            extract_test_entry_strings(entry, &mut candidates);
+            for s in candidates {
+                let s_trimmed = s.trim();
+                if let Ok(parsed) = s_trimmed.parse::<i32>() {
+                    if s != s_trimmed {
+                        has_ws_test = true;
+                    }
+                    if parsed < 0 {
+                        has_neg_test = true;
+                    }
+                }
+            }
+        }
+    }
+    let has_multi_distinct = distinct_tests.len() >= 2;
+    let c5_awarded = (if has_ws_test { 0.08 } else { 0.0 })
+        + (if has_neg_test { 0.08 } else { 0.0 })
+        + (if has_multi_distinct { 0.04 } else { 0.0 });
+
+    // 6. Smooth deterministic conciseness / token-efficiency score in (0, 0.15] for valid JSON
+    //    completions so distinct stochastic outputs naturally yield fine-grained non-flat rewards
+    //    without rigging scores (weight 0.15).
+    let c6_awarded = if let Some(valid_val) = extracted_json.as_ref() {
+        let compact_len = serde_json::to_string(valid_val).map_or(trimmed.len(), |s| s.len());
+        let extra_ws = trimmed.len().saturating_sub(compact_len) as f64;
+        let effective_len = (trimmed.len() as f64) + 0.5 * extra_ws;
+        let max_bonus = if exact_json.is_some() { 0.15 } else { 0.06 };
+        (max_bonus / (1.0 + effective_len / 256.0)).clamp(1e-6, max_bonus)
+    } else {
+        0.0
+    };
+    let c6_passed = exact_json.is_some() && trimmed.len() <= 256;
 
     vec![
         DevWorksRubricCheck {
             name: "no_markdown_wrapper".to_string(),
             passed: no_fence,
-            weight: 0.15,
+            weight: 0.10,
             awarded: c1_awarded,
-            detail: format!("starts_with_brace_no_fence={no_fence}"),
+            detail: format!("starts_and_ends_brace_no_fence={no_fence}"),
         },
         DevWorksRubricCheck {
-            name: "valid_json_object".to_string(),
-            passed: exact_json.is_some(),
-            weight: 0.25,
+            name: "valid_json_schema".to_string(),
+            passed: exact_schema_keys,
+            weight: 0.20,
             awarded: c2_awarded,
             detail: format!(
-                "exact_json={}, extracted_json={}",
+                "exact_json={}, extracted_json={}, exact_schema_keys={}, has_all_required_keys={}",
                 exact_json.is_some(),
-                extracted_json.is_some()
+                extracted_json.is_some(),
+                exact_schema_keys,
+                has_all_required_keys
             ),
         },
         DevWorksRubricCheck {
             name: "target_file_and_symbol".to_string(),
-            passed: has_parser_file && has_symbol,
-            weight: 0.20,
+            passed: file_exact && symbol_exact,
+            weight: 0.15,
             awarded: c3_awarded,
-            detail: format!("has_parser_file={has_parser_file}, has_symbol={has_symbol}"),
+            detail: format!("file_exact={file_exact}, symbol_exact={symbol_exact}"),
         },
         DevWorksRubricCheck {
-            name: "trim_fix_present".to_string(),
-            passed: has_trim && has_parse,
+            name: "structured_fix_quality".to_string(),
+            passed: fix_has_trim && fix_has_parse,
             weight: 0.20,
             awarded: c4_awarded,
-            detail: format!("has_trim={has_trim}, has_parse={has_parse}"),
+            detail: format!(
+                "has_fix_str={}, fix_has_trim={fix_has_trim}, fix_has_parse={fix_has_parse}",
+                fix_str.is_some()
+            ),
         },
         DevWorksRubricCheck {
-            name: "edge_cases_and_conciseness".to_string(),
-            passed: has_neg_case && has_ws_case && concise_bonus,
+            name: "structured_tests_coverage".to_string(),
+            passed: has_ws_test && has_neg_test && has_multi_distinct,
             weight: 0.20,
             awarded: c5_awarded,
             detail: format!(
-                "has_neg_case={has_neg_case}, has_ws_case={has_ws_case}, concise_bonus={concise_bonus}"
+                "tests_is_array={tests_is_array}, has_ws_test={has_ws_test}, has_neg_test={has_neg_test}, distinct_tests={}",
+                distinct_tests.len()
+            ),
+        },
+        DevWorksRubricCheck {
+            name: "conciseness_and_efficiency".to_string(),
+            passed: c6_passed,
+            weight: 0.15,
+            awarded: c6_awarded,
+            detail: format!(
+                "char_len={}, awarded={c6_awarded:.6}",
+                trimmed.len()
             ),
         },
     ]
@@ -1260,7 +1501,7 @@ mod tests {
                 init_seed: 7,
             },
             template: tpl,
-            dataset_digest: hex_sha('d'),
+            dataset_digest: hex_sha('a'),
             interchange_schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
             producer_revision: "rev-test".to_string(),
             optimizer: OptimizerSpec {
@@ -1354,35 +1595,389 @@ mod tests {
         flat.episodes[1].reward.score = 0.5;
         let (_, flat_elig) = validate_grpo_job_and_bundle(&job, &flat, &policy).unwrap();
         assert!(matches!(flat_elig, GrpoGroupEligibility::FlatReward { .. }));
+
+        // 8. Dataset identity mismatch refused with ConflictingDatasetIdentity.
+        let mut wrong_ds = base_bundle.clone();
+        wrong_ds.dataset_manifest_digest = hex_sha('f');
+        assert!(matches!(
+            validate_grpo_job_and_bundle(&job, &wrong_ds, &policy),
+            Err(TrainingContractError::ConflictingDatasetIdentity { .. })
+        ));
+
+        // 9. optimizer.grad_accum_steps != 1 refused with InvalidJobSpec.
+        let mut bad_accum_job = job.clone();
+        bad_accum_job.optimizer.grad_accum_steps = 2;
+        assert!(matches!(
+            validate_grpo_job_and_bundle(&bad_accum_job, &base_bundle, &policy),
+            Err(TrainingContractError::InvalidJobSpec { .. })
+        ));
+
+        // 10. Quarantined / unauthorized permissions refused.
+        let mut quarantined = base_bundle.clone();
+        quarantined.permissions.denied_or_quarantined = true;
+        assert!(matches!(
+            validate_grpo_job_and_bundle(&job, &quarantined, &policy),
+            Err(TrainingContractError::PermissionDenied { .. })
+        ));
+        let mut unauth = base_bundle.clone();
+        unauth.permissions.training_authorized = false;
+        assert!(matches!(
+            validate_grpo_job_and_bundle(&job, &unauth, &policy),
+            Err(TrainingContractError::PermissionDenied { .. })
+        ));
+
+        // 11. BudgetExhausted refused when allow_budget_exhausted == false, admitted when true.
+        let mut budget_ep = base_bundle.clone();
+        budget_ep.episodes[1] = make_ep("ep-1", 1.0, "pol-v0", EpisodeOutcomeKind::BudgetExhausted);
+        assert!(matches!(
+            validate_grpo_job_and_bundle(&job, &budget_ep, &policy),
+            Err(TrainingContractError::InvalidGrpoGroup { .. })
+        ));
+        let mut allow_budget_job = job.clone();
+        allow_budget_job
+            .grpo
+            .as_mut()
+            .unwrap()
+            .allow_budget_exhausted = true;
+        assert!(matches!(
+            validate_grpo_job_and_bundle(&allow_budget_job, &budget_ep, &policy),
+            Ok((_, GrpoGroupEligibility::Eligible { .. }))
+        ));
+
+        // 12. Sequence exceeding job.max_seq_len refused.
+        let mut short_seq_job = job.clone();
+        short_seq_job.max_seq_len = 4; // prompt(3) + sampled(2) = 5 > 4
+        assert!(matches!(
+            validate_grpo_job_and_bundle(&short_seq_job, &base_bundle, &policy),
+            Err(TrainingContractError::InvalidRolloutTurn { .. })
+        ));
+    }
+
+    #[test]
+    fn grpo_options_resume_invariants_and_temperature_refusal_contracts() {
+        use crate::adapter::SafetensorsHeader;
+        use crate::training::{
+            grpo_logprob_temperature, CheckpointStatus, ResumeManifest, ResumeState,
+            RngResumeState, TrainingMetricsSnapshot, NATIVE_RESUME_STATE_SCHEMA_VERSION,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out_peft = tmp.path().join("out-peft");
+        let out_resume = tmp.path().join("out-resume");
+        let in_peft = tmp.path().join("in-peft");
+        let in_resume = tmp.path().join("in-resume");
+
+        let valid_opts = GrpoJobOptions {
+            peft_output_dir: out_peft.clone(),
+            resume_output_dir: out_resume.clone(),
+            resume_from: Some(ResumeSource {
+                peft_dir: in_peft.clone(),
+                resume_dir: in_resume.clone(),
+            }),
+            checkpoint_every_steps: 1,
+            export_dtype: SafetensorsDType::F32,
+            cancel: TrainingCancelFlag::new(),
+            initial_policy_version: "pol-v0".to_string(),
+        };
+        valid_opts.validate().unwrap();
+
+        // checkpoint_every_steps != 1 refused (0 and 2).
+        for bad_cadence in [0u32, 2u32] {
+            let mut opts = valid_opts.clone();
+            opts.checkpoint_every_steps = bad_cadence;
+            assert!(matches!(
+                opts.validate(),
+                Err(TrainingContractError::InvalidJobSpec { .. })
+            ));
+        }
+
+        // Overlapping resume_from directories refused.
+        let mut overlap_resume_in = valid_opts.clone();
+        overlap_resume_in.resume_from = Some(ResumeSource {
+            peft_dir: in_peft.clone(),
+            resume_dir: in_peft.clone(),
+        });
+        assert!(matches!(
+            overlap_resume_in.validate(),
+            Err(TrainingContractError::OverlappingArtifactDirectories { .. })
+        ));
+        let mut overlap_resume_out = valid_opts.clone();
+        overlap_resume_out.resume_from = Some(ResumeSource {
+            peft_dir: out_peft.clone(),
+            resume_dir: in_resume.clone(),
+        });
+        assert!(matches!(
+            overlap_resume_out.validate(),
+            Err(TrainingContractError::OverlappingArtifactDirectories { .. })
+        ));
+        let mut overlap_resume_dir_out = valid_opts.clone();
+        overlap_resume_dir_out.resume_from = Some(ResumeSource {
+            peft_dir: in_peft.clone(),
+            resume_dir: out_resume.clone(),
+        });
+        assert!(matches!(
+            overlap_resume_dir_out.validate(),
+            Err(TrainingContractError::OverlappingArtifactDirectories { .. })
+        ));
+
+        // validate_grpo_resume_invariants checks.
+        let tpl = TemplateIdentity {
+            tokenizer_sha256: hex_sha('1'),
+            chat_template_sha256: hex_sha('2'),
+            renderer_id: "qwen4_chat".to_string(),
+            renderer_revision: "v1".to_string(),
+        };
+        let job = NativeTrainingJobSpec {
+            schema_version: NATIVE_TRAINING_JOB_SCHEMA_VERSION.to_string(),
+            job_id: "job-grpo-resume".to_string(),
+            objective: TrainingObjectiveKind::Grpo,
+            base: TrainingBaseSpec {
+                family: TrainingBaseFamily::Qwen4Moe,
+                repo_id: "proof/qwen4-tiny".to_string(),
+                revision: "rev-1".to_string(),
+                config_sha256: hex_sha('3'),
+                build_dtype: "bf16".to_string(),
+                proof_base: true,
+            },
+            lora: LoraTrainingSpec {
+                rank: 2,
+                alpha: 4.0,
+                use_rslora: false,
+                target_modules: vec!["q_proj".to_string()],
+                target_parameters: Vec::new(),
+                rank_pattern: BTreeMap::new(),
+                alpha_pattern: BTreeMap::new(),
+                init_seed: 7,
+            },
+            template: tpl.clone(),
+            dataset_digest: hex_sha('a'),
+            interchange_schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.to_string(),
+            producer_revision: "rev-test".to_string(),
+            optimizer: OptimizerSpec {
+                lr: 1e-4,
+                beta1: 0.9,
+                beta2: 0.999,
+                eps: 1e-8,
+                weight_decay: 0.0,
+                max_grad_norm: 1.0,
+                grad_accum_steps: 1,
+            },
+            grpo: Some(GrpoSpec {
+                group_size: 2,
+                clip_eps_low: 0.2,
+                clip_eps_high: 0.2,
+                kl_beta: 0.01,
+                reward_std_eps: 1e-8,
+                allow_budget_exhausted: false,
+            }),
+            seed: 42,
+            max_steps: 3,
+            max_seq_len: 16,
+            memory_budget_bytes: 8u64 << 30,
+        };
+        let base_resume = ValidatedResumeBundle {
+            resume_dir: in_resume.clone(),
+            manifest: ResumeManifest {
+                schema_version: NATIVE_RESUME_STATE_SCHEMA_VERSION.to_string(),
+                checkpoint_digest: format!("sha256:{}", hex_sha('5')),
+                files: BTreeMap::new(),
+            },
+            state: ResumeState {
+                schema_version: NATIVE_RESUME_STATE_SCHEMA_VERSION.to_string(),
+                status: CheckpointStatus::Committed,
+                job_identity_digest: job.identity_digest().unwrap(),
+                base: job.base.clone(),
+                template: tpl,
+                dataset_digest: job.dataset_digest.clone(),
+                step: 1,
+                optimizer_step: 1,
+                policy_version: "pol-v0-step-1".to_string(),
+                adapter_digest: format!("sha256:{}", hex_sha('6')),
+                peft_weights_sha256: hex_sha('7'),
+                peft_config_sha256: hex_sha('8'),
+                rng_state: RngResumeState {
+                    seed: 42,
+                    step_cursor: 1,
+                    draw_counter: 5,
+                    stream_version: "splitmix64-v1".to_string(),
+                },
+                metrics: TrainingMetricsSnapshot {
+                    loss: 0.5,
+                    mean_reward: Some(0.5),
+                    kl_divergence: Some(0.01),
+                    grad_norm: 1.0,
+                    tokens_processed: 10,
+                },
+            },
+            policy_state: PolicyResumeState {
+                policy_version: "pol-v0-step-1".to_string(),
+                accepted_groups: 1,
+                rejected_groups: 0,
+                flat_reward_groups: 0,
+                last_committed_group_ids: vec!["grp-1".to_string()],
+                last_committed_episode_ids: vec!["ep-0".to_string(), "ep-1".to_string()],
+            },
+            optimizer_header: SafetensorsHeader {
+                header_len: 2,
+                file_len: 10,
+                metadata: BTreeMap::new(),
+                tensors: BTreeMap::new(),
+            },
+        };
+        validate_grpo_resume_invariants(&base_resume, &job, "pol-v0").unwrap();
+
+        // Mismatched initial_policy_version refused with ConflictingPolicyIdentity.
+        assert!(matches!(
+            validate_grpo_resume_invariants(&base_resume, &job, "other-pol"),
+            Err(TrainingContractError::ConflictingPolicyIdentity { .. })
+        ));
+
+        // step >= max_steps refused.
+        let mut at_max = base_resume.clone();
+        at_max.state.step = 3;
+        at_max.state.optimizer_step = 3;
+        assert!(matches!(
+            validate_grpo_resume_invariants(&at_max, &job, "pol-v0"),
+            Err(TrainingContractError::InvalidJobSpec { .. })
+        ));
+
+        // optimizer_step != step refused.
+        let mut bad_opt_step = base_resume.clone();
+        bad_opt_step.state.optimizer_step = 2;
+        assert!(matches!(
+            validate_grpo_resume_invariants(&bad_opt_step, &job, "pol-v0"),
+            Err(TrainingContractError::CorruptCheckpoint { .. })
+        ));
+
+        // rng seed mismatch refused.
+        let mut bad_seed = base_resume.clone();
+        bad_seed.state.rng_state.seed = 999;
+        assert!(matches!(
+            validate_grpo_resume_invariants(&bad_seed, &job, "pol-v0"),
+            Err(TrainingContractError::CorruptCheckpoint { .. })
+        ));
+
+        // accepted_groups < optimizer_step refused.
+        let mut bad_groups = base_resume.clone();
+        bad_groups.policy_state.accepted_groups = 0;
+        assert!(matches!(
+            validate_grpo_resume_invariants(&bad_groups, &job, "pol-v0"),
+            Err(TrainingContractError::CorruptCheckpoint { .. })
+        ));
+
+        // Subnormal positive temperature whose f32 reciprocal overflows falls back to 1.0.
+        let subnormal_support = SamplingSupport {
+            support_kind: SamplingSupportKind::FullSoftmax,
+            temperature: 1e-40_f32,
+            top_p: 1.0,
+            top_k: 0,
+            presence_penalty: 0.0,
+            presence_penalty_generated_only: true,
+            repetition_penalty: 1.0,
+            repetition_context: 0,
+            constraint_digest: None,
+        };
+        assert_eq!(grpo_logprob_temperature(&subnormal_support), 1.0);
+    }
+
+    #[test]
+    fn devworks_throwaway_workspace_grader_rejects_path_traversal() {
+        let tmp_escape_dir = tempfile::tempdir().unwrap();
+        let abs_escape = tmp_escape_dir.path().join("escaped.txt");
+        let abs_escape_str = abs_escape.to_string_lossy().into_owned();
+
+        for bad_path in [
+            "../escape.txt",
+            "src/../../escape.txt",
+            "./src/parser.rs",
+            "",
+            "   ",
+            "src\\parser.rs",
+            abs_escape_str.as_str(),
+        ] {
+            let mut spec = DevWorksGrpoTaskSpec::qwen4_json_patch_task();
+            spec.workspace_files
+                .insert(bad_path.to_string(), "pwned".to_string());
+            let err = grade_devworks_episode_in_throwaway_workspace(&spec, "{}", &[1])
+                .expect_err(&format!("expected path traversal refusal for `{bad_path}`"));
+            assert!(
+                matches!(err, TrainingContractError::InvalidField { .. }),
+                "expected InvalidField for `{bad_path}`, got {err:?}"
+            );
+        }
+        assert!(
+            !abs_escape.exists(),
+            "rejected absolute path must never be written to disk"
+        );
     }
 
     #[test]
     fn devworks_throwaway_workspace_grader_is_deterministic_and_differentiates_quality() {
         let spec = DevWorksGrpoTaskSpec::qwen4_json_patch_task();
-        let good = r#"{"file":"src/parser.rs","symbol":"parse_i32","fix":"input.trim().parse::<i32>()","tests":[" 42 ","-7"]}"#;
+        let good_concise = r#"{"file":"src/parser.rs","symbol":"parse_i32","fix":"input.trim().parse::<i32>()","tests":[" 42 ","-7"]}"#;
+        let good_verbose = r#"{"file":"src/parser.rs","symbol":"parse_i32","fix":"input.trim().parse::<i32>() /* trim leading/trailing spaces */","tests":[" 42 ","-7"," 0 "]}"#;
+        let good_object_tests = r#"{"file":"src/parser.rs","symbol":"parse_i32","fix":"input.trim().parse::<i32>()","tests":[{"input":" 42 ","expected":42},{"input":"-7","expected":-7}]}"#;
+        let fake_raw_dashes = r#"{"file":"src/parser.rs","symbol":"parse_i32","fix":"input.trim().parse::<i32>() // non-empty -1","tests":"not-an-array"}"#;
         let partial = "```json\n{\"file\":\"src/parser.rs\",\"fix\":\"input.trim().parse()\"}\n```";
         let weak = "I will look at the file later.";
 
         let w_good_1 =
-            grade_devworks_episode_in_throwaway_workspace(&spec, good, &[1, 2, 3, 4]).unwrap();
+            grade_devworks_episode_in_throwaway_workspace(&spec, good_concise, &[1, 2, 3, 4])
+                .unwrap();
         let w_good_2 =
-            grade_devworks_episode_in_throwaway_workspace(&spec, good, &[1, 2, 3, 4]).unwrap();
+            grade_devworks_episode_in_throwaway_workspace(&spec, good_concise, &[1, 2, 3, 4])
+                .unwrap();
         assert_eq!(
             w_good_1, w_good_2,
             "throwaway workspace grading must be 100% deterministic and reproducible"
         );
         assert!(w_good_1.reproducible);
         assert!(w_good_1.passed);
-        assert!((w_good_1.score - 1.0).abs() < 1e-12);
+        assert!(
+            w_good_1.score > 0.90 && w_good_1.score <= 1.0,
+            "expected high score in (0.90, 1.0], got {}",
+            w_good_1.score
+        );
         assert_eq!(
             w_good_1.schema_version,
             DEVWORKS_REWARD_WITNESS_SCHEMA_VERSION
         );
 
+        // Concise valid JSON beats verbose valid JSON smoothly without flat ties.
+        let w_verbose =
+            grade_devworks_episode_in_throwaway_workspace(&spec, good_verbose, &[1, 2, 3, 4])
+                .unwrap();
+        assert!(w_verbose.passed);
+        assert!(
+            w_good_1.score > w_verbose.score,
+            "concise valid JSON ({}) must score strictly higher than verbose valid JSON ({})",
+            w_good_1.score,
+            w_verbose.score
+        );
+
+        // Structured object test entries also pass structured test coverage.
+        let w_obj_tests =
+            grade_devworks_episode_in_throwaway_workspace(&spec, good_object_tests, &[1, 2, 3, 4])
+                .unwrap();
+        assert!(w_obj_tests.passed);
+
+        // Naive `-` / spaces in prose/fix without a structured `tests` array gets zero test credit.
+        let w_fake =
+            grade_devworks_episode_in_throwaway_workspace(&spec, fake_raw_dashes, &[1, 2, 3])
+                .unwrap();
+        let tests_check = w_fake
+            .checks
+            .iter()
+            .find(|c| c.name == "structured_tests_coverage")
+            .unwrap();
+        assert!(!tests_check.passed);
+        assert_eq!(tests_check.awarded, 0.0);
+
         let w_partial =
             grade_devworks_episode_in_throwaway_workspace(&spec, partial, &[1, 2, 3]).unwrap();
         let w_weak = grade_devworks_episode_in_throwaway_workspace(&spec, weak, &[1, 2]).unwrap();
-        assert!(w_good_1.score > w_partial.score);
+        assert!(w_good_1.score > w_fake.score);
+        assert!(w_fake.score > w_partial.score);
         assert!(w_partial.score > w_weak.score);
         assert_ne!(w_good_1.evidence_digest, w_partial.evidence_digest);
         assert_eq!(w_good_1.grader_digest, spec.grader_digest());

@@ -2517,6 +2517,7 @@ mod tests {
         // holds two copies of the 67.7 GiB / 54 GiB bf16 base weights simultaneously.
         drop(model);
         sync_candle_device(&device).unwrap();
+        super::super::trim_cuda_mem_pool(&device);
 
         let cfg_sha = sha256_file_hex(&snapshot_dir.join("config.json")).unwrap();
         let load_spec = LoadSpec::dense(snapshot_dir.to_string_lossy()).with_adapter_spec(
@@ -2532,6 +2533,7 @@ mod tests {
         );
         drop(provider);
         sync_candle_device(&device).unwrap();
+        super::super::trim_cuda_mem_pool(&device);
     }
 
     #[test]

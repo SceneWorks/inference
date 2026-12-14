@@ -610,12 +610,16 @@ pub fn grpo_sequence_loss(
 /// Effective temperature divisor used when computing differentiable policy log-probabilities
 /// `log_softmax(logits / T)[token_id]` for a rollout turn.
 ///
-/// Positive finite sampling temperatures divide logits by `T` directly (matching the serving
-/// temperature scale). Greedy / zero-temperature supports fall back to `1.0` so log-softmax never
-/// divides by zero.
+/// Positive finite sampling temperatures whose `f32` reciprocal is finite divide logits by `T`
+/// directly (matching the serving temperature scale). Greedy / zero-temperature / subnormal
+/// supports whose reciprocal would overflow `f32` fall back to `1.0` so log-softmax never
+/// produces `Inf`/`NaN`.
 #[inline]
 pub fn grpo_logprob_temperature(support: &SamplingSupport) -> f64 {
-    if support.temperature.is_finite() && support.temperature > 0.0 {
+    if support.temperature.is_finite()
+        && support.temperature > 0.0
+        && (1.0_f32 / support.temperature).is_finite()
+    {
         f64::from(support.temperature)
     } else {
         1.0

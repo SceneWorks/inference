@@ -47,10 +47,10 @@ pub use grpo::{
 };
 pub use grpo_runtime::{
     grade_devworks_episode_in_throwaway_workspace, next_grpo_policy_version,
-    validate_grpo_job_and_bundle, validate_grpo_resume_invariants, DevWorksGrpoTaskSpec,
-    DevWorksRewardWitness, DevWorksRubricCheck, DevWorksRubricKind, GrpoGroupStepRecord,
-    GrpoJobOptions, GrpoJobReport, GrpoJobStatus, GrpoProvenanceAccumulator, GrpoProvenanceReport,
-    GrpoResourceProvenance, GrpoRewardProvenance, GrpoSamplingProvenance,
+    validate_grpo_job_and_bundle, validate_grpo_job_spec, validate_grpo_resume_invariants,
+    DevWorksGrpoTaskSpec, DevWorksRewardWitness, DevWorksRubricCheck, DevWorksRubricKind,
+    GrpoGroupStepRecord, GrpoJobOptions, GrpoJobReport, GrpoJobStatus, GrpoProvenanceAccumulator,
+    GrpoProvenanceReport, GrpoResourceProvenance, GrpoRewardProvenance, GrpoSamplingProvenance,
     DEVWORKS_REWARD_WITNESS_SCHEMA_VERSION,
 };
 pub use interchange::{
