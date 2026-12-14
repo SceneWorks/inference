@@ -1,0 +1,497 @@
+//! GRPO group eligibility validation, flat-reward no-update detection, and pure deterministic
+//! advantage / clipped surrogate / KL math shared by MLX and Candle trainers.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use super::interchange::{EpisodeOutcomeKind, RolloutEpisode};
+use super::{normalize_sha256_hex, require_non_empty, TrainingContractError};
+
+/// Validation knobs for admitting one GRPO rollout group.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GrpoGroupConfig {
+    /// Minimum number of episodes required in one GRPO group (must be >= 2).
+    pub min_group_size: usize,
+    /// Whether `EpisodeOutcomeKind::BudgetExhausted` is accepted as a valid model outcome.
+    /// `Cancelled`, `InfrastructureFailure`, and `Contaminated` are ALWAYS refused.
+    pub allow_budget_exhausted: bool,
+    /// Reward standard deviation threshold at or below which a group is classified as
+    /// [`GrpoGroupEligibility::FlatReward`] (clean no-update without division by zero / NaN).
+    pub reward_std_eps: f64,
+}
+
+impl Default for GrpoGroupConfig {
+    fn default() -> Self {
+        Self {
+            min_group_size: 2,
+            allow_budget_exhausted: false,
+            reward_std_eps: 1e-8,
+        }
+    }
+}
+
+/// Outcome of validating one GRPO rollout group.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GrpoGroupEligibility {
+    /// Reward varies across the group; normalized advantages are finite and ready for update.
+    Eligible {
+        group_id: String,
+        advantages: Vec<f64>,
+        mean_reward: f64,
+        std_reward: f64,
+    },
+    /// Every episode in the group received effectively the same reward (variance <= eps).
+    /// Trainers must skip the parameter update cleanly without NaN or divide-by-zero.
+    FlatReward { group_id: String, mean_reward: f64 },
+}
+
+/// Validate a slice of [`RolloutEpisode`]s forming one GRPO group.
+///
+/// Enforces:
+/// - `episodes.len() >= config.min_group_size` (with `min_group_size >= 2`).
+/// - Every episode passes full trajectory/mask/logprob/reward validation.
+/// - Every episode has `Completed` outcome (or `BudgetExhausted` only when explicitly enabled);
+///   `Cancelled`, `InfrastructureFailure`, and `Contaminated` are ALWAYS refused.
+/// - Every episode has `reward.reproducible == true` and finite `reward.score`.
+/// - Every episode belongs to the exact same `group_id`, exact same task (`task_id`,
+///   `case_identity`, `grader_digest`, and canonical task identity), and exact same policy
+///   matching `expected_policy_version`.
+/// - Detects zero/near-zero reward variance as [`GrpoGroupEligibility::FlatReward`].
+pub fn validate_grpo_group(
+    episodes: &[RolloutEpisode],
+    expected_policy_version: &str,
+    config: &GrpoGroupConfig,
+) -> Result<GrpoGroupEligibility, TrainingContractError> {
+    let expected_pv = require_non_empty("expected_policy_version", expected_policy_version)?;
+    if config.min_group_size < 2 {
+        return Err(TrainingContractError::InvalidField {
+            field: "grpo_group_config.min_group_size".to_string(),
+            reason: format!("min_group_size ({}) must be >= 2", config.min_group_size),
+        });
+    }
+    if !config.reward_std_eps.is_finite() || config.reward_std_eps <= 0.0 {
+        return Err(TrainingContractError::InvalidField {
+            field: "grpo_group_config.reward_std_eps".to_string(),
+            reason: format!(
+                "reward_std_eps ({}) must be finite and > 0",
+                config.reward_std_eps
+            ),
+        });
+    }
+    let group_id = episodes
+        .first()
+        .map(|e| e.group_id.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "<empty>".to_string());
+    if episodes.len() < config.min_group_size {
+        return Err(TrainingContractError::InvalidGrpoGroup {
+            group_id,
+            reason: format!(
+                "group has {} episode(s), below minimum group size {}",
+                episodes.len(),
+                config.min_group_size
+            ),
+        });
+    }
+
+    let first = &episodes[0];
+    first.validate()?;
+    let first_task_canonical = first.task.canonical()?;
+    let first_grader = normalize_sha256_hex("task.grader_digest", &first.task.grader_digest)?;
+
+    let mut seen_episode_ids = BTreeSet::new();
+    let mut rewards = Vec::with_capacity(episodes.len());
+
+    for (idx, ep) in episodes.iter().enumerate() {
+        ep.validate()?;
+        if !seen_episode_ids.insert(ep.episode_id.trim().to_string()) {
+            return Err(TrainingContractError::InvalidGrpoGroup {
+                group_id: group_id.clone(),
+                reason: format!("duplicate episode_id `{}` in group", ep.episode_id),
+            });
+        }
+        if ep.group_id.trim() != group_id {
+            return Err(TrainingContractError::InvalidGrpoGroup {
+                group_id: group_id.clone(),
+                reason: format!(
+                    "episode[{}] (`{}`) has mismatched group_id `{}`",
+                    idx, ep.episode_id, ep.group_id
+                ),
+            });
+        }
+
+        // Outcome admission check.
+        match ep.reward.outcome_kind {
+            EpisodeOutcomeKind::Completed => {}
+            EpisodeOutcomeKind::BudgetExhausted if config.allow_budget_exhausted => {}
+            EpisodeOutcomeKind::BudgetExhausted => {
+                return Err(TrainingContractError::InvalidGrpoGroup {
+                    group_id: group_id.clone(),
+                    reason: format!(
+                        "episode `{}` has outcome_kind `budget_exhausted`, which is disabled for this job",
+                        ep.episode_id
+                    ),
+                });
+            }
+            bad @ (EpisodeOutcomeKind::Cancelled
+            | EpisodeOutcomeKind::InfrastructureFailure
+            | EpisodeOutcomeKind::Contaminated) => {
+                return Err(TrainingContractError::InvalidGrpoGroup {
+                    group_id: group_id.clone(),
+                    reason: format!(
+                        "episode `{}` has forbidden outcome_kind `{bad:?}`",
+                        ep.episode_id
+                    ),
+                });
+            }
+        }
+
+        if !ep.reward.reproducible {
+            return Err(TrainingContractError::InvalidGrpoGroup {
+                group_id: group_id.clone(),
+                reason: format!(
+                    "episode `{}` reward is not reproducible (reproducible=false)",
+                    ep.episode_id
+                ),
+            });
+        }
+        if !ep.reward.score.is_finite() {
+            return Err(TrainingContractError::InvalidGrpoGroup {
+                group_id: group_id.clone(),
+                reason: format!(
+                    "episode `{}` reward score `{}` is not finite",
+                    ep.episode_id, ep.reward.score
+                ),
+            });
+        }
+
+        // Exact task consistency across the group.
+        let ep_grader = normalize_sha256_hex("task.grader_digest", &ep.task.grader_digest)?;
+        if ep.task.task_id.trim() != first.task.task_id.trim()
+            || ep.task.case_identity.trim() != first.task.case_identity.trim()
+            || ep_grader != first_grader
+            || ep.task.canonical()? != first_task_canonical
+        {
+            return Err(TrainingContractError::InvalidGrpoGroup {
+                group_id: group_id.clone(),
+                reason: format!(
+                    "mixed tasks in group: episode `{}` task ({}/{}/{}) differs from group task ({}/{}/{})",
+                    ep.episode_id,
+                    ep.task.task_id,
+                    ep.task.case_identity,
+                    ep_grader,
+                    first.task.task_id,
+                    first.task.case_identity,
+                    first_grader
+                ),
+            });
+        }
+
+        // Exact policy consistency across the group AND against expected behavior policy version.
+        if ep.policy.policy_version.trim() != expected_pv {
+            return Err(TrainingContractError::ConflictingPolicyIdentity {
+                expected: expected_pv.to_string(),
+                found: ep.policy.policy_version.trim().to_string(),
+            });
+        }
+        ep.policy.check_compatible(&first.policy)?;
+
+        rewards.push(ep.reward.score);
+    }
+
+    match compute_group_advantages(&rewards, config.reward_std_eps)? {
+        Some((advantages, mean_reward, std_reward)) => Ok(GrpoGroupEligibility::Eligible {
+            group_id,
+            advantages,
+            mean_reward,
+            std_reward,
+        }),
+        None => {
+            let mean_reward = rewards.iter().sum::<f64>() / (rewards.len() as f64);
+            Ok(GrpoGroupEligibility::FlatReward {
+                group_id,
+                mean_reward,
+            })
+        }
+    }
+}
+
+/// Compute group-normalized GRPO advantages `(r_i - mean) / std`.
+///
+/// Returns:
+/// - `Ok(Some((advantages, mean, std)))` when `std > std_eps`.
+/// - `Ok(None)` when reward variance is zero or `std <= std_eps` (flat reward -> skip update).
+pub fn compute_group_advantages(
+    rewards: &[f64],
+    std_eps: f64,
+) -> Result<Option<(Vec<f64>, f64, f64)>, TrainingContractError> {
+    if rewards.len() < 2 {
+        return Err(TrainingContractError::InvalidField {
+            field: "rewards".to_string(),
+            reason: format!(
+                "GRPO advantage normalization requires at least 2 rewards, got {}",
+                rewards.len()
+            ),
+        });
+    }
+    if !std_eps.is_finite() || std_eps <= 0.0 {
+        return Err(TrainingContractError::InvalidField {
+            field: "std_eps".to_string(),
+            reason: format!("std_eps ({std_eps}) must be finite and > 0"),
+        });
+    }
+    for (idx, &r) in rewards.iter().enumerate() {
+        if !r.is_finite() {
+            return Err(TrainingContractError::InvalidField {
+                field: format!("rewards[{idx}]"),
+                reason: format!("reward `{r}` must be finite"),
+            });
+        }
+    }
+
+    let n = rewards.len() as f64;
+    let mean = rewards.iter().sum::<f64>() / n;
+    let variance = rewards
+        .iter()
+        .map(|&r| (r - mean) * (r - mean))
+        .sum::<f64>()
+        / n;
+    let std = variance.sqrt();
+    if !std.is_finite() || std <= std_eps {
+        return Ok(None);
+    }
+
+    let mut advantages = Vec::with_capacity(rewards.len());
+    for &r in rewards {
+        let adv = (r - mean) / std;
+        if !adv.is_finite() {
+            return Ok(None);
+        }
+        advantages.push(adv);
+    }
+    Ok(Some((advantages, mean, std)))
+}
+
+/// Importance sampling ratio `exp(current_logprob - behavior_logprob)` with finiteness and
+/// log-probability domain guards.
+pub fn importance_ratio(
+    current_logprob: f64,
+    behavior_logprob: f64,
+) -> Result<f64, TrainingContractError> {
+    if !current_logprob.is_finite() || current_logprob > 0.0 {
+        return Err(TrainingContractError::InvalidField {
+            field: "current_logprob".to_string(),
+            reason: format!("must be finite and <= 0.0, got {current_logprob}"),
+        });
+    }
+    if !behavior_logprob.is_finite() || behavior_logprob > 0.0 {
+        return Err(TrainingContractError::InvalidField {
+            field: "behavior_logprob".to_string(),
+            reason: format!("must be finite and <= 0.0, got {behavior_logprob}"),
+        });
+    }
+    let ratio = (current_logprob - behavior_logprob).exp();
+    if !ratio.is_finite() {
+        return Err(TrainingContractError::InvalidField {
+            field: "importance_ratio".to_string(),
+            reason: format!(
+                "exp({current_logprob} - {behavior_logprob}) overflowed to non-finite value"
+            ),
+        });
+    }
+    Ok(ratio)
+}
+
+/// Per-token clipped GRPO/PPO surrogate objective terms.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GrpoTokenObjective {
+    pub ratio: f64,
+    pub clipped_ratio: f64,
+    pub surrogate: f64,
+    pub loss: f64,
+    pub was_clipped: bool,
+}
+
+/// Compute the per-token PPO/GRPO clipped surrogate objective with asymmetric clip bounds
+/// `[1 - clip_eps_low, 1 + clip_eps_high]`.
+pub fn clipped_surrogate_token_objective(
+    current_logprob: f64,
+    behavior_logprob: f64,
+    advantage: f64,
+    clip_eps_low: f64,
+    clip_eps_high: f64,
+) -> Result<GrpoTokenObjective, TrainingContractError> {
+    if !advantage.is_finite() {
+        return Err(TrainingContractError::InvalidField {
+            field: "advantage".to_string(),
+            reason: format!("must be finite, got {advantage}"),
+        });
+    }
+    if !clip_eps_low.is_finite() || clip_eps_low <= 0.0 || clip_eps_low >= 1.0 {
+        return Err(TrainingContractError::InvalidField {
+            field: "clip_eps_low".to_string(),
+            reason: format!("must be finite and in (0, 1), got {clip_eps_low}"),
+        });
+    }
+    if !clip_eps_high.is_finite() || clip_eps_high <= 0.0 {
+        return Err(TrainingContractError::InvalidField {
+            field: "clip_eps_high".to_string(),
+            reason: format!("must be finite and > 0, got {clip_eps_high}"),
+        });
+    }
+    let ratio = importance_ratio(current_logprob, behavior_logprob)?;
+    let clipped_ratio = ratio.clamp(1.0 - clip_eps_low, 1.0 + clip_eps_high);
+    let unclipped = ratio * advantage;
+    let clipped = clipped_ratio * advantage;
+    let surrogate = unclipped.min(clipped);
+    Ok(GrpoTokenObjective {
+        ratio,
+        clipped_ratio,
+        surrogate,
+        loss: -surrogate,
+        was_clipped: clipped < unclipped,
+    })
+}
+
+/// Unbiased non-negative Schulman k3 KL penalty approximation `exp(ref - cur) - (ref - cur) - 1`.
+pub fn kl_penalty_approx(
+    current_logprob: f64,
+    ref_logprob: f64,
+) -> Result<f64, TrainingContractError> {
+    if !current_logprob.is_finite() || current_logprob > 0.0 {
+        return Err(TrainingContractError::InvalidField {
+            field: "current_logprob".to_string(),
+            reason: format!("must be finite and <= 0.0, got {current_logprob}"),
+        });
+    }
+    if !ref_logprob.is_finite() || ref_logprob > 0.0 {
+        return Err(TrainingContractError::InvalidField {
+            field: "ref_logprob".to_string(),
+            reason: format!("must be finite and <= 0.0, got {ref_logprob}"),
+        });
+    }
+    let delta = ref_logprob - current_logprob;
+    let kl = delta.exp() - delta - 1.0;
+    if !kl.is_finite() {
+        return Err(TrainingContractError::InvalidField {
+            field: "kl_penalty_approx".to_string(),
+            reason: "KL estimator overflowed to non-finite value".to_string(),
+        });
+    }
+    // Guard against tiny negative rounding noise near delta == 0.
+    Ok(kl.max(0.0))
+}
+
+/// Hyperparameters for [`grpo_sequence_loss`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GrpoLossParams {
+    pub clip_eps_low: f64,
+    pub clip_eps_high: f64,
+    pub kl_beta: f64,
+}
+
+/// Aggregated GRPO objective summary over one masked sampled token sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GrpoSequenceLossSummary {
+    pub total_loss: f64,
+    pub policy_loss: f64,
+    pub mean_kl: f64,
+    pub clipped_fraction: f64,
+    pub trainable_tokens: usize,
+}
+
+/// Compute mean masked GRPO loss over sampled tokens, optionally adding `kl_beta * k3_kl`.
+/// `sampled_action_mask` aligns 1-to-1 with `current_logprobs` and `behavior_logprobs`.
+pub fn grpo_sequence_loss(
+    current_logprobs: &[f64],
+    behavior_logprobs: &[f64],
+    ref_logprobs: Option<&[f64]>,
+    sampled_action_mask: &[u8],
+    advantage: f64,
+    params: GrpoLossParams,
+) -> Result<GrpoSequenceLossSummary, TrainingContractError> {
+    let len = current_logprobs.len();
+    if len == 0 || behavior_logprobs.len() != len || sampled_action_mask.len() != len {
+        return Err(TrainingContractError::InvalidField {
+            field: "grpo_sequence_loss".to_string(),
+            reason: format!(
+                "non-empty matching slice lengths required (current={len}, behavior={}, mask={})",
+                behavior_logprobs.len(),
+                sampled_action_mask.len()
+            ),
+        });
+    }
+    if let Some(refs) = ref_logprobs {
+        if refs.len() != len {
+            return Err(TrainingContractError::InvalidField {
+                field: "ref_logprobs".to_string(),
+                reason: format!("length {} != {len}", refs.len()),
+            });
+        }
+    }
+    if !params.kl_beta.is_finite() || params.kl_beta < 0.0 {
+        return Err(TrainingContractError::InvalidField {
+            field: "kl_beta".to_string(),
+            reason: format!("must be finite and >= 0, got {}", params.kl_beta),
+        });
+    }
+    if params.kl_beta > 0.0 && ref_logprobs.is_none() {
+        return Err(TrainingContractError::InvalidField {
+            field: "ref_logprobs".to_string(),
+            reason: "ref_logprobs is required when kl_beta > 0".to_string(),
+        });
+    }
+
+    let mut policy_loss_sum = 0.0;
+    let mut kl_sum = 0.0;
+    let mut clipped_count = 0usize;
+    let mut trainable_tokens = 0usize;
+
+    for i in 0..len {
+        match sampled_action_mask[i] {
+            0 => continue,
+            1 => {}
+            other => {
+                return Err(TrainingContractError::InvalidField {
+                    field: format!("sampled_action_mask[{i}]"),
+                    reason: format!("expected 0 or 1, got {other}"),
+                });
+            }
+        }
+        let tok = clipped_surrogate_token_objective(
+            current_logprobs[i],
+            behavior_logprobs[i],
+            advantage,
+            params.clip_eps_low,
+            params.clip_eps_high,
+        )?;
+        policy_loss_sum += tok.loss;
+        if tok.was_clipped {
+            clipped_count += 1;
+        }
+        if let Some(refs) = ref_logprobs {
+            kl_sum += kl_penalty_approx(current_logprobs[i], refs[i])?;
+        }
+        trainable_tokens += 1;
+    }
+
+    if trainable_tokens == 0 {
+        return Err(TrainingContractError::InvalidField {
+            field: "sampled_action_mask".to_string(),
+            reason: "sequence has zero trainable tokens".to_string(),
+        });
+    }
+
+    let denom = trainable_tokens as f64;
+    let policy_loss = policy_loss_sum / denom;
+    let mean_kl = kl_sum / denom;
+    Ok(GrpoSequenceLossSummary {
+        total_loss: policy_loss + params.kl_beta * mean_kl,
+        policy_loss,
+        mean_kl,
+        clipped_fraction: (clipped_count as f64) / denom,
+        trainable_tokens,
+    })
+}

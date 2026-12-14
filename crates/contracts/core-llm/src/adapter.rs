@@ -6,7 +6,7 @@
 //! mismatches, partial layer mappings, unmapped weights, and digest mismatches are rejected
 //! identically on host metadata and safetensors headers alone.
 
-mod qwen4;
+pub(crate) mod qwen4;
 #[cfg(feature = "model-inference-proof")]
 pub use qwen4::write_qwen4_proof_base;
 
@@ -772,6 +772,35 @@ impl PeftLoraConfig {
     /// Parse and fail-closed validate all supported vs unsupported PEFT fields.
     pub fn from_json_value(root: &Value) -> Result<Self> {
         Self::parse(root, None)
+    }
+
+    /// Parse `adapter_config.json` with an explicit Qwen4 vs dense Qwen3.8 family flag.
+    pub(crate) fn parse_for_family(root: &Value, is_qwen4: bool) -> Result<Self> {
+        Self::parse(root, Some(is_qwen4))
+    }
+
+    pub(crate) fn resolve_rank_for(
+        &self,
+        is_qwen4: bool,
+        layer: usize,
+        proj: QwenLoraProjection,
+        full_module_path: &str,
+    ) -> Result<u32> {
+        let mut matched = BTreeSet::new();
+        let rank = if is_qwen4 {
+            let rules = qwen4::patterns(&self.rank_pattern_order)?;
+            qwen4::pattern_override(&rules, &self.rank_pattern, full_module_path, &mut matched)
+        } else {
+            Self::resolve_pattern_override(
+                &self.rank_pattern,
+                "rank_pattern",
+                full_module_path,
+                layer,
+                proj,
+                &mut matched,
+            )?
+        };
+        Ok(rank.unwrap_or(self.r))
     }
 
     fn parse(root: &Value, qwen4: Option<bool>) -> Result<Self> {
@@ -1633,6 +1662,92 @@ pub fn validate_qwen_peft_adapter(
     validate_adapter(base_config_path, adapter_spec, None)
 }
 
+/// Validate PEFT config, safetensors header, projection mapping, shapes, and digests against
+/// `base_config_path` geometry without requiring the full official Hub weight shard tree on disk.
+/// Used by crate-internal contract verification of synthetic/tiny proof adapters; serving loads
+/// always go through [`validate_qwen_peft_adapter`] / [`validate_qwen_adapter_load`].
+#[cfg(test)]
+pub(crate) fn validate_peft_adapter_structure(
+    base_config_path: &Path,
+    adapter_spec: &LlmAdapterSpec,
+) -> Result<ValidatedLlmAdapter> {
+    let (geometry, base_config_sha256) = QwenAdapterGeometry::from_config_path(base_config_path)?;
+    if let Some(expected_base_sha) = adapter_spec.expected_base_config_sha256.as_deref() {
+        let normalized_expected =
+            normalize_sha256_hex(expected_base_sha, "expected_base_config_sha256")?;
+        if normalized_expected != base_config_sha256 {
+            return Err(Error::Load(format!(
+                "base config.json SHA-256 mismatch: expected `{normalized_expected}`, got `{base_config_sha256}`"
+            )));
+        }
+    }
+
+    let (config_path, weights_path) = resolve_adapter_paths(adapter_spec)?;
+    let (peft_cfg, config_sha256) =
+        PeftLoraConfig::read_config(&config_path, Some(geometry.num_experts != 0))?;
+
+    if let Some(expected_model) = adapter_spec.expected_base_model.as_deref() {
+        let expected_trimmed = expected_model.trim();
+        if expected_trimmed.is_empty() {
+            return Err(Error::Load(
+                "adapter `expected_base_model` must not be empty when specified".into(),
+            ));
+        }
+        if normalize_model_id(&peft_cfg.base_model_name_or_path)
+            != normalize_model_id(expected_trimmed)
+        {
+            return Err(Error::Load(format!(
+                "adapter `base_model_name_or_path` mismatch: expected `{}`, got `{}`",
+                expected_trimmed, peft_cfg.base_model_name_or_path
+            )));
+        }
+    }
+
+    let header = inspect_safetensors_header(&weights_path)?;
+    let (projections, total_weight_bytes) = resolve_projections(&geometry, &peft_cfg, &header)?;
+    let weights_sha256 = stream_sha256_hex(&weights_path)?;
+    let adapter_digest = canonical_adapter_digest(&config_sha256, &weights_sha256)?;
+
+    if let Some(expected_digest) = adapter_spec.expected_digest.as_deref() {
+        let normalized_expected = normalize_sha256_ref(expected_digest, "expected_digest")?;
+        if normalized_expected != adapter_digest {
+            return Err(Error::Load(format!(
+                "adapter digest mismatch: expected `{normalized_expected}`, got `{adapter_digest}`"
+            )));
+        }
+    }
+
+    let identity = AdapterIdentity {
+        adapter_digest,
+        config_sha256,
+        weights_sha256,
+        base_config_sha256,
+        base_model_name_or_path: peft_cfg.base_model_name_or_path,
+        peft_type: peft_cfg.peft_type,
+        default_rank: peft_cfg.r,
+        default_lora_alpha: peft_cfg.lora_alpha,
+        use_rslora: peft_cfg.use_rslora,
+        default_scale: lora_scale(peft_cfg.lora_alpha, peft_cfg.r, peft_cfg.use_rslora),
+        target_modules: peft_cfg
+            .target_modules
+            .into_iter()
+            .chain(peft_cfg.target_module_regex)
+            .chain(peft_cfg.target_parameters)
+            .collect(),
+        mapped_projection_count: projections.len(),
+        tensor_count: header.tensors.len(),
+        adapter_weight_bytes: total_weight_bytes,
+    };
+
+    Ok(ValidatedLlmAdapter {
+        identity,
+        weights_path,
+        config_path,
+        geometry,
+        projections,
+    })
+}
+
 fn validate_adapter(
     base_config_path: &Path,
     adapter_spec: &LlmAdapterSpec,
@@ -2162,7 +2277,7 @@ fn normalize_sha256_ref(raw: &str, field: &str) -> Result<String> {
     Ok(format!("sha256:{}", normalize_sha256_hex(raw, field)?))
 }
 
-fn stream_sha256_hex(path: &Path) -> Result<String> {
+pub(crate) fn stream_sha256_hex(path: &Path) -> Result<String> {
     let file = File::open(path).map_err(|e| {
         Error::Load(format!(
             "failed to open `{}` for SHA-256 digest: {e}",
