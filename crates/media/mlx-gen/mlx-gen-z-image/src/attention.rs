@@ -15,76 +15,46 @@ use mlx_rs::{
 };
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
-use mlx_gen::attention::{sdpa_budgeted_bhsd, slice_axis, AttentionOp, AttentionPlan, AttnMask};
+use mlx_gen::attention::{
+    sdpa_budgeted_bhsd, slice_axis, AttentionOp, AttentionPlan, AttnInputs, AttnMask, AttnPolicy,
+    AttnScale,
+};
+use mlx_gen::gen_core::nag::AttnNag;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
-/// Unified sequence [real image, learned image padding, positive caption, negative caption].
+/// The NAG declaration of a unified-stack pass, plus the image padding its two branches rotate
+/// differently.
 #[derive(Clone, Copy)]
-pub(crate) struct NagLayout<'a> {
-    pub real: i32,
-    pub image: i32,
-    pub positive_end: i32,
-    pub negative_pad_freqs: Option<&'a Array>,
-    pub config: &'a mlx_gen::gen_core::NagConfig,
+pub(crate) struct NagInputs<'a> {
+    pub(crate) nag: AttnNag<'a>,
+    pub(crate) distinct_pad: Option<DistinctPad<'a>>,
 }
-impl NagLayout<'_> {
-    fn negative_kv(&self, a: &Array, pad: Option<&Array>) -> Result<Array> {
-        let image = match pad {
-            Some(pad) => concatenate_axis(&[&slice_axis(a, 2, 0, self.real)?, pad], 2)?,
-            None => slice_axis(a, 2, 0, self.image)?,
-        };
+
+/// Image-pad rows whose keys the negative branch needs at a second rotation. [`AttnNag`]'s layout
+/// counts the repeated rows; [`Self::insert`] puts them in place.
+#[derive(Clone, Copy)]
+pub(crate) struct DistinctPad<'a> {
+    /// RoPE table of the pad rows in the negative branch.
+    pub(crate) freqs: &'a Array,
+    /// First pad row of the unified sequence.
+    pub(crate) start: i32,
+    pub(crate) rows: i32,
+    /// Row of the unified sequence the repeated keys and values go in front of.
+    pub(crate) insert_at: i32,
+}
+
+impl DistinctPad<'_> {
+    /// `[B, H, S, D]` keys or values with `pad` inserted on the row axis.
+    fn insert(&self, a: &Array, pad: &Array) -> Result<Array> {
         Ok(concatenate_axis(
             &[
-                &image,
-                &slice_axis(a, 2, self.positive_end, a.shape()[2] - self.positive_end)?,
+                &slice_axis(a, 2, 0, self.insert_at)?,
+                pad,
+                &slice_axis(a, 2, self.insert_at, a.shape()[2] - self.insert_at)?,
             ],
             2,
         )?)
-    }
-
-    fn attend(
-        &self,
-        q: &Array,
-        k: &Array,
-        v: &Array,
-        neg_pad_key: Option<&Array>,
-        scale: f32,
-        plan: AttentionPlan<'_>,
-    ) -> Result<Array> {
-        if neg_pad_key.is_some() {
-            mlx_gen::image_execution::policy("nag.distinct_image_pad_rope", true.into());
-        }
-        let pk = slice_axis(k, 2, 0, self.positive_end)?;
-        let pv = slice_axis(v, 2, 0, self.positive_end)?;
-        let nk = self.negative_kv(k, neg_pad_key)?;
-        let nv = self.negative_kv(v, None)?;
-        let target = mlx_gen::nag::guided_target(
-            &slice_axis(q, 2, 0, self.real)?,
-            (&pk, &pv),
-            (&nk, &nv),
-            scale,
-            plan,
-            self.config,
-        )?;
-        // Image padding participates in both key domains but its state follows positive attention.
-        let pos = sdpa_budgeted_bhsd(
-            &slice_axis(q, 2, self.real, self.positive_end - self.real)?,
-            &pk,
-            &pv,
-            scale,
-            None,
-            plan,
-        )?;
-        let neg = sdpa_budgeted_bhsd(
-            &slice_axis(q, 2, self.positive_end, q.shape()[2] - self.positive_end)?,
-            &nk,
-            &nv,
-            scale,
-            None,
-            plan,
-        )?;
-        Ok(concatenate_axis(&[&target, &pos, &neg], 2)?)
     }
 }
 
@@ -325,7 +295,7 @@ impl ZImageAttention {
         freqs_cis: &Array,
         plan: AttentionPlan<'_>,
         pag_x_len: Option<i32>,
-        nag: Option<NagLayout<'_>>,
+        nag: Option<NagInputs<'_>>,
     ) -> Result<Array> {
         let sh = x.shape();
         let (b, s) = (sh[0], sh[1]);
@@ -353,15 +323,13 @@ impl ZImageAttention {
 
         // Real image Q/K are rotated once. Only learned image-pad keys need a different
         // rotation when unequal caption lengths translate the branches by different offsets.
-        let negative_pad_key = nag
-            .and_then(|layout| layout.negative_pad_freqs.map(|f| (layout, f)))
-            .map(|(layout, freqs)| -> Result<Array> {
-                Ok(self
-                    .apply_rope(
-                        &slice_axis(&k, 1, layout.real, layout.image - layout.real)?,
-                        freqs,
-                    )?
-                    .transpose_axes(&[0, 2, 1, 3])?)
+        let distinct_pad = nag
+            .and_then(|nag| nag.distinct_pad)
+            .map(|pad| -> Result<_> {
+                let key = self
+                    .apply_rope(&slice_axis(&k, 1, pad.start, pad.rows)?, pad.freqs)?
+                    .transpose_axes(&[0, 2, 1, 3])?;
+                Ok((pad, key))
             })
             .transpose()?;
         q = self.apply_rope(&q, freqs_cis)?;
@@ -378,7 +346,20 @@ impl ZImageAttention {
         // checkpoint segment is not valid under an autograd trace. The `ckpt_sdpa` arm therefore keeps
         // the single unchunked call and is byte-identical to the pre-SC-15615 training path.
         let o = if let Some(nag) = nag {
-            nag.attend(&q, &k, &v, negative_pad_key.as_ref(), self.scale, plan)?
+            let (k, v) = match &distinct_pad {
+                Some((pad, key)) => {
+                    mlx_gen::image_execution::policy("nag.distinct_image_pad_rope", true.into());
+                    let value = slice_axis(&v, 2, pad.start, pad.rows)?;
+                    (pad.insert(&k, key)?, pad.insert(&v, &value)?)
+                }
+                None => (k, v),
+            };
+            mlx_gen::nag::attend(
+                AttnInputs::new(&q, &k, &v).with_nag(nag.nag),
+                AttnPolicy::dense()
+                    .with_plan(plan)
+                    .with_scale(AttnScale::Explicit(self.scale)),
+            )?
         } else if self.ckpt_sdpa && pag_x_len.is_none() {
             // sc-4886: checkpoint just the SDPA. q/k/v are the threaded inputs (grads to the
             // QKV projections — and their LoRA — flow through them); only the f32 scale is
@@ -456,6 +437,29 @@ impl AdaptableHost for ZImageAttention {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinct_pad_rows_go_in_front_of_the_negative_caption() {
+        // [real 0 1, pad 2, positive 3 4, negative 5]
+        let rows = Array::from_slice(&[0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0], &[1, 1, 6, 1]);
+        let freqs = Array::from_f32(0.0);
+        let pad = DistinctPad {
+            freqs: &freqs,
+            start: 2,
+            rows: 1,
+            insert_at: 5,
+        };
+        let packed = pad
+            .insert(&rows, &Array::from_slice(&[9.0f32], &[1, 1, 1, 1]))
+            .unwrap();
+        assert_eq!(packed.shape(), [1, 1, 7, 1]);
+        let packed = packed.reshape(&[-1]).unwrap();
+        mlx_rs::transforms::eval([&packed]).unwrap();
+        assert_eq!(
+            packed.as_slice::<f32>(),
+            [0.0, 1.0, 2.0, 3.0, 4.0, 9.0, 5.0]
+        );
+    }
 
     #[test]
     fn pag_split_and_attention_prefix_perturbation_preserves_caption_tail() {

@@ -249,23 +249,33 @@ impl ZImageTransformerBlock {
         t_emb: &Array,
         plan: AttentionPlan<'_>,
         pag_x_len: Option<i32>,
-        nag: Option<crate::attention::NagLayout<'_>>,
+        nag: Option<crate::attention::NagInputs<'_>>,
         extra_bytes: u64,
         then: impl FnOnce(Array) -> Result<Array>,
     ) -> Result<Array> {
         let scratch = if mlx_gen::ios_quantum::enabled() {
             let base =
                 self.quantum_scratch(x, freqs_cis, plan, mlx_gen::ios_quantum::Backend::current());
-            let branch = nag.map_or(0, |layout| {
+            let branch = nag.map_or(0, |inputs| {
                 use crate::quantum::{ab, u};
+                let layout = inputs.nag.layout;
                 let b = u(x.shape()[0]);
                 let width = u(x.shape()[2]);
-                let neg = u(x.shape()[1] - layout.positive_end + layout.image);
+                let [_, (_, negative)] = layout.branch_shapes();
+                let target = layout.target_rows();
+                let strip = target.min(mlx_gen::gen_core::NAG_COMBINE_ROWS);
+                // Keys and values with the repeated image-pad rows.
+                let packed = if inputs.distinct_pad.is_some() {
+                    2 * ab(4, &[b, layout.key_rows() as u64, width])
+                } else {
+                    0
+                };
                 // Complete negative K/V domains and retained guided-target chunks, plus the
                 // bounded pair of attention results and FP32 normalization graph temporaries.
-                2 * ab(4, &[b, neg, width])
-                    + 2 * ab(4, &[b, u(layout.real), width])
-                    + 8 * ab(4, &[b, u(layout.real.min(mlx_gen::nag::ROWS)), width])
+                packed
+                    + 2 * ab(4, &[b, negative as u64, width])
+                    + 2 * ab(4, &[b, target as u64, width])
+                    + 8 * ab(4, &[b, strip as u64, width])
             });
             base.saturating_add(branch)
         } else {
@@ -316,7 +326,7 @@ impl ZImageTransformerBlock {
         t_emb: &Array,
         plan: AttentionPlan<'_>,
         pag_x_len: Option<i32>,
-        nag: Option<crate::attention::NagLayout<'_>>,
+        nag: Option<crate::attention::NagInputs<'_>>,
     ) -> Result<Array> {
         // adaLN modulation: (1, 4*dim) -> (1, 1, 4*dim) -> 4 × (1, 1, dim)
         let modulation = self.ada_ln.forward(t_emb)?.expand_dims(1)?;

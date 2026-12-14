@@ -23,6 +23,7 @@ use super::final_layer::FinalLayer;
 use super::rope_embedder::RopeEmbedder;
 use super::timestep_embedder::TimestepEmbedder;
 use super::transformer_block::{ZImageBlockConfig, ZImageTransformerBlock};
+use crate::attention::{DistinctPad, NagInputs};
 #[cfg(feature = "training")]
 use mlx_gen::adapters::Adapter;
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
@@ -34,6 +35,7 @@ use mlx_gen::block_stack::{
 };
 #[cfg(feature = "training")]
 use mlx_gen::block_stack::{BlockCheckpointPolicy, BlockHookContext};
+use mlx_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan, NagTextShift};
 #[cfg(feature = "training")]
 use mlx_gen::train::lora::LoraParams;
 use mlx_gen::weights::Weights;
@@ -509,31 +511,36 @@ impl ZImageTransformer {
         let neg = self.prepare(dims, cap)?;
         let p = pos.cap_tokens.shape()[0];
         let n = neg.cap_tokens.shape()[0];
-        let origin = p.max(n);
+        let shift = NagTextShift::later_origin(p as usize, n as usize);
+        let (p_shift, n_shift) = (shift.positive as i32, shift.negative as i32);
         let image = pos.x_freqs.shape()[0];
         let real = image - pos.img_pad;
         let positions = |count, start, step| -> Result<Array> {
             let ids: Vec<i32> = (0..count).flat_map(|i| [start + i * step, 0, 0]).collect();
             self.rope.forward(&Array::from_slice(&ids, &[count, 3]))
         };
-        let common_image = if n > p { &neg.x_freqs } else { &pos.x_freqs };
+        let common_image = if p_shift > 0 {
+            &neg.x_freqs
+        } else {
+            &pos.x_freqs
+        };
         let mut parts = vec![slice_axis(common_image, 0, 0, real)?];
         let mut negative_pad_freqs = None;
         if pos.img_pad > 0 {
-            parts.push(positions(pos.img_pad, origin - p, 0)?);
-            if n != p {
-                negative_pad_freqs = Some(positions(pos.img_pad, origin - n, 0)?);
+            parts.push(positions(pos.img_pad, p_shift, 0)?);
+            if p_shift != n_shift {
+                negative_pad_freqs = Some(positions(pos.img_pad, n_shift, 0)?);
             }
         }
-        parts.push(if p == origin {
+        parts.push(if p_shift == 0 {
             pos.cap_freqs.clone()
         } else {
-            positions(p, 1 + origin - p, 1)?
+            positions(p, 1 + p_shift, 1)?
         });
-        parts.push(if n == origin {
+        parts.push(if n_shift == 0 {
             neg.cap_freqs.clone()
         } else {
-            positions(n, 1 + origin - n, 1)?
+            positions(n, 1 + n_shift, 1)?
         });
         let freqs = concatenate_axis(&parts.iter().collect::<Vec<_>>(), 0)?;
         Ok(NagPrepared {
@@ -541,6 +548,7 @@ impl ZImageTransformer {
             cap_keep: neg.cap_keep,
             cap_freqs: neg.cap_freqs,
             freqs,
+            layout: nag_layout(real as usize, pos.img_pad as usize, p as usize, n as usize)?,
             negative_pad_freqs,
         })
     }
@@ -753,12 +761,17 @@ impl ZImageTransformer {
         let x_len = x_emb.shape()[1];
         let unified = self.unify_quantum(&x_emb, &cap_emb)?;
         let freqs = nag.map_or(&prep.unified_freqs, |(n, _)| &n.freqs);
-        let layout = nag.map(|(n, config)| crate::attention::NagLayout {
-            real: x_len - prep.img_pad,
-            image: x_len,
-            positive_end: x_len + prep.cap_tokens.shape()[0],
-            negative_pad_freqs: n.negative_pad_freqs.as_ref(),
-            config,
+        let nag = nag.map(|(n, config)| NagInputs {
+            nag: AttnNag {
+                layout: &n.layout,
+                config,
+            },
+            distinct_pad: n.negative_pad_freqs.as_ref().map(|freqs| DistinctPad {
+                freqs,
+                start: x_len - prep.img_pad,
+                rows: prep.img_pad,
+                insert_at: x_len + prep.cap_tokens.shape()[0],
+            }),
         });
         let unified = match window {
             None => {
@@ -800,7 +813,7 @@ impl ZImageTransformer {
                                 _ => None,
                             };
                             layer.forward_quantum_guided(
-                                &state, freqs, &t_emb, plan, pag_x_len, layout, 0, Ok,
+                                &state, freqs, &t_emb, plan, pag_x_len, nag, 0, Ok,
                             )
                         },
                     )?;
@@ -816,7 +829,7 @@ impl ZImageTransformer {
                     x_len,
                     plan,
                     pag,
-                    layout,
+                    nag,
                     window,
                     stack_config,
                     hooks,
@@ -1090,7 +1103,7 @@ impl ZImageTransformer {
         x_len: i32,
         plan: AttentionPlan<'_>,
         pag: Option<crate::attention::PagStepContext<'_>>,
-        nag: Option<crate::attention::NagLayout<'_>>,
+        nag: Option<NagInputs<'_>>,
         window: crate::residency::BlockWindow<'_>,
         after_bytes: &dyn Fn(usize, &Array) -> u64,
         after_block: &mut dyn FnMut(&Array, usize) -> Result<Array>,
@@ -1121,7 +1134,7 @@ impl ZImageTransformer {
         x_len: i32,
         plan: AttentionPlan<'_>,
         pag: Option<crate::attention::PagStepContext<'_>>,
-        nag: Option<crate::attention::NagLayout<'_>>,
+        nag: Option<NagInputs<'_>>,
         window: crate::residency::BlockWindow<'_>,
         stack_config: Option<BlockStackConfig>,
         hooks: &mut H,
@@ -1786,7 +1799,37 @@ pub(crate) struct NagPrepared {
     cap_keep: Array,
     cap_freqs: Array,
     freqs: Array,
+    layout: NagLayout,
+    /// Set when the layout counts the image pad twice.
     negative_pad_freqs: Option<Array>,
+}
+
+/// Row roles of `[real image, image pad, positive caption, negative caption]`.
+///
+/// Pad rows follow positive attention. Captions of different length rotate them differently, so the
+/// negative branch then gets its own copy of their keys, in front of its caption.
+fn nag_layout(image: usize, pad: usize, positive: usize, negative: usize) -> Result<NagLayout> {
+    Ok(if pad > 0 && positive != negative {
+        NagLayout::new(
+            [
+                NagSpan::target(image),
+                NagSpan::positive(pad + positive),
+                NagSpan::negative(negative),
+            ],
+            [
+                NagSpan::target(image),
+                NagSpan::positive(pad + positive),
+                NagSpan::negative(pad + negative),
+            ],
+        )
+    } else {
+        NagLayout::joint([
+            NagSpan::target(image),
+            NagSpan::shared(pad),
+            NagSpan::positive(positive),
+            NagSpan::negative(negative),
+        ])
+    }?)
 }
 
 /// Cached step-invariant forward inputs — the patchify metadata plus the gathered RoPE freqs — that
@@ -2094,6 +2137,37 @@ mod patch_meta_tests {
         assert_eq!(&pos[12..15], &[0, 0, 0]); // first padding row -> zeroed pos id
         assert_eq!(keep[3], 1.0);
         assert_eq!(keep[4], 0.0);
+    }
+
+    #[test]
+    fn nag_layout_labels_caption_branches() {
+        use mlx_gen::gen_core::nag::{NagBranch, NagOutput};
+
+        // Captions of one length share the image pad.
+        let shared = super::nag_layout(7, 1, 4, 4).unwrap();
+        assert_eq!((shared.query_rows(), shared.key_rows()), (16, 16));
+        assert_eq!(shared.key_ranges(NagBranch::Positive), vec![0..12]);
+        assert_eq!(shared.key_ranges(NagBranch::Negative), vec![0..8, 12..16]);
+
+        // Otherwise the negative branch reads its own pad keys, in front of its caption.
+        let distinct = super::nag_layout(7, 1, 4, 2).unwrap();
+        assert_eq!((distinct.query_rows(), distinct.key_rows()), (14, 15));
+        assert_eq!(distinct.key_ranges(NagBranch::Positive), vec![0..12]);
+        assert_eq!(distinct.key_ranges(NagBranch::Negative), vec![0..7, 12..15]);
+        for (layout, end) in [(&shared, 16), (&distinct, 14)] {
+            assert_eq!(
+                layout.outputs(),
+                [
+                    (NagOutput::Guided, 0..7),
+                    (NagOutput::Positive, 7..12),
+                    (NagOutput::Negative, 12..end),
+                ]
+            );
+        }
+
+        let unpadded = super::nag_layout(7, 0, 4, 2).unwrap();
+        assert_eq!(unpadded.key_rows(), 13);
+        assert_eq!(unpadded.key_ranges(NagBranch::Negative), vec![0..7, 11..13]);
     }
 
     #[test]
