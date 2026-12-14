@@ -519,6 +519,12 @@ impl RolloutTurn {
                 found: turn_policy.to_string(),
             });
         }
+        if self.prompt_token_ids.is_empty() {
+            return Err(TrainingContractError::InvalidRolloutTurn {
+                turn_index: idx,
+                reason: "prompt_token_ids must not be empty".to_string(),
+            });
+        }
         if self.sampled_token_ids.is_empty() {
             return Err(TrainingContractError::InvalidRolloutTurn {
                 turn_index: idx,
@@ -994,7 +1000,7 @@ impl SupervisedExample {
                 ),
             });
         }
-        let mut supervised_tokens = 0usize;
+        let mut shifted_targets = 0usize;
         for (pos, &flag) in self.loss_mask.iter().enumerate() {
             if flag != 0 && flag != 1 {
                 return Err(TrainingContractError::InvalidSupervisedExample {
@@ -1002,17 +1008,17 @@ impl SupervisedExample {
                     reason: format!("loss_mask[{pos}] = {flag} is not 0 or 1"),
                 });
             }
-            if flag == 1 {
-                supervised_tokens += 1;
+            if pos >= 1 && flag == 1 {
+                shifted_targets += 1;
             }
         }
-        if supervised_tokens == 0 {
+        if shifted_targets == 0 {
             return Err(TrainingContractError::InvalidSupervisedExample {
                 example_id: id.to_string(),
-                reason: "loss_mask marks zero trainable tokens".to_string(),
+                reason: "loss_mask[1..] marks zero trainable shifted causal targets".to_string(),
             });
         }
-        Ok(supervised_tokens)
+        Ok(shifted_targets)
     }
 }
 

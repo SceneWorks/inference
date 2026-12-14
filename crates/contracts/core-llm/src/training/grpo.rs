@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::output::FinishReason;
+
 use super::interchange::{EpisodeOutcomeKind, RolloutEpisode};
 use super::{normalize_sha256_hex, require_non_empty, TrainingContractError};
 
@@ -166,6 +168,17 @@ pub fn validate_grpo_group(
                 ),
             });
         }
+        for turn in &ep.turns {
+            if turn.finish_reason == FinishReason::Cancelled {
+                return Err(TrainingContractError::InvalidGrpoGroup {
+                    group_id: group_id.clone(),
+                    reason: format!(
+                        "episode `{}` turn {} has finish_reason `cancelled`",
+                        ep.episode_id, turn.turn_index
+                    ),
+                });
+            }
+        }
 
         // Exact task consistency across the group.
         let ep_grader = normalize_sha256_hex("task.grader_digest", &ep.task.grader_digest)?;
@@ -201,32 +214,38 @@ pub fn validate_grpo_group(
         rewards.push(ep.reward.score);
     }
 
-    match compute_group_advantages(&rewards, config.reward_std_eps)? {
-        Some((advantages, mean_reward, std_reward)) => Ok(GrpoGroupEligibility::Eligible {
+    match compute_group_stats(&rewards, config.reward_std_eps)? {
+        GroupStats::Eligible {
+            advantages,
+            mean_reward,
+            std_reward,
+        } => Ok(GrpoGroupEligibility::Eligible {
             group_id,
             advantages,
             mean_reward,
             std_reward,
         }),
-        None => {
-            let mean_reward = rewards.iter().sum::<f64>() / (rewards.len() as f64);
-            Ok(GrpoGroupEligibility::FlatReward {
-                group_id,
-                mean_reward,
-            })
-        }
+        GroupStats::Flat { mean_reward } => Ok(GrpoGroupEligibility::FlatReward {
+            group_id,
+            mean_reward,
+        }),
     }
 }
 
-/// Compute group-normalized GRPO advantages `(r_i - mean) / std`.
-///
-/// Returns:
-/// - `Ok(Some((advantages, mean, std)))` when `std > std_eps`.
-/// - `Ok(None)` when reward variance is zero or `std <= std_eps` (flat reward -> skip update).
-pub fn compute_group_advantages(
-    rewards: &[f64],
-    std_eps: f64,
-) -> Result<Option<(Vec<f64>, f64, f64)>, TrainingContractError> {
+enum GroupStats {
+    Eligible {
+        advantages: Vec<f64>,
+        mean_reward: f64,
+        std_reward: f64,
+    },
+    Flat {
+        mean_reward: f64,
+    },
+}
+
+/// Overflow-safe rescaled group mean, standard deviation, and normalized advantages.
+/// Never silently classifies non-finite overflow as flat reward.
+fn compute_group_stats(rewards: &[f64], std_eps: f64) -> Result<GroupStats, TrainingContractError> {
     if rewards.len() < 2 {
         return Err(TrainingContractError::InvalidField {
             field: "rewards".to_string(),
@@ -251,27 +270,77 @@ pub fn compute_group_advantages(
         }
     }
 
+    let scale = rewards.iter().map(|r| r.abs()).fold(0.0_f64, f64::max);
+    if scale == 0.0 {
+        return Ok(GroupStats::Flat { mean_reward: 0.0 });
+    }
+
     let n = rewards.len() as f64;
-    let mean = rewards.iter().sum::<f64>() / n;
-    let variance = rewards
+    let scaled: Vec<f64> = rewards.iter().map(|&r| r / scale).collect();
+    let scaled_mean = scaled.iter().sum::<f64>() / n;
+    let mean_reward = scaled_mean * scale;
+    if !mean_reward.is_finite() {
+        return Err(TrainingContractError::InvalidField {
+            field: "mean_reward".to_string(),
+            reason: format!("group mean reward overflowed to `{mean_reward}`"),
+        });
+    }
+
+    let scaled_var = scaled
         .iter()
-        .map(|&r| (r - mean) * (r - mean))
+        .map(|&s| {
+            let d = s - scaled_mean;
+            d * d
+        })
         .sum::<f64>()
         / n;
-    let std = variance.sqrt();
-    if !std.is_finite() || std <= std_eps {
-        return Ok(None);
+    let scaled_std = scaled_var.sqrt();
+    let std_reward = scaled_std * scale;
+    if !scaled_std.is_finite() || !std_reward.is_finite() {
+        return Err(TrainingContractError::InvalidField {
+            field: "std_reward".to_string(),
+            reason: format!("group reward std overflowed to `{std_reward}`"),
+        });
+    }
+    if std_reward <= std_eps {
+        return Ok(GroupStats::Flat { mean_reward });
     }
 
     let mut advantages = Vec::with_capacity(rewards.len());
-    for &r in rewards {
-        let adv = (r - mean) / std;
+    for (idx, &s) in scaled.iter().enumerate() {
+        let adv = (s - scaled_mean) / scaled_std;
         if !adv.is_finite() {
-            return Ok(None);
+            return Err(TrainingContractError::InvalidField {
+                field: format!("advantages[{idx}]"),
+                reason: format!("normalized advantage overflowed to `{adv}`"),
+            });
         }
         advantages.push(adv);
     }
-    Ok(Some((advantages, mean, std)))
+    Ok(GroupStats::Eligible {
+        advantages,
+        mean_reward,
+        std_reward,
+    })
+}
+
+/// Compute group-normalized GRPO advantages `(r_i - mean) / std`.
+///
+/// Returns:
+/// - `Ok(Some((advantages, mean, std)))` when `std > std_eps`.
+/// - `Ok(None)` when reward variance is zero or `std <= std_eps` (flat reward -> skip update).
+pub fn compute_group_advantages(
+    rewards: &[f64],
+    std_eps: f64,
+) -> Result<Option<(Vec<f64>, f64, f64)>, TrainingContractError> {
+    match compute_group_stats(rewards, std_eps)? {
+        GroupStats::Eligible {
+            advantages,
+            mean_reward,
+            std_reward,
+        } => Ok(Some((advantages, mean_reward, std_reward))),
+        GroupStats::Flat { .. } => Ok(None),
+    }
 }
 
 /// Importance sampling ratio `exp(current_logprob - behavior_logprob)` with finiteness and
@@ -345,12 +414,27 @@ pub fn clipped_surrogate_token_objective(
     let clipped_ratio = ratio.clamp(1.0 - clip_eps_low, 1.0 + clip_eps_high);
     let unclipped = ratio * advantage;
     let clipped = clipped_ratio * advantage;
+    if !unclipped.is_finite() || !clipped.is_finite() {
+        return Err(TrainingContractError::InvalidField {
+            field: "surrogate".to_string(),
+            reason: format!(
+                "surrogate term overflowed (ratio={ratio}, clipped_ratio={clipped_ratio}, advantage={advantage})"
+            ),
+        });
+    }
     let surrogate = unclipped.min(clipped);
+    let loss = -surrogate;
+    if !surrogate.is_finite() || !loss.is_finite() {
+        return Err(TrainingContractError::InvalidField {
+            field: "loss".to_string(),
+            reason: format!("token surrogate/loss is non-finite ({surrogate}/{loss})"),
+        });
+    }
     Ok(GrpoTokenObjective {
         ratio,
         clipped_ratio,
         surrogate,
-        loss: -surrogate,
+        loss,
         was_clipped: clipped < unclipped,
     })
 }
@@ -468,11 +552,23 @@ pub fn grpo_sequence_loss(
             params.clip_eps_high,
         )?;
         policy_loss_sum += tok.loss;
+        if !policy_loss_sum.is_finite() {
+            return Err(TrainingContractError::InvalidField {
+                field: "policy_loss".to_string(),
+                reason: "accumulated policy loss overflowed to non-finite value".to_string(),
+            });
+        }
         if tok.was_clipped {
             clipped_count += 1;
         }
         if let Some(refs) = ref_logprobs {
             kl_sum += kl_penalty_approx(current_logprobs[i], refs[i])?;
+            if !kl_sum.is_finite() {
+                return Err(TrainingContractError::InvalidField {
+                    field: "mean_kl".to_string(),
+                    reason: "accumulated KL penalty overflowed to non-finite value".to_string(),
+                });
+            }
         }
         trainable_tokens += 1;
     }
@@ -487,8 +583,17 @@ pub fn grpo_sequence_loss(
     let denom = trainable_tokens as f64;
     let policy_loss = policy_loss_sum / denom;
     let mean_kl = kl_sum / denom;
+    let total_loss = policy_loss + params.kl_beta * mean_kl;
+    if !policy_loss.is_finite() || !mean_kl.is_finite() || !total_loss.is_finite() {
+        return Err(TrainingContractError::InvalidField {
+            field: "total_loss".to_string(),
+            reason: format!(
+                "sequence loss overflowed to non-finite value (policy_loss={policy_loss}, mean_kl={mean_kl}, total_loss={total_loss})"
+            ),
+        });
+    }
     Ok(GrpoSequenceLossSummary {
-        total_loss: policy_loss + params.kl_beta * mean_kl,
+        total_loss,
         policy_loss,
         mean_kl,
         clipped_fraction: (clipped_count as f64) / denom,

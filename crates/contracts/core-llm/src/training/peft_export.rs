@@ -193,6 +193,25 @@ pub fn peft_tensor_keys(
     )
 }
 
+/// Reject empty output directory paths and return the parent directory used for atomic staging,
+/// falling back to `.` for single-component relative paths whose `Path::parent()` is `Some("")`
+/// or `None`.
+pub(crate) fn validated_output_parent<'a>(
+    path: &'a Path,
+    field: &str,
+) -> Result<&'a Path, TrainingContractError> {
+    if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return Err(TrainingContractError::InvalidField {
+            field: field.to_string(),
+            reason: "output directory path must not be empty".to_string(),
+        });
+    }
+    Ok(path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new(".")))
+}
+
 /// Atomically write a pure PEFT 0.22 adapter directory containing ONLY `adapter_config.json`
 /// and `adapter_model.safetensors` (strictly zero optimizer, RNG, or resume metadata).
 pub fn write_peft_adapter(
@@ -201,11 +220,13 @@ pub fn write_peft_adapter(
     geometry: &QwenAdapterGeometry,
     payloads: &[PeftTensorPayload],
 ) -> Result<PeftExportReceipt, TrainingContractError> {
+    let parent = validated_output_parent(peft_dir, "peft_dir")?;
     let base_model = require_non_empty(
         "peft_export.base_model_name_or_path",
         &config.base_model_name_or_path,
     )?;
     config.lora.validate(config.base_family)?;
+    let lora = config.lora.normalized();
 
     let is_qwen4 = matches!(config.base_family, TrainingBaseFamily::Qwen4Moe);
     if is_qwen4 && geometry.num_experts == 0 {
@@ -240,23 +261,20 @@ pub fn write_peft_adapter(
     {
         config_obj.insert("revision".into(), json!(rev));
     }
-    config_obj.insert("r".into(), json!(config.lora.rank));
-    config_obj.insert("lora_alpha".into(), json!(config.lora.alpha));
-    config_obj.insert("use_rslora".into(), json!(config.lora.use_rslora));
+    config_obj.insert("r".into(), json!(lora.rank));
+    config_obj.insert("lora_alpha".into(), json!(lora.alpha));
+    config_obj.insert("use_rslora".into(), json!(lora.use_rslora));
     config_obj.insert("bias".into(), json!("none"));
     config_obj.insert("inference_mode".into(), json!(true));
-    config_obj.insert("target_modules".into(), json!(config.lora.target_modules));
-    if is_qwen4 && !config.lora.target_parameters.is_empty() {
-        config_obj.insert(
-            "target_parameters".into(),
-            json!(config.lora.target_parameters),
-        );
+    config_obj.insert("target_modules".into(), json!(lora.target_modules));
+    if is_qwen4 && !lora.target_parameters.is_empty() {
+        config_obj.insert("target_parameters".into(), json!(lora.target_parameters));
     }
-    if !config.lora.rank_pattern.is_empty() {
-        config_obj.insert("rank_pattern".into(), json!(config.lora.rank_pattern));
+    if !lora.rank_pattern.is_empty() {
+        config_obj.insert("rank_pattern".into(), json!(lora.rank_pattern));
     }
-    if !config.lora.alpha_pattern.is_empty() {
-        config_obj.insert("alpha_pattern".into(), json!(config.lora.alpha_pattern));
+    if !lora.alpha_pattern.is_empty() {
+        config_obj.insert("alpha_pattern".into(), json!(lora.alpha_pattern));
     }
     let config_value = Value::Object(config_obj);
     let peft_cfg = PeftLoraConfig::parse_for_family(&config_value, is_qwen4).map_err(|e| {
@@ -397,7 +415,6 @@ pub fn write_peft_adapter(
             }
         })?;
 
-    let parent = peft_dir.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| TrainingContractError::Io {
         path: parent.display().to_string(),
         reason: e.to_string(),
@@ -415,9 +432,14 @@ pub fn write_peft_adapter(
         write_and_sync_file(&cfg_path, &config_bytes)?;
         let wts_path = staging_dir.join("adapter_model.safetensors");
         write_and_sync_file(&wts_path, &weights_bytes)?;
-        inspect_safetensors_header(&wts_path).map_err(|e| {
+        let header = inspect_safetensors_header(&wts_path).map_err(|e| {
             TrainingContractError::PeftExportFailed {
                 reason: format!("written adapter_model.safetensors failed header check: {e}"),
+            }
+        })?;
+        crate::adapter::resolve_projections(geometry, &peft_cfg, &header).map_err(|e| {
+            TrainingContractError::PeftExportFailed {
+                reason: format!("staged PEFT adapter failed projection validation: {e}"),
             }
         })?;
         sync_dir(&staging_dir)?;

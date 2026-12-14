@@ -244,17 +244,31 @@ impl LoraTrainingSpec {
             });
         }
 
+        let mut seen_rank_keys = BTreeSet::new();
         for (k, &r) in &self.rank_pattern {
-            if k.trim().is_empty() || r == 0 {
+            let trimmed = k.trim();
+            if trimmed.is_empty() || r == 0 {
                 return Err(TrainingContractError::InvalidLoraSpec {
                     reason: format!("invalid rank_pattern entry `{k}` = {r}"),
                 });
             }
+            if !seen_rank_keys.insert(trimmed.to_string()) {
+                return Err(TrainingContractError::InvalidLoraSpec {
+                    reason: format!("duplicate rank_pattern key `{trimmed}` after trimming"),
+                });
+            }
         }
+        let mut seen_alpha_keys = BTreeSet::new();
         for (k, &a) in &self.alpha_pattern {
-            if k.trim().is_empty() || !a.is_finite() || a <= 0.0 {
+            let trimmed = k.trim();
+            if trimmed.is_empty() || !a.is_finite() || a <= 0.0 {
                 return Err(TrainingContractError::InvalidLoraSpec {
                     reason: format!("invalid alpha_pattern entry `{k}` = {a}"),
+                });
+            }
+            if !seen_alpha_keys.insert(trimmed.to_string()) {
+                return Err(TrainingContractError::InvalidLoraSpec {
+                    reason: format!("duplicate alpha_pattern key `{trimmed}` after trimming"),
                 });
             }
         }
@@ -307,6 +321,37 @@ impl LoraTrainingSpec {
         Ok(())
     }
 
+    /// Return a copy with trimmed `target_modules`, `target_parameters`, `rank_pattern`, and
+    /// `alpha_pattern` keys.
+    pub(crate) fn normalized(&self) -> Self {
+        Self {
+            rank: self.rank,
+            alpha: self.alpha,
+            use_rslora: self.use_rslora,
+            target_modules: self
+                .target_modules
+                .iter()
+                .map(|s| s.trim().to_string())
+                .collect(),
+            target_parameters: self
+                .target_parameters
+                .iter()
+                .map(|s| s.trim().to_string())
+                .collect(),
+            rank_pattern: self
+                .rank_pattern
+                .iter()
+                .map(|(k, &v)| (k.trim().to_string(), v))
+                .collect(),
+            alpha_pattern: self
+                .alpha_pattern
+                .iter()
+                .map(|(k, &v)| (k.trim().to_string(), v))
+                .collect(),
+            init_seed: self.init_seed,
+        }
+    }
+
     /// Resolve exact `(layer, QwenLoraProjection)` pairs using the exact same serving target
     /// resolution logic as `core_llm::adapter`.
     pub fn resolve_targets_for_geometry(
@@ -315,19 +360,20 @@ impl LoraTrainingSpec {
         geometry: &QwenAdapterGeometry,
     ) -> Result<BTreeSet<(usize, QwenLoraProjection)>, TrainingContractError> {
         self.validate(family)?;
+        let normalized = self.normalized();
         let is_qwen4 = matches!(family, TrainingBaseFamily::Qwen4Moe);
         let peft_json = json!({
             "peft_type": "LORA",
             "task_type": "CAUSAL_LM",
             "base_model_name_or_path": if is_qwen4 { QWEN4_OFFICIAL_BASE_REPO } else { QWEN38_OFFICIAL_BASE_REPO },
-            "r": self.rank,
-            "lora_alpha": self.alpha,
-            "use_rslora": self.use_rslora,
+            "r": normalized.rank,
+            "lora_alpha": normalized.alpha,
+            "use_rslora": normalized.use_rslora,
             "bias": "none",
-            "target_modules": self.target_modules,
-            "target_parameters": if is_qwen4 { json!(self.target_parameters) } else { json!([]) },
-            "rank_pattern": self.rank_pattern,
-            "alpha_pattern": self.alpha_pattern,
+            "target_modules": normalized.target_modules,
+            "target_parameters": if is_qwen4 { json!(normalized.target_parameters) } else { json!([]) },
+            "rank_pattern": normalized.rank_pattern,
+            "alpha_pattern": normalized.alpha_pattern,
         });
         let cfg = PeftLoraConfig::parse_for_family(&peft_json, is_qwen4).map_err(|e| {
             TrainingContractError::InvalidLoraSpec {
@@ -337,7 +383,10 @@ impl LoraTrainingSpec {
         crate::adapter::qwen4::declared_targets(geometry, &cfg).map_err(|e| {
             TrainingContractError::UnsupportedLoraTarget {
                 family,
-                target: format!("{:?}/{:?}", self.target_modules, self.target_parameters),
+                target: format!(
+                    "{:?}/{:?}",
+                    normalized.target_modules, normalized.target_parameters
+                ),
                 reason: e.to_string(),
             }
         })

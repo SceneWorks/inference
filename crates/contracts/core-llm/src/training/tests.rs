@@ -1432,3 +1432,401 @@ fn resume_refuses_partial_corrupt_uncommitted_cancelled_and_symlink_checkpoints(
         ));
     }
 }
+
+// ---------------------------------------------------------------------------
+// 6. Review Regression Coverage (Paths, Symlinks, Pre-Commit PEFT, Overflow, Causal/Cancel)
+// ---------------------------------------------------------------------------
+
+static TEST_CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct CwdGuard {
+    previous: std::path::PathBuf,
+}
+
+impl CwdGuard {
+    fn enter(target: &Path) -> Self {
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(target).unwrap();
+        Self { previous }
+    }
+}
+
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.previous);
+    }
+}
+
+#[test]
+fn empty_paths_rejected_and_single_component_relative_paths_stage_in_cwd() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    fs::write(&cfg_path, tiny_qwen38_config_json()).unwrap();
+    let (geometry, _) = QwenAdapterGeometry::from_config_path(&cfg_path).unwrap();
+
+    let lora = LoraTrainingSpec {
+        rank: 2,
+        alpha: 4.0,
+        use_rslora: false,
+        target_modules: vec!["q_proj".to_string()],
+        target_parameters: Vec::new(),
+        rank_pattern: BTreeMap::new(),
+        alpha_pattern: BTreeMap::new(),
+        init_seed: 5,
+    };
+    let targets = lora
+        .resolve_targets_for_geometry(TrainingBaseFamily::Qwen38Dense, &geometry)
+        .unwrap();
+    let payloads = build_payloads_for_targets(&geometry, &targets, 2, SafetensorsDType::BF16);
+    let export_cfg = PeftExportConfig {
+        base_family: TrainingBaseFamily::Qwen38Dense,
+        base_model_name_or_path: QWEN38_OFFICIAL_BASE_REPO.to_string(),
+        base_revision: Some(QWEN38_OFFICIAL_BASE_REVISION.to_string()),
+        lora,
+    };
+
+    // Empty / whitespace paths refused up front
+    for empty in [Path::new(""), Path::new("   ")] {
+        assert!(matches!(
+            write_peft_adapter(empty, &export_cfg, &geometry, &payloads).unwrap_err(),
+            TrainingContractError::InvalidField { .. }
+        ));
+        assert!(matches!(
+            ensure_disjoint_artifact_dirs(empty, Path::new("resume_rel")).unwrap_err(),
+            TrainingContractError::InvalidField { .. }
+        ));
+        assert!(matches!(
+            ensure_disjoint_artifact_dirs(Path::new("peft_rel"), empty).unwrap_err(),
+            TrainingContractError::InvalidField { .. }
+        ));
+    }
+
+    // Single-component relative paths stage cleanly inside cwd (`.`)
+    let _lock = TEST_CWD_LOCK.lock().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let _cwd = CwdGuard::enter(work.path());
+
+    let peft_receipt =
+        write_peft_adapter(Path::new("rel_peft"), &export_cfg, &geometry, &payloads).unwrap();
+    assert_eq!(
+        list_dir_filenames(Path::new("rel_peft")),
+        BTreeSet::from([
+            "adapter_config.json".to_string(),
+            "adapter_model.safetensors".to_string(),
+        ])
+    );
+
+    let job = sample_job_spec(TrainingBaseFamily::Qwen38Dense);
+    assert!(matches!(
+        write_committed_resume(
+            Path::new(""),
+            &job,
+            &peft_receipt,
+            &sample_resume_input("pol-rel"),
+        )
+        .unwrap_err(),
+        TrainingContractError::InvalidField { .. }
+    ));
+
+    let resume_receipt = write_committed_resume(
+        Path::new("rel_resume"),
+        &job,
+        &peft_receipt,
+        &sample_resume_input("pol-rel"),
+    )
+    .unwrap();
+    let validated = read_and_validate_resume(&resume_receipt.resume_dir, &job).unwrap();
+    assert_eq!(validated.state.adapter_digest, peft_receipt.adapter_digest);
+}
+
+#[cfg(unix)]
+#[test]
+fn disjoint_check_resolves_symlinks_and_dangling_symlinks_before_parent_traversal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sub = tmp.path().join("sub");
+    let nested = sub.join("nested");
+    let peft = sub.join("peft");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&peft).unwrap();
+
+    // `link -> sub/nested`, so `link/../peft` traverses through the symlink target to `sub/peft`!
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&nested, &link).unwrap();
+    let disguised_resume = link.join("..").join("peft");
+    assert!(matches!(
+        ensure_disjoint_artifact_dirs(&peft, &disguised_resume).unwrap_err(),
+        TrainingContractError::OverlappingArtifactDirectories { .. }
+    ));
+
+    // Sibling through the same symlink does NOT overlap `sub/peft`.
+    let sibling_resume = link.join("..").join("resume_ok");
+    ensure_disjoint_artifact_dirs(&peft, &sibling_resume).unwrap();
+
+    // Dangling symlink pointing inside `peft` (target leaf does not exist yet) must be refused!
+    let dangling = tmp.path().join("dangling_resume");
+    std::os::unix::fs::symlink(peft.join("nested_future"), &dangling).unwrap();
+    assert!(matches!(
+        ensure_disjoint_artifact_dirs(&peft, &dangling).unwrap_err(),
+        TrainingContractError::OverlappingArtifactDirectories { .. }
+    ));
+
+    // Symlink loop fails closed with Io error.
+    let loop_a = tmp.path().join("loop_a");
+    let loop_b = tmp.path().join("loop_b");
+    std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+    std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+    assert!(matches!(
+        ensure_disjoint_artifact_dirs(&peft, &loop_a).unwrap_err(),
+        TrainingContractError::Io { .. }
+    ));
+}
+
+#[test]
+fn peft_export_trims_target_and_pattern_keys_and_rejects_unmatched_patterns_pre_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.json");
+    fs::write(&cfg_path, tiny_qwen38_config_json()).unwrap();
+    let (geometry, base_cfg_sha) = QwenAdapterGeometry::from_config_path(&cfg_path).unwrap();
+
+    // Whitespace-padded targets and pattern keys normalize cleanly.
+    let mut rank_pattern = BTreeMap::new();
+    rank_pattern.insert("  q_proj  ".to_string(), 4);
+    let mut alpha_pattern = BTreeMap::new();
+    alpha_pattern.insert(" q_proj ".to_string(), 12.0);
+    let padded_lora = LoraTrainingSpec {
+        rank: 2,
+        alpha: 4.0,
+        use_rslora: false,
+        target_modules: vec![" q_proj ".to_string()],
+        target_parameters: Vec::new(),
+        rank_pattern,
+        alpha_pattern,
+        init_seed: 9,
+    };
+    let targets = padded_lora
+        .resolve_targets_for_geometry(TrainingBaseFamily::Qwen38Dense, &geometry)
+        .unwrap();
+    let payloads = build_payloads_for_targets(&geometry, &targets, 4, SafetensorsDType::BF16);
+    let peft_dir = tmp.path().join("peft_trimmed");
+    let receipt = write_peft_adapter(
+        &peft_dir,
+        &PeftExportConfig {
+            base_family: TrainingBaseFamily::Qwen38Dense,
+            base_model_name_or_path: QWEN38_OFFICIAL_BASE_REPO.to_string(),
+            base_revision: Some(QWEN38_OFFICIAL_BASE_REVISION.to_string()),
+            lora: padded_lora,
+        },
+        &geometry,
+        &payloads,
+    )
+    .unwrap();
+    let spec = LlmAdapterSpec::from_source(peft_dir.to_str().unwrap())
+        .with_expected_digest(&receipt.adapter_digest)
+        .with_expected_base_model(QWEN38_OFFICIAL_BASE_REPO)
+        .with_expected_base_config_sha256(&base_cfg_sha);
+    let validated = validate_qwen_peft_adapter(&cfg_path, &spec, None).unwrap();
+    assert_eq!(validated.projections[0].rank, 4);
+    assert_eq!(validated.projections[0].lora_alpha, 12.0);
+
+    // Duplicate trimmed rank_pattern keys refused.
+    let mut dup_rank = BTreeMap::new();
+    dup_rank.insert("q_proj".to_string(), 2);
+    dup_rank.insert(" q_proj ".to_string(), 4);
+    let dup_lora = LoraTrainingSpec {
+        rank: 2,
+        alpha: 4.0,
+        use_rslora: false,
+        target_modules: vec!["q_proj".to_string()],
+        target_parameters: Vec::new(),
+        rank_pattern: dup_rank,
+        alpha_pattern: BTreeMap::new(),
+        init_seed: 9,
+    };
+    assert!(matches!(
+        dup_lora
+            .validate(TrainingBaseFamily::Qwen38Dense)
+            .unwrap_err(),
+        TrainingContractError::InvalidLoraSpec { .. }
+    ));
+
+    // Unmatched alpha_pattern key is caught pre-commit via `resolve_projections` and leaves no dir.
+    let mut unmatched_alpha = BTreeMap::new();
+    unmatched_alpha.insert("k_proj".to_string(), 16.0);
+    let bad_lora = LoraTrainingSpec {
+        rank: 2,
+        alpha: 4.0,
+        use_rslora: false,
+        target_modules: vec!["q_proj".to_string()],
+        target_parameters: Vec::new(),
+        rank_pattern: BTreeMap::new(),
+        alpha_pattern: unmatched_alpha,
+        init_seed: 9,
+    };
+    let bad_payloads = build_payloads_for_targets(&geometry, &targets, 2, SafetensorsDType::BF16);
+    let bad_dir = tmp.path().join("peft_unmatched_pattern");
+    assert!(matches!(
+        write_peft_adapter(
+            &bad_dir,
+            &PeftExportConfig {
+                base_family: TrainingBaseFamily::Qwen38Dense,
+                base_model_name_or_path: QWEN38_OFFICIAL_BASE_REPO.to_string(),
+                base_revision: Some(QWEN38_OFFICIAL_BASE_REVISION.to_string()),
+                lora: bad_lora,
+            },
+            &geometry,
+            &bad_payloads,
+        )
+        .unwrap_err(),
+        TrainingContractError::PeftExportFailed { .. }
+    ));
+    assert!(
+        !bad_dir.exists(),
+        "failed pre-commit export must not leave a committed directory behind"
+    );
+}
+
+#[test]
+fn grpo_math_handles_extreme_reward_scales_without_overflow_and_fails_closed_on_non_finite() {
+    // `[1e200, -1e200]` must NOT overflow variance or misclassify as FlatReward
+    let (advs, mean, std) = compute_group_advantages(&[1e200, -1e200], 1e-8)
+        .unwrap()
+        .expect("extreme symmetric rewards must be eligible, not FlatReward");
+    assert_eq!(mean, 0.0);
+    assert!((std - 1e200).abs() <= 1e186);
+    assert!((advs[0] - 1.0).abs() < 1e-12);
+    assert!((advs[1] + 1.0).abs() < 1e-12);
+
+    let cfg = GrpoGroupConfig::default();
+    let extreme_eps = vec![
+        sample_episode(
+            "ep-x1",
+            "grp-x",
+            TrainingBaseFamily::Qwen4Moe,
+            "pol-v1",
+            1e200,
+        ),
+        sample_episode(
+            "ep-x2",
+            "grp-x",
+            TrainingBaseFamily::Qwen4Moe,
+            "pol-v1",
+            -1e200,
+        ),
+    ];
+    assert!(matches!(
+        validate_grpo_group(&extreme_eps, "pol-v1", &cfg).unwrap(),
+        GrpoGroupEligibility::Eligible { .. }
+    ));
+
+    // `[1e308, 1e308]` must stay finite (no sum overflow to +inf) and classify as FlatReward
+    let flat_max_eps = vec![
+        sample_episode(
+            "ep-m1",
+            "grp-m",
+            TrainingBaseFamily::Qwen4Moe,
+            "pol-v1",
+            1e308,
+        ),
+        sample_episode(
+            "ep-m2",
+            "grp-m",
+            TrainingBaseFamily::Qwen4Moe,
+            "pol-v1",
+            1e308,
+        ),
+    ];
+    match validate_grpo_group(&flat_max_eps, "pol-v1", &cfg).unwrap() {
+        GrpoGroupEligibility::FlatReward { mean_reward, .. } => {
+            assert!(mean_reward.is_finite());
+            assert!((mean_reward - 1e308).abs() <= 1e294);
+        }
+        other => panic!("expected FlatReward with finite mean_reward, got {other:?}"),
+    }
+
+    // Extreme ratio * advantage overflow fails closed instead of producing inf
+    assert!(matches!(
+        clipped_surrogate_token_objective(-0.1, -500.0, 1e200, 0.2, 0.2).unwrap_err(),
+        TrainingContractError::InvalidField { field, .. } if field == "surrogate"
+    ));
+
+    // Extreme kl_beta * mean_kl overflow in grpo_sequence_loss fails closed
+    assert!(matches!(
+        grpo_sequence_loss(
+            &[-0.1, -0.1],
+            &[-0.1, -0.1],
+            Some(&[-10.0, -10.0]),
+            &[1, 1],
+            1.0,
+            GrpoLossParams {
+                clip_eps_low: 0.2,
+                clip_eps_high: 0.2,
+                kl_beta: 1e308,
+            },
+        )
+        .unwrap_err(),
+        TrainingContractError::InvalidField { field, .. } if field == "total_loss"
+    ));
+}
+
+#[test]
+fn rollout_empty_prompt_supervised_index_zero_only_and_cancelled_turn_refused() {
+    // 1. Empty prompt_token_ids refused in RolloutTurn::validate
+    let mut bundle = sample_rollout_bundle(TrainingBaseFamily::Qwen4Moe);
+    bundle.episodes[0].turns[0].prompt_token_ids.clear();
+    bundle.episodes[0].turns[0].action_mask = vec![1, 1, 1];
+    let err = bundle.validate(None).unwrap_err();
+    assert!(matches!(
+        err,
+        TrainingContractError::InvalidRolloutTurn { turn_index: 0, .. }
+    ));
+    assert!(err.to_string().contains("prompt_token_ids"));
+
+    // 2. SupervisedExample with loss_mask[0] == 1 only (zero shifted targets in 1..) refused
+    let zero_shifted = SupervisedExample {
+        example_id: "sft-idx0-only".to_string(),
+        task: sample_task(),
+        token_ids: vec![10, 20, 30],
+        loss_mask: vec![1, 0, 0],
+        template: sample_template(),
+    };
+    assert!(matches!(
+        zero_shifted.validate().unwrap_err(),
+        TrainingContractError::InvalidSupervisedExample { .. }
+    ));
+
+    // Shifted target at index >= 1 succeeds and reports shifted target count
+    let valid_shifted = SupervisedExample {
+        example_id: "sft-shifted-ok".to_string(),
+        task: sample_task(),
+        token_ids: vec![10, 20, 30],
+        loss_mask: vec![1, 1, 0],
+        template: sample_template(),
+    };
+    assert_eq!(valid_shifted.validate().unwrap(), 1);
+
+    // 3. Turn with finish_reason == FinishReason::Cancelled refused by validate_grpo_group
+    let mut cancelled_turn_eps = vec![
+        sample_episode(
+            "ep-c1",
+            "grp-c",
+            TrainingBaseFamily::Qwen4Moe,
+            "pol-v1",
+            1.0,
+        ),
+        sample_episode(
+            "ep-c2",
+            "grp-c",
+            TrainingBaseFamily::Qwen4Moe,
+            "pol-v1",
+            0.0,
+        ),
+    ];
+    cancelled_turn_eps[0].turns[1].finish_reason = FinishReason::Cancelled;
+    let err = validate_grpo_group(&cancelled_turn_eps, "pol-v1", &GrpoGroupConfig::default())
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        TrainingContractError::InvalidGrpoGroup { .. }
+    ));
+    assert!(err.to_string().contains("cancelled"));
+}

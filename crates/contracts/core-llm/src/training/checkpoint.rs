@@ -8,8 +8,10 @@
 //! - `policy_state.json`
 //! - `complete.json` (SHA-256 manifest + `checkpoint_digest`)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -20,7 +22,9 @@ use crate::adapter::{canonical_adapter_digest, inspect_safetensors_header, Safet
 
 use super::interchange::TemplateIdentity;
 use super::job::{NativeTrainingJobSpec, TrainingBaseSpec};
-use super::peft_export::{sync_dir, write_and_sync_file, PeftExportReceipt};
+use super::peft_export::{
+    sync_dir, validated_output_parent, write_and_sync_file, PeftExportReceipt,
+};
 use super::{
     normalize_sha256_hex, normalize_sha256_ref, require_non_empty, sha256_bytes_hex,
     sha256_file_hex, TrainingContractError, NATIVE_RESUME_STATE_SCHEMA_VERSION,
@@ -227,9 +231,41 @@ pub fn compute_checkpoint_digest(
     Ok(format!("sha256:{:x}", hasher.finalize()))
 }
 
-/// Normalize a path logically (resolving existing ancestors via `canonicalize` so symlinks and
-/// `..` segments cannot disguise overlap, while still working on not-yet-created leaf dirs).
-fn normalize_path_for_disjoint_check(path: &Path) -> Result<PathBuf, TrainingContractError> {
+const MAX_SYMLINK_EXPANSIONS: usize = 40;
+
+enum OwnedComponent {
+    Prefix(OsString),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+fn path_to_owned_components(path: &Path) -> Vec<OwnedComponent> {
+    path.components()
+        .map(|comp| match comp {
+            Component::Prefix(p) => OwnedComponent::Prefix(p.as_os_str().to_os_string()),
+            Component::RootDir => OwnedComponent::RootDir,
+            Component::CurDir => OwnedComponent::CurDir,
+            Component::ParentDir => OwnedComponent::ParentDir,
+            Component::Normal(seg) => OwnedComponent::Normal(seg.to_os_string()),
+        })
+        .collect()
+}
+
+/// Normalize a path incrementally from root so every existing or dangling symlink is expanded
+/// via `fs::read_link` BEFORE any subsequent `..` (`ParentDir`) is applied, and all metadata or
+/// symlink-loop errors fail closed.
+fn normalize_path_for_disjoint_check(
+    path: &Path,
+    field: &str,
+) -> Result<PathBuf, TrainingContractError> {
+    if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return Err(TrainingContractError::InvalidField {
+            field: field.to_string(),
+            reason: "artifact directory path must not be empty".to_string(),
+        });
+    }
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -241,41 +277,64 @@ fn normalize_path_for_disjoint_check(path: &Path) -> Result<PathBuf, TrainingCon
             .join(path)
     };
 
-    // Lexical clean first so `a/b/..` resolves to `a`.
-    let mut cleaned = PathBuf::new();
-    for comp in absolute.components() {
+    let mut queue: VecDeque<OwnedComponent> = path_to_owned_components(&absolute).into();
+    let mut resolved = PathBuf::new();
+    let mut symlink_expansions = 0usize;
+
+    while let Some(comp) = queue.pop_front() {
         match comp {
-            Component::Prefix(p) => cleaned.push(p.as_os_str()),
-            Component::RootDir => cleaned.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                cleaned.pop();
+            OwnedComponent::Prefix(prefix) => {
+                resolved = PathBuf::from(prefix);
             }
-            Component::Normal(seg) => cleaned.push(seg),
+            OwnedComponent::RootDir => {
+                let is_prefix_only = resolved.components().count() == 1
+                    && matches!(resolved.components().next(), Some(Component::Prefix(_)));
+                if is_prefix_only {
+                    resolved.push(Component::RootDir.as_os_str());
+                } else {
+                    resolved = PathBuf::from(Component::RootDir.as_os_str());
+                }
+            }
+            OwnedComponent::CurDir => {}
+            OwnedComponent::ParentDir => {
+                resolved.pop();
+            }
+            OwnedComponent::Normal(seg) => {
+                resolved.push(&seg);
+                match fs::symlink_metadata(&resolved) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        symlink_expansions += 1;
+                        if symlink_expansions > MAX_SYMLINK_EXPANSIONS {
+                            return Err(TrainingContractError::Io {
+                                path: resolved.display().to_string(),
+                                reason: format!(
+                                    "symlink resolution exceeded {MAX_SYMLINK_EXPANSIONS} hops (possible loop)"
+                                ),
+                            });
+                        }
+                        let target =
+                            fs::read_link(&resolved).map_err(|e| TrainingContractError::Io {
+                                path: resolved.display().to_string(),
+                                reason: e.to_string(),
+                            })?;
+                        resolved.pop();
+                        for target_comp in path_to_owned_components(&target).into_iter().rev() {
+                            queue.push_front(target_comp);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(TrainingContractError::Io {
+                            path: resolved.display().to_string(),
+                            reason: e.to_string(),
+                        });
+                    }
+                }
+            }
         }
     }
 
-    // Walk up until we find an existing ancestor to canonicalize (handles `/var` -> `/private/var`
-    // on macOS and directory symlinks).
-    let mut existing = cleaned.clone();
-    let mut tail = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        if !existing.pop() {
-            break;
-        }
-    }
-    let mut resolved = if existing.exists() {
-        fs::canonicalize(&existing).unwrap_or(existing)
-    } else {
-        cleaned
-    };
-    for seg in tail.into_iter().rev() {
-        resolved.push(seg);
-    }
     Ok(resolved)
 }
 
@@ -284,8 +343,8 @@ pub fn ensure_disjoint_artifact_dirs(
     peft_dir: &Path,
     resume_dir: &Path,
 ) -> Result<(), TrainingContractError> {
-    let norm_peft = normalize_path_for_disjoint_check(peft_dir)?;
-    let norm_resume = normalize_path_for_disjoint_check(resume_dir)?;
+    let norm_peft = normalize_path_for_disjoint_check(peft_dir, "peft_dir")?;
+    let norm_resume = normalize_path_for_disjoint_check(resume_dir, "resume_dir")?;
     if norm_peft == norm_resume
         || norm_resume.starts_with(&norm_peft)
         || norm_peft.starts_with(&norm_resume)
@@ -339,6 +398,7 @@ fn write_resume_bundle(
     input: &ResumeWriteInput,
     status: CheckpointStatus,
 ) -> Result<CommittedResumeReceipt, TrainingContractError> {
+    let parent = validated_output_parent(resume_dir, "resume_dir")?;
     ensure_disjoint_artifact_dirs(&peft_receipt.peft_dir, resume_dir)?;
     if resume_dir.exists() {
         return Err(TrainingContractError::Io {
@@ -435,7 +495,6 @@ fn write_resume_bundle(
             reason: format!("failed to serialize complete.json: {e}"),
         })?;
 
-    let parent = resume_dir.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| TrainingContractError::Io {
         path: parent.display().to_string(),
         reason: e.to_string(),
