@@ -49,6 +49,9 @@ mod int8_attention_real_weights;
 #[path = "lossy_attention_job_real_weights.rs"]
 mod lossy_attention_job_real_weights;
 
+#[path = "low_res_start_real_weights.rs"]
+mod low_res_start_real_weights;
+
 #[path = "nvfp4_adapters_real_weights.rs"]
 mod nvfp4_adapters_real_weights;
 

@@ -41,7 +41,7 @@ use crate::config::Krea2Config;
 use crate::loader::Weights;
 use crate::schedule::{dynamic_mu, krea_sigmas, turbo_sigmas, TURBO_MU, TURBO_STEPS};
 use crate::text_encoder::{KreaTeConfig, KreaTextEncoder};
-use crate::transformer::Krea2Transformer;
+use crate::transformer::{Krea2Transformer, PreparedConditioning};
 use crate::vae::{load_vae, load_vae_encoder, QwenVaeEncoder};
 
 /// Component dtypes. The Qwen3-VL TE **computes in f32** (parity-grade for this encoder, shared with
@@ -1511,27 +1511,27 @@ pub(crate) fn render_three_stage_with_native_route(
         format!("{transformer_window:?}").into(),
     );
     let pag = resolve_pag_for_id(provider_id, req)?;
-    let nag_prepared = active_nag(req)
-        .map(|config| -> Result<_> {
-            let positive = dit.prepare_conditioning(&context.positive, req.width, req.height)?;
-            let negative = context
-                .negative
-                .as_ref()
-                .map(|text| dit.prepare_conditioning(text, req.width, req.height))
-                .transpose()?;
-            Ok(positive.bind_negative(negative, Some(config))?.0)
-        })
-        .transpose()?;
+    let low_res = LowResPhase::of(Some(plan));
+    let prepare_nag = |size| -> Result<Option<PreparedConditioning>> {
+        active_nag(req)
+            .map(|_| Ok(TurboPhaseConditioning::prepare(&dit, &context, req, size)?.positive))
+            .transpose()
+    };
+    let nag_prepared = prepare_nag((req.width, req.height))?;
+    let low_nag_prepared = low_res
+        .map(|low_res| prepare_nag(low_res.size))
+        .transpose()?
+        .flatten();
     let total_steps = plan.executed_steps();
     let sampler = Some(plan.sampler());
     let canonical_solver = gen_core::sampling::canonical_solver_or_euler(sampler);
-    let chained_active = plan.chained_denoise_passes().is_some();
+    let phased = plan.chained_denoise_passes().is_some() || low_res.is_some();
     let spans = plan.denoise_spans();
     let mut image_idx = 0usize;
     let latents = candle_gen::for_each_image_seed(plan.base_seed(), plan.image_count(), |seed| {
         let current_image = image_idx;
         image_idx += 1;
-        let first_phase_active = if chained_active {
+        let first_phase_active = if phased {
             if current_image > 0 {
                 run.reset_image_denoise_phases();
                 false
@@ -1541,7 +1541,8 @@ pub(crate) fn render_three_stage_with_native_route(
         } else {
             false
         };
-        let noise = init_noise(req.height, req.width, seed, device)?;
+        let (width, height) = low_res.map_or((req.width, req.height), |low_res| low_res.size);
+        let noise = init_noise(height, width, seed, device)?;
         let preview = crate::preview::hook(&req.preview);
         let mut eval_idx = 0usize;
         candle_gen::run_flow_sampler_spans(
@@ -1549,7 +1550,7 @@ pub(crate) fn render_three_stage_with_native_route(
             TimestepConvention::Sigma,
             sigmas,
             &spans,
-            chained_active.then_some(run),
+            phased.then_some(run),
             first_phase_active,
             noise,
             seed,
@@ -1558,9 +1559,20 @@ pub(crate) fn render_three_stage_with_native_route(
             Some(&preview),
             |x, timestep| -> Result<Tensor> {
                 let t = Tensor::from_vec(vec![timestep], (1,), device)?;
-                let pag_step =
-                    PagStep::for_eval(pag.as_ref(), &mut eval_idx, canonical_solver, total_steps);
-                if let Some(prepared) = nag_prepared.as_ref() {
+                let in_low_phase = low_res.map_or(Ok(false), |low_res| low_res.contains(x))?;
+                let pag_step = PagStep::for_phase_eval(
+                    pag.as_ref(),
+                    &mut eval_idx,
+                    canonical_solver,
+                    total_steps,
+                    low_res.filter(|_| in_low_phase),
+                );
+                let nag_prepared = if in_low_phase {
+                    &low_nag_prepared
+                } else {
+                    &nag_prepared
+                };
+                if let Some(prepared) = nag_prepared {
                     let velocity = dit.forward_prepared_with_memory(
                         x,
                         &t,
@@ -1616,7 +1628,7 @@ pub(crate) fn render_three_stage_with_native_route(
     )?;
     drop(dit);
     drop(context);
-    if !chained_active {
+    if !phased {
         run.end_denoise_phase(0)?;
     }
     run.finish_image_denoise_phases()?;
@@ -1834,6 +1846,54 @@ fn complete_turbo_conditioning<T>(
     }
 }
 
+/// Text conditioning bound to one denoise geometry: the positive prep (carrying NAG's negative
+/// caption when active) plus the separate CFG negative prep.
+struct TurboPhaseConditioning {
+    positive: PreparedConditioning,
+    negative: Option<PreparedConditioning>,
+}
+
+impl TurboPhaseConditioning {
+    fn prepare(
+        dit: &Krea2Transformer,
+        context: &TurboContext,
+        req: &GenerationRequest,
+        (width, height): (u32, u32),
+    ) -> Result<Self> {
+        let positive = dit.prepare_conditioning(&context.positive, width, height)?;
+        let negative = context
+            .negative
+            .as_ref()
+            .map(|negative| dit.prepare_conditioning(negative, width, height))
+            .transpose()?;
+        let (positive, negative) = positive.bind_negative(negative, active_nag(req))?;
+        Ok(Self { positive, negative })
+    }
+}
+
+/// The low-resolution phase of an active `low_res_start` plan.
+#[derive(Clone, Copy)]
+struct LowResPhase {
+    size: (u32, u32),
+    boundary_step: usize,
+}
+
+impl LowResPhase {
+    fn of(plan: Option<&gen_core::RenderPlan>) -> Option<Self> {
+        plan.and_then(gen_core::RenderPlan::low_res_start)
+            .map(|low_res| Self {
+                size: (low_res.low_width, low_res.low_height),
+                boundary_step: low_res.k,
+            })
+    }
+
+    /// Whether `latent` (`[B, C, H/8, W/8]`) is still at the low-resolution geometry.
+    fn contains(self, latent: &Tensor) -> Result<bool> {
+        let (_, _, h, w) = latent.dims4()?;
+        Ok((w as u32 * 8, h as u32 * 8) == self.size)
+    }
+}
+
 /// The shared resident/staged Turbo trajectory. Reference and noise starts use the same
 /// conditioning, velocity predictions and decode paths.
 fn render_turbo_from_context(
@@ -1862,55 +1922,48 @@ fn render_turbo_from_context(
             req.guidance.unwrap_or(0.0),
         )
     };
-    let (prepared, prepared_neg, clean, pid_decoder) =
-        complete_turbo_conditioning(run, device, || {
-            let prepared =
-                comps
-                    .dit
-                    .prepare_conditioning(&context.positive, req.width, req.height)?;
-            let prepared_neg = context
-                .negative
-                .as_ref()
-                .map(|negative| {
-                    comps
-                        .dit
-                        .prepare_conditioning(negative, req.width, req.height)
-                })
-                .transpose()?;
-            let (prepared, prepared_neg) = prepared.bind_negative(prepared_neg, active_nag(req))?;
+    let low_res = LowResPhase::of(plan);
+    let (full, low, clean, pid_decoder) = complete_turbo_conditioning(run, device, || {
+        let full =
+            TurboPhaseConditioning::prepare(&comps.dit, context, req, (req.width, req.height))?;
+        let low = low_res
+            .map(|low_res| TurboPhaseConditioning::prepare(&comps.dit, context, req, low_res.size))
+            .transpose()?;
 
-            let clean = reference
-                .map(|source| {
-                    let pixels =
-                        preprocess_img2img_init(source.image, req.width, req.height, device)?;
-                    let clean = source.encoder.encode(&pixels)?;
-                    candle_gen::execution::component_runtime(
-                        "krea/vae_encoder",
-                        clean.device(),
-                        clean.dtype(),
-                    );
-                    Ok::<_, CandleError>(clean.to_dtype(DType::F32)?)
-                })
-                .transpose()?;
+        let clean = reference
+            .map(|source| {
+                let pixels = preprocess_img2img_init(source.image, req.width, req.height, device)?;
+                let clean = source.encoder.encode(&pixels)?;
+                candle_gen::execution::component_runtime(
+                    "krea/vae_encoder",
+                    clean.device(),
+                    clean.dtype(),
+                );
+                Ok::<_, CandleError>(clean.to_dtype(DType::F32)?)
+            })
+            .transpose()?;
 
-            // Resolve the decode seam once for the whole batch (epic 7840 / sc-7853): a per-generation PiD
-            // decoder bound to this prompt when `req.use_pid` is set (errors if requested but not loaded), else
-            // `None` → the native QwenVae decode. Shared across `count` images (same prompt).
-            let pid_decoder = candle_gen_pid::resolve_pid_decoder(
-                comps.pid.as_deref(),
-                req,
-                base_seed,
-                crate::KREA_2_TURBO_ID,
-            )?;
-            Ok((prepared, prepared_neg, clean, pid_decoder))
-        })?;
+        // Resolve the decode seam once for the whole batch (epic 7840 / sc-7853): a per-generation PiD
+        // decoder bound to this prompt when `req.use_pid` is set (errors if requested but not loaded), else
+        // `None` → the native QwenVae decode. Shared across `count` images (same prompt).
+        let pid_decoder = candle_gen_pid::resolve_pid_decoder(
+            comps.pid.as_deref(),
+            req,
+            base_seed,
+            crate::KREA_2_TURBO_ID,
+        )?;
+        Ok((full, low, clean, pid_decoder))
+    })?;
     let pag = resolve_pag_for_id(crate::KREA_2_TURBO_ID, req)?;
     let total_steps = sigmas.len().saturating_sub(1);
     let canonical_solver = gen_core::sampling::canonical_solver_or_euler(sampler);
 
     let chained_active = run.is_some_and(|r| r.plan().chained_denoise_passes().is_some());
+    // Both recipes split the trajectory into denoise phases the shared driver has to own.
+    let phased = chained_active || low_res.is_some();
     let init = |seed| {
-        let noise = init_noise(req.height, req.width, seed, device)?;
+        let (width, height) = low_res.map_or((req.width, req.height), |low_res| low_res.size);
+        let noise = init_noise(height, width, seed, device)?;
         if let Some(clean) = &clean {
             let init_sigma = if chained_active {
                 let flow_ms = gen_core::sampling::FlowModelSampling::new(TimestepConvention::Sigma);
@@ -1941,7 +1994,7 @@ fn render_turbo_from_context(
             TimestepConvention::Sigma,
             sigmas,
             &spans,
-            chained_active.then_some(run).flatten(),
+            phased.then_some(run).flatten(),
             false,
             initial,
             seed,
@@ -1950,17 +2003,27 @@ fn render_turbo_from_context(
             Some(&preview),
             |x, timestep| -> Result<Tensor> {
                 let t = Tensor::from_vec(vec![timestep], (1,), device)?;
-                let pag_step =
-                    PagStep::for_eval(pag.as_ref(), &mut eval_idx, canonical_solver, total_steps);
+                let in_low_phase = low_res.map_or(Ok(false), |low_res| low_res.contains(x))?;
+                let conditioning = match &low {
+                    Some(low) if in_low_phase => low,
+                    _ => &full,
+                };
+                let pag_step = PagStep::for_phase_eval(
+                    pag.as_ref(),
+                    &mut eval_idx,
+                    canonical_solver,
+                    total_steps,
+                    low_res.filter(|_| in_low_phase),
+                );
                 let cond = comps.dit.forward_prepared_with_memory(
                     x,
                     &t,
-                    &prepared,
+                    &conditioning.positive,
                     candle_gen::ATTN_SCORES_BUDGET,
                     crate::transformer::DEFAULT_TRANSFORMER_WINDOW,
                     &req.cancel,
                 )?;
-                let v_base = if let Some(negative) = &prepared_neg {
+                let v_base = if let Some(negative) = &conditioning.negative {
                     let negative = comps.dit.forward_prepared_with_memory(
                         x,
                         &t,
@@ -1978,7 +2041,7 @@ fn render_turbo_from_context(
                         let perturbed = comps.dit.forward_prepared_with_memory_and_pag(
                             x,
                             &t,
-                            &prepared,
+                            &conditioning.positive,
                             pag_step.layers,
                             candle_gen::ATTN_SCORES_BUDGET,
                             crate::transformer::DEFAULT_TRANSFORMER_WINDOW,
@@ -2008,15 +2071,18 @@ fn render_turbo_from_context(
         to_image(&decoded)
     };
     if let Some(run) = run {
-        if total_steps > 0 && chained_active {
+        if total_steps > 0 && phased {
             run.images_with_denoise_phases(
                 on_progress,
                 |seed| {
-                    candle_gen::execution::draw(
-                        "image_initial_noise",
-                        seed,
-                        seed.wrapping_sub(base_seed) as usize,
-                    );
+                    // The shared low-res driver records this draw itself.
+                    if chained_active || low_res.is_none() {
+                        candle_gen::execution::draw(
+                            "image_initial_noise",
+                            seed,
+                            seed.wrapping_sub(base_seed) as usize,
+                        );
+                    }
                     init(seed)
                 },
                 |seed, initial, progress| {
@@ -3332,6 +3398,26 @@ impl<'a> PagStep<'a> {
             });
         Self::for_step(pag, step_idx, pag_total_steps)
     }
+
+    /// [`Self::for_eval`] for a possibly two-phase trajectory. The extra clean-estimate evaluation
+    /// `low_res_start` makes at its boundary belongs to the boundary step and must not advance the
+    /// step counter, or every full-resolution step would read the next step's PAG window.
+    fn for_phase_eval(
+        pag: Option<&'a gen_core::PagResolved>,
+        eval_idx: &mut usize,
+        canonical_solver: gen_core::sampling::Solver,
+        total_steps: usize,
+        active_low_phase: Option<LowResPhase>,
+    ) -> Option<Self> {
+        if let Some(low_res) = active_low_phase {
+            let candidate =
+                gen_core::sampling::step_index_for_eval(canonical_solver, *eval_idx, total_steps);
+            if candidate >= low_res.boundary_step {
+                return Self::for_step(pag, low_res.boundary_step, total_steps);
+            }
+        }
+        Self::for_eval(pag, eval_idx, canonical_solver, total_steps)
+    }
 }
 
 pub(crate) fn resolve_pag_for_id(
@@ -4180,6 +4266,87 @@ mod tests {
                     if reason.starts_with("artifact seal mismatch after load: ")
             ),
             "unexpected: {error:?}"
+        );
+    }
+
+    /// `low_res_start` runs steps `0..k` plus the boundary's clean-estimate evaluation at the low
+    /// geometry, then `k..M` at the output geometry, and the extra evaluation must not shift the
+    /// PAG step window of the output-resolution steps.
+    #[test]
+    fn turbo_low_res_start_switches_geometry_once_without_shifting_pag_steps() {
+        let pag = crate::turbo_pag_capability()
+            .resolve(Some(&gen_core::PagConfig {
+                scale: 1.0,
+                start: Some(0.0),
+                stop: Some(0.75),
+                ..Default::default()
+            }))
+            .unwrap();
+        let request = GenerationRequest {
+            prompt: "a courtyard".into(),
+            width: 1024,
+            height: 512,
+            steps: Some(4),
+            seed: Some(7),
+            features: gen_core::FeatureParams {
+                low_res_start: Some(gen_core::LowResStartSpec::new(2, Some(0.5))),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let load = gen_core::LoadSpec::new(gen_core::WeightsSource::Dir("/unused".into()));
+        let plan = compile_turbo_plan(&crate::descriptor(), &request, Some(&load)).unwrap();
+        let low_res = LowResPhase::of(Some(&plan)).expect("active low-res phase");
+        assert_eq!(low_res.size, (512, 256));
+        let run = gen_core::RenderRun::with_phase_observer(&plan, &request.cancel, None);
+        run.encode(|| Ok::<_, gen_core::Error>(())).unwrap();
+        run.begin_rendering().unwrap();
+
+        let solver = gen_core::sampling::canonical_solver_or_euler(Some(plan.sampler()));
+        let total_steps = plan.executed_steps();
+        let mut eval_idx = 0usize;
+        let mut observed = Vec::new();
+        let initial = init_noise(low_res.size.1, low_res.size.0, 7, &Device::Cpu).unwrap();
+        let latent = candle_gen::run_flow_sampler_spans(
+            Some(plan.sampler()),
+            TimestepConvention::Sigma,
+            plan.denoise_sigmas(),
+            &plan.denoise_spans(),
+            Some(&run),
+            false,
+            initial,
+            7,
+            &request.cancel,
+            &mut |_| {},
+            None,
+            |x, _| {
+                let in_low_phase = low_res.contains(x)?;
+                let pag_active = PagStep::for_phase_eval(
+                    Some(&pag),
+                    &mut eval_idx,
+                    solver,
+                    total_steps,
+                    Some(low_res).filter(|_| in_low_phase),
+                )
+                .is_some();
+                let (_, _, h, w) = x.dims4()?;
+                observed.push((h, w, pag_active));
+                Ok(x.zeros_like()?)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(latent.dims(), &[1, LATENT_CHANNELS, 64, 128]);
+        // PAG covers steps 0..3 of 4: both low steps, the boundary estimate, then step 2 only.
+        assert_eq!(
+            observed,
+            [
+                (32, 64, true),
+                (32, 64, true),
+                (32, 64, true),
+                (64, 128, true),
+                (64, 128, false),
+            ]
         );
     }
 

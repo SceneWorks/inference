@@ -477,7 +477,9 @@ mod tests {
                 1,
             ),
         ] {
-            let sites = sampler_call_sites(file, source);
+            // Only shipped routes: unit tests drive the sampler directly and have no preview.
+            let production = source.split("\n#[cfg(test)]\nmod ").next().unwrap();
+            let sites = sampler_call_sites(file, production);
             assert_eq!(
                 sites.len(),
                 expected,

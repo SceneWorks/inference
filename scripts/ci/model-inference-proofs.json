@@ -67395,6 +67395,106 @@
     "package": "candle-gen-krea",
     "target": "integration",
     "target_kind": "test",
+    "fqn": "low_res_start_real_weights::krea_turbo_low_res_start_is_faster_at_full_output_size",
+    "source": "crates/media/candle-gen/candle-gen-krea/tests/low_res_start_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": null,
+    "expected_devices": [],
+    "cargo_features": [],
+    "fixture_identity": "Production Krea 2 Turbo snapshot or caller-owned transformer with companion snapshot; fixed seed 11, 1664x2496 x 8 steps, full schedule vs low_res_start 4 of 8 at half size",
+    "configuration_source": "crates/media/candle-gen/candle-gen-krea/tests/low_res_start_real_weights.rs::low_res_start_real_weights::krea_turbo_low_res_start_is_faster_at_full_output_size",
+    "required_environment": [
+      "KREA_TURBO_DIR"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": null,
+    "configurations": {
+      "source_selected_cuda": {
+        "source_identity": "crates/media/candle-gen/candle-gen-krea/tests/low_res_start_real_weights.rs::low_res_start_real_weights::krea_turbo_low_res_start_is_faster_at_full_output_size/source_selected_cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "flash-attn",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Render the fixed-seed image with the full schedule and with low_res_start, check both output sizes, that the images differ and that low_res_start is faster, save both images."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-krea/tests/low_res_start_real_weights.rs::low_res_start_real_weights::krea_turbo_low_res_start_is_faster_at_full_output_size",
+      "requirements": [
+        {
+          "slot": "krea-model-source-tensors",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::multi",
+            "candle-core::safetensors::MmapedSafetensors::new"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-vae-component",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::loader::mmap_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-retained-runtime-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::ValidatedTokenizerSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "content",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-retained-runtime-encoder",
+          "role": "artifact-input",
+          "readers": [
+            "gen-core::ValidatedEncoderSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "content",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-gen-krea",
+    "target": "integration",
+    "target_kind": "test",
     "fqn": "nvfp4_adapters_real_weights::nvfp4_lora_render_differs_and_zero_scale_restores_the_base_exactly",
     "source": "crates/media/candle-gen/candle-gen-krea/tests/nvfp4_adapters_real_weights.rs",
     "cargo_target_metadata": {
