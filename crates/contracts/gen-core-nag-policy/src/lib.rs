@@ -60,6 +60,11 @@ impl Default for NagConfig {
 }
 
 impl NagConfig {
+    pub const PHI_MAX: f32 = 20.0;
+    pub const TAU_MIN: f32 = 0.01;
+    pub const TAU_MAX: f32 = 20.0;
+    pub const ALPHA_MAX: f32 = 1.0;
+
     /// Check the authored JSON numbers before converting them to the engine's float32 dtype.
     pub fn from_authored(
         negative_prompt: String,
@@ -89,17 +94,17 @@ impl NagConfig {
         alpha: f64,
         tau_floor: f64,
     ) -> Result<(), NagPolicyError> {
-        if !(0.0..=20.0).contains(&phi) {
+        if !(0.0..=f64::from(Self::PHI_MAX)).contains(&phi) {
             return Err(NagPolicyError::Invalid(
                 "nag.phi must be finite and in [0,20]",
             ));
         }
-        if !(tau_floor..=20.0).contains(&tau) {
+        if !(tau_floor..=f64::from(Self::TAU_MAX)).contains(&tau) {
             return Err(NagPolicyError::Invalid(
                 "nag.tau must be finite and in [0.01,20]",
             ));
         }
-        if !(0.0..=1.0).contains(&alpha) {
+        if !(0.0..=f64::from(Self::ALPHA_MAX)).contains(&alpha) {
             return Err(NagPolicyError::Invalid(
                 "nag.alpha must be finite and in [0,1]",
             ));
@@ -123,7 +128,7 @@ impl NagConfig {
             f64::from(self.phi),
             f64::from(self.tau),
             f64::from(self.alpha),
-            f64::from(0.01_f32),
+            f64::from(Self::TAU_MIN),
         )?;
         if self.is_active() && self.negative_prompt.trim().is_empty() {
             return Err(NagPolicyError::Invalid(

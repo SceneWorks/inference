@@ -126,11 +126,12 @@ pub use feature::{
     HookPointMetadata, HookTiming, InertPhaseSplitFeature, KreaMultiphaseFeature,
     LowResStartExecutionReport, LowResStartFeature, LowResStartMemoryProfile,
     LowResStartQualificationReport, LowResStartQualityMetrics, LowResStartSpec,
-    LowResStartTraceSummary, LowResStartWorkProfile, PagFeature, Pass0ConditioningRequirement,
-    PhaseTransitionAction, ResolvedLowResStartPlan, TrajectoryObserverFeature, TransitionResidency,
-    WanExpertSwitchFeature, LOW_RES_START_ENDPOINT_ESTIMATOR_ID,
-    LOW_RES_START_PREVIOUS_ESTIMATOR_ID, LOW_RES_START_RECIPE_ID,
-    LOW_RES_START_TRANSITION_ARITHMETIC_ID, LOW_RES_START_TRANSITION_DOMAIN,
+    LowResStartTraceSummary, LowResStartWorkProfile, NagFeature, PagFeature,
+    Pass0ConditioningRequirement, PhaseTransitionAction, ResolvedLowResStartPlan,
+    TrajectoryObserverFeature, TransitionResidency, WanExpertSwitchFeature,
+    LOW_RES_START_ENDPOINT_ESTIMATOR_ID, LOW_RES_START_PREVIOUS_ESTIMATOR_ID,
+    LOW_RES_START_RECIPE_ID, LOW_RES_START_TRANSITION_ARITHMETIC_ID,
+    LOW_RES_START_TRANSITION_DOMAIN,
 };
 pub mod flux3;
 pub mod generator;

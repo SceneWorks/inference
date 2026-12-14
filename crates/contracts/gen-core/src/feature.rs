@@ -2354,6 +2354,8 @@ pub enum FeatureParameterDomain {
         denoise_max_inclusive: f32,
         whole_job_limits: crate::WholeJobWorkLimits,
     },
+    /// Free text that must contain at least one non-whitespace character.
+    NonblankText,
 }
 
 /// One typed parameter specification inside [`FeatureParameterSchema`].
@@ -2457,6 +2459,10 @@ impl FeatureParameterSchema {
                         "whole_job_limits": whole_job_limits,
                     })
                 }
+                FeatureParameterDomain::NonblankText => serde_json::json!({
+                    "type": "nonblank_text",
+                    "required": param.required,
+                }),
             };
             map.insert(param.name.to_string(), value);
         }
@@ -2594,6 +2600,8 @@ pub struct FeatureRouteStructure {
     pub supports_produced_reference_multipass: bool,
     pub supports_expert_switching: bool,
     pub supports_pag: bool,
+    /// Whether this route advertises a [`crate::NagCapability`].
+    pub supports_nag: bool,
     /// Whether this route exposes a guidance axis (`Capabilities::supports_guidance`; `HOOK-4`, `PAT-1`).
     pub supports_guidance: bool,
     pub default_executed_steps: Option<u32>,
@@ -2860,6 +2868,7 @@ impl FeatureRouteStructure {
             && has_packed_image_trajectory
             && descriptor.capabilities.accepts(ConditioningKind::Reference);
         let supports_pag = descriptor.capabilities.pag.is_some();
+        let supports_nag = descriptor.capabilities.nag.is_some();
         let min_size =
             (descriptor.capabilities.min_size > 0).then_some(descriptor.capabilities.min_size);
 
@@ -2892,6 +2901,7 @@ impl FeatureRouteStructure {
             supports_produced_reference_multipass,
             supports_expert_switching: false,
             supports_pag,
+            supports_nag,
             supports_guidance: descriptor.capabilities.supports_guidance,
             default_executed_steps,
             pixel_stride,
@@ -2973,6 +2983,7 @@ pub enum FeatureInapplicabilityCode {
     MissingProducedReferenceSupport,
     MissingExpertSwitchingSupport,
     MissingPagCapability,
+    MissingNagCapability,
     MissingGuidanceSupport,
     MissingTilingLaw,
     SinglePassDecodeOnly,
@@ -3008,6 +3019,7 @@ impl FeatureInapplicabilityCode {
             Self::MissingProducedReferenceSupport => "missing_produced_reference_support",
             Self::MissingExpertSwitchingSupport => "missing_expert_switching_support",
             Self::MissingPagCapability => "missing_pag_capability",
+            Self::MissingNagCapability => "missing_nag_capability",
             Self::MissingGuidanceSupport => "missing_guidance_support",
             Self::MissingTilingLaw => "missing_tiling_law",
             Self::SinglePassDecodeOnly => "single_pass_decode_only",
@@ -3226,6 +3238,8 @@ pub struct ComposedPassPlan {
     pub pag_active: bool,
     pub pag: Option<ComposedPagConfig>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub nag: Option<crate::NagConfig>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub bounded_decode: Option<ComposedBoundedDecodeConfig>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub bounded_attention: Option<ComposedBoundedAttentionConfig>,
@@ -3312,6 +3326,7 @@ impl ComposedPassPlan {
             transitions: Vec::new(),
             pag_active: false,
             pag: None,
+            nag: None,
             bounded_decode: None,
             bounded_attention: None,
             head_chunked_attention: None,
@@ -3372,6 +3387,7 @@ impl ComposedPassPlan {
             transitions: Vec::new(),
             pag_active: false,
             pag: None,
+            nag: None,
             bounded_decode: None,
             bounded_attention: None,
             head_chunked_attention: None,
@@ -3723,6 +3739,9 @@ pub enum FeatureParameters {
         layers: Vec<u32>,
     },
     CfgZeroStar,
+    Nag {
+        config: crate::NagConfig,
+    },
     InertPhaseSplit {
         step: usize,
     },
@@ -5417,6 +5436,180 @@ impl FeatureSpec for CfgZeroStarFeature {
     }
 }
 
+/// `"nag"` (`FeatureClass::Recipe`, version 1):
+/// Normalized Attention Guidance (arXiv 2505.21179) inside every guided attention call.
+///
+/// Applies to every route that advertises a [`crate::NagCapability`], on any modality. Whether
+/// classifier-free guidance is off depends on the request and on that capability, so
+/// [`crate::Capabilities::resolve_nag`] decides it, not this spec.
+pub struct NagFeature;
+
+impl NagFeature {
+    pub const ID: &'static str = "nag";
+    pub const VERSION: u32 = 1;
+}
+
+impl FeatureSpec for NagFeature {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn version(&self) -> u32 {
+        Self::VERSION
+    }
+
+    fn class(&self) -> FeatureClass {
+        FeatureClass::Recipe
+    }
+
+    fn parameter_schema(&self, _route: Option<&FeatureRouteStructure>) -> FeatureParameterSchema {
+        let defaults = crate::NagConfig::default();
+        let strength = |name, min, max, default, description| FeatureParameterSpec {
+            name,
+            required: false,
+            domain: FeatureParameterDomain::FloatRange {
+                min,
+                max,
+                inclusive: true,
+                default: Some(default),
+            },
+            description,
+        };
+        FeatureParameterSchema {
+            version: 1,
+            parameters: vec![
+                strength(
+                    "phi",
+                    0.0,
+                    crate::NagConfig::PHI_MAX,
+                    defaults.phi,
+                    "Extrapolation away from the negative attention result (0 turns NAG off)",
+                ),
+                strength(
+                    "tau",
+                    crate::NagConfig::TAU_MIN,
+                    crate::NagConfig::TAU_MAX,
+                    defaults.tau,
+                    "Largest L1 norm of the guided result relative to the positive result",
+                ),
+                strength(
+                    "alpha",
+                    0.0,
+                    crate::NagConfig::ALPHA_MAX,
+                    defaults.alpha,
+                    "Blend between the positive result (0, which turns NAG off) and the guided result (1)",
+                ),
+                FeatureParameterSpec {
+                    name: "negative_prompt",
+                    required: true,
+                    domain: FeatureParameterDomain::NonblankText,
+                    description: "Text that conditions the negative attention branch",
+                },
+            ],
+        }
+    }
+
+    fn relations(&self) -> FeatureRelations {
+        FeatureRelations {
+            // PAG owns the attention block of pass 0 only, so the `Replace` ownership check, which
+            // compares exact pass scopes, would not see the overlap.
+            conflicts_with_features: vec![PagFeature::ID, CfgZeroStarFeature::ID],
+            conflicts_with_axes: Vec::new(),
+            requires_features: Vec::new(),
+            requires_capabilities: vec!["nag"],
+            before: vec![TrajectoryObserverFeature::ID],
+            after: vec![
+                ChainedDenoisePassesFeature::ID,
+                HiresFixFeature::ID,
+                LowResStartFeature::ID,
+            ],
+        }
+    }
+
+    fn hook_bindings(&self) -> Vec<FeatureHookBinding> {
+        vec![FeatureHookBinding {
+            hook_point: HookPoint::AttentionBlock,
+            stage: RenderStage::Denoise,
+            timing: HookTiming::Replace,
+            pass_scope: None,
+            result_changing: true,
+        }]
+    }
+
+    fn memory_effect(&self) -> FeatureMemoryEffect {
+        FeatureMemoryEffect {
+            extra_resident_weight_bytes: 0,
+            transition_residency: TransitionResidency::None,
+            introduces_denoise_phase_boundary: false,
+            introduces_pass_boundary: false,
+            retains_single_pass_schedule: true,
+        }
+    }
+
+    fn inapplicability_reasons(
+        &self,
+        route: &FeatureRouteStructure,
+    ) -> Vec<FeatureInapplicabilityReason> {
+        if route.supports_nag {
+            return Vec::new();
+        }
+        vec![FeatureInapplicabilityReason {
+            code: FeatureInapplicabilityCode::MissingNagCapability,
+            message: format!(
+                "route '{}' does not advertise Normalized Attention Guidance (NAG)",
+                route.route_id
+            ),
+        }]
+    }
+
+    fn rewrite_plan(
+        &self,
+        route: &FeatureRouteStructure,
+        plan: &mut ComposedRenderPlan,
+        parameters: &FeatureParameters,
+    ) -> Result<()> {
+        let FeatureParameters::Nag { config } = parameters else {
+            return Err(Error::Unsupported(
+                "nag requires FeatureParameters::Nag".into(),
+            ));
+        };
+        config
+            .validate()
+            .map_err(|err| Error::Unsupported(format!("{}: {err}", route.route_id)))?;
+        if !config.is_active() {
+            return Err(Error::Unsupported(format!(
+                "{}: nag requires positive phi and alpha",
+                route.route_id
+            )));
+        }
+        if plan.passes.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "{}: composed plan has no passes for nag",
+                route.route_id
+            )));
+        }
+        // A chained pass can name a conflicting operator without activating its feature.
+        for pass in &plan.passes {
+            if let Some(
+                operator @ (crate::guidance::GuidanceOperator::Pag
+                | crate::guidance::GuidanceOperator::CfgZeroStar),
+            ) = pass.guidance_operator
+            {
+                return Err(Error::Unsupported(format!(
+                    "{}: nag conflicts with explicit pass {} guidance_operator '{}'",
+                    route.route_id,
+                    pass.pass_index,
+                    operator.name()
+                )));
+            }
+        }
+        for pass in &mut plan.passes {
+            pass.nag = Some(config.clone());
+        }
+        Ok(())
+    }
+}
+
 /// `"inert_phase_split"` (`FeatureClass::Equivalent`, version 1):
 /// Proof-only result-equivalent phase boundary split over a single schedule.
 pub struct InertPhaseSplitFeature;
@@ -6264,6 +6457,7 @@ impl FeatureRegistry {
                 Box::new(WanExpertSwitchFeature),
                 Box::new(PagFeature),
                 Box::new(CfgZeroStarFeature),
+                Box::new(NagFeature),
                 Box::new(InertPhaseSplitFeature),
                 Box::new(BoundedDecodeFeature),
                 Box::new(BoundedAttentionFeature),
@@ -6719,6 +6913,7 @@ mod tests {
             supports_produced_reference_multipass: true,
             supports_expert_switching: true,
             supports_pag: true,
+            supports_nag: true,
             supports_guidance: true,
             default_executed_steps: Some(20),
             pixel_stride: Some(16),
@@ -6805,6 +7000,12 @@ mod tests {
                 layers: vec![28],
             },
             CfgZeroStarFeature::ID => FeatureParameters::CfgZeroStar,
+            NagFeature::ID => FeatureParameters::Nag {
+                config: crate::NagConfig {
+                    negative_prompt: "blurry".into(),
+                    ..Default::default()
+                },
+            },
             InertPhaseSplitFeature::ID => FeatureParameters::InertPhaseSplit { step: 10 },
             BoundedDecodeFeature::ID => FeatureParameters::BoundedDecode {
                 tile_edge: 512,
@@ -6958,6 +7159,217 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn nag_applies_only_where_the_route_advertises_the_capability() {
+        let mut descriptor = ModelDescriptor {
+            encoder_contract: None,
+            denoiser_output_latent_space: None,
+            control_kinds: None,
+            required_components: &[],
+            id: "nag_fixture",
+            family: "fixture",
+            backend: "candle",
+            modality: Modality::Image,
+            capabilities: Capabilities::default(),
+        };
+        // The capability alone decides, on every modality.
+        for modality in [Modality::Image, Modality::Video, Modality::Both] {
+            descriptor.modality = modality;
+            for capability in [None, Some(crate::NagCapability::new(0.0, 0.0))] {
+                descriptor.capabilities.nag = capability;
+                let route = FeatureRouteStructure::from_descriptor_and_plan(&descriptor, None);
+                let app = NagFeature.applicability(&route);
+                assert_eq!(app.applicable, capability.is_some(), "{modality:?}");
+                let codes: Vec<_> = app.reasons.iter().map(|r| r.code.as_str()).collect();
+                if capability.is_some() {
+                    assert!(codes.is_empty());
+                } else {
+                    assert_eq!(codes, ["missing_nag_capability"]);
+                }
+            }
+        }
+
+        let mut route = synthetic_full_route();
+        route.supports_nag = false;
+        let err = FeatureRegistry::standard()
+            .compose(
+                &route,
+                synthetic_base_plan(&route, 8),
+                &[sample_invocation(NagFeature::ID)],
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Unsupported(ref msg) if msg.contains("missing_nag_capability")
+        ));
+    }
+
+    #[test]
+    fn nag_spec_declares_its_contract_and_parameters() {
+        assert_eq!(NagFeature.id(), "nag");
+        assert_eq!(NagFeature.version(), 1);
+        assert_eq!(NagFeature.class(), FeatureClass::Recipe);
+        assert!(NagFeature.equivalent_memory_measure().is_none());
+        assert_eq!(
+            NagFeature.hook_bindings(),
+            [FeatureHookBinding {
+                hook_point: HookPoint::AttentionBlock,
+                stage: RenderStage::Denoise,
+                timing: HookTiming::Replace,
+                pass_scope: None,
+                result_changing: true,
+            }]
+        );
+        let relations = NagFeature.relations();
+        assert_eq!(
+            relations.conflicts_with_features,
+            [PagFeature::ID, CfgZeroStarFeature::ID]
+        );
+        assert_eq!(relations.requires_capabilities, ["nag"]);
+
+        let schema = NagFeature.parameter_schema(None).to_json_map();
+        assert_eq!(
+            schema,
+            serde_json::json!({
+                "version": 1,
+                "phi": {"type": "float_range", "required": false, "min": 0.0, "max": 20.0, "inclusive": true, "default": 4.0},
+                "tau": {"type": "float_range", "required": false, "min": 0.01, "max": 20.0, "inclusive": true, "default": 2.5},
+                "alpha": {"type": "float_range", "required": false, "min": 0.0, "max": 1.0, "inclusive": true, "default": 0.25},
+                "negative_prompt": {"type": "nonblank_text", "required": true},
+            })
+        );
+    }
+
+    #[test]
+    fn nag_conflicts_with_pag_and_cfg_zero_star_in_both_orders() {
+        let registry = FeatureRegistry::standard();
+        let route = synthetic_full_route();
+        for other in [PagFeature::ID, CfgZeroStarFeature::ID] {
+            let mut invocations = [sample_invocation(NagFeature::ID), sample_invocation(other)];
+            for _ in 0..2 {
+                let err = registry
+                    .compose(&route, synthetic_base_plan(&route, 8), &invocations)
+                    .unwrap_err()
+                    .to_string();
+                let (a, b) = if other < NagFeature::ID {
+                    (other, NagFeature::ID)
+                } else {
+                    (NagFeature::ID, other)
+                };
+                assert!(
+                    err.contains(&format!("features '{a}' and '{b}' conflict")),
+                    "{err}"
+                );
+                invocations.reverse();
+            }
+        }
+
+        // The same overlap named through a chained pass, which activates neither feature.
+        for (operator, refused) in [
+            (crate::guidance::GuidanceOperator::Pag, true),
+            (crate::guidance::GuidanceOperator::CfgZeroStar, true),
+            (crate::guidance::GuidanceOperator::PlainCfg, false),
+        ] {
+            let mut second = crate::ChainedDenoisePassEntry::new(6, 0.35);
+            second.guidance_operator = Some(operator);
+            let chain = FeatureInvocation {
+                feature_id: ChainedDenoisePassesFeature::ID.to_string(),
+                parameters: FeatureParameters::ChainedDenoisePasses {
+                    spec: crate::ChainedDenoisePassesSpec::new(vec![
+                        crate::ChainedDenoisePassEntry::new(8, 1.0),
+                        second,
+                    ]),
+                    pass_schedules: Vec::new(),
+                },
+            };
+            let result = registry.compose(
+                &route,
+                synthetic_base_plan(&route, 8),
+                &[chain, sample_invocation(NagFeature::ID)],
+            );
+            if refused {
+                let err = result.unwrap_err().to_string();
+                assert!(
+                    err.contains(&format!(
+                        "nag conflicts with explicit pass 1 guidance_operator '{}'",
+                        operator.name()
+                    )),
+                    "{err}"
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn nag_reaches_every_composed_pass_and_rejects_bad_parameters() {
+        let registry = FeatureRegistry::standard();
+        let route = synthetic_full_route();
+        let nag = sample_invocation(NagFeature::ID);
+        let FeatureParameters::Nag { config } = nag.parameters.clone() else {
+            unreachable!()
+        };
+
+        let plan = registry
+            .compose(
+                &route,
+                synthetic_base_plan(&route, 20),
+                &[
+                    nag,
+                    sample_invocation(HiresFixFeature::ID),
+                    sample_invocation(ChainedDenoisePassesFeature::ID),
+                    sample_invocation(HeadChunkedAttentionFeature::ID),
+                ],
+            )
+            .unwrap();
+        assert_eq!(plan.passes.len(), 3);
+        for pass in &plan.passes {
+            assert_eq!(pass.nag.as_ref(), Some(&config));
+        }
+
+        // A plan without NAG keeps its serialized form.
+        let plain = serde_json::to_value(synthetic_base_plan(&route, 8)).unwrap();
+        assert!(plain["passes"][0].get("nag").is_none());
+
+        for (bad, expected) in [
+            (
+                crate::NagConfig {
+                    tau: f32::NAN,
+                    ..config.clone()
+                },
+                "nag.tau must be finite",
+            ),
+            (
+                crate::NagConfig {
+                    negative_prompt: " ".into(),
+                    ..config.clone()
+                },
+                "requires a nonblank negative prompt",
+            ),
+            (
+                crate::NagConfig {
+                    alpha: 0.0,
+                    ..config.clone()
+                },
+                "requires positive phi and alpha",
+            ),
+        ] {
+            let err = registry
+                .compose(
+                    &route,
+                    synthetic_base_plan(&route, 8),
+                    &[FeatureInvocation {
+                        feature_id: NagFeature::ID.to_string(),
+                        parameters: FeatureParameters::Nag { config: bad },
+                    }],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected), "{err}");
         }
     }
 

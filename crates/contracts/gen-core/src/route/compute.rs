@@ -155,6 +155,7 @@ impl RouteRecord {
             && s.conditioning.kinds.contains(&ConditioningKind::Reference);
         let supports_expert_switching = s.denoiser.supports_expert_switching();
         let supports_pag = s.denoiser.pag().is_some();
+        let supports_nag = s.denoiser.nag().is_some();
         let min_size = (self.limits.min_size > 0).then_some(self.limits.min_size);
         let has_bounded_attention_strategy = s
             .residency
@@ -196,6 +197,7 @@ impl RouteRecord {
             supports_produced_reference_multipass,
             supports_expert_switching,
             supports_pag,
+            supports_nag,
             supports_guidance: s.sampling.supports_guidance,
             default_executed_steps,
             pixel_stride,
