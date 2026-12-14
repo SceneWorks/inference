@@ -46,9 +46,25 @@ use mlx_gen::block_stack::{
     NoopBlockHooks,
 };
 use mlx_gen::gen_core::attention::AttnPerturbation;
+use mlx_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
 use mlx_gen::gen_core::phase::{PhaseAdapterScale, PhaseArguments};
 use mlx_gen::train::lora::LoraParams;
 use rope::RopeTables;
+
+/// Row roles of a guided pass over `[positive text, reference images, generated image, negative text]`.
+fn nag_layout(
+    positive: usize,
+    references: usize,
+    target: usize,
+    negative: usize,
+) -> Result<NagLayout> {
+    Ok(NagLayout::joint([
+        NagSpan::positive(positive),
+        NagSpan::shared(references),
+        NagSpan::target(target),
+        NagSpan::negative(negative),
+    ])?)
+}
 
 /// Extract the Krea `perturb_after_prefix` token offset from a resolved [`BlockPerturbationAction`].
 ///
@@ -797,12 +813,12 @@ impl Krea2Transformer {
         let shape = [1, neg_text.shape()[1], cos.shape()[2]];
         let cos = concatenate_axis(&[cos, &mlx_rs::ops::ones::<f32>(&shape)?], 1)?;
         let sin = concatenate_axis(&[sin, &mlx_rs::ops::zeros::<f32>(&shape)?], 1)?;
-        let layout = block::NagLayout {
-            pos_text,
-            target_start: target_end - target_len,
-            target_end,
-            config,
-        };
+        let layout = nag_layout(
+            pos_text as usize,
+            (target_end - target_len - pos_text) as usize,
+            target_len as usize,
+            neg_text.shape()[1] as usize,
+        )?;
         let output = self.run_blocks_guided(
             combined,
             tvec,
@@ -811,7 +827,10 @@ impl Krea2Transformer {
             window,
             attention,
             adapters,
-            Some(layout),
+            Some(AttnNag {
+                layout: &layout,
+                config,
+            }),
         )?;
         mlx_gen::attention::slice_axis(&output, 1, 0, target_end)
     }
@@ -1552,7 +1571,7 @@ impl Krea2Transformer {
         window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
         adapters: Option<&[PhaseAdapterScale]>,
-        nag: Option<block::NagLayout<'_>>,
+        nag: Option<AttnNag<'_>>,
     ) -> Result<Array> {
         let (out, _) = self.run_blocks_with_hooks(
             combined,
@@ -1582,7 +1601,7 @@ impl Krea2Transformer {
         window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
         adapters: Option<&[PhaseAdapterScale]>,
-        nag: Option<block::NagLayout<'_>>,
+        nag: Option<AttnNag<'_>>,
         stack_config: Option<BlockStackConfig>,
         hooks: &mut H,
     ) -> Result<(Array, BlockStackDiagnostics)>
@@ -2528,6 +2547,7 @@ fn unpatchify(tokens: &Array, ht: i32, wt: i32, p: i32, c: i32) -> Result<Array>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlx_gen::gen_core::nag::{NagBranch, NagOutput};
     use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -2535,6 +2555,26 @@ mod tests {
     fn assert_exact(left: &Array, right: &Array) {
         mlx_rs::transforms::eval([left, right]).unwrap();
         assert_eq!(left.as_slice::<f32>(), right.as_slice::<f32>());
+    }
+
+    #[test]
+    fn nag_layout_labels_references_as_shared() {
+        let edit = nag_layout(5, 8, 4, 3).unwrap();
+        assert_eq!((edit.query_rows(), edit.key_rows()), (20, 20));
+        assert_eq!(
+            edit.outputs(),
+            [
+                (NagOutput::Positive, 0..13),
+                (NagOutput::Guided, 13..17),
+                (NagOutput::Negative, 17..20),
+            ]
+        );
+        assert_eq!(edit.key_ranges(NagBranch::Positive), vec![0..17]);
+        assert_eq!(edit.key_ranges(NagBranch::Negative), vec![5..20]);
+
+        let plain = nag_layout(5, 0, 4, 3).unwrap();
+        assert_eq!(plain.outputs()[1], (NagOutput::Guided, 5..9));
+        assert_eq!(plain.key_ranges(NagBranch::Negative), vec![5..12]);
     }
 
     #[test]
