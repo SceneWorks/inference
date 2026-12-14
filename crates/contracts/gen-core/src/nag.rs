@@ -10,8 +10,10 @@
 //! 1. **Resolve.** Call `Capabilities::resolve_nag` before text encoding. `None` means run the
 //!    ordinary path: no negative text, no layout. The op refuses an inactive config, because rows
 //!    that are already packed cannot go through ordinary attention without mixing the prompts.
-//! 2. **Pack.** Encode the negative prompt like the positive one and put both text branches in one
-//!    q, k and v. References and the generated media appear once.
+//! 2. **Pack.** Encode the negative prompt like the positive one
+//!    ([`GenerationRequest::negative_conditioning_prompt`](crate::GenerationRequest::negative_conditioning_prompt)
+//!    selects the text) and put both text branches in one q, k and v. References and the generated
+//!    media appear once.
 //! 3. **Align.** Give each text branch the text-to-media position offsets it would have alone.
 //!    [`NagTextShift`] does this when the media origin depends on the padded caption length.
 //! 4. **Declare.** Describe the packed rows with a [`NagLayout`]. Build it in a pure function, so a

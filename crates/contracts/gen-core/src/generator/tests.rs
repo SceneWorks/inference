@@ -2601,6 +2601,35 @@ fn nag_resolution_reads_true_cfg_only_where_the_route_does() {
     ));
 }
 
+#[test]
+fn negative_conditioning_prompt_prefers_active_nag() {
+    let request = |phi, negative_prompt: Option<&str>| GenerationRequest {
+        negative_prompt: negative_prompt.map(Into::into),
+        features: FeatureParams {
+            nag: Some(crate::NagConfig {
+                negative_prompt: "blur".into(),
+                phi,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..base_req()
+    };
+    let active = request(4.0, Some("cfg"));
+    assert!(active.active_nag().is_some());
+    for cfg_on in [false, true] {
+        assert_eq!(active.negative_conditioning_prompt(cfg_on), Some("blur"));
+    }
+
+    // Inactive NAG leaves the request exactly as it would be without it.
+    let inactive = request(0.0, Some("cfg"));
+    assert!(inactive.active_nag().is_none());
+    assert_eq!(inactive.negative_conditioning_prompt(false), None);
+    assert_eq!(inactive.negative_conditioning_prompt(true), Some("cfg"));
+    let unset = request(0.0, None);
+    assert_eq!(unset.negative_conditioning_prompt(true), Some(""));
+}
+
 // ---- Prompted audio editing (sc-12847) -------------------------------------------------
 
 /// An audio-edit capability surface: admits the `AudioEdit` kind and advertises two modes.

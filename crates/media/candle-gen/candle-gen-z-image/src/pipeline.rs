@@ -147,16 +147,6 @@ fn request_attention_plan_with_cancel(
     .with_cancel(cancel)
 }
 
-fn active_nag(req: &GenerationRequest) -> Option<&gen_core::NagConfig> {
-    req.features.nag.as_ref().filter(|cfg| cfg.is_active())
-}
-
-fn negative_conditioning_prompt(req: &GenerationRequest, cfg_on: bool) -> Option<&str> {
-    active_nag(req)
-        .map(|n| n.negative_prompt.as_str())
-        .or_else(|| cfg_on.then(|| req.negative_prompt.as_deref().unwrap_or("")))
-}
-
 /// Evaluate the Z-Image DiT velocity at timestep `t` (`1 - sigma`) with optional classifier-free
 /// guidance and Perturbed-Attention Guidance (PAG). Keeping this shared between `render`,
 /// `render_base`, and the sequential variants guarantees identical CFG/PAG combination ordering and
@@ -1523,7 +1513,8 @@ impl Pipeline {
                         "z-image/pipeline/guidance",
                         format!("{guidance:?}").into(),
                     );
-                    let neg_cap = negative_conditioning_prompt(req, guidance != 1.0)
+                    let neg_cap = req
+                        .negative_conditioning_prompt(guidance != 1.0)
                         .map(|neg| self.uncond_embeddings(&text.text_encoder, &text.tokenizer, neg))
                         .transpose()?;
                     Ok((cap, neg_cap))
@@ -1861,7 +1852,7 @@ impl Pipeline {
                 &cap_feats,
                 &cap_mask,
                 uncond.as_ref(),
-                active_nag(req),
+                req.active_nag(),
                 request_attention_plan(req, attention_budget),
             )?;
 
@@ -1894,7 +1885,7 @@ impl Pipeline {
                             &cap_feats,
                             &cap_mask,
                             uncond.as_ref(),
-                            active_nag(req),
+                            req.active_nag(),
                             request_attention_plan(req, attention_budget),
                         )?;
                         cached_dims = latents.dims().to_vec();
@@ -2195,7 +2186,8 @@ impl Pipeline {
                         &components.tokenizer,
                         &req.prompt,
                     )?;
-                    let neg_cap = negative_conditioning_prompt(req, cfg_on)
+                    let neg_cap = req
+                        .negative_conditioning_prompt(cfg_on)
                         .map(|neg| {
                             self.uncond_embeddings(
                                 &components.text_encoder,
@@ -2272,7 +2264,7 @@ impl Pipeline {
                     &cap_feats,
                     &cap_mask,
                     uncond.as_ref(),
-                    active_nag(req),
+                    req.active_nag(),
                     request_attention_plan(req, attention_budget),
                 )?;
 
@@ -2306,7 +2298,7 @@ impl Pipeline {
                                 &cap_feats,
                                 &cap_mask,
                                 uncond.as_ref(),
-                                active_nag(req),
+                                req.active_nag(),
                                 request_attention_plan(req, attention_budget),
                             )?;
                         cached_dims = latents.dims().to_vec();
