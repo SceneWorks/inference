@@ -492,7 +492,7 @@ fn jinja_err(e: minijinja::Error) -> Error {
 }
 
 /// Pull the chat-template source from a tokenizer config (string or `[{name, template}]`).
-fn extract_chat_template(config: &serde_json::Value) -> Option<String> {
+pub(crate) fn extract_chat_template(config: &serde_json::Value) -> Option<String> {
     match config.get("chat_template")? {
         serde_json::Value::String(s) => Some(s.clone()),
         serde_json::Value::Array(entries) => {

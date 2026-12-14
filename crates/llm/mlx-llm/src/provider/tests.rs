@@ -1222,6 +1222,7 @@ fn qwen35_provider(model: Qwen35Model) -> LlamaProvider {
         block_draft: None,
         load_report: core_llm::LoadReport::default(),
         adapter_identity: None,
+        observed_policy: None,
         offload_policy: core_llm::OffloadPolicy::Resident,
     }
 }
@@ -1263,6 +1264,7 @@ fn qwen35_moe_provider() -> LlamaProvider {
         block_draft: None,
         load_report: core_llm::LoadReport::default(),
         adapter_identity: None,
+        observed_policy: None,
         offload_policy: core_llm::OffloadPolicy::Resident,
     }
 }
@@ -11196,4 +11198,212 @@ fn qwen35_continuous_batch_speculative_matches_single_greedy_and_reports_stats()
 
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED provider::tests::qwen35_continuous_batch_speculative_matches_single_greedy_and_reports_stats");
+}
+
+#[test]
+fn observed_policy_eligibility_refuses_quantized_and_non_training_variants() {
+    use core_llm::{
+        config_has_persisted_quantization, tensor_key_indicates_quantization, FinishReason,
+        PolicySampleTrace, PolicyTraceContext, Quantize, ResidentQuantization, Sampling,
+        SamplingSupport, TrainingBaseFamily, TrainingContractError,
+    };
+
+    let dense_cfg_val: serde_json::Value = serde_json::json!({
+        "model_type": "qwen3_5",
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 16,
+        "vocab_size": 128,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000.0,
+        "layer_types": ["linear_attention", "full_attention"],
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": 8,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_value_head_dim": 8
+    });
+    let dense_cfg = Qwen35Config::from_json(&dense_cfg_val).unwrap();
+    assert!(dense_cfg.moe.is_none());
+    assert!(dense_cfg.sensenova_loop.is_none());
+
+    // Unquantized dense Qwen3.8 -> eligible Qwen38Dense.
+    assert_eq!(
+        eligible_observed_policy_family(
+            &dense_cfg,
+            false,
+            false,
+            None,
+            false,
+            ResidentQuantization::Dense,
+            false,
+        ),
+        Some(TrainingBaseFamily::Qwen38Dense)
+    );
+
+    // Unquantized Qwen4 MoE -> eligible Qwen4Moe.
+    let qwen4_cfg_val: serde_json::Value =
+        serde_json::from_str(include_str!("../../../testdata/qwen4/tiny/config.json")).unwrap();
+    let qwen4_cfg = Qwen35Config::from_json(&qwen4_cfg_val).unwrap();
+    assert!(!config_has_persisted_quantization(&qwen4_cfg_val));
+    assert_eq!(
+        eligible_observed_policy_family(
+            &qwen4_cfg,
+            false,
+            true,
+            None,
+            false,
+            ResidentQuantization::Dense,
+            false,
+        ),
+        Some(TrainingBaseFamily::Qwen4Moe)
+    );
+
+    // Requested quantization, quantized resident weights, persisted quantization, Prism,
+    // SenseNova-Loop, and non-Qwen4 MoE MUST all yield None.
+    for quant in [Quantize::Q4, Quantize::Q8, Quantize::Nvfp4] {
+        assert_eq!(
+            eligible_observed_policy_family(
+                &dense_cfg,
+                false,
+                false,
+                Some(quant),
+                false,
+                ResidentQuantization::Dense,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            eligible_observed_policy_family(
+                &qwen4_cfg,
+                false,
+                true,
+                Some(quant),
+                false,
+                ResidentQuantization::Dense,
+                false,
+            ),
+            None
+        );
+    }
+    assert_eq!(
+        eligible_observed_policy_family(
+            &dense_cfg,
+            false,
+            false,
+            None,
+            true,
+            ResidentQuantization::Dense,
+            false,
+        ),
+        None
+    );
+    assert_eq!(
+        eligible_observed_policy_family(
+            &qwen4_cfg,
+            false,
+            true,
+            None,
+            false,
+            ResidentQuantization::Bits(4),
+            false,
+        ),
+        None
+    );
+    assert_eq!(
+        eligible_observed_policy_family(
+            &dense_cfg,
+            false,
+            false,
+            None,
+            false,
+            ResidentQuantization::Dense,
+            true,
+        ),
+        None
+    );
+    assert_eq!(
+        eligible_observed_policy_family(
+            &dense_cfg,
+            true,
+            false,
+            None,
+            false,
+            ResidentQuantization::Dense,
+            false,
+        ),
+        None
+    );
+    // Non-Qwen4 MoE (moe.is_some(), is_qwen4 == false) -> None.
+    assert_eq!(
+        eligible_observed_policy_family(
+            &qwen4_cfg,
+            false,
+            false,
+            None,
+            false,
+            ResidentQuantization::Dense,
+            false,
+        ),
+        None
+    );
+    // SenseNova-Loop -> None.
+    let sensenova_val: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../contracts/core-llm/src/sensenova_loop.json"
+    ))
+    .unwrap();
+    let sensenova_cfg = Qwen35Config::from_json(&sensenova_val).unwrap();
+    assert!(sensenova_cfg.sensenova_loop.is_some());
+    assert_eq!(
+        eligible_observed_policy_family(
+            &sensenova_cfg,
+            false,
+            false,
+            None,
+            false,
+            ResidentQuantization::Dense,
+            false,
+        ),
+        None
+    );
+
+    // Persisted quantization config/tensor detectors catch MLX affine & HF quantization metadata.
+    assert!(config_has_persisted_quantization(&serde_json::json!({
+        "quantization": {"bits": 4, "group_size": 64}
+    })));
+    assert!(config_has_persisted_quantization(&serde_json::json!({
+        "text_config": {"quantization_config": {"quant_method": "fp8"}}
+    })));
+    assert!(tensor_key_indicates_quantization(
+        "model.layers.0.self_attn.q_proj.scales"
+    ));
+    assert!(tensor_key_indicates_quantization(
+        "model.layers.0.self_attn.q_proj.weight_scale"
+    ));
+    assert!(!tensor_key_indicates_quantization(
+        "model.layers.0.self_attn.q_proj.weight"
+    ));
+
+    // A trace captured from an ineligible load has `policy_identity: None` and fails closed.
+    let trace = PolicySampleTrace {
+        prompt_token_ids: vec![1, 2],
+        sampled_token_ids: vec![3],
+        processed_logprobs: vec![-0.1],
+        sampling_support: SamplingSupport::from_sampling(&Sampling::default(), None),
+        action_mask: vec![0, 0, 1],
+        policy_identity: None,
+        finish_reason: FinishReason::Stop,
+        trace_context: Some(PolicyTraceContext {
+            attempt_id: Some("att-ineligible".to_string()),
+            ..PolicyTraceContext::default()
+        }),
+    };
+    assert!(matches!(
+        trace.to_rollout_turn_from_context(None).unwrap_err(),
+        TrainingContractError::InvalidField { ref field, .. } if field == "policy_trace.policy_identity"
+    ));
 }

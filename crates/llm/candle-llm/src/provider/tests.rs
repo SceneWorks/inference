@@ -6817,6 +6817,7 @@ mod gemma4_26b;
 mod gemma4_31b;
 mod opt1_sequential_layers;
 mod opt2_staged_vlm;
+mod policy_trace_proofs;
 mod qwen4;
 
 #[test]

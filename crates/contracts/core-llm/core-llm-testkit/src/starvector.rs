@@ -394,6 +394,7 @@ mod tests {
                 decode: None,
                 finish_reason: Some(core_llm::FinishReason::Stop),
                 kv_cache: None,
+                policy_trace: None,
             })
         }
     }

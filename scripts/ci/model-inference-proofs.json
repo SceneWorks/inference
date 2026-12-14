@@ -321311,7 +321311,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "Official gated Ideogram 4.6 Dev BF16 snapshot with a procedurally generated target and caption. Four optimizer updates at native 256×256 on four independently targeted modules.",
+    "fixture_identity": "Official gated Ideogram 4.6 Dev BF16 snapshot with a procedurally generated target and caption. Four optimizer updates at native 256\u00d7256 on four independently targeted modules.",
     "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs::ideogram_4_6_training_real::trains_captioned_and_reloads and gen-core-testkit::ideogram_4_6_training_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"
@@ -321420,7 +321420,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "Official gated Ideogram 4.6 Dev BF16 snapshot with a procedurally generated ordered reference, target and edit instruction. Four optimizer updates at native 256×256 on four independently targeted modules.",
+    "fixture_identity": "Official gated Ideogram 4.6 Dev BF16 snapshot with a procedurally generated ordered reference, target and edit instruction. Four optimizer updates at native 256\u00d7256 on four independently targeted modules.",
     "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs::ideogram_4_6_training_real::trains_edit_pair_and_reloads and gen-core-testkit::ideogram_4_6_training_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"
@@ -321530,7 +321530,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "Official Ideogram 4.6 Dev BF16, raw prompt, seed 42, 4096×4096 native output and default 12-step schedule. Sequential residency, 512-pixel decode tiles with 64-pixel overlap, 67108864 attention score elements and a four-block DiT window.",
+    "fixture_identity": "Official Ideogram 4.6 Dev BF16, raw prompt, seed 42, 4096\u00d74096 native output and default 12-step schedule. Sequential residency, 512-pixel decode tiles with 64-pixel overlap, 67108864 attention score elements and a four-block DiT window.",
     "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_4096_generation and gen-core-testkit::ideogram_4_6_probe::run_4k",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"
@@ -321543,7 +321543,7 @@
       }
     ],
     "device_witness": "Selected device at the successful learned backend tensor boundary.",
-    "output_contract": "Complete the native schedule and save one non-uniform RGB image of exactly 4096×4096.",
+    "output_contract": "Complete the native schedule and save one non-uniform RGB image of exactly 4096\u00d74096.",
     "output_artifacts": [
       "generation-4096.png"
     ],
@@ -321587,5 +321587,127 @@
       ]
     },
     "required_cuda_physical_index": 1
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "provider::policy_trace_proofs::mlx_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
+    "source": "crates/llm/mlx-llm/src/provider/policy_trace_proofs.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/provider/policy_trace_proofs.rs::provider::policy_trace_proofs::mlx_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof; checked-in tiny Qwen4 checkpoint in crates/llm/testdata/qwen4/tiny with exported PEFT LoRA adapter and synthetic tiny 2-layer Qwen3.8 checkpoint",
+    "configuration_source": "crates/llm/mlx-llm/src/provider/policy_trace_proofs.rs::provider::policy_trace_proofs::mlx_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/provider/policy_trace_proofs.rs::provider::policy_trace_proofs::mlx_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::tests::policy_trace_proofs::candle_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
+    "source": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs::provider::tests::policy_trace_proofs::candle_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof; checked-in tiny Qwen4 checkpoint in crates/llm/testdata/qwen4/tiny with exported PEFT LoRA adapter and synthetic tiny 2-layer Qwen3.8 checkpoint",
+    "configuration_source": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs::provider::tests::policy_trace_proofs::candle_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cpu",
+    "configurations": {
+      "source-fixed-candle-cpu": {
+        "source_identity": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs::provider::tests::policy_trace_proofs::candle_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof/source-fixed-candle-cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs::provider::tests::policy_trace_proofs::candle_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::tests::policy_trace_proofs::candle_cuda_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
+    "source": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs::provider::tests::policy_trace_proofs::candle_cuda_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof; checked-in tiny Qwen4 checkpoint in crates/llm/testdata/qwen4/tiny with exported PEFT LoRA adapter and synthetic tiny 2-layer Qwen3.8 checkpoint",
+    "configuration_source": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs::provider::tests::policy_trace_proofs::candle_cuda_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs::provider::tests::policy_trace_proofs::candle_cuda_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
+      "requirements": []
+    }
   }
 ]

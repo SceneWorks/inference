@@ -732,6 +732,7 @@ fn caption_output(
         decode,
         finish_reason: Some(finish),
         kv_cache: Some(core_llm::KvCacheReport::without_table_family(policy)),
+        policy_trace: None,
     }
 }
 

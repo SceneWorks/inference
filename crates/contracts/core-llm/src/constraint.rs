@@ -129,6 +129,16 @@ impl Constraint {
             Constraint::JsonSchema(_) => ConstraintKind::JsonSchema,
         }
     }
+
+    /// Deterministic lowercase SHA-256 hex digest identifying this output constraint for
+    /// [`SamplingSupport::constraint_digest`](crate::training::SamplingSupport::constraint_digest)
+    /// (`SW-7298`).
+    pub fn digest_sha256(&self) -> String {
+        match self {
+            Constraint::Json => crate::training::sha256_bytes_hex(b"core_llm.constraint.v1:json"),
+            Constraint::JsonSchema(schema) => schema.canonical_digest_sha256(),
+        }
+    }
 }
 
 /// Per-vocab decode table for constrained sampling: the literal text of each token id, plus the set

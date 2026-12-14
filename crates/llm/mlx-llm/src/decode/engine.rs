@@ -94,9 +94,9 @@ pub use crate::primitives::sampler::SampledToken;
 use crate::primitives::sampler::{
     acceptance_target, argmax_masked_rows_device, argmax_rows_array, argmax_rows_device,
     materialize_argmax_and_drafts, read_i32_array, sample_sparse_candidates,
-    sample_with_packed_mask, sample_with_path, sampler_path, shape_sparse_candidates,
-    verify_linear_device, verify_tree_device, DeviceDraftDist, PackedMaskSlice, SamplingParams,
-    SplitMix64, TokenRng,
+    sample_with_packed_mask, sample_with_path, sample_with_processed_logprob, sampler_path,
+    shape_sparse_candidates, verify_linear_device, verify_tree_device, DeviceDraftDist,
+    PackedMaskSlice, SamplingParams, SplitMix64, TokenRng,
 };
 
 /// Constraint state that can be rewound after speculative exploration. The committed state is
@@ -1071,6 +1071,95 @@ pub trait TokenSampler {
         Err(Error::Unsupported(
             "sampler does not support on-device tree speculative verification".into(),
         ))
+    }
+}
+
+/// Opt-in policy-sample recording sampler for RL rollout capture (`SW-7298`).
+///
+/// Installed on the engine's token-at-a-time loop only when `TextLlmRequest::capture_policy_trace`
+/// is enabled. Every draw records the exact `(token_id, ln P_processed(token_id))` from the
+/// identical post-constraint / post-penalty / post-temperature / post-top-k / post-top-p
+/// distribution used to draw the token, including any sampled terminating EOS/stop token.
+#[derive(Clone, Debug)]
+pub struct PolicyTraceSampler {
+    params: SamplingParams,
+    rng: SplitMix64,
+    sampled_token_ids: Vec<u32>,
+    processed_logprobs: Vec<f32>,
+    draws: u64,
+}
+
+impl PolicyTraceSampler {
+    /// Build a policy trace sampler from a [`GenerationConfig`], observing the execution seed once.
+    pub fn from_config(config: &GenerationConfig) -> Self {
+        Self {
+            params: config.sampling,
+            rng: SplitMix64::new(config.execution_seed()),
+            sampled_token_ids: Vec::with_capacity(config.max_new_tokens.min(4096)),
+            processed_logprobs: Vec::with_capacity(config.max_new_tokens.min(4096)),
+            draws: 0,
+        }
+    }
+
+    /// Consume the sampler and return `(sampled_token_ids, processed_logprobs)` in draw order.
+    pub fn into_samples(self) -> (Vec<u32>, Vec<f32>) {
+        (self.sampled_token_ids, self.processed_logprobs)
+    }
+}
+
+impl TokenSampler for PolicyTraceSampler {
+    fn begin_generation(&mut self, prompt_len: usize) -> Result<()> {
+        self.params.presence_penalty_prompt_len = prompt_len;
+        core_llm::token_execution::observe_token_prompt_boundary(prompt_len);
+        Ok(())
+    }
+
+    fn params(&self) -> &SamplingParams {
+        &self.params
+    }
+
+    fn sample(
+        &mut self,
+        logits: &Array,
+        history: &[i32],
+        allowed: Option<&[bool]>,
+    ) -> Result<SampledToken> {
+        let (tok, logprob) =
+            sample_with_processed_logprob(logits, history, &self.params, &mut self.rng, allowed)?;
+        self.sampled_token_ids.push(tok as u32);
+        self.processed_logprobs.push(logprob);
+        self.draws += 1;
+        Ok(SampledToken::Host(tok))
+    }
+
+    fn argmax_rows(&mut self, logits: &Array) -> Result<Vec<i32>> {
+        let rows = argmax_rows_device(logits)?;
+        Ok(rows)
+    }
+
+    fn distribution(
+        &mut self,
+        logits: &Array,
+        history: &[i32],
+        allowed: Option<&[bool]>,
+    ) -> Result<Vec<(i32, f32)>> {
+        acceptance_target(logits, history, &self.params, allowed)
+    }
+
+    fn uniform(&mut self) -> f32 {
+        self.rng.next_f32()
+    }
+
+    fn path(&self) -> Option<SamplerPath> {
+        (self.draws > 0).then_some(SamplerPath::Host(HostSampleReason::Reference))
+    }
+
+    fn reads_history(&self) -> bool {
+        true
+    }
+
+    fn supports_device_verify(&self) -> bool {
+        false
     }
 }
 

@@ -540,6 +540,40 @@ pub fn draw_token(
         .resolve()
 }
 
+/// Draw one token and its exact post-filter processed log-probability (`ln P_processed(id)`)
+/// from `logits` using the shared [`core_llm::training::sample_processed_with_logprob`] math
+/// (`SW-7298`).
+///
+/// Called only when `TextLlmRequest::capture_policy_trace` is enabled so ordinary serving keeps
+/// its zero-overhead device sampler path completely untouched.
+pub fn sample_with_processed_logprob(
+    logits: &Array,
+    history: &[i32],
+    params: &SamplingParams,
+    rng: &mut impl TokenRng,
+    allowed: Option<&[bool]>,
+) -> Result<(i32, f32)> {
+    let flat = logits.reshape(&[-1])?.as_dtype(Dtype::Float32)?;
+    MlxExecPolicy::new().materialize(&flat)?;
+    let raw = flat.as_slice::<f32>();
+    note_host_read(raw.len());
+    if let Some(mask) = allowed {
+        if !mask.iter().take(raw.len()).any(|&a| a) {
+            return Err(Error::NoAllowedToken { vocab: raw.len() });
+        }
+    }
+    let (token, logprob) = core_llm::training::sample_processed_with_logprob(
+        raw,
+        history,
+        &params.to_core(),
+        params.presence_penalty_prompt_len,
+        allowed,
+        || rng.next_f32(),
+    )
+    .map_err(|e| Error::Msg(e.to_string()))?;
+    Ok((token as i32, logprob))
+}
+
 /// Where [`sample_with_path`] draws for `params`: a positive (or NaN) temperature whose
 /// reciprocal is not a finite, non-zero scale cannot shape device weights and takes the host
 /// reference ([`HostSampleReason::DegenerateTemperature`]). Everything else — including constrained
@@ -3601,5 +3635,125 @@ mod tests {
         ];
         let got = argmax_masked_rows_device(&rows, &[0], &[&[], &[]], &params, &masks).unwrap();
         assert_eq!(got, vec![2, 1]);
+    }
+
+    #[test]
+    fn sample_with_processed_logprob_matches_reference_across_filters_penalties_and_masks() {
+        let raw = vec![1.4f32, -0.8, 2.9, 0.2, 2.1, -1.5, 0.7, 2.5, -0.3, 1.1];
+        let logits = Array::from_slice(&raw, &[1, raw.len() as i32]);
+        let history = vec![2i32, 7, 2, 0];
+
+        // Greedy: deterministic argmax and exact 0.0 logprob without consuming RNG.
+        let greedy = SamplingParams::default();
+        let mut rng = SplitMix64::new(0x5a5a);
+        let before = rng.clone();
+        let (tok, lp) =
+            sample_with_processed_logprob(&logits, &[], &greedy, &mut rng, None).unwrap();
+        assert_eq!(tok, 2);
+        assert_eq!(lp, 0.0);
+        assert_eq!(rng.next_u64(), before.clone().next_u64());
+
+        // Filtered + penalized + constrained cases compared to core_llm f64 reference (< 1e-5).
+        let configs = vec![
+            (
+                "temperature_only",
+                SamplingParams {
+                    temperature: 0.85,
+                    top_p: 1.0,
+                    top_k: 0,
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                "top_k_top_p",
+                SamplingParams {
+                    temperature: 0.7,
+                    top_p: 0.85,
+                    top_k: 5,
+                    ..Default::default()
+                },
+                None,
+            ),
+            (
+                "penalized_filtered",
+                SamplingParams {
+                    temperature: 0.75,
+                    top_p: 0.9,
+                    top_k: 6,
+                    presence_penalty: 0.5,
+                    presence_penalty_generated_only: true,
+                    presence_penalty_prompt_len: 2,
+                    repetition_penalty: 1.25,
+                    repetition_context: 4,
+                },
+                None,
+            ),
+            (
+                "constrained_penalized_filtered",
+                SamplingParams {
+                    temperature: 0.65,
+                    top_p: 0.9,
+                    top_k: 4,
+                    presence_penalty: 0.4,
+                    presence_penalty_generated_only: false,
+                    presence_penalty_prompt_len: 0,
+                    repetition_penalty: 1.2,
+                    repetition_context: 4,
+                },
+                Some(vec![
+                    true, false, true, true, false, true, true, false, true, false,
+                ]),
+            ),
+        ];
+
+        for (label, params, allowed) in configs {
+            let mut rng = SplitMix64::new(0x7298_0001);
+            for draw in 0..16 {
+                let (tok, lp) = sample_with_processed_logprob(
+                    &logits,
+                    &history,
+                    &params,
+                    &mut rng,
+                    allowed.as_deref(),
+                )
+                .unwrap();
+                let ref_lp = core_llm::processed_token_logprob_f64(
+                    &raw,
+                    tok as u32,
+                    &history,
+                    &params.to_core(),
+                    params.presence_penalty_prompt_len,
+                    allowed.as_deref(),
+                )
+                .unwrap();
+                assert!(
+                    lp.is_finite() && lp <= 0.0,
+                    "{label} draw {draw}: invalid logprob {lp}"
+                );
+                assert!(
+                    (f64::from(lp) - ref_lp).abs() < 1e-5,
+                    "{label} draw {draw}: tok={tok} lp={lp} ref={ref_lp}"
+                );
+                if let Some(mask) = &allowed {
+                    assert!(mask[tok as usize], "{label}: sampled forbidden token {tok}");
+                }
+            }
+        }
+
+        // Empty constraint mask refuses with NoAllowedToken.
+        let mut rng = SplitMix64::new(1);
+        let err = sample_with_processed_logprob(
+            &logits,
+            &history,
+            &SamplingParams {
+                temperature: 0.7,
+                ..Default::default()
+            },
+            &mut rng,
+            Some(&[false; 10]),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::NoAllowedToken { vocab: 10 }));
     }
 }
