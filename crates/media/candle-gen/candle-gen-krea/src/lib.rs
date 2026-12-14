@@ -995,6 +995,25 @@ fn validate_krea_request(
         validate_phases(id, req)?;
     }
     descriptor.capabilities.validate_request(id, req)?;
+    if let Some(low_res) = &req.features.low_res_start {
+        // The reference latent start is encoded at the output geometry only.
+        if !req.conditioning.is_empty() || req.source_image.is_some() {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{id}: low_res_start is text-to-image only"
+            )));
+        }
+        let steps = req.steps.unwrap_or(TURBO_STEPS as u32) as usize;
+        low_res.resolve_for_descriptor(descriptor, req, steps, SIZE_MULTIPLE)?;
+        // Past the midpoint too little noise is left to rebuild the upscaled edges: real renders at
+        // 5 of 8 and 6 of 10 steps leave a translucent ghost outline, 4 of 8 and 5 of 10 do not.
+        if low_res.k > steps / 2 {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{id}: low_res_start must switch to full resolution by step {} of {steps} (got {})",
+                steps / 2,
+                low_res.k
+            )));
+        }
+    }
     if !request_uses_cfg(id, req)
         && req
             .negative_prompt
@@ -1366,6 +1385,9 @@ impl KreaGenerator {
                 .filter(|_| run.plan().executed_steps() > 0)
                 .map(|nag| nag.execution_report(run.plan().executed_steps() as u32));
             report.pag = pag_report;
+            report.low_res_start = run
+                .plan()
+                .low_res_start_execution_report("bf16", 2, "base_dit")?;
             return Ok(report);
         }
 
@@ -1592,6 +1614,9 @@ impl KreaGenerator {
             .filter(|_| executed_steps > 0)
             .map(|nag| nag.execution_report(executed_steps));
         report.pag = pag_report;
+        if let Some(plan) = plan {
+            report.low_res_start = plan.low_res_start_execution_report("bf16", 2, "base_dit")?;
+        }
         Ok(report)
     }
 }
@@ -1674,6 +1699,7 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
             },
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new("krea2_dit")
+                    .with_low_res_start()
                     .with_pag(turbo_pag_capability())
                     .with_nag(
                         gen_core::NagCapability::new(0.0, 0.0)
@@ -7570,6 +7596,64 @@ mod tests {
         );
         assert_eq!(d.capabilities.max_size, 4096);
         assert_eq!(TURBO_STEPS, 8);
+    }
+
+    #[test]
+    fn low_res_start_is_turbo_text_to_image_only() {
+        use gen_core::{FeatureParams, LowResStartSpec};
+        let registry = crate::provider_registry().unwrap();
+        let applicability = registry.all_route_feature_applicability();
+        assert!(applicability[KREA_2_TURBO_ID]["low_res_start"].applicable);
+        for id in [KREA_2_RAW_ID, KREA_2_EDIT_ID, KREA_2_TURBO_EDIT_ID] {
+            assert!(!applicability[id]["low_res_start"].applicable, "{id}");
+        }
+
+        let request = GenerationRequest {
+            prompt: "a lighthouse".into(),
+            width: 1664,
+            height: 2496,
+            seed: Some(42),
+            features: FeatureParams {
+                low_res_start: Some(LowResStartSpec::new(4, Some(0.5))),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let unloaded = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
+        let plan = registry
+            .compile_render_plan(KREA_2_TURBO_ID, &unloaded, &request)
+            .unwrap()
+            .expect("krea_2_turbo render plan");
+        assert_eq!(plan.denoise_spans(), vec![0..4, 4..8]);
+        assert_eq!(plan.phase_output_size(0), (832, 1248));
+        assert_eq!(plan.phase_output_size(1), (1664, 2496));
+
+        let fixture = tempfile::tempdir().unwrap();
+        let spec = valid_directory_spec(fixture.path());
+        let turbo = registry.load(KREA_2_TURBO_ID, &spec).unwrap();
+        turbo.validate(&request).unwrap();
+        for (steps, k, accepted) in [(8, 5, false), (8, 8, false), (10, 5, true), (10, 6, false)] {
+            let mut boundary = request.clone();
+            boundary.steps = Some(steps);
+            boundary.features.low_res_start = Some(LowResStartSpec::new(k, Some(0.5)));
+            assert_eq!(
+                turbo.validate(&boundary).is_ok(),
+                accepted,
+                "switch at {k} of {steps}"
+            );
+        }
+        let mut img2img = request.clone();
+        img2img.conditioning = vec![Conditioning::Reference {
+            image: Image {
+                width: 16,
+                height: 16,
+                pixels: vec![127; 16 * 16 * 3],
+            },
+            strength: Some(0.3),
+        }];
+        assert!(turbo.validate(&img2img).is_err());
+        let raw = registry.load(KREA_2_RAW_ID, &spec).unwrap();
+        assert!(raw.validate(&request).is_err());
     }
 
     #[test]
