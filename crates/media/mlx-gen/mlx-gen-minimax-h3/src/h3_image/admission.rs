@@ -31,8 +31,9 @@
 
 use mlx_gen::gen_core::h3_adapter_memory::H3AdapterMemoryProfile;
 use mlx_gen::gen_core::h3_image::{
-    generation_canvas, latent_grid, reference_vae_size, reference_vision_size, FIXED_STEPS,
-    MAX_PROMPT_TOKENS, MIN_GENERATION_AREA_DEFAULT, VAE_SPATIAL_RATIO, VISION_MERGE_TOKENS,
+    generation_canvas, latent_grid, minimax_h3_image_nag_capability, reference_vae_size,
+    reference_vision_size, FIXED_STEPS, MAX_PROMPT_TOKENS, MIN_GENERATION_AREA_DEFAULT,
+    VAE_SPATIAL_RATIO, VISION_MERGE_TOKENS,
 };
 use mlx_gen::gen_core::h3_memory::NativeBackend;
 use mlx_gen::gen_core::weightsmeta::{self, SafetensorsTensorHeader};
@@ -102,6 +103,8 @@ pub struct ImageRequestShape {
     /// Whether a denoising-step curve re-mixes the slots, which holds their blurred rows as well
     /// ([`gen_core_h3::h3_image_refmod::image_step_curve_bytes`]).
     pub step_curve: bool,
+    /// Bound on an active NAG negative prompt's tokens; `None` without NAG.
+    pub nag_prompt_tokens: Option<u32>,
 }
 
 impl ImageRequestShape {
@@ -115,6 +118,7 @@ impl ImageRequestShape {
             references: Vec::new(),
             refmods: Vec::new(),
             step_curve: false,
+            nag_prompt_tokens: None,
         }
     }
 
@@ -133,6 +137,9 @@ impl ImageRequestShape {
                 .collect(),
             refmods: slots.refmod_grids(),
             step_curve: slots.step_curve().is_some(),
+            nag_prompt_tokens: req
+                .active_nag()
+                .map(|nag| (nag.negative_prompt.len() + 64).min(MAX_PROMPT_TOKENS) as u32),
         })
     }
 
@@ -572,6 +579,8 @@ fn encoder_weight_bytes() -> u64 {
 struct Rows {
     /// Text-encoder sequence (prompt + an edit's vision tokens and labels).
     text: u64,
+    /// The negative caption of active NAG: its prompt and an edit's vision tokens and labels again.
+    negative: u64,
     /// Native reference rows in the DiT sequence.
     reference: u64,
     /// RefMod slot rows in the DiT sequence.
@@ -613,6 +622,9 @@ impl Rows {
         let labels = EDIT_LABEL_TOKENS_PER_REFERENCE * shape.references.len() as u64;
         Ok(Self {
             text: prompt + vision_tokens + labels,
+            negative: shape
+                .nag_prompt_tokens
+                .map_or(0, |tokens| u64::from(tokens) + vision_tokens + labels),
             reference,
             refmod: shape
                 .refmods
@@ -799,7 +811,9 @@ pub fn estimate(
         + 2 * (te.num_kv_heads * te.head_dim) as u64
         + 3 * te.intermediate_size as u64;
     let context = rows.text * te.hidden_size as u64 * 4;
-    let te_work = rows.text * te_dims * 2 + context;
+    let negative_context = rows.negative * te.hidden_size as u64 * 4;
+    // The captions run one after the other; the negative one's context is held beside the other.
+    let te_work = rows.text.max(rows.negative) * te_dims * 2 + context + negative_context;
     let vision = crate::text_encoder::minimax_h3_vision_config();
     let vision_work = if edit {
         rows.vision_patches_max
@@ -825,6 +839,7 @@ pub fn estimate(
             tile * widest * 4 * 3,
             latent_bytes(rows.reference),
             context,
+            negative_context,
         ])
     } else {
         0
@@ -854,11 +869,28 @@ pub fn estimate(
     let lora_work = facts
         .adapter_block_rows
         .iter()
-        .map(|&(per_row, fixed)| per_row.saturating_mul(s).saturating_add(fixed))
+        .map(|&(per_row, fixed)| {
+            per_row
+                .saturating_mul(s + rows.negative)
+                .saturating_add(fixed)
+        })
         .max()
         .unwrap_or(0);
+    let nag_work = match minimax_h3_image_nag_capability().workspace {
+        Some(workspace) if shape.nag_prompt_tokens.is_some() => workspace
+            .incremental_workspace_bytes(
+                rows.canvas.0,
+                rows.canvas.1,
+                1,
+                rows.text,
+                rows.negative,
+                rows.slots(),
+            ),
+        _ => 0,
+    };
     let retained = sum([
         context,
+        negative_context,
         ref_latents,
         count * latent_c * rows.latent.0 * rows.latent.1 * 4,
         if shape.step_curve {
@@ -877,7 +909,8 @@ pub fn estimate(
         precompute_weights.max(
             step_weights
                 .saturating_add(step_work)
-                .saturating_add(lora_work),
+                .saturating_add(lora_work)
+                .saturating_add(nag_work),
         ),
         lora_resident,
         retained,
@@ -899,6 +932,7 @@ pub fn estimate(
             },
             facts.adapters.install_peak_bytes,
             context,
+            negative_context,
             ref_latents,
             co_resident(facts.dit_bytes()),
         ])
@@ -1621,6 +1655,78 @@ mod tests {
                 0
             };
             assert_eq!(a.device_bytes, b.device_bytes + added, "{:?}", a.phase);
+        }
+    }
+
+    /// NAG adds its negative caption: one more context in conditioning and denoise, and the shared
+    /// workspace for the guided step. A config that changes nothing prices like no config.
+    #[test]
+    fn nag_rows_are_priced_and_an_inactive_config_prices_nothing() {
+        use mlx_gen::gen_core::{Conditioning, Image, NagConfig};
+        let shape = |references: usize, nag: Option<(&str, f32)>| {
+            let mut req = mlx_gen::GenerationRequest {
+                width: 4096,
+                height: 4096,
+                ..Default::default()
+            };
+            if references > 0 {
+                let image = Image {
+                    width: 1024,
+                    height: 1024,
+                    pixels: vec![0; 1024 * 1024 * 3],
+                };
+                req.conditioning = vec![Conditioning::MultiReference {
+                    images: vec![image; references],
+                }];
+            }
+            req.features.nag = nag.map(|(negative_prompt, phi)| NagConfig {
+                negative_prompt: negative_prompt.into(),
+                phi,
+                ..Default::default()
+            });
+            ImageRequestShape::from_request(&req).unwrap()
+        };
+        let long = "x".repeat(5000);
+        assert_eq!(shape(0, Some(("red", 4.0))).nag_prompt_tokens, Some(67));
+        assert_eq!(shape(0, Some((&long, 4.0))).nag_prompt_tokens, Some(4096));
+
+        let c = contract(LoadShape::DeferredMaterialization);
+        let facts = ImageMemoryFacts::derived(Some(4));
+        let workspace = minimax_h3_image_nag_capability().workspace.unwrap();
+        for references in [0, 2] {
+            let plain = shape(references, None);
+            assert_eq!(shape(references, Some(("red", 0.0))), plain);
+            let nag = shape(references, Some(("red", 4.0)));
+            let rows = Rows::of(&nag).unwrap();
+            // An edit's negative caption repeats the vision tokens and labels.
+            let vision = references as u64 * (1024 + 8);
+            assert_eq!((rows.text, rows.negative), (4096 + vision, 67 + vision));
+            assert_eq!(rows.sequence(), Rows::of(&plain).unwrap().sequence());
+
+            // Streamed, the denoise step binds, so its difference is exact.
+            let selection = at(&c, MemoryStrategy::BoundedTransformerResidency);
+            let a = estimate(&c, &facts, &plain, &selection).unwrap();
+            let b = estimate(&c, &facts, &nag, &selection).unwrap();
+            let context = rows.negative * 5120 * 4;
+            assert_eq!(
+                b.phases[0].device_bytes - a.phases[0].device_bytes,
+                context,
+                "conditioning"
+            );
+            assert_eq!(
+                b.phases[1].device_bytes - a.phases[1].device_bytes,
+                context
+                    + workspace.incremental_workspace_bytes(
+                        4096,
+                        4096,
+                        1,
+                        rows.text,
+                        rows.negative,
+                        rows.slots()
+                    ),
+                "denoise"
+            );
+            assert_eq!(a.phases[2], b.phases[2], "decode");
         }
     }
 }

@@ -25,11 +25,13 @@ use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::{
-    AttentionChunkAxis, AttentionOp, AttnMask, AttnPolicy, AttnSparseMode, BoundedAttention,
+    AttentionChunkAxis, AttentionOp, AttnInputs, AttnMask, AttnPolicy, AttnSparseMode,
+    BoundedAttention,
 };
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
+use crate::dit::block::BlockGuidance;
 use crate::dit::config::MiniMaxH3DitConfig;
 use crate::dit::rope::{MmRope, MmRopeTables};
 use crate::layout::split_gate_value;
@@ -329,24 +331,28 @@ impl DitAttention {
         bounded: BoundedAttention<'_>,
         veda: Option<(&crate::veda::VedaRuntime, usize, usize)>,
     ) -> Result<Array> {
-        self.forward_bounded_pag(x, rope, bounded, veda, None)
+        self.forward_bounded_guided(x, rope, bounded, veda, BlockGuidance::Ordinary(None))
     }
 
-    /// [`Self::forward_bounded_veda`] with optional Perturbed-Attention Guidance (PAG, SW-7175).
+    /// [`Self::forward_bounded_veda`] under an attention guidance.
     ///
-    /// When `pag_prefix_len` is `Some(prefix_len)`:
+    /// [`BlockGuidance::Nag`] runs the shared Normalized Attention Guidance call over the packed
+    /// rows its layout declares.
+    ///
+    /// [`BlockGuidance::Ordinary`]`(Some(prefix_len))` is Perturbed-Attention Guidance (PAG,
+    /// SW-7175):
     /// - Leading conditioning rows `0..prefix_len` (Qwen3-VL text/vision tokens and any `1..=16`
     ///   `<Picture N>` reference latent rows) attend normally against the full `[K_prefix, K_gen]`
     ///   and `[V_prefix, V_gen]` sequence so conditioning streams stay intact for downstream blocks.
     /// - Trailing target-image rows `prefix_len..seq` bypass spatial self-attention (identity
     ///   self-attention perturbation) and receive `V_generated` directly before `to_out`.
-    pub(crate) fn forward_bounded_pag(
+    pub(crate) fn forward_bounded_guided(
         &self,
         x: &Array,
         rope: Option<(&MmRope, &MmRopeTables)>,
         bounded: BoundedAttention<'_>,
         veda: Option<(&crate::veda::VedaRuntime, usize, usize)>,
-        pag_prefix_len: Option<i32>,
+        guidance: BlockGuidance<'_>,
     ) -> Result<Array> {
         let s = x.shape();
         if s.len() != 3 {
@@ -358,7 +364,13 @@ impl DitAttention {
         let (h, d) = (self.heads, self.head_dim);
         let shape = [b, seq, h, d];
 
-        if let Some(prefix_len) = pag_prefix_len {
+        if matches!(guidance, BlockGuidance::Nag(_)) && veda.is_some() {
+            return Err(Error::Unsupported(
+                "minimax-h3 dit attention: NAG cannot be combined with Veda sparse attention"
+                    .into(),
+            ));
+        }
+        if let BlockGuidance::Ordinary(Some(prefix_len)) = guidance {
             if prefix_len < 0 || prefix_len > seq {
                 return Err(Error::Msg(format!(
                     "minimax-h3 dit attention: pag_prefix_len {prefix_len} out of range 0..={seq}"
@@ -435,6 +447,17 @@ impl DitAttention {
         let qh = q.transpose_axes(&[0, 2, 1, 3])?;
         let kh = k.transpose_axes(&[0, 2, 1, 3])?;
         let vh = v.transpose_axes(&[0, 2, 1, 3])?;
+        if let BlockGuidance::Nag(nag) = guidance {
+            let out = mlx_gen::nag::attend(
+                AttnInputs::new(&qh, &kh, &vh).with_nag(nag),
+                AttnPolicy::dense()
+                    .with_plan(bounded.plan)
+                    .with_chunk_axis(bounded.axis),
+            )?
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[b, seq, h * d])?;
+            return self.to_out.forward(&out);
+        }
         let scale = 1.0 / (d as f32).sqrt();
         // Record what this call is about to run BEFORE the kernel, from the shared planner rather
         // than from local arithmetic — a probe that re-derived the boundaries could agree with itself

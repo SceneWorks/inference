@@ -501,20 +501,22 @@ pub fn component_lifetimes() -> mlx_gen::gen_core::ComponentLifetimes {
     )
 }
 
-/// Price a RefMod or step-curve request's slots before any work runs (SW-7366, SW-7368).
-/// `MemoryGeometry` carries the native reference count only, so the caller's predicted peak knows
-/// nothing of the rows RefMods add (one slot per latent frame per copy) or of the blurred rows a
-/// denoising-step curve holds. Such a request is estimated exactly, at the admitted selection, and
+/// Price the rows `MemoryGeometry` cannot carry before any work runs (SW-7366, SW-7368, SW-7517).
+/// It has the native reference count only, so the caller's predicted peak knows nothing of the rows
+/// RefMods add (one slot per latent frame per copy), of the blurred rows a denoising-step curve
+/// holds, or of a NAG negative caption. Such a request is estimated exactly, at the admitted selection, and
 /// must fit the admitted budget. Any other request, or a generator with no readable source headers,
 /// is admitted on the shared checks alone.
-pub fn admit_refmod_slots(
+pub fn admit_unpriced_rows(
     facts: Option<&crate::h3_image::admission::ImageMemoryFacts>,
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
     request: &mlx_gen::GenerationRequest,
 ) -> mlx_gen::gen_core::Result<()> {
     let shape = crate::h3_image::admission::ImageRequestShape::from_request(request)?;
-    let Some(facts) = facts.filter(|_| !shape.refmods.is_empty() || shape.step_curve) else {
+    let Some(facts) = facts.filter(|_| {
+        !shape.refmods.is_empty() || shape.step_curve || shape.nag_prompt_tokens.is_some()
+    }) else {
         return Ok(());
     };
     let plan = crate::h3_image::admission::estimate(contract, facts, &shape, &context.selection)?;
@@ -533,6 +535,10 @@ pub fn admit_refmod_slots(
         if shape.step_curve {
             parts.push("a denoising-step curve".into());
             advice.push("no step curve");
+        }
+        if shape.nag_prompt_tokens.is_some() {
+            parts.push("a NAG negative prompt".into());
+            advice.push("a shorter or no NAG negative prompt");
         }
         return Err(mlx_gen::gen_core::Error::Unsupported(format!(
             "{IMAGE_MODEL_ID}: the request with {} needs {:.2} GB in {:?} at {:?}, above the {:.2} GB \
@@ -1139,13 +1145,13 @@ mod tests {
             reserved_headroom_bytes: 0,
         };
         let admit =
-            |strength| admit_refmod_slots(Some(&facts), &contract, &context, &request(strength));
+            |strength| admit_unpriced_rows(Some(&facts), &contract, &context, &request(strength));
         admit(0.0).unwrap();
         let e = admit(1.0).unwrap_err().to_string();
         assert!(e.contains("16 RefMod slot(s)"), "{e}");
         assert!(!e.contains("native") && !e.contains("curve"), "{e}");
         // Weights-free: nothing to price.
-        admit_refmod_slots(None, &contract, &context, &request(1.0)).unwrap();
+        admit_unpriced_rows(None, &contract, &context, &request(1.0)).unwrap();
 
         // SW-7368: native references alone are the shared checks' business, and a step curve over
         // them is priced here. The refusal names those two and no RefMod.
@@ -1170,7 +1176,7 @@ mod tests {
         let shape = ImageRequestShape::from_request(&natives(None)).unwrap();
         let plain = estimate(&contract, &facts, &shape, &context.selection).unwrap();
         context.budget.total_bytes = plain.peak_bytes();
-        let admit = |r| admit_refmod_slots(Some(&facts), &contract, &context, &r);
+        let admit = |r| admit_unpriced_rows(Some(&facts), &contract, &context, &r);
         admit(natives(None)).unwrap();
         let e = admit(natives(Some(RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT)))
             .unwrap_err()
@@ -1184,6 +1190,25 @@ mod tests {
             "{e}"
         );
         assert!(!e.contains("RefMod"), "{e}");
+
+        // SW-7517: the negative caption of active NAG, without any slot.
+        let nag = |phi| {
+            let mut r = request(0.0);
+            r.conditioning.clear();
+            r.features.nag = Some(mlx_gen::gen_core::NagConfig {
+                negative_prompt: "a red car".into(),
+                phi,
+                ..Default::default()
+            });
+            r
+        };
+        let shape = ImageRequestShape::from_request(&nag(0.0)).unwrap();
+        let plain = estimate(&contract, &facts, &shape, &context.selection).unwrap();
+        context.budget.total_bytes = plain.peak_bytes();
+        let admit = |r| admit_unpriced_rows(Some(&facts), &contract, &context, &r);
+        admit(nag(0.0)).unwrap();
+        let e = admit(nag(4.0)).unwrap_err().to_string();
+        assert!(e.contains("with a NAG negative prompt needs"), "{e}");
     }
 
     #[test]
