@@ -803,6 +803,92 @@ impl PeftLoraConfig {
         Ok(rank.unwrap_or(self.r))
     }
 
+    /// Resolve `(rank, lora_alpha)` for every `(layer, projection)` in `declared_targets` using the
+    /// exact serving / PEFT 0.22 pattern-matching rules (Qwen4 regex + first-match order; Qwen3.8
+    /// longest-match + ambiguity refusal) and reject any unmatched `rank_pattern` or `alpha_pattern`
+    /// keys.
+    pub(crate) fn resolve_rank_and_alpha_for_targets(
+        &self,
+        is_qwen4: bool,
+        declared_targets: &BTreeSet<(usize, QwenLoraProjection)>,
+    ) -> Result<BTreeMap<(usize, QwenLoraProjection), (u32, f64)>> {
+        let rank_rules = if is_qwen4 {
+            qwen4::patterns(&self.rank_pattern_order)?
+        } else {
+            Vec::new()
+        };
+        let alpha_rules = if is_qwen4 {
+            qwen4::patterns(&self.alpha_pattern_order)?
+        } else {
+            Vec::new()
+        };
+        let mut matched_rank_patterns = BTreeSet::new();
+        let mut matched_alpha_patterns = BTreeSet::new();
+        let mut out = BTreeMap::new();
+
+        for &(layer, proj) in declared_targets {
+            let full_module = format!(
+                "base_model.model.model.language_model.layers.{layer}.{}",
+                proj.peft_suffix()
+            );
+            let rank = if is_qwen4 {
+                qwen4::pattern_override(
+                    &rank_rules,
+                    &self.rank_pattern,
+                    &full_module,
+                    &mut matched_rank_patterns,
+                )
+            } else {
+                Self::resolve_pattern_override(
+                    &self.rank_pattern,
+                    "rank_pattern",
+                    &full_module,
+                    layer,
+                    proj,
+                    &mut matched_rank_patterns,
+                )?
+            }
+            .unwrap_or(self.r);
+
+            let alpha = if is_qwen4 {
+                qwen4::pattern_override(
+                    &alpha_rules,
+                    &self.alpha_pattern,
+                    &full_module,
+                    &mut matched_alpha_patterns,
+                )
+            } else {
+                Self::resolve_pattern_override(
+                    &self.alpha_pattern,
+                    "alpha_pattern",
+                    &full_module,
+                    layer,
+                    proj,
+                    &mut matched_alpha_patterns,
+                )?
+            }
+            .unwrap_or(self.lora_alpha);
+
+            out.insert((layer, proj), (rank, alpha));
+        }
+
+        for key in self.rank_pattern.keys() {
+            if !matched_rank_patterns.contains(key) {
+                return Err(Error::Load(format!(
+                    "adapter_config.json `rank_pattern` key `{key}` matched no resolved projection"
+                )));
+            }
+        }
+        for key in self.alpha_pattern.keys() {
+            if !matched_alpha_patterns.contains(key) {
+                return Err(Error::Load(format!(
+                    "adapter_config.json `alpha_pattern` key `{key}` matched no resolved projection"
+                )));
+            }
+        }
+        Ok(out)
+    }
+
     fn parse(root: &Value, qwen4: Option<bool>) -> Result<Self> {
         let obj = root
             .as_object()

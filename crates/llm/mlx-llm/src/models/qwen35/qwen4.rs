@@ -224,6 +224,13 @@ impl StreamMixer {
         }
     }
 
+    pub(super) fn is_dense_dtype(&self, dtype: Dtype) -> bool {
+        [&self.down, &self.up]
+            .into_iter()
+            .chain(&self.inject)
+            .all(|p| matches!(p, Projection::Dense { weight, .. } if weight.dtype() == dtype))
+    }
+
     /// The block input `[B, S, hidden]`, and the normalized streams the write-back reads.
     pub(super) fn read(&self, x: &Array, eps: f32) -> Result<(Array, Array)> {
         let part = step_profile::part("streams: read");
@@ -373,6 +380,12 @@ impl Lookup {
             self.conv_norm.clone(),
             self.conv.clone(),
         ]);
+    }
+
+    fn is_dense_dtype(&self, dtype: Dtype) -> bool {
+        matches!(&self.key, Projection::Dense { weight, .. } if weight.dtype() == dtype)
+            && matches!(&self.value, Projection::Dense { weight, .. } if weight.dtype() == dtype)
+            && self.conv.dtype() == dtype
     }
 
     /// Earlier tokens the convolution reads.
@@ -572,6 +585,10 @@ impl Streams {
         for lookup in &self.lookups {
             lookup.push_arrays(out);
         }
+    }
+
+    pub(super) fn is_dense_dtype(&self, dtype: Dtype) -> bool {
+        self.lookups.iter().all(|l| l.is_dense_dtype(dtype))
     }
 
     pub(super) fn new_state(&self) -> StreamState {
@@ -956,6 +973,10 @@ impl SparseIndex {
     pub(super) fn push_arrays(&self, out: &mut Vec<Array>) {
         self.projection.push_arrays(out);
         out.extend([self.query_norm.clone(), self.key_norm.clone()]);
+    }
+
+    pub(super) fn is_dense_dtype(&self, dtype: Dtype) -> bool {
+        matches!(&self.projection, Projection::Dense { weight, .. } if weight.dtype() == dtype)
     }
 
     /// The index queries and keys of an attention layer's input, for [`attend`](Self::attend).

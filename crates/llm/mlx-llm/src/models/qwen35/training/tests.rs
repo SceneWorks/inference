@@ -666,6 +666,337 @@ fn target_plan_honors_serving_contract_and_refuses_forbidden_targets() {
 }
 
 #[test]
+fn target_plan_delegates_pattern_resolution_and_refuses_unmatched_keys() {
+    let q4_dir = tiny_qwen4_dir();
+    let q4_cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(q4_dir.join("config.json")).unwrap())
+            .unwrap();
+    let q4_geom = QwenAdapterGeometry::from_json_value(&q4_cfg).unwrap();
+    let q4_base = proof_base_from_dir(TrainingBaseFamily::Qwen4Moe, &q4_dir);
+
+    // 1. Unmatched / typoed `rank_pattern` key MUST be refused immediately on Qwen4.
+    let mut bad_rank = qwen4_all_targets_lora(4, 8.0, false);
+    bad_rank
+        .rank_pattern
+        .insert(r"layers\.99\.self_attn\.q_proj".to_string(), 2);
+    let bad_rank_job = make_job_spec(q4_base.clone(), bad_rank, 64, 1u64 << 30);
+    let err = QwenLoraTargetPlan::from_job_spec(&bad_rank_job, &q4_geom)
+        .expect_err("unmatched Qwen4 rank_pattern key must be refused");
+    assert!(
+        matches!(err, QwenTrainingError::Contract(_)),
+        "expected Contract error for unmatched Qwen4 rank_pattern, got {err:?}"
+    );
+
+    // 2. Unmatched / typoed `alpha_pattern` key MUST be refused immediately on Qwen4.
+    let mut bad_alpha = qwen4_all_targets_lora(4, 8.0, false);
+    bad_alpha
+        .alpha_pattern
+        .insert("typo_not_a_projection".to_string(), 16.0);
+    let bad_alpha_job = make_job_spec(q4_base.clone(), bad_alpha, 64, 1u64 << 30);
+    let err = QwenLoraTargetPlan::from_job_spec(&bad_alpha_job, &q4_geom)
+        .expect_err("unmatched Qwen4 alpha_pattern key must be refused");
+    assert!(
+        matches!(err, QwenTrainingError::Contract(_)),
+        "expected Contract error for unmatched Qwen4 alpha_pattern, got {err:?}"
+    );
+
+    // 3. Unmatched `rank_pattern` / `alpha_pattern` keys MUST be refused on Qwen3.8 too.
+    let q38_geom = QwenAdapterGeometry::from_json_value(&synthetic_qwen38_27b_config()).unwrap();
+    let mut q38_bad_rank = qwen38_all_targets_lora(8, 16.0, false);
+    q38_bad_rank
+        .rank_pattern
+        .insert("layers.999.self_attn.q_proj".to_string(), 4);
+    assert!(matches!(
+        QwenLoraTargetPlan::resolve(TrainingBaseFamily::Qwen38Dense, &q38_bad_rank, &q38_geom),
+        Err(QwenTrainingError::Contract(_))
+    ));
+    let mut q38_bad_alpha = qwen38_all_targets_lora(8, 16.0, false);
+    q38_bad_alpha
+        .alpha_pattern
+        .insert("layers.999.mlp.down_proj".to_string(), 32.0);
+    assert!(matches!(
+        QwenLoraTargetPlan::resolve(TrainingBaseFamily::Qwen38Dense, &q38_bad_alpha, &q38_geom),
+        Err(QwenTrainingError::Contract(_))
+    ));
+
+    // 4. Qwen4 PEFT 0.22 regex pattern (`layers\.[0-3]\.self_attn\.q_proj`) MUST resolve
+    //    identically in `QwenLoraTargetPlan` AND in `write_peft_adapter` round-trip!
+    let mut regex_lora = qwen4_all_targets_lora(4, 8.0, false);
+    regex_lora
+        .rank_pattern
+        .insert(r"layers\.[0-3]\.self_attn\.q_proj".to_string(), 2);
+    regex_lora
+        .alpha_pattern
+        .insert(r"layers\.[0-3]\.self_attn\.q_proj".to_string(), 6.0);
+    let regex_job = make_job_spec(q4_base, regex_lora.clone(), 64, 1u64 << 30);
+    let plan = QwenLoraTargetPlan::from_job_spec(&regex_job, &q4_geom)
+        .expect("valid Qwen4 regex rank_pattern/alpha_pattern must resolve");
+
+    let l3_q = plan
+        .entries()
+        .iter()
+        .find(|e| e.layer == 3 && e.projection == QwenLoraProjection::SelfAttnQProj)
+        .expect("layer 3 q_proj");
+    assert_eq!(l3_q.rank, 2);
+    assert!((l3_q.alpha - 6.0).abs() < 1e-12);
+    assert!((l3_q.scale - 3.0).abs() < 1e-6);
+
+    let l7_q = plan
+        .entries()
+        .iter()
+        .find(|e| e.layer == 7 && e.projection == QwenLoraProjection::SelfAttnQProj)
+        .expect("layer 7 q_proj");
+    assert_eq!(l7_q.rank, 4);
+    assert!((l7_q.alpha - 8.0).abs() < 1e-12);
+    assert!((l7_q.scale - 2.0).abs() < 1e-6);
+
+    // Round-trip through `write_peft_adapter` (which validates every tensor rank & shape against
+    // `PeftLoraConfig::parse_for_family` + `resolve_rank_for`) and verify exported safetensors!
+    on_cpu(|| {
+        let params = plan.init_params(Dtype::Float32).expect("init regex params");
+        let payloads = plan
+            .export_peft_payloads(&params, SafetensorsDType::F32)
+            .expect("export regex payloads");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let peft_dir = tmp.path().join("q4_regex_peft");
+        let receipt = write_peft_adapter(
+            &peft_dir,
+            &PeftExportConfig {
+                base_family: TrainingBaseFamily::Qwen4Moe,
+                base_model_name_or_path: "sceneworks-proof/tiny-qwen4".to_string(),
+                base_revision: None,
+                lora: regex_lora,
+            },
+            &q4_geom,
+            &payloads,
+        )
+        .expect("write_peft_adapter must agree 100% with QwenLoraTargetPlan regex resolution");
+        let validated = validate_exported_peft_dir(
+            &peft_dir,
+            &plan,
+            &receipt.adapter_digest,
+            SafetensorsDType::F32,
+        );
+        let exported_l3 = validated
+            .projections
+            .iter()
+            .find(|p| p.layer == 3 && p.projection == QwenLoraProjection::SelfAttnQProj)
+            .expect("exported layer 3 q_proj");
+        assert_eq!(exported_l3.rank, 2);
+        assert!((exported_l3.lora_alpha - 6.0).abs() < 1e-12);
+    });
+}
+
+#[test]
+fn session_refuses_headless_model_and_ignores_thread_local_compute_dtype() {
+    on_cpu(|| {
+        let doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(qwen38_micro_reference_path()).unwrap())
+                .unwrap();
+        let cfg_val = &doc["config"];
+        let mut base_map = HashMap::new();
+        for (k, v) in doc["base_weights"].as_object().unwrap() {
+            let (vals, sh) = flatten_json_f32(v);
+            base_map.insert(k.clone(), Array::from_slice(&vals, &sh));
+        }
+        let weights = Weights::from_map(base_map);
+        let cfg_bytes = serde_json::to_vec(cfg_val).unwrap();
+        let base_spec = TrainingBaseSpec {
+            family: TrainingBaseFamily::Qwen38Dense,
+            repo_id: "sceneworks-micro/Qwen3.8-micro".to_string(),
+            revision: "micro-ref-1".to_string(),
+            config_sha256: core_llm::training::sha256_bytes_hex(&cfg_bytes),
+            build_dtype: "bf16".to_string(),
+            proof_base: true,
+        };
+        let job_spec = make_job_spec(
+            base_spec,
+            qwen38_all_targets_lora(2, 4.0, false),
+            64,
+            1u64 << 30,
+        );
+
+        // 1. Headless model (`lm_head == None`) MUST be refused by both production and proof ctors.
+        let headless = with_compute_dtype(Dtype::Bfloat16, || {
+            let cfg = Qwen35Config::from_json(cfg_val).unwrap();
+            Qwen35Model::from_weights_headless(&weights, "model", cfg).unwrap()
+        });
+        assert!(headless.lm_head.is_none());
+        assert!(matches!(
+            QwenTrainingSession::new(&headless, &job_spec, QwenDifferentiableOptions::default()),
+            Err(QwenTrainingError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            QwenTrainingSession::new_for_reference_proof(
+                &headless,
+                &job_spec,
+                QwenDifferentiableOptions::default()
+            ),
+            Err(QwenTrainingError::Unsupported { .. })
+        ));
+
+        // 2. Dense F32 model MUST be refused by production `new()` even under BF16 thread-local
+        //    `compute_dtype`, and proof ctor MUST inspect `base_dtype() == Dtype::Float32`.
+        let f32_model = with_compute_dtype(Dtype::Float32, || {
+            let cfg = Qwen35Config::from_json(cfg_val).unwrap();
+            Qwen35Model::build_lazy(&weights, "model", cfg, None).unwrap()
+        });
+        with_compute_dtype(Dtype::Bfloat16, || {
+            assert!(matches!(
+                QwenTrainingSession::new(
+                    &f32_model,
+                    &job_spec,
+                    QwenDifferentiableOptions::default()
+                ),
+                Err(QwenTrainingError::NonBf16BaseRefused { .. })
+            ));
+            let proof_session = QwenTrainingSession::new_for_reference_proof(
+                &f32_model,
+                &job_spec,
+                QwenDifferentiableOptions::default(),
+            )
+            .expect("proof session must accept F32 model under BF16 thread-local compute_dtype");
+            assert_eq!(proof_session.base_dtype(), Dtype::Float32);
+        });
+
+        // 3. Dense BF16 model MUST be accepted by production `new()` even under F32 thread-local
+        //    `compute_dtype`, inspecting `base_dtype() == Dtype::Bfloat16`.
+        let mut bf16_model = with_compute_dtype(Dtype::Bfloat16, || {
+            let cfg = Qwen35Config::from_json(cfg_val).unwrap();
+            Qwen35Model::build_lazy(&weights, "model", cfg, None).unwrap()
+        });
+        with_compute_dtype(Dtype::Float32, || {
+            let prod_session = QwenTrainingSession::new(
+                &bf16_model,
+                &job_spec,
+                QwenDifferentiableOptions::default(),
+            )
+            .expect(
+                "production session must accept BF16 model under F32 thread-local compute_dtype",
+            );
+            assert_eq!(prod_session.base_dtype(), Dtype::Bfloat16);
+        });
+
+        // 4. Non-BF16 `lm_head` on an otherwise-BF16 model MUST be refused.
+        let vocab = bf16_model.cfg.vocab_size;
+        let hidden = bf16_model.cfg.hidden_size;
+        bf16_model.lm_head =
+            Some(Projection::load(Array::zeros::<f32>(&[vocab, hidden]).unwrap(), None).unwrap());
+        assert!(matches!(
+            QwenTrainingSession::new(&bf16_model, &job_spec, QwenDifferentiableOptions::default()),
+            Err(QwenTrainingError::NonBf16BaseRefused { .. })
+        ));
+    });
+}
+
+#[test]
+fn activation_estimator_reflects_attention_sparsity_batch_and_gdn_vjp_scaling() {
+    // 1. Batch-size linear scaling & quadratic dense full-attention scaling.
+    let mut dense_attn_geom =
+        QwenAdapterGeometry::from_json_value(&synthetic_qwen38_27b_config()).unwrap();
+    dense_attn_geom.layer_types =
+        vec![QwenLayerKind::FullAttention; dense_attn_geom.num_hidden_layers];
+
+    let act_b1 = estimate_checkpointed_activation_bytes(&dense_attn_geom, None, 1, 1024).unwrap();
+    let act_b2 = estimate_checkpointed_activation_bytes(&dense_attn_geom, None, 2, 1024).unwrap();
+    assert_eq!(
+        act_b2,
+        act_b1 * 2,
+        "activation estimate must scale linearly with batch size B"
+    );
+
+    let act_1024 = estimate_checkpointed_activation_bytes(&dense_attn_geom, None, 1, 1024).unwrap();
+    let act_2048 = estimate_checkpointed_activation_bytes(&dense_attn_geom, None, 1, 2048).unwrap();
+    let act_4096 = estimate_checkpointed_activation_bytes(&dense_attn_geom, None, 1, 4096).unwrap();
+    let delta_1k_to_2k = act_2048 - act_1024;
+    let delta_2k_to_4k = act_4096 - act_2048;
+    // Eliminating the linear terms leaves the exact quadratic attention score/softmax/VJP term:
+    // (f(4096) - f(2048)) - 2 * (f(2048) - f(1024)) == 6 * (B * H * 8) * 1024^2.
+    let expected_quad_excess = 6 * (dense_attn_geom.num_attention_heads as u64) * 8 * 1024 * 1024;
+    assert_eq!(
+        delta_2k_to_4k - 2 * delta_1k_to_2k,
+        expected_quad_excess,
+        "dense full-attention activation estimate must include exact quadratic B*H*S^2*8 VJP term"
+    );
+
+    // 2. Qwen4 sparse-capped attention scales linearly O(S) above sparse_limit (NOT quadratic S^2).
+    let mut q4_cfg_val = synthetic_qwen4_35b_config();
+    q4_cfg_val["text_config"]["indexer_budget"] = json!(128);
+    q4_cfg_val["text_config"]["indexer_compress_ratio"] = json!(4);
+    let q4_moe = Qwen4Moe::from_config(&q4_cfg_val).unwrap().unwrap();
+    let mut q4_attn_geom = QwenAdapterGeometry::from_json_value(&q4_cfg_val).unwrap();
+    q4_attn_geom.layer_types = vec![QwenLayerKind::FullAttention; q4_attn_geom.num_hidden_layers];
+
+    // Sparse limit = (128/4 + 1) * 4 - 1 = 131. Above 131, both score VJP and sparse K/V gather
+    // scale linearly in S (and tail logits are capped at DEFAULT_TAIL_CHUNK_TOKENS = 128).
+    let q4_512 =
+        estimate_checkpointed_activation_bytes(&q4_attn_geom, Some(&q4_moe), 1, 512).unwrap();
+    let q4_1024 =
+        estimate_checkpointed_activation_bytes(&q4_attn_geom, Some(&q4_moe), 1, 1024).unwrap();
+    let q4_2048 =
+        estimate_checkpointed_activation_bytes(&q4_attn_geom, Some(&q4_moe), 1, 2048).unwrap();
+    let q4_delta_1 = q4_1024 - q4_512;
+    let q4_delta_2 = q4_2048 - q4_1024;
+    assert_eq!(
+        q4_delta_2,
+        q4_delta_1 * 2,
+        "Qwen4 sparse attention activation estimate must scale strictly linearly above sparse_limit"
+    );
+    // At S = 8192, dense attention on the exact same geometry must exceed Qwen4 sparse attention.
+    let q4_sparse_8k =
+        estimate_checkpointed_activation_bytes(&q4_attn_geom, Some(&q4_moe), 1, 8192).unwrap();
+    let q4_dense_8k = estimate_checkpointed_activation_bytes(&q4_attn_geom, None, 1, 8192).unwrap();
+    assert!(
+        q4_sparse_8k < q4_dense_8k,
+        "Qwen4 sparse attention at S=8192 ({q4_sparse_8k}) must cost less than dense attention ({q4_dense_8k})"
+    );
+
+    // 3. Sequence-length-dependent GDN VJP working-set scaling:
+    //    `ops_recurrence` for S < 64 vs `gated_delta_chunked` for S >= 64.
+    let mut gdn_only_geom =
+        QwenAdapterGeometry::from_json_value(&synthetic_qwen38_27b_config()).unwrap();
+    gdn_only_geom.layer_types =
+        vec![QwenLayerKind::LinearAttention; gdn_only_geom.num_hidden_layers];
+
+    // Below CHUNKED_PREFILL_MIN_TOKENS (64): per-step F32 state tape scales linearly with S.
+    let gdn_16 = estimate_checkpointed_activation_bytes(&gdn_only_geom, None, 1, 16).unwrap();
+    let gdn_32 = estimate_checkpointed_activation_bytes(&gdn_only_geom, None, 1, 32).unwrap();
+    let gdn_48 = estimate_checkpointed_activation_bytes(&gdn_only_geom, None, 1, 48).unwrap();
+    assert_eq!(
+        gdn_32 - gdn_16,
+        gdn_48 - gdn_32,
+        "ops_recurrence GDN VJP working set must grow linearly with S for S < 64"
+    );
+    let gdn_state_bytes = (gdn_only_geom.linear_num_value_heads as u64)
+        * (gdn_only_geom.linear_value_head_dim as u64)
+        * (gdn_only_geom.linear_key_head_dim as u64)
+        * 4;
+    assert!(
+        gdn_32 - gdn_16 > 16 * gdn_state_bytes * 2,
+        "ops_recurrence increment for +16 tokens must include 16 * 2 * gdn_state_bytes"
+    );
+
+    // At S = 64 (`gated_delta_chunked` 1 chunk) vs S = 63 (`ops_recurrence` 63 states):
+    let gdn_63 = estimate_checkpointed_activation_bytes(&gdn_only_geom, None, 1, 63).unwrap();
+    let gdn_64 = estimate_checkpointed_activation_bytes(&gdn_only_geom, None, 1, 64).unwrap();
+    let gdn_72 = estimate_checkpointed_activation_bytes(&gdn_only_geom, None, 1, 72).unwrap();
+    let gdn_128 = estimate_checkpointed_activation_bytes(&gdn_only_geom, None, 1, 128).unwrap();
+    let gdn_192 = estimate_checkpointed_activation_bytes(&gdn_only_geom, None, 1, 192).unwrap();
+    assert!(
+        gdn_64 < gdn_63,
+        "gated_delta_chunked (1 chunk at S=64: {gdn_64}) must use less GDN VJP state than ops_recurrence (63 steps at S=63: {gdn_63})"
+    );
+    assert!(
+        gdn_72 > gdn_64,
+        "S=72 (2 padded chunks) must price strictly more GDN VJP working set than S=64 (1 chunk)"
+    );
+    assert!(
+        gdn_192 > gdn_128 && gdn_128 > gdn_64,
+        "chunked GDN VJP working set must increase monotonically with chunk count"
+    );
+}
+
+#[test]
 fn batch_validation_refuses_invalid_shapes_tokens_and_empty_masks() {
     // Empty batch.
     assert!(matches!(
@@ -1542,9 +1873,46 @@ fn qwen4_tiny_differentiable_parity_above_sparse_limit_mlx() {
                 "S=64 non-zero LoRA differentiable vs serving PEFT mismatch: max_diff={max_serve_diff:.3e}"
             );
 
-            // (c) Loss matches independent f64 reference, and checkpointed == whole-graph grads!
-            let step_ckpt = session_ckpt.value_and_grad(&batch, &params).unwrap();
-            let step_whole = session_whole.value_and_grad(&batch, &params).unwrap();
+            // (c) Loss matches independent f64 reference, `gated_delta_chunked` actually executes at
+            // S = 64 (`t >= CHUNKED_PREFILL_MIN_TOKENS`), checkpointed == whole-graph == `ops_recurrence`!
+            let (step_ckpt_res, routes_ckpt) =
+                crate::primitives::gated_delta::recording_routes(|| {
+                    session_ckpt.value_and_grad(&batch, &params)
+                });
+            let step_ckpt = step_ckpt_res.unwrap();
+            assert!(
+                !routes_ckpt.is_empty()
+                    && routes_ckpt
+                        .iter()
+                        .all(|r| *r == crate::primitives::gated_delta::Route::Chunked),
+                "S=64 differentiable step must run gated_delta_chunked, saw routes={routes_ckpt:?}"
+            );
+            let (step_whole_res, routes_whole) =
+                crate::primitives::gated_delta::recording_routes(|| {
+                    session_whole.value_and_grad(&batch, &params)
+                });
+            let step_whole = step_whole_res.unwrap();
+            assert!(
+                !routes_whole.is_empty()
+                    && routes_whole
+                        .iter()
+                        .all(|r| *r == crate::primitives::gated_delta::Route::Chunked),
+                "S=64 whole-graph step must run gated_delta_chunked, saw routes={routes_whole:?}"
+            );
+            let (step_ops_res, routes_ops) =
+                crate::primitives::gated_delta::with_ops_reference(|| {
+                    crate::primitives::gated_delta::recording_routes(|| {
+                        session_ckpt.value_and_grad(&batch, &params)
+                    })
+                });
+            let step_ops = step_ops_res.unwrap();
+            assert!(
+                !routes_ops.is_empty()
+                    && routes_ops
+                        .iter()
+                        .all(|r| *r == crate::primitives::gated_delta::Route::Ops),
+                "ops_reference control must run Route::Ops, saw routes={routes_ops:?}"
+            );
             let expected_loss = f64_masked_cross_entropy_reference(
                 &diff_logits,
                 1,
@@ -1555,16 +1923,23 @@ fn qwen4_tiny_differentiable_parity_above_sparse_limit_mlx() {
             );
             assert!((f64::from(step_ckpt.loss) - expected_loss).abs() <= 1e-5);
             assert!((step_ckpt.loss - step_whole.loss).abs() <= 1e-5);
+            assert!((step_ckpt.loss - step_ops.loss).abs() <= 1e-4);
             assert_grad_maps_close(
                 &step_ckpt.grads,
                 &step_whole.grads,
                 5e-5,
                 "qwen4 S=64 checkpointed vs whole-graph",
             );
+            assert_grad_maps_close(
+                &step_ckpt.grads,
+                &step_ops.grads,
+                2e-4,
+                "qwen4 S=64 gated_delta_chunked vs ops_recurrence",
+            );
 
             // (d) Central finite-difference f64 gradient oracle over EVERY LoRA tensor (all 156 tensors)!
-            // Proves gradients flow cleanly through selected sparse groups (layers 3 & 7 at S=64),
-            // sorted routed experts, shared experts, GDN layers, and residual streams across PLE!
+            // Proves gradients flow cleanly through gated_delta_chunked at S=64, selected sparse
+            // groups (layers 3 & 7 at S=64), sorted routed experts, shared experts, and residual streams!
             assert_central_fd_oracle_every_tensor(
                 &session_ckpt,
                 &batch,
@@ -1576,7 +1951,83 @@ fn qwen4_tiny_differentiable_parity_above_sparse_limit_mlx() {
                 156,
             );
 
-            // (e) Frozen base tensors are bit-for-bit unchanged!
+            // (e) Non-multiple-of-64 multi-chunk length (S = 72 = 1 full 64-token chunk + 8-token
+            // padded tail chunk): prove `gated_delta_chunked` composable backward matches
+            // `ops_recurrence` across all 156 tensors AND passes the central FD f64 oracle!
+            let seq_len_72 = 72usize;
+            let ids_72: Vec<i32> = ref_ids
+                .iter()
+                .copied()
+                .chain(ref_ids.iter().take(seq_len_72 - seq_len).copied())
+                .collect();
+            let batch_72 = QwenTrainingBatch {
+                input_ids: vec![ids_72.clone()],
+                target_ids: vec![ids_72
+                    .iter()
+                    .skip(1)
+                    .copied()
+                    .chain(std::iter::once(ids_72[0]))
+                    .collect()],
+                loss_mask: vec![(0..seq_len_72)
+                    .map(|i| {
+                        if (20..71).contains(&i) {
+                            1.0f32
+                        } else {
+                            0.0f32
+                        }
+                    })
+                    .collect()],
+            };
+            let (step_72_chunked_res, routes_72_chunked) =
+                crate::primitives::gated_delta::recording_routes(|| {
+                    session_ckpt.value_and_grad(&batch_72, &params)
+                });
+            let step_72_chunked = step_72_chunked_res.unwrap();
+            assert!(
+                !routes_72_chunked.is_empty()
+                    && routes_72_chunked
+                        .iter()
+                        .all(|r| *r == crate::primitives::gated_delta::Route::Chunked),
+                "S=72 differentiable step must run gated_delta_chunked, saw routes={routes_72_chunked:?}"
+            );
+            let (step_72_ops_res, routes_72_ops) =
+                crate::primitives::gated_delta::with_ops_reference(|| {
+                    crate::primitives::gated_delta::recording_routes(|| {
+                        session_ckpt.value_and_grad(&batch_72, &params)
+                    })
+                });
+            let step_72_ops = step_72_ops_res.unwrap();
+            assert!(
+                !routes_72_ops.is_empty()
+                    && routes_72_ops
+                        .iter()
+                        .all(|r| *r == crate::primitives::gated_delta::Route::Ops),
+                "S=72 ops_reference control must run Route::Ops, saw routes={routes_72_ops:?}"
+            );
+            assert!(
+                (step_72_chunked.loss - step_72_ops.loss).abs() <= 1e-4,
+                "S=72 gated_delta_chunked vs ops_recurrence loss mismatch: {} vs {}",
+                step_72_chunked.loss,
+                step_72_ops.loss
+            );
+            assert_grad_maps_close(
+                &step_72_chunked.grads,
+                &step_72_ops.grads,
+                2e-4,
+                "qwen4 S=72 multi-chunk gated_delta_chunked vs ops_recurrence",
+            );
+            assert_central_fd_oracle_every_tensor(
+                &session_ckpt,
+                &batch_72,
+                &params,
+                &step_72_chunked.grads,
+                &[4e-3, 1e-3, 2.5e-4, 6e-5],
+                3e-4,
+                1.5e-2,
+                156,
+            );
+
+            // (f) Frozen base tensors are bit-for-bit unchanged!
             assert_eq!(digest_before, session_ckpt.frozen_base_digest().unwrap());
         });
 

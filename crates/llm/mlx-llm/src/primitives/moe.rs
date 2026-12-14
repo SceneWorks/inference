@@ -1114,17 +1114,17 @@ impl SparseMoe {
             || self.shared.down.adapter_count() > 0
     }
 
-    /// Whether every base matrix in this MoE block is a dense BF16 tensor (unquantized).
-    pub(crate) fn is_dense_bf16(&self) -> bool {
-        let bank_bf16 = |b: &SwitchLinear| matches!(b, SwitchLinear::Dense { weight } if weight.dtype() == Dtype::Bfloat16);
-        let proj_bf16 = |p: &Projection| matches!(p, Projection::Dense { weight, .. } if weight.dtype() == Dtype::Bfloat16);
-        proj_bf16(&self.router)
-            && self.gate_up.banks().into_iter().all(|(_, b)| bank_bf16(b))
-            && bank_bf16(&self.down)
-            && proj_bf16(&self.shared.gate)
-            && proj_bf16(&self.shared.up)
-            && proj_bf16(&self.shared.down)
-            && self.shared_gate.as_ref().is_none_or(proj_bf16)
+    /// Whether every base matrix in this MoE block is a dense tensor of `dtype` (unquantized).
+    pub(crate) fn is_dense_dtype(&self, dtype: Dtype) -> bool {
+        let bank_ok = |b: &SwitchLinear| matches!(b, SwitchLinear::Dense { weight } if weight.dtype() == dtype);
+        let proj_ok = |p: &Projection| matches!(p, Projection::Dense { weight, .. } if weight.dtype() == dtype);
+        proj_ok(&self.router)
+            && self.gate_up.banks().into_iter().all(|(_, b)| bank_ok(b))
+            && bank_ok(&self.down)
+            && proj_ok(&self.shared.gate)
+            && proj_ok(&self.shared.up)
+            && proj_ok(&self.shared.down)
+            && self.shared_gate.as_ref().is_none_or(proj_ok)
     }
 }
 

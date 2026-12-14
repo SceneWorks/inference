@@ -21,18 +21,16 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use core_llm::adapter::{
-    lora_scale, QwenAdapterGeometry, QwenLayerKind, QwenLoraProjection, SafetensorsDType,
-};
+use core_llm::adapter::{QwenAdapterGeometry, QwenLayerKind, QwenLoraProjection, SafetensorsDType};
 use core_llm::model_config::Architecture;
 use core_llm::qwen4::{is_table_tensor, weight_shards, Qwen4Moe};
 use core_llm::training::{
-    peft_tensor_keys, LoraTrainingSpec, NativeTrainingJobSpec, PeftTensorPayload,
-    TrainingBaseFamily, TrainingContractError,
+    LoraTrainingSpec, NativeTrainingJobSpec, PeftTensorPayload, TrainingBaseFamily,
+    TrainingContractError,
 };
 use half::{bf16, f16};
 use mlx_layers::exec_policy::MlxExecPolicy;
@@ -55,7 +53,7 @@ use thiserror::Error;
 use crate::error::{Error, Result as MlxLlmResult};
 use crate::load_memory::read_safetensors_header;
 use crate::primitives::attention::{sdpa, AttnMask};
-use crate::primitives::gated_delta::gated_delta_recurrence;
+use crate::primitives::gated_delta::{gated_delta_recurrence, CHUNKED_PREFILL_MIN_TOKENS};
 use crate::primitives::moe::ExpertLora;
 use crate::primitives::nn::{contiguous, sigmoid_fp32};
 use crate::primitives::rope::apply_rope;
@@ -252,73 +250,34 @@ impl QwenLoraTargetPlan {
             }
         }
 
-        let declared = lora.resolve_targets_for_geometry(family, geometry)?;
-        if declared.is_empty() {
+        let resolved = lora.resolve_target_specs_for_geometry(family, geometry)?;
+        if resolved.is_empty() {
             return Err(QwenTrainingError::Unsupported {
                 reason: "resolved LoRA target set is empty for this model geometry".to_string(),
             });
         }
 
-        let mut matched_rank_keys = BTreeSet::new();
-        let mut matched_alpha_keys = BTreeSet::new();
-        let mut entries = Vec::with_capacity(declared.len());
+        let mut entries = Vec::with_capacity(resolved.len());
         let mut per_layer = vec![Vec::new(); geometry.num_hidden_layers];
-        let mut key_index = HashMap::with_capacity(declared.len() * 2);
+        let mut key_index = HashMap::with_capacity(resolved.len() * 2);
 
-        for &(layer, projection) in &declared {
-            let full_module = format!(
-                "base_model.model.model.language_model.layers.{layer}.{}",
-                projection.peft_suffix()
-            );
-            let rank = resolve_pattern_override(
-                &lora.rank_pattern,
-                "rank_pattern",
-                &full_module,
-                layer,
-                projection,
-                &mut matched_rank_keys,
-            )?
-            .unwrap_or(lora.rank);
-            let alpha = resolve_pattern_override(
-                &lora.alpha_pattern,
-                "alpha_pattern",
-                &full_module,
-                layer,
-                projection,
-                &mut matched_alpha_keys,
-            )?
-            .unwrap_or(lora.alpha);
-            let scale = lora_scale(alpha, rank, lora.use_rslora) as f32;
-            let (out_features, in_features) =
-                projection.projection_shape(geometry).map_err(|e| {
-                    QwenTrainingError::Unsupported {
-                        reason: e.to_string(),
-                    }
-                })?;
-            let is_expert = projection.is_expert_parameter();
-            let num_experts = if is_expert { geometry.num_experts } else { 1 };
-            let packed_rank = (rank as usize).checked_mul(num_experts).ok_or_else(|| {
-                QwenTrainingError::Unsupported {
-                    reason: "packed LoRA rank overflow".to_string(),
-                }
-            })?;
-            let (a_key_s, b_key_s) = peft_tensor_keys(layer, projection, &declared);
-            let lora_a_key: Rc<str> = Rc::from(a_key_s.as_str());
-            let lora_b_key: Rc<str> = Rc::from(b_key_s.as_str());
+        for target in resolved {
+            let lora_a_key: Rc<str> = Rc::from(target.lora_a_key.as_str());
+            let lora_b_key: Rc<str> = Rc::from(target.lora_b_key.as_str());
             let entry_idx = entries.len();
-            per_layer[layer].push(entry_idx);
+            per_layer[target.layer].push(entry_idx);
             key_index.insert(Rc::clone(&lora_a_key), (entry_idx, true));
             key_index.insert(Rc::clone(&lora_b_key), (entry_idx, false));
             entries.push(QwenLoraTargetEntry {
-                layer,
-                projection,
-                rank,
-                alpha,
-                scale,
-                in_features,
-                out_features,
-                num_experts,
-                packed_rank,
+                layer: target.layer,
+                projection: target.projection,
+                rank: target.rank,
+                alpha: target.alpha,
+                scale: target.scale as f32,
+                in_features: target.in_features,
+                out_features: target.out_features,
+                num_experts: target.num_experts,
+                packed_rank: target.packed_rank,
                 lora_a_key,
                 lora_b_key,
             });
@@ -1014,6 +973,7 @@ pub fn admit_qwen_training_before_load(
 pub struct QwenTrainingSession<'a> {
     model: &'a Qwen35Model,
     plan: QwenLoraTargetPlan,
+    base_dtype: Dtype,
     max_seq_len: usize,
     options: QwenDifferentiableOptions,
 }
@@ -1081,19 +1041,26 @@ impl<'a> QwenTrainingSession<'a> {
             });
         }
 
-        let compute_dtype = model.compute_dtype();
+        let Some(lm_head) = &model.lm_head else {
+            return Err(QwenTrainingError::Unsupported {
+                reason: "headless Qwen35Model (`lm_head` absent) is unsupported for native LoRA training"
+                    .to_string(),
+            });
+        };
+
+        let base_dtype = inspect_loaded_base_dtype(model, lm_head, layers)?;
         if enforce_bf16_base {
-            if compute_dtype != Dtype::Bfloat16 || !model_all_base_matrices_bf16(model, layers) {
+            if base_dtype != Dtype::Bfloat16 {
                 return Err(QwenTrainingError::NonBf16BaseRefused {
                     reason: format!(
-                        "loaded Qwen35Model compute dtype is {compute_dtype:?} or contains non-BF16 base weights; native training enforces bf16-base-only"
+                        "loaded Qwen35Model base matrix dtype is {base_dtype:?}; native training enforces bf16-base-only"
                     ),
                 });
             }
-        } else if !matches!(compute_dtype, Dtype::Bfloat16 | Dtype::Float32) {
+        } else if !matches!(base_dtype, Dtype::Bfloat16 | Dtype::Float32) {
             return Err(QwenTrainingError::NonBf16BaseRefused {
                 reason: format!(
-                    "reference proof requires BF16 or F32 base model, got {compute_dtype:?}"
+                    "reference proof requires BF16 or F32 base model, got {base_dtype:?}"
                 ),
             });
         }
@@ -1113,6 +1080,7 @@ impl<'a> QwenTrainingSession<'a> {
         Ok(Self {
             model,
             plan,
+            base_dtype,
             max_seq_len: job_spec.max_seq_len,
             options,
         })
@@ -1121,6 +1089,11 @@ impl<'a> QwenTrainingSession<'a> {
     /// The resolved LoRA target plan.
     pub fn plan(&self) -> &QwenLoraTargetPlan {
         &self.plan
+    }
+
+    /// The inspected dense base weight dtype of the loaded [`Qwen35Model`].
+    pub fn base_dtype(&self) -> Dtype {
+        self.base_dtype
     }
 
     /// Initialize LoRA parameters in `dtype` (typically `Dtype::Float32` master weights).
@@ -1255,7 +1228,7 @@ impl<'a> QwenTrainingSession<'a> {
         batch: &QwenTrainingBatch,
         validated: &ValidatedBatch,
     ) -> Result<PreparedInputs, QwenTrainingError> {
-        let dt = self.model.compute_dtype();
+        let dt = self.base_dtype;
         let h_embed = self
             .model
             .embed_tokens
@@ -1973,56 +1946,6 @@ fn geometry_from_qwen35_config(cfg: &Qwen35Config) -> QwenAdapterGeometry {
     }
 }
 
-fn resolve_pattern_override<T: Copy>(
-    pattern: &BTreeMap<String, T>,
-    pattern_name: &str,
-    full_module: &str,
-    layer: usize,
-    proj: QwenLoraProjection,
-    matched_keys: &mut BTreeSet<String>,
-) -> Result<Option<T>, QwenTrainingError> {
-    if pattern.is_empty() {
-        return Ok(None);
-    }
-    let layer_suffix = format!("layers.{layer}.{}", proj.peft_suffix());
-    let suffix = proj.peft_suffix();
-    let short = proj.short_name();
-    let mut matches: Vec<(&str, usize, T)> = Vec::new();
-    for (pat, &val) in pattern {
-        let trimmed = pat.trim();
-        let matches_candidate = full_module == trimmed
-            || layer_suffix == trimmed
-            || suffix == trimmed
-            || short == trimmed
-            || full_module
-                .strip_suffix(trimmed)
-                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'));
-        if matches_candidate {
-            matches.push((trimmed, trimmed.len(), val));
-        }
-    }
-    if matches.is_empty() {
-        return Ok(None);
-    }
-    matches.sort_by_key(|(_, len, _)| std::cmp::Reverse(*len));
-    let top_len = matches[0].1;
-    let top: Vec<(&str, T)> = matches
-        .iter()
-        .take_while(|(_, len, _)| *len == top_len)
-        .map(|(pat, _, v)| (*pat, *v))
-        .collect();
-    if top.len() > 1 {
-        return Err(QwenTrainingError::Unsupported {
-            reason: format!(
-                "ambiguous `{pattern_name}` match for `{full_module}`: {} vs {}",
-                top[0].0, top[1].0
-            ),
-        });
-    }
-    matched_keys.insert(top[0].0.to_string());
-    Ok(Some(top[0].1))
-}
-
 fn list_decoder_safetensors_shards(
     snapshot_dir: &Path,
     is_qwen4: bool,
@@ -2110,20 +2033,112 @@ fn estimate_checkpointed_activation_bytes(
         .ok_or_else(mem_overflow)?;
 
     // 2. Active single-layer recompute working set (forward + backward intermediates for 1 layer):
-    //    - Mixer projections / GDN state & conv / attention QKV + scores
-    //    - FFN / MoE routed expert activations (top_k * 2 * moe_inter) + shared expert
+    //    - Mixer projections + FFN / MoE routed expert activations (top_k * 2 * moe_inter) + shared expert
+    //    - Full-attention score / softmax / VJP working set (quadratic O(B * H * S^2) for dense or
+    //      below Qwen4 sparse limit; capped at O(B * H * S * sparse_limit) + gathered K/V tiles
+    //      above Qwen4 sparse limit)
+    //    - Sequence-length-dependent GDN VJP working set (`ops_recurrence` sequential states for
+    //      S < CHUNKED_PREFILL_MIN_TOKENS vs `gated_delta_chunked` chunk states + [B, Hv, n_chunks, 64, 64]
+    //      chunk matrices + intra-chunk projections for S >= CHUNKED_PREFILL_MIN_TOKENS)
     let attn_dim = (geometry.num_attention_heads as u64)
         .checked_mul(geometry.head_dim as u64)
         .ok_or_else(mem_overflow)?;
     let gdn_v = (geometry.linear_num_value_heads as u64)
         .checked_mul(geometry.linear_value_head_dim as u64)
         .ok_or_else(mem_overflow)?;
-    let gdn_state_bytes = b
-        .checked_mul(geometry.linear_num_value_heads as u64)
-        .and_then(|v| v.checked_mul(geometry.linear_value_head_dim as u64))
-        .and_then(|v| v.checked_mul(geometry.linear_key_head_dim as u64))
-        .and_then(|v| v.checked_mul(4))
-        .ok_or_else(mem_overflow)?;
+    let has_full_attn = geometry.layer_types.contains(&QwenLayerKind::FullAttention);
+    let has_linear_attn = geometry
+        .layer_types
+        .contains(&QwenLayerKind::LinearAttention);
+
+    let attn_vjp_bytes = if has_full_attn {
+        let sparse_limit = match qwen4.map(|q| q.sparse_attention) {
+            Some(sa) if sa.group_size > 0 => {
+                let limit = (sa.budget_groups() as u64)
+                    .checked_add(1)
+                    .and_then(|v| v.checked_mul(sa.group_size as u64))
+                    .and_then(|v| v.checked_sub(1))
+                    .ok_or_else(mem_overflow)?;
+                Some(limit)
+            }
+            _ => None,
+        };
+        let effective_kv_len = sparse_limit.map_or(s, |limit| s.min(limit));
+        // F32 softmax probabilities + F32 dScores = 8 bytes per (B, H, S, effective_kv_len) entry.
+        let score_vjp_bytes = tokens
+            .checked_mul(geometry.num_attention_heads as u64)
+            .and_then(|v| v.checked_mul(effective_kv_len))
+            .and_then(|v| v.checked_mul(8))
+            .ok_or_else(mem_overflow)?;
+        // Above Qwen4's sparse limit, `attend_differentiable` gathers per-query K and V rows of
+        // width `effective_kv_len` (bf16 K + V = 4 bytes/elem) for the sparse suffix `s - limit`.
+        let sparse_gather_bytes = match sparse_limit {
+            Some(limit) if s > limit => {
+                let sparse_queries = s - limit;
+                b.checked_mul(geometry.num_key_value_heads as u64)
+                    .and_then(|v| v.checked_mul(sparse_queries))
+                    .and_then(|v| v.checked_mul(effective_kv_len))
+                    .and_then(|v| v.checked_mul(geometry.head_dim as u64))
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(mem_overflow)?
+            }
+            _ => 0,
+        };
+        score_vjp_bytes
+            .checked_add(sparse_gather_bytes)
+            .ok_or_else(mem_overflow)?
+    } else {
+        0
+    };
+
+    let gdn_vjp_bytes = if has_linear_attn {
+        let hv = geometry.linear_num_value_heads as u64;
+        let dv = geometry.linear_value_head_dim as u64;
+        let dk = geometry.linear_key_head_dim as u64;
+        let gdn_state_bytes = b
+            .checked_mul(hv)
+            .and_then(|v| v.checked_mul(dv))
+            .and_then(|v| v.checked_mul(dk))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(mem_overflow)?;
+        let chunk_min = CHUNKED_PREFILL_MIN_TOKENS as u64;
+        if s < chunk_min {
+            // `gated_delta_recurrence_ops`: saves per-token F32 state + backward state adjoint.
+            s.checked_mul(gdn_state_bytes)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(mem_overflow)?
+        } else {
+            // `gated_delta_chunked`: saves per-chunk F32 state (+ adjoint), [B, Hv, n_chunks, 64, 64]
+            // triangular/attention chunk matrices, and [B, Hv, n_chunks, 64, dk + dv] intermediates.
+            let n_chunks = s.div_ceil(chunk_min);
+            let chunk_state_bytes = n_chunks
+                .checked_mul(gdn_state_bytes)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(mem_overflow)?;
+            let chunk_mat_bytes = b
+                .checked_mul(hv)
+                .and_then(|v| v.checked_mul(n_chunks))
+                .and_then(|v| v.checked_mul(chunk_min))
+                .and_then(|v| v.checked_mul(chunk_min))
+                .and_then(|v| v.checked_mul(16))
+                .ok_or_else(mem_overflow)?;
+            let dk_plus_dv = dk.checked_add(dv).ok_or_else(mem_overflow)?;
+            let chunk_proj_bytes = b
+                .checked_mul(hv)
+                .and_then(|v| v.checked_mul(n_chunks))
+                .and_then(|v| v.checked_mul(chunk_min))
+                .and_then(|v| v.checked_mul(dk_plus_dv))
+                .and_then(|v| v.checked_mul(16))
+                .ok_or_else(mem_overflow)?;
+            chunk_state_bytes
+                .checked_add(chunk_mat_bytes)
+                .and_then(|v| v.checked_add(chunk_proj_bytes))
+                .ok_or_else(mem_overflow)?
+        }
+    } else {
+        0
+    };
+
     let ffn_width = if geometry.num_experts > 0 {
         // MoE routed experts (assume up to 8 active experts * 2 * moe_inter) + shared expert
         let routed = (geometry.moe_intermediate_size as u64)
@@ -2149,7 +2164,8 @@ fn estimate_checkpointed_activation_bytes(
     let single_layer_recompute_bytes = tokens
         .checked_mul(per_token_layer_elems)
         .and_then(|v| v.checked_mul(4))
-        .and_then(|v| v.checked_add(gdn_state_bytes.checked_mul(2)?))
+        .and_then(|v| v.checked_add(attn_vjp_bytes))
+        .and_then(|v| v.checked_add(gdn_vjp_bytes))
         .ok_or_else(mem_overflow)?;
 
     // 3. Chunked tail logits + log_softmax + dL/dlogits working set (capped at DEFAULT_TAIL_CHUNK_TOKENS).
@@ -2195,48 +2211,98 @@ fn layer_has_attached_adapters(layer: &DecoderLayer) -> bool {
     mixer || ffn
 }
 
-fn proj_is_dense_bf16(p: &Projection) -> bool {
-    matches!(p, Projection::Dense { weight, .. } if weight.dtype() == Dtype::Bfloat16)
+fn proj_is_dense_dtype(p: &Projection, dtype: Dtype) -> bool {
+    matches!(p, Projection::Dense { weight, .. } if weight.dtype() == dtype)
 }
 
-fn horiz_group_is_dense_bf16<const N: usize>(g: &HorizGroup<N>) -> bool {
+fn horiz_group_is_dense_dtype<const N: usize>(g: &HorizGroup<N>, dtype: Dtype) -> bool {
     match g {
-        HorizGroup::Fused { proj, .. } => proj_is_dense_bf16(proj),
-        HorizGroup::Separate(parts) => parts.iter().all(proj_is_dense_bf16),
+        HorizGroup::Fused { proj, .. } => proj_is_dense_dtype(proj, dtype),
+        HorizGroup::Separate(parts) => parts.iter().all(|p| proj_is_dense_dtype(p, dtype)),
     }
 }
 
-fn model_all_base_matrices_bf16(model: &Qwen35Model, layers: &[DecoderLayer]) -> bool {
-    let embed_ok = matches!(
-        &model.embed_tokens,
-        TokenEmbedding::Dense(w) if w.dtype() == Dtype::Bfloat16
-    );
-    let head_ok = model.lm_head.as_ref().is_none_or(proj_is_dense_bf16);
-    if !embed_ok || !head_ok {
-        return false;
+/// Inspect the actual loaded base weight tensors (independent of any thread-local `compute_dtype`)
+/// across embeddings, `lm_head`, Qwen4 lookup streams, output/residual stream mixers, sparse
+/// indexers, GDN, attention, and FFN/MoE weights, returning their common dense dtype or refusing
+/// mixed/non-dense weights.
+fn inspect_loaded_base_dtype(
+    model: &Qwen35Model,
+    lm_head: &Projection,
+    layers: &[DecoderLayer],
+) -> Result<Dtype, QwenTrainingError> {
+    let TokenEmbedding::Dense(embed_weight) = &model.embed_tokens else {
+        return Err(QwenTrainingError::NonBf16BaseRefused {
+            reason: "non-dense token embedding table is refused; native LoRA training requires dense base weights"
+                .to_string(),
+        });
+    };
+    let dtype = embed_weight.dtype();
+
+    if !proj_is_dense_dtype(lm_head, dtype) {
+        return Err(QwenTrainingError::NonBf16BaseRefused {
+            reason: format!(
+                "loaded `lm_head` is not a dense {dtype:?} projection; native LoRA training requires uniform dense base weights"
+            ),
+        });
     }
-    for layer in layers {
+    if let Some(streams) = &model.streams {
+        if !streams.is_dense_dtype(dtype) {
+            return Err(QwenTrainingError::NonBf16BaseRefused {
+                reason: format!(
+                    "loaded Qwen4 lookup stream projections/conv are not dense {dtype:?}; native LoRA training requires uniform dense base weights"
+                ),
+            });
+        }
+    }
+    if let OutputNorm::Streams(mixer) = &model.norm {
+        if !mixer.is_dense_dtype(dtype) {
+            return Err(QwenTrainingError::NonBf16BaseRefused {
+                reason: format!(
+                    "loaded Qwen4 output stream mixer is not dense {dtype:?}; native LoRA training requires uniform dense base weights"
+                ),
+            });
+        }
+    }
+    for (layer_idx, layer) in layers.iter().enumerate() {
+        let residual_ok = match &layer.residual {
+            Residual::Normed { .. } => true,
+            Residual::Streams { attention, ffn } => {
+                attention.is_dense_dtype(dtype) && ffn.is_dense_dtype(dtype)
+            }
+        };
         let mixer_ok = match &layer.mixer {
             Mixer::Delta(d) => {
                 let in_ok = match &d.in_proj {
-                    DeltaInProj::FusedAll(g) => horiz_group_is_dense_bf16(g),
+                    DeltaInProj::FusedAll(g) => horiz_group_is_dense_dtype(g, dtype),
                     DeltaInProj::Paired { qkvz, ab } => {
-                        horiz_group_is_dense_bf16(qkvz) && horiz_group_is_dense_bf16(ab)
+                        horiz_group_is_dense_dtype(qkvz, dtype)
+                            && horiz_group_is_dense_dtype(ab, dtype)
                     }
                 };
-                in_ok && proj_is_dense_bf16(&d.out_proj)
+                in_ok && proj_is_dense_dtype(&d.out_proj, dtype) && d.conv_weight.dtype() == dtype
             }
-            Mixer::Attn(a) => horiz_group_is_dense_bf16(&a.qkv) && proj_is_dense_bf16(&a.o_proj),
+            Mixer::Attn(a) => {
+                horiz_group_is_dense_dtype(&a.qkv, dtype)
+                    && proj_is_dense_dtype(&a.o_proj, dtype)
+                    && a.index.as_ref().is_none_or(|idx| idx.is_dense_dtype(dtype))
+            }
         };
         let ffn_ok = match &layer.ffn {
-            Ffn::Dense(m) => horiz_group_is_dense_bf16(&m.gate_up) && proj_is_dense_bf16(&m.down),
-            Ffn::Moe(m) => m.is_dense_bf16(),
+            Ffn::Dense(m) => {
+                horiz_group_is_dense_dtype(&m.gate_up, dtype) && proj_is_dense_dtype(&m.down, dtype)
+            }
+            Ffn::Moe(m) => m.is_dense_dtype(dtype),
         };
-        if !mixer_ok || !ffn_ok {
-            return false;
+        if !residual_ok || !mixer_ok || !ffn_ok {
+            return Err(QwenTrainingError::NonBf16BaseRefused {
+                reason: format!(
+                    "loaded decoder layer {layer_idx} contains non-dense or non-{dtype:?} base weights"
+                ),
+            });
         }
     }
-    true
+    Ok(dtype)
 }
 
 fn encode_array_bytes(

@@ -676,7 +676,7 @@ pub fn gated_delta_recurrence(
     // — off the GPU or in composable/differentiable mode — the chunkwise or op-by-op reference forms.
     let (y, next) = if mlx_layers::is_composable_mode() {
         note_reference(REASON_DISABLED);
-        if core_llm::defaults::MLX.gdn_chunked_prefill && t > CHUNKED_PREFILL_MIN_TOKENS {
+        if core_llm::defaults::MLX.gdn_chunked_prefill && t >= CHUNKED_PREFILL_MIN_TOKENS {
             gated_delta_chunked(q, k, v, g, beta, state)?
         } else {
             return gated_delta_recurrence_ops(q, k, v, g, beta, state);
