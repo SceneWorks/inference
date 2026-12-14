@@ -50,6 +50,7 @@ pub mod h3_memory;
 pub mod host;
 pub mod ideogram_4_6_probe;
 pub mod ideogram_4_6_training_probe;
+pub mod krea_nag_render;
 pub mod memory_strategy;
 pub mod moss_training_fixture;
 pub mod moss_training_probe;

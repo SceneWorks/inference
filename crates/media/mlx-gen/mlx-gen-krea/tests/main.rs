@@ -60,6 +60,9 @@ mod nag_dry_apple;
 #[path = "nag_real_weights.rs"]
 mod nag_real_weights;
 
+#[path = "nag_render_real_weights.rs"]
+mod nag_render_real_weights;
+
 #[path = "pid_decode_real_weights.rs"]
 mod pid_decode_real_weights;
 

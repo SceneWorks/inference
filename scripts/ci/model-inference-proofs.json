@@ -67495,6 +67495,234 @@
     "package": "candle-gen-krea",
     "target": "integration",
     "target_kind": "test",
+    "fqn": "nag_render_real_weights::krea_nag_text_to_image_render",
+    "source": "crates/media/candle-gen/candle-gen-krea/tests/nag_render_real_weights.rs",
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "flash-attn",
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "fixture_identity": "SceneWorks/krea-2-turbo-candle@fcbf32a0956b5c7d3e4785e537177c7519be20b1/q4, fixed seed 1234",
+    "configuration_source": "crates/media/candle-gen/candle-gen-krea/tests/nag_render_real_weights.rs::nag_render_real_weights::krea_nag_text_to_image_render plus crates/contracts/gen-core-testkit/src/krea_nag_render.rs",
+    "required_environment": [
+      "KREA_TURBO_DIR"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "KREA_TURBO_DIR",
+        "pin": "SceneWorks/krea-2-turbo-candle@fcbf32a0956b5c7d3e4785e537177c7519be20b1/q4"
+      }
+    ],
+    "device_witness": "Actual learned CUDA tensor boundaries of the completed render.",
+    "output_contract": "Exactly one 1024x1024 eight-step CFG-off Q4 Turbo text-to-image render with default NAG. Retain the PNG, the raw RGB SHA-256, the NAG receipt, latency and peak memory; exact BODY and DEVICE.",
+    "output_artifacts": [
+      "image.png",
+      "metrics.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-krea/tests/nag_render_real_weights.rs::nag_render_real_weights::krea_nag_text_to_image_render",
+      "requirements": [
+        {
+          "slot": "krea-model-source-tensors",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::multi",
+            "candle-core::safetensors::MmapedSafetensors::new"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-vae-component",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::loader::mmap_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-retained-runtime-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::ValidatedTokenizerSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "content",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-retained-runtime-encoder",
+          "role": "artifact-input",
+          "readers": [
+            "gen-core::ValidatedEncoderSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "content",
+          "scope": "case"
+        },
+        {
+          "slot": "actual-retained-file-batch-postchecked",
+          "role": "artifact-input",
+          "readers": [
+            "gen-core::LoadSpec::read_files_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "validated-content",
+          "scope": "case",
+          "when": "external-present"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-gen-krea",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "nag_render_real_weights::krea_nag_edit_render",
+    "source": "crates/media/candle-gen/candle-gen-krea/tests/nag_render_real_weights.rs",
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "flash-attn",
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "fixture_identity": "SceneWorks/krea-2-turbo-candle@fcbf32a0956b5c7d3e4785e537177c7519be20b1/q4, conradlocke/krea2-identity-edit@89e9e7a09ee2e5c9331e952063d79b1b8a703280/krea2_identity_edit_v1_2.safetensors and tests/fixtures/iris/dog.jpg cropped to 1024x1024, fixed seed 1234",
+    "configuration_source": "crates/media/candle-gen/candle-gen-krea/tests/nag_render_real_weights.rs::nag_render_real_weights::krea_nag_edit_render plus crates/contracts/gen-core-testkit/src/krea_nag_render.rs",
+    "required_environment": [
+      "KREA_TURBO_DIR",
+      "KREA_EDIT_LORA"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "KREA_TURBO_DIR",
+        "pin": "SceneWorks/krea-2-turbo-candle@fcbf32a0956b5c7d3e4785e537177c7519be20b1/q4"
+      },
+      {
+        "environment": "KREA_EDIT_LORA",
+        "pin": "conradlocke/krea2-identity-edit@89e9e7a09ee2e5c9331e952063d79b1b8a703280/krea2_identity_edit_v1_2.safetensors"
+      }
+    ],
+    "device_witness": "Actual learned CUDA tensor boundaries of the completed render.",
+    "output_contract": "Exactly one 1024x1024 eight-step CFG-off Q4 Turbo edit render with default NAG. Retain the PNG, the raw RGB SHA-256, the NAG receipt, latency and peak memory; exact BODY and DEVICE.",
+    "output_artifacts": [
+      "image.png",
+      "metrics.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-krea/tests/nag_render_real_weights.rs::nag_render_real_weights::krea_nag_edit_render",
+      "requirements": [
+        {
+          "slot": "krea-model-source-tensors",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::multi",
+            "candle-core::safetensors::MmapedSafetensors::new"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-vae-component",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::loader::mmap_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-retained-runtime-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::ValidatedTokenizerSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "content",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-retained-runtime-encoder",
+          "role": "artifact-input",
+          "readers": [
+            "gen-core::ValidatedEncoderSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "content",
+          "scope": "case"
+        },
+        {
+          "slot": "actual-retained-file-batch-postchecked",
+          "role": "artifact-input",
+          "readers": [
+            "gen-core::LoadSpec::read_files_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "validated-content",
+          "scope": "case",
+          "when": "external-present"
+        },
+        {
+          "slot": "krea-edit-lora",
+          "role": "artifact-input",
+          "readers": [
+            "crates/media/candle-gen/candle-gen/src/train/merge.rs::read_adapter_capped::std::fs::read@8751"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-gen-krea",
+    "target": "integration",
+    "target_kind": "test",
     "fqn": "nvfp4_adapters_real_weights::nvfp4_lora_render_differs_and_zero_scale_restores_the_base_exactly",
     "source": "crates/media/candle-gen/candle-gen-krea/tests/nvfp4_adapters_real_weights.rs",
     "cargo_target_metadata": {
@@ -212307,6 +212535,252 @@
         }
       ],
       "source_identity": "crates/media/mlx-gen/mlx-gen-krea/tests/nag_real_weights.rs::nag_real_weights::krea_nag_steering@db74c285f7486fc58ca3f22d9da1d821dc2acfdb30261342e23ba51149acd280"
+    }
+  },
+  {
+    "package": "mlx-gen-krea",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "nag_render_real_weights::krea_nag_text_to_image_render",
+    "source": "crates/media/mlx-gen/mlx-gen-krea/tests/nag_render_real_weights.rs",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "fixture_identity": "SceneWorks/krea-2-turbo-mlx@d009674080cc1bccf2b629d834c34bf5eccdb723/q4, fixed seed 1234",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-krea/tests/nag_render_real_weights.rs::nag_render_real_weights::krea_nag_text_to_image_render plus crates/contracts/gen-core-testkit/src/krea_nag_render.rs",
+    "required_environment": [
+      "KREA_TURBO_DIR"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "KREA_TURBO_DIR",
+        "pin": "SceneWorks/krea-2-turbo-mlx@d009674080cc1bccf2b629d834c34bf5eccdb723/q4"
+      }
+    ],
+    "device_witness": "Actual selected MLX execution stream readback after the completed render.",
+    "output_contract": "Exactly one 1024x1024 eight-step CFG-off Q4 Turbo text-to-image render with default NAG. Retain the PNG, the raw RGB SHA-256, the NAG receipt, latency and peak memory; exact BODY and DEVICE.",
+    "output_artifacts": [
+      "image.png",
+      "metrics.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/tests/nag_render_real_weights.rs::nag_render_real_weights::krea_nag_text_to_image_render",
+      "requirements": [
+        {
+          "minimum_collections": 3,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "krea-all-directory-model-components"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4411"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-transformer-config"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4898"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-optional-pipeline-manifest",
+          "when": "external-present"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::ValidatedEncoderSource::read_unchanged"
+          ],
+          "required_grade": "validated-content",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-finalized-retained-text-source"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::ValidatedTokenizerSource::read_unchanged"
+          ],
+          "required_grade": "validated-content",
+          "role": "tokenizer",
+          "scope": "case",
+          "slot": "krea-finalized-retained-tokenizer"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/src/quant.rs::packed_quant_bits_at::std::fs::read@3186"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-optional-packed-tier-config-probe",
+          "when": "external-present"
+        }
+      ]
+    }
+  },
+  {
+    "package": "mlx-gen-krea",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "nag_render_real_weights::krea_nag_edit_render",
+    "source": "crates/media/mlx-gen/mlx-gen-krea/tests/nag_render_real_weights.rs",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "fixture_identity": "SceneWorks/krea-2-turbo-mlx@d009674080cc1bccf2b629d834c34bf5eccdb723/q4, conradlocke/krea2-identity-edit@89e9e7a09ee2e5c9331e952063d79b1b8a703280/krea2_identity_edit_v1_2.safetensors and tests/fixtures/iris/dog.jpg cropped to 1024x1024, fixed seed 1234",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-krea/tests/nag_render_real_weights.rs::nag_render_real_weights::krea_nag_edit_render plus crates/contracts/gen-core-testkit/src/krea_nag_render.rs",
+    "required_environment": [
+      "KREA_TURBO_DIR",
+      "KREA_EDIT_LORA"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "KREA_TURBO_DIR",
+        "pin": "SceneWorks/krea-2-turbo-mlx@d009674080cc1bccf2b629d834c34bf5eccdb723/q4"
+      },
+      {
+        "environment": "KREA_EDIT_LORA",
+        "pin": "conradlocke/krea2-identity-edit@89e9e7a09ee2e5c9331e952063d79b1b8a703280/krea2_identity_edit_v1_2.safetensors"
+      }
+    ],
+    "device_witness": "Actual selected MLX execution stream readback after the completed render.",
+    "output_contract": "Exactly one 1024x1024 eight-step CFG-off Q4 Turbo edit render with default NAG. Retain the PNG, the raw RGB SHA-256, the NAG receipt, latency and peak memory; exact BODY and DEVICE.",
+    "output_artifacts": [
+      "image.png",
+      "metrics.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/tests/nag_render_real_weights.rs::nag_render_real_weights::krea_nag_edit_render",
+      "requirements": [
+        {
+          "minimum_collections": 3,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "krea-all-directory-model-components"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4411"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-transformer-config"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4898"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-optional-pipeline-manifest",
+          "when": "external-present"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::ValidatedEncoderSource::read_unchanged"
+          ],
+          "required_grade": "validated-content",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-finalized-retained-text-source"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::ValidatedTokenizerSource::read_unchanged"
+          ],
+          "required_grade": "validated-content",
+          "role": "tokenizer",
+          "scope": "case",
+          "slot": "krea-finalized-retained-tokenizer"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/src/quant.rs::packed_quant_bits_at::std::fs::read@3186"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-optional-packed-tier-config-probe",
+          "when": "external-present"
+        },
+        {
+          "slot": "krea-edit-lora",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
     }
   },
   {
