@@ -5,14 +5,15 @@
 //! `AttentionOp::attend_bhsd_budgeted`, and bit-identical F32 LayerNorm / patchify semantics.
 
 use gen_backend::{
-    promote_dtype, ActivationKind, AutodiffBackend, ConvLayout, DType, LayerBackend, NormDtype,
-    OpMode, ParameterSet, PatchOrder, RopeDtype, RopeStyle, RotationAxes, TensorBackend,
+    promote_dtype, ActivationKind, AttentionPlan, AttnNag, AutodiffBackend, ConvLayout, DType,
+    LayerBackend, NormDtype, OpMode, ParameterSet, PatchOrder, RopeDtype, RopeStyle, RotationAxes,
+    TensorBackend,
 };
 
 use crate::candle_core::backprop::GradStore;
 use crate::candle_core::{DType as CandleDType, Device, Tensor, D};
 use crate::candle_layers::adapt::AdaptLinear;
-use crate::candle_layers::attention::AttentionOp;
+use crate::candle_layers::attention::{AttentionOp, AttnInputs, AttnMask, AttnPolicy, AttnScale};
 use crate::candle_nn::ops::{softmax, softmax_last_dim};
 use crate::exec_policy::CandleExecPolicy;
 use crate::{CandleError as Error, Result};
@@ -442,6 +443,29 @@ impl LayerBackend for CandleLayerBackend {
         )?)
     }
 
+    fn sdpa_bhsd_nag(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        scale: Option<f64>,
+        additive_mask: Option<&Tensor>,
+        nag: AttnNag<'_>,
+        plan: AttentionPlan<'_>,
+    ) -> Result<Tensor> {
+        let inputs = AttnInputs::new(q, k, v).with_nag(nag);
+        crate::attention::attend_nag(
+            "layer-backend",
+            match additive_mask {
+                Some(mask) => inputs.with_mask(AttnMask::Additive(mask)),
+                None => inputs,
+            },
+            AttnPolicy::dense()
+                .with_plan(plan)
+                .with_scale(scale.map_or(AttnScale::Default, |s| AttnScale::Explicit(s as f32))),
+        )
+    }
+
     fn patchify_2d(&self, x: &Tensor, patch_size: usize, order: PatchOrder) -> Result<Tensor> {
         Ok(crate::patchify::patchify_2d(x, patch_size, order)?)
     }
@@ -540,6 +564,87 @@ mod tests {
     use super::*;
     use crate::candle_core::Var;
     use crate::candle_nn::{Linear as CandleNnLinear, Module};
+
+    #[test]
+    fn layer_backend_nag_matches_shared_op() {
+        use gen_core::nag::{NagLayout, NagSpan};
+
+        let dev = Device::Cpu;
+        let operand = |seed: usize| {
+            let values: Vec<f32> = (0..2 * 9 * 4)
+                .map(|i| ((i * seed + seed) % 31) as f32 / 16.0 - 0.9)
+                .collect();
+            Tensor::from_vec(values, (1, 2, 9, 4), &dev).unwrap()
+        };
+        let (q, k, v) = (operand(7), operand(11), operand(13));
+        let mask = Tensor::new(
+            &[[[[0f32, -1e9, 0.0, 0.0, 0.0, 0.0, 0.0, -1e9, 0.0]]]],
+            &dev,
+        )
+        .unwrap();
+        let layout = NagLayout::joint([
+            NagSpan::positive(3),
+            NagSpan::target(4),
+            NagSpan::negative(2),
+        ])
+        .unwrap();
+        let config = gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let nag = AttnNag {
+            layout: &layout,
+            config: &config,
+        };
+        let plan = AttentionPlan::budgeted(crate::attention::attention_budget_from_usize(2 * 9));
+        let bits = |t: Tensor| -> Vec<u32> {
+            let values = t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            values.into_iter().map(f32::to_bits).collect()
+        };
+        let run = |scale: Option<f64>, mask: Option<&Tensor>| {
+            let out = CandleLayerBackend.sdpa_bhsd_nag(&q, &k, &v, scale, mask, nag, plan);
+            bits(out.unwrap())
+        };
+        let shared = |scale: AttnScale, mask: Option<&Tensor>| {
+            let inputs = AttnInputs::new(&q, &k, &v).with_nag(nag);
+            let inputs = match mask {
+                Some(mask) => inputs.with_mask(AttnMask::Additive(mask)),
+                None => inputs,
+            };
+            let policy = AttnPolicy::dense().with_plan(plan).with_scale(scale);
+            bits(AttentionOp::attend(inputs, policy).unwrap())
+        };
+        let attempt = crate::execution::Attempt::begin();
+        let masked = run(None, Some(&mask));
+        let recorded = attempt.finish_probe_policies();
+        let value = |key: &str| recorded[key][0]["value"].clone();
+        assert_eq!(value("layer-backend/nag/shared_image_target_rows"), 4);
+        assert_eq!(value("attention_budget"), format!("{:?}", plan.budget));
+        assert_eq!(masked, shared(AttnScale::Default, Some(&mask)));
+        assert_ne!(masked, run(None, None), "the mask must reach the op");
+        let scaled = run(Some(0.25), Some(&mask));
+        assert_eq!(scaled, shared(AttnScale::Explicit(0.25), Some(&mask)));
+        assert_ne!(scaled, masked, "the scale must reach the op");
+
+        let cancel = gen_core::CancelFlag::new();
+        cancel.cancel();
+        let canceled = CandleLayerBackend.sdpa_bhsd_nag(
+            &q,
+            &k,
+            &v,
+            None,
+            None,
+            nag,
+            plan.with_cancel(&cancel),
+        );
+        assert!(matches!(canceled, Err(Error::Canceled)));
+        let undeclared = crate::attention::attend_nag(
+            "layer-backend",
+            AttnInputs::new(&q, &k, &v),
+            AttnPolicy::dense(),
+        );
+        assert!(matches!(undeclared, Err(Error::Unsupported(_))));
+    }
 
     #[test]
     #[ignore = "model inference; explicit model-proof workflow; dispatched layer-backend kernel proof"]

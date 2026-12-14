@@ -11,6 +11,7 @@
 //!   optimization (`attend_bhsd_key_prefix`).
 //! - MiniMax-H3 half-dtype `f32`-score materialized fallback (`attend_bhsd_f32_scores`, `SW-7091`).
 //! - Perturbed-Attention Guidance (`PagPrefix`) and Spatio-Temporal Guidance (`StgBypass`).
+//! - Normalized Attention Guidance over packed prompt branches (`AttnInputs::with_nag`, SW-7516).
 //! - Structured sparse dispatch seam (`Veda` with automatic dense fallback).
 //! - Block-diagonal `cu_seqlens` vision attention (`attend_windowed_cu_seqlens`) and 3-D `[H, S, D]`
 //!   attention (`attend_3d_hsd`).
@@ -39,6 +40,7 @@ pub use gen_core::attention::{
     AttnMaskMode, AttnPerturbation, AttnPolicy, AttnScale, AttnSparseMode, KeyPrefixPlan,
     PagPrefixPlan, CONSTRAINED_ATTN_SCORES_BUDGET, VIDEO_ATTENTION_SCORE_ELEMENTS,
 };
+pub use gen_core::nag::AttnNag;
 
 use crate::{CandleError, Result};
 
@@ -133,6 +135,8 @@ pub struct AttnInputs<'a> {
     pub sinks: Option<&'a Tensor>,
     /// Optional additive relative-position bias `[1 | B, H, Sq, Sk]` (T5 / UMT5).
     pub rel_pos_bias: Option<&'a Tensor>,
+    /// Optional declaration that the rows pack a positive and a negative prompt branch.
+    pub nag: Option<AttnNag<'a>>,
 }
 
 impl<'a> AttnInputs<'a> {
@@ -145,6 +149,7 @@ impl<'a> AttnInputs<'a> {
             mask: AttnMask::None,
             sinks: None,
             rel_pos_bias: None,
+            nag: None,
         }
     }
 
@@ -163,6 +168,12 @@ impl<'a> AttnInputs<'a> {
     /// Attach a relative-position attention bias tensor.
     pub const fn with_rel_pos_bias(mut self, rel_pos_bias: &'a Tensor) -> Self {
         self.rel_pos_bias = Some(rel_pos_bias);
+        self
+    }
+
+    /// Declare packed positive and negative conditioning rows for Normalized Attention Guidance.
+    pub const fn with_nag(mut self, nag: AttnNag<'a>) -> Self {
+        self.nag = Some(nag);
         self
     }
 }
@@ -1175,6 +1186,9 @@ pub fn requested_opt_ins(
 }
 
 pub fn requested_lossy_attention() -> LossyAttentionOptIns {
+    if EXACT_SCOPE.get() {
+        return LossyAttentionOptIns::OFF;
+    }
     requested_opt_ins(
         in_int8_attention_scope().then(int8_attention_config),
         in_sol_attention_scope().then(sol_attention_config),
@@ -1194,6 +1208,28 @@ pub fn flash_attention_enabled() -> bool {
 
 thread_local! {
     static MATERIALIZED_SCOPE: Cell<u32> = const { Cell::new(0) };
+    static EXACT_SCOPE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Hide every lossy opt-in (thread scopes and the job switch) from this thread's attention calls
+/// until the guard drops. FlashAttention-2 is exact and stays available.
+pub(crate) fn enter_exact_attention() -> ExactAttentionScope {
+    ExactAttentionScope {
+        previous: EXACT_SCOPE.replace(true),
+        _thread_bound: std::marker::PhantomData,
+    }
+}
+
+#[must_use = "the exact-attention scope ends when this guard drops"]
+pub(crate) struct ExactAttentionScope {
+    previous: bool,
+    _thread_bound: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for ExactAttentionScope {
+    fn drop(&mut self) {
+        EXACT_SCOPE.set(self.previous);
+    }
 }
 
 pub fn with_materialized_attention<T>(f: impl FnOnce() -> T) -> T {
@@ -2098,6 +2134,9 @@ pub struct AttentionOp;
 impl AttentionOp {
     /// Unified entry point dispatching [`AttnInputs`] under [`AttnPolicy`].
     pub fn attend(inputs: AttnInputs<'_>, policy: AttnPolicy<'_>) -> Result<Tensor> {
+        if let Some(nag) = inputs.nag {
+            return crate::nag::attend(nag, inputs, policy);
+        }
         let head_dim = inputs.q.dims().last().copied().unwrap_or(0);
         let scale = effective_scale_f64(head_dim, policy.scale);
         let composable = crate::op_mode::any_composable(&[inputs.q, inputs.k, inputs.v]);
@@ -2180,7 +2219,11 @@ impl AttentionOp {
             let sk = inputs.k.dim(2)?;
             let (per_chunk, chunks_heads) =
                 policy.effective_head_chunks(b as u64, h as u64, sq as u64, sk as u64);
-            if chunks_heads {
+            if chunks_heads
+                && !launches_heads_whole(policy, || {
+                    route_attention_kernel(inputs.q, inputs.k, inputs.v, inputs.mask.as_additive())
+                })
+            {
                 return Self::attend_head_chunked(inputs, policy, (per_chunk as usize).max(1));
             }
             chunk_probe::record_head_chunk_count(1);
@@ -3307,6 +3350,26 @@ impl AttentionOp {
     ) -> candle_core::Result<Tensor> {
         candle_quant_kernels::decode_attention(q, k, v, start, spec)
     }
+}
+
+/// Whether a call whose budget asks for head chunks runs as one launch anyway. Those chunks bound a
+/// score tensor that a fused kernel never builds. An explicit `head_chunk_size` is always obeyed.
+pub(crate) fn launches_heads_whole(
+    policy: AttnPolicy<'_>,
+    route: impl FnOnce() -> AttentionKernel,
+) -> bool {
+    policy.head_chunk_size.is_none() && is_routed(policy) && route().is_fused()
+}
+
+/// Whether `policy` lets the fused-kernel router choose the kernel.
+pub(crate) fn is_routed(policy: AttnPolicy<'_>) -> bool {
+    policy.softcap.is_none()
+        && matches!(
+            policy.kernel,
+            AttnKernelPreference::Auto
+                | AttnKernelPreference::FusedOnly
+                | AttnKernelPreference::AutoF32Scores
+        )
 }
 
 fn materialize_mask_bhsd(q: &Tensor, k: &Tensor, mask: AttnMask<'_>) -> Result<Option<Tensor>> {
