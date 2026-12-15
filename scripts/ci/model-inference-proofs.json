@@ -71590,6 +71590,60 @@
     }
   },
   {
+    "package": "candle-gen-krea",
+    "target": "candle_gen_krea",
+    "target_kind": "lib",
+    "fqn": "transformer::block::tests::shared_pag_prefix_is_bit_identical_to_the_retired_private_split",
+    "source": "crates/media/candle-gen/candle-gen-krea/src/transformer/block.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_krea",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic Krea GQA-expanded single-stream Q/K/V: shared PagPrefix partition vs verbatim retired private PAG split; crates/media/candle-gen/candle-gen-krea/src/transformer/block.rs::transformer::block::tests::shared_pag_prefix_is_bit_identical_to_the_retired_private_split",
+    "configuration_source": "crates/media/candle-gen/candle-gen-krea/src/transformer/block.rs::transformer::block::tests::shared_pag_prefix_is_bit_identical_to_the_retired_private_split",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Linear/DiT/autoencoder/text/VLM output before host copying; feature-off observer preserves original expression",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_kind": "feature-only",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-krea/src/transformer/block.rs::transformer::block::tests::shared_pag_prefix_is_bit_identical_to_the_retired_private_split/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Complete original assertions, all original loop cases, plus unchanged prerequisite and cancellation/error controls; no early-return or missing-body acceptance"
+        ]
+      }
+    },
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-krea/src/transformer/block.rs::transformer::block::tests::shared_pag_prefix_is_bit_identical_to_the_retired_private_split",
+      "requirements": []
+    }
+  },
+  {
     "package": "candle-gen-ltx",
     "target": "candle_gen_ltx",
     "target_kind": "lib",
