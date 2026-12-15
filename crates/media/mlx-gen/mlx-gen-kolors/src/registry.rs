@@ -43,7 +43,9 @@ use crate::ip_adapter::load_kolors_ip_adapter;
 use crate::model::{KolorsHeavy, KolorsText, DEFAULT_IMG2IMG_STRENGTH, SPATIAL_SCALE};
 use crate::sampler::{KolorsEulerSampler, BETA_END, BETA_START, NUM_TRAIN_TIMESTEPS};
 
-type KolorsEncodedConditioning = ((Array, Array), Option<(Array, Array)>);
+/// `(positive, CFG negative, NAG negative context)`: the NAG negative is the raw ChatGLM3 context
+/// of the NAG negative prompt, present only when NAG is active (CFG is then off).
+type KolorsEncodedConditioning = ((Array, Array), Option<(Array, Array)>, Option<Array>);
 
 /// Registry id — the SceneWorks worker's `payload.model` for the Kolors family.
 pub const MODEL_ID: &str = "kolors";
@@ -115,7 +117,9 @@ pub fn route() -> RouteRecord {
                 supports_h3_image_sampler: false,
             },
             denoiser: ModelBinding::family_model(
-                FamilyModelSpec::new("kolors_sdxl_unet").with_low_res_start(),
+                FamilyModelSpec::new("kolors_sdxl_unet")
+                    .with_low_res_start()
+                    .with_nag(kolors_nag_capability()),
             ),
             latent_codec: LatentCodecDeclaration {
                 codec_id: Some("sdxl_vae"),
@@ -491,7 +495,9 @@ impl Generator for KolorsGenerator {
         }
         let output =
             mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))?;
-        Ok(mlx_gen::gen_core::GenerationReport::from_output(output))
+        let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
+        report.nag = nag_execution_report(&self.descriptor, req, None)?;
+        Ok(report)
     }
 
     fn generate_planned_with_memory_execution(
@@ -567,8 +573,11 @@ impl Generator for KolorsGenerator {
                 self.observe_loaded();
                 let mut progress =
                     |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.generate_observed_with_execution(req, execution, &mut progress)
-                    .map(mlx_gen::gen_core::GenerationReport::from_output)
+                let output =
+                    self.generate_observed_with_execution(req, execution, &mut progress)?;
+                let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
+                report.nag = nag_execution_report(&self.descriptor, req, None)?;
+                Ok(report)
             },
         )
     }
@@ -678,11 +687,15 @@ impl KolorsGenerator {
                     } else {
                         None
                     };
-                    Ok((pos, neg))
+                    let nag = request
+                        .nag
+                        .map(|config| encode(&config.negative_prompt).map(|(context, _)| context))
+                        .transpose()?;
+                    Ok((pos, neg, nag))
                 })
             },
             |encoded: Option<&KolorsEncodedConditioning>| {
-                let Some((pos, neg)) = encoded else {
+                let Some((pos, neg, nag)) = encoded else {
                     return Ok(());
                 };
                 let mut arrays = vec![&pos.0, &pos.1];
@@ -690,22 +703,27 @@ impl KolorsGenerator {
                     arrays.push(&n.0);
                     arrays.push(&n.1);
                 }
+                arrays.extend(nag);
                 materialize_all(arrays)?;
                 Ok(())
             },
-            |heavy_owned: &KolorsHeavyOwned, (pos, neg), on_progress: &mut dyn FnMut(Progress)| {
+            |heavy_owned: &KolorsHeavyOwned,
+             (pos, neg, nag),
+             on_progress: &mut dyn FnMut(Progress)| {
                 self.render_phase_planned(
                     &request,
                     Some(&run),
                     heavy_owned,
                     &pos,
                     neg.as_ref(),
+                    nag.as_ref(),
                     on_progress,
                 )
             },
         )?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
         report.low_res_start = plan.low_res_start_execution_report("f16", 2, "base_unet")?;
+        report.nag = nag_execution_report(&self.descriptor, req, Some(plan))?;
         Ok(report)
     }
 }
@@ -815,13 +833,18 @@ impl KolorsGenerator {
                 } else {
                     None
                 };
-                Ok((pos, neg))
+                // NAG: the NAG negative prompt's context binds to the U-Net text cross-attention.
+                let nag = request
+                    .nag
+                    .map(|config| encode(&config.negative_prompt).map(|(context, _)| context))
+                    .transpose()?;
+                Ok((pos, neg, nag))
             },
             // Materialize the (context, pooled) tuples while the encoder is still alive (Sequential
             // only) — MLX is lazy, so un-evaluated outputs keep the 6B encoder referenced and the drop
             // would free nothing.
             |encoded: Option<&KolorsEncodedConditioning>| {
-                let Some((pos, neg)) = encoded else {
+                let Some((pos, neg, nag)) = encoded else {
                     return Ok(());
                 };
                 let mut arrays = vec![&pos.0, &pos.1];
@@ -829,13 +852,23 @@ impl KolorsGenerator {
                     arrays.push(&n.0);
                     arrays.push(&n.1);
                 }
+                arrays.extend(nag);
                 materialize_all(arrays)?;
                 Ok(())
             },
             // ── Phase B: the IP-token/VAE-init/PiD-plan setup + the per-image denoise/decode count
             // loop. Identical body for both residencies.
-            |heavy_owned: &KolorsHeavyOwned, (pos, neg), on_progress: &mut dyn FnMut(Progress)| {
-                self.render_phase(&request, heavy_owned, &pos, neg.as_ref(), on_progress)
+            |heavy_owned: &KolorsHeavyOwned,
+             (pos, neg, nag),
+             on_progress: &mut dyn FnMut(Progress)| {
+                self.render_phase(
+                    &request,
+                    heavy_owned,
+                    &pos,
+                    neg.as_ref(),
+                    nag.as_ref(),
+                    on_progress,
+                )
             },
         )
     }
@@ -846,6 +879,13 @@ impl KolorsGenerator {
         let steps = req.steps.unwrap_or(DEFAULT_STEPS) as usize;
         let cfg = req.guidance.unwrap_or(DEFAULT_GUIDANCE);
         mlx_gen::image_execution::scalar("kolors.cfg", cfg);
+        // NAG replaces classifier-free guidance: its capability admits only guidance 1.0.
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
+        if nag.is_some() && cfg > 1.0 {
+            return Err(Error::Unsupported(
+                "kolors: NAG requires classifier-free guidance off (guidance 1.0)".into(),
+            ));
+        }
         let negative = req.negative_prompt.as_deref().unwrap_or("");
         let base_seed = req.seed.unwrap_or_else(default_seed);
 
@@ -910,6 +950,7 @@ impl KolorsGenerator {
             decode_tiling,
             forward_plan,
             cfg_batching,
+            nag,
         })
     }
 
@@ -921,11 +962,21 @@ impl KolorsGenerator {
         heavy_owned: &KolorsHeavyOwned,
         pos: &(Array, Array),
         neg: Option<&(Array, Array)>,
+        nag_negative: Option<&Array>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
-        self.render_phase_planned(request, None, heavy_owned, pos, neg, on_progress)
+        self.render_phase_planned(
+            request,
+            None,
+            heavy_owned,
+            pos,
+            neg,
+            nag_negative,
+            on_progress,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_phase_planned(
         &self,
         request: &KolorsRequest<'_>,
@@ -933,10 +984,19 @@ impl KolorsGenerator {
         heavy_owned: &KolorsHeavyOwned,
         pos: &(Array, Array),
         neg: Option<&(Array, Array)>,
+        nag_negative: Option<&Array>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         let req = request.req;
         let heavy = &heavy_owned.heavy;
+        // NAG binds the raw negative context to the U-Net text cross-attention (the U-Net projects it
+        // with its `encoder_hid_proj` like the positive). The ControlNet and IP tokens stay unguided.
+        let forward_plan = request.forward_plan.with_nag(
+            request
+                .nag
+                .zip(nag_negative)
+                .map(|(config, negative)| mlx_gen_sdxl::plan::SdxlNag { negative, config }),
+        );
         mlx_gen::image_execution::policy_debug(
             "kolors.native_factory",
             &"leading-euler-discrete-v1",
@@ -969,6 +1029,7 @@ impl KolorsGenerator {
             pos,
             neg,
             vp_plan,
+            forward_plan,
         };
 
         let mut images = Vec::with_capacity(req.count as usize);
@@ -1095,6 +1156,8 @@ struct KolorsRequest<'r> {
     decode_tiling: Option<mlx_gen::tiling::TilingConfig>,
     forward_plan: SdxlForwardPlan<'r>,
     cfg_batching: mlx_gen::gen_core::CfgBatching,
+    /// The resolved NAG controls when NAG is active.
+    nag: Option<&'r mlx_gen::gen_core::NagConfig>,
 }
 
 /// The role the request's Reference / Control inputs play (sc-27336). Resolved once from the
@@ -1409,6 +1472,8 @@ struct KolorsRenderPlan<'a, 'p, 's> {
     pos: &'a (Array, Array),
     neg: Option<&'a (Array, Array)>,
     vp_plan: Option<VpCapturePlan>,
+    /// The request's forward plan with the NAG negative text bound (when active).
+    forward_plan: SdxlForwardPlan<'a>,
 }
 
 impl mlx_gen_sdxl::stages::FamilyStages for KolorsRenderPlan<'_, '_, '_> {
@@ -1505,7 +1570,7 @@ impl KolorsRenderPlan<'_, '_, '_> {
             &req.cancel,
             on_progress,
             &req.preview,
-            request.forward_plan,
+            self.forward_plan,
             request.cfg_batching,
         )
     }
@@ -1575,10 +1640,46 @@ impl KolorsRenderPlan<'_, '_, '_> {
             &req.cancel,
             on_progress,
             &req.preview,
-            request.forward_plan,
+            self.forward_plan,
             request.cfg_batching,
         )
     }
+}
+
+/// Extra activation geometry of NAG on the Kolors U-Net's text cross-attention: the SDXL U-Net's
+/// widest cross-attention level (1280 channels, 5120-wide GEGLU), the 256-token raw ChatGLM3 context
+/// (4096 wide, projected to 2048 inside the U-Net), and one token per 16 pixels at the finest
+/// attention level. Mirrors `candle-gen-kolors`.
+pub const KOLORS_NAG_WORKSPACE: mlx_gen::gen_core::NagWorkspace = mlx_gen::gen_core::NagWorkspace {
+    hidden_size: 1280,
+    intermediate_size: 5120,
+    text_embedding_width: 4096,
+    max_text_tokens: 256,
+    max_edit_text_tokens: 256,
+    activation_element_bytes: 4,
+    image_patch_edge: 16,
+};
+
+/// NAG on the Kolors U-Net: classifier-free guidance (default 5.0) must be off (1.0).
+pub fn kolors_nag_capability() -> mlx_gen::gen_core::NagCapability {
+    mlx_gen::gen_core::NagCapability::new(DEFAULT_GUIDANCE, 1.0)
+        .with_workspace(KOLORS_NAG_WORKSPACE)
+}
+
+/// The NAG receipt of one Kolors render: the resolved settings over the executed denoise steps.
+fn nag_execution_report(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+    plan: Option<&mlx_gen::gen_core::RenderPlan>,
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::NagExecutionReport>> {
+    let Some(config) = descriptor.capabilities.resolve_nag(req)? else {
+        return Ok(None);
+    };
+    let steps = plan.map_or_else(
+        || req.steps.unwrap_or(DEFAULT_STEPS) as usize,
+        mlx_gen::gen_core::RenderPlan::executed_steps,
+    );
+    Ok((steps > 0).then(|| config.execution_report(steps as u32)))
 }
 
 /// Capability-driven request validation (unit-testable without loaded weights).
@@ -1945,6 +2046,49 @@ pub const MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegis
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Kolors guides its U-Net text cross-attention with NAG once CFG is off (guidance 1.0): the
+    /// ControlNet-pose branch and the IP-Adapter tokens stay unguided, so every mode of the route
+    /// binds it. CFG, PAG and an inactive setting never reach the NAG path. Mirrors
+    /// `candle-gen-kolors`.
+    #[test]
+    fn kolors_declares_nag_with_cfg_off_and_reports_it() {
+        let guided = |guidance: Option<f32>| GenerationRequest {
+            prompt: "a lantern".into(),
+            guidance,
+            steps: Some(8),
+            features: mlx_gen::gen_core::FeatureParams {
+                nag: Some(mlx_gen::gen_core::NagConfig {
+                    negative_prompt: "blurry".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let d = descriptor();
+        assert_eq!(d.capabilities.nag, Some(kolors_nag_capability()));
+        let on = guided(Some(1.0));
+        assert!(d.capabilities.resolve_nag(&on).unwrap().is_some());
+        assert_eq!(
+            nag_execution_report(&d, &on, None)
+                .unwrap()
+                .unwrap()
+                .active_steps,
+            8
+        );
+        assert!(d.capabilities.resolve_nag(&guided(None)).is_err());
+        assert!(validate_request(&d.capabilities, &guided(Some(5.0))).is_err());
+        let mut pag = guided(Some(1.0));
+        pag.features.pag = Some(mlx_gen::gen_core::PagConfig {
+            scale: 1.5,
+            ..Default::default()
+        });
+        assert!(d.capabilities.resolve_nag(&pag).is_err());
+        let mut off = guided(Some(1.0));
+        off.features.nag.as_mut().unwrap().phi = 0.0;
+        assert!(nag_execution_report(&d, &off, None).unwrap().is_none());
+    }
 
     /// sc-27336: the typed mode matrix, weights-free. The curated and legacy paths keep their
     /// historical difference for a Control + non-IP Reference request (refused by `validate_impl`,
