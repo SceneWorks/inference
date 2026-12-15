@@ -274,7 +274,7 @@ mod tests {
         assert_eq!(layout.target_rows(), target);
         assert_eq!(
             layout.query_ranges(NagBranch::Negative),
-            [seq - target..seq + 3],
+            std::slice::from_ref(&(seq - target..seq + 3)),
             "only the generated video and the negative prompt attend in the negative branch"
         );
         // Text-to-video: no vision prefix, no conditioning rows.

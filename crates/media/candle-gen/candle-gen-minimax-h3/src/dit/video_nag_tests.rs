@@ -109,7 +109,11 @@ fn only_the_generated_video_is_guided_on_every_route() {
                 .collect();
             let generated = packed.generated_video_rows();
             let first = generated[0] as usize;
-            assert_eq!(guided, [first..first + generated.len()], "{case}");
+            assert_eq!(
+                guided.as_slice(),
+                std::slice::from_ref(&(first..first + generated.len())),
+                "{case}"
+            );
             assert_eq!(first + generated.len(), seq, "{case}");
             assert_eq!(nag.target_rows(), generated.len(), "{case}");
 
@@ -149,7 +153,7 @@ fn only_the_generated_video_is_guided_on_every_route() {
             }
             assert_eq!(
                 negative_queries,
-                [first..seq + own],
+                std::slice::from_ref(&(first..seq + own)),
                 "{case}: the negative branch runs the generated video and its caption alone"
             );
         }
