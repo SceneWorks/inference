@@ -340,6 +340,46 @@ Tokenizer,
             crate::NagText::new(family, row(&hidden, 0)?, config.clone()),
         ))
     }
+
+    /// The text conditioning of one render of a route that runs the shared UNet text
+    /// cross-attention under optional NAG. Active NAG (`phi` and `alpha` nonzero) encodes the prompt
+    /// and the NAG negative prompt through [`encode_nag`](Self::encode_nag) and requires CFG off; no
+    /// NAG, or an inactive setting, is exactly [`encode`](Self::encode), with no extra encode.
+    pub fn encode_guided(
+        &self,
+        prompt: &str,
+        negative: &str,
+        cfg_on: bool,
+        nag: Option<&candle_gen::gen_core::NagConfig>,
+        family: &'static str,
+    ) -> Result<(Tensor, Tensor, Option<crate::NagText>)> {
+        match active_route_nag(nag, cfg_on, family)? {
+            Some(config) => {
+                let (hidden, pooled, nag) = self.encode_nag(prompt, config, family)?;
+                Ok((hidden, pooled, Some(nag)))
+            }
+            None => {
+                let (hidden, pooled) = self.encode(prompt, negative, cfg_on)?;
+                Ok((hidden, pooled, None))
+            }
+        }
+    }
+}
+
+/// The NAG setting a route's denoise binds: an inactive one is the ordinary path, and an active one
+/// replaces classifier-free guidance, so CFG must be off.
+pub(crate) fn active_route_nag<'a>(
+    nag: Option<&'a candle_gen::gen_core::NagConfig>,
+    cfg_on: bool,
+    family: &str,
+) -> Result<Option<&'a candle_gen::gen_core::NagConfig>> {
+    let nag = nag.filter(|config| config.is_active());
+    if nag.is_some() && cfg_on {
+        return Err(CandleError::Unsupported(format!(
+            "{family}: NAG requires CFG off (guidance 1.0)"
+        )));
+    }
+    Ok(nag)
 }
 
 #[cfg(test)]

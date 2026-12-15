@@ -36,15 +36,16 @@ use candle_gen::{CandleError, Result};
 use candle_gen_pid::{PidDecoder, PidEngine};
 
 use candle_gen_sdxl::{
-    denoise_curated, load_vendored_unet_with_adapters, preprocess_control_image, ControlContext,
-    ControlNet, ControlNetConfig, SdxlVaeDecoder, UNet2DConditionModel,
+    denoise_curated_nag, load_vendored_unet_with_adapters, preprocess_control_image,
+    ControlContext, ControlNet, ControlNetConfig, NagText, SdxlVaeDecoder, UNet2DConditionModel,
 };
 
 use crate::chatglm3::ChatGlmModel;
 use crate::common::{self, CuratedSetup};
 use crate::config::ChatGlmConfig;
 use crate::pipeline::{
-    curated_route, detect_packed_group, sdxl_vae_config, SynchronizedPhase, VAE_SCALE,
+    curated_route, detect_packed_group, nag_negative_context, project_nag_text, sdxl_vae_config,
+    SynchronizedPhase, VAE_SCALE,
 };
 use crate::sampler::KolorsEulerSampler;
 use crate::tokenizer::KolorsTokenizer;
@@ -121,6 +122,11 @@ pub struct KolorsControlRequest {
     /// `GenerationRequest` -- the shape sc-16950 used for Krea's control route. The default (inert)
     /// sink leaves the render byte-identical. See [`crate::preview`].
     pub preview: PreviewSink,
+    /// Normalized Attention Guidance on the UNet's text cross-attention (`None` or an inactive
+    /// setting = off, the ordinary render). NAG replaces classifier-free guidance (`guidance` must be
+    /// 1.0); the negative prompt's ChatGLM3 context is projected by the UNet's `encoder_hid_proj`
+    /// only, and the ControlNet reads its own projection of the positive caption, unguided.
+    pub nag: Option<candle_gen::gen_core::NagConfig>,
 }
 
 impl Default for KolorsControlRequest {
@@ -140,6 +146,7 @@ impl Default for KolorsControlRequest {
             cancel: CancelFlag::default(),
             // Inert by default: a caller that never sets a sink gets exactly today's render.
             preview: PreviewSink::default(),
+            nag: None,
         }
     }
 }
@@ -641,7 +648,7 @@ impl KolorsControl {
 
         // CFG batch is [neg, pos] = uncond-first (the Kolors txt2img convention); without guidance only
         // the positive branch is built. Shared CFG-concat (sc-9001); the ChatGLM3 encode stays local.
-        let (context, pooled, batch) = candle_gen::gen_core::with_prompt_encoding(
+        let (context, pooled, batch, nag_context) = candle_gen::gen_core::with_prompt_encoding(
             on_progress,
             || -> std::result::Result<_, candle_gen::CandleError> {
                 let (context, pooled, batch) = common::cfg_batch_context(
@@ -655,7 +662,12 @@ impl KolorsControl {
                     candle_gen::gen_core::CfgBatching::Batched,
                     |p| Self::encode_with(&resident.conditioning, p),
                 )?;
-                Ok((context, pooled, batch))
+                // NAG: the negative prompt's raw ChatGLM3 context, encoded once (CFG off).
+                let nag_context =
+                    nag_negative_context(req.nag.as_ref(), use_guide, NAG_FAMILY, |p| {
+                        Self::encode_with(&resident.conditioning, p)
+                    })?;
+                Ok((context, pooled, batch, nag_context))
             },
         )?;
         // Two SEPARATE ChatGLM3 → cross-attention projections: the UNet's `encoder_hid_proj` feeds the
@@ -664,6 +676,11 @@ impl KolorsControl {
         // projection is the control lane's genuine drift — NOT shared.)
         let projected = resident.denoise.encoder_hid_proj.forward(&context)?;
         let cn_context = resident.denoise.cn_encoder_hid_proj.forward(&context)?;
+        let nag = bind_nag(
+            &resident.denoise.encoder_hid_proj,
+            nag_context.as_ref(),
+            req,
+        )?;
         let time_ids = common::build_time_ids(&self.device, batch, req.height, req.width)?;
 
         // The pose skeleton → `[batch, 3, H, W]` in `[0,1]` (the diffusers control-image normalization,
@@ -705,7 +722,7 @@ impl KolorsControl {
             // The curated lane denoises in raw VE sigma-space, so the preview
             // renormalizes before projecting (sc-16954). Built per image.
             let preview = crate::preview::ve_hook(&req.preview);
-            denoise_curated(
+            denoise_curated_nag(
                 &resident.denoise.unet,
                 Some(sampler_name),
                 &setup.model_sampling,
@@ -722,6 +739,7 @@ impl KolorsControl {
                 Some(&preview),
                 std::slice::from_ref(&control_ctx),
                 &cn_context,
+                nag.as_ref(),
             )?
         } else {
             let sampler = KolorsEulerSampler::new(req.steps).map_err(CandleError::Msg)?;
@@ -730,13 +748,17 @@ impl KolorsControl {
             denoise_control_native(
                 &sampler,
                 latents,
-                &resident.denoise,
-                &cond_embed,
-                &cn_context,
-                &projected,
-                &pooled,
-                &time_ids,
-                control_scale,
+                ControlDenoiseText {
+                    unet: &resident.denoise.unet,
+                    controlnet: &resident.denoise.controlnet,
+                    cond_embed: &cond_embed,
+                    cn_context: &cn_context,
+                    projected: &projected,
+                    pooled: &pooled,
+                    time_ids: &time_ids,
+                    control_scale,
+                    nag: nag.as_ref(),
+                },
                 use_guide,
                 req.guidance,
                 &req.cancel,
@@ -780,7 +802,7 @@ impl KolorsControl {
             },
             self.device.clone(),
         );
-        let (context, pooled, batch) = candle_gen::gen_core::with_prompt_encoding(
+        let (context, pooled, batch, nag_context) = candle_gen::gen_core::with_prompt_encoding(
             on_progress,
             || -> std::result::Result<_, candle_gen::CandleError> {
                 let (context, pooled, batch) = common::cfg_batch_context(
@@ -790,7 +812,11 @@ impl KolorsControl {
                     candle_gen::gen_core::CfgBatching::Batched,
                     |prompt| Self::encode_with(&conditioning, prompt),
                 )?;
-                Ok((context, pooled, batch))
+                let nag_context =
+                    nag_negative_context(req.nag.as_ref(), use_guide, NAG_FAMILY, |prompt| {
+                        Self::encode_with(&conditioning, prompt)
+                    })?;
+                Ok((context, pooled, batch, nag_context))
             },
         )?;
         let time_ids = common::build_time_ids(&self.device, batch, req.height, req.width)?;
@@ -812,6 +838,7 @@ impl KolorsControl {
         );
         let projected = denoise.encoder_hid_proj.forward(&context)?;
         let cn_context = denoise.cn_encoder_hid_proj.forward(&context)?;
+        let nag = bind_nag(&denoise.encoder_hid_proj, nag_context.as_ref(), req)?;
         let control = preprocess_control_image(skeleton, req.width, req.height, &self.device)?
             .to_dtype(DTYPE)?;
         let control = if use_guide {
@@ -833,7 +860,7 @@ impl KolorsControl {
                 scale: control_scale,
             };
             let preview = crate::preview::ve_hook(&req.preview);
-            denoise_curated(
+            denoise_curated_nag(
                 &denoise.unet,
                 Some(sampler_name),
                 &setup.model_sampling,
@@ -850,6 +877,7 @@ impl KolorsControl {
                 Some(&preview),
                 std::slice::from_ref(&control_ctx),
                 &cn_context,
+                nag.as_ref(),
             )?
         } else {
             let sampler = KolorsEulerSampler::new(req.steps).map_err(CandleError::Msg)?;
@@ -858,13 +886,17 @@ impl KolorsControl {
             denoise_control_native(
                 &sampler,
                 current,
-                &denoise,
-                &cond_embed,
-                &cn_context,
-                &projected,
-                &pooled,
-                &time_ids,
-                control_scale,
+                ControlDenoiseText {
+                    unet: &denoise.unet,
+                    controlnet: &denoise.controlnet,
+                    cond_embed: &cond_embed,
+                    cn_context: &cn_context,
+                    projected: &projected,
+                    pooled: &pooled,
+                    time_ids: &time_ids,
+                    control_scale,
+                    nag: nag.as_ref(),
+                },
                 use_guide,
                 req.guidance,
                 &req.cancel,
@@ -897,73 +929,84 @@ impl KolorsControl {
     }
 }
 
+/// The NAG family name of the Kolors ControlNet route in the execution receipt.
+const NAG_FAMILY: &str = "kolors_control";
+
+/// The NAG negative text of this request on the UNet text cross-attention, projected by the UNet's
+/// `encoder_hid_proj` like the positive context (`None` without active NAG).
+fn bind_nag(
+    encoder_hid_proj: &QLinear,
+    negative_context: Option<&Tensor>,
+    req: &KolorsControlRequest,
+) -> Result<Option<NagText>> {
+    negative_context
+        .zip(req.nag.as_ref())
+        .map(|(negative, config)| project_nag_text(NAG_FAMILY, encoder_hid_proj, negative, config))
+        .transpose()
+}
+
+/// The UNet, the ControlNet and the step-invariant conditioning of one pose-control denoise. The
+/// ControlNet cross-attends to its own projection of the caption (`cn_context`); the UNet to
+/// `projected`, guided by the NAG negative text when bound.
+pub(crate) struct ControlDenoiseText<'a> {
+    pub(crate) unet: &'a UNet2DConditionModel,
+    pub(crate) controlnet: &'a ControlNet,
+    pub(crate) cond_embed: &'a Tensor,
+    pub(crate) cn_context: &'a Tensor,
+    pub(crate) projected: &'a Tensor,
+    pub(crate) pooled: &'a Tensor,
+    pub(crate) time_ids: &'a Tensor,
+    pub(crate) control_scale: f64,
+    pub(crate) nag: Option<&'a NagText>,
+}
+
+impl crate::sampler::KolorsLeadingEulerForward for ControlDenoiseText<'_> {
+    fn predict_eps(&self, model_in: &Tensor, timestep: f64, _step_index: usize) -> Result<Tensor> {
+        let residuals = self.controlnet.forward(
+            model_in,
+            self.cond_embed,
+            timestep,
+            self.cn_context,
+            self.pooled,
+            self.time_ids,
+            self.control_scale,
+        )?;
+        Ok(self.unet.forward_instantid_nag(
+            model_in,
+            timestep,
+            self.projected,
+            self.pooled,
+            self.time_ids,
+            Some(residuals.down.as_slice()),
+            Some(&residuals.mid),
+            self.nag,
+        )?)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn denoise_control_native(
+pub(crate) fn denoise_control_native(
     sampler: &KolorsEulerSampler,
     latents: Tensor,
-    denoise: &ControlDenoisePhase,
-    cond_embed: &Tensor,
-    cn_context: &Tensor,
-    projected: &Tensor,
-    pooled: &Tensor,
-    time_ids: &Tensor,
-    control_scale: f64,
+    text: ControlDenoiseText<'_>,
     use_guide: bool,
     guidance: f32,
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
     preview: &PreviewSink,
 ) -> Result<Tensor> {
-    struct ControlForward<'a> {
-        denoise: &'a ControlDenoisePhase,
-        cond_embed: &'a Tensor,
-        cn_context: &'a Tensor,
-        projected: &'a Tensor,
-        pooled: &'a Tensor,
-        time_ids: &'a Tensor,
-        control_scale: f64,
-    }
-    impl crate::sampler::KolorsLeadingEulerForward for ControlForward<'_> {
-        fn predict_eps(
-            &self,
-            model_in: &Tensor,
-            timestep: f64,
-            _step_index: usize,
-        ) -> Result<Tensor> {
-            let residuals = self.denoise.controlnet.forward(
-                model_in,
-                self.cond_embed,
-                timestep,
-                self.cn_context,
-                self.pooled,
-                self.time_ids,
-                self.control_scale,
-            )?;
-            Ok(self.denoise.unet.forward_instantid(
-                model_in,
-                timestep,
-                self.projected,
-                self.pooled,
-                self.time_ids,
-                Some(residuals.down.as_slice()),
-                Some(&residuals.mid),
-            )?)
-        }
+    // NAG replaces classifier-free guidance; the uncond row it would need is not built.
+    if use_guide && text.nag.is_some() {
+        return Err(CandleError::Unsupported(format!(
+            "{NAG_FAMILY}: NAG requires CFG off (guidance 1.0)"
+        )));
     }
     crate::sampler::run_leading_euler(
         sampler,
         latents,
         use_guide,
         guidance,
-        ControlForward {
-            denoise,
-            cond_embed,
-            cn_context,
-            projected,
-            pooled,
-            time_ids,
-            control_scale,
-        },
+        text,
         cancel,
         None,
         on_progress,
@@ -984,6 +1027,12 @@ impl KolorsControl {
         Ok(conditioning.chatglm.encode_prompt(&tokens)?)
     }
 }
+
+// Route-level NAG proofs for the IP-Adapter and pose ControlNet routes (gated, registered); a child
+// of this module so the pre-NAG control oracle reads the private denoise phase.
+#[cfg(test)]
+#[path = "nag_route_proofs.rs"]
+mod nag_route_proofs;
 
 #[cfg(test)]
 mod tests {

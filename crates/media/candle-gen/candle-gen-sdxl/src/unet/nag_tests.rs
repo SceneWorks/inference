@@ -93,11 +93,13 @@ fn one_negative_caption_serves_every_sample() {
     assert!(two.negative_rows(3).is_err());
 }
 
-/// Every SDXL-family route that runs the shared UNet text cross-attention under NAG declares it;
-/// the ControlNet, detail and edit routes, whose denoise does not bind NAG, refuse it with a typed
-/// reason. NAG replaces CFG, refuses PAG, and an inactive setting is exactly the ordinary path.
+/// Every SDXL-family route runs the shared UNet text cross-attention, so every one declares the one
+/// SDXL NAG capability over the one workspace, at its own default guidance: the plain route, the
+/// IP-Adapter route, and the composed edit, detail and ControlNet routes (MLX serves all of these
+/// modes through its single SDXL route with NAG). NAG replaces CFG, refuses PAG, and an inactive
+/// setting is exactly the ordinary path.
 #[test]
-fn sdxl_routes_declare_nag_where_their_denoise_binds_it() {
+fn every_sdxl_route_declares_the_shared_nag_capability() {
     let guided = |guidance: Option<f32>| GenerationRequest {
         prompt: "a lighthouse".into(),
         guidance,
@@ -112,45 +114,47 @@ fn sdxl_routes_declare_nag_where_their_denoise_binds_it() {
     };
     let base = crate::descriptor();
     assert_eq!(base.capabilities.nag, Some(crate::sdxl_nag_capability()));
-    let ip = crate::route_wrappers::ip_adapter_descriptor();
-    for descriptor in [&base, &ip] {
+    for (descriptor, default_guidance) in [
+        (base, 7.0),
+        (crate::route_wrappers::ip_adapter_descriptor(), 5.0),
+        (crate::route_wrappers::edit_descriptor(), 5.0),
+        (crate::route_wrappers::detail_descriptor(), 5.0),
+        (crate::route_wrappers::control_route_descriptor(), 7.0),
+        (crate::control_provider::control_descriptor(), 7.0),
+    ] {
+        let id = descriptor.id;
         let capabilities = &descriptor.capabilities;
-        let nag = capabilities.nag.unwrap();
-        assert_eq!(nag.cfg_off_guidance, 1.0);
-        assert_eq!(nag.workspace, Some(crate::SDXL_NAG_WORKSPACE));
+        let nag = capabilities
+            .nag
+            .unwrap_or_else(|| panic!("{id} must declare NAG"));
+        assert_eq!(
+            nag,
+            crate::sdxl_route_nag_capability(default_guidance),
+            "{id}"
+        );
+        assert_eq!(nag.cfg_off_guidance, 1.0, "{id}");
+        assert_eq!(nag.workspace, Some(crate::SDXL_NAG_WORKSPACE), "{id}");
         let request = guided(Some(1.0));
         let resolved = capabilities.resolve_nag(&request).unwrap();
-        assert_eq!(resolved.unwrap().negative_prompt, "blurry");
+        assert_eq!(resolved.unwrap().negative_prompt, "blurry", "{id}");
         // The route's default guidance is CFG on: NAG must turn it off explicitly.
-        assert!(capabilities.resolve_nag(&guided(None)).is_err());
-        assert!(capabilities.resolve_nag(&guided(Some(5.0))).is_err());
+        assert!(capabilities.resolve_nag(&guided(None)).is_err(), "{id}");
+        assert!(
+            capabilities.resolve_nag(&guided(Some(5.0))).is_err(),
+            "{id}"
+        );
         let mut pag = guided(Some(1.0));
         pag.features.pag = Some(PagConfig {
             scale: 1.5,
             ..Default::default()
         });
-        assert!(capabilities.resolve_nag(&pag).is_err());
+        assert!(capabilities.resolve_nag(&pag).is_err(), "{id}");
         for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
             let mut off = guided(Some(1.0));
             let nag = off.features.nag.as_mut().unwrap();
             (nag.phi, nag.alpha) = (phi, alpha);
-            assert!(capabilities.resolve_nag(&off).unwrap().is_none());
+            assert!(capabilities.resolve_nag(&off).unwrap().is_none(), "{id}");
         }
-    }
-    for descriptor in [
-        crate::route_wrappers::edit_descriptor(),
-        crate::route_wrappers::detail_descriptor(),
-        crate::route_wrappers::control_route_descriptor(),
-        crate::control_provider::control_descriptor(),
-    ] {
-        assert!(descriptor.capabilities.nag.is_none(), "{}", descriptor.id);
-        let request = guided(Some(1.0));
-        let refused = descriptor.capabilities.resolve_nag(&request);
-        assert!(
-            matches!(refused, Err(gen_core::Error::Unsupported(_))),
-            "{}: {refused:?}",
-            descriptor.id
-        );
     }
 }
 

@@ -186,6 +186,10 @@ pub use detail_provider::{SdxlDetail, SdxlDetailPaths, SdxlDetailRequest};
 #[cfg(test)]
 mod edit_validate;
 
+// Route-level NAG proofs for the composed edit, detail and ControlNet routes (gated, registered).
+#[cfg(test)]
+mod nag_route_proofs;
+
 // Vendored, training-adapted SDXL UNet + VAE-encode stack (sc-5165) — used by the native LoRA/LoKr
 // trainer below. Inference continues to use the stock candle-transformers UNet via `pipeline`; the
 // vendored copy retains some unused upstream surface (decoder blocks, the additional-residuals
@@ -1336,7 +1340,27 @@ pub const SDXL_NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
 /// NAG on the SDXL UNet: classifier-free guidance (default 7.0) must be off (1.0); the guided
 /// rows are each text cross-attention's latent queries.
 pub fn sdxl_nag_capability() -> gen_core::NagCapability {
-    gen_core::NagCapability::new(7.0, 1.0).with_workspace(SDXL_NAG_WORKSPACE)
+    sdxl_route_nag_capability(7.0)
+}
+
+/// The one NAG capability of every SDXL-family route that runs the shared UNet text
+/// cross-attention, over the one [`SDXL_NAG_WORKSPACE`]. Routes differ only in the classifier-free
+/// guidance they default to, which NAG requires the request to turn off (1.0).
+pub fn sdxl_route_nag_capability(default_guidance: f32) -> gen_core::NagCapability {
+    gen_core::NagCapability::new(default_guidance, 1.0).with_workspace(SDXL_NAG_WORKSPACE)
+}
+
+/// Bind [`sdxl_route_nag_capability`] to a route's UNet at the route's own default guidance. The
+/// guided rows are the latent queries of each text cross-attention; ControlNet residuals and the
+/// IP-Adapter image term stay outside the guidance.
+pub(crate) fn bind_sdxl_route_nag(route: &mut gen_core::RouteRecord) {
+    let default_guidance = route
+        .defaults
+        .guidance
+        .expect("every SDXL route declares its default guidance");
+    if let gen_core::ModelBinding::FamilyModel(spec) = &mut route.structure.denoiser {
+        spec.nag = Some(sdxl_route_nag_capability(default_guidance));
+    }
 }
 
 /// Primary typed route declaration for Candle SDXL (`REG-1`, `AP5`).
