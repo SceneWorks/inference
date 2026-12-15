@@ -39410,6 +39410,60 @@
     "package": "candle-gen-flux3",
     "target": "candle_gen_flux3",
     "target_kind": "lib",
+    "fqn": "nn::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition",
+    "source": "crates/media/candle-gen/candle-gen-flux3/src/nn.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_flux3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic packed FLUX 3 Q/K/V: one shared leading PagSpan call per sample vs verbatim retired PagPrefix composition; crates/media/candle-gen/candle-gen-flux3/src/nn.rs::nn::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition",
+    "configuration_source": "crates/media/candle-gen/candle-gen-flux3/src/nn.rs::nn::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Linear/DiT/autoencoder/text/VLM output before host copying; feature-off observer preserves original expression",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_kind": "feature-only",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-flux3/src/nn.rs::nn::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Complete original assertions, all original loop cases, plus unchanged prerequisite and cancellation/error controls; no early-return or missing-body acceptance"
+        ]
+      }
+    },
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-flux3/src/nn.rs::nn::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-flux3",
+    "target": "candle_gen_flux3",
+    "target_kind": "lib",
     "fqn": "training::runner::tests::each_workflow_steps_exactly_the_factors_its_native_graph_reaches",
     "source": "crates/media/candle-gen/candle-gen-flux3/src/training/runner.rs",
     "cargo_target_metadata": {
@@ -100817,6 +100871,114 @@
     }
   },
   {
+    "package": "candle-gen-moss-image",
+    "target": "candle_gen_moss_image",
+    "target_kind": "lib",
+    "fqn": "transformer::edit::tests::shared_pag_span_is_bit_identical_to_the_retired_private_edit_split",
+    "source": "crates/media/candle-gen/candle-gen-moss-image/src/transformer/edit/tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_moss_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic MOSS edit-body Q/K/V with reference K/V: shared PagSpan vs verbatim retired private PAG split; crates/media/candle-gen/candle-gen-moss-image/src/transformer/edit/tests.rs::transformer::edit::tests::shared_pag_span_is_bit_identical_to_the_retired_private_edit_split",
+    "configuration_source": "crates/media/candle-gen/candle-gen-moss-image/src/transformer/edit/tests.rs::transformer::edit::tests::shared_pag_span_is_bit_identical_to_the_retired_private_edit_split",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/transformer/edit/tests.rs::transformer::edit::tests::shared_pag_span_is_bit_identical_to_the_retired_private_edit_split/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/transformer/edit/tests.rs::transformer::edit::tests::shared_pag_span_is_bit_identical_to_the_retired_private_edit_split",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-moss-image",
+    "target": "candle_gen_moss_image",
+    "target_kind": "lib",
+    "fqn": "transformer::attention_layout_tests::shared_pag_span_is_bit_identical_to_the_retired_private_t2i_split",
+    "source": "crates/media/candle-gen/candle-gen-moss-image/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_moss_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic MOSS text-to-image Q/K/V/RoPE: shared leading PagSpan vs verbatim retired private PAG split; crates/media/candle-gen/candle-gen-moss-image/src/transformer.rs::transformer::attention_layout_tests::shared_pag_span_is_bit_identical_to_the_retired_private_t2i_split",
+    "configuration_source": "crates/media/candle-gen/candle-gen-moss-image/src/transformer.rs::transformer::attention_layout_tests::shared_pag_span_is_bit_identical_to_the_retired_private_t2i_split",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/transformer.rs::transformer::attention_layout_tests::shared_pag_span_is_bit_identical_to_the_retired_private_t2i_split/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/transformer.rs::transformer::attention_layout_tests::shared_pag_span_is_bit_identical_to_the_retired_private_t2i_split",
+      "requirements": []
+    }
+  },
+  {
     "package": "candle-gen-perceptual",
     "target": "candle_gen_perceptual",
     "target_kind": "lib",
@@ -150156,6 +150318,60 @@
     }
   },
   {
+    "package": "candle-layers",
+    "target": "candle_layers",
+    "target_kind": "lib",
+    "fqn": "attention::pag_rows_tests::shared_pag_rows_are_bit_identical_to_the_retired_pag_prefix_split",
+    "source": "crates/layers/candle-layers/src/attention.rs",
+    "cargo_target_metadata": {
+      "name": "candle_layers",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic Q/K/V shared PAG row partition vs verbatim retired attend_bhsd_pag oracle (F32/F64, masks, chunking); crates/layers/candle-layers/src/attention.rs::attention::pag_rows_tests::shared_pag_rows_are_bit_identical_to_the_retired_pag_prefix_split",
+    "configuration_source": "crates/layers/candle-layers/src/attention.rs::attention::pag_rows_tests::shared_pag_rows_are_bit_identical_to_the_retired_pag_prefix_split",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/layers/candle-layers/src/attention.rs::attention::pag_rows_tests::shared_pag_rows_are_bit_identical_to_the_retired_pag_prefix_split/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/layers/candle-layers/src/attention.rs::attention::pag_rows_tests::shared_pag_rows_are_bit_identical_to_the_retired_pag_prefix_split",
+      "requirements": []
+    }
+  },
+  {
     "package": "candle-llm",
     "target": "architecture_forward",
     "target_kind": "test",
@@ -195287,6 +195503,36 @@
     }
   },
   {
+    "package": "mlx-gen-flux3",
+    "target": "mlx_gen_flux3",
+    "target_kind": "lib",
+    "fqn": "nn::affine_tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic packed FLUX 3 Q/K/V: one shared leading PagSpan call per sample vs verbatim retired PagPrefix composition; crates/media/mlx-gen/mlx-gen-flux3/src/nn.rs::nn::affine_tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_flux3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-flux3/src/nn.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux3/src/nn.rs::nn::affine_tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition"
+    }
+  },
+  {
     "package": "mlx-gen-ideogram",
     "target": "integration",
     "target_kind": "test",
@@ -240273,6 +240519,105 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/mlx-gen/mlx-gen-moss-image/src/transformer/edit_fixture_tests.rs::transformer::edit_fixture_tests::nag_guides_video_rows_and_shares_references_with_both_branches",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-gen-moss-image",
+    "target": "mlx_gen_moss_image",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_gen_moss_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "transformer::pag_oracle_tests::shared_pag_span_is_bit_identical_to_the_retired_private_edit_split",
+    "source": "crates/media/mlx-gen/mlx-gen-moss-image/src/transformer/pag_oracle_tests.rs",
+    "fixture_identity": "synthetic MOSS edit-body Q/K/V with reference K/V: shared PagSpan vs verbatim retired private PAG split; crates/media/mlx-gen/mlx-gen-moss-image/src/transformer/pag_oracle_tests.rs::transformer::pag_oracle_tests::shared_pag_span_is_bit_identical_to_the_retired_private_edit_split",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-moss-image/src/transformer/pag_oracle_tests.rs::transformer::pag_oracle_tests::shared_pag_span_is_bit_identical_to_the_retired_private_edit_split",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-moss-image/src/transformer/pag_oracle_tests.rs::transformer::pag_oracle_tests::shared_pag_span_is_bit_identical_to_the_retired_private_edit_split",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-gen-moss-image",
+    "target": "mlx_gen_moss_image",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_gen_moss_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "transformer::pag_oracle_tests::shared_pag_span_is_bit_identical_to_the_retired_private_t2i_split",
+    "source": "crates/media/mlx-gen/mlx-gen-moss-image/src/transformer/pag_oracle_tests.rs",
+    "fixture_identity": "synthetic MOSS text-to-image Q/K/V/RoPE: shared leading PagSpan vs verbatim retired private PAG split; crates/media/mlx-gen/mlx-gen-moss-image/src/transformer/pag_oracle_tests.rs::transformer::pag_oracle_tests::shared_pag_span_is_bit_identical_to_the_retired_private_t2i_split",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-moss-image/src/transformer/pag_oracle_tests.rs::transformer::pag_oracle_tests::shared_pag_span_is_bit_identical_to_the_retired_private_t2i_split",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-moss-image/src/transformer/pag_oracle_tests.rs::transformer::pag_oracle_tests::shared_pag_span_is_bit_identical_to_the_retired_private_t2i_split",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-layers",
+    "target": "mlx_layers",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_layers",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "attention::pag_rows_tests::shared_pag_rows_are_bit_identical_to_the_retired_pag_prefix_split",
+    "source": "crates/layers/mlx-layers/src/attention.rs",
+    "fixture_identity": "synthetic Q/K/V shared PAG row partition vs verbatim retired attend_bhsd_pag oracle (masks, chunking); crates/layers/mlx-layers/src/attention.rs::attention::pag_rows_tests::shared_pag_rows_are_bit_identical_to_the_retired_pag_prefix_split",
+    "configuration_source": "crates/layers/mlx-layers/src/attention.rs::attention::pag_rows_tests::shared_pag_rows_are_bit_identical_to_the_retired_pag_prefix_split",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/layers/mlx-layers/src/attention.rs::attention::pag_rows_tests::shared_pag_rows_are_bit_identical_to_the_retired_pag_prefix_split",
       "requirements": []
     },
     "expected_devices": [
