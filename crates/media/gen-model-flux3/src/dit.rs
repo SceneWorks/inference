@@ -11,9 +11,54 @@
 
 use gen_backend::{promote_dtype, DType, OpMode};
 use gen_core::error::Error as CoreError;
+use gen_core::nag::{NagLayout, NagSpan};
+use gen_core::NagConfig;
 use gen_core_flux3::{DitConfig, MODES};
 
+use crate::pipeline::TextTokens;
 use crate::Flux3Backend;
+
+/// How one block's packed attention is guided.
+#[derive(Clone, Copy)]
+enum BlockGuidance<'a> {
+    /// Perturbed-attention guidance over each sample's leading image rows.
+    Pag(&'a [(usize, usize)]),
+    /// Normalized attention guidance: one layout per sample bound.
+    Nag(&'a [NagLayout], &'a NagConfig),
+}
+
+/// The negative captions of active NAG for one [`Flux3Dit::forward_guided`] call: one per sample.
+pub struct Flux3Nag<'a, T> {
+    /// Raw negative caption tokens and ids, in sample order (same width as the positive text).
+    pub negatives: &'a [TextTokens<'a, T>],
+    /// The request's NAG settings.
+    pub config: &'a NagConfig,
+}
+
+impl<T> Clone for Flux3Nag<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Flux3Nag<'_, T> {}
+
+/// The NAG declaration of one single-stream sample `[image, image_cond, text, negative text]`:
+/// only the generated image rows are guided; the reference (`image_cond`) rows are context of both
+/// branches.
+pub fn single_stream_nag_layout(
+    image: usize,
+    image_cond: usize,
+    text: usize,
+    negative: usize,
+) -> Result<NagLayout, CoreError> {
+    NagLayout::joint([
+        NagSpan::target(image),
+        NagSpan::shared(image_cond),
+        NagSpan::positive(text),
+        NagSpan::negative(negative),
+    ])
+}
 
 /// Upstream `checkpoint.FLOW_MAP_KEY` (`ref_time_in`): the target-time embedder pair carried by the
 /// distilled flow-map checkpoint and absent from the undistilled CFG base checkpoint.
@@ -276,7 +321,7 @@ impl<B: Flux3Backend> Block<B> {
         m: Modulation<'_, B::Tensor>,
         heads: usize,
         compute: DType,
-        pag_image_placements: Option<&[(usize, usize)]>,
+        guidance: Option<BlockGuidance<'_>>,
     ) -> Result<B::Tensor, B::Error> {
         forward_block_with_linears(
             b,
@@ -297,7 +342,7 @@ impl<B: Flux3Backend> Block<B> {
             m,
             heads,
             compute,
-            pag_image_placements,
+            guidance,
         )
     }
 
@@ -381,7 +426,7 @@ fn forward_block_with_linears<B: Flux3Backend>(
     m: Modulation<'_, B::Tensor>,
     heads: usize,
     compute: DType,
-    pag_image_placements: Option<&[(usize, usize)]>,
+    guidance: Option<BlockGuidance<'_>>,
 ) -> Result<B::Tensor, B::Error> {
     let [q_proj, k_proj, v_proj, mlp_in, attn_out, mlp_out] = linears;
     let x_mod = b.layernorm_modulation(x, m.scale, m.shift)?;
@@ -393,7 +438,12 @@ fn forward_block_with_linears<B: Flux3Backend>(
     let q = b.rmsnorm_rope(&split(q)?, query_norm, rope)?;
     let k = b.rmsnorm_rope(&split(k)?, key_norm, rope)?;
     let v = split(v)?;
-    let attn = b.packed_attention(&q, &k, &v, bounds, compute, pag_image_placements)?;
+    let (pag_image_placements, nag) = match guidance {
+        None => (None, None),
+        Some(BlockGuidance::Pag(placements)) => (Some(placements), None),
+        Some(BlockGuidance::Nag(layouts, config)) => (None, Some((layouts, config))),
+    };
+    let attn = b.packed_attention(&q, &k, &v, bounds, compute, pag_image_placements, nag)?;
     let mlp_in_out = b.apply_flux3_linear(mlp_in, &x_mod)?;
     let mut gate_up = chunk_last(b, &mlp_in_out, 2)?;
     let up = gate_up.pop().expect("two chunks");
@@ -1457,8 +1507,37 @@ impl<B: Flux3Backend> Flux3Dit<B> {
         samples: &[SampleTokens<'_, B::Tensor>],
         pag_layers: Option<&[u32]>,
     ) -> Result<B::Tensor, B::Error> {
+        self.forward_guided(samples, pag_layers, None)
+    }
+
+    /// [`Self::forward_pag`] with optional Normalized Attention Guidance. Each sample's negative
+    /// caption runs through the early text blocks as its own prompt (unguided, one bound per
+    /// prompt) and joins that sample's single-stream rows last, `[image, image_cond, text,
+    /// negative text]`; the shared NAG op then guides only the image rows. NAG refuses active PAG.
+    pub fn forward_guided(
+        &self,
+        samples: &[SampleTokens<'_, B::Tensor>],
+        pag_layers: Option<&[u32]>,
+        nag: Option<Flux3Nag<'_, B::Tensor>>,
+    ) -> Result<B::Tensor, B::Error> {
         if samples.is_empty() {
             return Err(CoreError::Msg("flux3: forward over no samples".into()).into());
+        }
+        if let Some(nag) = &nag {
+            if pag_layers.is_some_and(|layers| !layers.is_empty()) {
+                return Err(CoreError::Unsupported(
+                    "flux3: NAG cannot be combined with active PAG".into(),
+                )
+                .into());
+            }
+            if nag.negatives.len() != samples.len() {
+                return Err(CoreError::Msg(format!(
+                    "flux3: NAG needs one negative caption per sample ({} for {} samples)",
+                    nag.negatives.len(),
+                    samples.len()
+                ))
+                .into());
+            }
         }
         let b = &self.backend;
         let heads = self.cfg.heads;
@@ -1530,6 +1609,28 @@ impl<B: Flux3Backend> Flux3Dit<B> {
             single.push([g.remove(0), g.remove(0), g.remove(0)]);
             vecs.push(v);
         }
+        // Active NAG: each sample's negative caption is one more text prompt (text bounds
+        // `samples.len()..`), sharing its sample's text modulation.
+        if let Some(nag) = &nag {
+            for negative in nag.negatives {
+                let dims = b.dims(negative.tokens)?;
+                if dims.len() != 2 || dims[1] != expected_txt_in {
+                    return Err(CoreError::Msg(format!(
+                        "flux3: NAG negative caption tokens {dims:?} do not match the DiT text width \
+                         {expected_txt_in}"
+                    ))
+                    .into());
+                }
+                push_mode(
+                    b,
+                    2,
+                    &mut data,
+                    &mut ids,
+                    &mut bounds,
+                    Some((negative.tokens, negative.ids)),
+                )?;
+            }
+        }
 
         // --- per-mode streams ------------------------------------------------------------------
         let mut streams: [Option<B::Tensor>; 3] = [None, None, None];
@@ -1587,7 +1688,7 @@ impl<B: Flux3Backend> Flux3Dit<B> {
                             },
                             heads,
                             compute,
-                            pag_placements,
+                            pag_placements.map(BlockGuidance::Pag),
                         )
                     })?
                 else {
@@ -1622,7 +1723,7 @@ impl<B: Flux3Backend> Flux3Dit<B> {
                         },
                         heads,
                         compute,
-                        pag_placements,
+                        pag_placements.map(BlockGuidance::Pag),
                     )?;
                 }
             }
@@ -1637,13 +1738,22 @@ impl<B: Flux3Backend> Flux3Dit<B> {
         let mut run_lengths: Vec<usize> = Vec::new();
         let mut sample_bounds: Vec<(usize, usize)> = Vec::with_capacity(samples.len());
         let mut placement: Vec<(usize, usize)> = Vec::with_capacity(samples.len());
+        let mut nag_layouts: Vec<NagLayout> = Vec::new();
         let mut offset = 0usize;
         for (s, single_rows) in single.iter().enumerate() {
             let start = offset;
-            for (mode, stream) in streams.iter().enumerate() {
-                let (span_a, span_b) = bounds[mode][s];
+            // `[image, image_cond, text]`, then the NAG negative caption (text mode, bound
+            // `samples.len() + s`).
+            let negative = nag.as_ref().map(|_| (2, samples.len() + s));
+            let mut rows = [0usize; 4];
+            for (slot, (mode, bound)) in [(0, s), (1, s), (2, s)]
+                .into_iter()
+                .chain(negative)
+                .enumerate()
+            {
+                let (span_a, span_b) = bounds[mode][bound];
                 if span_b > span_a {
-                    let stream = stream.as_ref().expect("a non-empty mode ran");
+                    let stream = streams[mode].as_ref().expect("a non-empty mode ran");
                     chunks.push(b.narrow(stream, 0, span_a, span_b - span_a)?);
                     id_chunks.extend_from_slice(&ids[mode][span_a..span_b]);
                     for (i, m) in mods.iter_mut().enumerate() {
@@ -1654,11 +1764,19 @@ impl<B: Flux3Backend> Flux3Dit<B> {
                     if mode == 0 {
                         placement.push((offset, offset + len));
                     }
+                    rows[slot] = len;
                     offset += len;
                 }
             }
             sample_bounds.push((start, offset));
+            if nag.is_some() {
+                let [image, image_cond, text, negative] = rows;
+                nag_layouts.push(single_stream_nag_layout(image, image_cond, text, negative)?);
+            }
         }
+        let nag_guidance = nag
+            .as_ref()
+            .map(|nag| BlockGuidance::Nag(&nag_layouts, nag.config));
         let chunk_refs: Vec<&B::Tensor> = chunks.iter().collect();
         let mut h = promote_cat(b, &chunk_refs, 0)?;
         let rope = self.rope(&id_chunks)?;
@@ -1704,7 +1822,7 @@ impl<B: Flux3Backend> Flux3Dit<B> {
                         },
                         heads,
                         compute,
-                        pag_placements,
+                        pag_placements.map(BlockGuidance::Pag).or(nag_guidance),
                     )
                 })?
             else {
@@ -1735,7 +1853,7 @@ impl<B: Flux3Backend> Flux3Dit<B> {
                     },
                     heads,
                     compute,
-                    pag_placements,
+                    pag_placements.map(BlockGuidance::Pag).or(nag_guidance),
                 )?;
             }
         }
@@ -1762,8 +1880,10 @@ impl<B: Flux3Backend> Flux3Dit<B> {
             let mut parts = Vec::with_capacity(bounds.len());
             for (s, &(span_a, span_b)) in bounds.iter().enumerate() {
                 if span_b > span_a {
+                    // NAG negative captions follow every sample's prompt in the text bounds and
+                    // share their sample's modulation.
                     parts.push(b.expand_modulation_row(
-                        &rows[s][mode][i],
+                        &rows[s % rows.len()][mode][i],
                         span_b - span_a,
                         hidden,
                     )?);

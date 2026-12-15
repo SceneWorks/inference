@@ -9,10 +9,10 @@ use gen_core::driver::{
 };
 use gen_core::error::Error as CoreError;
 use gen_core::exec_policy::ExecPolicy as _;
-use gen_core::{BoundaryState, CancelFlag, PagResolved, Progress};
+use gen_core::{BoundaryState, CancelFlag, NagConfig, PagResolved, Progress};
 use gen_core_flux3::{base_cfg_off_with_pag, latent_ids, scaled_image_ids};
 
-use crate::dit::{promote_add, Flux3Dit, SampleTokens};
+use crate::dit::{promote_add, Flux3Dit, Flux3Nag, SampleTokens};
 use crate::Flux3Backend;
 
 /// Text conditioning tokens and 4-D positional ids `[Lt, 4]`.
@@ -377,6 +377,7 @@ struct DitFlowMapForward<'a, B: Flux3Backend> {
     text_ids: &'a [[f32; 4]],
     image_ids: &'a [[f32; 4]],
     references: Option<ReferenceTokens<'a, B::Tensor>>,
+    nag: Option<(TextTokens<'a, B::Tensor>, &'a NagConfig)>,
 }
 
 impl<B: Flux3Backend> Flux3FlowMapForward<B::Tensor> for DitFlowMapForward<'_, B> {
@@ -398,8 +399,13 @@ impl<B: Flux3Backend> Flux3FlowMapForward<B::Tensor> for DitFlowMapForward<'_, B
             timestep,
             target_timestep,
         };
+        let negatives = self.nag.map(|(negative, _)| [negative]);
+        let nag = self
+            .nag
+            .zip(negatives.as_ref())
+            .map(|((_, config), negatives)| Flux3Nag { negatives, config });
         self.dit
-            .forward_pag(std::slice::from_ref(&sample), pag_layers)
+            .forward_guided(std::slice::from_ref(&sample), pag_layers, nag)
     }
 }
 
@@ -414,6 +420,27 @@ pub fn denoise_flow_map_with_references_pag<B: Flux3Backend>(
     schedule: &[f32],
     references: Option<ReferenceTokens<'_, B::Tensor>>,
     pag: Option<&PagResolved>,
+    cancel: &CancelFlag,
+    on_step: impl FnMut(usize),
+) -> Result<B::Tensor, B::Error> {
+    denoise_flow_map_guided(
+        dit, driver_id, text, noise, image_ids, schedule, references, pag, None, cancel, on_step,
+    )
+}
+
+/// [`denoise_flow_map_with_references_pag`] with optional Normalized Attention Guidance: the
+/// negative caption is read inside every DiT evaluation (NAG refuses active PAG).
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_flow_map_guided<B: Flux3Backend>(
+    dit: &Flux3Dit<B>,
+    driver_id: &'static str,
+    text: TextTokens<'_, B::Tensor>,
+    noise: &B::Tensor,
+    image_ids: &[[f32; 4]],
+    schedule: &[f32],
+    references: Option<ReferenceTokens<'_, B::Tensor>>,
+    pag: Option<&PagResolved>,
+    nag: Option<(TextTokens<'_, B::Tensor>, &NagConfig)>,
     cancel: &CancelFlag,
     mut on_step: impl FnMut(usize),
 ) -> Result<B::Tensor, B::Error> {
@@ -430,6 +457,9 @@ pub fn denoise_flow_map_with_references_pag<B: Flux3Backend>(
     let device = dit.device();
     let init = to_dtype_if_needed(b, &b.ensure_on_device(noise, device)?, DType::F32)?;
     let text_tokens = b.ensure_on_device(text.tokens, device)?;
+    let nag_tokens = nag
+        .map(|(negative, _)| b.ensure_on_device(negative.tokens, device))
+        .transpose()?;
     let driver = Flux3FlowMapDriver::new(
         b.clone(),
         driver_id,
@@ -442,6 +472,17 @@ pub fn denoise_flow_map_with_references_pag<B: Flux3Backend>(
             text_ids: text.ids,
             image_ids,
             references,
+            nag: nag
+                .zip(nag_tokens.as_ref())
+                .map(|((negative, config), tokens)| {
+                    (
+                        TextTokens {
+                            tokens,
+                            ids: negative.ids,
+                        },
+                        config,
+                    )
+                }),
         },
     )?;
     let total_steps = driver.total_steps();
@@ -487,6 +528,31 @@ pub fn denoise_base_with_references_pag<B: Flux3Backend>(
     references: Option<ReferenceTokens<'_, B::Tensor>>,
     pag: Option<&PagResolved>,
     cancel: &CancelFlag,
+    on_step: impl FnMut(usize),
+) -> Result<B::Tensor, B::Error> {
+    denoise_base_guided(
+        dit, driver_id, text, negative, noise, image_ids, schedule, guidance, references, pag,
+        None, cancel, on_step,
+    )
+}
+
+/// [`denoise_base_with_references_pag`] with optional Normalized Attention Guidance. Active NAG
+/// runs with CFG off (`guidance == 1.0`, enforced by the resolved request): one positive
+/// evaluation per step that reads `negative` (the NAG caption) inside its attention.
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_base_guided<B: Flux3Backend>(
+    dit: &Flux3Dit<B>,
+    driver_id: &'static str,
+    text: TextTokens<'_, B::Tensor>,
+    negative: Option<TextTokens<'_, B::Tensor>>,
+    noise: &B::Tensor,
+    image_ids: &[[f32; 4]],
+    schedule: &[f32],
+    guidance: f32,
+    references: Option<ReferenceTokens<'_, B::Tensor>>,
+    pag: Option<&PagResolved>,
+    nag: Option<&NagConfig>,
+    cancel: &CancelFlag,
     mut on_step: impl FnMut(usize),
 ) -> Result<B::Tensor, B::Error> {
     if dit.is_flow_map() || !guidance.is_finite() || guidance < 0.0 {
@@ -498,7 +564,13 @@ pub fn denoise_base_with_references_pag<B: Flux3Backend>(
     let b = dit.backend();
     let compute = dit.compute_dtype();
     let device = dit.device();
-    let cfg_off_with_pag = base_cfg_off_with_pag(guidance, pag);
+    if nag.is_some() && (guidance != 1.0 || negative.is_none()) {
+        return Err(CoreError::Unsupported(
+            "flux3: NAG needs CFG off (guidance 1.0) and its encoded negative caption".into(),
+        )
+        .into());
+    }
+    let cfg_off_with_pag = base_cfg_off_with_pag(guidance, pag) || nag.is_some();
     let init = to_dtype_if_needed(b, &b.ensure_on_device(noise, device)?, DType::F32)?;
     let text_tokens = b.ensure_on_device(text.tokens, device)?;
     let neg_tokens = negative
@@ -524,7 +596,21 @@ pub fn denoise_base_with_references_pag<B: Flux3Backend>(
                     timestep: t,
                     target_timestep: None,
                 };
-                let cond = dit.forward_pag(std::slice::from_ref(&pos_sample), None)?;
+                let nag_negatives =
+                    nag.and(negative)
+                        .zip(neg_tokens.as_ref())
+                        .map(|(negative, tokens)| {
+                            [TextTokens {
+                                tokens,
+                                ids: negative.ids,
+                            }]
+                        });
+                let cond = dit.forward_guided(
+                    std::slice::from_ref(&pos_sample),
+                    None,
+                    nag.zip(nag_negatives.as_ref())
+                        .map(|(config, negatives)| Flux3Nag { negatives, config }),
+                )?;
                 if step_pag > 0.0 {
                     exec.materialize(&cond)?;
                     let pert = dit.forward_pag(std::slice::from_ref(&pos_sample), Some(layers))?;
@@ -610,7 +696,7 @@ pub fn denoise_base_with_references_pag<B: Flux3Backend>(
 }
 
 /// Dispatch generation denoising between base CFG (`guidance: Some`) and distilled flow map
-/// (`guidance: None`).
+/// (`guidance: None`). With active `nag`, `negative` is the NAG caption (CFG is off).
 #[allow(clippy::too_many_arguments)]
 pub fn denoise_with_references<B: Flux3Backend>(
     dit: &Flux3Dit<B>,
@@ -624,11 +710,12 @@ pub fn denoise_with_references<B: Flux3Backend>(
     guidance: Option<f32>,
     references: Option<ReferenceTokens<'_, B::Tensor>>,
     pag: Option<&PagResolved>,
+    nag: Option<&NagConfig>,
     cancel: &CancelFlag,
     on_step: impl FnMut(usize),
 ) -> Result<B::Tensor, B::Error> {
     match guidance {
-        Some(g) => denoise_base_with_references_pag(
+        Some(g) => denoise_base_guided(
             dit,
             base_cfg_driver_id,
             text,
@@ -639,20 +726,35 @@ pub fn denoise_with_references<B: Flux3Backend>(
             g,
             references,
             pag,
+            nag,
             cancel,
             on_step,
         ),
-        None => denoise_flow_map_with_references_pag(
-            dit,
-            flow_map_driver_id,
-            text,
-            noise,
-            image_ids,
-            schedule,
-            references,
-            pag,
-            cancel,
-            on_step,
-        ),
+        None => {
+            let nag = match nag {
+                Some(config) => Some((
+                    negative.ok_or_else(|| {
+                        CoreError::Unsupported(
+                            "flux3: NAG needs its encoded negative caption".into(),
+                        )
+                    })?,
+                    config,
+                )),
+                None => None,
+            };
+            denoise_flow_map_guided(
+                dit,
+                flow_map_driver_id,
+                text,
+                noise,
+                image_ids,
+                schedule,
+                references,
+                pag,
+                nag,
+                cancel,
+                on_step,
+            )
+        }
     }
 }

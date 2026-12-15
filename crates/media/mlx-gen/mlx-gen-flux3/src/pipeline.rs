@@ -288,6 +288,7 @@ pub fn denoise_one_with_references(
             ids: &r.ids,
         }),
         params.pag.as_ref(),
+        params.nag.as_ref(),
         cancel,
         on_step,
     )?;

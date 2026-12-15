@@ -40303,6 +40303,74 @@
     "package": "candle-gen-flux3",
     "target": "integration",
     "target_kind": "test",
+    "fqn": "dit_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides",
+    "source": "crates/media/candle-gen/candle-gen-flux3/tests/dit_parity.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed FLUX3 miniature source/golden fixtures; crates/media/candle-gen/candle-gen-flux3/tests/dit_parity.rs::dit_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides",
+    "configuration_source": "crates/media/candle-gen/candle-gen-flux3/tests/dit_parity.rs::dit_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Linear/DiT/autoencoder/text/VLM output before host copying; feature-off observer preserves original expression",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_kind": "feature-only",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-flux3/tests/dit_parity.rs::dit_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Complete original assertions, all original loop cases, plus unchanged prerequisite and cancellation/error controls; no early-return or missing-body acceptance"
+        ]
+      }
+    },
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-flux3/tests/dit_parity.rs::dit_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides",
+      "requirements": [
+        {
+          "slot": "flux3-source-tensors",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::multi",
+            "candle-core::safetensors::MmapedSafetensors::new",
+            "candle-core::safetensors::load"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-gen-flux3",
+    "target": "integration",
+    "target_kind": "test",
     "fqn": "e2e_parity::bf16_release_policy_matches_upstream_autocast_loop",
     "source": "crates/media/candle-gen/candle-gen-flux3/tests/e2e_parity.rs",
     "cargo_target_metadata": {

@@ -14,7 +14,11 @@
 //! * every other elementwise op follows ordinary type promotion, exactly as torch does.
 
 use mlx_gen::adapters::AdaptableLinear;
-use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::attention::{
+    AttentionOp, AttnInputs, AttnMask, AttnPerturbation, AttnPolicy, AttnScale,
+};
+use mlx_gen::gen_core::nag::{AttnNag, NagLayout};
+use mlx_gen::gen_core::NagConfig;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 use mlx_rs::fast::rms_norm;
@@ -370,6 +374,9 @@ pub fn packed_attention(
 /// for each sample `s` with `bounds[s] = (start, end)` and `image_placements[s] = (start, img_end)`,
 /// `Q_image` (`start..img_end`) receives `V_image` directly, while any `[image_cond, text]` suffix
 /// (`img_end..end`) runs normal SDPA over the full sample `(K[start..end], V[start..end])`.
+///
+/// The perturbed image rows lead each sample, so they are the shared
+/// [`AttnPerturbation::PagPrefix`] with an empty attended prefix (every row takes its own `V`).
 pub fn packed_attention_pag(
     q: &Array,
     k: &Array,
@@ -400,10 +407,18 @@ pub fn packed_attention_pag(
         }
         debug_assert_eq!(img_start, start);
         let img_len = img_end - start;
-        let v_img = slice(&v, start, img_end)?;
-        let out_img = v_img
-            .transpose_axes(&[0, 2, 1, 3])?
-            .reshape(&[img_len, h * d])?;
+        let out_img = AttentionOp::attend(
+            AttnInputs::new(
+                &slice(&q, start, img_end)?,
+                &slice(&k, start, img_end)?,
+                &slice(&v, start, img_end)?,
+            ),
+            active_attn_policy()
+                .with_scale(AttnScale::Explicit(scale))
+                .with_perturbation(AttnPerturbation::PagPrefix { prefix_len: 0 }),
+        )?
+        .transpose_axes(&[0, 2, 1, 3])?
+        .reshape(&[img_len, h * d])?;
         if end > img_end {
             let q_suffix = slice(&q, img_end, end)?;
             let k_sample = slice(&k, start, end)?;
@@ -422,6 +437,63 @@ pub fn packed_attention_pag(
         } else {
             chunks.push(out_img);
         }
+    }
+    match chunks.len() {
+        0 => Err(Error::Msg(
+            "flux3: packed attention over no tokens (every sample bound is empty)".into(),
+        )),
+        1 => Ok(chunks.pop().unwrap()),
+        _ => {
+            let refs: Vec<&Array> = chunks.iter().collect();
+            Ok(concatenate_axis(&refs, 0)?)
+        }
+    }
+}
+
+/// Normalized attention guidance over FLUX 3 packed `[1, H, L, D]` tokens: one shared NAG call per
+/// sample bound with that sample's declared `layouts[s]` (`[image, image_cond, text, negative
+/// text]`, see [`gen_model_flux3::single_stream_nag_layout`]), in the compute dtype like
+/// [`packed_attention`].
+pub fn packed_attention_nag(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    bounds: &[(i32, i32)],
+    layouts: &[NagLayout],
+    config: &NagConfig,
+    compute: Dtype,
+) -> Result<Array> {
+    if layouts.len() != bounds.len() {
+        return Err(Error::Msg(format!(
+            "flux3: NAG needs one layout per sample bound ({} for {})",
+            layouts.len(),
+            bounds.len()
+        )));
+    }
+    let sh = q.shape();
+    let (h, d) = (sh[1], sh[3]);
+    let scale = 1.0 / (d as f32).sqrt();
+    let (q, k, v) = (
+        q.as_dtype(compute)?,
+        k.as_dtype(compute)?,
+        v.as_dtype(compute)?,
+    );
+    let mut chunks = Vec::with_capacity(bounds.len());
+    for (&(start, end), layout) in bounds.iter().zip(layouts) {
+        if end <= start {
+            continue;
+        }
+        let slice =
+            |a: &Array| -> Result<Array> { Ok(a.split_axis(&[start, end], 2)?.swap_remove(1)) };
+        let out = mlx_gen::nag::attend(
+            AttnInputs::new(&slice(&q)?, &slice(&k)?, &slice(&v)?)
+                .with_nag(AttnNag { layout, config }),
+            active_attn_policy().with_scale(AttnScale::Explicit(scale)),
+        )?;
+        chunks.push(
+            out.transpose_axes(&[0, 2, 1, 3])?
+                .reshape(&[end - start, h * d])?,
+        );
     }
     match chunks.len() {
         0 => Err(Error::Msg(
@@ -628,6 +700,174 @@ mod affine_tests {
         assert!(mlx_rs::ops::array_eq(&early, &v_lhd, false)
             .unwrap()
             .item::<bool>());
+    }
+
+    /// The private FLUX 3 PAG split this crate carried before SW-7518, kept verbatim as the oracle
+    /// of the shared [`AttnPerturbation::PagPrefix`] composition that replaced it.
+    fn retired_pag_split(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        bounds: &[(i32, i32)],
+        image_placements: &[(i32, i32)],
+        compute: Dtype,
+    ) -> Result<Array> {
+        let sh = q.shape();
+        let (h, l, d) = (sh[1], sh[2], sh[3]);
+        let scale = 1.0 / (d as f32).sqrt();
+        let (q, k, v) = (
+            q.as_dtype(compute)?,
+            k.as_dtype(compute)?,
+            v.as_dtype(compute)?,
+        );
+        let slice = |a: &Array, a_start: i32, a_end: i32| -> Result<Array> {
+            if a_start == 0 && a_end == l {
+                Ok(a.clone())
+            } else {
+                Ok(a.split_axis(&[a_start, a_end], 2)?.swap_remove(1))
+            }
+        };
+        let mut chunks = Vec::with_capacity(bounds.len());
+        for (&(start, end), &(_, img_end)) in bounds.iter().zip(image_placements) {
+            if end <= start {
+                continue;
+            }
+            let out_img = slice(&v, start, img_end)?
+                .transpose_axes(&[0, 2, 1, 3])?
+                .reshape(&[img_end - start, h * d])?;
+            if end > img_end {
+                let out_suffix = AttentionOp::attend_bhsd(
+                    &slice(&q, img_end, end)?,
+                    &slice(&k, start, end)?,
+                    &slice(&v, start, end)?,
+                    scale,
+                    AttnMask::None,
+                    active_attn_policy(),
+                )?
+                .transpose_axes(&[0, 2, 1, 3])?
+                .reshape(&[end - img_end, h * d])?;
+                chunks.push(concatenate_axis(&[&out_img, &out_suffix], 0)?);
+            } else {
+                chunks.push(out_img);
+            }
+        }
+        let refs: Vec<&Array> = chunks.iter().collect();
+        Ok(concatenate_axis(&refs, 0)?)
+    }
+
+    fn max_diff(a: &Array, b: &Array) -> f32 {
+        a.subtract(b)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max(None)
+            .unwrap()
+            .item::<f32>()
+    }
+
+    #[test]
+    fn shared_pag_prefix_is_bit_identical_to_the_retired_private_split() {
+        let (h, l, d) = (2i32, 12i32, 16i32);
+        let elems = (h * l * d) as usize;
+        let q = Array::from_slice(&seeded(elems, 0.2), &[1, h, l, d]);
+        let k = Array::from_slice(&seeded(elems, 0.8), &[1, h, l, d]);
+        let v = Array::from_slice(&seeded(elems, 1.5), &[1, h, l, d]);
+        type Bounds<'a> = &'a [(i32, i32)];
+        // Single stream (image then [image_cond, text]), an empty sample, and the early image
+        // blocks (the whole sample perturbed).
+        let cases: [(Bounds, Bounds); 3] = [
+            (&[(0, 7), (7, 12)], &[(0, 3), (7, 9)]),
+            (&[(0, 5), (5, 5), (5, 12)], &[(0, 2), (5, 5), (5, 12)]),
+            (&[(0, 6), (6, 12)], &[(0, 6), (6, 12)]),
+        ];
+        for compute in [Dtype::Float32, Dtype::Bfloat16] {
+            for budget in [None, Some(7)] {
+                for (bounds, placements) in cases {
+                    let (retired, shared) = with_attention_budget(budget, || {
+                        (
+                            retired_pag_split(&q, &k, &v, bounds, placements, compute).unwrap(),
+                            packed_attention_pag(&q, &k, &v, bounds, placements, compute).unwrap(),
+                        )
+                    });
+                    assert_eq!(retired.shape(), shared.shape());
+                    assert_eq!(retired.dtype(), shared.dtype());
+                    assert!(
+                        mlx_rs::ops::array_eq(&retired, &shared, false)
+                            .unwrap()
+                            .item::<bool>(),
+                        "{compute:?} {budget:?} {bounds:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_attention_nag_guides_only_image_rows_and_references_reach_both_branches() {
+        use mlx_gen::gen_core::nag::NagSpan;
+        // Two samples: [image 3, image_cond 2, text 2, negative 2] and [image 2, text 2, negative 1].
+        let (h, l, d) = (2i32, 14i32, 8i32);
+        let elems = (h * l * d) as usize;
+        let q = Array::from_slice(&seeded(elems, 0.3), &[1, h, l, d]);
+        let k = Array::from_slice(&seeded(elems, 0.9), &[1, h, l, d]);
+        let v = Array::from_slice(&seeded(elems, 1.7), &[1, h, l, d]);
+        let bounds = [(0, 9), (9, 14)];
+        let layouts = [
+            NagLayout::joint([
+                NagSpan::target(3),
+                NagSpan::shared(2),
+                NagSpan::positive(2),
+                NagSpan::negative(2),
+            ])
+            .unwrap(),
+            NagLayout::joint([
+                NagSpan::target(2),
+                NagSpan::positive(2),
+                NagSpan::negative(1),
+            ])
+            .unwrap(),
+        ];
+        let config = NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let guided =
+            packed_attention_nag(&q, &k, &v, &bounds, &layouts, &config, Dtype::Float32).unwrap();
+        assert_eq!(guided.shape(), &[l, h * d]);
+        let take = |t: &Array, idx: &[i32]| {
+            t.take_axis(Array::from_slice(idx, &[idx.len() as i32]), 2)
+                .unwrap()
+        };
+        let branch = |idx: &[i32]| {
+            packed_attention(
+                &take(&q, idx),
+                &take(&k, idx),
+                &take(&v, idx),
+                &[(0, idx.len() as i32)],
+                Dtype::Float32,
+            )
+            .unwrap()
+        };
+        let rows = |t: &Array, start: i32, len: i32| {
+            t.split_axis(&[start, start + len], 0)
+                .unwrap()
+                .swap_remove(1)
+        };
+        // Sample 0: positive branch [image, image_cond, text], negative branch [image, image_cond,
+        // negative] (the reference rows are keys of both).
+        let positive = branch(&[0, 1, 2, 3, 4, 5, 6]);
+        let negative = branch(&[0, 1, 2, 3, 4, 7, 8]);
+        assert!(max_diff(&rows(&guided, 3, 4), &rows(&positive, 3, 4)) < 1e-5);
+        assert!(max_diff(&rows(&guided, 7, 2), &rows(&negative, 5, 2)) < 1e-5);
+        // Only the image rows are guided.
+        assert!(max_diff(&rows(&guided, 0, 3), &rows(&positive, 0, 3)) > 1e-4);
+        // Sample 1 never sees sample 0.
+        let positive1 = branch(&[9, 10, 11, 12]);
+        assert!(max_diff(&rows(&guided, 11, 2), &rows(&positive1, 2, 2)) < 1e-5);
+        assert!(
+            packed_attention_nag(&q, &k, &v, &bounds, &layouts[..1], &config, Dtype::Float32)
+                .is_err()
+        );
     }
 
     #[test]
