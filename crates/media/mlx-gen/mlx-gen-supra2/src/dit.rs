@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use gen_core_checkpoint::supra2::Supra2Config;
 use gen_model_supra2::{
-    run_block_parts_with_sdpa, SupraBlockParts, SupraDit as GenericSupraDit, SupraDitParts,
+    run_block_parts_with_sdpa_nag, SupraBlockParts, SupraDit as GenericSupraDit, SupraDitParts,
+    SupraNagText,
 };
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
@@ -34,6 +35,46 @@ pub fn with_attention_budget<T>(budget: Option<u64>, f: impl FnOnce() -> T) -> T
     let previous = REQUEST_ATTN_BUDGET.replace(budget);
     let _guard = Guard(previous);
     f()
+}
+
+/// The NAG negative text of a Supra2 render: the Flan-T5 context of the NAG negative prompt
+/// `[1, M, ctx_dim]`, its additive key mask `[1, 1, 1, M]`, and the resolved controls. Bound on
+/// every block's text cross-attention by [`SupraDit::forward_nag`].
+#[derive(Clone, Debug)]
+pub struct Supra2Nag {
+    context: Array,
+    mask: Array,
+    config: mlx_gen::gen_core::NagConfig,
+}
+
+impl Supra2Nag {
+    pub fn new(context: Array, mask: Array, config: mlx_gen::gen_core::NagConfig) -> Self {
+        Self {
+            context,
+            mask,
+            config,
+        }
+    }
+
+    pub fn config(&self) -> &mlx_gen::gen_core::NagConfig {
+        &self.config
+    }
+
+    /// The shared graph's view, with the request-scoped attention budget in the plan.
+    fn text(&self) -> SupraNagText<'_, Array> {
+        let plan = match REQUEST_ATTN_BUDGET.get() {
+            Some(budget) => mlx_gen::AttentionPlan::budgeted(
+                mlx_gen::gen_core::attention::AttentionBudget::from_score_elements(budget, true),
+            ),
+            None => mlx_gen::AttentionPlan::UNBOUNDED,
+        };
+        SupraNagText {
+            context: &self.context,
+            mask: &self.mask,
+            config: &self.config,
+            plan,
+        }
+    }
 }
 
 fn budgeted_or_default_sdpa(
@@ -211,9 +252,27 @@ impl SupraDit {
         ctx: &Array,
         mask: &Array,
     ) -> Result<Array> {
+        self.forward_nag(z, t_features, ctx, mask, None)
+    }
+
+    /// [`Self::forward`] with the NAG negative text bound on every block's text cross-attention.
+    pub fn forward_nag(
+        &self,
+        z: &Array,
+        t_features: &Array,
+        ctx: &Array,
+        mask: &Array,
+        nag: Option<&Supra2Nag>,
+    ) -> Result<Array> {
+        let nag = nag.map(Supra2Nag::text);
         if let Some(streamed) = &self.streamed {
-            self.inner
-                .forward_with_blocks(z, t_features, ctx, mask, |x, cond, c, mask| {
+            self.inner.forward_with_blocks_nag(
+                z,
+                t_features,
+                ctx,
+                mask,
+                nag,
+                |x, cond, c, mask, nag| {
                     let cancel = CancelFlag::new();
                     let stack_cfg = BlockStackConfig::windowed(streamed.window_size);
                     let path = &streamed.path;
@@ -233,7 +292,7 @@ impl SupraDit {
                         },
                         mlx_gen::exec_policy::materialize,
                         |block, cur_x, _kv, _ctx| {
-                            run_block_parts_with_sdpa(
+                            run_block_parts_with_sdpa_nag(
                                 &MlxLayerBackend,
                                 block,
                                 s_cfg.num_heads,
@@ -241,15 +300,23 @@ impl SupraDit {
                                 cond,
                                 c,
                                 mask,
+                                nag,
                                 &mut budgeted_or_default_sdpa,
                             )
                         },
                     )?;
                     Ok(out)
-                })
+                },
+            )
         } else {
-            self.inner
-                .forward_with_sdpa(z, t_features, ctx, mask, budgeted_or_default_sdpa)
+            self.inner.forward_with_sdpa_nag(
+                z,
+                t_features,
+                ctx,
+                mask,
+                nag,
+                budgeted_or_default_sdpa,
+            )
         }
     }
 
