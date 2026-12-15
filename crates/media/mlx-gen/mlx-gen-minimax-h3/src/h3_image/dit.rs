@@ -1929,10 +1929,27 @@ mod tests {
             req.features.nag = nag;
             req
         };
+        // An inactive config is NAG off whatever its other fields hold (the shared policy only
+        // refuses non-finite numbers there), so a blank negative or an out-of-range tau beside a
+        // zero strength is the ordinary run too.
         let inactive = [
             ("phi 0", config(0.0, 0.25)),
             ("alpha 0", config(4.0, 0.0)),
             ("phi 0 and alpha 0", config(0.0, 0.0)),
+            (
+                "phi 0, blank negative",
+                NagConfig {
+                    negative_prompt: String::new(),
+                    ..config(0.0, 0.25)
+                },
+            ),
+            (
+                "alpha 0, tau out of range",
+                NagConfig {
+                    tau: 25.0,
+                    ..config(4.0, 0.0)
+                },
+            ),
         ];
         let off_request = request(None);
         let active_request = request(Some(config(4.0, 0.25)));
