@@ -2685,6 +2685,49 @@ fn negative_conditioning_prompt_prefers_active_nag() {
     assert_eq!(unset.negative_conditioning_prompt(true), Some(""));
 }
 
+/// SW-F405 E2: `phi = 0` or `alpha = 0` is NAG off for every reader of the request: validation,
+/// resolution and `active_nag` (which admission prices from). The other fields of an inactive config
+/// are not checked, but a non-finite number is still refused.
+#[test]
+fn inactive_nag_is_off_for_validation_resolution_and_active_nag() {
+    let request = |phi, tau, alpha, negative_prompt: &str| GenerationRequest {
+        features: FeatureParams {
+            nag: Some(crate::NagConfig {
+                negative_prompt: negative_prompt.into(),
+                phi,
+                tau,
+                alpha,
+            }),
+            ..Default::default()
+        },
+        ..base_req()
+    };
+    let with_nag = Capabilities {
+        nag: Some(crate::NagCapability::new(1.0, 1.0)),
+        ..caps()
+    };
+    for route in [&with_nag, &caps()] {
+        for req in [
+            request(0.0, 2.5, 0.25, " "),
+            request(4.0, 25.0, 0.0, "blur"),
+        ] {
+            assert!(req.active_nag().is_none());
+            assert_eq!(route.resolve_nag(&req).unwrap(), None);
+            route.validate_request("m", &req).unwrap();
+        }
+        for req in [
+            request(f32::NAN, 2.5, 0.25, "blur"),
+            request(f32::NAN, 2.5, 0.0, "blur"),
+        ] {
+            assert!(route.resolve_nag(&req).is_err());
+            assert!(route.validate_request("m", &req).is_err());
+        }
+    }
+    let active = request(4.0, 2.5, 0.25, " ");
+    assert!(with_nag.resolve_nag(&active).is_err());
+    assert!(with_nag.validate_request("m", &active).is_err());
+}
+
 // ---- Prompted audio editing (sc-12847) -------------------------------------------------
 
 /// An audio-edit capability surface: admits the `AudioEdit` kind and advertises two modes.

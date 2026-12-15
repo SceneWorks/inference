@@ -73,3 +73,31 @@ fn h3_image_nag_edit_render() {
     render(H3_IMAGE_EDIT);
     println!("\nMODEL_INFERENCE_BODY_COMPLETED nag_render_real_weights::h3_image_nag_edit_render");
 }
+
+/// The edit at twice the default NAG strength (phi 8, alpha 0.5), to tell a default that is too weak
+/// for edits from a negative the edit cannot suppress at all.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn h3_image_strong_nag_edit_render() {
+    render(Case {
+        nag_strength: Some((8.0, 0.5)),
+        ..H3_IMAGE_EDIT
+    });
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED nag_render_real_weights::h3_image_strong_nag_edit_render"
+    );
+}
+
+/// The edit at twice the default phi with the default alpha (phi 8, alpha 0.25): the strong render
+/// suppressed the footprints but drifted from the reference, and this separates phi from alpha.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn h3_image_strong_phi_nag_edit_render() {
+    render(Case {
+        nag_strength: Some((8.0, 0.25)),
+        ..H3_IMAGE_EDIT
+    });
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED nag_render_real_weights::h3_image_strong_phi_nag_edit_render"
+    );
+}

@@ -67,11 +67,11 @@ use mlx_gen::gen_core::{
     reject_unknown_components, AdapterInstallPolicy, AdapterSurface, Capabilities,
     ConditioningKind, ConditioningSurface, FamilyDriverSpec, GenerationOutput, GenerationRequest,
     Generator, LatentCodecDeclaration, LoadSpec, Modality, ModelBinding, ModelDescriptor,
-    OutputSurface, Pass0ConditioningRequirement, Precision, PreviewSupport, ProductLimits,
-    Progress, Quant, ResidencyPhaseKind, ResidencyPhaseNode, ResidencySurface, RouteBindings,
-    RouteDefaults, RouteRecord, RouteStructure, SamplingSurface, SeedAndBatchSemantics, SeedScheme,
-    SizeFloor, StepSupport, TextEncoderDeclaration, TextEncoderSurface, WeightPlanDeclaration,
-    WeightSourceKind, WeightsSource,
+    NagConfig, NagExecutionReport, OutputSurface, Pass0ConditioningRequirement, Precision,
+    PreviewSupport, ProductLimits, Progress, Quant, ResidencyPhaseKind, ResidencyPhaseNode,
+    ResidencySurface, RouteBindings, RouteDefaults, RouteRecord, RouteStructure, SamplingSurface,
+    SeedAndBatchSemantics, SeedScheme, SizeFloor, StepSupport, TextEncoderDeclaration,
+    TextEncoderSurface, WeightPlanDeclaration, WeightSourceKind, WeightsSource,
 };
 use mlx_gen::{default_seed, Error, Result};
 
@@ -677,6 +677,48 @@ fn reuse_vision(context: &Array, tags: &[i32], text: NegativeText) -> Result<Neg
     })
 }
 
+/// NAG as a request asks for it (SW-7517): resolved once through the shared policy
+/// ([`Capabilities::resolve_nag`]), before any encode or weight access. `generate_impl` reads NAG
+/// only through this — the negative caption it encodes, what it binds to the denoiser and what it
+/// reports. An inactive config (`phi = 0` or `alpha = 0`, SW-F405 E2) resolves to no NAG: it is the
+/// NAG-off request, with nothing encoded, bound or reported.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RequestNag<'a> {
+    config: Option<&'a NagConfig>,
+}
+
+impl<'a> RequestNag<'a> {
+    /// What `req` asks of NAG under `capabilities`; a request the policy refuses is an error.
+    pub(crate) fn resolve(capabilities: &Capabilities, req: &'a GenerationRequest) -> Result<Self> {
+        Ok(Self {
+            config: capabilities.resolve_nag(req)?,
+        })
+    }
+
+    /// The negative caption to encode beside the prompt; `None` encodes none.
+    pub(crate) fn negative_prompt(&self) -> Option<&'a str> {
+        self.config.map(|nag| nag.negative_prompt.as_str())
+    }
+
+    /// Bind `negative`, the encoded [`Self::negative_prompt`], to `denoiser`. Without NAG nothing is
+    /// bound.
+    pub(crate) fn bind(
+        &self,
+        denoiser: &mut ImageDenoiser,
+        negative: Option<&NegativeText>,
+    ) -> Result<()> {
+        if let Some((config, negative)) = self.config.zip(negative) {
+            denoiser.bind_negative(negative, config)?;
+        }
+        Ok(())
+    }
+
+    /// The report of NAG over `steps` steps; `None` without NAG.
+    pub(crate) fn execution_report(&self, steps: u32) -> Option<NagExecutionReport> {
+        self.config.map(|nag| nag.execution_report(steps))
+    }
+}
+
 impl MiniMaxH3Image {
     /// The snapshot root this generator reads.
     pub fn root(&self) -> &Path {
@@ -940,8 +982,8 @@ impl MiniMaxH3Image {
             .descriptor
             .capabilities
             .resolve_pag(IMAGE_MODEL_ID, req)?;
-        let nag = self.descriptor.capabilities.resolve_nag(req)?;
-        let negative_prompt = nag.map(|nag| nag.negative_prompt.as_str());
+        let nag = RequestNag::resolve(&self.descriptor.capabilities, req)?;
+        let negative_prompt = nag.negative_prompt();
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
@@ -1098,9 +1140,7 @@ impl MiniMaxH3Image {
                 req.cancel.clone(),
             )?,
         };
-        if let Some((config, negative)) = nag.zip(negative.as_ref()) {
-            denoiser.bind_negative(negative, config)?;
-        }
+        nag.bind(&mut denoiser, negative.as_ref())?;
         // Rung 3 (SW-7094): every block's attention on whole heads, resident or windowed.
         if let Some((budget, axis)) = crate::h3_image::memory::requested_bounded_attention(
             req.memory,
@@ -1222,7 +1262,7 @@ impl MiniMaxH3Image {
         let mut report =
             mlx_gen::gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
         report.pag = resolved_pag.as_ref().map(|pag| pag.execution_report(steps));
-        report.nag = nag.map(|nag| nag.execution_report(steps));
+        report.nag = nag.execution_report(steps);
         if retries != 0 {
             report.warnings.push(mlx_gen::gen_core::GenerationWarning {
                 code: crate::model::GPU_VISIBILITY_RECOVERED.to_owned(),

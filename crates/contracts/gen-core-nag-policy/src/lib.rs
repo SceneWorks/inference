@@ -65,18 +65,24 @@ impl NagConfig {
     pub const TAU_MAX: f32 = 20.0;
     pub const ALPHA_MAX: f32 = 1.0;
 
-    /// Check the authored JSON numbers before converting them to the engine's float32 dtype.
+    /// Check the authored JSON numbers before converting them to the engine's float32 dtype, by the
+    /// rule of [`Self::validate`]. An active config is checked at the authored precision, so
+    /// rounding can neither move a refused number into range nor turn a nonzero strength into the
+    /// bypass. An inactive one only has to stay finite in float32.
     pub fn from_authored(
         negative_prompt: String,
         phi: f64,
         tau: f64,
         alpha: f64,
     ) -> Result<Self, NagPolicyError> {
-        Self::validate_ranges(phi, tau, alpha, 0.01)?;
-        if (phi != 0.0 && phi as f32 == 0.0) || (alpha != 0.0 && alpha as f32 == 0.0) {
-            return Err(NagPolicyError::Invalid(
-                "nonzero NAG strength must be representable in float32",
-            ));
+        Self::refuse_nonfinite(phi, tau, alpha)?;
+        if phi != 0.0 && alpha != 0.0 {
+            Self::validate_ranges(phi, tau, alpha, 0.01)?;
+            if phi as f32 == 0.0 || alpha as f32 == 0.0 {
+                return Err(NagPolicyError::Invalid(
+                    "nonzero NAG strength must be representable in float32",
+                ));
+            }
         }
         let config = Self {
             negative_prompt,
@@ -86,6 +92,27 @@ impl NagConfig {
         };
         config.validate()?;
         Ok(config)
+    }
+
+    /// A NaN or infinite number is malformed whether or not NAG is active: NaN is not 0, so it is
+    /// never the bypass. The messages are those of the range checks.
+    fn refuse_nonfinite(phi: f64, tau: f64, alpha: f64) -> Result<(), NagPolicyError> {
+        if !phi.is_finite() {
+            return Err(NagPolicyError::Invalid(
+                "nag.phi must be finite and in [0,20]",
+            ));
+        }
+        if !tau.is_finite() {
+            return Err(NagPolicyError::Invalid(
+                "nag.tau must be finite and in [0.01,20]",
+            ));
+        }
+        if !alpha.is_finite() {
+            return Err(NagPolicyError::Invalid(
+                "nag.alpha must be finite and in [0,1]",
+            ));
+        }
+        Ok(())
     }
 
     fn validate_ranges(
@@ -122,15 +149,25 @@ impl NagConfig {
         .find(|(_, value)| !value.is_finite())
     }
 
-    /// Validate before the zero-cost bypass, so a disabled control cannot conceal invalid numbers.
+    /// Refuse a non-finite number, then accept an inactive config as NAG off (SW-F405 E2):
+    /// `phi = 0` or `alpha = 0` is an exact bypass that reads no other field, so a blank negative
+    /// prompt or an out-of-range `tau` beside it is not an error. An active config must be in range
+    /// and have a nonblank negative prompt.
+    ///
+    /// [`resolve_nag_guided`], `GenerationRequest::active_nag` and admission pricing (both through
+    /// [`Self::is_active`]) and the attention ops' refusal of an inactive config follow this rule.
     pub fn validate(&self) -> Result<(), NagPolicyError> {
-        Self::validate_ranges(
+        let (phi, tau, alpha) = (
             f64::from(self.phi),
             f64::from(self.tau),
             f64::from(self.alpha),
-            f64::from(Self::TAU_MIN),
-        )?;
-        if self.is_active() && self.negative_prompt.trim().is_empty() {
+        );
+        Self::refuse_nonfinite(phi, tau, alpha)?;
+        if !self.is_active() {
+            return Ok(());
+        }
+        Self::validate_ranges(phi, tau, alpha, f64::from(Self::TAU_MIN))?;
+        if self.negative_prompt.trim().is_empty() {
             return Err(NagPolicyError::Invalid(
                 "active NAG requires a nonblank negative prompt",
             ));
@@ -138,6 +175,8 @@ impl NagConfig {
         Ok(())
     }
 
+    /// Whether NAG changes the output: both strengths nonzero. A NaN strength counts as active, and
+    /// [`Self::validate`] refuses it.
     pub fn is_active(&self) -> bool {
         self.phi != 0.0 && self.alpha != 0.0
     }
@@ -348,7 +387,8 @@ pub fn resolve_nag<'a>(
 }
 
 /// Decide whether NAG runs, for the engine, the API and the worker. `Ok(None)` means the ordinary
-/// path.
+/// path. That includes an inactive config (`phi = 0` or `alpha = 0`) whatever its other fields
+/// hold, on any route; only a non-finite number in it is refused.
 ///
 /// Classifier-free guidance must be off in every phase. A phase without its own `guidance` inherits
 /// the request's, and then the route's default. Pass `true_cfg` only if the route reads it.
@@ -416,6 +456,109 @@ mod tests {
         assert_eq!(resolve_nag(None, Some(&config), None, &[], true), Ok(None));
         config.tau = f32::NAN;
         assert!(config.validate().is_err());
+    }
+
+    /// SW-F405 E2: `phi = 0` or `alpha = 0` is NAG off whatever else the config holds, on a route
+    /// with or without NAG and under active CFG or PAG. A NaN is not 0, so it is refused, and an
+    /// active config still needs valid numbers and a negative prompt.
+    #[test]
+    fn inactive_config_is_nag_off_without_refusal_but_nonfinite_is_refused() {
+        let route = NagCapability::new(3.5, 0.0);
+        // Whether NAG runs: with CFG off, under CFG and PAG, and on a route without NAG.
+        let resolve = |config: &NagConfig| {
+            [
+                resolve_nag(Some(&route), Some(config), Some(0.0), &[], false),
+                resolve_nag(Some(&route), Some(config), None, &[], true),
+                resolve_nag(None, Some(config), None, &[], false),
+            ]
+            .map(|resolved| resolved.map(|nag| nag.is_some()))
+        };
+        let with = |negative: &str, phi, tau, alpha| NagConfig {
+            negative_prompt: negative.into(),
+            phi,
+            tau,
+            alpha,
+        };
+        for (what, config) in [
+            ("phi 0, blank negative", with(" ", 0.0, 2.5, 0.25)),
+            ("phi 0, empty negative", with("", 0.0, 2.5, 0.25)),
+            ("alpha 0, tau above range", with("blur", 4.0, 25.0, 0.0)),
+            ("alpha 0, tau below range", with("blur", 4.0, 0.0, 0.0)),
+            ("alpha 0, phi above range", with("", 25.0, -1.0, 0.0)),
+            ("phi 0, alpha above range", with("", 0.0, 2.5, 3.0)),
+            ("negative zero phi", with("", -0.0, 2.5, 0.25)),
+        ] {
+            assert!(!config.is_active(), "{what}");
+            assert_eq!(config.validate(), Ok(()), "{what}");
+            assert_eq!(resolve(&config), [Ok(false); 3], "{what}");
+        }
+
+        for (what, config, message) in [
+            (
+                "NaN phi",
+                with("blur", f32::NAN, 2.5, 0.25),
+                "nag.phi must be finite and in [0,20]",
+            ),
+            (
+                "NaN phi beside alpha 0",
+                with("blur", f32::NAN, 2.5, 0.0),
+                "nag.phi must be finite and in [0,20]",
+            ),
+            (
+                "infinite alpha beside phi 0",
+                with("blur", 0.0, 2.5, f32::INFINITY),
+                "nag.alpha must be finite and in [0,1]",
+            ),
+            (
+                "NaN tau beside phi 0",
+                with("blur", 0.0, f32::NAN, 0.25),
+                "nag.tau must be finite and in [0.01,20]",
+            ),
+            (
+                "active, blank negative",
+                with(" ", 4.0, 2.5, 0.25),
+                "active NAG requires a nonblank negative prompt",
+            ),
+            (
+                "active, tau out of range",
+                with("blur", 4.0, 25.0, 0.25),
+                "nag.tau must be finite and in [0.01,20]",
+            ),
+        ] {
+            let refused = NagPolicyError::Invalid(message);
+            assert_eq!(config.validate(), Err(refused), "{what}");
+            assert_eq!(resolve(&config), [Err(refused); 3], "{what}");
+        }
+    }
+
+    #[test]
+    fn authored_inactive_config_is_nag_off_and_authored_nonfinite_is_refused() {
+        for request in [
+            r#"{"negative_prompt":"","phi":0}"#,
+            r#"{"negative_prompt":"blur","alpha":0,"tau":0}"#,
+            r#"{"negative_prompt":"blur","alpha":0,"tau":25,"phi":1e-50}"#,
+        ] {
+            let config = serde_json::from_str::<NagConfig>(request).expect(request);
+            assert!(!config.is_active(), "{request}");
+            assert_eq!(
+                resolve_nag(None, Some(&config), None, &[], true),
+                Ok(None),
+                "{request}"
+            );
+        }
+        for (phi, tau, alpha) in [
+            (f64::NAN, 2.5, 0.25),
+            (f64::NAN, 2.5, 0.0),
+            (0.0, f64::INFINITY, 0.25),
+            // Finite as authored, infinite in float32.
+            (0.0, 1e300, 0.25),
+        ] {
+            assert!(
+                NagConfig::from_authored("blur".into(), phi, tau, alpha).is_err(),
+                "{phi} {tau} {alpha}"
+            );
+        }
+        assert!(serde_json::from_str::<NagConfig>(r#"{"negative_prompt":" "}"#).is_err());
     }
 
     #[test]

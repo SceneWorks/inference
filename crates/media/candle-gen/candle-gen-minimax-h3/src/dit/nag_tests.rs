@@ -266,6 +266,175 @@ fn image_dit_nag_matches_a_two_branch_oracle_across_tiers_adapters_and_stream() 
     println!("\nMODEL_INFERENCE_BODY_COMPLETED dit::model::nag_tests::image_dit_nag_matches_a_two_branch_oracle_across_tiers_adapters_and_stream");
 }
 
+/// `phi = 0` or `alpha = 0` is the NAG-off request (SW-7517 AC3, SW-F405 E2), whatever else the
+/// config holds. The proof runs `generate_impl`'s own NAG step, `image_model::RequestNag`, on H3
+/// Image's real descriptor: it decides which negative caption the conditioning phase encodes and
+/// what is bound to the DiT. For an inactive config nothing is encoded or bound, there is no receipt,
+/// admission prices the NAG-off shape, and the synthetic DiT's forward is the NAG-off one bit for bit
+/// with the same attention calls. An active request on the same DiT is the control: its caption is
+/// encoded, its rows are bound, every block attends twice and the output moves. A negative caption
+/// bound with an inactive config is refused by the shared attention, never run as a second branch.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn inactive_nag_is_the_nag_off_request_bit_for_bit() {
+    use crate::image_memory_strategy::admission::ImageRequestShape;
+    use crate::image_model::RequestNag;
+    use crate::nn::{attention_execution_report, reset_attention_execution_report};
+    use candle_gen::gen_core::GenerationRequest;
+
+    const STEP: usize = 2;
+    const TEXT: u32 = 1;
+    const IMAGE: u32 = 0;
+    let nag_config = |negative_prompt: &str, phi: f32, tau: f32, alpha: f32| NagConfig {
+        negative_prompt: negative_prompt.into(),
+        phi,
+        tau,
+        alpha,
+    };
+    let request = |nag: Option<NagConfig>| {
+        let mut req = GenerationRequest {
+            prompt: "red".into(),
+            width: 1024,
+            height: 1024,
+            ..Default::default()
+        };
+        req.features.nag = nag;
+        req
+    };
+    let capabilities = crate::image_model::image_descriptor().capabilities;
+    let off = request(None);
+    let inactive = [
+        ("phi 0", nag_config("blur", 0.0, 20.0, 1.0)),
+        ("alpha 0", nag_config("blur", 2.0, 20.0, 0.0)),
+        ("phi 0 and alpha 0", nag_config("blur", 0.0, 20.0, 0.0)),
+        // The bypass reads no other field, so ones an active config is refused for do not matter.
+        ("phi 0, blank negative", nag_config(" ", 0.0, 20.0, 1.0)),
+        (
+            "alpha 0, tau out of range",
+            nag_config("blur", 2.0, 25.0, 0.0),
+        ),
+    ];
+    let active = request(Some(nag_config("blur", 2.0, 20.0, 1.0)));
+
+    let device = Device::Cpu;
+    let schedule = SigmaSchedule::h3_image_distilled().unwrap();
+    let prepare = || {
+        let weights = image_weights(None, &device);
+        let dit = MiniMaxH3Dit::from_weights(&weights, &config(), &device, DType::F32).unwrap();
+        PreparedImageDit::prepare(dit, schedule.timesteps(), true).unwrap()
+    };
+    let patch = [1, 2, 2];
+    let prefix = [TEXT, IMAGE, IMAGE, IMAGE];
+    let edit = [&prefix[..], &[TEXT; 3]].concat();
+    for (tags, layout) in [
+        (
+            vec![TEXT; 5],
+            ImageLayout::text_to_image(5, 4, 4, patch).unwrap(),
+        ),
+        (
+            edit.clone(),
+            ImageLayout::edit(&edit, &[(2, 2), (4, 2)], 4, 4, patch).unwrap(),
+        ),
+    ] {
+        let context = wave(tags.len(), 40, 0.19);
+        let shared_rows = if tags.contains(&IMAGE) {
+            prefix.len()
+        } else {
+            0
+        };
+        let negative = NegativeText::after_shared(
+            (&context, &tags),
+            shared_rows,
+            wave(3, 40, 0.43),
+            &[TEXT; 3],
+        )
+        .unwrap();
+        let rows = wave(layout.num_packed_image_rows(), 96, 0.31);
+        // `generate_impl` from the request on: resolve NAG, encode the negative caption it asks for
+        // (the conditioning phase returns a `NegativeText` exactly then), bind, and denoise one step.
+        let render = |req: &GenerationRequest| {
+            let nag = RequestNag::resolve(&capabilities, req).unwrap();
+            let caption = nag.negative_prompt();
+            let encoded = caption.map(|_| &negative);
+            let mut model = ImageDit::from_prepared(prepare(), &layout, &context).unwrap();
+            let velocity = nag
+                .bind(&mut model, encoded)
+                .and_then(|()| {
+                    // Count the denoise forward's attention only, not the caption refiner's.
+                    reset_attention_execution_report();
+                    __model_proof_output!(model.forward_traced(
+                        STEP,
+                        &rows,
+                        &mut ImageDitTrace::default()
+                    ))
+                })
+                .map(|velocity| values(&velocity))
+                .map_err(|error| error.to_string());
+            let report = attention_execution_report();
+            (
+                velocity,
+                report.flash_calls + report.materialized_calls,
+                model.text_indices.len(),
+                caption.map(String::from),
+                model.nag.is_some(),
+            )
+        };
+        let case = format!("{tags:?}");
+        let (want, calls, text_rows, caption, bound) = render(&off);
+        let want = want.unwrap();
+        assert!(caption.is_none() && !bound && calls > 0, "{case}");
+        for (what, nag) in &inactive {
+            let req = request(Some(nag.clone()));
+            assert_eq!(
+                render(&req),
+                (Ok(want.clone()), calls, text_rows, None, false),
+                "{case} {what}: not the NAG-off request"
+            );
+        }
+
+        // The control: active NAG encodes and binds the negative caption and doubles the block
+        // attention.
+        let (guided, guided_calls, guided_rows, caption, bound) = render(&active);
+        assert_eq!((caption.as_deref(), bound), (Some("blur"), true), "{case}");
+        assert_eq!(guided_rows, text_rows + 3, "{case}");
+        assert_eq!(guided_calls, calls + config().num_layers as u64, "{case}");
+        assert_ne!(guided.unwrap(), want, "{case}");
+
+        // An inactive config that reached the DiT anyway is refused, not attended twice.
+        for (what, nag) in &inactive {
+            let mut model = ImageDit::from_prepared(prepare(), &layout, &context).unwrap();
+            model.bind_negative(&negative, nag).unwrap();
+            let refused = model.forward_traced(STEP, &rows, &mut ImageDitTrace::default());
+            assert!(
+                matches!(&refused, Err(e) if e.to_string().contains("inactive NAG")),
+                "{case} {what}: {refused:?}"
+            );
+        }
+    }
+
+    // The same resolution gives no receipt, and admission prices the NAG-off shape.
+    let steps = candle_gen::gen_core::h3_image::FIXED_STEPS;
+    let off_nag = RequestNag::resolve(&capabilities, &off).unwrap();
+    assert_eq!(off_nag, RequestNag::default());
+    let active_nag = RequestNag::resolve(&capabilities, &active).unwrap();
+    assert!(active_nag.execution_report(steps).is_some());
+    for (what, nag) in &inactive {
+        let req = request(Some(nag.clone()));
+        let resolved = RequestNag::resolve(&capabilities, &req).unwrap();
+        assert_eq!(resolved, RequestNag::default(), "{what}");
+        assert_eq!(resolved.execution_report(steps), None, "{what}");
+        assert!(req.active_nag().is_none(), "{what}");
+        assert_eq!(
+            ImageRequestShape::from_request(&req).unwrap(),
+            ImageRequestShape::from_request(&off).unwrap(),
+            "{what}: admission"
+        );
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED dit::model::nag_tests::inactive_nag_is_the_nag_off_request_bit_for_bit");
+}
+
 fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
     let diff = (a - b).unwrap().abs().unwrap().max_all().unwrap();
     diff.to_scalar().unwrap()

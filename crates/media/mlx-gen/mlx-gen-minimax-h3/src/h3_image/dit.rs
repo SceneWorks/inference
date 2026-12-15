@@ -1889,4 +1889,170 @@ mod tests {
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED h3_image::dit::tests::image_denoiser_nag_matches_a_two_branch_oracle_across_tiers_adapters_and_stream");
     }
+
+    /// SW-F405 E2 on H3 Image: `phi = 0` or `alpha = 0` is the ordinary run. Each request goes
+    /// through `generate_impl`'s own NAG step ([`crate::h3_image::model::RequestNag`]) under the
+    /// generator's descriptor, then on to the denoiser as `generate_impl` drives it. An inactive
+    /// config names no negative caption to encode, binds nothing, reports nothing and prices no
+    /// negative rows, and the denoiser runs the same six forwards over the same rows to an output
+    /// bit-identical to the request without a config. An active config on the same request is the
+    /// control: it encodes, binds and moves the output. A negative caption bound with an inactive
+    /// config anyway is refused by the shared attention (the E2 backstop), never attended as a
+    /// second branch.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn image_denoiser_inactive_nag_is_bit_identical_to_nag_off() {
+        use crate::h3_image::admission::ImageRequestShape;
+        use crate::h3_image::model::RequestNag;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let schedule = SigmaSchedule::h3_image_distilled().unwrap();
+        let steps = schedule.num_evals() as u32;
+        let dir = stage_dir(&scratch.path().join("dense"), None, false);
+        let load = || MiniMaxH3ImageDit::load_dir(&dir, Dtype::Float32).unwrap();
+        let capabilities = crate::h3_image::model::descriptor().capabilities;
+        // Every other field is valid, so the bypass is the only reason a config is not NAG.
+        let config = |phi: f32, alpha: f32| NagConfig {
+            negative_prompt: "x".into(),
+            phi,
+            tau: 2.5,
+            alpha,
+        };
+        let request = |nag: Option<NagConfig>| {
+            let mut req = mlx_gen::GenerationRequest {
+                prompt: "a lighthouse at dusk".into(),
+                width: 1024,
+                height: 1024,
+                count: 1,
+                ..Default::default()
+            };
+            req.features.nag = nag;
+            req
+        };
+        // An inactive config is NAG off whatever its other fields hold (the shared policy only
+        // refuses non-finite numbers there), so a blank negative or an out-of-range tau beside a
+        // zero strength is the ordinary run too.
+        let inactive = [
+            ("phi 0", config(0.0, 0.25)),
+            ("alpha 0", config(4.0, 0.0)),
+            ("phi 0 and alpha 0", config(0.0, 0.0)),
+            (
+                "phi 0, blank negative",
+                NagConfig {
+                    negative_prompt: String::new(),
+                    ..config(0.0, 0.25)
+                },
+            ),
+            (
+                "alpha 0, tau out of range",
+                NagConfig {
+                    tau: 25.0,
+                    ..config(4.0, 0.0)
+                },
+            ),
+        ];
+        let off_request = request(None);
+        let active_request = request(Some(config(4.0, 0.25)));
+        let off_shape = ImageRequestShape::from_request(&off_request).unwrap();
+        assert!(off_shape.nag_prompt_tokens.is_none());
+        assert!(ImageRequestShape::from_request(&active_request)
+            .unwrap()
+            .nag_prompt_tokens
+            .is_some());
+        let bits = |a: &Array| -> Vec<u32> {
+            let a = a.as_dtype(Dtype::Float32).unwrap();
+            a.as_slice::<f32>().iter().map(|v| v.to_bits()).collect()
+        };
+
+        for case in nag_cases() {
+            let label = case.label;
+            let image = wave(case.positive.num_packed_image_rows(), 96, 1.0);
+            let denoiser = || {
+                ImageDenoiser::new(
+                    load(),
+                    case.positive.clone(),
+                    &case.context,
+                    schedule.clone(),
+                )
+                .unwrap()
+            };
+            // `generate_impl` from its NAG step on: resolve, encode the negative caption it names
+            // (the case's caption stands in for the text encoder's), bind, denoise and report. The
+            // work is (encoded caption, reported NAG, packed rows, DiT forwards).
+            let run = |req: &mlx_gen::GenerationRequest| {
+                let nag = RequestNag::resolve(&capabilities, req).unwrap();
+                let negative = nag.negative_prompt().map(|_| &case.negative);
+                let mut denoiser = denoiser();
+                nag.bind(&mut denoiser, negative).unwrap();
+                let rows = denoiser.packed_rows();
+                let out = denoiser.denoise(&image, &CancelFlag::new(), &mut |_| {});
+                let work = (
+                    nag.negative_prompt().map(str::to_owned),
+                    nag.execution_report(steps).is_some(),
+                    rows,
+                    denoiser.forwards(),
+                );
+                (out, work)
+            };
+
+            let (off, off_work) = run(&off_request);
+            let off = off.unwrap();
+            assert_eq!(
+                off_work,
+                (None, false, case.positive.seq_len(), 6),
+                "{label}"
+            );
+            let off_bits = bits(&off);
+
+            for (what, nag) in &inactive {
+                let req = request(Some(nag.clone()));
+                assert_eq!(
+                    ImageRequestShape::from_request(&req).unwrap(),
+                    off_shape,
+                    "{label} {what}: admission priced NAG"
+                );
+                let (out, work) = run(&req);
+                assert_eq!(
+                    work, off_work,
+                    "{label} {what}: inactive NAG encoded, bound or reported a negative caption, \
+                     or did extra work"
+                );
+                let out = out.unwrap_or_else(|e| panic!("{label} {what}: {e}"));
+                assert!(
+                    bits(&out) == off_bits,
+                    "{label} {what}: the output is not bit-identical to NAG off"
+                );
+            }
+
+            // The control: the same request with active NAG encodes and binds the negative caption
+            // inside the same forwards, and moves the output.
+            let (on, (encoded, reported, rows, forwards)) = run(&active_request);
+            let on = on.unwrap();
+            assert_eq!(encoded.as_deref(), Some("x"), "{label}");
+            assert!(reported, "{label}");
+            assert!(rows > off_work.2, "{label}");
+            assert_eq!(forwards, off_work.3, "{label}");
+            let moved = mlx_gen::testing::max_abs_diff_f32(&on, &off);
+            println!(
+                "{label}: inactive NAG bit-identical to NAG off; active NAG moved {moved:.3e}"
+            );
+            assert!(moved > 1e-3, "{label}: active NAG changed nothing");
+
+            // The E2 backstop: an inactive config bound anyway is refused at the first attention,
+            // never attended as a second branch.
+            for (what, nag) in &inactive {
+                let mut denoiser = denoiser();
+                denoiser.bind_negative(&case.negative, nag).unwrap();
+                let refused = denoiser.denoise(&image, &CancelFlag::new(), &mut |_| {});
+                let refused = refused.map(|_| ()).map_err(|e| e.to_string());
+                assert!(
+                    matches!(&refused, Err(e) if e.contains("inactive NAG must be resolved before attention")),
+                    "{label} {what}: {refused:?}"
+                );
+            }
+        }
+
+        crate::model_inference_device::record_model_inference_device();
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED h3_image::dit::tests::image_denoiser_inactive_nag_is_bit_identical_to_nag_off");
+    }
 }
