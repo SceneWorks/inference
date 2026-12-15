@@ -59,6 +59,28 @@ pub const DEFAULT_INPAINT_STRENGTH: f32 = 0.85;
 /// Max text tokens the model accepts (Qwen3-VL context budget used by Ideogram).
 pub const MAX_TEXT_TOKENS: usize = 2048;
 
+/// Guidance at which Ideogram runs no CFG pass: `v = g·pos + (1-g)·neg` is then the conditional
+/// velocity. NAG (SW-7519) requires it.
+pub const NAG_CFG_OFF_GUIDANCE: f32 = 1.0;
+
+/// Activation workspace of one NAG step (SW-7519): the 4608-wide DiT, its SwiGLU, the 13-layer
+/// Qwen3-VL features, and 16-pixel image tokens. Kept equal to the Candle declaration.
+pub const NAG_WORKSPACE: mlx_gen::gen_core::NagWorkspace = mlx_gen::gen_core::NagWorkspace {
+    hidden_size: 4608,
+    intermediate_size: 12288,
+    text_embedding_width: 13 * 4096,
+    max_text_tokens: MAX_TEXT_TOKENS as u32,
+    max_edit_text_tokens: MAX_TEXT_TOKENS as u32,
+    activation_element_bytes: 4,
+    image_patch_edge: crate::pipeline::PATCH * crate::pipeline::AE_SCALE,
+};
+
+/// The NAG capability of an Ideogram route whose guidance defaults to `default_guidance`.
+pub const fn nag_capability(default_guidance: f32) -> mlx_gen::gen_core::NagCapability {
+    mlx_gen::gen_core::NagCapability::new(default_guidance, NAG_CFG_OFF_GUIDANCE)
+        .with_workspace(NAG_WORKSPACE)
+}
+
 /// `Ideogram4Transformer2DModel` dims (transformer/config.json). Single-stream, 34 layers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ideogram4DitConfig {

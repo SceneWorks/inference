@@ -11,6 +11,8 @@
 
 use std::path::Path;
 
+use mlx_gen::gen_core::sampling::init_time_step;
+
 use mlx_gen::gen_core::{
     AdapterInstallPolicy, AdapterSurface, ConditioningSurface, FamilyDriverSpec,
     LatentCodecDeclaration, ModelBinding, OutputSurface, Pass0ConditioningRequirement,
@@ -81,9 +83,10 @@ pub fn route_quality() -> RouteRecord {
                 requires_sigma_shift: false,
                 supports_h3_image_sampler: false,
             },
-            denoiser: ModelBinding::family_driver(FamilyDriverSpec::new(
-                crate::pipeline::ideogram_euler_driver_support("ideogram_4"),
-            )),
+            denoiser: ModelBinding::family_driver(
+                FamilyDriverSpec::new(crate::pipeline::ideogram_euler_driver_support("ideogram_4"))
+                    .with_nag(crate::config::nag_capability(DEFAULT_GUIDANCE)),
+            ),
             latent_codec: LatentCodecDeclaration {
                 codec_id: Some("flux2_ae"),
                 output_latent_space: Some(&FLUX2_PACKED_LATENT_SPACE),
@@ -174,9 +177,15 @@ pub fn route_turbo() -> RouteRecord {
     let mut route = route_quality();
     route.route_id = MODEL_ID_TURBO;
     route.structure.sampling.supports_guidance = false;
-    route.structure.denoiser = ModelBinding::family_driver(FamilyDriverSpec::new(
-        crate::pipeline::ideogram_euler_driver_support("ideogram_4_turbo"),
-    ));
+    // CFG-free: its guidance is already off, so NAG needs no guidance setting.
+    route.structure.denoiser = ModelBinding::family_driver(
+        FamilyDriverSpec::new(crate::pipeline::ideogram_euler_driver_support(
+            "ideogram_4_turbo",
+        ))
+        .with_nag(crate::config::nag_capability(
+            crate::config::NAG_CFG_OFF_GUIDANCE,
+        )),
+    );
     route.structure.residency.lifetime_graph[1].components = vec!["ideogram4_cond_dit"];
     route.structure.weight_plan.plan = Some(crate::weight_plan::ideogram_weight_plan(
         MODEL_ID_TURBO,
@@ -482,10 +491,12 @@ impl Generator for Ideogram4 {
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
         let (out, step_cache) = mlx_gen::step_cache::with_step_cache(req.step_cache, || {
-            self.generate_observed(req, on_progress)
+            self.generate_observed_with_execution(req, None, on_progress)
         });
-        let mut report = mlx_gen::gen_core::GenerationReport::from_output(out?);
+        let (out, executed_steps) = out?;
+        let mut report = mlx_gen::gen_core::GenerationReport::from_output(out);
         report.step_cache = step_cache;
+        report.nag = nag_report(&self.descriptor, req, executed_steps)?;
         Ok(report)
     }
 
@@ -527,8 +538,10 @@ impl Generator for Ideogram4 {
                     mlx_gen::step_cache::with_step_cache(req.step_cache, || {
                         self.generate_observed_with_execution(req, execution, &mut progress)
                     });
-                let mut report = mlx_gen::gen_core::GenerationReport::from_output(out?);
+                let (out, executed_steps) = out?;
+                let mut report = mlx_gen::gen_core::GenerationReport::from_output(out);
                 report.step_cache = step_cache;
+                report.nag = nag_report(&self.descriptor, req, executed_steps)?;
                 Ok(report)
             },
         )
@@ -542,14 +555,16 @@ impl Ideogram4 {
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationOutput> {
         self.generate_observed_with_execution(req, None, on_progress)
+            .map(|(output, _)| output)
     }
 
+    /// The output and the denoise steps one image executed.
     fn generate_observed_with_execution(
         &self,
         req: &GenerationRequest,
         execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<GenerationOutput> {
+    ) -> mlx_gen::gen_core::Result<(GenerationOutput, usize)> {
         self.generate_impl_with_execution(req, execution, on_progress)
             .map_err(Into::into)
     }
@@ -569,8 +584,13 @@ impl Ideogram4 {
         req: &GenerationRequest,
         execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<GenerationOutput> {
+    ) -> Result<(GenerationOutput, usize)> {
         validate_request(&self.descriptor.capabilities, req)?;
+        // NAG (SW-7519): the negative caption is encoded with the prompt; CFG does not run.
+        let nag = req.active_nag();
+        let nag_negative = req
+            .negative_conditioning_prompt(false)
+            .filter(|_| nag.is_some());
 
         // Turbo defaults to the few-step count; quality mode to the 48-step preset. `guidance` is
         // inert in turbo (the heavy bundle runs CFG-free when the unconditional DiT is absent).
@@ -616,17 +636,27 @@ impl Ideogram4 {
             // count loop, so encoding once is byte-identical to the pre-seam per-image re-encode.
             |text: &Ideogram4Text| {
                 let ids = text.tokenize(&req.prompt)?;
-                text.encode(&ids)
+                let negative = nag_negative
+                    .map(|negative| text.encode(&text.tokenize(negative)?))
+                    .transpose()?;
+                Ok((text.encode(&ids)?, negative))
             },
             // Materialize the Qwen3-VL embeds while the encoder is still alive (Sequential only).
-            |te_out: Option<&Array>| {
-                let Some(te_out) = te_out else { return Ok(()) };
+            |encoded: Option<&(Array, Option<Array>)>| {
+                let Some((te_out, negative)) = encoded else {
+                    return Ok(());
+                };
                 mlx_gen::exec_policy::materialize(te_out)?;
+                if let Some(negative) = negative {
+                    mlx_gen::exec_policy::materialize(negative)?;
+                }
                 Ok(())
             },
             // ── Phase B: edit prep (VAE) + PiD plan + the count loop of denoise/decode over the two
             // DiTs + VAE (+ optional PiD). Identical body for both residencies.
-            |heavy_owned: &Ideogram4HeavyOwned, te_out, on_progress: &mut dyn FnMut(Progress)| {
+            |heavy_owned: &Ideogram4HeavyOwned,
+             (te_out, negative): (Array, Option<Array>),
+             on_progress: &mut dyn FnMut(Progress)| {
                 let heavy = &heavy_owned.heavy;
 
                 // VAE-encode the img2img/inpaint source once (seed-independent). `None` → T2I.
@@ -665,7 +695,15 @@ impl Ideogram4 {
                     attention_plan,
                     decode_tiling: decode_tiling.as_ref(),
                     block_window: transformer_window,
+                    nag: nag
+                        .zip(negative.as_ref())
+                        .map(|(config, text)| crate::pipeline::IdeogramNag { config, text }),
                 };
+                // An edit skips the noisiest leading steps; PiD `from_ldm` stops before the tail.
+                let executed_steps = edit_init
+                    .as_ref()
+                    .map_or(steps, |edit| init_time_step(steps, Some(edit.strength)))
+                    .saturating_sub(run_from);
 
                 let mut images = Vec::with_capacity(req.count as usize);
                 for n in 0..req.count {
@@ -687,10 +725,23 @@ impl Ideogram4 {
                     )?;
                     images.push(array_to_image(&arr)?);
                 }
-                Ok(GenerationOutput::Images(images))
+                Ok((GenerationOutput::Images(images), executed_steps))
             },
         )
     }
+}
+
+/// The NAG receipt (SW-7519), from the route's declared capability.
+pub(crate) fn nag_report(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+    executed_steps: usize,
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::NagExecutionReport>> {
+    Ok(descriptor
+        .capabilities
+        .resolve_nag(req)?
+        .filter(|_| executed_steps > 0)
+        .map(|nag| nag.execution_report(executed_steps as u32)))
 }
 
 /// Resolve the optional edit conditioning: a single img2img/inpaint source [`Conditioning::Reference`]
@@ -875,6 +926,53 @@ mod tests {
             height: h,
             ..Default::default()
         }
+    }
+
+    /// NAG (SW-7519) is declared on every text route; validation derives from that declaration.
+    /// Kept equal to the Candle test.
+    #[test]
+    fn nag_capability_requires_cfg_off_and_drives_validation() {
+        let nag_request = |guidance| GenerationRequest {
+            guidance,
+            features: mlx_gen::gen_core::FeatureParams {
+                nag: Some(mlx_gen::gen_core::NagConfig {
+                    negative_prompt: "blur".into(),
+                    phi: 4.0,
+                    tau: 2.5,
+                    alpha: 0.25,
+                }),
+                ..Default::default()
+            },
+            ..req(1024, 1024)
+        };
+        for (descriptor, default_guidance) in [
+            (descriptor(), DEFAULT_GUIDANCE),
+            (descriptor_turbo(), 1.0),
+            (crate::dev::descriptor(), 1.0),
+        ] {
+            let nag = descriptor
+                .capabilities
+                .nag
+                .expect("Ideogram advertises NAG");
+            assert_eq!(nag.default_guidance, default_guidance, "{}", descriptor.id);
+            assert_eq!(nag.cfg_off_guidance, crate::config::NAG_CFG_OFF_GUIDANCE);
+            assert_eq!(nag.guidance, mlx_gen::gen_core::NagGuidance::Cfg);
+            let workspace = nag.workspace.expect("NAG workspace");
+            assert!(workspace.is_valid());
+            assert_eq!(workspace, crate::config::NAG_WORKSPACE);
+        }
+        // Quality's asymmetric CFG defaults to 7.0: NAG needs it explicitly off.
+        assert!(validate_request(&caps(), &nag_request(Some(1.0))).is_ok());
+        assert!(validate_request(&caps(), &nag_request(None)).is_err());
+        assert!(validate_request(&caps(), &nag_request(Some(7.0))).is_err());
+        assert!(descriptor_turbo()
+            .capabilities
+            .validate_request(MODEL_ID_TURBO, &nag_request(None))
+            .is_ok());
+        assert!(crate::dev::descriptor()
+            .capabilities
+            .validate_request(crate::dev::MODEL_ID, &nag_request(None))
+            .is_ok());
     }
 
     #[test]

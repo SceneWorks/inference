@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use candle_gen::candle_core::{DType, Device, DeviceLocation, Result, Tensor, TensorId, D};
+use candle_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
 use candle_gen::gen_core::{AdapterSpec, CancelFlag};
 
 use super::block::Ideogram4Block;
@@ -24,6 +25,33 @@ use crate::quant::{QEmbedding, QLinear};
 const OUTPUT_IMAGE_INDICATOR: i64 = 2;
 const LLM_TOKEN_INDICATOR: i64 = 3;
 pub(crate) const REFERENCE_INDICATOR: i64 = 5;
+
+/// NAG rows of one packed Ideogram sequence (SW-7519): `[positive text, references, image,
+/// negative text]`. References are context of both prompts; only the image is guided. Negative text
+/// goes last, so each branch is one contiguous run of rows.
+pub(crate) fn nag_layout(
+    positive_text: usize,
+    references: usize,
+    image: usize,
+    negative_text: usize,
+) -> candle_gen::gen_core::Result<NagLayout> {
+    NagLayout::joint([
+        NagSpan::positive(positive_text),
+        NagSpan::shared(references),
+        NagSpan::target(image),
+        NagSpan::negative(negative_text),
+    ])
+}
+
+/// Rows of the trailing text run of one packed sample: the negative caption of a NAG sequence,
+/// `0` for an ordinary `[text, references, image]` one.
+fn trailing_text_rows(indicator: &[i64], tokens: usize) -> usize {
+    indicator[..tokens]
+        .iter()
+        .rev()
+        .take_while(|&&role| role == LLM_TOKEN_INDICATOR)
+        .count()
+}
 
 /// `llm_cond_norm` and the final LayerNorm both use eps 1e-6 (upstream).
 const COND_NORM_EPS: f64 = 1e-6;
@@ -572,7 +600,10 @@ impl Ideogram4Transformer {
                 // Sequence order is text, then each reference in user order, then the output.
                 // Project each contiguous conditioning region once, adding zeros after projection
                 // (so bias only contributes to tokens of its own role).
+                // A NAG sequence carries the negative caption last: `llm_features` is then
+                // `[positive; negative]` and the negative rows are the trailing text run.
                 let (_, text_tokens, _) = llm_features.dims3()?;
+                let negative_tokens = trailing_text_rows(indicator, l);
                 let llm = rmsnorm(
                     &llm_features.to_dtype(self.dtype)?,
                     &self.llm_cond_norm,
@@ -584,6 +615,7 @@ impl Ideogram4Transformer {
                     &llm,
                     &self.llm_cond_proj,
                     text_tokens,
+                    negative_tokens,
                     l,
                 )?;
                 let ref_indices = indicator
@@ -652,6 +684,35 @@ impl Ideogram4Transformer {
         attention_budget: usize,
         cancel: &CancelFlag,
     ) -> Result<Tensor> {
+        self.forward_prepared_guided(
+            x,
+            t,
+            llm_features,
+            position_ids,
+            host,
+            prepared,
+            attention_budget,
+            cancel,
+            None,
+        )
+    }
+
+    /// [`forward_prepared`](Self::forward_prepared) over packed prompt branches (SW-7519). With
+    /// `nag`, the sequence is `[positive text, references, image, negative text]` as
+    /// [`nag_layout`] declares, and every block attends through the shared NAG op.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_prepared_guided(
+        &self,
+        x: &Tensor,
+        t: &Tensor,
+        llm_features: &Tensor,
+        position_ids: &Tensor,
+        host: HostConditioningIdentity,
+        prepared: &PreparedConditioning,
+        attention_budget: usize,
+        cancel: &CancelFlag,
+        nag: Option<AttnNag<'_>>,
+    ) -> Result<Tensor> {
         prepared
             .request
             .validate(self.load_id, host, x, llm_features, position_ids)?;
@@ -674,13 +735,14 @@ impl Ideogram4Transformer {
                                     "ideogram: generation canceled".into(),
                                 ));
                             }
-                            first_layer.forward(
+                            first_layer.forward_guided(
                                 &cur_h,
                                 cos,
                                 sin,
                                 seg_mask.as_ref(),
                                 &adaln_input,
                                 attention_budget,
+                                nag,
                             )
                         },
                         |mut cur_h| {
@@ -690,13 +752,14 @@ impl Ideogram4Transformer {
                                         "ideogram: generation canceled".into(),
                                     ));
                                 }
-                                cur_h = layer.forward(
+                                cur_h = layer.forward_guided(
                                     &cur_h,
                                     cos,
                                     sin,
                                     seg_mask.as_ref(),
                                     &adaln_input,
                                     attention_budget,
+                                    nag,
                                 )?;
                             }
                             Ok(cur_h)
@@ -733,13 +796,14 @@ impl Ideogram4Transformer {
                             }
                             install_window_adapters(streamed, &mut window)?;
                             for (_, layer) in &window.layers {
-                                cur_h = layer.forward(
+                                cur_h = layer.forward_guided(
                                     &cur_h,
                                     cos,
                                     sin,
                                     seg_mask.as_ref(),
                                     &adaln_input,
                                     attention_budget,
+                                    nag,
                                 )?;
                             }
                             // The drop guard synchronizes before releasing this window.
@@ -989,19 +1053,30 @@ fn install_window_adapters(
 }
 
 /// Match upstream projection masking without allocating an output-sized raw conditioning tensor.
+///
+/// `llm` holds every text row: the leading caption, then `negative_tokens` rows of a NAG negative
+/// caption (SW-7519) that belong at the end of the sequence. References follow the leading caption.
 fn zero_pad_tokens(
     reference_latents: Option<&Tensor>,
     reference: &ReferenceProjections,
     llm: &Tensor,
     llm_projection: &QLinear,
     text_tokens: usize,
+    negative_tokens: usize,
     seq_len: usize,
 ) -> Result<(Tensor, Option<Tensor>)> {
+    if negative_tokens > text_tokens || text_tokens > seq_len {
+        return Err(candle_gen::candle_core::Error::Msg(format!(
+            "ideogram: {text_tokens} text rows ({negative_tokens} negative) do not fit the \
+             {seq_len}-row conditioning sequence"
+        )));
+    }
     let llm = llm_projection.forward(llm)?;
     let (batch, _, width) = llm.dims3()?;
     let dtype = llm.dtype();
     let device = llm.device();
-    let tail = Tensor::zeros((batch, seq_len - text_tokens, width), dtype, device)?;
+    let leading = text_tokens - negative_tokens;
+    let tail = Tensor::zeros((batch, seq_len - leading, width), dtype, device)?;
     let projected_references = match reference_latents {
         Some(tokens) => {
             let (_, length, _) = tokens.dims3()?;
@@ -1010,14 +1085,26 @@ fn zero_pad_tokens(
                     "ideogram: reference tokens exceed the conditioning sequence".into(),
                 ));
             }
-            let head = Tensor::zeros((batch, text_tokens, width), dtype, device)?;
+            let head = Tensor::zeros((batch, leading, width), dtype, device)?;
             let refs = reference.latent.forward(&tokens.to_dtype(dtype)?)?;
-            let tail = tail.narrow(1, 0, seq_len - text_tokens - length)?;
+            let tail = tail.narrow(1, 0, seq_len - leading - length)?;
             Some(Tensor::cat(&[&head, &refs, &tail], 1)?)
         }
         None => None,
     };
-    let llm = Tensor::cat(&[&llm, &tail], 1)?;
+    let llm = if negative_tokens == 0 {
+        Tensor::cat(&[&llm, &tail], 1)?
+    } else {
+        let gap = tail.narrow(1, 0, seq_len - text_tokens)?;
+        Tensor::cat(
+            &[
+                &llm.narrow(1, 0, leading)?,
+                &gap,
+                &llm.narrow(1, leading, negative_tokens)?,
+            ],
+            1,
+        )?
+    };
     Ok((llm, projected_references))
 }
 
@@ -1251,5 +1338,546 @@ mod tests {
             adapter_layer_index("lora_unet_layers_33_attention_o"),
             Some(33)
         );
+    }
+}
+
+#[cfg(test)]
+mod nag_tests {
+    use super::*;
+    use candle_gen::attention::{attend_nag, AttnInputs, AttnMask, AttnPolicy};
+    use candle_gen::candle_nn::ops::softmax_last_dim;
+    use candle_gen::gen_core::nag::NagBranch;
+    use candle_gen::gen_core::NagConfig;
+    use std::collections::HashMap;
+
+    fn config() -> NagConfig {
+        NagConfig {
+            negative_prompt: "blur".into(),
+            phi: 4.0,
+            tau: 2.5,
+            alpha: 0.25,
+        }
+    }
+
+    fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
+        (a - b)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar()
+            .unwrap()
+    }
+
+    fn values(x: &Tensor) -> Vec<f32> {
+        x.flatten_all().unwrap().to_vec1().unwrap()
+    }
+
+    /// Rows `idx` of `x` along `axis`.
+    fn pick(x: &Tensor, axis: usize, idx: &[usize]) -> Tensor {
+        let idx = idx.iter().map(|&i| i as u32).collect::<Vec<_>>();
+        let n = idx.len();
+        x.contiguous()
+            .unwrap()
+            .index_select(&Tensor::from_vec(idx, n, x.device()).unwrap(), axis)
+            .unwrap()
+    }
+
+    fn mask(seg: &[i64]) -> Option<Tensor> {
+        segment_mask(seg, 1, seg.len(), &Device::Cpu).unwrap()
+    }
+
+    /// Attention as the Ideogram block runs it: the shared NAG op, or ordinary attention.
+    fn attend(qkv: &Tensor, mask: Option<&Tensor>, nag: Option<AttnNag<'_>>) -> Tensor {
+        let scale = (qkv.dim(3).unwrap() as f64).powf(-0.5);
+        match nag {
+            Some(nag) => {
+                let inputs = AttnInputs::new(qkv, qkv, qkv).with_nag(nag);
+                let inputs = match mask {
+                    Some(mask) => inputs.with_mask(AttnMask::Additive(mask)),
+                    None => inputs,
+                };
+                attend_nag("ideogram", inputs, AttnPolicy::dense()).unwrap()
+            }
+            None => candle_gen::sdpa_budgeted_bhsd(
+                qkv,
+                qkv,
+                qkv,
+                scale,
+                mask,
+                softmax_last_dim,
+                usize::MAX,
+            )
+            .unwrap(),
+        }
+    }
+
+    #[test]
+    fn nag_layout_packs_references_as_context_of_both_prompts() {
+        let layout = nag_layout(3, 2, 4, 2).unwrap();
+        assert_eq!(
+            layout,
+            NagLayout::joint([
+                NagSpan::positive(3),
+                NagSpan::shared(2),
+                NagSpan::target(4),
+                NagSpan::negative(2),
+            ])
+            .unwrap()
+        );
+        assert_eq!(layout.target_rows(), 4);
+        // Negative text last: each branch is one contiguous run, references in both.
+        assert_eq!(layout.query_ranges(NagBranch::Positive), vec![0..9]);
+        assert_eq!(layout.key_ranges(NagBranch::Positive), vec![0..9]);
+        assert_eq!(layout.query_ranges(NagBranch::Negative), vec![5..11]);
+        assert_eq!(layout.key_ranges(NagBranch::Negative), vec![3..11]);
+        // Without references (Ideogram 4.0) the image follows the caption directly.
+        assert_eq!(
+            nag_layout(3, 0, 4, 2)
+                .unwrap()
+                .key_ranges(NagBranch::Negative),
+            vec![3..9]
+        );
+        assert!(nag_layout(3, 2, 4, 0).is_err());
+    }
+
+    #[test]
+    fn trailing_text_rows_find_the_negative_caption() {
+        let (text, image, reference) = (
+            LLM_TOKEN_INDICATOR,
+            OUTPUT_IMAGE_INDICATOR,
+            REFERENCE_INDICATOR,
+        );
+        assert_eq!(
+            trailing_text_rows(&[text, text, reference, image, image, text, text], 7),
+            2
+        );
+        assert_eq!(trailing_text_rows(&[text, text, image, image], 4), 0);
+    }
+
+    /// Random q = k = v through the shared op with Ideogram's packed segment mask. Identical
+    /// captions give the ordinary masked attention over `[text, references, image]` on every row:
+    /// the references and the segment mask reach the negative branch exactly as the positive one.
+    #[test]
+    fn equal_captions_with_references_reproduce_ordinary_segment_masked_attention() {
+        let dev = Device::Cpu;
+        let (h, d, p, r, i) = (2, 8, 3, 2, 4);
+        let pos = Tensor::randn(0f32, 1.0, (1, h, p, d), &dev).unwrap();
+        let refs = Tensor::randn(0f32, 1.0, (1, h, r, d), &dev).unwrap();
+        let image = Tensor::randn(0f32, 1.0, (1, h, i, d), &dev).unwrap();
+        let plain = Tensor::cat(&[&pos, &refs, &image], 2).unwrap();
+        let packed = Tensor::cat(&[&plain, &pos], 2).unwrap();
+        let plain_seg = [1, 1, 2, 1, 2, 1, 1, 2, 2];
+        let packed_seg = [&plain_seg[..], &plain_seg[..p]].concat();
+        let layout = nag_layout(p, r, i, p).unwrap();
+        let cfg = config();
+        let nag = AttnNag {
+            layout: &layout,
+            config: &cfg,
+        };
+        let guided = attend(&packed, mask(&packed_seg).as_ref(), Some(nag));
+        let ordinary = attend(&plain, mask(&plain_seg).as_ref(), None);
+        let target = p + r;
+        let image_diff = max_diff(
+            &guided.narrow(2, target, i).unwrap(),
+            &ordinary.narrow(2, target, i).unwrap(),
+        );
+        assert!(image_diff < 1e-4, "guided image rows: {image_diff}");
+        assert!(
+            max_diff(
+                &guided.narrow(2, 0, target).unwrap(),
+                &ordinary.narrow(2, 0, target).unwrap()
+            ) < 1e-6
+        );
+        // Negative rows read the negative branch, here equal to the positive caption.
+        assert!(
+            max_diff(
+                &guided.narrow(2, target + i, p).unwrap(),
+                &ordinary.narrow(2, 0, p).unwrap()
+            ) < 1e-5
+        );
+        // The mask is load-bearing: without it the image rows read other segments.
+        let unmasked = attend(&plain, None, None);
+        assert!(
+            max_diff(
+                &unmasked.narrow(2, target, i).unwrap(),
+                &ordinary.narrow(2, target, i).unwrap()
+            ) > 1e-3
+        );
+    }
+
+    /// The packed segment mask isolates segments inside the negative branch too: a negative-caption
+    /// row of another segment cannot move a target row, one of its own segment does.
+    #[test]
+    fn segment_masks_apply_to_both_nag_branches() {
+        let dev = Device::Cpu;
+        let (h, d, p, r, i, n) = (2, 8, 3, 2, 4, 2);
+        let rows = p + r + i + n;
+        let qkv = Tensor::randn(0f32, 1.0, (1, h, rows, d), &dev).unwrap();
+        // [pos 1 1 2 | refs 1 2 | image 1 1 2 2 | neg 1 2]
+        let seg = [1, 1, 2, 1, 2, 1, 1, 2, 2, 1, 2];
+        let packed_mask = mask(&seg).unwrap();
+        let layout = nag_layout(p, r, i, n).unwrap();
+        let cfg = config();
+        let nag = AttnNag {
+            layout: &layout,
+            config: &cfg,
+        };
+        let base = attend(&qkv, Some(&packed_mask), Some(nag));
+        let bump_row = |row: usize| {
+            let bump = Tensor::zeros((1, h, rows, d), DType::F32, &dev)
+                .unwrap()
+                .slice_assign(
+                    &[0..1, 0..h, row..row + 1, 0..d],
+                    &Tensor::full(3f32, (1, h, 1, d), &dev).unwrap(),
+                )
+                .unwrap();
+            attend(&(&qkv + bump).unwrap(), Some(&packed_mask), Some(nag))
+        };
+        let image_seg1 = [p + r, p + r + 1];
+        let image_seg2 = [p + r + 2, p + r + 3];
+        let context: Vec<usize> = (0..p + r).collect();
+        for (row, moved, kept) in [
+            (rows - 1, image_seg2, image_seg1),
+            (rows - 2, image_seg1, image_seg2),
+        ] {
+            let bumped = bump_row(row);
+            assert_eq!(
+                values(&pick(&bumped, 2, &kept)),
+                values(&pick(&base, 2, &kept)),
+                "negative row {row} of another segment moved a target row"
+            );
+            assert!(
+                max_diff(&pick(&bumped, 2, &moved), &pick(&base, 2, &moved)) > 1e-4,
+                "negative row {row} must guide its own segment"
+            );
+            // Text and reference rows read only the positive branch.
+            assert_eq!(
+                values(&pick(&bumped, 2, &context)),
+                values(&pick(&base, 2, &context))
+            );
+        }
+    }
+
+    fn tiny(dev: bool) -> (Ideogram4DitConfig, Ideogram4Transformer, tempfile::TempDir) {
+        let cfg = Ideogram4DitConfig {
+            emb_dim: 16,
+            num_layers: 2,
+            num_heads: 2,
+            head_dim: 8,
+            mlp_dim: 32,
+            adaln_dim: 8,
+            in_channels: 4,
+            llm_features_dim: 12,
+            mrope_section: [2, 1, 1],
+            rope_theta: 10_000.0,
+            norm_eps: 1e-5,
+        };
+        let (e, a, m) = (cfg.emb_dim, cfg.adaln_dim, cfg.mlp_dim);
+        let mut shapes: Vec<(String, Vec<usize>)> = vec![
+            ("input_proj.weight".into(), vec![e, cfg.in_channels]),
+            ("input_proj.bias".into(), vec![e]),
+            ("llm_cond_norm.weight".into(), vec![cfg.llm_features_dim]),
+            ("llm_cond_proj.weight".into(), vec![e, cfg.llm_features_dim]),
+            ("llm_cond_proj.bias".into(), vec![e]),
+            ("t_embedding.mlp_in.weight".into(), vec![e, e]),
+            ("t_embedding.mlp_in.bias".into(), vec![e]),
+            ("t_embedding.mlp_out.weight".into(), vec![e, e]),
+            ("t_embedding.mlp_out.bias".into(), vec![e]),
+            ("adaln_proj.weight".into(), vec![a, e]),
+            ("adaln_proj.bias".into(), vec![a]),
+            ("embed_image_indicator.weight".into(), vec![2, e]),
+            ("final_layer.adaln_modulation.weight".into(), vec![e, a]),
+            ("final_layer.adaln_modulation.bias".into(), vec![e]),
+            ("final_layer.linear.weight".into(), vec![cfg.in_channels, e]),
+            ("final_layer.linear.bias".into(), vec![cfg.in_channels]),
+        ];
+        if dev {
+            shapes.push(("ref_latent_proj.weight".into(), vec![e, 6]));
+            shapes.push(("ref_latent_proj.bias".into(), vec![e]));
+            shapes.push(("reference_latent_indicator.weight".into(), vec![2, e]));
+        }
+        for layer in 0..cfg.num_layers {
+            let at = |name: &str| format!("layers.{layer}.{name}");
+            shapes.extend([
+                (at("attention.qkv.weight"), vec![3 * e, e]),
+                (at("attention.o.weight"), vec![e, e]),
+                (at("attention.norm_q.weight"), vec![cfg.head_dim]),
+                (at("attention.norm_k.weight"), vec![cfg.head_dim]),
+                (at("feed_forward.w1.weight"), vec![m, e]),
+                (at("feed_forward.w2.weight"), vec![e, m]),
+                (at("feed_forward.w3.weight"), vec![m, e]),
+                (at("adaln_modulation.weight"), vec![4 * e, a]),
+                (at("adaln_modulation.bias"), vec![4 * e]),
+                (at("attention_norm1.weight"), vec![e]),
+                (at("attention_norm2.weight"), vec![e]),
+                (at("ffn_norm1.weight"), vec![e]),
+                (at("ffn_norm2.weight"), vec![e]),
+            ]);
+        }
+        let device = Device::Cpu;
+        let map: HashMap<String, Tensor> = shapes
+            .into_iter()
+            .map(|(name, dims)| {
+                let scale = if name.ends_with("norm_q.weight")
+                    || name.ends_with("norm_k.weight")
+                    || name.contains("norm")
+                {
+                    1.0
+                } else {
+                    0.3
+                };
+                let t = if scale == 1.0 {
+                    (Tensor::randn(0f32, 0.1, dims, &device).unwrap() + 1.0).unwrap()
+                } else {
+                    Tensor::randn(0f32, scale, dims, &device).unwrap()
+                };
+                (name, t)
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        candle_gen::candle_core::safetensors::save(&map, dir.path().join("model.safetensors"))
+            .unwrap();
+        let w = Weights::from_dir(dir.path(), &device, DType::F32).unwrap();
+        let model = Ideogram4Transformer::load_resident(&w, &cfg, dev).unwrap();
+        (cfg, model, dir)
+    }
+
+    /// One packed sample: roles, segment ids and `[t, h, w]` positions of
+    /// `[text, references, image (2x2), negative text]`.
+    fn packing(text: usize, references: usize, negative: usize) -> (Vec<i64>, Vec<i64>, Tensor) {
+        let mut indicator = vec![LLM_TOKEN_INDICATOR; text];
+        let mut positions: Vec<i64> = (0..text as i64).flat_map(|i| [i, i, i]).collect();
+        for j in 0..references as i64 {
+            indicator.push(REFERENCE_INDICATOR);
+            positions.extend([text as i64, 500, 500 + j]);
+        }
+        for j in 0..4i64 {
+            indicator.push(OUTPUT_IMAGE_INDICATOR);
+            positions.extend([1000, 1000 + j / 2, 1000 + j % 2]);
+        }
+        for i in 0..negative as i64 {
+            indicator.push(LLM_TOKEN_INDICATOR);
+            positions.extend([i, i, i]);
+        }
+        let l = indicator.len();
+        let positions = Tensor::from_vec(positions, (1, l, 3), &Device::Cpu).unwrap();
+        (indicator, vec![1; l], positions)
+    }
+
+    struct Sample {
+        x: Tensor,
+        llm: Tensor,
+        positions: Tensor,
+        host: HostConditioningIdentity,
+        prepared: PreparedConditioning,
+    }
+
+    /// Prepared conditioning of `[text, references, image, negative]` for `z` (`[1, 4, ch]`).
+    fn sample(
+        model: &Ideogram4Transformer,
+        text: &Tensor,
+        negative: Option<&Tensor>,
+        references: Option<&Tensor>,
+        z: &Tensor,
+        full_width_text: bool,
+    ) -> Sample {
+        let dev = Device::Cpu;
+        let (p, n) = (
+            text.dim(1).unwrap(),
+            negative.map_or(0, |t| t.dim(1).unwrap()),
+        );
+        let r = references.map_or(0, |t| t.dim(1).unwrap());
+        let (indicator, seg, positions) = packing(p, r, n);
+        let ch = z.dim(2).unwrap();
+        let x = Tensor::cat(
+            &[
+                &Tensor::zeros((1, p + r, ch), DType::F32, &dev).unwrap(),
+                z,
+                &Tensor::zeros((1, n, ch), DType::F32, &dev).unwrap(),
+            ],
+            1,
+        )
+        .unwrap();
+        let mut parts = vec![text.clone()];
+        if full_width_text {
+            // Ideogram 4.0 reads text features over the whole sequence, zero outside text rows.
+            parts.push(Tensor::zeros((1, r + 4, text.dim(2).unwrap()), DType::F32, &dev).unwrap());
+        }
+        parts.extend(negative.cloned());
+        let llm = Tensor::cat(&parts, 1).unwrap();
+        let host = HostConditioningIdentity::new(&indicator, &seg);
+        let prepared = model
+            .prepare_conditioning(&x, &llm, references, &indicator, &seg, &positions, host)
+            .unwrap();
+        Sample {
+            x,
+            llm,
+            positions,
+            host,
+            prepared,
+        }
+    }
+
+    fn run(
+        model: &Ideogram4Transformer,
+        s: &Sample,
+        t: &Tensor,
+        budget: usize,
+        nag: Option<AttnNag<'_>>,
+    ) -> Tensor {
+        model
+            .forward_prepared_guided(
+                &s.x,
+                t,
+                &s.llm,
+                &s.positions,
+                s.host,
+                &s.prepared,
+                budget,
+                &CancelFlag::default(),
+                nag,
+            )
+            .unwrap()
+    }
+
+    /// The learned proof: NAG off is the ordinary forward bit for bit; identical captions reproduce
+    /// it with and without references (references and the projected negative caption reach both
+    /// branches); a real negative caption moves only the image rows of a block, with the segment
+    /// mask applied to each branch.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_guides_only_image_rows_of_a_tiny_ideogram_dit() {
+        let dev = Device::Cpu;
+        let cfg_nag = config();
+        let t = Tensor::new(&[0.5f32], &dev).unwrap();
+        let (p, n, img) = (3usize, 2usize, 4usize);
+        for with_references in [false, true] {
+            let (cfg, model, _dir) = tiny(with_references);
+            let r = if with_references { 2 } else { 0 };
+            let pos = Tensor::randn(0f32, 1.0, (1, p, cfg.llm_features_dim), &dev).unwrap();
+            let neg = Tensor::randn(0f32, 1.0, (1, n, cfg.llm_features_dim), &dev).unwrap();
+            let z = Tensor::randn(0f32, 1.0, (1, img, cfg.in_channels), &dev).unwrap();
+            let refs = with_references.then(|| Tensor::randn(0f32, 1.0, (1, r, 6), &dev).unwrap());
+            let full = !with_references;
+            let plain = sample(&model, &pos, None, refs.as_ref(), &z, full);
+
+            // NAG off: the guided entry without a declaration is the ordinary forward.
+            let ordinary = __model_proof_output!(model.forward_prepared(
+                &plain.x,
+                &t,
+                &plain.llm,
+                &plain.positions,
+                plain.host,
+                &plain.prepared,
+                usize::MAX,
+                &CancelFlag::default(),
+            ))
+            .unwrap();
+            assert_eq!(
+                values(&run(&model, &plain, &t, usize::MAX, None)),
+                values(&ordinary)
+            );
+            let ordinary_image = ordinary.narrow(1, p + r, img).unwrap();
+
+            // Identical captions: the guided image equals the ordinary one.
+            let same = sample(&model, &pos, Some(&pos), refs.as_ref(), &z, full);
+            let layout = nag_layout(p, r, img, p).unwrap();
+            let same_out = run(
+                &model,
+                &same,
+                &t,
+                usize::MAX,
+                Some(AttnNag {
+                    layout: &layout,
+                    config: &cfg_nag,
+                }),
+            );
+            let d = max_diff(&same_out.narrow(1, p + r, img).unwrap(), &ordinary_image);
+            assert!(
+                d < 1e-4,
+                "identical captions (references: {with_references}): {d}"
+            );
+
+            // A real negative caption moves the image; a bounded score budget gives the same.
+            let guided_sample = sample(&model, &pos, Some(&neg), refs.as_ref(), &z, full);
+            let layout = nag_layout(p, r, img, n).unwrap();
+            let nag = AttnNag {
+                layout: &layout,
+                config: &cfg_nag,
+            };
+            let guided = run(&model, &guided_sample, &t, usize::MAX, Some(nag));
+            let guided_image = guided.narrow(1, p + r, img).unwrap();
+            assert!(
+                max_diff(&guided_image, &ordinary_image) > 1e-4,
+                "NAG must move the image"
+            );
+            let bounded = run(&model, &guided_sample, &t, 17, Some(nag));
+            assert!(max_diff(&bounded, &guided) < 1e-5, "bounded NAG");
+        }
+
+        // Block level, with a non-uniform segment mask: caption rows equal the ordinary block of
+        // their own prompt; only image rows are guided.
+        let (cfg, model, _dir) = tiny(false);
+        let TransformerLayers::Resident(layers) = &model.layers else {
+            unreachable!("tiny model is resident")
+        };
+        let block = &layers[0];
+        let (_, _, positions) = packing(p, 0, n);
+        let (cos, sin) = model.rotary_emb.forward(&positions).unwrap();
+        let rows = p + img + n;
+        let h = Tensor::randn(0f32, 1.0, (1, rows, cfg.emb_dim), &dev).unwrap();
+        let adaln = Tensor::randn(0f32, 1.0, (1, 1, cfg.adaln_dim), &dev).unwrap();
+        // [pos 1 1 2 | image 1 1 2 2 | neg 1 2]
+        let seg = [1, 1, 2, 1, 1, 2, 2, 1, 2];
+        let layout = nag_layout(p, 0, img, n).unwrap();
+        let nag = AttnNag {
+            layout: &layout,
+            config: &cfg_nag,
+        };
+        let block_run = |idx: &[usize], nag| {
+            let seg: Vec<i64> = idx.iter().map(|&i| seg[i]).collect();
+            block
+                .forward_guided(
+                    &pick(&h, 1, idx),
+                    &pick(&cos, 1, idx),
+                    &pick(&sin, 1, idx),
+                    mask(&seg).as_ref(),
+                    &adaln,
+                    usize::MAX,
+                    nag,
+                )
+                .unwrap()
+        };
+        let all: Vec<usize> = (0..rows).collect();
+        let positive: Vec<usize> = (0..p + img).collect();
+        let negative: Vec<usize> = (p..rows).collect();
+        let packed = block_run(&all, Some(nag));
+        let pos_block = block_run(&positive, None);
+        let neg_block = block_run(&negative, None);
+        let (dp, dn) = (
+            max_diff(
+                &packed.narrow(1, 0, p).unwrap(),
+                &pos_block.narrow(1, 0, p).unwrap(),
+            ),
+            max_diff(
+                &packed.narrow(1, p + img, n).unwrap(),
+                &neg_block.narrow(1, img, n).unwrap(),
+            ),
+        );
+        assert!(dp < 1e-4 && dn < 1e-4, "caption rows: {dp} {dn}");
+        assert!(
+            max_diff(
+                &packed.narrow(1, p, img).unwrap(),
+                &pos_block.narrow(1, p, img).unwrap()
+            ) > 1e-4,
+            "image rows are guided"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::model::nag_tests::nag_guides_only_image_rows_of_a_tiny_ideogram_dit");
     }
 }

@@ -65,9 +65,11 @@ use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::LinearFacts;
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear, Adapter};
-use mlx_gen::attention::{AttentionOp, AttnMask};
+use mlx_gen::attention::{AttentionOp, AttnInputs, AttnMask, AttnPolicy, AttnScale};
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+use mlx_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
+use mlx_gen::gen_core::NagConfig;
 use mlx_gen::mlp::{ActivationKind, FeedForward as SharedFeedForward};
 use mlx_gen::nn::{conv2d, modulate, silu, timestep_sincos};
 use mlx_gen::patchify::{unpatchify_2d, PatchOrder};
@@ -141,6 +143,9 @@ fn process_qkv(
 /// When `sdpa_checkpoint` (training only), the fused SDPA runs inside an `mlx::checkpoint` segment so
 /// its backward recomputes attention rather than retaining the `[H,S,S]` probability matrix (the
 /// dominant seq² transient). Numerically identical; off in every inference path.
+///
+/// With `nag` (SW-7519) the rows are `[image, positive text, negative text]` and the shared op guides
+/// the image rows (inference only).
 fn attention(
     q: &Array,
     k: &Array,
@@ -148,19 +153,53 @@ fn attention(
     head_dim: i32,
     sdpa_checkpoint: bool,
     plan: mlx_gen::attention::AttentionPlan<'_>,
+    nag: Option<AttnNag<'_>>,
 ) -> Result<Array> {
     let b = q.shape()[0];
     // q is `[B,H,S,D]` here (post `process_qkv` transpose), so axis 1 is the head count, not the
     // sequence dim. `num_heads * head_dim` reconstitutes the model dim in the final reshape below.
     let num_heads = q.shape()[1];
     let scale = (head_dim as f32).powf(-0.5);
-    let o = if sdpa_checkpoint {
+    let o = if let Some(nag) = nag {
+        mlx_gen::nag::attend(
+            AttnInputs::new(q, k, v).with_nag(nag),
+            AttnPolicy::dense()
+                .with_plan(plan)
+                .with_scale(AttnScale::Explicit(scale)),
+        )?
+    } else if sdpa_checkpoint {
         AttentionOp::attend_checkpointed(q, k, v, scale, AttnMask::None, true)?
     } else {
         mlx_gen::attention::sdpa_budgeted_bhsd(q, k, v, scale, None, plan)?
     };
     Ok(o.transpose_axes(&[0, 2, 1, 3])?
         .reshape(&[b, -1, num_heads * head_dim])?)
+}
+
+// ----------------------------------------------------------------------------------------------
+// Normalized Attention Guidance (SW-7519).
+// ----------------------------------------------------------------------------------------------
+
+/// NAG for one SD3.5 forward: the text stream carries the positive context rows followed by the
+/// negative context rows; the pooled CLIP conditioning (AdaLN) stays the positive prompt's. Twin of
+/// `candle_gen_sd3::transformer::Sd3Nag`.
+#[derive(Clone, Copy)]
+pub(crate) struct Sd3Nag<'a> {
+    pub(crate) config: &'a NagConfig,
+    /// Rows of the positive context at the head of the text stream.
+    pub(crate) positive_rows: i32,
+}
+
+/// The packed joint rows of a NAG forward in this port's native `[image ; text]` order: image (the
+/// only guided rows), positive context, negative context last. SD3.5 has no RoPE, so neither branch
+/// needs a position shift.
+pub(crate) fn nag_layout(image: i32, positive: i32, negative: i32) -> Result<NagLayout> {
+    let rows = |n: i32| usize::try_from(n).map_err(|_| Error::Msg("sd3: negative NAG rows".into()));
+    Ok(NagLayout::joint([
+        NagSpan::target(rows(image)?),
+        NagSpan::positive(rows(positive)?),
+        NagSpan::negative(rows(negative)?),
+    ])?)
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -253,6 +292,7 @@ impl JointAttention {
         img: &Array,
         txt: &Array,
         plan: mlx_gen::attention::AttentionPlan<'_>,
+        nag: Option<AttnNag<'_>>,
     ) -> Result<(Array, Option<Array>)> {
         let image = process_qkv(
             img,
@@ -271,6 +311,8 @@ impl JointAttention {
             self.head_dim,
         )?;
         // [img, txt] order along the sequence (axis 2 in BHSD) — diffusers `cat([sample, context])`.
+        // With NAG the text rows are `[positive ; negative]`, so the same join already puts the
+        // negative context last.
         let joint = StreamOrder::ImageFirst.join(&image, &text)?;
         let o = attention(
             &joint.q,
@@ -279,6 +321,7 @@ impl JointAttention {
             self.head_dim,
             self.sdpa_checkpoint,
             plan,
+            nag,
         )?;
 
         // The joint output is `[img ; txt]` concatenated along the sequence (axis 1). The two halves
@@ -417,7 +460,16 @@ impl SelfAttention {
             self.heads,
             self.head_dim,
         )?;
-        let o = attention(&h.q, &h.k, &h.v, self.head_dim, self.sdpa_checkpoint, plan)?;
+        // MMDiT-X `attn2` is image-only self-attention: never guided (no text rows).
+        let o = attention(
+            &h.q,
+            &h.k,
+            &h.v,
+            self.head_dim,
+            self.sdpa_checkpoint,
+            plan,
+            None,
+        )?;
         self.to_out.forward(&o)
     }
 }
@@ -795,6 +847,18 @@ impl JointBlock {
         temb: &Array,
         plan: mlx_gen::attention::AttentionPlan<'_>,
     ) -> Result<(Array, Array)> {
+        self.forward_guided(img, txt, temb, plan, None)
+    }
+
+    /// [`Self::forward`] with optional NAG (SW-7519); `txt` then holds both contexts' rows.
+    pub(crate) fn forward_guided(
+        &self,
+        img: &Array,
+        txt: &Array,
+        temb: &Array,
+        plan: mlx_gen::attention::AttentionPlan<'_>,
+        nag: Option<AttnNag<'_>>,
+    ) -> Result<(Array, Array)> {
         // Image-stream norm1: plain AdaLN-zero (6 chunks) OR SD35AdaLayerNormZeroX (9 chunks). In the
         // dual case the extra (norm_img2, gate_msa2) drive the second `attn2` self-attention branch.
         let (shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp, dual_mod) =
@@ -848,7 +912,7 @@ impl JointBlock {
                     zero.forward(temb)?;
                 let norm_txt = modulated_layer_norm(txt, &c_shift_msa, &c_scale_msa)?;
 
-                let (img_attn, txt_attn) = self.attn.forward(&norm_img, &norm_txt, plan)?;
+                let (img_attn, txt_attn) = self.attn.forward(&norm_img, &norm_txt, plan, nag)?;
                 let txt_attn = txt_attn.ok_or_else(|| {
                     Error::Msg("sd3 non-final block: missing text attention output".into())
                 })?;
@@ -871,7 +935,7 @@ impl JointBlock {
                 let (c_shift, c_scale) = cont.forward(temb)?;
                 let norm_txt = modulated_layer_norm(txt, &c_shift, &c_scale)?;
 
-                let (img_attn, _txt_attn) = self.attn.forward(&norm_img, &norm_txt, plan)?;
+                let (img_attn, _txt_attn) = self.attn.forward(&norm_img, &norm_txt, plan, nag)?;
 
                 let img = finish_image(&img_attn)?;
 
@@ -1506,6 +1570,22 @@ impl Sd3Transformer {
         plan: mlx_gen::attention::AttentionPlan<'_>,
         window: Option<(usize, &mlx_gen::CancelFlag)>,
     ) -> Result<Array> {
+        self.forward_guided(latent, context, pooled, timestep, plan, window, None)
+    }
+
+    /// [`Self::forward_inference`] with optional NAG (SW-7519). With `nag`, `context` holds the
+    /// positive context rows followed by the negative ones and `pooled` is the positive prompt's.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_guided(
+        &self,
+        latent: &Array,
+        context: &Array,
+        pooled: &Array,
+        timestep: &Array,
+        plan: mlx_gen::attention::AttentionPlan<'_>,
+        window: Option<(usize, &mlx_gen::CancelFlag)>,
+        nag: Option<Sd3Nag<'_>>,
+    ) -> Result<Array> {
         self.forward_body(
             latent,
             context,
@@ -1514,6 +1594,7 @@ impl Sd3Transformer {
             Dtype::Float32,
             plan,
             window,
+            nag,
         )
     }
 
@@ -1540,6 +1621,7 @@ impl Sd3Transformer {
             dt,
             mlx_gen::attention::AttentionPlan::UNBOUNDED,
             None,
+            None,
         )
     }
 
@@ -1553,6 +1635,7 @@ impl Sd3Transformer {
         dt: Dtype,
         plan: mlx_gen::attention::AttentionPlan<'_>,
         window: Option<(usize, &mlx_gen::CancelFlag)>,
+        nag: Option<Sd3Nag<'_>>,
     ) -> Result<Array> {
         let latent = latent.as_dtype(dt)?;
         let context = context.as_dtype(dt)?;
@@ -1563,6 +1646,19 @@ impl Sd3Transformer {
         let temb = self.time_text_embed.forward(timestep, pooled)?;
         // 3. project the joint context to hidden width.
         let txt = self.context_embedder.forward(&context)?;
+        let layout = nag
+            .map(|nag| {
+                nag_layout(
+                    img.shape()[1],
+                    nag.positive_rows,
+                    txt.shape()[1] - nag.positive_rows,
+                )
+            })
+            .transpose()?;
+        let nag = nag.zip(layout.as_ref()).map(|(nag, layout)| AttnNag {
+            layout,
+            config: nag.config,
+        });
 
         // 4. joint blocks (Large: 38 plain; Medium MMDiT-X: 13 dual-attention + 11 plain).
         if let Some((window_size, cancel)) = window {
@@ -1606,7 +1702,7 @@ impl Sd3Transformer {
                     MlxExecPolicy::new().materialize_all([i, t])?;
                     stream.verify_materialized_window()
                 },
-                |block, (i, t), _kv, _ctx| block.forward(&i, &t, &temb, plan),
+                |block, (i, t), _kv, _ctx| block.forward_guided(&i, &t, &temb, plan, nag),
             )?;
             img = next_img;
         } else {
@@ -1620,10 +1716,10 @@ impl Sd3Transformer {
                 self.blocks.len(),
                 img,
                 txt,
-                |cur_img, cur_txt| first_block.forward(&cur_img, &cur_txt, &temb, plan),
+                |cur_img, cur_txt| first_block.forward_guided(&cur_img, &cur_txt, &temb, plan, nag),
                 |mut cur_img, mut cur_txt| {
                     for block in rest_blocks {
-                        let (i, t) = block.forward(&cur_img, &cur_txt, &temb, plan)?;
+                        let (i, t) = block.forward_guided(&cur_img, &cur_txt, &temb, plan, nag)?;
                         cur_img = i;
                         cur_txt = t;
                     }
@@ -2104,5 +2200,166 @@ mod tests {
             "streamed dense SD3 block must be quantized when runtime_quant_bits = Some(4)"
         );
         assert_eq!(blk.attn.to_out.compute_dtype(), Some(Dtype::Float32));
+    }
+}
+
+/// Normalized Attention Guidance (SW-7519): SD3.5 declares its packed rows and calls the shared op.
+/// Twin of `candle_gen_sd3::transformer::nag_tests`.
+#[cfg(test)]
+mod nag_tests {
+    use super::*;
+    use mlx_gen::testing::max_abs_diff;
+    use mlx_rs::ops::concatenate_axis;
+
+    fn config(phi: f32) -> NagConfig {
+        NagConfig {
+            negative_prompt: "blur".into(),
+            phi,
+            tau: 2.5,
+            alpha: 0.25,
+        }
+    }
+
+    #[test]
+    fn nag_layout_keeps_the_native_image_first_order() {
+        let layout = nag_layout(9, 4, 4).unwrap();
+        assert_eq!(
+            layout,
+            NagLayout::joint([
+                NagSpan::target(9),
+                NagSpan::positive(4),
+                NagSpan::negative(4),
+            ])
+            .unwrap()
+        );
+        assert_eq!(layout.target_rows(), 9);
+        assert!(nag_layout(9, 4, 0).is_err());
+    }
+
+    fn draw(shape: &[i32], seed: u64, scale: f32) -> Array {
+        let key = mlx_rs::random::key(seed).unwrap();
+        let x = mlx_rs::random::normal::<f32>(shape, None, None, Some(&key)).unwrap();
+        mlx_rs::ops::multiply(&x, Array::from_slice(&[scale], &[1])).unwrap()
+    }
+
+    fn tiny(dual_attention_layers: usize) -> (Sd3Arch, Sd3Transformer) {
+        let arch = Sd3Arch {
+            num_layers: 3,
+            num_heads: 2,
+            head_dim: 8,
+            patch_size: 2,
+            in_channels: 16,
+            out_channels: 16,
+            joint_attention_dim: 24,
+            pooled_projection_dim: 32,
+            caption_projection_dim: 16,
+            pos_embed_max_size: 8,
+            time_proj_dim: 16,
+            dual_attention_layers,
+        };
+        let mut w = Weights::empty();
+        for (i, entry) in crate::convert::expected_transformer_tensors(&arch)
+            .into_iter()
+            .enumerate()
+        {
+            let shape: Vec<i32> = entry.shape.iter().map(|&d| d as i32).collect();
+            w.insert(entry.key, draw(&shape, 100 + i as u64, 0.2));
+        }
+        let model = Sd3Transformer::from_weights(&w, &arch).unwrap();
+        (arch, model)
+    }
+
+    /// The learned proof on Large- and Medium-shaped (MMDiT-X, image-only `attn2`) stacks: NAG off is
+    /// the ordinary forward bit for bit; identical captions reproduce it; a real negative caption
+    /// moves only the image rows of a joint block, each caption reading exactly what it reads alone.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_guides_only_image_rows_of_tiny_sd3_mmdits() {
+        for dual in [0usize, 1] {
+            let (arch, model) = tiny(dual);
+            let ctx = 5i32;
+            let width = arch.joint_attention_dim as i32;
+            let latent = draw(&[1, 16, 6, 6], 1, 0.5);
+            let pos = draw(&[1, ctx, width], 2, 0.5);
+            let neg = draw(&[1, ctx, width], 3, 0.5);
+            let pooled = draw(&[1, arch.pooled_projection_dim as i32], 4, 0.5);
+            let t = Array::from_slice(&[500f32], &[1]);
+            let plan = mlx_gen::attention::AttentionPlan::UNBOUNDED;
+            let on = config(4.0);
+            let guide = Some(Sd3Nag {
+                config: &on,
+                positive_rows: ctx,
+            });
+
+            let ordinary = model
+                .forward_inference(&latent, &pos, &pooled, &t, plan, None)
+                .unwrap();
+            let off = model
+                .forward_guided(&latent, &pos, &pooled, &t, plan, None, None)
+                .unwrap();
+            assert_eq!(max_abs_diff(&off, &ordinary), 0.0, "NAG off (dual={dual})");
+
+            let same = model
+                .forward_guided(
+                    &latent,
+                    &concatenate_axis(&[&pos, &pos], 1).unwrap(),
+                    &pooled,
+                    &t,
+                    plan,
+                    None,
+                    guide,
+                )
+                .unwrap();
+            let d = max_abs_diff(&same, &ordinary);
+            assert!(d < 1e-4, "identical captions (dual={dual}): {d}");
+
+            let guided = model
+                .forward_guided(
+                    &latent,
+                    &concatenate_axis(&[&pos, &neg], 1).unwrap(),
+                    &pooled,
+                    &t,
+                    plan,
+                    None,
+                    guide,
+                )
+                .unwrap();
+            assert!(
+                max_abs_diff(&guided, &ordinary) > 1e-4,
+                "NAG moves the image"
+            );
+
+            // Block level: only image rows are guided; each caption reads its own branch.
+            let temb = model.time_text_embed.forward(&t, &pooled).unwrap();
+            let (img, _, _) = model.patch_embed.forward(&latent).unwrap();
+            let hidden = arch.hidden() as i32;
+            let p_txt = draw(&[1, 3, hidden], 5, 0.5);
+            let n_txt = draw(&[1, 2, hidden], 6, 0.5);
+            let layout = nag_layout(img.shape()[1], 3, 2).unwrap();
+            let nag = AttnNag {
+                layout: &layout,
+                config: &on,
+            };
+            let block = &model.blocks[0];
+            let (g_img, g_txt) = block
+                .forward_guided(
+                    &img,
+                    &concatenate_axis(&[&p_txt, &n_txt], 1).unwrap(),
+                    &temb,
+                    plan,
+                    Some(nag),
+                )
+                .unwrap();
+            let (p_img, p_out) = block.forward(&img, &p_txt, &temb, plan).unwrap();
+            let (_, n_out) = block.forward(&img, &n_txt, &temb, plan).unwrap();
+            let parts = g_txt.split_axis(&[3], 1).unwrap();
+            assert!(max_abs_diff(&parts[0], &p_out) < 1e-4);
+            assert!(max_abs_diff(&parts[1], &n_out) < 1e-4);
+            assert!(max_abs_diff(&g_img, &p_img) > 1e-4, "image rows are guided");
+        }
+
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::nag_tests::nag_guides_only_image_rows_of_tiny_sd3_mmdits");
     }
 }

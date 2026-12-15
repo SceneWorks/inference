@@ -30571,6 +30571,60 @@
     }
   },
   {
+    "package": "candle-gen-chroma",
+    "target": "candle_gen_chroma",
+    "target_kind": "lib",
+    "fqn": "transformer::nag_tests::nag_guides_only_image_rows_of_a_tiny_chroma_dit",
+    "source": "crates/media/candle-gen/candle-gen-chroma/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_chroma",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-fixed CPU tiny/committed learned module, retained projection, encoder, model, training or explicitly CPU real-weight parity; crates/media/candle-gen/candle-gen-chroma/src/transformer.rs::transformer::nag_tests::nag_guides_only_image_rows_of_a_tiny_chroma_dit",
+    "configuration_source": "crates/media/candle-gen/candle-gen-chroma/src/transformer.rs::transformer::nag_tests::nag_guides_only_image_rows_of_a_tiny_chroma_dit",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-chroma/src/transformer.rs::transformer::nag_tests::nag_guides_only_image_rows_of_a_tiny_chroma_dit/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-chroma/src/transformer.rs::transformer::nag_tests::nag_guides_only_image_rows_of_a_tiny_chroma_dit",
+      "requirements": []
+    }
+  },
+  {
     "package": "candle-gen-clip",
     "target": "candle_gen_clip",
     "target_kind": "lib",
@@ -57181,6 +57235,60 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-iris/tests/train_tape_memory.rs::train_tape_memory::the_folded_tape_keeps_a_fraction_of_the_plain_chains",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-iris",
+    "target": "candle_gen_iris",
+    "target_kind": "lib",
+    "fqn": "dit::tests::nag_guides_only_image_rows_of_the_tiny_iris_dit",
+    "source": "crates/media/candle-gen/candle-gen-iris/src/dit.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_iris",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed miniature Iris-3B backbone CPU fixture; crates/media/candle-gen/candle-gen-iris/src/dit.rs::dit::tests::nag_guides_only_image_rows_of_the_tiny_iris_dit",
+    "configuration_source": "crates/media/candle-gen/candle-gen-iris/src/dit.rs::dit::tests::nag_guides_only_image_rows_of_the_tiny_iris_dit",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-iris/src/dit.rs::dit::tests::nag_guides_only_image_rows_of_the_tiny_iris_dit/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-iris/src/dit.rs::dit::tests::nag_guides_only_image_rows_of_the_tiny_iris_dit",
       "requirements": []
     }
   },
@@ -126007,6 +126115,60 @@
     }
   },
   {
+    "package": "candle-gen-sd3",
+    "target": "candle_gen_sd3",
+    "target_kind": "lib",
+    "fqn": "transformer::nag_tests::nag_guides_only_image_rows_of_tiny_sd3_mmdits",
+    "source": "crates/media/candle-gen/candle-gen-sd3/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_sd3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Tiny/committed SD3.5 UNet-equivalent MMDiT/dual-attention/CLIP/VAE/adapter/train/perceptual learned fixtures CPU; crates/media/candle-gen/candle-gen-sd3/src/transformer.rs::transformer::nag_tests::nag_guides_only_image_rows_of_tiny_sd3_mmdits",
+    "configuration_source": "crates/media/candle-gen/candle-gen-sd3/src/transformer.rs::transformer::nag_tests::nag_guides_only_image_rows_of_tiny_sd3_mmdits",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-sd3/src/transformer.rs::transformer::nag_tests::nag_guides_only_image_rows_of_tiny_sd3_mmdits/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-sd3/src/transformer.rs::transformer::nag_tests::nag_guides_only_image_rows_of_tiny_sd3_mmdits",
+      "requirements": []
+    }
+  },
+  {
     "package": "candle-gen-sdxl",
     "target": "candle_gen_sdxl",
     "target_kind": "lib",
@@ -184205,6 +184367,36 @@
     }
   },
   {
+    "package": "mlx-gen-chroma",
+    "target": "mlx_gen_chroma",
+    "target_kind": "lib",
+    "fqn": "transformer::nag_tests::nag_guides_the_tiny_chroma_dit",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Committed tiny diffusers ChromaTransformer2DModel fixture (tests/fixtures/chroma_tiny_weights.safetensors) with seeded caption and latent draws; crates/media/mlx-gen/mlx-gen-chroma/src/transformer.rs::transformer::nag_tests::nag_guides_the_tiny_chroma_dit",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_chroma",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-chroma/src/transformer.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-chroma/src/transformer.rs::transformer::nag_tests::nag_guides_the_tiny_chroma_dit"
+    }
+  },
+  {
     "package": "mlx-gen-clip",
     "target": "integration",
     "target_kind": "test",
@@ -206630,6 +206822,36 @@
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/mlx-gen/mlx-gen-iris/src/train/model.rs::train::model::block_swap_tests::streamed_1_block_adapter_matches_resident_checkpointed_grads",
       "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-iris",
+    "target": "mlx_gen_iris",
+    "target_kind": "lib",
+    "fqn": "dit::nag_tests::nag_guides_only_image_rows_of_the_tiny_iris_dit",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Committed miniature Iris-3B backbone fixture (tests/fixtures/tiny-snapshot/iris) with seeded caption and pixel draws; crates/media/mlx-gen/mlx-gen-iris/src/dit.rs::dit::nag_tests::nag_guides_only_image_rows_of_the_tiny_iris_dit",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_iris",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-iris/src/dit.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-iris/src/dit.rs::dit::nag_tests::nag_guides_only_image_rows_of_the_tiny_iris_dit"
     }
   },
   {
@@ -267636,6 +267858,36 @@
     }
   },
   {
+    "package": "mlx-gen-sd3",
+    "target": "mlx_gen_sd3",
+    "target_kind": "lib",
+    "fqn": "transformer::nag_tests::nag_guides_only_image_rows_of_tiny_sd3_mmdits",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Source-built tiny SD3.5 MMDiT and MMDiT-X transformers from seeded random weights over the converter tensor inventory; crates/media/mlx-gen/mlx-gen-sd3/src/transformer.rs::transformer::nag_tests::nag_guides_only_image_rows_of_tiny_sd3_mmdits",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_sd3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-sd3/src/transformer.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/src/transformer.rs::transformer::nag_tests::nag_guides_only_image_rows_of_tiny_sd3_mmdits@4824d4d89889dfc5766a7867f341e6170cb8f799202ec8eabf98828c00a0b8a9"
+    }
+  },
+  {
     "package": "mlx-gen-sdxl",
     "target": "integration",
     "target_kind": "test",
@@ -323155,6 +323407,36 @@
     }
   },
   {
+    "package": "mlx-gen-ideogram",
+    "target": "mlx_gen_ideogram",
+    "target_kind": "lib",
+    "fqn": "transformer::model::tests::nag_guides_only_image_rows_of_a_tiny_ideogram_dit",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Source-built tiny Ideogram 4 and 4.6 DiT safetensors snapshots from deterministic weights; crates/media/mlx-gen/mlx-gen-ideogram/src/transformer/model.rs::transformer::model::tests::nag_guides_only_image_rows_of_a_tiny_ideogram_dit",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_ideogram",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-ideogram/src/transformer/model.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ideogram/src/transformer/model.rs::transformer::model::tests::nag_guides_only_image_rows_of_a_tiny_ideogram_dit"
+    }
+  },
+  {
     "package": "candle-gen-ideogram",
     "target": "integration",
     "target_kind": "test",
@@ -323454,5 +323736,59 @@
       ]
     },
     "required_cuda_physical_index": 1
+  },
+  {
+    "package": "candle-gen-ideogram",
+    "target": "candle_gen_ideogram",
+    "target_kind": "lib",
+    "fqn": "transformer::model::nag_tests::nag_guides_only_image_rows_of_a_tiny_ideogram_dit",
+    "source": "crates/media/candle-gen/candle-gen-ideogram/src/transformer/model.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_ideogram",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-built tiny Ideogram 4 and 4.6 DiTs from random weights written to a temporary safetensors component, CPU; crates/media/candle-gen/candle-gen-ideogram/src/transformer/model.rs::transformer::model::nag_tests::nag_guides_only_image_rows_of_a_tiny_ideogram_dit",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/src/transformer/model.rs::transformer::model::nag_tests::nag_guides_only_image_rows_of_a_tiny_ideogram_dit",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-ideogram/src/transformer/model.rs::transformer::model::nag_tests::nag_guides_only_image_rows_of_a_tiny_ideogram_dit/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-ideogram/src/transformer/model.rs::transformer::model::nag_tests::nag_guides_only_image_rows_of_a_tiny_ideogram_dit",
+      "requirements": []
+    }
   }
 ]

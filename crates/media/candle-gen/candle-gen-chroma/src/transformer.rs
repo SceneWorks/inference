@@ -25,8 +25,12 @@
 //! to the plain dense biased load (dense tier, unchanged) — see [`crate::quant`]. The T5-XXL encoder
 //! and VAE ship dense in every tier, so only the DiT threads through the packed seam.
 
+use candle_gen::attention::{attend_nag, AttnInputs, AttnPolicy};
 use candle_gen::candle_core::{DType, Device, Result, Tensor, D};
 use candle_gen::candle_nn::{ops::softmax_last_dim, rms_norm, Module, RmsNorm, VarBuilder};
+use candle_gen::gen_core::attention_budget::AttentionPlan;
+use candle_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
+use candle_gen::gen_core::NagConfig;
 
 use crate::config::ChromaTransformerConfig;
 use crate::quant::QLinear;
@@ -123,11 +127,120 @@ fn attention(
     k: &Tensor,
     v: &Tensor,
     head_dim: usize,
+    call: AttnCall<'_>,
+) -> candle_gen::Result<Tensor> {
+    let o = match call.nag {
+        // NAG (SW-7519): the shared op runs both prompt branches over the packed rows.
+        Some(nag) => attend_nag(
+            "chroma",
+            AttnInputs::new(q, k, v).with_nag(nag.attn),
+            AttnPolicy::dense().with_plan(
+                AttentionPlan::budgeted(candle_gen::attention::attention_budget_from_usize(
+                    call.scores_budget,
+                ))
+                .with_cancel(call.cancel),
+            ),
+        )?,
+        None => {
+            let scale = (head_dim as f64).powf(-0.5);
+            candle_gen::sdpa_budgeted_bhsd(
+                q,
+                k,
+                v,
+                scale,
+                None,
+                softmax_last_dim,
+                call.scores_budget,
+            )? // [B,H,S,head_dim]
+        }
+    };
+    Ok(candle_gen::qkv::merge_heads(&o)?)
+}
+
+/// What one joint attention call of a forward needs besides its operands.
+#[derive(Clone, Copy)]
+struct AttnCall<'a> {
     scores_budget: usize,
+    cancel: &'a candle_gen::gen_core::CancelFlag,
+    nag: Option<NagRows<'a>>,
+}
+
+/// Normalized Attention Guidance (SW-7519) for one Chroma forward. The text stream carries the
+/// positive caption rows followed by the negative caption rows; every joint attention call packs
+/// `[positive text, image, negative text]` and declares it with [`nag_layout`].
+#[derive(Clone, Copy)]
+pub(crate) struct ChromaNag<'a> {
+    pub(crate) config: &'a NagConfig,
+    /// Rows of the positive caption at the head of the text stream.
+    pub(crate) positive_rows: usize,
+}
+
+#[derive(Clone, Copy)]
+struct NagRows<'a> {
+    attn: AttnNag<'a>,
+    positive_rows: usize,
+}
+
+/// The packed joint rows of a NAG forward: positive caption, generated image (the only guided
+/// rows), negative caption. T5 text sits at the RoPE origin, so neither caption needs a shift.
+pub(crate) fn nag_layout(positive: usize, image: usize, negative: usize) -> Result<NagLayout> {
+    NagLayout::joint([
+        NagSpan::positive(positive),
+        NagSpan::target(image),
+        NagSpan::negative(negative),
+    ])
+    .map_err(|err| candle_gen::candle_core::Error::Msg(err.to_string()))
+}
+
+/// Join the text and image rows along `axis` in attention order: `[text, image]`, or with NAG
+/// `[positive text, image, negative text]`.
+fn join_rows(
+    text: &Tensor,
+    image: &Tensor,
+    axis: usize,
+    nag: Option<NagRows<'_>>,
 ) -> Result<Tensor> {
-    let scale = (head_dim as f64).powf(-0.5);
-    let o = candle_gen::sdpa_budgeted_bhsd(q, k, v, scale, None, softmax_last_dim, scores_budget)?; // [B,H,S,head_dim]
-    candle_gen::qkv::merge_heads(&o)
+    match nag {
+        None => Tensor::cat(&[text, image], axis),
+        Some(nag) => {
+            let p = nag.positive_rows;
+            let negative = text.dim(axis)? - p;
+            Tensor::cat(
+                &[
+                    &text.narrow(axis, 0, p)?,
+                    image,
+                    &text.narrow(axis, p, negative)?,
+                ],
+                axis,
+            )
+        }
+    }
+}
+
+/// Inverse of [`join_rows`] on `[B, S, inner]`: `(text, image)`.
+fn split_rows(
+    joint: &Tensor,
+    text_rows: usize,
+    image_rows: usize,
+    nag: Option<NagRows<'_>>,
+) -> Result<(Tensor, Tensor)> {
+    match nag {
+        None => Ok((
+            joint.narrow(1, 0, text_rows)?,
+            joint.narrow(1, text_rows, image_rows)?,
+        )),
+        Some(nag) => {
+            let p = nag.positive_rows;
+            let text = Tensor::cat(
+                &[
+                    &joint.narrow(1, 0, p)?,
+                    &joint.narrow(1, p + image_rows, text_rows - p)?,
+                ],
+                1,
+            )?;
+            Ok((text, joint.narrow(1, p, image_rows)?))
+        }
+    }
 }
 
 /// gelu-tanh feed-forward `lin2(gelu(lin1(x)))` (diffusers FLUX `FeedForward`, `net.0.proj` /
@@ -332,8 +445,8 @@ impl DoubleAttn {
         hidden: &Tensor,
         encoder: &Tensor,
         rope: &RopeTable,
-        scores_budget: usize,
-    ) -> Result<(Tensor, Tensor)> {
+        call: AttnCall<'_>,
+    ) -> candle_gen::Result<(Tensor, Tensor)> {
         let (h, hd) = (self.heads, self.head_dim);
         let q = to_heads(&self.to_q.forward(hidden)?, h, hd, Some(&self.norm_q))?;
         let k = to_heads(&self.to_k.forward(hidden)?, h, hd, Some(&self.norm_k))?;
@@ -351,14 +464,13 @@ impl DoubleAttn {
             Some(&self.norm_added_k),
         )?;
         let ev = to_heads(&self.add_v.forward(encoder)?, h, hd, None)?;
-        // Concatenate [text, image] along the sequence axis (matches the RoPE id order).
-        let q = rope.apply(&Tensor::cat(&[&eq, &q], 2)?)?;
-        let k = rope.apply(&Tensor::cat(&[&ek, &k], 2)?)?;
-        let v = Tensor::cat(&[&ev, &v], 2)?;
-        let out = attention(&q, &k, &v, hd, scores_budget)?; // [B, St+Si, inner]
-        let st = encoder.dim(1)?;
-        let txt = out.narrow(1, 0, st)?;
-        let img = out.narrow(1, st, hidden.dim(1)?)?;
+        // Concatenate [text, image] along the sequence axis (matches the RoPE id order); with NAG
+        // `[positive text, image, negative text]`.
+        let q = rope.apply(&join_rows(&eq, &q, 2, call.nag)?)?;
+        let k = rope.apply(&join_rows(&ek, &k, 2, call.nag)?)?;
+        let v = join_rows(&ev, &v, 2, call.nag)?;
+        let out = attention(&q, &k, &v, hd, call)?; // [B, St+Si, inner]
+        let (txt, img) = split_rows(&out, encoder.dim(1)?, hidden.dim(1)?, call.nag)?;
         Ok((
             self.to_out.forward(&img.contiguous()?)?,
             self.to_add_out.forward(&txt.contiguous()?)?,
@@ -411,14 +523,12 @@ impl DoubleBlock {
         encoder: &Tensor,
         temb: &Tensor,
         rope: &RopeTable,
-        scores_budget: usize,
-    ) -> Result<(Tensor, Tensor)> {
+        call: AttnCall<'_>,
+    ) -> candle_gen::Result<(Tensor, Tensor)> {
         let norm_hidden = ln_modulate(hidden, &row(temb, 1)?, &row(temb, 0)?)?;
         let norm_encoder = ln_modulate(encoder, &row(temb, 7)?, &row(temb, 6)?)?;
 
-        let (attn_img, attn_txt) =
-            self.attn
-                .forward(&norm_hidden, &norm_encoder, rope, scores_budget)?;
+        let (attn_img, attn_txt) = self.attn.forward(&norm_hidden, &norm_encoder, rope, call)?;
 
         // image stream.
         let hidden = gated(hidden, &row(temb, 2)?, &attn_img)?;
@@ -473,7 +583,12 @@ impl SingleAttn {
         })
     }
 
-    fn forward(&self, x: &Tensor, rope: &RopeTable, scores_budget: usize) -> Result<Tensor> {
+    fn forward(
+        &self,
+        x: &Tensor,
+        rope: &RopeTable,
+        call: AttnCall<'_>,
+    ) -> candle_gen::Result<Tensor> {
         let (q, k, v) = (
             self.to_q.forward(x)?,
             self.to_k.forward(x)?,
@@ -505,7 +620,7 @@ impl SingleAttn {
             },
             &spec,
         )?;
-        attention(&heads.q, &heads.k, &heads.v, self.head_dim, scores_budget)
+        attention(&heads.q, &heads.k, &heads.v, self.head_dim, call)
     }
 
     fn visit_adaptable_mut(
@@ -550,15 +665,15 @@ impl SingleBlock {
         hidden: &Tensor,
         temb: &Tensor,
         rope: &RopeTable,
-        scores_budget: usize,
-    ) -> Result<Tensor> {
+        call: AttnCall<'_>,
+    ) -> candle_gen::Result<Tensor> {
         let norm_hidden = ln_modulate(hidden, &row(temb, 1)?, &row(temb, 0)?)?;
         let mlp = self.proj_mlp.forward(&norm_hidden)?.gelu()?;
-        let attn = self.attn.forward(&norm_hidden, rope, scores_budget)?;
+        let attn = self.attn.forward(&norm_hidden, rope, call)?;
         let proj = self
             .proj_out
             .forward(&Tensor::cat(&[&attn, &mlp], D::Minus1)?)?;
-        gated(hidden, &row(temb, 2)?, &proj)
+        Ok(gated(hidden, &row(temb, 2)?, &proj)?)
     }
 
     fn visit_adaptable_mut(
@@ -767,6 +882,31 @@ impl ChromaTransformer {
         attn_scores_budget: Option<usize>,
         cancel: &candle_gen::gen_core::CancelFlag,
     ) -> candle_gen::Result<Tensor> {
+        self.forward_guided(
+            hidden,
+            encoder,
+            pooled,
+            rope,
+            attn_scores_budget,
+            cancel,
+            None,
+        )
+    }
+
+    /// [`Self::forward_prepared_with_memory`] with optional NAG (SW-7519). With `nag`, `encoder`
+    /// holds the positive caption rows followed by the negative ones and `rope` covers
+    /// `[positive text, image, negative text]` ([`crate::rope::build_for_nag`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_guided(
+        &self,
+        hidden: &Tensor,
+        encoder: &Tensor,
+        pooled: &Tensor,
+        rope: &RopeTable,
+        attn_scores_budget: Option<usize>,
+        cancel: &candle_gen::gen_core::CancelFlag,
+        nag: Option<ChromaNag<'_>>,
+    ) -> candle_gen::Result<Tensor> {
         let scores_budget = attn_scores_budget.unwrap_or(candle_gen::ATTN_SCORES_BUDGET);
         let mut hidden = self.x_embedder.forward(&hidden.to_dtype(DType::F32)?)?;
         let mut encoder = self
@@ -774,6 +914,28 @@ impl ChromaTransformer {
             .forward(&encoder.to_dtype(DType::F32)?)?;
 
         let st = encoder.dim(1)?;
+        let si = hidden.dim(1)?;
+        let layout = nag
+            .map(|nag| {
+                let negative = st.checked_sub(nag.positive_rows).ok_or_else(|| {
+                    candle_gen::CandleError::Msg(
+                        "chroma: NAG positive caption rows exceed the text stream".into(),
+                    )
+                })?;
+                Ok::<_, candle_gen::CandleError>(nag_layout(nag.positive_rows, si, negative)?)
+            })
+            .transpose()?;
+        let call = AttnCall {
+            scores_budget,
+            cancel,
+            nag: nag.zip(layout.as_ref()).map(|(nag, layout)| NagRows {
+                attn: AttnNag {
+                    layout,
+                    config: nag.config,
+                },
+                positive_rows: nag.positive_rows,
+            }),
+        };
         let n_single = self.cfg.num_single_layers;
         let img_offset = 3 * n_single;
         let txt_offset = img_offset + 6 * self.cfg.num_layers;
@@ -801,10 +963,10 @@ impl ChromaTransformer {
                     let img = rows(pooled, img_offset + 6 * i, 6)?;
                     let txt = rows(pooled, txt_offset + 6 * i, 6)?;
                     let temb = Tensor::cat(&[&img, &txt], 1)?;
-                    Ok(block.forward(&cur_hid, &cur_enc, &temb, rope, scores_budget)?)
+                    block.forward(&cur_hid, &cur_enc, &temb, rope, call)
                 },
             )?;
-            let joint_in = Tensor::cat(&[&enc_out, &hid_out], 1)?;
+            let joint_in = join_rows(&enc_out, &hid_out, 1, call.nag)?;
             let (joint_out, _diag) = candle_gen::block_stack::run_streamed(
                 &streamed.stack,
                 &streamed.device,
@@ -823,7 +985,7 @@ impl ChromaTransformer {
                 },
                 |block, cur_joint, _kv, ctx| {
                     let temb = rows(pooled, 3 * ctx.local_index, 3)?;
-                    Ok(block.forward(&cur_joint, &temb, rope, scores_budget)?)
+                    block.forward(&cur_joint, &temb, rope, call)
                 },
             )?;
             joint_out
@@ -832,22 +994,21 @@ impl ChromaTransformer {
                 let img = rows(pooled, img_offset + 6 * i, 6)?;
                 let txt = rows(pooled, txt_offset + 6 * i, 6)?;
                 let temb = Tensor::cat(&[&img, &txt], 1)?; // [B,12,inner]
-                let (e, h) = block.forward(&hidden, &encoder, &temb, rope, scores_budget)?;
+                let (e, h) = block.forward(&hidden, &encoder, &temb, rope, call)?;
                 encoder = e;
                 hidden = h;
             }
 
-            let mut joint = Tensor::cat(&[&encoder, &hidden], 1)?; // [B, St+Si, inner]
+            let mut joint = join_rows(&encoder, &hidden, 1, call.nag)?; // [B, St+Si, inner]
             for (i, block) in self.single_blocks.iter().enumerate() {
                 let temb = rows(pooled, 3 * i, 3)?;
-                joint = block.forward(&joint, &temb, rope, scores_budget)?;
+                joint = block.forward(&joint, &temb, rope, call)?;
             }
             joint
         };
 
         // Drop the text tokens; pruned `norm_out` (shift, scale = pooled[-2:]); proj_out.
-        let si = joint.dim(1)? - st;
-        let hidden = joint.narrow(1, st, si)?;
+        let (_, hidden) = split_rows(&joint, st, si, call.nag)?;
         let n = self.cfg.mod_index_len();
         let no = rows(pooled, n - 2, 2)?;
         let hidden = ln_modulate(&hidden, &row(&no, 1)?, &row(&no, 0)?)?;
@@ -1100,5 +1261,321 @@ mod sw6129_adaln_route_tests {
                 Tensor::cat(&[&a.unwrap(), &b.unwrap()], 1).unwrap()
             },
         );
+    }
+}
+
+/// Normalized Attention Guidance (SW-7519): Chroma declares its packed rows and calls the shared op.
+#[cfg(test)]
+mod nag_tests {
+    use super::*;
+    use candle_gen::gen_core::nag::NagLayout;
+
+    fn config(phi: f32) -> NagConfig {
+        NagConfig {
+            negative_prompt: "blur".into(),
+            phi,
+            tau: 2.5,
+            alpha: 0.25,
+        }
+    }
+
+    fn values(x: &Tensor) -> Vec<f32> {
+        x.flatten_all().unwrap().to_vec1().unwrap()
+    }
+
+    fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
+        (a - b)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar()
+            .unwrap()
+    }
+
+    #[test]
+    fn nag_layout_labels_caption_branches() {
+        assert_eq!(
+            nag_layout(5, 16, 3).unwrap(),
+            NagLayout::joint([
+                NagSpan::positive(5),
+                NagSpan::target(16),
+                NagSpan::negative(3),
+            ])
+            .unwrap()
+        );
+        assert_eq!(nag_layout(5, 16, 3).unwrap().target_rows(), 16);
+        // No negative rows is not a NAG call.
+        assert!(nag_layout(5, 16, 0).is_err());
+    }
+
+    #[test]
+    fn nag_rope_keeps_each_caption_at_the_origin_and_the_image_grid() {
+        let cfg = ChromaTransformerConfig::default();
+        let (p, n, h2, w2) = (3, 2, 2, 3);
+        let dev = Device::Cpu;
+        let nag = crate::rope::build_for_nag(&cfg, p, n, h2, w2, &dev).unwrap();
+        let alone = crate::rope::build_for(&cfg, p, h2, w2, &dev).unwrap();
+        let negative = crate::rope::build_for(&cfg, n, h2, w2, &dev).unwrap();
+        assert_eq!(nag.cos.dims(), &[p + h2 * w2 + n, 64]);
+        for (table, own_p, own_n) in [
+            (&nag.cos, &alone.cos, &negative.cos),
+            (&nag.sin, &alone.sin, &negative.sin),
+        ] {
+            assert_eq!(
+                values(&table.narrow(0, 0, p + h2 * w2).unwrap()),
+                values(own_p)
+            );
+            assert_eq!(
+                values(&table.narrow(0, p + h2 * w2, n).unwrap()),
+                values(&own_n.narrow(0, 0, n).unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn joined_rows_split_back_into_streams() {
+        let dev = Device::Cpu;
+        let text = Tensor::arange(0f32, 5.0 * 2.0, &dev)
+            .unwrap()
+            .reshape((1, 5, 2))
+            .unwrap();
+        let image = Tensor::arange(100f32, 104.0, &dev)
+            .unwrap()
+            .reshape((1, 2, 2))
+            .unwrap();
+        let layout = nag_layout(3, 2, 2).unwrap();
+        let cfg = config(4.0);
+        let nag = NagRows {
+            attn: AttnNag {
+                layout: &layout,
+                config: &cfg,
+            },
+            positive_rows: 3,
+        };
+        let joint = join_rows(&text, &image, 1, Some(nag)).unwrap();
+        assert_eq!(
+            values(&joint),
+            [0., 1., 2., 3., 4., 5., 100., 101., 102., 103., 6., 7., 8., 9.]
+        );
+        let (t, i) = split_rows(&joint, 5, 2, Some(nag)).unwrap();
+        assert_eq!(values(&t), values(&text));
+        assert_eq!(values(&i), values(&image));
+        let plain = join_rows(&text, &image, 1, None).unwrap();
+        assert_eq!(
+            values(&plain),
+            values(&Tensor::cat(&[&text, &image], 1).unwrap())
+        );
+    }
+
+    /// Random tensors through the shared op as Chroma calls it: identical captions reproduce the
+    /// ordinary positive attention on every row.
+    #[test]
+    fn equal_captions_reproduce_ordinary_attention() {
+        let dev = Device::Cpu;
+        let (h, hd, p, si) = (2, 8, 3, 5);
+        let text = Tensor::randn(0f32, 1.0, (1, h, p, hd), &dev).unwrap();
+        let image = Tensor::randn(0f32, 1.0, (1, h, si, hd), &dev).unwrap();
+        let both = Tensor::cat(&[&text, &text], 2).unwrap();
+        let layout = nag_layout(p, si, p).unwrap();
+        let cfg = config(4.0);
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let call = |nag| AttnCall {
+            scores_budget: usize::MAX,
+            cancel: &cancel,
+            nag,
+        };
+        let nag = NagRows {
+            attn: AttnNag {
+                layout: &layout,
+                config: &cfg,
+            },
+            positive_rows: p,
+        };
+        let joint = join_rows(&both, &image, 2, Some(nag)).unwrap();
+        let guided = attention(&joint, &joint, &joint, hd, call(Some(nag))).unwrap();
+        let plain = Tensor::cat(&[&text, &image], 2).unwrap();
+        let ordinary = attention(&plain, &plain, &plain, hd, call(None)).unwrap();
+        let (_, guided_image) = split_rows(&guided, 2 * p, si, Some(nag)).unwrap();
+        assert!(max_diff(&guided_image, &ordinary.narrow(1, p, si).unwrap()) < 1e-4);
+        assert!(
+            max_diff(
+                &guided.narrow(1, 0, p).unwrap(),
+                &ordinary.narrow(1, 0, p).unwrap()
+            ) < 1e-6
+        );
+    }
+
+    fn tiny() -> (ChromaTransformerConfig, ChromaTransformer, Device) {
+        let dev = Device::Cpu;
+        let cfg = ChromaTransformerConfig {
+            in_channels: 8,
+            num_layers: 2,
+            num_single_layers: 2,
+            num_attention_heads: 2,
+            attention_head_dim: 16,
+            joint_attention_dim: 12,
+            axes_dims_rope: [4, 6, 6],
+            approximator_num_channels: 8,
+            approximator_hidden_dim: 16,
+            approximator_layers: 2,
+        };
+        let vm = candle_gen::candle_nn::VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let model = ChromaTransformer::new_gs(cfg, vb, 64).unwrap();
+        (cfg, model, dev)
+    }
+
+    /// The learned proof: NAG off is the ordinary forward bit for bit; identical captions reproduce
+    /// it through every block; a real negative caption moves only the image rows of a block, each
+    /// caption reading exactly the keys it would alone.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_guides_only_image_rows_of_a_tiny_chroma_dit() {
+        let (cfg, model, dev) = tiny();
+        let (p, n, h2, w2) = (4usize, 3usize, 2usize, 2usize);
+        let si = h2 * w2;
+        let hidden = Tensor::randn(0f32, 0.5, (1, si, cfg.in_channels), &dev).unwrap();
+        let pos = Tensor::randn(0f32, 0.5, (1, p, cfg.joint_attention_dim), &dev).unwrap();
+        let neg = Tensor::randn(0f32, 0.5, (1, n, cfg.joint_attention_dim), &dev).unwrap();
+        let t = Tensor::full(0.5f32, 1, &dev).unwrap();
+        let pooled = model.pooled_temb(&t).unwrap();
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let rope = crate::rope::build_for(&cfg, p, h2, w2, &dev).unwrap();
+        let cfg_on = config(4.0);
+
+        // NAG off: the guided entry without a declaration is the ordinary forward.
+        let ordinary = __model_proof_output!(
+            model.forward_prepared_with_memory(&hidden, &pos, &pooled, &rope, None, &cancel)
+        )
+        .unwrap();
+        let off = model
+            .forward_guided(&hidden, &pos, &pooled, &rope, None, &cancel, None)
+            .unwrap();
+        assert_eq!(values(&off), values(&ordinary));
+
+        // Identical captions: every guided row equals its positive row.
+        let rope_same = crate::rope::build_for_nag(&cfg, p, p, h2, w2, &dev).unwrap();
+        let same = model
+            .forward_guided(
+                &hidden,
+                &Tensor::cat(&[&pos, &pos], 1).unwrap(),
+                &pooled,
+                &rope_same,
+                None,
+                &cancel,
+                Some(ChromaNag {
+                    config: &cfg_on,
+                    positive_rows: p,
+                }),
+            )
+            .unwrap();
+        assert!(max_diff(&same, &ordinary) < 1e-4, "identical captions");
+
+        // A real negative caption changes the prediction; a bounded score budget gives the same.
+        let rope_nag = crate::rope::build_for_nag(&cfg, p, n, h2, w2, &dev).unwrap();
+        let text = Tensor::cat(&[&pos, &neg], 1).unwrap();
+        let guide = Some(ChromaNag {
+            config: &cfg_on,
+            positive_rows: p,
+        });
+        let guided = model
+            .forward_guided(&hidden, &text, &pooled, &rope_nag, None, &cancel, guide)
+            .unwrap();
+        assert!(
+            max_diff(&guided, &ordinary) > 1e-4,
+            "NAG must move the image"
+        );
+        let bounded = model
+            .forward_guided(&hidden, &text, &pooled, &rope_nag, Some(17), &cancel, guide)
+            .unwrap();
+        assert!(max_diff(&bounded, &guided) < 1e-5, "bounded NAG");
+
+        // Block level: only image rows are guided; each caption reads its own branch.
+        let inner = cfg.inner_dim();
+        let x = Tensor::randn(0f32, 0.5, (1, si, inner), &dev).unwrap();
+        let ep = Tensor::randn(0f32, 0.5, (1, p, inner), &dev).unwrap();
+        let en = Tensor::randn(0f32, 0.5, (1, n, inner), &dev).unwrap();
+        let temb = rows(&pooled, 3 * cfg.num_single_layers, 12).unwrap();
+        let layout = nag_layout(p, si, n).unwrap();
+        let rows_nag = NagRows {
+            attn: AttnNag {
+                layout: &layout,
+                config: &cfg_on,
+            },
+            positive_rows: p,
+        };
+        let call = |nag| AttnCall {
+            scores_budget: usize::MAX,
+            cancel: &cancel,
+            nag,
+        };
+        let rope_n = crate::rope::build_for(&cfg, n, h2, w2, &dev).unwrap();
+        let block = &model.double_blocks[0];
+        let (enc, img) = block
+            .forward(
+                &x,
+                &Tensor::cat(&[&ep, &en], 1).unwrap(),
+                &temb,
+                &rope_nag,
+                call(Some(rows_nag)),
+            )
+            .unwrap();
+        let (enc_p, img_p) = block.forward(&x, &ep, &temb, &rope, call(None)).unwrap();
+        let (enc_n, _) = block.forward(&x, &en, &temb, &rope_n, call(None)).unwrap();
+        let (dp, dn) = (
+            max_diff(&enc.narrow(1, 0, p).unwrap(), &enc_p),
+            max_diff(&enc.narrow(1, p, n).unwrap(), &enc_n),
+        );
+        assert!(dp < 1e-4 && dn < 1e-4, "caption rows: {dp} {dn}");
+        assert!(max_diff(&img, &img_p) > 1e-4, "image rows are guided");
+
+        let single = &model.single_blocks[0];
+        let stemb = rows(&pooled, 0, 3).unwrap();
+        let joint =
+            join_rows(&Tensor::cat(&[&ep, &en], 1).unwrap(), &x, 1, Some(rows_nag)).unwrap();
+        let out = single
+            .forward(&joint, &stemb, &rope_nag, call(Some(rows_nag)))
+            .unwrap();
+        let out_p = single
+            .forward(
+                &Tensor::cat(&[&ep, &x], 1).unwrap(),
+                &stemb,
+                &rope,
+                call(None),
+            )
+            .unwrap();
+        let out_n = single
+            .forward(
+                &Tensor::cat(&[&en, &x], 1).unwrap(),
+                &stemb,
+                &rope_n,
+                call(None),
+            )
+            .unwrap();
+        assert!(
+            max_diff(
+                &out.narrow(1, 0, p).unwrap(),
+                &out_p.narrow(1, 0, p).unwrap()
+            ) < 1e-4
+        );
+        assert!(
+            max_diff(
+                &out.narrow(1, p + si, n).unwrap(),
+                &out_n.narrow(1, 0, n).unwrap()
+            ) < 1e-4
+        );
+        assert!(
+            max_diff(
+                &out.narrow(1, p, si).unwrap(),
+                &out_p.narrow(1, p, si).unwrap()
+            ) > 1e-4
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::nag_tests::nag_guides_only_image_rows_of_a_tiny_chroma_dit");
     }
 }

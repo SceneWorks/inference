@@ -364,6 +364,11 @@ impl ChromaGenerator {
         };
         let mut report = gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
         report.low_res_start = plan.low_res_start_execution_report("bf16", 2, "base_dit")?;
+        report.nag = self
+            .descriptor
+            .capabilities
+            .resolve_nag(req)?
+            .map(|nag| nag.execution_report(plan.executed_steps() as u32));
         Ok(report)
     }
 }
@@ -604,7 +609,9 @@ pub(crate) fn route_for(variant: ChromaVariant) -> gen_core::RouteRecord {
                 supports_h3_image_sampler: false,
             },
             denoiser: gen_core::ModelBinding::family_model(
-                gen_core::FamilyModelSpec::new("chroma_mmdit").with_low_res_start(),
+                gen_core::FamilyModelSpec::new("chroma_mmdit")
+                    .with_low_res_start()
+                    .with_nag(config::nag_capability(variant)),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("flux1_ae"),
@@ -870,6 +877,45 @@ mod tests {
             assert_eq!(g.descriptor().family, "chroma");
             assert_eq!(g.descriptor().backend, "candle");
             assert_eq!(g.descriptor().modality, Modality::Image);
+        }
+    }
+
+    /// SW-7519: every Chroma route advertises NAG from one declared capability; CFG must be off.
+    #[test]
+    fn nag_capability_requires_true_cfg_off_and_drives_validation() {
+        let nag = |phi: f32| gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            phi,
+            ..Default::default()
+        };
+        for variant in [ChromaVariant::Hd, ChromaVariant::Base, ChromaVariant::Flash] {
+            let caps = variant.descriptor().capabilities;
+            let capability = caps.nag.expect("chroma advertises NAG");
+            assert_eq!(capability, config::nag_capability(variant));
+            assert_eq!(capability.cfg_off_guidance, 1.0);
+            assert_eq!(capability.guidance, gen_core::NagGuidance::Cfg);
+            assert!(capability.workspace.is_some_and(|w| w.is_valid()));
+            let request = |true_cfg: Option<f32>, phi: f32| GenerationRequest {
+                prompt: "a lighthouse".into(),
+                true_cfg,
+                features: gen_core::FeatureParams {
+                    nag: Some(nag(phi)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert!(validate_request_for_variant(variant, &request(Some(1.0), 4.0)).is_ok());
+            assert!(validate_request_for_variant(variant, &request(Some(4.0), 4.0)).is_err());
+            // The default CFG decides when the request sets none: only Flash runs CFG-free.
+            assert_eq!(
+                validate_request_for_variant(variant, &request(None, 4.0)).is_ok(),
+                variant == ChromaVariant::Flash
+            );
+            // phi 0 is the exact bypass: accepted with CFG on, and nothing resolves.
+            let off = request(Some(4.0), 0.0);
+            assert!(validate_request_for_variant(variant, &off).is_ok());
+            assert!(caps.resolve_nag(&off).unwrap().is_none());
+            assert!(off.negative_conditioning_prompt(false).is_none());
         }
     }
 

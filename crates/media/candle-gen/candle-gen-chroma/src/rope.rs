@@ -98,6 +98,21 @@ pub fn build_for(
     build_rope(&joint_ids(text_len, h2, w2), cfg.axes_dims_rope, device)
 }
 
+/// The RoPE table of a NAG forward (SW-7519): `[positive text, image, negative text]`, the row order
+/// [`crate::transformer::nag_layout`] declares. Both captions sit at the origin, as each would alone.
+pub fn build_for_nag(
+    cfg: &ChromaTransformerConfig,
+    positive_len: usize,
+    negative_len: usize,
+    h2: usize,
+    w2: usize,
+    device: &Device,
+) -> Result<RopeTable> {
+    let mut ids = joint_ids(positive_len, h2, w2);
+    ids.extend(zero_text_ids(negative_len));
+    build_rope(&ids, cfg.axes_dims_rope, device)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

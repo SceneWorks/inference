@@ -404,6 +404,11 @@ impl Sd3Generator {
         let images = images_res?;
         let mut report = gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
         report.low_res_start = plan.low_res_start_execution_report("bf16", 2, "base_mmdit")?;
+        report.nag = self
+            .descriptor
+            .capabilities
+            .resolve_nag(req)?
+            .map(|nag| nag.execution_report(plan.executed_steps() as u32));
         report.step_cache = step_cache;
         Ok(report)
     }
@@ -629,7 +634,9 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 ..Default::default()
             },
             denoiser: gen_core::ModelBinding::family_model(
-                gen_core::FamilyModelSpec::new(dit_id).with_low_res_start(),
+                gen_core::FamilyModelSpec::new(dit_id)
+                    .with_low_res_start()
+                    .with_nag(variant.nag_capability()),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("sd3_vae"),
@@ -950,6 +957,51 @@ mod tests {
         assert_eq!(g.descriptor().family, "stable-diffusion-3");
         assert_eq!(g.descriptor().backend, "candle");
         assert_eq!(g.descriptor().modality, Modality::Image);
+    }
+
+    /// SW-7519: every SD3.5 route advertises NAG from its variant's declared capability; CFG must be off.
+    #[test]
+    fn nag_capability_requires_cfg_off_and_drives_validation() {
+        for variant in [Variant::Large, Variant::LargeTurbo, Variant::Medium] {
+            let caps = descriptor_for(variant).capabilities;
+            let capability = caps.nag.expect("SD3.5 advertises NAG");
+            assert_eq!(capability, variant.nag_capability());
+            assert_eq!(capability.cfg_off_guidance, 1.0);
+            assert_eq!(capability.default_guidance, variant.default_cfg());
+            let workspace = capability.workspace.expect("NAG workspace");
+            assert!(workspace.is_valid());
+            assert_eq!(workspace.max_text_tokens, 333);
+            assert_eq!(
+                workspace.hidden_size,
+                if variant == Variant::Medium {
+                    1536
+                } else {
+                    2432
+                }
+            );
+            let request = |guidance: Option<f32>, phi: f32| GenerationRequest {
+                prompt: "a lighthouse".into(),
+                guidance,
+                features: gen_core::FeatureParams {
+                    nag: Some(gen_core::NagConfig {
+                        negative_prompt: "blurry".into(),
+                        phi,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert!(validate_request_for_variant(variant, &request(Some(1.0), 4.0)).is_ok());
+            assert!(validate_request_for_variant(variant, &request(Some(4.0), 4.0)).is_err());
+            assert_eq!(
+                validate_request_for_variant(variant, &request(None, 4.0)).is_ok(),
+                variant == Variant::LargeTurbo
+            );
+            let off = request(Some(4.0), 0.0);
+            assert!(validate_request_for_variant(variant, &off).is_ok());
+            assert!(caps.resolve_nag(&off).unwrap().is_none());
+        }
     }
 
     #[test]

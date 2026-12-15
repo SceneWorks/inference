@@ -8,7 +8,10 @@ use mlx_rs::ops::split;
 use mlx_rs::Array;
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
-use mlx_gen::attention::{AttentionChunkAxis, AttentionOp, AttentionPlan, AttnMask, AttnPolicy};
+use mlx_gen::attention::{
+    AttentionChunkAxis, AttentionOp, AttentionPlan, AttnInputs, AttnMask, AttnPolicy, AttnScale,
+};
+use mlx_gen::gen_core::nag::AttnNag;
 use mlx_gen::qkv::{
     self, AttnPrepSpec, QkNormSpec, QkvSource, RopeSpec, RopeStyle, RopeTables, RotationAxes,
 };
@@ -100,6 +103,21 @@ impl Ideogram4Attention {
         mask: Option<&Array>,
         attention_plan: AttentionPlan<'_>,
     ) -> Result<Array> {
+        self.forward_guided(x, cos, sin, mask, attention_plan, None)
+    }
+
+    /// As [`Self::forward_with_attention`] over packed prompt branches (SW-7519): with `nag` the
+    /// shared op attends each branch over its own rows. The segment `mask` spans the packed rows,
+    /// so the op applies it to both branches.
+    pub(crate) fn forward_guided(
+        &self,
+        x: &Array,
+        cos: &Array,
+        sin: &Array,
+        mask: Option<&Array>,
+        attention_plan: AttentionPlan<'_>,
+        nag: Option<AttnNag<'_>>,
+    ) -> Result<Array> {
         // SC-18319 — the shared prologue. Ideogram's knob selection: fused packed QKV (knob 9),
         // per-head q/k RMSNorm after the head split (knob 1), **half-split** `rotate_half` rotation
         // over FULL-width `[B, L, head_dim]` tables (knob 2 — deliberately NOT the adjacent-pair
@@ -134,7 +152,16 @@ impl Ideogram4Attention {
         let policy = AttnPolicy::dense()
             .with_plan(attention_plan)
             .with_chunk_axis(AttentionChunkAxis::QueryRows);
-        let o = AttentionOp::attend_bhsd(&q, &k, &v, self.scale, attn_mask, policy)?;
+        let o = match nag {
+            // NAG (SW-7519): the shared op attends each prompt branch over its own rows.
+            Some(nag) => mlx_gen::nag::attend(
+                AttnInputs::new(&q, &k, &v)
+                    .with_mask(attn_mask)
+                    .with_nag(nag),
+                policy.with_scale(AttnScale::Explicit(self.scale)),
+            )?,
+            None => AttentionOp::attend_bhsd(&q, &k, &v, self.scale, attn_mask, policy)?,
+        };
         self.o.forward(&qkv::merge_heads(&o)?)
     }
 
@@ -297,6 +324,22 @@ impl Ideogram4Block {
         adaln_input: &Array,
         attention_plan: AttentionPlan<'_>,
     ) -> Result<Array> {
+        self.forward_guided(x, cos, sin, mask, adaln_input, attention_plan, None)
+    }
+
+    /// As [`Self::forward_with_attention`] over packed prompt branches (SW-7519). Modulation and
+    /// the MLP are per row, so only the attention needs the declaration.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_guided(
+        &self,
+        x: &Array,
+        cos: &Array,
+        sin: &Array,
+        mask: Option<&Array>,
+        adaln_input: &Array,
+        attention_plan: AttentionPlan<'_>,
+        nag: Option<AttnNag<'_>>,
+    ) -> Result<Array> {
         let mod_ = self.adaln_modulation.forward(adaln_input)?; // [B,1,4*hidden]
         let chunks = split(&mod_, 4, 2)?;
         let (scale_msa, gate_msa, scale_mlp, gate_mlp) =
@@ -311,7 +354,7 @@ impl Ideogram4Block {
         )?;
         let attn_out =
             self.attention
-                .forward_with_attention(&normed, cos, sin, mask, attention_plan)?;
+                .forward_guided(&normed, cos, sin, mask, attention_plan, nag)?;
         let x = mlx_gen::nn::gated_tanh(
             x,
             gate_msa,
