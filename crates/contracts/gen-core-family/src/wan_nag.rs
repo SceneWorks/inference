@@ -400,4 +400,50 @@ mod tests {
         assert_eq!(layout.target_rows(), 8);
         assert_eq!(layout.query_ranges(NagBranch::Negative), vec![12..20]);
     }
+
+    /// The SCAIL-2 query-window contract both backends share (SW-7522). MLX runs its text
+    /// cross-attention in query row blocks and sends each block to the shared op as
+    /// `query_window(start, len)`; Candle sends the whole packed sequence as one call, which is the
+    /// window covering every row. A window without a generated video row (reference, clean
+    /// history or pose rows only) has no negative-branch query, so both shared ops return the
+    /// positive result for it, never a layout error.
+    #[test]
+    fn scail2_query_windows_without_generated_rows_are_positive_only() {
+        let spans = scail2_query_spans(8, 3, 4, 1, 6);
+        let layout = cross_layout(&spans, 5, 3).unwrap();
+        assert_eq!(layout.query_window(0, 26).unwrap(), layout);
+        for block in [1, 3, 5, 7, 26] {
+            let mut start = 0;
+            while start < 26 {
+                let len = block.min(26 - start);
+                let window = layout.query_window(start, len).unwrap();
+                assert_eq!(window.query_rows(), len);
+                assert_eq!(window.key_rows(), 8, "every window sees both captions");
+                let guided = (start..start + len)
+                    .filter(|row| (12..20).contains(row))
+                    .count();
+                assert_eq!(window.target_rows(), guided, "block {block} at {start}");
+                assert_eq!(
+                    window.query_ranges(NagBranch::Negative).is_empty(),
+                    guided == 0,
+                    "block {block} at {start}"
+                );
+                start += len;
+            }
+        }
+        // Reference + clean history only: positive-only, though the stream itself has a target.
+        let history = layout.query_window(0, 12).unwrap();
+        assert_eq!(history.target_rows(), 0);
+        assert!(history.query_ranges(NagBranch::Negative).is_empty());
+        assert_eq!(
+            history
+                .query_ranges(NagBranch::Positive)
+                .iter()
+                .map(|rows| rows.len())
+                .sum::<usize>(),
+            12
+        );
+        // A whole stream without a generated row is still refused, on both backends alike.
+        assert!(cross_layout(&scail2_query_spans(8, 3, 4, 3, 6), 5, 3).is_err());
+    }
 }

@@ -1,8 +1,29 @@
-//! Mochi 1's inverted linear-quadratic flow schedule and physical video geometry.
+//! Mochi 1's inverted linear-quadratic flow schedule, physical video geometry and Normalized
+//! Attention Guidance declaration.
+//!
+//! # NAG (SW-7522)
+//!
+//! The AsymmDiT reads its T5 caption only through one joint attention per block: the visual tokens
+//! and the caption tokens are projected per stream, then attend together. NAG carries the negative
+//! caption as a second text span through the text stream (its modulation, projections, feed-forward
+//! and residuals are token-wise, so the two captions never mix outside attention) and packs every
+//! joint attention call as [`mochi_nag_layout`]:
+//!
+//! | Rows | Role |
+//! |---|---|
+//! | Generated video tokens | [`NagSpan::target`]: guided |
+//! | Positive caption tokens | [`NagSpan::positive`]: attend the video and the positive caption |
+//! | Negative caption tokens | [`NagSpan::negative`]: attend the video and the negative caption |
+//!
+//! Caption padding stays in the packed additive key mask (`-inf` on the padded keys of either
+//! caption). The pooled caption summed into the timestep embedding is global conditioning and comes
+//! from the positive caption only. Mochi's text stream has no RoPE, so no position shift is needed.
+//! NAG replaces classifier-free guidance: CFG is off at `guidance == 1.0`.
 
+use gen_core::nag::{NagLayout, NagSpan};
 use gen_core::{
     render::video::{run_video_steps, VideoDenoisePhase, VideoStep},
-    CancelFlag, Error, MemoryGeometry, Progress,
+    CancelFlag, Error, MemoryGeometry, NagCapability, NagVideoRows, NagWorkspace, Progress,
 };
 
 pub const LATENT_CHANNELS: u32 = 12;
@@ -10,8 +31,74 @@ pub const MAX_SEQUENCE_LENGTH: usize = 256;
 pub const TEXT_EMBED_DIM: usize = 4096;
 pub const SIZE_MULTIPLE: u32 = 16;
 pub const MOCHI_SHIFT: f32 = 1.0;
-const DEFAULT_STEPS: u32 = 64;
+/// Diffusers `MochiPipeline` default `guidance_scale`, the route default of both providers.
+pub const DEFAULT_GUIDANCE: f32 = 4.5;
+/// Route default denoise steps of both providers.
+pub const DEFAULT_STEPS: u32 = 64;
 const DEFAULT_FRAMES: u32 = 19;
+
+/// AsymmDiT visual stream width (`24 heads x 128`).
+const VISUAL_WIDTH: u32 = 3072;
+/// AsymmDiT visual SwiGLU hidden width (`3072 * 4 * 2 / 3`).
+const VISUAL_FF_WIDTH: u32 = 8192;
+/// AsymmDiT caption stream width (`pooled_projection_dim`).
+const CAPTION_WIDTH: u32 = 1536;
+
+/// Extra activation geometry of NAG on the AsymmDiT: the 3072-wide visual stream with its 8192-wide
+/// feed-forward, a negative caption row held as its raw T5 embedding, its mask and its 1536-wide
+/// text-stream row, at most [`MAX_SEQUENCE_LENGTH`] caption tokens, f32 activations on both backends
+/// and one token per 16 output pixels (8x VAE, 2x2 patch). It prices one frame of target rows;
+/// [`MOCHI_NAG_VIDEO_ROWS`] multiplies them by the clip's latent frames.
+pub const MOCHI_NAG_WORKSPACE: NagWorkspace = NagWorkspace {
+    hidden_size: VISUAL_WIDTH,
+    intermediate_size: VISUAL_FF_WIDTH,
+    text_embedding_width: TEXT_EMBED_DIM as u32 + 1 + CAPTION_WIDTH,
+    max_text_tokens: MAX_SEQUENCE_LENGTH as u32,
+    max_edit_text_tokens: MAX_SEQUENCE_LENGTH as u32,
+    activation_element_bytes: 4,
+    image_patch_edge: SIZE_MULTIPLE,
+};
+
+/// The temporal row law of the AsymmDiT: the causal AsymmVAE encodes the first frame alone and then
+/// six frames per latent frame, the DiT patch is one latent frame deep, and every forward carries the
+/// whole clip.
+pub const MOCHI_NAG_VIDEO_ROWS: NagVideoRows = NagVideoRows::new(6, 1);
+
+/// NAG on Mochi 1, declared by the route of both providers: the request `guidance` is true
+/// classifier-free guidance (route default [`DEFAULT_GUIDANCE`]), off at `1.0`.
+pub const fn mochi_nag_capability() -> NagCapability {
+    NagCapability::new(DEFAULT_GUIDANCE, 1.0)
+        .with_workspace(MOCHI_NAG_WORKSPACE)
+        .with_video_rows(MOCHI_NAG_VIDEO_ROWS)
+}
+
+/// The NAG receipt of a finished Mochi render on either backend: the controls `caps` resolves for
+/// `req` and the executed denoise steps (every step runs the guided forward). `None` without an
+/// active NAG.
+pub fn nag_execution_report(
+    caps: &gen_core::Capabilities,
+    req: &gen_core::GenerationRequest,
+) -> gen_core::Result<Option<gen_core::NagExecutionReport>> {
+    let steps = req.steps.unwrap_or(DEFAULT_STEPS);
+    Ok(caps
+        .resolve_nag(req)?
+        .filter(|_| steps > 0)
+        .map(|config| config.execution_report(steps)))
+}
+
+/// The packed joint attention call of one AsymmDiT block under NAG: rows
+/// `[video tokens, positive caption, negative caption]` are both the queries and the keys.
+pub fn mochi_nag_layout(
+    video_rows: usize,
+    positive_text_rows: usize,
+    negative_text_rows: usize,
+) -> gen_core::Result<NagLayout> {
+    NagLayout::joint([
+        NagSpan::target(video_rows),
+        NagSpan::positive(positive_text_rows),
+        NagSpan::negative(negative_text_rows),
+    ])
+}
 
 pub fn validate_request(
     caps: &gen_core::Capabilities,
@@ -452,6 +539,83 @@ mod tests {
                 assert_eq!(phase.retained_bytes, 16_781_312 + copies * 5_760);
             }
         }
+    }
+
+    /// SW-7522: the shared capability is CFG-off NAG at `guidance == 1.0`, refuses PAG, bypasses at
+    /// phi/alpha 0 and prices every latent frame of the clip.
+    #[test]
+    fn nag_capability_requires_cfg_off_and_prices_every_latent_frame() {
+        use gen_core::{resolve_nag, NagConfig};
+        let capability = mochi_nag_capability();
+        assert_eq!(capability.default_guidance, DEFAULT_GUIDANCE);
+        assert_eq!(capability.cfg_off_guidance, 1.0);
+        assert!(MOCHI_NAG_WORKSPACE.is_valid());
+        assert_eq!(capability.workspace, Some(MOCHI_NAG_WORKSPACE));
+        assert_eq!(capability.video, Some(MOCHI_NAG_VIDEO_ROWS));
+        let config = NagConfig {
+            negative_prompt: "blurry, distorted".into(),
+            ..Default::default()
+        };
+        let resolve =
+            |guidance, pag| resolve_nag(Some(&capability), Some(&config), guidance, &[], pag);
+        assert!(resolve(None, false).is_err(), "the route default runs CFG");
+        assert!(resolve(Some(4.5), false).is_err());
+        assert!(resolve(Some(1.0), false).unwrap().is_some());
+        assert!(resolve(Some(1.0), true).is_err(), "NAG never runs with PAG");
+        for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
+            let off = NagConfig {
+                phi,
+                alpha,
+                ..config.clone()
+            };
+            assert!(resolve_nag(Some(&capability), Some(&off), None, &[], false)
+                .unwrap()
+                .is_none());
+        }
+        // 848x480, 19 frames: 4 latent frames of 53 x 30 tokens.
+        assert_eq!(MOCHI_NAG_VIDEO_ROWS.guided_token_frames(19), 4);
+        let one_frame = MOCHI_NAG_WORKSPACE.frame_target_rows(848, 480);
+        assert_eq!(one_frame, 53 * 30);
+        assert_eq!(
+            capability.incremental_workspace_bytes(848, 480, Some(19), 1, 256, 256, 0),
+            Some(MOCHI_NAG_WORKSPACE.incremental_target_workspace_bytes(
+                4 * one_frame,
+                1,
+                256,
+                256,
+                0
+            ))
+        );
+        // A negative caption row holds at least its raw T5 row, its mask and its stream row.
+        let one_row = MOCHI_NAG_WORKSPACE.incremental_workspace_bytes(64, 64, 1, 0, 1, 0)
+            - MOCHI_NAG_WORKSPACE.incremental_workspace_bytes(64, 64, 1, 0, 0, 0);
+        assert!(one_row >= (4096 + 1 + 1536) * 4);
+    }
+
+    /// SW-7522: only the video rows are guided; each caption attends the video and only itself.
+    #[test]
+    fn nag_layout_guides_only_video_rows() {
+        use gen_core::nag::{NagBranch, NagOutput};
+        let layout = mochi_nag_layout(12, 5, 3).unwrap();
+        assert_eq!((layout.query_rows(), layout.key_rows()), (20, 20));
+        assert_eq!(layout.target_rows(), 12);
+        assert_eq!(layout.query_ranges(NagBranch::Positive), vec![0..17]);
+        assert_eq!(
+            layout.query_ranges(NagBranch::Negative),
+            vec![0..12, 17..20]
+        );
+        assert_eq!(layout.key_ranges(NagBranch::Positive), vec![0..17]);
+        assert_eq!(layout.key_ranges(NagBranch::Negative), vec![0..12, 17..20]);
+        assert_eq!(
+            layout.outputs(),
+            vec![
+                (NagOutput::Guided, 0..12),
+                (NagOutput::Positive, 12..17),
+                (NagOutput::Negative, 17..20),
+            ]
+        );
+        assert!(mochi_nag_layout(0, 5, 3).is_err(), "nothing to guide");
+        assert!(mochi_nag_layout(12, 5, 0).is_err(), "no negative caption");
     }
 
     #[derive(Debug, PartialEq)]
