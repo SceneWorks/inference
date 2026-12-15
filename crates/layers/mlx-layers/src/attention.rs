@@ -2894,6 +2894,7 @@ mod pag_rows_tests {
             }
         }
 
+        crate::model_inference_device::record_model_inference_device();
         #[cfg(feature = "model-inference-proof")]
         println!(
             "\nMODEL_INFERENCE_BODY_COMPLETED attention::pag_rows_tests::shared_pag_rows_are_bit_identical_to_the_retired_pag_prefix_split"

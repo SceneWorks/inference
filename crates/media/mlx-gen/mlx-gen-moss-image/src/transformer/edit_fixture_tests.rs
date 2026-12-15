@@ -1424,6 +1424,7 @@ fn nag_guides_video_rows_and_shares_references_with_both_branches() {
         );
     }
 
+    crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED transformer::edit_fixture_tests::nag_guides_video_rows_and_shares_references_with_both_branches"

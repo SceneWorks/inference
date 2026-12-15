@@ -538,6 +538,8 @@ mod tests {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        crate::test_metal_guard::record_model_inference_device();
         #[cfg(feature = "model-inference-proof")]
         println!(
             "\nMODEL_INFERENCE_BODY_COMPLETED attention::tests::shared_pag_span_is_bit_identical_to_the_retired_private_split"

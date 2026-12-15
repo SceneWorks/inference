@@ -3524,6 +3524,7 @@ mod tests {
             }
         }
 
+        crate::model_inference_device::record_model_inference_device();
         #[cfg(feature = "model-inference-proof")]
         println!(
             "\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition"

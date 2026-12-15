@@ -191,6 +191,7 @@ fn shared_pag_span_is_bit_identical_to_the_retired_private_t2i_split() {
         assert!(attention(&q, &k, &v, &r, &g, &cancel, false, false, Some(-1)).is_err());
     }
 
+    crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED transformer::pag_oracle_tests::shared_pag_span_is_bit_identical_to_the_retired_private_t2i_split"
@@ -246,6 +247,7 @@ fn shared_pag_span_is_bit_identical_to_the_retired_private_edit_split() {
         );
     }
 
+    crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED transformer::pag_oracle_tests::shared_pag_span_is_bit_identical_to_the_retired_private_edit_split"
