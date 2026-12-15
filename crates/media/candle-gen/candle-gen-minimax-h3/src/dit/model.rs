@@ -47,12 +47,13 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use candle_gen::candle_core::{DType, Device, Tensor};
-use candle_gen::gen_core::CancelFlag;
+use candle_gen::gen_core::nag::{AttnNag, NagLayout};
+use candle_gen::gen_core::{CancelFlag, NagConfig};
 use candle_gen::{CandleError, Result, Weights};
 
 use crate::denoise::{JointStep, JointVelocity, PackedLayout};
 use crate::dit::adaln::{AdaLnCache, AdaLnResidency, TimestepSchedule};
-use crate::dit::block::{AdaLnModulation, DitBlock};
+use crate::dit::block::{AdaLnModulation, BlockGuidance, DitBlock};
 use crate::dit::config::{MiniMaxH3DitConfig, MODALITY_NUM};
 use crate::dit::curve::CurveAdaLn;
 use crate::dit::heads::{AdaLayerNormOut, DitProjections, NormOutModulation};
@@ -626,6 +627,7 @@ impl MiniMaxH3Dit {
             cancel,
             None,
             None,
+            None,
         )?;
         // 3. The shared output norm, then the two heads over their own rows. Gathering before
         //    projecting is bit-identical to the reference's project-then-gather (both heads are
@@ -672,6 +674,7 @@ impl MiniMaxH3Dit {
         blocks: BlockModulation<'_>,
         veda: Option<(&crate::veda::VedaRuntime, usize)>,
         cancel: Option<&CancelFlag>,
+        nag: Option<AttnNag<'_>>,
         pag_perturbation: Option<(&[u32], usize)>,
         mut observe: Option<&mut LayerObserver<'_>>,
     ) -> Result<Tensor> {
@@ -702,11 +705,16 @@ impl MiniMaxH3Dit {
                         return Err(CandleError::Canceled);
                     }
                 }
-                let pag_prefix = pag_perturbation.and_then(|(layers, prefix_len)| {
-                    layers.contains(&(layer as u32)).then_some(prefix_len)
-                });
+                let guidance = match nag {
+                    Some(nag) => BlockGuidance::Nag(nag),
+                    None => BlockGuidance::Ordinary(pag_perturbation.and_then(
+                        |(layers, prefix_len)| {
+                            layers.contains(&(layer as u32)).then_some(prefix_len)
+                        },
+                    )),
+                };
                 x = match blocks {
-                    BlockModulation::Cached(cache) => block.forward_pag(
+                    BlockModulation::Cached(cache) => block.forward_guided(
                         &x,
                         cache.modulation(layer)?,
                         adaln_indices,
@@ -714,9 +722,9 @@ impl MiniMaxH3Dit {
                         tables,
                         veda.map(|(runtime, step)| (runtime, layer, step)),
                         cancel,
-                        pag_prefix,
+                        guidance,
                     )?,
-                    BlockModulation::Temb(temb) => block.forward_pag(
+                    BlockModulation::Temb(temb) => block.forward_guided(
                         &x,
                         &block.modulation(temb)?,
                         adaln_indices,
@@ -724,9 +732,9 @@ impl MiniMaxH3Dit {
                         tables,
                         veda.map(|(runtime, step)| (runtime, layer, step)),
                         cancel,
-                        pag_prefix,
+                        guidance,
                     )?,
-                    BlockModulation::CurveCoords(coords) => block.forward_pag(
+                    BlockModulation::CurveCoords(coords) => block.forward_guided(
                         &x,
                         &block.curve_modulation(coords)?,
                         adaln_indices,
@@ -734,7 +742,7 @@ impl MiniMaxH3Dit {
                         tables,
                         veda.map(|(runtime, step)| (runtime, layer, step)),
                         cancel,
-                        pag_prefix,
+                        guidance,
                     )?,
                 };
                 if let Some(observe) = observe.as_mut() {
@@ -922,6 +930,11 @@ impl MiniMaxH3Dit {
             ));
         }
         if let Some((layers, prefix_len)) = pag_perturbation {
+            if packed.nag.is_some() {
+                return Err(CandleError::Unsupported(
+                    "minimax-h3 dit: NAG cannot be combined with PAG".into(),
+                ));
+            }
             let num_blocks = self.blocks.len();
             if let Some(&bad) = layers.iter().find(|&&l| (l as usize) >= num_blocks) {
                 return Err(CandleError::Msg(format!(
@@ -968,6 +981,7 @@ impl MiniMaxH3Dit {
             blocks,
             None,
             cancel,
+            packed.nag,
             pag_perturbation,
             Some(&mut record),
         )?;
@@ -1028,6 +1042,8 @@ pub struct ImageForward<'a> {
     pub text_indices: &'a [u32],
     /// Rows the image occupies.
     pub image_indices: &'a [u32],
+    /// Roles of the packed rows when they hold a NAG request's negative prompt as well.
+    pub nag: Option<AttnNag<'a>>,
 }
 
 /// Everything one [`MiniMaxH3Dit::forward_packed`] needs besides the weights and the modulation.
@@ -1614,11 +1630,48 @@ pub struct ImageDit {
     text_indices: Vec<u32>,
     image_indices: Vec<u32>,
     conditioning_rows: usize,
+    nag: Option<PreparedNag>,
     released_bytes: usize,
     timesteps: Vec<f32>,
     has_references: bool,
     forwards: usize,
     cancel: Option<CancelFlag>,
+}
+
+/// The NAG settings and packed-row roles of one request, set by [`ImageDit::bind_negative`].
+struct PreparedNag {
+    config: NagConfig,
+    layout: NagLayout,
+}
+
+/// The negative caption of an active NAG request.
+pub(crate) struct NegativeText {
+    /// `[1, rows, text_dim]`, the conditioner's layer-50 hidden state of the whole caption.
+    pub(crate) context: Tensor,
+    /// The modality tag of every row.
+    pub(crate) tags: Vec<u32>,
+    /// Leading rows that the caption shares with the positive one: they are refined with it, and the
+    /// blocks read the positive rows ([`gen_core_h3::h3_image_nag::negative_rows`]).
+    pub(crate) shared_rows: usize,
+}
+
+impl NegativeText {
+    /// The caption made of the first `shared_rows` rows of the positive one and then `own`.
+    pub(crate) fn after_shared(
+        (positive, positive_tags): (&Tensor, &[u32]),
+        shared_rows: usize,
+        own: Tensor,
+        own_tags: &[u32],
+    ) -> Result<Self> {
+        Ok(Self {
+            context: match shared_rows {
+                0 => own,
+                rows => Tensor::cat(&[&positive.narrow(1, 0, rows)?, &own], 1)?,
+            },
+            tags: [&positive_tags[..shared_rows], own_tags].concat(),
+            shared_rows,
+        })
+    }
 }
 
 /// The request-independent half of an [`ImageDit`]: the DiT after the AdaLN precompute-and-evict,
@@ -1782,11 +1835,77 @@ impl ImageDit {
             text_indices: layout.text_indices().to_vec(),
             image_indices: layout.image_indices().to_vec(),
             conditioning_rows: layout.num_conditioning_rows(),
+            nag: None,
             released_bytes,
             timesteps,
             has_references,
             forwards: 0,
             cancel: None,
+        })
+    }
+
+    /// Append the negative caption's rows to the packed sequence, so every step is guided by
+    /// Normalized Attention Guidance. The rows already packed do not change.
+    pub(crate) fn bind_negative(
+        &mut self,
+        negative: &NegativeText,
+        config: &NagConfig,
+    ) -> Result<()> {
+        if self.nag.is_some() {
+            return Err(CandleError::Msg(
+                "minimax-h3-image dit: the request already has a negative caption".into(),
+            ));
+        }
+        let caption = self.dit.embed_context(&negative.context)?;
+        let caption_rows = caption.dim(1)?;
+        if caption_rows != negative.tags.len() {
+            return Err(CandleError::Msg(format!(
+                "minimax-h3-image dit: the negative context carries {caption_rows} rows but {} \
+                 modality tags",
+                negative.tags.len()
+            )));
+        }
+        let text = self.text_indices.len();
+        let seq = text + self.image_indices.len();
+        let (positions, layout) = gen_core_h3::h3_image_nag::negative_rows(
+            text,
+            caption_rows,
+            negative.shared_rows,
+            self.conditioning_rows - text,
+            seq - self.conditioning_rows,
+        )?;
+        let added = positions.len();
+        self.text_rows = Tensor::cat(
+            &[
+                &self.text_rows,
+                &caption.narrow(1, negative.shared_rows, added)?,
+            ],
+            1,
+        )?;
+        let tables = self
+            .dit
+            .rope
+            .tables_from_rows(&positions, &self.dit.device)?;
+        self.tables = MmRopeTables {
+            cos: Tensor::cat(&[&self.tables.cos, &tables.cos], 0)?,
+            sin: Tensor::cat(&[&self.tables.sin, &tables.sin], 0)?,
+        };
+        self.text_indices.extend(seq as u32..(seq + added) as u32);
+        self.token_tags
+            .extend_from_slice(&negative.tags[negative.shared_rows..]);
+        // Caption rows sit at the step's own timestep.
+        self.row_classes.resize(seq + added, 0);
+        self.nag = Some(PreparedNag {
+            config: config.clone(),
+            layout,
+        });
+        Ok(())
+    }
+
+    fn attn_nag(&self) -> Option<AttnNag<'_>> {
+        self.nag.as_ref().map(|nag| AttnNag {
+            layout: &nag.layout,
+            config: &nag.config,
         })
     }
 
@@ -1879,12 +1998,16 @@ impl ImageDit {
         } else {
             block
         };
-        block.forward(
+        block.forward_guided(
             hidden,
             modulation,
             &adaln_indices,
             &self.dit.rope,
             &self.tables,
+            None,
+            None,
+            self.attn_nag()
+                .map_or(BlockGuidance::Ordinary(None), BlockGuidance::Nag),
         )
     }
 
@@ -1953,6 +2076,7 @@ impl ImageDit {
             tables: &self.tables,
             text_indices: &self.text_indices,
             image_indices: &self.image_indices,
+            nag: self.attn_nag(),
         };
         self.dit.forward_image_heads_traced(
             &packed,
@@ -2970,6 +3094,10 @@ mod veda_controls_tests {
         println!("\nMODEL_INFERENCE_BODY_COMPLETED dit::model::veda_controls_tests::native_base_and_all_published_turbo_steps_reach_attention");
     }
 }
+
+#[cfg(test)]
+#[path = "nag_tests.rs"]
+mod nag_tests;
 
 #[cfg(test)]
 #[path = "pag_tests.rs"]

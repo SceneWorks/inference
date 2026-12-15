@@ -12,7 +12,7 @@
 //!
 //! 1. **conditioning** — tokenize the prompt verbatim (no chat template, no special tokens,
 //!    truncated to 4096 tokens), run H3's text-only conditioner pass over the byte-identical
-//!    `text_encoder/` (this snapshot's, or MiniMax-H3's staged as the `text_encoder` component) (`crate::model::run_conditioner`), drop it and synchronize;
+//!    `text_encoder/` (this snapshot's, or MiniMax-H3's staged as the `text_encoder` component) (`crate::model::with_conditioner`), drop it and synchronize;
 //! 2. **denoise** — map `transformer_diffusers/` (no audio tensors), evict `adaln_proj` after
 //!    projecting the six fixed timesteps' modulation ([`crate::dit::ImageDit`]), run the six-step
 //!    velocity loop ([`crate::image_pipeline::denoise_image`]) with step `i` through head `i`,
@@ -80,10 +80,11 @@ use candle_gen::gen_core::{
     SizeFloor, StepSupport, WeightsSource,
 };
 use candle_gen::{CandleError, Result};
+use gen_core_h3::h3_image_nag::{vision_prefix_rows, NegativeEdit};
 use gen_core_h3::h3_image_refmod::H3ImageStepRows;
 use gen_core_h3::h3_schedule::SigmaSchedule;
 
-use crate::dit::{ImageDit, MiniMaxH3Dit, PreparedImageDit};
+use crate::dit::{ImageDit, MiniMaxH3Dit, NegativeText, PreparedImageDit};
 use crate::image_memory_strategy::admission::WarmPlan;
 use crate::image_pipeline::{
     decoded_to_image, denoise_image_with_pag, initial_image_rows, latent_grid,
@@ -92,7 +93,7 @@ use crate::image_pipeline::{
 };
 use crate::image_vae::{MiniMaxH3ImageVae, MiniMaxH3ImageVaeEncoder, IMAGE_VAE_COMPONENT};
 use crate::model::{
-    conditioner_forward, require_component_shards, resolve_seed, run_conditioner, PhaseLog,
+    conditioner_forward, require_component_shards, resolve_seed, with_conditioner, PhaseLog,
 };
 use crate::text_encoder::MiniMaxH3Tokenizer;
 
@@ -194,7 +195,8 @@ pub(crate) fn route_image() -> gen_core::RouteRecord {
                 gen_core::FamilyDriverSpec::new(crate::drivers::h3_driver_support(
                     "candle_minimax_h3_image",
                 ))
-                .with_pag(contract::minimax_h3_image_pag_capability()),
+                .with_pag(contract::minimax_h3_image_pag_capability())
+                .with_nag(contract::minimax_h3_image_nag_capability()),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("minimax_h3_image_vae"),
@@ -429,6 +431,23 @@ struct ConditioningModels<'a> {
     encoder: Option<&'a MiniMaxH3ImageVaeEncoder>,
 }
 
+/// The prompts one conditioning phase encodes; `negative` is that of an active NAG request.
+#[derive(Clone, Copy)]
+struct Prompts<'a> {
+    positive: &'a str,
+    negative: Option<&'a str>,
+}
+
+/// One tokenized caption.
+struct Caption<'a> {
+    ids: Tensor,
+    mask: Tensor,
+    /// The modality tag of every row.
+    tags: Vec<u32>,
+    /// The vision output an edit's caption is grounded in.
+    grounded: Option<&'a crate::text_encoder::GroundedVision>,
+}
+
 /// The filesystem identity of a set of source files: each file's name and resolved target. `None`
 /// when one could not be read, which matches nothing.
 type SourceStamp = Option<Vec<(std::ffi::OsString, gen_core::core_llm::FileStatFingerprint)>>;
@@ -504,6 +523,8 @@ pub struct MiniMaxH3Image {
     /// Immutable source bytes retained in system RAM while GPU components stage by phase.
     /// Owned by this generator, so the worker's ordinary idle/model eviction releases them.
     host_weights: candle_gen::loader::host_cache::HostWeightCache,
+    /// How a NAG edit encodes its negative prompt, until SW-7517 has compared the two ways.
+    nag_negative_edit: NegativeEdit,
 }
 
 impl MiniMaxH3Image {
@@ -578,7 +599,14 @@ impl MiniMaxH3Image {
             host_weights: candle_gen::loader::host_cache::HostWeightCache::new(
                 gen_core::core_llm::available_host_memory_bytes().unwrap_or(0) / 2,
             ),
+            nag_negative_edit: NegativeEdit::default(),
         })
+    }
+
+    /// Choose how a NAG edit encodes its negative prompt. For the SW-7517 render comparison only.
+    #[doc(hidden)]
+    pub fn set_nag_negative_edit(&mut self, variant: NegativeEdit) {
+        self.nag_negative_edit = variant;
     }
 
     /// The resolved DiT's config — the staged tier directory when `LoadSpec.components` names
@@ -608,15 +636,17 @@ impl MiniMaxH3Image {
     /// `[1024, 2048]` short edge) encoded on its own latent grid, its posterior sampled with
     /// [`reference_noise`] stream 0. A component `models` does not hold is mapped, used, dropped and
     /// released in turn.
-    /// Returns the context, its per-row tags and the reference latents `[1, 24, h, w]`.
+    /// Returns the context, its per-row tags and the reference latents `[1, 24, h, w]`, and the
+    /// negative caption of a NAG request.
     fn encode_edit(
         &self,
         models: ConditioningModels<'_>,
-        prompt: &str,
+        prompts: Prompts<'_>,
         references: &[&candle_gen::gen_core::Image],
         seed: u64,
+        cancel: &gen_core::CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<ImageConditioning> {
+    ) -> Result<(ImageConditioning, Option<NegativeText>)> {
         let vision_images = references
             .iter()
             .map(|r| resize_reference(r, contract::reference_vision_size(r.width, r.height)))
@@ -642,19 +672,35 @@ impl MiniMaxH3Image {
 
         let phase = PhaseLog::start("text_encoder");
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
-        let (ids, mask, tags) = tok.encode_image_edit(prompt, &grounded.counts, &self.device)?;
-        let context = match models.conditioner {
-            Some(te) => conditioner_forward(te, &ids, &mask, Some(&grounded), on_progress)?,
-            None => run_conditioner(
-                &self.text_encoder_dir,
-                &ids,
-                &mask,
-                Some(&grounded),
-                &self.device,
-                on_progress,
-            )?,
+        let grounded_caption = |prompt: &str| -> Result<Caption<'_>> {
+            let (ids, mask, tags) =
+                tok.encode_image_edit(prompt, &grounded.counts, &self.device)?;
+            Ok(Caption {
+                ids,
+                mask,
+                tags,
+                grounded: Some(&grounded),
+            })
         };
-        drop((ids, mask, grounded));
+        let positive = grounded_caption(prompts.positive)?;
+        // With the leading positive rows that the negative caption shares.
+        let negative = prompts
+            .negative
+            .map(|prompt| -> Result<_> {
+                Ok(match self.nag_negative_edit {
+                    NegativeEdit::Full => (grounded_caption(prompt)?, 0),
+                    NegativeEdit::ReuseVision => (
+                        self.text_caption(&tok, prompt)?,
+                        vision_prefix_rows(&positive.tags),
+                    ),
+                })
+            })
+            .transpose()?;
+        let (context, negative) =
+            self.encode_captions(models.conditioner, &positive, negative, cancel, on_progress)?;
+        let tags = positive.tags;
+        drop((positive.ids, positive.mask));
+        drop(grounded);
         phase.done();
         if context.dims()[1] != tags.len() {
             return Err(CandleError::Msg(format!(
@@ -684,7 +730,55 @@ impl MiniMaxH3Image {
         drop(mapped);
         crate::dit::release_device_memory(&self.device)?;
         phase.done();
-        Ok((context, tags, latents))
+        Ok(((context, tags, latents), negative))
+    }
+
+    /// The text-to-image presentation of `prompt`.
+    fn text_caption(&self, tok: &MiniMaxH3Tokenizer, prompt: &str) -> Result<Caption<'static>> {
+        let (ids, mask) =
+            tok.encode_prompt_truncated(prompt, contract::MAX_PROMPT_TOKENS, &self.device)?;
+        Ok(Caption {
+            tags: vec![contract::TEXT_TAG as u32; ids.dim(1)?],
+            ids,
+            mask,
+            grounded: None,
+        })
+    }
+
+    /// Run the positive caption, then a NAG request's negative one with the leading positive rows
+    /// it shares, through one conditioner: `held`, or one mapped and released here.
+    fn encode_captions(
+        &self,
+        held: Option<&crate::text_encoder::MiniMaxH3TextEncoder>,
+        positive: &Caption<'_>,
+        negative: Option<(Caption<'_>, usize)>,
+        cancel: &gen_core::CancelFlag,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<(Tensor, Option<NegativeText>)> {
+        let encode = |te: &crate::text_encoder::MiniMaxH3TextEncoder| {
+            let mut forward = |caption: &Caption<'_>| {
+                let Caption { ids, mask, .. } = caption;
+                conditioner_forward(te, ids, mask, caption.grounded, on_progress)
+            };
+            let context = forward(positive)?;
+            let Some((caption, shared_rows)) = negative else {
+                return Ok((context, None));
+            };
+            if cancel.is_cancelled() {
+                return Err(CandleError::Canceled);
+            }
+            let negative = NegativeText::after_shared(
+                (&context, &positive.tags),
+                shared_rows,
+                forward(&caption)?,
+                &caption.tags,
+            )?;
+            Ok((context, Some(negative)))
+        };
+        match held {
+            Some(te) => encode(te),
+            None => with_conditioner(&self.text_encoder_dir, &self.device, encode),
+        }
     }
 
     /// The conditioning phase (step 1 of a render): the prompt through the layer-50 conditioner,
@@ -699,48 +793,47 @@ impl MiniMaxH3Image {
         seed: u64,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<ImageConditioning> {
-        self.encode_conditioning_with(
+        let prompts = Prompts {
+            positive: prompt,
+            negative: None,
+        };
+        let (conditioning, _) = self.encode_conditioning_with(
             ConditioningModels::default(),
-            prompt,
+            prompts,
             references,
             seed,
+            &gen_core::CancelFlag::default(),
             on_progress,
-        )
+        )?;
+        Ok(conditioning)
     }
 
     /// [`Self::encode_conditioning`] through the components `models` already holds (a resident
-    /// request's warm set), mapping and releasing the others for this call.
+    /// request's warm set), mapping and releasing the others for this call. The negative prompt of a
+    /// NAG request goes through the same conditioner.
     fn encode_conditioning_with(
         &self,
         models: ConditioningModels<'_>,
-        prompt: &str,
+        prompts: Prompts<'_>,
         references: &[&candle_gen::gen_core::Image],
         seed: u64,
+        cancel: &gen_core::CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<ImageConditioning> {
-        Ok(if references.is_empty() {
-            let phase = PhaseLog::start("text_encoder");
-            let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
-            let (ids, mask) =
-                tok.encode_prompt_truncated(prompt, contract::MAX_PROMPT_TOKENS, &self.device)?;
-            let context = match models.conditioner {
-                Some(te) => conditioner_forward(te, &ids, &mask, None, on_progress)?,
-                None => run_conditioner(
-                    &self.text_encoder_dir,
-                    &ids,
-                    &mask,
-                    None,
-                    &self.device,
-                    on_progress,
-                )?,
-            };
-            drop((ids, mask));
-            phase.done();
-            let n = context.dims()[1];
-            (context, vec![contract::TEXT_TAG as u32; n], Vec::new())
-        } else {
-            self.encode_edit(models, prompt, references, seed, on_progress)?
-        })
+    ) -> Result<(ImageConditioning, Option<NegativeText>)> {
+        if !references.is_empty() {
+            return self.encode_edit(models, prompts, references, seed, cancel, on_progress);
+        }
+        let phase = PhaseLog::start("text_encoder");
+        let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
+        let positive = self.text_caption(&tok, prompts.positive)?;
+        let negative = prompts
+            .negative
+            .map(|prompt| Ok::<_, CandleError>((self.text_caption(&tok, prompt)?, 0)))
+            .transpose()?;
+        let (context, negative) =
+            self.encode_captions(models.conditioner, &positive, negative, cancel, on_progress)?;
+        phase.done();
+        Ok(((context, positive.tags, Vec::new()), negative))
     }
 
     /// Cache a text-to-image dataset with one tokenizer and one host-resident conditioner.
@@ -756,7 +849,7 @@ impl MiniMaxH3Image {
         }
         let phase = PhaseLog::start("text_encoder");
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
-        let result = crate::model::with_conditioner(&self.text_encoder_dir, &self.device, |te| {
+        let result = with_conditioner(&self.text_encoder_dir, &self.device, |te| {
             let mut contexts = Vec::with_capacity(items.len());
             for (index, item) in items.iter().enumerate() {
                 if cancel.is_cancelled() {
@@ -1010,7 +1103,7 @@ impl MiniMaxH3Image {
     ) -> Result<candle_gen::gen_core::GenerationReport> {
         // Rung 4 (SW-7095): a request whose admitted selection streams the transformer blocks
         // installs the one-block window policy for this request only; the text encoder
-        // (`run_conditioner`) and the DiT load below read it.
+        // (`with_conditioner`) and the DiT load below read it.
         let _stream_request =
             crate::residency::RequestGuard::enter(req, self.load_shape, &self.device)?;
         Generator::validate(self, req)?;
@@ -1018,6 +1111,7 @@ impl MiniMaxH3Image {
             .descriptor
             .capabilities
             .resolve_pag(IMAGE_MODEL_ID, req)?;
+        let resolved_nag = self.descriptor.capabilities.resolve_nag(req)?;
         // Admission priced the references by count; re-price the admitted selection at their
         // actual sizes before any phase runs (a non-square reference outgrows the count bound).
         if let Some(context) = crate::memory_strategy::active_context() {
@@ -1155,15 +1249,19 @@ impl MiniMaxH3Image {
                 phase.done();
             }
         }
-        let (context, text_tags, native_latents) = self.encode_conditioning_with(
+        let ((context, text_tags, native_latents), negative) = self.encode_conditioning_with(
             ConditioningModels {
                 conditioner: warm.conditioner.as_ref(),
                 vision: warm.vision.as_ref(),
                 encoder: warm.encoder.as_ref(),
             },
-            &req.prompt,
+            Prompts {
+                positive: &req.prompt,
+                negative: resolved_nag.map(|nag| nag.negative_prompt.as_str()),
+            },
             &references,
             seed,
+            &req.cancel,
             on_progress,
         )?;
         // RefMod slots follow every native slot; from here on a slot is a slot.
@@ -1243,7 +1341,10 @@ impl MiniMaxH3Image {
         );
         let mut model = ImageDit::from_prepared(prepared, &layout, &context)?;
         model.set_cancel(&req.cancel);
-        drop(context);
+        if let Some((negative, nag)) = negative.as_ref().zip(resolved_nag) {
+            model.bind_negative(negative, nag)?;
+        }
+        drop((context, negative));
         let noise = initial_image_rows(latent_h, latent_w, patch, seed, &self.device)?;
         let (initial, step_rows) = slot_latents.pack(noise, seed, patch, &self.device)?;
         drop(slot_latents);
@@ -1320,6 +1421,7 @@ impl MiniMaxH3Image {
                 image,
             ]));
         report.pag = resolved_pag.as_ref().map(|pag| pag.execution_report(total));
+        report.nag = resolved_nag.map(|nag| nag.execution_report(total));
         Ok(report)
     }
 }
@@ -2169,6 +2271,7 @@ mod tests {
             sources: Default::default(),
             warm: Default::default(),
             host_weights: candle_gen::loader::host_cache::HostWeightCache::new(0),
+            nag_negative_edit: NegativeEdit::default(),
             memory_facts: None,
         };
         (tmp, model)
@@ -2239,6 +2342,7 @@ mod tests {
             load_shape: model.load_shape,
             warm: Default::default(),
             host_weights: candle_gen::loader::host_cache::HostWeightCache::new(0),
+            nag_negative_edit: NegativeEdit::default(),
             memory_facts: None,
         }
     }
@@ -2354,6 +2458,51 @@ mod tests {
 
     #[test]
     #[ignore = "model inference; explicit model-proof workflow"]
+    fn a_nag_request_encodes_both_prompts_as_separate_requests_would() {
+        let (_tmp, model) = caption_fixture();
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let encode = |negative: Option<&str>, on_progress: &mut dyn FnMut(Progress)| {
+            model.encode_conditioning_with(
+                ConditioningModels::default(),
+                Prompts {
+                    positive: "red",
+                    negative,
+                },
+                &[],
+                0,
+                &cancel,
+                on_progress,
+            )
+        };
+        let bits = |x: &Tensor| x.to_vec3::<f32>().unwrap();
+        let ((plain, ..), none) = encode(None, &mut |_| {}).unwrap();
+        assert!(none.is_none());
+        let ((positive, tags, _), negative) = encode(Some("blue red"), &mut |_| {}).unwrap();
+        let negative = negative.unwrap();
+        let (alone, alone_tags, _) = model
+            .encode_conditioning("blue red", &[], 0, &mut |_| {})
+            .unwrap();
+        assert_eq!((bits(&positive), tags), (bits(&plain), vec![1]));
+        assert_eq!(
+            (bits(&negative.context), negative.tags, negative.shared_rows),
+            (bits(&alone), alone_tags, 0)
+        );
+
+        // A cancellation during the first prompt stops before the second.
+        let mut finished = 0;
+        let cancelled = encode(Some("blue red"), &mut |progress| {
+            finished += usize::from(matches!(progress, Progress::PromptEncodingComplete));
+            cancel.cancel();
+        });
+        assert!(matches!(cancelled, Err(CandleError::Canceled)));
+        assert_eq!(finished, 1);
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED image_model::tests::a_nag_request_encodes_both_prompts_as_separate_requests_would");
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
     fn training_caption_cancellation_stops_before_the_next_item() {
         let (_tmp, model) = caption_fixture();
         let items = vec![
@@ -2418,6 +2567,7 @@ mod tests {
             sources: Default::default(),
             warm: Default::default(),
             host_weights: candle_gen::loader::host_cache::HostWeightCache::new(0),
+            nag_negative_edit: NegativeEdit::default(),
         };
         assert_eq!(image.dit_config().unwrap().patch_size, [1, 2, 2]);
         // The root has no `transformer_diffusers/`: reading it there is what failed every edit.
@@ -2449,6 +2599,85 @@ mod tests {
         spec.quantize = Some(Quant::Q8);
         let e = load_image(&spec).err().expect("q4 staged, q8 asked");
         assert!(e.to_string().contains("bits 4"), "{e}");
+    }
+
+    #[test]
+    fn nag_capability_matches_shared_contract_and_refuses_pag_cfg_and_phases() {
+        use candle_gen::gen_core::{NagConfig, NagExecutionReport, PagConfig};
+        let d = image_descriptor();
+        let capability = contract::minimax_h3_image_nag_capability();
+        assert_eq!(d.capabilities.nag, Some(capability));
+        let dit = crate::dit::MiniMaxH3DitConfig::image();
+        let workspace = capability.workspace.unwrap();
+        assert_eq!(
+            [
+                workspace.hidden_size,
+                workspace.intermediate_size,
+                workspace.text_embedding_width
+            ],
+            [
+                dit.num_attention_heads * dit.attention_head_dim,
+                dit.ffn_dim,
+                dit.text_dim
+            ]
+            .map(|n| n as u32)
+        );
+
+        let guided = |mut req: GenerationRequest| {
+            req.features.nag = Some(NagConfig {
+                negative_prompt: "blur".into(),
+                ..Default::default()
+            });
+            req
+        };
+        for guidance in [None, Some(contract::FIXED_GUIDANCE)] {
+            for mut req in [guided(request(2048, 2048)), guided(with_refs(16, 64, 64))] {
+                req.guidance = guidance;
+                validate_image_request(&d, &req).unwrap();
+                let nag = d.capabilities.resolve_nag(&req).unwrap().unwrap();
+                assert_eq!(
+                    nag.execution_report(contract::FIXED_STEPS),
+                    NagExecutionReport {
+                        phi: 4.0,
+                        tau: 2.5,
+                        alpha: 0.25,
+                        active_steps: 6,
+                    }
+                );
+            }
+        }
+        for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
+            let mut off = guided(request(2048, 2048));
+            let nag = off.features.nag.as_mut().unwrap();
+            (nag.phi, nag.alpha) = (phi, alpha);
+            validate_image_request(&d, &off).unwrap();
+            assert!(d.capabilities.resolve_nag(&off).unwrap().is_none());
+        }
+
+        type Change = fn(&mut GenerationRequest);
+        let refused: [(&str, Change); 5] = [
+            ("CFG", |r| r.guidance = Some(4.0)),
+            ("a CFG negative prompt", |r| {
+                r.negative_prompt = Some("low quality".into())
+            }),
+            ("PAG", |r| {
+                r.features.pag = Some(PagConfig {
+                    scale: 1.2,
+                    ..Default::default()
+                })
+            }),
+            ("phases", |r| {
+                r.features.phases = Some(vec![gen_core::GenerationPhase::default()])
+            }),
+            ("a blank NAG prompt", |r| {
+                r.features.nag.as_mut().unwrap().negative_prompt = " ".into()
+            }),
+        ];
+        for (what, change) in refused {
+            let mut req = guided(request(2048, 2048));
+            change(&mut req);
+            assert!(validate_image_request(&d, &req).is_err(), "{what}");
+        }
     }
 
     #[test]
