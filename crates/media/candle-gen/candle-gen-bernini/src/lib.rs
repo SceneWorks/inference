@@ -275,8 +275,11 @@ mod explicit_registry_tests {
 /// SW-7522 / SW-7521: neither Bernini route (the `bernini_renderer` videos and stills, and the full
 /// `bernini` pipeline, which also serves Bernini Image as `frames == 1`) declares a Normalized
 /// Attention Guidance (NAG) capability. The text cross-attention runs inside the shared Wan DiT
-/// (`WanTransformer::forward_packed`), which has no NAG-guided cross-attention seam, so the provider
-/// cannot guide it. The shared request validation that `Generator::validate` runs first (through
+/// (`WanTransformer::forward_packed`), which has no NAG-guided cross-attention seam yet. This is an
+/// open SW-7522 item, not a property of the architecture: Bernini attends its caption like every
+/// Wan route and can be guided once `forward_packed` takes the request's NAG, the negative prompt is
+/// encoded per prompt stream, and the multi-condition guidance collapses to one pass while NAG is
+/// active. Until then the shared request validation that `Generator::validate` runs first (through
 /// `build_bernini_render_plan`) must therefore refuse an active request with a typed `Unsupported`
 /// before any weight access, never ignore it; an inactive one (`phi` or `alpha` 0) is the unchanged
 /// ordinary path.

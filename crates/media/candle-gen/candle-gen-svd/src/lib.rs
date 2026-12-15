@@ -1640,3 +1640,66 @@ mod tests {
         );
     }
 }
+
+/// SW-7522: SVD has no text prompt: it conditions on the CLIP image embedding of its reference
+/// frame, so no attention reads a caption for NAG to guide. No route declares a NAG capability, and the shared request floor every request passes refuses an active NAG
+/// request with a typed `Unsupported` before any weight access, never ignores it. `phi` 0 or
+/// `alpha` 0 is the unchanged ordinary path.
+#[cfg(test)]
+mod nag_refusal_tests {
+    use candle_gen::gen_core::{self, FeatureParams, GenerationRequest, NagConfig};
+
+    fn with_nag(phi: f32, alpha: f32) -> GenerationRequest {
+        GenerationRequest {
+            prompt: "".into(),
+            width: 512,
+            height: 512,
+            frames: None,
+            features: FeatureParams {
+                nag: Some(NagConfig {
+                    negative_prompt: "blurry, distorted, watermark".into(),
+                    phi,
+                    tau: 2.5,
+                    alpha,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn routes_declare_no_nag_and_the_floor_refuses_active_nag() {
+        let registry = super::provider_registry().unwrap();
+        let mut routes = 0;
+        for route in registry.route_records() {
+            let id = route.route_id;
+            let capabilities = route.compute_descriptor().capabilities;
+            assert!(capabilities.nag.is_none(), "{id}");
+            for guidance in [None, Some(1.0)] {
+                let active = GenerationRequest {
+                    guidance,
+                    ..with_nag(4.0, 0.25)
+                };
+                let error = capabilities
+                    .resolve_nag(&active)
+                    .expect_err("an active NAG request must be refused");
+                assert!(
+                    matches!(error, gen_core::Error::Unsupported(_)),
+                    "{id}/{guidance:?}: typed Unsupported, got {error:?}"
+                );
+                assert!(error.to_string().contains("NAG"), "{id}: {error}");
+            }
+            for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
+                let bypass = with_nag(phi, alpha);
+                let bypass = capabilities.resolve_nag(&bypass);
+                assert!(
+                    matches!(bypass, Ok(None)),
+                    "{id}: phi {phi} alpha {alpha} is the ordinary path"
+                );
+            }
+            routes += 1;
+        }
+        assert!(routes > 0);
+    }
+}
