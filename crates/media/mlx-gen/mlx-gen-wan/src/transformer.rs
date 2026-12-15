@@ -26,9 +26,12 @@
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, Adapter, DiffPatchPart};
 use mlx_gen::array::scalar;
-use mlx_gen::attention::{AttentionBudget, AttentionOp, AttentionPlan, AttnMask, AttnPolicy};
+use mlx_gen::attention::{
+    AttentionBudget, AttentionOp, AttentionPlan, AttnInputs, AttnMask, AttnPolicy, AttnScale,
+};
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+use mlx_gen::gen_core::nag::AttnNag;
 use mlx_gen::nn::silu;
 use mlx_gen::timestep::{timestep_sincos_with_spec, SinusoidSpec};
 use mlx_gen::train::lora::LoraParams;
@@ -735,6 +738,34 @@ impl CrossAttention {
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
         self.o.forward(&out)
     }
+
+    /// [`forward`](Self::forward) with Normalized Attention Guidance: `kv` holds the cached text K/V
+    /// of both prompts on the row axis and `nag` declares their rows (see [`gen_core::nag`]). The
+    /// queries are computed once; the shared [`mlx_gen::nag::attend`] op guides them. Inference
+    /// only, so a checkpointed (training) attention refuses.
+    ///
+    /// [`gen_core::nag`]: mlx_gen::gen_core::nag
+    fn forward_nag(&self, x: &Array, kv: &(Array, Array), nag: AttnNag<'_>) -> Result<Array> {
+        if self.ckpt_sdpa {
+            return Err(Error::Unsupported(
+                "wan: NAG is inference-only and cannot run under SDPA checkpointing".into(),
+            ));
+        }
+        let (n, d) = (self.num_heads as i32, self.head_dim as i32);
+        let b = x.shape()[0];
+        let s = x.shape()[1];
+        let q = rms_norm(&self.q.forward(&bf16(x)?)?, &self.norm_q, self.eps)?
+            .reshape(&[b, s, n, d])?
+            .transpose_axes(&[0, 2, 1, 3])?;
+        let out = mlx_gen::nag::attend(
+            AttnInputs::new(&q, &kv.0, &kv.1).with_nag(nag),
+            AttnPolicy::dense()
+                .with_plan(AttentionPlan::budgeted(self.attn_budget))
+                .with_scale(AttnScale::Explicit(self.scale)),
+        )?;
+        let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
+        self.o.forward(&out)
+    }
 }
 
 #[derive(Clone)]
@@ -950,6 +981,8 @@ impl Block {
     /// [`SelfAttention::forward_causal`] over the persistent KV cache under the block-causal `mask`, with
     /// the caller's **offset** RoPE. Returns `(x_out [B, S, dim], new_k, new_v)` where `new_k`/`new_v`
     /// are this chunk's post-RoPE k / raw v `[B, n, S, d]` for the caller to append to layer `i`'s cache.
+    /// With `nag`, `kv` carries both prompts' text K/V and the text cross-attention is guided
+    /// ([`CrossAttention::forward_nag`]); self-attention and the FFN never read the negative prompt.
     #[allow(clippy::too_many_arguments)]
     fn forward_causal(
         &self,
@@ -962,6 +995,7 @@ impl Block {
         prev_v: Option<&Array>,
         mask: Option<&Array>,
         packed_attention: Option<(&mut dyn CausalPackedAttention, usize)>,
+        nag: Option<AttnNag<'_>>,
     ) -> Result<(Array, Array, Array)> {
         // adaLN-6vec modulation — identical to `forward`.
         let dim = self.self_attn.num_heads as i32 * self.self_attn.head_dim as i32;
@@ -987,7 +1021,11 @@ impl Block {
 
         // Cross-attention (reused verbatim — text context, position-independent).
         let x_cross = layer_norm(&x, Some(&self.norm3_w), Some(&self.norm3_b), self.eps)?;
-        let x = add(&x, &self.cross_attn.forward(&x_cross, kv)?)?;
+        let y = match nag {
+            Some(nag) => self.cross_attn.forward_nag(&x_cross, kv, nag)?,
+            None => self.cross_attn.forward(&x_cross, kv)?,
+        };
+        let x = add(&x, &y)?;
 
         // Gated-GELU FFN (reused verbatim).
         let x_mod = modulate(&ln(&x, self.eps)?, &e4, &e3)?;
@@ -2167,6 +2205,26 @@ impl WanTransformer {
         prev_self_kv: &[(Array, Array)],
         mask: Option<&Array>,
     ) -> Result<(Array, Vec<(Array, Array)>)> {
+        self.forward_causal_chunk_nag(tokens, t, cross_kv, cos, sin, prev_self_kv, mask, None)
+    }
+
+    /// [`forward_causal_chunk`](Self::forward_causal_chunk) with an optional Normalized Attention
+    /// Guidance declaration on every block's text cross-attention. With `Some(nag)`, each
+    /// `cross_kv[i]` holds both prompts' cached text K/V on the row axis as `nag.layout` declares, and
+    /// the chunk's tokens are the guided rows; the self-attention KV cache, the FFN and the time
+    /// modulation never read the negative prompt. `None` is exactly the unguided forward.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_causal_chunk_nag(
+        &self,
+        tokens: &Array,
+        t: f32,
+        cross_kv: &[(Array, Array)],
+        cos: &Array,
+        sin: &Array,
+        prev_self_kv: &[(Array, Array)],
+        mask: Option<&Array>,
+        nag: Option<AttnNag<'_>>,
+    ) -> Result<(Array, Vec<(Array, Array)>)> {
         let n_blocks = self.num_blocks();
         if !prev_self_kv.is_empty() && prev_self_kv.len() != n_blocks {
             return Err(Error::Msg(format!(
@@ -2219,6 +2277,7 @@ impl WanTransformer {
                         pv,
                         mask,
                         None,
+                        nag,
                     )?;
                     kv_acc.push((nk, nv));
                     Ok((xo, kv_acc))
@@ -2233,7 +2292,8 @@ impl WanTransformer {
                 Some((k, v)) => (Some(k), Some(v)),
                 None => (None, None),
             };
-            let (xo, nk, nv) = block.forward_causal(&x, &e0, kv, cos, sin, pk, pv, mask, None)?;
+            let (xo, nk, nv) =
+                block.forward_causal(&x, &e0, kv, cos, sin, pk, pv, mask, None, nag)?;
             x = xo;
             new_self_kv.push((nk, nv));
         }
@@ -2256,6 +2316,36 @@ impl WanTransformer {
         prev_self_kv: &[(Array, Array)],
         mask: Option<&Array>,
         backend: &mut dyn CausalPackedAttention,
+    ) -> Result<(Array, Vec<(Array, Array)>)> {
+        self.forward_causal_chunk_with_packed_attention_nag(
+            tokens,
+            t,
+            cross_kv,
+            cos,
+            sin,
+            prev_self_kv,
+            mask,
+            backend,
+            None,
+        )
+    }
+
+    /// [`forward_causal_chunk_with_packed_attention`](Self::forward_causal_chunk_with_packed_attention)
+    /// with the text cross-attention NAG declaration of
+    /// [`forward_causal_chunk_nag`](Self::forward_causal_chunk_nag). The packed backend owns only the
+    /// self-attention read; the guided cross-attention is unchanged by it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_causal_chunk_with_packed_attention_nag(
+        &self,
+        tokens: &Array,
+        t: f32,
+        cross_kv: &[(Array, Array)],
+        cos: &Array,
+        sin: &Array,
+        prev_self_kv: &[(Array, Array)],
+        mask: Option<&Array>,
+        backend: &mut dyn CausalPackedAttention,
+        nag: Option<AttnNag<'_>>,
     ) -> Result<(Array, Vec<(Array, Array)>)> {
         if cross_kv.len() != self.blocks.len() {
             return Err(Error::Msg(format!(
@@ -2289,6 +2379,7 @@ impl WanTransformer {
                 pv,
                 mask,
                 Some((&mut *backend, i)),
+                nag,
             )?;
             x = xo;
             new_self_kv.push((nk, nv));
