@@ -2458,44 +2458,52 @@ impl AttentionOp {
             return kernel(inputs);
         }
         // A per-query operand (mask or bias) follows the query rows: `q` holds every row, or (a
-        // pre-sliced `PagPrefix`) only the attended ones while the operand covers every output row.
+        // pre-sliced `PagPrefix`, a span without its queries) only the attended ones while the
+        // operand may cover every output row. `output_start` is where a part's rows sit in the
+        // output: the attended rows after the span follow its values.
         let output_rows = rows.output_rows();
-        let query_part = |operand: &Tensor, part: &std::ops::Range<usize>| -> Result<Tensor> {
+        let query_part = |operand: &Tensor,
+                          part: &std::ops::Range<usize>,
+                          output_start: usize|
+         -> Result<Tensor> {
             let axis = operand.rank().saturating_sub(2);
-            if operand.rank() >= 2
-                && matches!(operand.dim(axis)?, n if n == query_rows || n == output_rows)
-            {
-                Ok(operand.narrow(axis, part.start, part.len())?)
-            } else {
-                Ok(operand.clone())
+            if operand.rank() < 2 {
+                return Ok(operand.clone());
+            }
+            match operand.dim(axis)? {
+                n if n == query_rows => Ok(operand.narrow(axis, part.start, part.len())?),
+                n if n == output_rows => Ok(operand.narrow(axis, output_start, part.len())?),
+                _ => Ok(operand.clone()),
             }
         };
-        let mut attend_part = |part: &std::ops::Range<usize>| -> Result<Tensor> {
-            let q = inputs.q.narrow(2, part.start, part.len())?;
-            let mask = inputs
-                .mask
-                .as_additive()
-                .map(|m| query_part(m, part))
-                .transpose()?;
-            let bias = inputs
-                .rel_pos_bias
-                .map(|b| query_part(b, part))
-                .transpose()?;
-            let mut part_inputs = AttnInputs { q: &q, ..inputs };
-            if let Some(mask) = mask.as_ref() {
-                part_inputs.mask = AttnMask::Additive(mask);
-            }
-            part_inputs.rel_pos_bias = bias.as_ref();
-            kernel(part_inputs)
-        };
+        let mut attend_part =
+            |part: &std::ops::Range<usize>, output_start: usize| -> Result<Tensor> {
+                let q = inputs.q.narrow(2, part.start, part.len())?;
+                let mask = inputs
+                    .mask
+                    .as_additive()
+                    .map(|m| query_part(m, part, output_start))
+                    .transpose()?;
+                let bias = inputs
+                    .rel_pos_bias
+                    .map(|b| query_part(b, part, output_start))
+                    .transpose()?;
+                let mut part_inputs = AttnInputs { q: &q, ..inputs };
+                if let Some(mask) = mask.as_ref() {
+                    part_inputs.mask = AttnMask::Additive(mask);
+                }
+                part_inputs.rel_pos_bias = bias.as_ref();
+                kernel(part_inputs)
+            };
         let mut parts = Vec::with_capacity(3);
         if !rows.attended_before.is_empty() {
-            parts.push(attend_part(&rows.attended_before)?);
+            parts.push(attend_part(&rows.attended_before, 0)?);
         }
         let attended_dtype = parts.first().map(Tensor::dtype);
         let mut after = None;
         if !rows.attended_after.is_empty() {
-            after = Some(attend_part(&rows.attended_after)?);
+            let output_start = rows.attended_before.len() + rows.values.len();
+            after = Some(attend_part(&rows.attended_after, output_start)?);
         }
         let dtype = attended_dtype
             .or(after.as_ref().map(Tensor::dtype))
@@ -4480,6 +4488,108 @@ mod pag_rows_tests {
         // STG returns V whole.
         let out = run(&q, &kv, None, AttnPerturbation::StgBypass, &seen).unwrap();
         assert_eq!(flat(&out), flat(&kv));
+        assert!(seen.take().is_empty());
+    }
+
+    /// `[2, 1, n, 9]` additive mask whose row `r` is `r * 10_000` in every column.
+    fn row_mask(n: usize) -> Tensor {
+        let values = (0..2 * n * 9).map(|i| ((i / 9) % n) as f32 * 10_000.0);
+        Tensor::from_vec(values.collect::<Vec<_>>(), (2, 1, n, 9), &Device::Cpu).unwrap()
+    }
+
+    /// A span without its queries (a caller that never projects the perturbed rows' `Q`): queries
+    /// `[text 3, reference 2]` over keys `[text 3, target 4, reference 2]` give the output rows
+    /// `[text, target values, reference]`, and a per-query operand is cut by `q` row when it has
+    /// `q`'s rows and by output row when it has every output row.
+    #[test]
+    fn attend_with_kernel_takes_a_span_without_its_queries() {
+        let q = rows(2, 5, 0.0);
+        let kv = rows(2, 9, 5000.0);
+        let seen = Seen::default();
+        let span = AttnPerturbation::PagSpan(PagSpan::new(3, 4, 3).without_span_queries());
+        // The fake kernel returns its query rows `+ 1000`, plus its mask rows' first column.
+        let kernel = |rows: AttnInputs<'_>| -> Result<Tensor> {
+            seen.borrow_mut().push((
+                rows.q.dim(2)?,
+                rows.k.dim(2)?,
+                rows.mask.as_additive().map(|m| m.dim(2).unwrap()),
+            ));
+            let out = (rows.q + 1000.0)?;
+            Ok(match rows.mask.as_additive() {
+                Some(mask) => out.broadcast_add(&mask.narrow(3, 0, 1)?)?,
+                None => out,
+            })
+        };
+        // `q` rows `start..start + len` marked like the kernel, with mask rows `mask_start..`.
+        let marked = |start: usize, len: usize, mask_start: Option<usize>| {
+            let rows = (q.narrow(2, start, len).unwrap() + 1000.0).unwrap();
+            flat(&match mask_start {
+                Some(m) => rows
+                    .broadcast_add(
+                        &row_mask(m + len)
+                            .narrow(2, m, len)
+                            .unwrap()
+                            .narrow(3, 0, 1)
+                            .unwrap(),
+                    )
+                    .unwrap(),
+                None => rows,
+            })
+        };
+        for (mask, before, after) in [
+            (None, None, None),
+            (Some(row_mask(5)), Some(0), Some(3)),
+            (Some(row_mask(9)), Some(0), Some(7)),
+        ] {
+            let inputs = AttnInputs::new(&q, &kv, &kv)
+                .with_mask(mask.as_ref().map_or(AttnMask::None, AttnMask::Additive));
+            let out = AttentionOp::attend_with_kernel(
+                inputs,
+                AttnPolicy::dense().with_perturbation(span),
+                kernel,
+            )
+            .unwrap();
+            assert_eq!(out.dims(), [2, 2, 9, 4]);
+            assert_eq!(flat(&out.narrow(2, 0, 3).unwrap()), marked(0, 3, before));
+            assert_eq!(
+                flat(&out.narrow(2, 3, 4).unwrap()),
+                flat(&kv.narrow(2, 3, 4).unwrap())
+            );
+            assert_eq!(flat(&out.narrow(2, 7, 2).unwrap()), marked(3, 2, after));
+            let mask_rows = mask.as_ref().map(|_| 3);
+            assert_eq!(
+                seen.take(),
+                [(3, 9, mask_rows), (2, 9, mask_rows.map(|_| 2))]
+            );
+        }
+
+        // Without rows after it, the span is the pre-sliced trailing PagPrefix.
+        let q3 = q.narrow(2, 0, 3).unwrap();
+        let kv7 = kv.narrow(2, 0, 7).unwrap();
+        let prefix = AttentionOp::attend_with_kernel(
+            AttnInputs::new(&q3, &kv7, &kv7),
+            AttnPolicy::dense().with_perturbation(AttnPerturbation::PagPrefix { prefix_len: 3 }),
+            kernel,
+        )
+        .unwrap();
+        let spanned = AttentionOp::attend_with_kernel(
+            AttnInputs::new(&q3, &kv7, &kv7),
+            AttnPolicy::dense().with_perturbation(span),
+            kernel,
+        )
+        .unwrap();
+        assert_eq!(flat(&prefix), flat(&spanned));
+        seen.take();
+
+        // A span whose `query_start` lies past `q` is refused.
+        let past = AttnPerturbation::PagSpan(PagSpan::new(6, 1, 0).without_span_queries());
+        let err = AttentionOp::attend_with_kernel(
+            AttnInputs::new(&q, &kv, &kv),
+            AttnPolicy::dense().with_perturbation(past),
+            kernel,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("PAG span"), "{err}");
         assert!(seen.take().is_empty());
     }
 

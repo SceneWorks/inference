@@ -117,6 +117,11 @@ pub enum AttnPerturbation {
 /// span may sit at a different offset than its query rows. The span may lead, sit inside, or
 /// trail the query rows; [`AttnPerturbation::PagPrefix`] is
 /// [`PagSpan::trailing`] over a call whose query and key rows coincide.
+///
+/// A caller that skips projecting `Q` on the perturbed rows (their queries are never read) passes a
+/// `q` without them: [`PagSpan::without_span_queries`]. `q` then holds the attended rows only, those
+/// before the span followed by those after it, as a pre-sliced [`AttnPerturbation::PagPrefix`]
+/// does for its trailing case. The output still has every row, in order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PagSpan {
     /// First perturbed query row.
@@ -125,6 +130,8 @@ pub struct PagSpan {
     pub len: usize,
     /// Value row taken by query row `query_start`.
     pub value_start: usize,
+    /// `q` omits the span's query rows (see [`PagSpan::without_span_queries`]).
+    pub omits_span_queries: bool,
 }
 
 impl PagSpan {
@@ -135,7 +142,16 @@ impl PagSpan {
             query_start,
             len,
             value_start,
+            omits_span_queries: false,
         }
+    }
+
+    /// The same span over a `q` that omits its query rows: `q` holds the `query_start` attended
+    /// rows before the span, then the attended rows after it. Output row `query_start + i`
+    /// (`i < len`) is still value row `value_start + i`.
+    pub const fn without_span_queries(mut self) -> Self {
+        self.omits_span_queries = true;
+        self
     }
 
     /// Perturb the leading `len` rows, each taking its own value row.
@@ -551,7 +567,8 @@ impl PagRows {
 /// [`AttnPerturbation::StgBypass`]). [`AttnPerturbation::PagPrefix`] keeps its contract: the key
 /// rows are the sequence, and `q` holds either every row or only the `prefix_len` attended rows
 /// (callers that skip projecting `Q` on the bypassed rows). [`AttnPerturbation::PagSpan`] requires
-/// its query rows inside `q` and its value rows inside `K/V`.
+/// its query rows inside `q` (or, [`PagSpan::without_span_queries`], its `query_start` inside `q`)
+/// and its value rows inside `K/V`. The attended ranges index rows of `q`.
 pub fn plan_pag_rows(
     perturbation: AttnPerturbation,
     query_rows: usize,
@@ -587,7 +604,12 @@ pub fn plan_pag_rows(
             Ok(Some(rows))
         }
         AttnPerturbation::PagSpan(span) => {
-            let query_end = span.query_start.checked_add(span.len);
+            // Where the attended rows after the span start in `q`.
+            let query_end = if span.omits_span_queries {
+                Some(span.query_start)
+            } else {
+                span.query_start.checked_add(span.len)
+            };
             let value_end = span.value_start.checked_add(span.len);
             match (query_end, value_end) {
                 (Some(query_end), Some(value_end))
@@ -1074,10 +1096,35 @@ mod tests {
         assert!(plan(AttnPerturbation::PagSpan(PagSpan::new(2, 0, 9)), 5, 12).attends_all(5));
         assert!(plan(AttnPerturbation::PagSpan(PagSpan::leading(5)), 5, 5).bypasses_all());
 
+        // A `q` without the span's query rows: [text 3, reference 2] queries over keys
+        // [text 3, target 4, reference 2]; the reference rows attend after the target's values.
+        let omitted = AttnPerturbation::PagSpan(PagSpan::new(3, 4, 3).without_span_queries());
+        let joint = plan(omitted, 5, 9);
+        assert_eq!(joint, rows(0..3, 3..7, 3..5));
+        assert_eq!(joint.output_rows(), 9);
+        // No row after the span (the trailing pre-sliced PagPrefix), no row before it, an empty
+        // span, and every row perturbed.
+        assert_eq!(plan(omitted, 3, 9), rows(0..3, 3..7, 0..0));
+        assert_eq!(
+            plan(prefix(3), 3, 7),
+            plan(
+                AttnPerturbation::PagSpan(PagSpan::new(3, 4, 3).without_span_queries()),
+                3,
+                7
+            )
+        );
+        let lead = AttnPerturbation::PagSpan(PagSpan::leading(4).without_span_queries());
+        assert_eq!(plan(lead, 3, 7), rows(0..0, 0..4, 0..3));
+        let empty = AttnPerturbation::PagSpan(PagSpan::new(2, 0, 9).without_span_queries());
+        assert!(plan(empty, 5, 12).attends_all(5));
+        assert!(plan(lead, 0, 4).bypasses_all());
+
         for bad in [
             PagSpan::new(5, 3, 0),
             PagSpan::new(0, 3, 10),
             PagSpan::new(usize::MAX, 2, 0),
+            PagSpan::new(8, 1, 0).without_span_queries(),
+            PagSpan::new(0, 3, 10).without_span_queries(),
         ] {
             let err = plan_pag_rows(AttnPerturbation::PagSpan(bad), 7, 12).unwrap_err();
             assert!(err.to_string().contains("PAG span"), "{err}");
