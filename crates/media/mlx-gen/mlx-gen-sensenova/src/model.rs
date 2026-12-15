@@ -932,7 +932,7 @@ impl Generator for SenseNova {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))?
+        self.generate_with_report(req, on_progress)?
             .output
             .ok_or_else(|| {
                 gen_core::Error::Msg(format!(
@@ -940,6 +940,16 @@ impl Generator for SenseNova {
                     self.descriptor.id
                 ))
             })
+    }
+
+    /// The report `generate_observed` built, NAG receipt included, like the Candle twin. The trait
+    /// default would rebuild a bare report from `generate`'s output and drop the receipt.
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))
     }
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {

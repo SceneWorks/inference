@@ -409,28 +409,37 @@ impl Generator for QwenEditGenerator {
         Ok(())
     }
 
-    fn generate(
+    /// The edit report, PAG and NAG receipts included. `generate_with_execution_report` reaches
+    /// this through `capture_with`, so the trait default (a bare report rebuilt from `generate`'s
+    /// output) would drop both receipts from every unplanned edit.
+    fn generate_with_report(
         &self,
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<GenerationOutput> {
-        let report = if request.features.chained_denoise_passes.is_some() {
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if request.features.chained_denoise_passes.is_some() {
             if let Some(plan) = crate::compile_edit_render_plan_for(
                 self.descriptor.clone(),
                 self.lightning,
                 &self.loaded_spec,
                 request,
             )? {
-                self.generate_planned_checked(request, &plan, None, None, on_progress)?
-            } else {
-                self.generate_report_inner(request, None, None, on_progress)?
+                return self.generate_planned_checked(request, &plan, None, None, on_progress);
             }
-        } else {
-            self.generate_report_inner(request, None, None, on_progress)?
-        };
-        report.output.ok_or_else(|| {
-            gen_core::Error::Msg(format!("{}: produced no output", self.descriptor.id))
-        })
+        }
+        self.generate_report_inner(request, None, None, on_progress)
+    }
+
+    fn generate(
+        &self,
+        request: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationOutput> {
+        self.generate_with_report(request, on_progress)?
+            .output
+            .ok_or_else(|| {
+                gen_core::Error::Msg(format!("{}: produced no output", self.descriptor.id))
+            })
     }
 }
 

@@ -414,13 +414,23 @@ impl candle_gen::gen_core::Generator for FluxIpAdapterGenerator {
         Ok(())
     }
 
+    /// The report the execution path built, PAG and NAG receipts included. The trait default would
+    /// rebuild a bare report from `generate`'s output and drop them.
+    fn generate_with_report(
+        &self,
+        request: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
+        self.generate_with_execution_report(request, on_progress)
+            .map(|completed| completed.generation)
+    }
+
     fn generate(
         &self,
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationOutput> {
-        self.generate_with_execution_report(request, on_progress)?
-            .generation
+        self.generate_with_report(request, on_progress)?
             .output
             .ok_or_else(|| {
                 candle_gen::gen_core::Error::Msg(format!(

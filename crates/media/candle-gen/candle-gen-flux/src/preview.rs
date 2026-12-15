@@ -1078,10 +1078,10 @@ mod tests {
             .join("\n");
         assert_eq!(
             stripped.matches("fn generate").count(),
-            12,
+            13,
             "control_provider.rs must expose exactly the three planned entry points, their four \
-             attempt-report wrappers, the four Generator trait wrappers (ordinary + planned), and \
-             the one scoped body this row reasons about"
+             attempt-report wrappers, the five Generator trait wrappers (ordinary, report and \
+             planned), and the one scoped body this row reasons about"
         );
         assert!(
             stripped.contains("preview: req.preview.clone(),")

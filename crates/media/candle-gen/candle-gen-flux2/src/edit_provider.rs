@@ -314,10 +314,11 @@ impl candle_gen::gen_core::Generator for Flux2EditGenerator {
                 );
             }
         }
-        let (out, step_cache) = candle_gen::step_cache::with_step_cache(request.step_cache, || {
-            self.generate_with_optional_run(request, None, on_progress)
-        });
-        let mut report = candle_gen::gen_core::GenerationReport::from_output(out?);
+        let (report, step_cache) =
+            candle_gen::step_cache::with_step_cache(request.step_cache, || {
+                self.generate_with_optional_run(request, None, on_progress)
+            });
+        let mut report = report?;
         report.step_cache = step_cache;
         Ok(report)
     }
@@ -344,7 +345,7 @@ impl Flux2EditGenerator {
         request: &candle_gen::gen_core::GenerationRequest,
         run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationOutput> {
+    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
         <Self as candle_gen::gen_core::Generator>::validate(self, request)?;
         let references = extract_edit_references(request, self.descriptor.id)?;
         let default_steps = match self.variant {
@@ -364,6 +365,9 @@ impl Flux2EditGenerator {
             run.begin_rendering()?;
         }
         let mut images = Vec::with_capacity(request.count as usize);
+        // The PAG/NAG receipts the model-level report carries; every image of the request shares
+        // them (only the seed differs). A planned run counts the plan's denoise steps.
+        let mut guidance_reports = None;
         for idx in 0..request.count {
             if let Some(run) = run {
                 run.reset_image_denoise_phases();
@@ -389,6 +393,17 @@ impl Flux2EditGenerator {
                 nag: request.features.nag.clone(),
                 cancel: request.cancel.clone(),
             };
+            if guidance_reports.is_none() {
+                let reports = match run {
+                    Some(run) => edit_reports_for_steps(
+                        &edit_req,
+                        self.variant,
+                        run.plan().denoise_sigmas().len().saturating_sub(1) as u32,
+                    ),
+                    None => resolve_edit_reports(&edit_req, self.variant),
+                };
+                guidance_reports = Some(reports.map_err(candle_gen::gen_core::Error::from)?);
+            }
             images.push(
                 self.model
                     .generate_with_run(&edit_req, &references, run, on_progress)
@@ -401,7 +416,14 @@ impl Flux2EditGenerator {
         if let Some(run) = run {
             run.finish_rendering();
         }
-        Ok(candle_gen::gen_core::GenerationOutput::Images(images))
+        let mut report = candle_gen::gen_core::GenerationReport::from_output(
+            candle_gen::gen_core::GenerationOutput::Images(images),
+        );
+        if let Some((pag, nag)) = guidance_reports {
+            report.pag = pag;
+            report.nag = nag;
+        }
+        Ok(report)
     }
 
     fn generate_planned_inner(
@@ -419,7 +441,6 @@ impl Flux2EditGenerator {
         ))?;
         let run = candle_gen::gen_core::RenderRun::with_phase_observer(plan, &req.cancel, observer);
         self.generate_with_optional_run(req, Some(&run), on_progress)
-            .map(candle_gen::gen_core::GenerationReport::from_output)
     }
 }
 
@@ -1695,6 +1716,15 @@ fn resolve_edit_reports(
 ) -> Result<crate::GuidanceReports> {
     let total_steps = u32::try_from(req.steps)
         .map_err(|_| CandleError::Msg("flux2 edit: step count overflow".into()))?;
+    edit_reports_for_steps(req, variant, total_steps)
+}
+
+/// PAG and NAG receipts of an edit request that denoised `total_steps` steps.
+fn edit_reports_for_steps(
+    req: &Flux2EditRequest,
+    variant: Flux2Variant,
+    total_steps: u32,
+) -> Result<crate::GuidanceReports> {
     Ok((
         resolve_edit_pag(req, variant)?.map(|p| p.execution_report(total_steps)),
         resolve_edit_nag(req, variant)?.map(|nag| nag.execution_report(total_steps)),
