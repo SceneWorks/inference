@@ -2407,6 +2407,15 @@ impl AttentionOp {
                 return Ok(inputs.v.clone());
             }
             perturbation => {
+                // Rows are axis 2 of `[B, H, S, D]`; on a rank-3 `[N, S, D]` call that axis is the
+                // head dim, so PAG refuses it rather than partition the wrong axis.
+                if inputs.q.rank() != 4 || inputs.v.rank() != 4 {
+                    return Err(CandleError::Msg(format!(
+                        "AttentionOp: PAG expects q and v as [B, H, S, D], got {:?} and {:?}",
+                        inputs.q.dims(),
+                        inputs.v.dims()
+                    )));
+                }
                 let (query_rows, key_rows) = (inputs.q.dim(2)?, inputs.v.dim(2)?);
                 plan_pag_rows(perturbation, query_rows, key_rows)
                     .map_err(|error| CandleError::Msg(error.to_string()))?
@@ -4508,6 +4517,23 @@ mod pag_rows_tests {
             )
             .unwrap_err();
             assert!(matches!(err, CandleError::Unsupported(_)), "{err}");
+        }
+        // Rows are axis 2 of `[B, H, S, D]`: a rank-3 `[N, S, D]` call (axis 2 is the head dim) is
+        // refused, including a prefix equal to the head dim that would otherwise attend every row.
+        let flat_q = q.squeeze(0).unwrap();
+        for perturbation in [
+            AttnPerturbation::PagPrefix {
+                prefix_len: flat_q.dim(2).unwrap(),
+            },
+            AttnPerturbation::PagSpan(PagSpan::leading(2)),
+        ] {
+            let err = AttentionOp::attend_with_kernel(
+                AttnInputs::new(&flat_q, &flat_q, &flat_q),
+                AttnPolicy::dense().with_perturbation(perturbation),
+                |_| unreachable!("a rank-3 PAG call never reaches the kernel"),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("[B, H, S, D]"), "{err}");
         }
     }
 

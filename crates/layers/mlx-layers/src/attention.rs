@@ -2601,6 +2601,21 @@ mod pag_rows_tests {
             .unwrap_err();
             assert!(matches!(err, Error::Unsupported(_)), "{err}");
         }
+        // Rows are axis 2 of `[B, H, S, D]`: a rank-3 `[N, S, D]` call (axis 2 is the head dim) is
+        // refused, including a prefix equal to the head dim that would otherwise attend every row.
+        let flat_q = q.reshape(&[2, 5, 4]).unwrap();
+        for perturbation in [
+            AttnPerturbation::PagPrefix { prefix_len: 4 },
+            AttnPerturbation::PagSpan(PagSpan::leading(2)),
+        ] {
+            let err = AttentionOp::attend_with_kernel(
+                AttnInputs::new(&flat_q, &flat_q, &flat_q),
+                AttnPolicy::dense().with_perturbation(perturbation),
+                |_| unreachable!("a rank-3 PAG call never reaches the kernel"),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("[B, H, S, D]"), "{err}");
+        }
     }
 
     /// The private [`AttentionOp::attend_bhsd_pag`] split before SW-F405, kept verbatim as the
