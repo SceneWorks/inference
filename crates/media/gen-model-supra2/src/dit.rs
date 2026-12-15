@@ -44,7 +44,7 @@ pub struct SupraDitParts<B: LayerBackend> {
 
 /// The NAG negative text of one Supra2 forward: the raw Flan-T5 negative context
 /// `[1 | B, Mn, ctx_dim]`, its additive key mask `[1 | B, 1, 1, Mn]`, the resolved controls, and the
-/// attention plan carrying the request's attention budget and cancel flag. Only the text
+/// attention plan carrying the request's attention budget. Only the text
 /// cross-attention of every block reads it; self-attention keeps its own SDPA callback and the
 /// timestep/AdaLN path never sees it.
 pub struct SupraNagText<'a, T> {
