@@ -411,6 +411,22 @@ impl Flux2Variant {
         }
     }
 
+    /// NAG on this variant's routes, as the shared FLUX declaration: klein's `guidance` is
+    /// classifier-free guidance (off at 1.0), dev's is the distilled embedding. The KV-cache edit
+    /// declares none: its cached reference K/V belong to the stock `[txt, target, ref]` layout, so
+    /// NAG is refused there with the typed unsupported-route reason.
+    pub const fn nag_capability(self) -> Option<mlx_gen::gen_core::NagCapability> {
+        match self {
+            Self::Klein9b | Self::Klein9bEdit => {
+                Some(gen_core_family::flux2_klein_nag_capability())
+            }
+            Self::Klein9bKvEdit => None,
+            Self::Dev | Self::DevEdit => Some(gen_core_family::flux_embedded_nag_capability(
+                gen_core_family::FLUX2_DEV_NAG_WORKSPACE,
+            )),
+        }
+    }
+
     /// Primary typed route declaration for this FLUX.2 base or edit variant (`REG-1`, `AP5`).
     pub fn route_record(self) -> RouteRecord {
         let conditioning = if self.is_edit() {
@@ -433,6 +449,9 @@ impl Flux2Variant {
         // geometry transition, so keep `flux2_klein_9b_kv_edit` fail-closed for `low_res_start`.
         if !self.is_kv() {
             model_spec = model_spec.with_low_res_start();
+        }
+        if let Some(nag) = self.nag_capability() {
+            model_spec = model_spec.with_nag(nag);
         }
 
         let memory_contract = Some(match self {
@@ -1008,5 +1027,93 @@ mod tests {
             assert_eq!((pag.default_start, pag.default_stop), (0.0, 0.75));
             assert_eq!((pag.recommended_scale, pag.max_scale), (1.2, 15.0));
         }
+    }
+
+    #[test]
+    fn nag_capability_follows_each_variants_guidance_and_refuses_cfg_pag_and_the_kv_cache() {
+        use mlx_gen::gen_core::{
+            FeatureParams, GenerationRequest, NagConfig, NagGuidance, PagConfig,
+        };
+        let nag = NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let request = |guidance: f32, nag: NagConfig, pag: Option<PagConfig>| GenerationRequest {
+            prompt: "a cat".into(),
+            width: 512,
+            height: 512,
+            steps: Some(4),
+            guidance: Some(guidance),
+            features: FeatureParams {
+                nag: Some(nag),
+                pag,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Declared capability: klein's guidance is CFG, dev's (base, edit and control) the embedding.
+        for (desc, guidance, on) in [
+            (Flux2Variant::Klein9b.descriptor(), NagGuidance::Cfg, 1.0),
+            (
+                Flux2Variant::Klein9bEdit.descriptor(),
+                NagGuidance::Cfg,
+                1.0,
+            ),
+            (Flux2Variant::Dev.descriptor(), NagGuidance::Embedded, 4.0),
+            (
+                Flux2Variant::DevEdit.descriptor(),
+                NagGuidance::Embedded,
+                4.0,
+            ),
+            (
+                crate::model_control::descriptor_dev_control(),
+                NagGuidance::Embedded,
+                4.0,
+            ),
+        ] {
+            let capability = desc.capabilities.nag.as_ref().expect("nag capability");
+            assert_eq!(capability.guidance, guidance, "{}", desc.id);
+            assert!(capability.workspace.is_some(), "{}", desc.id);
+            let caps = &desc.capabilities;
+            let active = request(on, nag.clone(), None);
+            let config = caps.resolve_nag(&active).unwrap();
+            assert_eq!(config.expect("active nag").negative_prompt, "blurry");
+            // Active PAG is refused; phi 0 / alpha 0 is the exact bypass.
+            let pag = PagConfig {
+                scale: 1.5,
+                ..Default::default()
+            };
+            assert!(caps
+                .resolve_nag(&request(on, nag.clone(), Some(pag)))
+                .is_err());
+            for inactive in [
+                NagConfig {
+                    phi: 0.0,
+                    ..nag.clone()
+                },
+                NagConfig {
+                    alpha: 0.0,
+                    ..nag.clone()
+                },
+            ] {
+                assert!(caps
+                    .resolve_nag(&request(on, inactive, None))
+                    .unwrap()
+                    .is_none());
+            }
+        }
+        // klein CFG (guidance 2.0) is refused with NAG.
+        let klein = Flux2Variant::Klein9b.descriptor();
+        assert!(klein
+            .capabilities
+            .resolve_nag(&request(2.0, nag.clone(), None))
+            .is_err());
+        // The KV-cache edit declares no NAG: a typed unsupported-route refusal.
+        let kv = Flux2Variant::Klein9bKvEdit.descriptor();
+        assert!(kv.capabilities.nag.is_none());
+        assert!(matches!(
+            kv.capabilities.resolve_nag(&request(1.0, nag, None)),
+            Err(mlx_gen::gen_core::Error::Unsupported(_))
+        ));
     }
 }
