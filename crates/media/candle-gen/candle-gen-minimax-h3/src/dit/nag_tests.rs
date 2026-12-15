@@ -34,16 +34,18 @@ fn a_shared_negative_caption_is_the_positive_prefix_and_then_its_own_rows() {
     assert_eq!(values(&alone.context), values(&own));
 }
 
-/// The oracle runs each branch as a separate ordinary request. With `alpha = 1`, a `tau` that never
-/// clips and the feed-forward gate at zero, a guided block's residual is linear in the two branches'
-/// attention: `(1 + phi) * positive - phi * negative`.
+/// The oracle runs each branch as a separate ordinary request: one with the positive caption, one
+/// with the negative caption in its place. With `alpha = 1`, a `tau` that never clips and the
+/// feed-forward gate at zero, a guided block's residual is linear in the two branches' attention:
+/// `positive + phi * (positive - negative)`. The proof also refuses the swapped combination, so a
+/// request whose captions trade roles cannot pass.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn image_dit_nag_matches_a_two_branch_oracle_across_tiers_adapters_and_stream() {
     const STEP: usize = 2;
     let linear = NagConfig {
         negative_prompt: "blur".into(),
-        phi: 0.5,
+        phi: 2.0,
         tau: 20.0,
         alpha: 1.0,
     };
@@ -74,13 +76,12 @@ fn image_dit_nag_matches_a_two_branch_oracle_across_tiers_adapters_and_stream() 
     let prefix = [TEXT, IMAGE, IMAGE, IMAGE];
     let edit_tags = |prompt: usize| [&prefix[..], &vec![TEXT; prompt]].concat();
 
-    // (tags of the positive caption, tags of the negative one, rows they share). The captions differ
-    // in length, except under reuse, where only equal ones make the shared rows those of a separate
-    // request.
+    // (tags of the positive caption, tags of the negative one, rows they share). Text-to-image
+    // captions differ in length. An edit's negative caption shares the positive vision rows, which
+    // are those of a separate request only when both prompts have the same length.
     let cases = [
         (vec![TEXT; 5], vec![TEXT; 3], 0),
         (vec![TEXT; 3], vec![TEXT; 6], 0),
-        (edit_tags(5), edit_tags(2), 0),
         (edit_tags(3), edit_tags(3), prefix.len()),
     ];
     for bits in [None, Some(8), Some(4)] {
@@ -190,16 +191,34 @@ fn image_dit_nag_matches_a_two_branch_oracle_across_tiers_adapters_and_stream() 
                 );
                 let end = neg.dim(1).unwrap() - target;
                 let phi = f64::from(linear.phi);
-                let expected = ((part(&pos, kept, target) * (1.0 + phi)).unwrap()
-                    - (part(&neg, end, target) * phi).unwrap())
-                .unwrap();
-                close(
-                    &part(&got, kept, target),
-                    &expected,
-                    &format!("{case}: target rows"),
+                // `a + phi * (a - b)`.
+                let guide = |a: &Tensor, b: &Tensor| {
+                    ((a * (1.0 + phi)).unwrap() - (b * phi).unwrap()).unwrap()
+                };
+                let (pos_target, neg_target) = (part(&pos, kept, target), part(&neg, end, target));
+                let expected = guide(&pos_target, &neg_target);
+                let swapped = guide(&neg_target, &pos_target);
+                let got_target = part(&got, kept, target);
+                let (oriented, reversed) = (
+                    max_diff(&got_target, &expected),
+                    max_diff(&got_target, &swapped),
+                );
+                println!(
+                    "{case}: target |NAG - (P + phi(P - N))| = {oriented:.3e}, \
+                     |NAG - (N + phi(N - P))| = {reversed:.3e}, |P - N| = {:.3e}",
+                    max_diff(&pos_target, &neg_target)
+                );
+                // `phi` scales the branches' f32 rounding as well.
+                assert!(
+                    oriented < 1e-5 * (1.0 + 2.0 * linear.phi),
+                    "{case}: target rows: {oriented}"
                 );
                 assert!(
-                    max_diff(&expected, &part(&pos, kept, target)) > 1e-3,
+                    reversed > 1e-2,
+                    "{case}: the target must not follow the swapped branches: {reversed}"
+                );
+                assert!(
+                    max_diff(&expected, &pos_target) > 1e-3,
                     "{case}: the negative prompt must move the target"
                 );
 

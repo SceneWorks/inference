@@ -1657,9 +1657,9 @@ mod tests {
         negative: NegativeText,
     }
 
-    /// Text-to-image, an edit with its own negative vision rows, and one that reuses the positive
-    /// ones. A separate run has the reused rows at the same positions only when both captions have
-    /// the same length, so the last case keeps them equal.
+    /// Text-to-image, and an edit whose negative caption shares the positive vision rows. A separate
+    /// run has the shared rows at the same positions only when both captions have the same length,
+    /// so the edit keeps them equal.
     fn nag_cases() -> Vec<NagCase> {
         let t2i = |rows| ImageLayout::t2i(rows, 4, 4, [1, 2, 2]).unwrap();
         let edit =
@@ -1682,7 +1682,7 @@ mod tests {
                     shared_rows,
                 },
             };
-        let (short, long) = ([1, 0, 0, 1, 1], [1, 0, 0, 1, 1, 1, 1]);
+        let edit_tags = [1, 0, 0, 1, 1];
         vec![
             case(
                 "t2i",
@@ -1694,29 +1694,22 @@ mod tests {
                 0,
             ),
             case(
-                "full",
-                edit(&short),
-                edit(&long),
-                grounded.clone(),
-                wave(7, 40, 2.0),
-                &long,
-                0,
-            ),
-            case(
-                "reuse",
-                edit(&short),
-                edit(&short),
+                "edit",
+                edit(&edit_tags),
+                edit(&edit_tags),
                 grounded,
                 reused,
-                &short,
+                &edit_tags,
                 3,
             ),
         ]
     }
 
     /// Every block of a NAG step against two ordinary denoisers, one per caption, built without any
-    /// NAG code. `load` must give a DiT with silent feed-forwards: a block is then linear in its
-    /// attention output, and an unclamped `pos + phi * (pos - neg)` can be checked on its result.
+    /// NAG code: one with the positive caption, one with the negative caption in its place. `load`
+    /// must give a DiT with silent feed-forwards: a block is then linear in its attention output,
+    /// and an unclamped `pos + phi * (pos - neg)` can be checked on its result. The swapped
+    /// `neg + phi * (neg - pos)` is refused, so captions that trade roles cannot pass.
     fn assert_nag_blocks_match_two_ordinary_runs(tier: &str, load: &dyn Fn() -> MiniMaxH3ImageDit) {
         let schedule = SigmaSchedule::h3_image_distilled().unwrap();
         let config = NagConfig {
@@ -1768,17 +1761,36 @@ mod tests {
                     part(&p, target, end),
                     part(&n, n.shape()[1] - (end - target), n.shape()[1]),
                 );
-                let push = mlx_rs::ops::subtract(&p_target, &n_target).unwrap();
-                let push = mlx_rs::ops::multiply(&push, Array::from_f32(config.phi)).unwrap();
+                // `a + phi * (a - b)`.
+                let guide = |a: &Array, b: &Array| {
+                    let push = mlx_rs::ops::subtract(a, b).unwrap();
+                    let push = mlx_rs::ops::multiply(&push, Array::from_f32(config.phi)).unwrap();
+                    mlx_rs::ops::add(a, &push).unwrap()
+                };
                 let want = join(&[
                     &part(&p, 0, target),
-                    &mlx_rs::ops::add(&p_target, &push).unwrap(),
+                    &guide(&p_target, &n_target),
                     &part(&n, shared, shared + total - end),
                 ]);
                 let diff = mlx_gen::testing::max_abs_diff_f32(&got, &want);
                 assert!(diff < 1e-4, "{tier} {} block {layer}: {diff}", case.label);
                 let moved = mlx_gen::testing::max_abs_diff_f32(&p_target, &n_target);
                 assert!(moved > 1e-2, "{tier} {} block {layer}: {moved}", case.label);
+                let got_target = part(&got, target, end);
+                let (oriented, reversed) = (
+                    mlx_gen::testing::max_abs_diff_f32(&got_target, &guide(&p_target, &n_target)),
+                    mlx_gen::testing::max_abs_diff_f32(&got_target, &guide(&n_target, &p_target)),
+                );
+                println!(
+                    "{tier} {} block {layer}: target |NAG - (P + phi(P - N))| = {oriented:.3e}, \
+                     |NAG - (N + phi(N - P))| = {reversed:.3e}, |P - N| = {moved:.3e}",
+                    case.label
+                );
+                assert!(
+                    reversed > 1e-2,
+                    "{tier} {} block {layer}: the target follows the swapped branches",
+                    case.label
+                );
                 // The per-block diagnostic runs the same guided block as the whole forward.
                 let direct = guided.block_forward(step, layer, &hidden, None).unwrap();
                 let diff = mlx_gen::testing::max_abs_diff_f32(&direct, &got);
