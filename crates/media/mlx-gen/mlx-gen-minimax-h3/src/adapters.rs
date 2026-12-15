@@ -1299,7 +1299,7 @@ fn minimax_h3_lokr_module_path(stem: &str) -> Result<String> {
 }
 
 /// Rewrite every LoKr factor key (`*.lokr_w{1,2}[_a|_b]`, `*.lokr_t2`) and every per-module
-/// `*.alpha` of `w` onto the bare module path [`minimax_h3_lokr_module_path`] resolves (SW-7517),
+/// `*.alpha` of `w` onto the bare module path `minimax_h3_lokr_module_path` resolves (SW-7517),
 /// keeping the file's metadata (`networkType`, `rank`, `alpha`) — [`Weights::clone`] then
 /// `remove`/`insert`, never `Weights::from_map`, which would drop it and turn a stamped LoKr into a
 /// keys-only one. Every other key is left untouched.

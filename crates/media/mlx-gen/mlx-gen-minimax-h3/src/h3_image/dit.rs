@@ -24,7 +24,7 @@
 //!   which lets the whole run's modulation be projected once and `adaln_proj` evicted — H3's own
 //!   [`AdaLnCache::precompute_and_evict`].
 //!
-//! **NAG (SW-7517).** [`ImageDenoiser::bind_negative`] appends the negative caption's rows to the
+//! **NAG (SW-7517).** `ImageDenoiser::bind_negative` appends the negative caption's rows to the
 //! packed sequence, `[text | image | negative text]`, and every block runs the shared attention
 //! guidance over the layout [`gen_core_h3::h3_image_nag`] declares. Rows already packed keep their
 //! index, position and modulation.

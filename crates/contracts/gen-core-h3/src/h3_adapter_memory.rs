@@ -134,7 +134,7 @@ pub fn normalize_raw_container(path: &str) -> String {
 
 /// The runtime module one **MLX** MiniMax-H3 LoKr stem names (SW-7517), shared by the MLX installer
 /// (`mlx_gen_minimax_h3::adapters`, which passes its `normalize_minimax_h3_key`) and this pricer
-/// (which passes its own [`normalize`]), so the module a LoKr is installed on and the one it is
+/// (which passes its own `normalize`), so the module a LoKr is installed on and the one it is
 /// priced on cannot drift apart.
 ///
 /// Mirrors Candle's LoKr stem set (`classify_lokr_key` + `lokr_candidates`) as far as the MLX
