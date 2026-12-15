@@ -35,8 +35,8 @@ pub use continuous::{
 pub use engine::{
     generate_speculative, CacheRollback, CheckpointRingRollback, DraftSampler, Drafts,
     DynCacheTarget, EngineOptions, LogitsScope, MlxSampler, NoDraftRollback, NoProposer,
-    Pipelining, Proposal, ProposeContext, Proposer, RewindableConstraintMask, Rollback,
-    SampledToken, SnapshotRollback, SpeculativePrompt, SpeculativeRun, SpeculativeTarget,
+    Pipelining, PolicyTraceSampler, Proposal, ProposeContext, Proposer, RewindableConstraintMask,
+    Rollback, SampledToken, SnapshotRollback, SpeculativePrompt, SpeculativeRun, SpeculativeTarget,
     StepTarget, TargetOutput, TokenSampler, TruncateRollback,
 };
 pub use gemma4_assistant::{

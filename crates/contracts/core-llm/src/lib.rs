@@ -107,13 +107,15 @@ pub mod thinking;
 pub mod token_execution;
 pub mod tokenizer;
 pub mod tool;
+pub mod training;
 pub mod vision_preprocess;
 
 pub use adapter::{
-    canonical_adapter_digest, inspect_safetensors_header, lora_scale, normalize_model_id,
-    reject_quantized_adapter_load, resolve_adapter_paths, resolve_base_config_path,
-    validate_qwen_adapter_load, validate_qwen_peft_adapter, AdapterIdentity, LlmAdapterSpec,
-    PeftLoraConfig, QwenAdapterGeometry, QwenLayerKind, QwenLoraProjection, ResolvedLoraProjection,
+    canonical_adapter_digest, inspect_safetensors_header, inspect_safetensors_header_bytes,
+    lora_scale, normalize_model_id, reject_quantized_adapter_load, resolve_adapter_paths,
+    resolve_base_config_path, validate_qwen_adapter_load, validate_qwen_peft_adapter,
+    validate_qwen_peft_dir_for_geometry, AdapterIdentity, LlmAdapterSpec, PeftLoraConfig,
+    QwenAdapterGeometry, QwenLayerKind, QwenLoraProjection, ResolvedLoraProjection,
     SafetensorsDType, SafetensorsHeader, SafetensorsTensorMeta, ValidatedLlmAdapter,
     MAX_SAFETENSORS_HEADER_BYTES, QWEN38_PI_ADAPTER_CONFIG_SHA256, QWEN38_PI_ADAPTER_REPOSITORY,
     QWEN38_PI_ADAPTER_REVISION, QWEN38_PI_ADAPTER_WEIGHTS_SHA256, QWEN38_PI_BASE_CONFIG_SHA256,
@@ -173,7 +175,8 @@ pub use mtp_head::{
     COMPANION_MTP_FAMILY_REFUSAL, COMPANION_MTP_MODEL_TYPE, COMPANION_MTP_MOE_REFUSAL,
 };
 pub use output::{
-    Channel, FinishReason, GenerationTimings, MtpStats, StreamEvent, TextLlmOutput, Usage,
+    Channel, FinishReason, GenerationTimings, MtpStats, PolicySampleTrace, StreamEvent,
+    TextLlmOutput, Usage,
 };
 pub use paging::BlockAllocator;
 pub use prefix::{
@@ -217,9 +220,9 @@ pub use report::{
     LoadReport, PathReport, PrefixCheckpointReport, ProjectionReport, TreeVerifyReport,
 };
 pub use request::{
-    HostSampleReason, LoadSpec, MtpMode, PrefixCheckpointMode, PrefixCheckpointPolicy,
-    PrefixDocumentSpan, Quantize, ReasoningEffort, SamplerPath, Sampling, Speculative,
-    SpeculativeProposer, SpeculativeVerify, TextLlmRequest, ThinkingMode,
+    HostSampleReason, LoadSpec, MtpMode, PolicyTraceContext, PrefixCheckpointMode,
+    PrefixCheckpointPolicy, PrefixDocumentSpan, Quantize, ReasoningEffort, SamplerPath, Sampling,
+    Speculative, SpeculativeProposer, SpeculativeVerify, TextLlmRequest, ThinkingMode,
 };
 pub use resource::{
     admit_draft_load, admit_load_memory, admit_request_memory, admit_request_memory_with_geometry,
@@ -302,6 +305,47 @@ pub use text_llm::{CompletedTextLlm, StrictTextLlmOutput, TextLlm};
 pub use thinking::{ThinkingSegmenter, ThinkingSpan};
 pub use tokenizer::{Tokenizer, TokenizerDecodeStream};
 pub use tool::{ToolCall, ToolCallCompletion, ToolCallFormat, ToolCallSegmenter, ToolSpec};
+pub use training::{
+    apply_penalties_and_mask, build_action_mask, build_grpo_filtered_support_plan,
+    cancelled_resume_dir_for, checkpoint_artifact_dirs, clipped_surrogate_token_objective,
+    compute_checkpoint_digest, compute_group_advantages, compute_grpo_reference_token_logprobs_f64,
+    config_has_persisted_quantization, decode_adamw_state_safetensors, default_policy_version,
+    encode_adamw_state_safetensors, encode_adamw_state_with_master_params_safetensors,
+    encode_safetensors, ensure_disjoint_artifact_dirs,
+    grade_devworks_episode_in_throwaway_workspace, grpo_logprob_temperature,
+    grpo_reference_group_loss_f64, grpo_sequence_loss, grpo_support_requires_filtering,
+    importance_ratio, kl_penalty_approx, next_grpo_policy_version, observe_snapshot_policy_base,
+    peft_expert_stem, peft_tensor_keys, processed_log_probs_f64, processed_token_logprob_f64,
+    read_and_validate_resume, read_and_validate_resume_with_pins, sample_processed_with_logprob,
+    sha256_bytes_hex, sha256_file_hex, tensor_key_indicates_quantization, validate_grpo_group,
+    validate_grpo_job_and_bundle, validate_grpo_job_spec, validate_grpo_resume_invariants,
+    validate_grpo_sampling_support, validate_supervised_dataset_for_job,
+    verify_master_matches_peft_values, verify_resume_peft_binding, write_cancelled_resume,
+    write_committed_resume, write_peft_adapter, AdamWMomentEntry, CheckpointStatus,
+    CommittedResumeReceipt, DataPermissionBinding, DatasetSplitKind, DecodedAdamWState,
+    DevWorksGrpoTaskSpec, DevWorksRewardWitness, DevWorksRubricCheck, DevWorksRubricKind,
+    EpisodeOutcomeKind, GrpoFilteredSupportPlan, GrpoGroupConfig, GrpoGroupEligibility,
+    GrpoGroupStepRecord, GrpoJobOptions, GrpoJobReport, GrpoJobStatus, GrpoLossParams,
+    GrpoProvenanceAccumulator, GrpoProvenanceReport, GrpoReferenceLossBreakdown,
+    GrpoResourceProvenance, GrpoRewardProvenance, GrpoSamplingProvenance, GrpoSequenceLossSummary,
+    GrpoSpec, GrpoTokenObjective, GrpoTurnReferenceInput, LoraTrainingSpec, ManifestFileEntry,
+    NativeTrainingJobIdentity, NativeTrainingJobSpec, ObservedBasePolicy, OptimizerSpec,
+    PeftExportConfig, PeftExportReceipt, PeftTensorPayload, PolicyIdentity, PolicyResumeState,
+    ResumeManifest, ResumeSource, ResumeState, ResumeWriteInput, RewardRecord, RngResumeState,
+    RolloutEpisode, RolloutInterchangeBundle, RolloutTurn, SafetensorsWriteEntry, SamplingSupport,
+    SamplingSupportKind, SupervisedDatasetBundle, SupervisedExample, SupervisedJobOptions,
+    SupervisedJobPlan, SupervisedJobReport, SupervisedJobStatus, SupervisedStepRecord,
+    SupervisedTrainingSample, TaskIdentity, TemplateIdentity, ToolReceiptRef, TrainingBaseFamily,
+    TrainingBaseSpec, TrainingCancelFlag, TrainingContractError, TrainingDestinationKind,
+    TrainingMetricsSnapshot, TrainingObjectiveKind, TrainingRngCursor, ValidatedResumeBundle,
+    ValidatedRolloutBundle, ValidatedSupervisedBundle, ValidatedSupervisedSequence,
+    ADAMW_MASTER_PREFIX, ADAMW_M_PREFIX, ADAMW_V_PREFIX, DEVWORKS_REWARD_WITNESS_SCHEMA_VERSION,
+    GRPO_LOG_RATIO_CLAMP, NATIVE_RESUME_STATE_SCHEMA_VERSION, NATIVE_TRAINING_JOB_SCHEMA_VERSION,
+    QWEN38_OFFICIAL_BASE_CONFIG_SHA256, QWEN38_OFFICIAL_BASE_REPO, QWEN38_OFFICIAL_BASE_REVISION,
+    QWEN4_OFFICIAL_BASE_CONFIG_SHA256, QWEN4_OFFICIAL_BASE_REPO, QWEN4_OFFICIAL_BASE_REVISION,
+    RESUME_COMPLETE_FILENAME, RESUME_OPTIMIZER_FILENAME, RESUME_POLICY_FILENAME,
+    RESUME_STATE_FILENAME, ROLLOUT_INTERCHANGE_SCHEMA_VERSION, TRAINING_RNG_STREAM_VERSION,
+};
 
 /// The crate version, surfaced in conformance / diagnostic messages.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -210,6 +210,8 @@ impl ChatRequest {
             kv_compression,
             prefix_checkpoints: None,
             image_soft_token_budget: None,
+            capture_policy_trace: false,
+            policy_trace_context: None,
         })
     }
 }

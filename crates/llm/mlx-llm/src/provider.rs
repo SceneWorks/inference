@@ -637,6 +637,40 @@ impl Decoder {
     }
 }
 
+/// Strictly gate `observed_policy` to unquantized native training bases (`SW-7298`):
+/// - Unquantized dense Qwen3.8 (`cfg.moe.is_none()`, `!is_prism`, `cfg.sensenova_loop.is_none()`,
+///   `requested_quantize.is_none()`, unquantized resident weights, no persisted quantization).
+/// - Unquantized Qwen4 MoE (`is_qwen4`, `!is_prism`, `requested_quantize.is_none()`, unquantized
+///   resident weights, no persisted quantization).
+///
+/// Any quantized or non-training load returns `None` so trace conversion fails closed on missing
+/// policy identity instead of stamping a dense-BF16 `PolicyIdentity`.
+fn eligible_observed_policy_family(
+    cfg: &Qwen35Config,
+    is_prism: bool,
+    is_qwen4: bool,
+    requested_quantize: Option<Quantize>,
+    model_is_quantized: bool,
+    resident_quantization: core_llm::ResidentQuantization,
+    has_persisted_quant: bool,
+) -> Option<core_llm::TrainingBaseFamily> {
+    if requested_quantize.is_some()
+        || model_is_quantized
+        || resident_quantization != core_llm::ResidentQuantization::Dense
+        || has_persisted_quant
+        || is_prism
+    {
+        return None;
+    }
+    if is_qwen4 {
+        Some(core_llm::TrainingBaseFamily::Qwen4Moe)
+    } else if cfg.moe.is_none() && cfg.sensenova_loop.is_none() {
+        Some(core_llm::TrainingBaseFamily::Qwen38Dense)
+    } else {
+        None
+    }
+}
+
 /// [`Decoder::memory_geometry`] of a Qwen3.5 decoder whose activations are priced at `element_bytes`.
 fn qwen35_memory_geometry(c: &Qwen35Config, element_bytes: u64) -> LlmMemoryGeometry {
     let (attention, recurrent) = if c.sensenova_loop.is_some() || c.qwen4.is_some() {
@@ -1530,6 +1564,10 @@ pub struct LlamaProvider {
     /// Validated external PEFT LoRA adapter identity bound to this provider, or `None` for
     /// unadapted base execution (SW-F382).
     adapter_identity: Option<core_llm::adapter::AdapterIdentity>,
+    /// Snapshot-observed base checkpoint and template identity used when capturing native RL
+    /// policy traces (`SW-7298`). `None` for non-Qwen architectures or `from_parts` loads without
+    /// snapshot files.
+    observed_policy: Option<core_llm::ObservedBasePolicy>,
     /// Component residency policy bound at load time (`SW-7429` / `OPT-2`).
     offload_policy: core_llm::OffloadPolicy,
 }
@@ -2940,6 +2978,18 @@ impl LlamaProvider {
             Weights::from_configured_dir(dir, &cfg_value).map_err(to_core)?
         };
 
+        let has_persisted_quant_tensors = weights
+            .keys()
+            .any(core_llm::tensor_key_indicates_quantization)
+            || (stream_source.is_some()
+                && Weights::dir_shards(dir)
+                    .ok()
+                    .and_then(|shards| crate::load_memory::snapshot_header_keys(&shards).ok())
+                    .is_some_and(|keys| {
+                        keys.iter()
+                            .any(|k| core_llm::tensor_key_indicates_quantization(k))
+                    }));
+
         let mut prism_vision_weights = None;
         // What the decoder's own load could not attach (E2): a configured native MTP head the
         // snapshot does not carry, or a variant this runtime does not run.
@@ -3187,6 +3237,28 @@ impl LlamaProvider {
             weights.materialize_accessed().map_err(to_core)?;
         }
         let adapter_identity = validated_adapter.map(|v| v.identity.clone());
+        let has_persisted_quant =
+            core_llm::config_has_persisted_quantization(&cfg_value) || has_persisted_quant_tensors;
+        let observed_policy = match &model {
+            Decoder::Qwen35(m) if arch == Architecture::Qwen35 => eligible_observed_policy_family(
+                m.config(),
+                is_prism || m.is_prism(),
+                qwen4.is_some(),
+                spec.quantize,
+                m.is_quantized(),
+                model.resident_quantization(),
+                has_persisted_quant,
+            )
+            .and_then(|family| {
+                core_llm::observe_snapshot_policy_base(
+                    dir,
+                    &spec.source,
+                    family,
+                    family == core_llm::TrainingBaseFamily::Qwen4Moe,
+                )
+            }),
+            _ => None,
+        };
         let prefix_adapter = core_llm::prefix::prefix_adapter_key(adapter_identity.as_ref());
         Ok(Self {
             descriptor,
@@ -3222,6 +3294,7 @@ impl LlamaProvider {
                 ..weights.native_load_report()
             },
             adapter_identity,
+            observed_policy,
             offload_policy: spec.offload_policy,
         })
     }
@@ -3357,6 +3430,7 @@ impl LlamaProvider {
             block_draft: None,
             load_report: core_llm::LoadReport::default(),
             adapter_identity: None,
+            observed_policy: None,
             offload_policy: spec.offload_policy,
         })
     }
@@ -3518,8 +3592,27 @@ impl LlamaProvider {
             block_draft: None,
             load_report: core_llm::LoadReport::default(),
             adapter_identity: None,
+            observed_policy: None,
             offload_policy: core_llm::OffloadPolicy::Resident,
         }
+    }
+
+    /// Provider-observed [`PolicyIdentity`](core_llm::PolicyIdentity) combining snapshot base
+    /// identity, currently active adapter digest (if any), and active tokenizer/chat-template
+    /// digests (`SW-7298`).
+    pub fn observed_policy_identity(
+        &self,
+        policy_version: Option<&str>,
+        template_override: Option<&core_llm::TemplateIdentity>,
+    ) -> Option<core_llm::PolicyIdentity> {
+        let base = self.observed_policy.as_ref()?;
+        base.to_policy_identity(
+            policy_version,
+            self.adapter_identity
+                .as_ref()
+                .map(|a| a.adapter_digest.as_str()),
+            template_override,
+        )
     }
 
     /// Build a Qwen3-VL image/text provider from independently bound decoder and vision
@@ -5008,7 +5101,7 @@ struct ContinuousReportSpec {
 impl LlamaProvider {
     /// Whether `req` is eligible for continuous batched execution on the active decoder.
     fn batchable(&self, req: &TextLlmRequest) -> bool {
-        if !collect_audio(&req.messages).is_empty() {
+        if req.capture_policy_trace || !collect_audio(&req.messages).is_empty() {
             return false;
         }
         match &self.model {
@@ -5731,6 +5824,7 @@ impl LlamaProvider {
                         decode: Some(decode_report),
                         kv_cache: None,
                         finish_reason: Some(finish),
+                        policy_trace: None,
                     },
                     BatchExecutionMeta {
                         resolved_seed: s.seed,
@@ -6148,6 +6242,7 @@ impl LlamaProvider {
                         decode: Some(decode_report),
                         kv_cache,
                         finish_reason: Some(finish),
+                        policy_trace: None,
                     },
                     BatchExecutionMeta {
                         resolved_seed: seed,
@@ -6989,6 +7084,7 @@ impl LlamaProvider {
                         decode: Some(decode_report),
                         kv_cache: kv_report,
                         finish_reason: Some(finish),
+                        policy_trace: None,
                     },
                     BatchExecutionMeta {
                         resolved_seed,
@@ -7847,69 +7943,86 @@ impl LlamaProvider {
         // Under `auto`, a resident block draft runs ahead of MTP only where the SW-7200 paths
         // campaign recorded it faster for this backend, draft format and target tier — and not
         // on a request whose memory refused it once already (resolved again without it, by name).
-        let speculative_mode = req.speculative_or(self.speculative_default);
-        let (plan, mut fallbacks, mut adaptive_plan) =
-            if speculative_mode == core_llm::Speculative::Auto {
-                if self.auto_prefers_plain_gemma4_moe_mlx() {
-                    (core_llm::SpeculativePlan::Off, Vec::new(), None)
-                } else {
-                    let raw_plan = core_llm::resolve_auto_candidates(
-                        &self.descriptor.capabilities,
-                        core_llm::AutoCandidateContext {
-                            auto_prefers_block_draft: !flags.block_draft_withheld
-                                && self.auto_prefers_block_draft(),
-                            auto_prefers_draft_model: !flags.draft_model_withheld
-                                && self.auto_prefers_draft_model(),
-                            block_draft_withheld: flags.block_draft_withheld,
-                            draft_model_withheld: flags.draft_model_withheld,
-                            draft_context: self.draft_context(),
-                            prompt_tokens: admitted_prompt,
-                            max_new_tokens: req.max_new_tokens,
-                        },
-                    );
-                    let filtered = self.filter_auto_plan(raw_plan, gemma4_mm_request, flags);
-                    let primary = filtered.primary();
-                    let plan = match primary.proposer {
-                        ProposerKind::None => core_llm::SpeculativePlan::Off,
-                        ProposerKind::Mtp => core_llm::SpeculativePlan::Run {
-                            proposer: SpeculativeProposer::Mtp,
-                            depth: primary.recommended_depth,
-                        },
-                        ProposerKind::PromptLookup => core_llm::SpeculativePlan::Run {
-                            proposer: SpeculativeProposer::PromptLookup,
-                            depth: primary.recommended_depth,
-                        },
-                        ProposerKind::DraftModel => core_llm::SpeculativePlan::Run {
-                            proposer: SpeculativeProposer::DraftModel,
-                            depth: primary.recommended_depth,
-                        },
-                        ProposerKind::BlockDraft => core_llm::SpeculativePlan::Run {
-                            proposer: SpeculativeProposer::BlockDraft,
-                            depth: primary.recommended_depth,
-                        },
-                    };
-                    let fb = filtered.fallbacks.clone();
-                    (plan, fb, Some(filtered))
-                }
+        // Native RL policy trace capture (`SW-7298`) runs target-only token-at-a-time decode so
+        // every sampled token and its `processed_logprob` come directly from the exact target
+        // post-filter distribution without speculative drafting or lookahead pipelining.
+        let requested_spec = req.speculative_or(self.speculative_default);
+        let speculative_mode = if req.capture_policy_trace {
+            core_llm::Speculative::Off
+        } else {
+            requested_spec
+        };
+        let (plan, mut fallbacks, mut adaptive_plan) = if req.capture_policy_trace {
+            let mut fb = Vec::new();
+            if requested_spec != core_llm::Speculative::Off {
+                fb.push(
+                    "policy_trace: speculative decoding disabled to capture exact target \
+                         processed log-probabilities"
+                        .to_string(),
+                );
+            }
+            (core_llm::SpeculativePlan::Off, fb, None)
+        } else if speculative_mode == core_llm::Speculative::Auto {
+            if self.auto_prefers_plain_gemma4_moe_mlx() {
+                (core_llm::SpeculativePlan::Off, Vec::new(), None)
             } else {
-                let resolution = core_llm::resolve_speculative_with(
-                    speculative_mode,
+                let raw_plan = core_llm::resolve_auto_candidates(
                     &self.descriptor.capabilities,
-                    !flags.block_draft_withheld && self.auto_prefers_block_draft(),
+                    core_llm::AutoCandidateContext {
+                        auto_prefers_block_draft: !flags.block_draft_withheld
+                            && self.auto_prefers_block_draft(),
+                        auto_prefers_draft_model: !flags.draft_model_withheld
+                            && self.auto_prefers_draft_model(),
+                        block_draft_withheld: flags.block_draft_withheld,
+                        draft_model_withheld: flags.draft_model_withheld,
+                        draft_context: self.draft_context(),
+                        prompt_tokens: admitted_prompt,
+                        max_new_tokens: req.max_new_tokens,
+                    },
                 );
-                let left_out = core_llm::native_mtp_left_out(
-                    speculative_mode,
-                    &self.descriptor.capabilities,
-                    &self.load_report.fallbacks,
-                );
-                let fb: Vec<String> = flags
-                    .block_draft_withheld
-                    .then(|| core_llm::AUTO_BLOCK_DRAFT_NOT_ADMITTED.to_string())
-                    .into_iter()
-                    .chain(left_out.or(resolution.fallback))
-                    .collect();
-                (resolution.plan, fb, None)
-            };
+                let filtered = self.filter_auto_plan(raw_plan, gemma4_mm_request, flags);
+                let primary = filtered.primary();
+                let plan = match primary.proposer {
+                    ProposerKind::None => core_llm::SpeculativePlan::Off,
+                    ProposerKind::Mtp => core_llm::SpeculativePlan::Run {
+                        proposer: SpeculativeProposer::Mtp,
+                        depth: primary.recommended_depth,
+                    },
+                    ProposerKind::PromptLookup => core_llm::SpeculativePlan::Run {
+                        proposer: SpeculativeProposer::PromptLookup,
+                        depth: primary.recommended_depth,
+                    },
+                    ProposerKind::DraftModel => core_llm::SpeculativePlan::Run {
+                        proposer: SpeculativeProposer::DraftModel,
+                        depth: primary.recommended_depth,
+                    },
+                    ProposerKind::BlockDraft => core_llm::SpeculativePlan::Run {
+                        proposer: SpeculativeProposer::BlockDraft,
+                        depth: primary.recommended_depth,
+                    },
+                };
+                let fb = filtered.fallbacks.clone();
+                (plan, fb, Some(filtered))
+            }
+        } else {
+            let resolution = core_llm::resolve_speculative_with(
+                speculative_mode,
+                &self.descriptor.capabilities,
+                !flags.block_draft_withheld && self.auto_prefers_block_draft(),
+            );
+            let left_out = core_llm::native_mtp_left_out(
+                speculative_mode,
+                &self.descriptor.capabilities,
+                &self.load_report.fallbacks,
+            );
+            let fb: Vec<String> = flags
+                .block_draft_withheld
+                .then(|| core_llm::AUTO_BLOCK_DRAFT_NOT_ADMITTED.to_string())
+                .into_iter()
+                .chain(left_out.or(resolution.fallback))
+                .collect();
+            (resolution.plan, fb, None)
+        };
         let plan = match plan {
             SpeculativePlan::Run {
                 proposer: SpeculativeProposer::Mtp,
@@ -8662,6 +8775,14 @@ impl LlamaProvider {
         // stop strings, thinking or tools are active.
         let tokenizer = &self.tokenizer;
         let mut pipeline = TextPipeline::new(tokenizer, segmenter, tool_seg, stop_matcher);
+        let mut policy_sampler = req
+            .capture_policy_trace
+            .then(|| crate::decode::PolicyTraceSampler::from_config(&config));
+        let trace_pipelining = if req.capture_policy_trace {
+            crate::decode::Pipelining::Off
+        } else {
+            crate::decode::Pipelining::Auto
+        };
         let mut run = {
             let mut sink = |ev: StreamEvent| {
                 if let StreamEvent::Token { id, .. } = ev {
@@ -8747,12 +8868,15 @@ impl LlamaProvider {
                                         should_stop: should_stop_opt,
                                         delivered: Some(&delivered),
                                         prefill_clock: clock,
+                                        sampler: policy_sampler
+                                            .as_mut()
+                                            .map(|s| s as &mut dyn crate::decode::TokenSampler),
+                                        pipelining: trace_pipelining,
                                         speculative_mode,
                                         tree_rows,
                                         adaptive_plan: engine_adaptive_plan.clone(),
                                         provisioned_max_depth: Some(provisioned_width),
                                         plain_reason: plain_reason.clone(),
-                                        ..EngineOptions::default()
                                     },
                                     &mut prefix_hit,
                                     &mut prefix_path,
@@ -8861,12 +8985,15 @@ impl LlamaProvider {
                                         should_stop: should_stop_opt,
                                         delivered: Some(&delivered),
                                         prefill_clock: clock,
+                                        sampler: policy_sampler
+                                            .as_mut()
+                                            .map(|s| s as &mut dyn crate::decode::TokenSampler),
+                                        pipelining: trace_pipelining,
                                         speculative_mode,
                                         tree_rows,
                                         adaptive_plan: engine_adaptive_plan.clone(),
                                         provisioned_max_depth: Some(provisioned_width),
                                         plain_reason: plain_reason.clone(),
-                                        ..EngineOptions::default()
                                     },
                                 );
                                 if let Ok(run) = &run {
@@ -8955,12 +9082,15 @@ impl LlamaProvider {
                                     should_stop: should_stop_opt,
                                     delivered: Some(&delivered),
                                     prefill_clock: clock,
+                                    sampler: policy_sampler
+                                        .as_mut()
+                                        .map(|s| s as &mut dyn crate::decode::TokenSampler),
+                                    pipelining: trace_pipelining,
                                     speculative_mode,
                                     tree_rows,
                                     adaptive_plan: engine_adaptive_plan.clone(),
                                     provisioned_max_depth: Some(provisioned_width),
                                     plain_reason: plain_reason.clone(),
-                                    ..EngineOptions::default()
                                 },
                             );
                             if let Ok(run) = &run {
@@ -9019,12 +9149,15 @@ impl LlamaProvider {
                         should_stop: should_stop_opt,
                         delivered: Some(&delivered),
                         prefill_clock: None,
+                        sampler: policy_sampler
+                            .as_mut()
+                            .map(|s| s as &mut dyn crate::decode::TokenSampler),
+                        pipelining: trace_pipelining,
                         speculative_mode,
                         tree_rows,
                         adaptive_plan: engine_adaptive_plan.clone(),
                         provisioned_max_depth: Some(provisioned_width),
                         plain_reason: plain_reason.clone(),
-                        ..EngineOptions::default()
                     };
                     if let (ProposerKind::BlockDraft, Some(block)) =
                         (route.proposer_kind(), self.block_draft.as_ref())
@@ -9210,12 +9343,15 @@ impl LlamaProvider {
                         should_stop: should_stop_opt,
                         delivered: Some(&delivered),
                         prefill_clock: Some(Instant::now()),
+                        sampler: policy_sampler
+                            .as_mut()
+                            .map(|s| s as &mut dyn crate::decode::TokenSampler),
+                        pipelining: trace_pipelining,
                         speculative_mode,
                         tree_rows,
                         adaptive_plan: engine_adaptive_plan,
                         provisioned_max_depth: Some(provisioned_width),
                         plain_reason,
-                        ..EngineOptions::default()
                     };
                     match &self.model {
                         // A compressed plan (sc-20679): the compressed cache is selected before
@@ -9738,6 +9874,40 @@ impl LlamaProvider {
             usage,
         });
         let timings = timing.map(|timer| timer.finish());
+        let policy_trace = policy_sampler.map(|sampler| {
+            let prompt_token_ids: Vec<u32> = mm
+                .as_ref()
+                .map(|m| m.expanded_ids.as_slice())
+                .or_else(|| g4.as_ref().map(|m| m.expanded_ids.as_slice()))
+                .unwrap_or(&prompt_ids)
+                .iter()
+                .map(|&id| id as u32)
+                .collect();
+            let (sampled_token_ids, processed_logprobs) = sampler.into_samples();
+            let action_mask =
+                core_llm::build_action_mask(prompt_token_ids.len(), sampled_token_ids.len());
+            let sampling_support = core_llm::SamplingSupport::from_sampling(
+                &req.sampling,
+                req.constraint
+                    .as_ref()
+                    .map(core_llm::Constraint::digest_sha256),
+            );
+            let ctx = req.policy_trace_context.as_ref();
+            let policy_identity = self.observed_policy_identity(
+                ctx.and_then(|c| c.policy_version.as_deref()),
+                ctx.and_then(|c| c.template.as_ref()),
+            );
+            core_llm::PolicySampleTrace {
+                prompt_token_ids,
+                sampled_token_ids,
+                processed_logprobs,
+                sampling_support,
+                action_mask,
+                policy_identity,
+                trace_context: req.policy_trace_context.clone(),
+                finish_reason: finish,
+            }
+        });
         let output = TextLlmOutput {
             timings,
             text,
@@ -9752,6 +9922,7 @@ impl LlamaProvider {
             decode: (!observed).then_some(report),
             finish_reason: Some(finish),
             kv_cache: kv_report,
+            policy_trace,
         };
         Ok(StrictTextLlmOutput {
             output,
@@ -12316,6 +12487,8 @@ fn gemma4_multimodal(v: &serde_json::Value, block: &str, token_key: &str) -> boo
 pub(crate) mod opt1_sequential_layers_tests;
 #[cfg(test)]
 pub(crate) mod opt2_staged_vlm_tests;
+#[cfg(test)]
+pub(crate) mod policy_trace_proofs;
 #[cfg(test)]
 pub(crate) mod qwen4_tests;
 #[cfg(test)]

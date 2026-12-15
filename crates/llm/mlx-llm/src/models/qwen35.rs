@@ -22,6 +22,7 @@
 
 pub(crate) mod qwen4;
 mod sensenova;
+pub mod training;
 use core_llm::qwen4::{OutputGate, Qwen4Moe};
 use core_llm::sensenova_loop::SenseNovaLoop;
 use sensenova::RoutedBlock;
@@ -5257,6 +5258,9 @@ impl Qwen35Model {
         on_row: &mut dyn FnMut(&[f32]),
     ) -> Result<()> {
         use mlx_rs::ops::indexing::TryIndexOp;
+        if input_ids.is_empty() {
+            return Ok(());
+        }
         let (cos, sin) = self.rope.mrope_interleaved_cos_sin(
             positions,
             self.cfg.mrope_section_resolved(),
@@ -5266,17 +5270,54 @@ impl Qwen35Model {
         let mut cache = self.new_cache();
         cache.push_tokens(input_ids)?;
         let len = input_ids.len() as i32;
-        let step = qwen4::prefill_tokens();
+        let step = self.prefill_width().max(1);
         for start in (0..len).step_by(step as usize) {
             let end = len.min(start + step);
             let part = |a: &Array| a.try_index((.., start..end, ..));
             let h =
                 self.hidden_from_embeds(&part(&embeds)?, &part(&cos)?, &part(&sin)?, &mut cache)?;
             cache.materialize(Some(&h))?;
-            for row in 0..end - start {
-                let logits = self.project(&h.try_index((.., row..row + 1, ..))?)?;
-                on_row(&crate::primitives::nn::to_f32_host(&logits)?);
-            }
+            self.each_projected_row(&h, on_row)?;
+        }
+        Ok(())
+    }
+
+    /// The logits at every position of a text-only token sequence, handed to `on_row` one
+    /// vocabulary row at a time without materializing `[1, S, vocab]` on device or host.
+    pub(crate) fn each_logits_from_tokens(
+        &self,
+        input_ids: &[i32],
+        on_row: &mut dyn FnMut(&[f32]),
+    ) -> Result<()> {
+        if input_ids.is_empty() {
+            return Ok(());
+        }
+        let mut cache = self.new_cache();
+        cache.push_tokens(input_ids)?;
+        let len = input_ids.len() as i32;
+        let step = self.prefill_width().max(1);
+        for start in (0..len).step_by(step as usize) {
+            let end = len.min(start + step);
+            let chunk_ids =
+                Array::from_slice(&input_ids[start as usize..end as usize], &[1, end - start]);
+            let embeds = self.embed_tokens.forward(&chunk_ids)?.as_dtype(compute())?;
+            let (cos, sin) = self.rope.cos_sin(end - start, start, compute())?;
+            let h = self.hidden_from_embeds(&embeds, &cos, &sin, &mut cache)?;
+            cache.materialize(Some(&h))?;
+            self.each_projected_row(&h, on_row)?;
+        }
+        Ok(())
+    }
+
+    /// Project one hidden row `[1, 1, hidden]` at a time through final norm + `lm_head`,
+    /// delivering each vocabulary row to `on_row` before advancing so `[1, S, vocab]` is never
+    /// materialized on device or host.
+    fn each_projected_row(&self, h: &Array, on_row: &mut dyn FnMut(&[f32])) -> Result<()> {
+        use mlx_rs::ops::indexing::TryIndexOp;
+        let rows = h.shape()[1];
+        for row in 0..rows {
+            let logits = self.project(&h.try_index((.., row..row + 1, ..))?)?;
+            on_row(&crate::primitives::nn::to_f32_host(&logits)?);
         }
         Ok(())
     }

@@ -792,11 +792,29 @@ impl LlamaProvider {
         // A `draft_model` request reaching past the draft's own context window runs `auto`
         // instead, by name (sc-24436, E2). A request that leaves the option unset runs this
         // device's defaults-table default (E5, sc-24446).
-        let speculative = req.speculative_or(self.speculative_default);
+        // Native RL policy trace capture (`SW-7298`) runs target-only token-at-a-time decode so
+        // every sampled token and its `processed_logprob` come directly from the exact target
+        // post-filter distribution without speculative drafting.
+        let requested_spec = req.speculative_or(self.speculative_default);
+        let speculative = if req.capture_policy_trace {
+            core_llm::Speculative::Off
+        } else {
+            requested_spec
+        };
         // The engine gets the option itself: under `auto` it runs the shared adaptive speculative
         // controller (SW-F357 / SW-7237); an explicit `{proposer, depth}` runs as asked.
         let requested_speculative = speculative;
-        let (plan, fallbacks, mut adaptive_plan) = if speculative == core_llm::Speculative::Auto {
+        let (plan, fallbacks, mut adaptive_plan) = if req.capture_policy_trace {
+            let mut fb = Vec::new();
+            if requested_spec != core_llm::Speculative::Off {
+                fb.push(
+                    "policy_trace: speculative decoding disabled to capture exact target \
+                     processed log-probabilities"
+                        .to_string(),
+                );
+            }
+            (SpeculativePlan::Off, fb, None)
+        } else if speculative == core_llm::Speculative::Auto {
             if self.auto_prefers_plain_gemma4_moe_cuda() {
                 (SpeculativePlan::Off, Vec::new(), None)
             } else {
@@ -877,8 +895,20 @@ impl LlamaProvider {
             plan => (plan, fallbacks),
         };
         // Which loop decodes this request (sc-24140): decided once, so admission prices the
-        // cache and graphs that loop will actually hold.
-        let (mut route, route_fallback) = self.decode_route(plan);
+        // cache and graphs that loop will actually hold. Policy trace capture always runs on the
+        // unified engine's token-at-a-time path so `PolicyTraceSampler` captures exact logprobs
+        // even when `DecodePath::Reference` is selected.
+        let (mut route, route_fallback) = if req.capture_policy_trace {
+            (
+                DecodeRoute::Engine {
+                    proposer: ProposerKind::None,
+                    drafts: 0,
+                },
+                None,
+            )
+        } else {
+            self.decode_route(plan)
+        };
         fallbacks.extend(route_fallback);
         // Bound adaptive depth growth by CUDA graph runner capture ceiling (when enabled) and
         // by admission headroom.
@@ -1538,6 +1568,9 @@ impl LlamaProvider {
         // The segmenter (when active) splits each delta into reasoning vs answer.
         let tokenizer = &self.tokenizer;
         let mut pipeline = TextPipeline::new(tokenizer, segmenter, tool_seg, stop_matcher);
+        let mut policy_sampler = req
+            .capture_policy_trace
+            .then(|| crate::decode::PolicyTraceSampler::from_config(&config));
         let mut mtp_stats = None;
         let mut engine_record: Option<DecodeRecord> = None;
         // The block draft a `block_draft` run proposed with (SW-F360 E8), named in the report.
@@ -1792,7 +1825,7 @@ impl LlamaProvider {
                             }
                             (None, None, None) => &mut no_proposer,
                         };
-                        let run = generate_speculative_adaptive(
+                        let run = generate_speculative_adaptive_with_sampler(
                             stepper,
                             proposer,
                             SpeculativePrompt::Prefilled {
@@ -1813,6 +1846,9 @@ impl LlamaProvider {
                             constraint,
                             should_stop_opt,
                             None,
+                            policy_sampler
+                                .as_mut()
+                                .map(|s| s as &mut dyn crate::decode::TokenSampler),
                             requested_speculative,
                             tree_rows,
                             adaptive_cfg.clone(),
@@ -1930,7 +1966,7 @@ impl LlamaProvider {
                             }
                             (None, None, None) => &mut no_proposer,
                         };
-                        let run = generate_speculative_adaptive(
+                        let run = generate_speculative_adaptive_with_sampler(
                             stepper,
                             proposer,
                             SpeculativePrompt::Prefilled {
@@ -1948,6 +1984,9 @@ impl LlamaProvider {
                             constraint,
                             should_stop_opt,
                             Some(&mut boundary),
+                            policy_sampler
+                                .as_mut()
+                                .map(|s| s as &mut dyn crate::decode::TokenSampler),
                             requested_speculative,
                             tree_rows,
                             adaptive_cfg.clone(),
@@ -2171,7 +2210,7 @@ impl LlamaProvider {
                             }
                             None => &mut no_proposer,
                         };
-                        let run = generate_speculative_adaptive(
+                        let run = generate_speculative_adaptive_with_sampler(
                             stepper,
                             proposer,
                             SpeculativePrompt::Prefilled {
@@ -2189,6 +2228,9 @@ impl LlamaProvider {
                             constraint,
                             should_stop_opt,
                             None,
+                            policy_sampler
+                                .as_mut()
+                                .map(|s| s as &mut dyn crate::decode::TokenSampler),
                             requested_speculative,
                             tree_rows,
                             adaptive_cfg.clone(),
@@ -2344,7 +2386,7 @@ impl LlamaProvider {
                         sync_device(model.device()).map_err(|e| to_core(e.into()))?;
                         let prefill = generation_started.elapsed();
                         let decode_started = std::time::Instant::now();
-                        let run = generate_speculative_adaptive(
+                        let run = generate_speculative_adaptive_with_sampler(
                             stepper,
                             proposer,
                             SpeculativePrompt::Prefilled {
@@ -2362,6 +2404,9 @@ impl LlamaProvider {
                             constraint,
                             should_stop_opt,
                             None,
+                            policy_sampler
+                                .as_mut()
+                                .map(|s| s as &mut dyn crate::decode::TokenSampler),
                             requested_speculative,
                             tree_rows,
                             adaptive_cfg.clone(),
@@ -2470,7 +2515,7 @@ impl LlamaProvider {
                             decode_started = Some(std::time::Instant::now());
                             Ok(())
                         };
-                        let run = generate_speculative_adaptive(
+                        let run = generate_speculative_adaptive_with_sampler(
                             stepper,
                             proposer,
                             SpeculativePrompt::Prefilled {
@@ -2488,6 +2533,9 @@ impl LlamaProvider {
                             constraint,
                             should_stop_opt,
                             Some(&mut boundary),
+                            policy_sampler
+                                .as_mut()
+                                .map(|s| s as &mut dyn crate::decode::TokenSampler),
                             requested_speculative,
                             tree_rows,
                             adaptive_cfg.clone(),
@@ -2809,6 +2857,40 @@ impl LlamaProvider {
             finish_reason: finish,
             usage,
         });
+        let policy_trace = policy_sampler.map(|sampler| {
+            let prompt_token_ids: Vec<u32> = mm
+                .as_ref()
+                .map(|m| m.expanded_ids.as_slice())
+                .or_else(|| g4.as_ref().map(|m| m.expanded_ids.as_slice()))
+                .unwrap_or(&prompt_ids)
+                .iter()
+                .map(|&id| id as u32)
+                .collect();
+            let (sampled_token_ids, processed_logprobs) = sampler.into_samples();
+            let action_mask =
+                core_llm::build_action_mask(prompt_token_ids.len(), sampled_token_ids.len());
+            let sampling_support = core_llm::SamplingSupport::from_sampling(
+                &req.sampling,
+                req.constraint
+                    .as_ref()
+                    .map(core_llm::Constraint::digest_sha256),
+            );
+            let ctx = req.policy_trace_context.as_ref();
+            let policy_identity = self.observed_policy_identity(
+                ctx.and_then(|c| c.policy_version.as_deref()),
+                ctx.and_then(|c| c.template.as_ref()),
+            );
+            core_llm::PolicySampleTrace {
+                prompt_token_ids,
+                sampled_token_ids,
+                processed_logprobs,
+                sampling_support,
+                action_mask,
+                policy_identity,
+                trace_context: req.policy_trace_context.clone(),
+                finish_reason: finish,
+            }
+        });
         let output = TextLlmOutput {
             timings: Some(GenerationTimings {
                 prefill: phase_prefill,
@@ -2825,6 +2907,7 @@ impl LlamaProvider {
             }),
             finish_reason: Some(finish),
             kv_cache: Some(kv_cache),
+            policy_trace,
         };
         Ok(StrictTextLlmOutput {
             output,
@@ -3498,7 +3581,10 @@ impl LlamaProvider {
 
     /// Whether `req` is eligible for continuous batched execution on the active decoder.
     pub(super) fn batchable(&self, req: &TextLlmRequest) -> bool {
-        if !collect_audio(&req.messages).is_empty() || self.gemma4.is_some() {
+        if req.capture_policy_trace
+            || !collect_audio(&req.messages).is_empty()
+            || self.gemma4.is_some()
+        {
             return false;
         }
         match &self.model {
@@ -4484,6 +4570,7 @@ impl LlamaProvider {
                         decode: Some(decode_report),
                         kv_cache: Some(kv_report),
                         finish_reason: Some(finish),
+                        policy_trace: None,
                     },
                     BatchExecutionMeta {
                         resolved_seed: seed,
@@ -5363,6 +5450,7 @@ impl LlamaProvider {
                         decode: Some(decode_report),
                         kv_cache: Some(kv_report),
                         finish_reason: Some(finish),
+                        policy_trace: None,
                     },
                     BatchExecutionMeta {
                         resolved_seed,

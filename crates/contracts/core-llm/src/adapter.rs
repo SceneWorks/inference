@@ -6,7 +6,7 @@
 //! mismatches, partial layer mappings, unmapped weights, and digest mismatches are rejected
 //! identically on host metadata and safetensors headers alone.
 
-mod qwen4;
+pub(crate) mod qwen4;
 #[cfg(feature = "model-inference-proof")]
 pub use qwen4::write_qwen4_proof_base;
 
@@ -774,6 +774,126 @@ impl PeftLoraConfig {
         Self::parse(root, None)
     }
 
+    /// Parse `adapter_config.json` with an explicit Qwen4 vs dense Qwen3.8 family flag.
+    pub(crate) fn parse_for_family(root: &Value, is_qwen4: bool) -> Result<Self> {
+        Self::parse(root, Some(is_qwen4))
+    }
+
+    pub(crate) fn resolve_rank_for(
+        &self,
+        is_qwen4: bool,
+        layer: usize,
+        proj: QwenLoraProjection,
+        full_module_path: &str,
+    ) -> Result<u32> {
+        let mut matched = BTreeSet::new();
+        let rank = if is_qwen4 {
+            let rules = qwen4::patterns(&self.rank_pattern_order)?;
+            qwen4::pattern_override(&rules, &self.rank_pattern, full_module_path, &mut matched)
+        } else {
+            Self::resolve_pattern_override(
+                &self.rank_pattern,
+                "rank_pattern",
+                full_module_path,
+                layer,
+                proj,
+                &mut matched,
+            )?
+        };
+        Ok(rank.unwrap_or(self.r))
+    }
+
+    /// Resolve `(rank, lora_alpha)` for every `(layer, projection)` in `declared_targets` using the
+    /// exact serving / PEFT 0.22 pattern-matching rules (Qwen4 regex + first-match order; Qwen3.8
+    /// longest-match + ambiguity refusal) and reject empty target sets or any unmatched
+    /// `rank_pattern` or `alpha_pattern` keys.
+    pub(crate) fn resolve_rank_and_alpha_for_targets(
+        &self,
+        is_qwen4: bool,
+        declared_targets: &BTreeSet<(usize, QwenLoraProjection)>,
+    ) -> Result<BTreeMap<(usize, QwenLoraProjection), (u32, f64)>> {
+        if declared_targets.is_empty() {
+            return Err(Error::Load(
+                "adapter resolved zero target projections across base decoder layers".into(),
+            ));
+        }
+        let rank_rules = if is_qwen4 {
+            qwen4::patterns(&self.rank_pattern_order)?
+        } else {
+            Vec::new()
+        };
+        let alpha_rules = if is_qwen4 {
+            qwen4::patterns(&self.alpha_pattern_order)?
+        } else {
+            Vec::new()
+        };
+        let mut matched_rank_patterns = BTreeSet::new();
+        let mut matched_alpha_patterns = BTreeSet::new();
+        let mut out = BTreeMap::new();
+
+        for &(layer, proj) in declared_targets {
+            let full_module = format!(
+                "base_model.model.model.language_model.layers.{layer}.{}",
+                proj.peft_suffix()
+            );
+            let rank = if is_qwen4 {
+                qwen4::pattern_override(
+                    &rank_rules,
+                    &self.rank_pattern,
+                    &full_module,
+                    &mut matched_rank_patterns,
+                )
+            } else {
+                Self::resolve_pattern_override(
+                    &self.rank_pattern,
+                    "rank_pattern",
+                    &full_module,
+                    layer,
+                    proj,
+                    &mut matched_rank_patterns,
+                )?
+            }
+            .unwrap_or(self.r);
+
+            let alpha = if is_qwen4 {
+                qwen4::pattern_override(
+                    &alpha_rules,
+                    &self.alpha_pattern,
+                    &full_module,
+                    &mut matched_alpha_patterns,
+                )
+            } else {
+                Self::resolve_pattern_override(
+                    &self.alpha_pattern,
+                    "alpha_pattern",
+                    &full_module,
+                    layer,
+                    proj,
+                    &mut matched_alpha_patterns,
+                )?
+            }
+            .unwrap_or(self.lora_alpha);
+
+            out.insert((layer, proj), (rank, alpha));
+        }
+
+        for key in self.rank_pattern.keys() {
+            if !matched_rank_patterns.contains(key) {
+                return Err(Error::Load(format!(
+                    "adapter_config.json `rank_pattern` key `{key}` matched no resolved projection"
+                )));
+            }
+        }
+        for key in self.alpha_pattern.keys() {
+            if !matched_alpha_patterns.contains(key) {
+                return Err(Error::Load(format!(
+                    "adapter_config.json `alpha_pattern` key `{key}` matched no resolved projection"
+                )));
+            }
+        }
+        Ok(out)
+    }
+
     fn parse(root: &Value, qwen4: Option<bool>) -> Result<Self> {
         let obj = root
             .as_object()
@@ -1346,22 +1466,59 @@ pub fn inspect_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {
 
     let mut header_bytes = vec![0u8; header_len as usize];
     reader.read_exact(&mut header_bytes)?;
-    let header_text = std::str::from_utf8(&header_bytes).map_err(|e| {
-        Error::Load(format!(
-            "safetensors `{}` header is not UTF-8: {e}",
-            path.display()
-        ))
-    })?;
+    parse_safetensors_header_json(
+        &path.display().to_string(),
+        header_len,
+        file_len,
+        &header_bytes,
+    )
+}
+
+/// Inspect the binary header and tensor table of an in-memory `.safetensors` byte buffer.
+pub fn inspect_safetensors_header_bytes(bytes: &[u8]) -> Result<SafetensorsHeader> {
+    let file_len = bytes.len() as u64;
+    if file_len < 8 {
+        return Err(Error::Load(format!(
+            "safetensors buffer is truncated ({file_len} bytes)"
+        )));
+    }
+    let header_len = u64::from_le_bytes(bytes[..8].try_into().expect("8-byte length prefix"));
+    if header_len == 0 || header_len > MAX_SAFETENSORS_HEADER_BYTES as u64 {
+        return Err(Error::Load(format!(
+            "safetensors buffer header length {header_len} exceeds 1..={MAX_SAFETENSORS_HEADER_BYTES} bytes"
+        )));
+    }
+    let header_end = 8u64
+        .checked_add(header_len)
+        .ok_or_else(|| Error::Load("safetensors header offset overflow".into()))?;
+    if header_end > file_len {
+        return Err(Error::Load(format!(
+            "safetensors buffer header ends at {header_end}, beyond buffer size {file_len}"
+        )));
+    }
+    let header_bytes = &bytes[8..header_end as usize];
+    parse_safetensors_header_json("<memory>", header_len, file_len, header_bytes)
+}
+
+fn parse_safetensors_header_json(
+    label: &str,
+    header_len: u64,
+    file_len: u64,
+    header_bytes: &[u8],
+) -> Result<SafetensorsHeader> {
+    let header_end = 8u64
+        .checked_add(header_len)
+        .ok_or_else(|| Error::Load("safetensors header offset overflow".into()))?;
+    let header_text = std::str::from_utf8(header_bytes)
+        .map_err(|e| Error::Load(format!("safetensors `{label}` header is not UTF-8: {e}")))?;
     let root: Value = serde_json::from_str(header_text).map_err(|e| {
         Error::Load(format!(
-            "safetensors `{}` header is not valid JSON: {e}",
-            path.display()
+            "safetensors `{label}` header is not valid JSON: {e}"
         ))
     })?;
     let obj = root.as_object().ok_or_else(|| {
         Error::Load(format!(
-            "safetensors `{}` header root must be a JSON object",
-            path.display()
+            "safetensors `{label}` header root must be a JSON object"
         ))
     })?;
 
@@ -1374,15 +1531,13 @@ pub fn inspect_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {
         if key == "__metadata__" {
             let meta_obj = value.as_object().ok_or_else(|| {
                 Error::Load(format!(
-                    "safetensors `{}` `__metadata__` entry must be a JSON object",
-                    path.display()
+                    "safetensors `{label}` `__metadata__` entry must be a JSON object"
                 ))
             })?;
             for (mk, mv) in meta_obj {
                 let s = mv.as_str().ok_or_else(|| {
                     Error::Load(format!(
-                        "safetensors `{}` `__metadata__.{mk}` must be a string",
-                        path.display()
+                        "safetensors `{label}` `__metadata__.{mk}` must be a string"
                     ))
                 })?;
                 metadata.insert(mk.clone(), s.to_string());
@@ -1392,14 +1547,12 @@ pub fn inspect_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {
 
         let entry = value.as_object().ok_or_else(|| {
             Error::Load(format!(
-                "safetensors `{}` tensor `{key}` entry must be an object",
-                path.display()
+                "safetensors `{label}` tensor `{key}` entry must be an object"
             ))
         })?;
         let dtype_str = entry.get("dtype").and_then(Value::as_str).ok_or_else(|| {
             Error::Load(format!(
-                "safetensors `{}` tensor `{key}` missing `dtype`",
-                path.display()
+                "safetensors `{label}` tensor `{key}` missing `dtype`"
             ))
         })?;
         let dtype = SafetensorsDType::parse(dtype_str)?;
@@ -1409,8 +1562,7 @@ pub fn inspect_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {
             .and_then(Value::as_array)
             .ok_or_else(|| {
                 Error::Load(format!(
-                    "safetensors `{}` tensor `{key}` missing `shape`",
-                    path.display()
+                    "safetensors `{label}` tensor `{key}` missing `shape`"
                 ))
             })?;
         let mut shape = Vec::with_capacity(shape_arr.len());
@@ -1418,20 +1570,17 @@ pub fn inspect_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {
         for dim_val in shape_arr {
             let dim_u64 = dim_val.as_u64().ok_or_else(|| {
                 Error::Load(format!(
-                    "safetensors `{}` tensor `{key}` has invalid shape dimension",
-                    path.display()
+                    "safetensors `{label}` tensor `{key}` has invalid shape dimension"
                 ))
             })?;
             let dim = usize::try_from(dim_u64).map_err(|_| {
                 Error::Load(format!(
-                    "safetensors `{}` tensor `{key}` dimension overflows usize",
-                    path.display()
+                    "safetensors `{label}` tensor `{key}` dimension overflows usize"
                 ))
             })?;
             elem_count = elem_count.checked_mul(dim_u64).ok_or_else(|| {
                 Error::Load(format!(
-                    "safetensors `{}` tensor `{key}` element count overflows u64",
-                    path.display()
+                    "safetensors `{label}` tensor `{key}` element count overflows u64"
                 ))
             })?;
             shape.push(dim);
@@ -1443,38 +1592,32 @@ pub fn inspect_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {
             .filter(|a| a.len() == 2)
             .ok_or_else(|| {
                 Error::Load(format!(
-                    "safetensors `{}` tensor `{key}` missing 2-element `data_offsets`",
-                    path.display()
+                    "safetensors `{label}` tensor `{key}` missing 2-element `data_offsets`"
                 ))
             })?;
         let start = offsets_arr[0].as_u64().ok_or_else(|| {
             Error::Load(format!(
-                "safetensors `{}` tensor `{key}` invalid start offset",
-                path.display()
+                "safetensors `{label}` tensor `{key}` invalid start offset"
             ))
         })?;
         let end = offsets_arr[1].as_u64().ok_or_else(|| {
             Error::Load(format!(
-                "safetensors `{}` tensor `{key}` invalid end offset",
-                path.display()
+                "safetensors `{label}` tensor `{key}` invalid end offset"
             ))
         })?;
         if start > end || end > data_len {
             return Err(Error::Load(format!(
-                "safetensors `{}` tensor `{key}` offsets [{start}, {end}] fall outside data section of size {data_len}",
-                path.display()
+                "safetensors `{label}` tensor `{key}` offsets [{start}, {end}] fall outside data section of size {data_len}"
             )));
         }
         let expected_bytes = elem_count.checked_mul(dtype.byte_size()).ok_or_else(|| {
             Error::Load(format!(
-                "safetensors `{}` tensor `{key}` byte size overflows u64",
-                path.display()
+                "safetensors `{label}` tensor `{key}` byte size overflows u64"
             ))
         })?;
         if end - start != expected_bytes {
             return Err(Error::Load(format!(
-                "safetensors `{}` tensor `{key}` offset span {} disagrees with shape {shape:?} dtype {} ({expected_bytes} bytes)",
-                path.display(),
+                "safetensors `{label}` tensor `{key}` offset span {} disagrees with shape {shape:?} dtype {} ({expected_bytes} bytes)",
                 end - start,
                 dtype.as_str()
             )));
@@ -1496,8 +1639,7 @@ pub fn inspect_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {
     for (start, end, key) in intervals {
         if start < cursor {
             return Err(Error::Load(format!(
-                "safetensors `{}` tensor `{key}` overlaps earlier byte range (start={start} < {cursor})",
-                path.display()
+                "safetensors `{label}` tensor `{key}` overlaps earlier byte range (start={start} < {cursor})"
             )));
         }
         cursor = end;
@@ -1633,10 +1775,79 @@ pub fn validate_qwen_peft_adapter(
     validate_adapter(base_config_path, adapter_spec, None)
 }
 
+/// Validate a pure PEFT 0.22 LoRA directory (`adapter_config.json` + `adapter_model.safetensors`)
+/// directly against an already-known [`QwenAdapterGeometry`] and base `config.json` SHA-256
+/// (used when resuming native LoRA training onto an in-memory `Qwen35Model`).
+pub fn validate_qwen_peft_dir_for_geometry(
+    peft_dir: &Path,
+    geometry: &QwenAdapterGeometry,
+    base_config_sha256: &str,
+) -> Result<ValidatedLlmAdapter> {
+    let base_sha = normalize_sha256_hex(base_config_sha256, "base_config_sha256")?;
+    let spec = LlmAdapterSpec::from_source(peft_dir.to_string_lossy().into_owned());
+    let (config_path, weights_path) = resolve_adapter_paths(&spec)?;
+    let (peft_cfg, config_sha256) =
+        PeftLoraConfig::read_config(&config_path, Some(geometry.num_experts != 0))?;
+    let weights_sha256 = stream_sha256_hex(&weights_path)?;
+    let adapter_digest = canonical_adapter_digest(&config_sha256, &weights_sha256)?;
+    let header = inspect_safetensors_header(&weights_path)?;
+    let (projections, adapter_weight_bytes) = resolve_projections(geometry, &peft_cfg, &header)?;
+    let default_scale = lora_scale(peft_cfg.lora_alpha, peft_cfg.r, peft_cfg.use_rslora);
+    let mapped_projection_count = projections.len();
+    Ok(ValidatedLlmAdapter {
+        identity: AdapterIdentity {
+            adapter_digest,
+            config_sha256,
+            weights_sha256,
+            base_config_sha256: base_sha,
+            base_model_name_or_path: peft_cfg.base_model_name_or_path,
+            peft_type: peft_cfg.peft_type,
+            default_rank: peft_cfg.r,
+            default_lora_alpha: peft_cfg.lora_alpha,
+            use_rslora: peft_cfg.use_rslora,
+            default_scale,
+            target_modules: peft_cfg
+                .target_modules
+                .into_iter()
+                .chain(peft_cfg.target_module_regex)
+                .chain(peft_cfg.target_parameters)
+                .collect(),
+            mapped_projection_count,
+            tensor_count: header.tensors.len(),
+            adapter_weight_bytes,
+        },
+        weights_path,
+        config_path,
+        geometry: geometry.clone(),
+        projections,
+    })
+}
+
+/// Validate PEFT config, safetensors header, projection mapping, shapes, and digests against
+/// `base_config_path` geometry without requiring the full official Hub weight shard tree on disk.
+/// Used by crate-internal contract verification of synthetic/tiny proof adapters; serving loads
+/// always go through [`validate_qwen_peft_adapter`] / [`validate_qwen_adapter_load`].
+#[cfg(test)]
+pub(crate) fn validate_peft_adapter_structure(
+    base_config_path: &Path,
+    adapter_spec: &LlmAdapterSpec,
+) -> Result<ValidatedLlmAdapter> {
+    validate_adapter_inner(base_config_path, adapter_spec, None, false)
+}
+
 fn validate_adapter(
     base_config_path: &Path,
     adapter_spec: &LlmAdapterSpec,
     load: Option<&LoadSpec>,
+) -> Result<ValidatedLlmAdapter> {
+    validate_adapter_inner(base_config_path, adapter_spec, load, true)
+}
+
+fn validate_adapter_inner(
+    base_config_path: &Path,
+    adapter_spec: &LlmAdapterSpec,
+    load: Option<&LoadSpec>,
+    verify_base_weights: bool,
 ) -> Result<ValidatedLlmAdapter> {
     let (geometry, base_config_sha256) = QwenAdapterGeometry::from_config_path(base_config_path)?;
     if let Some(expected_base_sha) = adapter_spec.expected_base_config_sha256.as_deref() {
@@ -1687,13 +1898,15 @@ fn validate_adapter(
     let header = inspect_safetensors_header(&weights_path)?;
     let (projections, total_weight_bytes) = resolve_projections(&geometry, &peft_cfg, &header)?;
     if geometry.num_experts != 0 {
-        qwen4::verify_base(
-            base_config_path,
-            &base_config_sha256,
-            adapter_spec,
-            &peft_cfg,
-            load,
-        )?;
+        if verify_base_weights {
+            qwen4::verify_base(
+                base_config_path,
+                &base_config_sha256,
+                adapter_spec,
+                &peft_cfg,
+                load,
+            )?;
+        }
     } else if peft_cfg.base_model_name_or_path == qwen4::BASE_MODEL {
         return Err(Error::Load(format!(
             "adapter names {} but base config model_type is {}",
@@ -1763,7 +1976,7 @@ fn verified_digest(path: &Path, load: Option<&LoadSpec>) -> Result<String> {
     crate::seal::SourceSeal::pin_content(path, cancel)?.require_content_sha256_hex()
 }
 
-fn resolve_projections(
+pub(crate) fn resolve_projections(
     geometry: &QwenAdapterGeometry,
     peft_cfg: &PeftLoraConfig,
     header: &SafetensorsHeader,
@@ -2162,7 +2375,7 @@ fn normalize_sha256_ref(raw: &str, field: &str) -> Result<String> {
     Ok(format!("sha256:{}", normalize_sha256_hex(raw, field)?))
 }
 
-fn stream_sha256_hex(path: &Path) -> Result<String> {
+pub(crate) fn stream_sha256_hex(path: &Path) -> Result<String> {
     let file = File::open(path).map_err(|e| {
         Error::Load(format!(
             "failed to open `{}` for SHA-256 digest: {e}",

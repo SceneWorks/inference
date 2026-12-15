@@ -53,6 +53,7 @@ mod mhc;
 use crate::primitives::lora::LinearAdapters;
 pub(crate) mod qwen4;
 mod tp;
+pub mod training;
 use crate::primitives::kv_cache::{storage_address, KvCacheKind, StaticKvCache};
 use crate::primitives::moe::{MoeRouting, MoeWorkspace, SparseMoe, SwiGlu};
 use crate::primitives::nn::{embed, rms_norm, rms_norm_residual, sigmoid_round_once, swiglu};
@@ -503,6 +504,60 @@ impl<const N: usize> HorizGroup<N> {
         }
     }
 
+    fn ensure_dense_base_dtype(&self, name: &str, allow_f32: bool) -> Result<()> {
+        let check = |p: &Projection| -> Result<()> {
+            match p {
+                Projection::Dense(linear) => {
+                    let dt = linear.weight().dtype();
+                    if dt != DType::BF16 && !(allow_f32 && dt == DType::F32) {
+                        return Err(Error::Unsupported(format!(
+                            "native LoRA training requires dense BF16 base weights; `{name}` has dtype {dt:?}"
+                        )));
+                    }
+                    Ok(())
+                }
+                other => Err(Error::Unsupported(format!(
+                    "native LoRA training requires dense base weights; `{name}` is {:?}",
+                    other.kind()
+                ))),
+            }
+        };
+        match self {
+            Self::Fused { proj, .. } => check(proj),
+            Self::Separate(parts) => {
+                for p in parts {
+                    check(p)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn collect_base_tensors(&self, values: &mut Vec<Tensor>) -> Result<()> {
+        let mut push_proj = |p: &Projection| -> Result<()> {
+            match p {
+                Projection::Dense(linear) => {
+                    values.push(linear.weight().clone());
+                    values.extend(linear.bias().cloned());
+                    Ok(())
+                }
+                other => Err(Error::Unsupported(format!(
+                    "frozen base audit requires dense projection, got {:?}",
+                    other.kind()
+                ))),
+            }
+        };
+        match self {
+            Self::Fused { proj, .. } => push_proj(proj),
+            Self::Separate(parts) => {
+                for p in parts {
+                    push_proj(p)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     #[cfg(feature = "test-support")]
     fn push_frozen_tensors(&self, values: &mut Vec<Tensor>) -> Result<()> {
         fn push_proj(p: &Projection, values: &mut Vec<Tensor>) -> Result<()> {
@@ -725,6 +780,26 @@ impl DeltaInProj {
             Self::Paired { qkvz, ab } => {
                 qkvz.record(census);
                 ab.record(census);
+            }
+        }
+    }
+
+    fn ensure_dense_base_dtype(&self, name: &str, allow_f32: bool) -> Result<()> {
+        match self {
+            Self::FusedAll(g) => g.ensure_dense_base_dtype(name, allow_f32),
+            Self::Paired { qkvz, ab } => {
+                qkvz.ensure_dense_base_dtype(name, allow_f32)?;
+                ab.ensure_dense_base_dtype(name, allow_f32)
+            }
+        }
+    }
+
+    fn collect_base_tensors(&self, values: &mut Vec<Tensor>) -> Result<()> {
+        match self {
+            Self::FusedAll(g) => g.collect_base_tensors(values),
+            Self::Paired { qkvz, ab } => {
+                qkvz.collect_base_tensors(values)?;
+                ab.collect_base_tensors(values)
             }
         }
     }

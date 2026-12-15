@@ -28,17 +28,39 @@ impl LlamaProvider {
         on_row: &mut dyn FnMut(&[f32]),
     ) -> CoreResult<SequenceInputs> {
         self.validate(req)?;
+        let has_media = req.has_image() || req.has_video();
         match (&self.model, &self.vision) {
-            (Decoder::Qwen35(model), Some(vision)) => {
+            (Decoder::Qwen35(model), Some(vision)) if has_media => {
                 self.sequence_logits_qwen35(model, vision, req, continuation, on_row)
+            }
+            (Decoder::Qwen35(model), _) => {
+                self.sequence_logits_qwen35_text(model, req, continuation, on_row)
             }
             (Decoder::Causal(model), _) => {
                 self.sequence_logits_causal(model, req, continuation, on_row)
             }
-            _ => Err(CoreError::Unsupported(
-                "sequence_logits needs a Qwen3.5 vision decoder or a causal decoder".into(),
-            )),
         }
+    }
+
+    fn sequence_logits_qwen35_text(
+        &self,
+        model: &crate::models::Qwen35Model,
+        req: &TextLlmRequest,
+        continuation: &[u32],
+        on_row: &mut dyn FnMut(&[f32]),
+    ) -> CoreResult<SequenceInputs> {
+        let (_, mut ids) = self.render_prompt(req, &req.messages)?;
+        ids.extend(continuation.iter().map(|&id| id as i32));
+        model
+            .each_logits_from_tokens(&ids, on_row)
+            .map_err(to_core)?;
+        let pos: Vec<i32> = (0..ids.len() as i32).collect();
+        Ok(SequenceInputs {
+            ids,
+            positions: [pos.clone(), pos.clone(), pos],
+            pixels: Vec::new(),
+            image_features: Vec::new(),
+        })
     }
 
     fn sequence_logits_qwen35(

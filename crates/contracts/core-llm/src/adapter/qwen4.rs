@@ -12,7 +12,8 @@ impl QwenLoraProjection {
         matches!(self, Self::MlpExpertsGateUpProj | Self::MlpExpertsDownProj)
     }
 
-    const QWEN4: [Self; 14] = [
+    /// Canonical list of Qwen4 MoE decoder projections and fused expert parameters eligible for LoRA.
+    pub const QWEN4: [Self; 14] = [
         Self::SelfAttnQProj,
         Self::SelfAttnKProj,
         Self::SelfAttnVProj,
@@ -51,7 +52,7 @@ pub(super) fn target_names(value: Option<&Value>, field: &str) -> Result<Vec<Str
 
 type Targets = BTreeSet<(usize, QwenLoraProjection)>;
 
-pub(super) fn declared_targets(
+pub(crate) fn declared_targets(
     geometry: &QwenAdapterGeometry,
     cfg: &PeftLoraConfig,
 ) -> Result<Targets> {

@@ -587,6 +587,36 @@ impl HostSampleReason {
     }
 }
 
+/// Optional rollout metadata carried on a [`TextLlmRequest`] when
+/// [`TextLlmRequest::capture_policy_trace`] is enabled (`SW-7298`).
+///
+/// Binds captured native policy samples to the caller's rollout turn, context epoch, attempt,
+/// policy version, and optional template/tool metadata so [`PolicySampleTrace::to_rollout_turn`](crate::PolicySampleTrace::to_rollout_turn)
+/// can emit validated `devworks.rollout_interchange.v1` turns directly.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PolicyTraceContext {
+    /// Policy version label for the active policy weights/adapter (e.g., `"pol-v1"`).
+    /// When `None`, defaults to a deterministic runtime label (`"base"` or `"adapter:<digest>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<String>,
+    /// Rollout attempt identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    /// Zero-based turn index within the episode.
+    #[serde(default)]
+    pub turn_index: u32,
+    /// Monotonic context epoch incremented on compaction or context rewrite.
+    #[serde(default)]
+    pub context_epoch: u32,
+    /// Optional explicit tokenizer/chat-template/renderer identity override. When `None`, the
+    /// provider populates digests observed from its loaded snapshot and active chat template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<crate::training::TemplateIdentity>,
+    /// Tool execution receipts observed for this turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_receipts: Vec<crate::training::ToolReceiptRef>,
+}
+
 /// A request to generate text.
 ///
 /// Cancellation is in-band on [`TextLlmRequest::cancel`]; an already-cancelled request must error
@@ -661,6 +691,17 @@ pub struct TextLlmRequest {
     /// Requested image soft-token budget (SW-F397 E2: `70`, `140`, `280`, `560`, or `1120` for
     /// Gemma 4). `None` uses the loaded vision processor's default (`280` for images).
     pub image_soft_token_budget: Option<crate::gemma4::ImageSoftTokenBudget>,
+    /// Opt-in capture of native RL policy sampling traces (`SW-7298`).
+    ///
+    /// Defaults to `false` so ordinary serving pays zero host-transfer, synchronization, or
+    /// allocation overhead. When `true`, providers attach [`TextLlmOutput::policy_trace`](crate::TextLlmOutput::policy_trace)
+    /// recording exact prompt token IDs, sampled token IDs, exact processed log-probabilities,
+    /// [`SamplingSupport`](crate::training::SamplingSupport), `action_mask`, and
+    /// [`PolicyIdentity`](crate::training::PolicyIdentity).
+    pub capture_policy_trace: bool,
+    /// Optional rollout metadata context bound to [`TextLlmOutput::policy_trace`](crate::TextLlmOutput::policy_trace)
+    /// when [`capture_policy_trace`](Self::capture_policy_trace) is enabled (`SW-7298`).
+    pub policy_trace_context: Option<PolicyTraceContext>,
 }
 
 impl TextLlmRequest {
@@ -725,6 +766,18 @@ impl TextLlmRequest {
             mode: default,
             document: None,
         })
+    }
+
+    /// Opt in (or out) of native RL policy sample trace capture (`SW-7298`).
+    pub fn with_capture_policy_trace(mut self, capture: bool) -> Self {
+        self.capture_policy_trace = capture;
+        self
+    }
+
+    /// Attach rollout metadata context for policy trace capture (`SW-7298`).
+    pub fn with_policy_trace_context(mut self, context: PolicyTraceContext) -> Self {
+        self.policy_trace_context = Some(context);
+        self
     }
 }
 
