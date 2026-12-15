@@ -35,20 +35,28 @@ impl MiniMaxH3 {
     }
 
     /// Encode the prompt and immediately release the 66.7 GB text encoder.
+    ///
+    /// A NAG request's negative prompt runs through the same encoder right after it
+    /// ([`NegativePrompt`]); its context is the second value.
     pub(super) fn encode_prompt(
         &self,
         prompt: &str,
+        negative: Option<&str>,
         window: Option<u32>,
         cancel: &mlx_gen::gen_core::CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<mlx_rs::Array> {
+    ) -> Result<(mlx_rs::Array, Option<mlx_rs::Array>)> {
         #[cfg(test)]
         if self.fixture.is_some() {
-            return Ok(crate::veda_fixture::context());
+            return Ok((
+                crate::veda_fixture::context(),
+                negative.map(|_| crate::veda_fixture::negative_context()),
+            ));
         }
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
         let (ids, mask) = tok.encode_prompt(prompt)?;
-        self.encode_text_ids(&ids, &mask, window, cancel, on_progress)
+        let negative = NegativePrompt::tokenize(negative, &tok)?;
+        self.encode_text_ids(&ids, &mask, negative.as_ref(), window, cancel, on_progress)
     }
 
     /// The text-only conditioner pass over an already-tokenized presentation (no vision block):
@@ -58,10 +66,11 @@ impl MiniMaxH3 {
         &self,
         ids: &mlx_rs::Array,
         mask: &mlx_rs::Array,
+        negative: Option<&NegativePrompt>,
         window: Option<u32>,
         cancel: &mlx_gen::gen_core::CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<mlx_rs::Array> {
+    ) -> Result<(mlx_rs::Array, Option<mlx_rs::Array>)> {
         // Under a deferred load the map is skipped entirely: `from_dir_deferred` reads only
         // `embed_tokens`, and a retained shard map would keep every layer tensor reachable —
         // the retained-view hazard `block_stream`'s docs name.
@@ -77,8 +86,9 @@ impl MiniMaxH3 {
         // holding every weight it was computed from, so dropping first would free nothing and the
         // first denoise step would re-materialize 66.7 GB.
         mlx_gen::exec_policy::materialize(&context)?;
+        let negative = encode_negative(&te, negative, cancel, on_progress)?;
         release((te, w));
-        Ok(context)
+        Ok((context, negative))
     }
 
     /// The `fl2va` presentation: run the Qwen3-VL **vision tower** over the keyframes, splice their
@@ -92,16 +102,23 @@ impl MiniMaxH3 {
     pub(super) fn encode_prompt_grounded(
         &self,
         prompt: &str,
+        negative: Option<&str>,
         keyframes: &[&mlx_gen::media::Image],
         window: Option<u32>,
         cancel: &mlx_gen::gen_core::CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<(mlx_rs::Array, Vec<i32>)> {
+    ) -> Result<EncodedCaption> {
         #[cfg(test)]
         if self.fixture.is_some() {
-            return Ok(crate::veda_fixture::grounded_context());
+            let (context, tags) = crate::veda_fixture::grounded_context();
+            return Ok((
+                context,
+                tags,
+                negative.map(|_| crate::veda_fixture::negative_context()),
+            ));
         }
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
+        let negative = NegativePrompt::tokenize(negative, &tok)?;
         let mut w = self.map_te_shards(true)?;
 
         let vision = load_vision_tower_from_weights(&w, VISION_PREFIX, VISION_GROUP_SIZE)?;
@@ -143,6 +160,7 @@ impl MiniMaxH3 {
             )
         })?;
         mlx_gen::exec_policy::materialize(&context)?;
+        let negative = encode_negative(&te, negative.as_ref(), cancel, on_progress)?;
         release((te, w, grounded));
 
         // The tags describe the presentation row for row; a mismatch would mis-tag every row after
@@ -154,7 +172,7 @@ impl MiniMaxH3 {
                 tags.len()
             )));
         }
-        Ok((context, tags))
+        Ok((context, tags, negative))
     }
 }
 
@@ -173,11 +191,12 @@ impl MiniMaxH3 {
     pub(super) fn encode_prompt_ref2va(
         &self,
         prompt: &str,
+        negative: Option<&str>,
         references: &[Ref2VaReference],
         window: Option<u32>,
         cancel: &mlx_gen::gen_core::CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<(mlx_rs::Array, Vec<i32>)> {
+    ) -> Result<EncodedCaption> {
         use crate::reference::{
             sample_video_condition_frames, ReferencePresentation, VIDEO_SAMPLE_FPS,
             VISION_TEMPORAL_PATCH,
@@ -185,19 +204,23 @@ impl MiniMaxH3 {
         let audio_only = crate::reference::references_are_audio_only(references);
         #[cfg(test)]
         if self.fixture.is_some() {
+            let negative = negative.map(|_| crate::veda_fixture::negative_context());
             if audio_only {
                 let context = crate::veda_fixture::context();
                 let tags = vec![crate::denoise::TEXT_TAG; context.shape()[1] as usize];
-                return Ok((context, tags));
+                return Ok((context, tags, negative));
             }
-            return Ok(crate::veda_fixture::grounded_context());
+            let (context, tags) = crate::veda_fixture::grounded_context();
+            return Ok((context, tags, negative));
         }
 
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
+        let negative = NegativePrompt::tokenize(negative, &tok)?;
         if audio_only {
             let presentation = vec![ReferencePresentation::Audio; references.len()];
             let (ids, mask, tags) = tok.encode_ref2va(prompt, &presentation)?;
-            let context = self.encode_text_ids(&ids, &mask, window, cancel, on_progress)?;
+            let (context, negative) =
+                self.encode_text_ids(&ids, &mask, negative.as_ref(), window, cancel, on_progress)?;
             if context.shape()[1] != tags.len() as i32 {
                 return Err(Error::Msg(format!(
                     "{MODEL_ID}: the audio-label context has {} rows but {} modality tags",
@@ -205,7 +228,7 @@ impl MiniMaxH3 {
                     tags.len()
                 )));
             }
-            return Ok((context, tags));
+            return Ok((context, tags, negative));
         }
         let mut w = self.map_te_shards(true)?;
 
@@ -317,6 +340,7 @@ impl MiniMaxH3 {
             )
         })?;
         mlx_gen::exec_policy::materialize(&context)?;
+        let negative = encode_negative(&te, negative.as_ref(), cancel, on_progress)?;
         release((te, w, grounded));
 
         if context.shape()[1] != tags.len() as i32 {
@@ -326,6 +350,79 @@ impl MiniMaxH3 {
                 tags.len()
             )));
         }
-        Ok((context, tags))
+        Ok((context, tags, negative))
     }
+}
+
+/// A presentation's context, its per-row modality tags, and a NAG request's negative context.
+pub(super) type EncodedCaption = (mlx_rs::Array, Vec<i32>, Option<mlx_rs::Array>);
+
+/// The negative prompt of an active NAG request (SW-7522), tokenized for the text-only pass the
+/// positive caption's encoder runs right after the positive one, so a request maps the 66 GB
+/// encoder once. It is encoded alone, as a text caption: the positive caption's vision rows, if
+/// any, are shared by both branches
+/// ([`gen_core_h3::h3_image_nag::NegativeEdit::ReuseVision`]).
+pub(super) struct NegativePrompt {
+    ids: mlx_rs::Array,
+    mask: mlx_rs::Array,
+}
+
+impl NegativePrompt {
+    fn tokenize(prompt: Option<&str>, tok: &MiniMaxH3Tokenizer) -> Result<Option<Self>> {
+        prompt
+            .map(|prompt| {
+                let (ids, mask) = tok.encode_prompt(prompt)?;
+                Ok(Self { ids, mask })
+            })
+            .transpose()
+    }
+}
+
+/// The negative caption's context, after the positive one on the same encoder.
+fn encode_negative(
+    te: &MiniMaxH3TextEncoder,
+    negative: Option<&NegativePrompt>,
+    cancel: &mlx_gen::gen_core::CancelFlag,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<Option<mlx_rs::Array>> {
+    let Some(negative) = negative else {
+        return Ok(None);
+    };
+    if cancel.is_cancelled() {
+        return Err(Error::Canceled);
+    }
+    let context = mlx_gen::gen_core::with_prompt_encoding(on_progress, || {
+        te.forward(&negative.ids, &negative.mask)
+    })?;
+    mlx_gen::exec_policy::materialize(&context)?;
+    Ok(Some(context))
+}
+
+/// The DiT's negative caption: the positive caption's vision prefix (shared, `0` rows for a text
+/// presentation), then the negative prompt's own text rows.
+pub(super) fn negative_text(
+    positive: &mlx_rs::Array,
+    positive_tags: &[i32],
+    negative: Option<mlx_rs::Array>,
+) -> Result<Option<crate::h3_image::dit::NegativeText>> {
+    let Some(own) = negative else {
+        return Ok(None);
+    };
+    let shared_rows = gen_core_h3::h3_image_nag::vision_prefix_rows(positive_tags);
+    let own_rows = own.shape()[1] as usize;
+    let context = if shared_rows == 0 {
+        own
+    } else {
+        let prefix = crate::tensor::slice_axis(positive, 1, 0, shared_rows as i32)?;
+        mlx_rs::ops::concatenate_axis(&[&prefix, &own], 1)?
+    };
+    Ok(Some(crate::h3_image::dit::NegativeText {
+        context,
+        tags: [
+            &positive_tags[..shared_rows],
+            &vec![crate::denoise::TEXT_TAG; own_rows][..],
+        ]
+        .concat(),
+        shared_rows,
+    }))
 }

@@ -238339,6 +238339,66 @@
     "package": "mlx-gen-minimax-h3",
     "target": "mlx_gen_minimax_h3",
     "target_kind": "lib",
+    "fqn": "dit::model::video_nag_tests::joint_dit_nag_guides_only_the_generated_video_against_a_two_branch_oracle",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny audio+video DiT (veda_fixture, feed-forward output zeroed) + synthetic in-code caption/latent arrays; text-only, first/last-keyframe and native-reference packings under both AdaLN residencies",
+    "configuration_source": "body-local construction",
+    "output_contract": "end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/dit/video_nag_tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/dit/video_nag_tests.rs::dit::model::video_nag_tests::joint_dit_nag_guides_only_the_generated_video_against_a_two_branch_oracle"
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "mlx_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::video_nag_through_the_provider_is_bit_identical_off_and_guides_every_route",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT (veda_fixture) + fixture conditioner/VAE/audio encoders/decoders + synthetic in-code keyframe images, RefMod latents, reference clip/image/audio",
+    "configuration_source": "body-local construction",
+    "output_contract": "end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs::model::tests::video_nag_through_the_provider_is_bit_identical_off_and_guides_every_route"
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "mlx_gen_minimax_h3",
+    "target_kind": "lib",
     "fqn": "h3_image::dit::tests::image_denoiser_pag_perturbs_only_generated_suffix_across_tiers_adapters_adaln_and_stream",
     "execution_role": "direct",
     "backend": "mlx",
