@@ -561,5 +561,148 @@ mod explicit_registry_tests {
     }
 }
 
+/// SW-7522 / SW-7521: neither Bernini route (the `bernini_renderer` videos and stills, and the full
+/// `bernini` pipeline, which also serves Bernini Image as `frames == 1`) declares a Normalized
+/// Attention Guidance (NAG) capability. The text cross-attention runs inside the shared Wan DiT
+/// (`WanTransformer::forward_packed` over prepared cross K/V), which has no NAG-guided cross-attention
+/// seam, so the provider cannot guide it. The shared request validation that `Generator::validate`
+/// runs first (through `build_bernini_render_plan`) must therefore refuse an active request with a
+/// typed `Unsupported` before any weight access, never ignore it; an inactive one (`phi` or `alpha` 0)
+/// is the unchanged ordinary path. The Candle sibling pins the same contract.
+#[cfg(test)]
+mod nag_refusal_tests {
+    use gen_core_family::bernini_plan::{
+        build_bernini_render_plan, BerniniBackendKind, BerniniEntrypoint,
+    };
+    use mlx_gen::gen_core::{
+        self, FeatureParams, FeatureSpec, GenerationRequest, LoadSpec, NagConfig, NagFeature,
+        WeightsSource,
+    };
+
+    fn with_nag(request: &GenerationRequest, phi: f32, alpha: f32) -> GenerationRequest {
+        GenerationRequest {
+            features: FeatureParams {
+                nag: Some(NagConfig {
+                    negative_prompt: "blurry, distorted, watermark".into(),
+                    phi,
+                    tau: 2.5,
+                    alpha,
+                }),
+                ..Default::default()
+            },
+            ..request.clone()
+        }
+    }
+
+    /// The exported capability decides for every consumer (API, worker, feature planner): no route
+    /// advertises NAG, so the `nag` feature is inapplicable with its typed reason.
+    #[test]
+    fn routes_declare_no_nag_and_the_nag_feature_is_inapplicable() {
+        let registry = super::provider_registry().unwrap();
+        let mut ids = Vec::new();
+        for route in registry.route_records() {
+            let id = route.route_id;
+            assert!(
+                route.compute_descriptor().capabilities.nag.is_none(),
+                "{id}"
+            );
+            let structure = registry.feature_route_structure(id).unwrap();
+            assert!(!structure.supports_nag, "{id}");
+            let applicability = NagFeature.applicability(&structure);
+            assert!(!applicability.applicable, "{id}");
+            let codes: Vec<_> = applicability
+                .reasons
+                .iter()
+                .map(|reason| reason.code.as_str())
+                .collect();
+            assert_eq!(codes, ["missing_nag_capability"], "{id}");
+            ids.push(id);
+        }
+        assert_eq!(ids, [super::pipeline::MODEL_ID, super::bernini::MODEL_ID]);
+    }
+
+    /// Pinned through the registered `Generator::validate`, the first thing `generate` runs, on both
+    /// ids and on a still and a video request each. A dir holding only the dual-expert `config.json`
+    /// loads both ids without weights.
+    #[test]
+    fn generator_validate_refuses_active_nag_and_keeps_inactive_nag_on_the_ordinary_path() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            root.path().join("config.json"),
+            br#"{"model_type": "t2v", "dim": 5120, "dual_model": true}"#,
+        )
+        .expect("write config.json");
+        let spec = LoadSpec::new(WeightsSource::Dir(root.path().to_path_buf()));
+        let registry = super::provider_registry().unwrap();
+        let still = GenerationRequest {
+            prompt: "a lantern in the mist".into(),
+            width: 512,
+            height: 512,
+            frames: Some(1),
+            steps: Some(10),
+            ..Default::default()
+        };
+        let video = GenerationRequest {
+            prompt: "a lantern drifting on water".into(),
+            frames: Some(9),
+            fps: Some(16),
+            ..still.clone()
+        };
+        let cases = [
+            (
+                super::pipeline::MODEL_ID,
+                BerniniEntrypoint::Renderer,
+                still.clone(),
+            ),
+            (
+                super::pipeline::MODEL_ID,
+                BerniniEntrypoint::Renderer,
+                video.clone(),
+            ),
+            (super::bernini::MODEL_ID, BerniniEntrypoint::Full, still),
+            (super::bernini::MODEL_ID, BerniniEntrypoint::Full, video),
+        ];
+        for (id, entrypoint, request) in cases {
+            let g = registry
+                .load(id, &spec)
+                .unwrap_or_else(|error| panic!("{id}: weights-free load: {error}"));
+            g.validate(&request)
+                .unwrap_or_else(|error| panic!("{id}: the base request must validate: {error}"));
+            let plan = |request: &GenerationRequest| {
+                build_bernini_render_plan(
+                    g.descriptor(),
+                    entrypoint,
+                    BerniniBackendKind::Mlx,
+                    crate::config::BerniniKnobs::default().to_plan_knobs(),
+                    request,
+                )
+            };
+            // Refused whatever CFG says: the route has no capability to resolve against.
+            for guidance in [None, Some(1.0)] {
+                let active = GenerationRequest {
+                    guidance,
+                    ..with_nag(&request, 4.0, 0.25)
+                };
+                let error = g
+                    .validate(&active)
+                    .expect_err("an active NAG request must be refused");
+                assert!(
+                    matches!(error, gen_core::Error::Unsupported(_)),
+                    "{id}/{guidance:?}: typed Unsupported, got {error:?}"
+                );
+                assert!(error.to_string().contains("NAG"), "{id}: {error}");
+                assert!(plan(&active).is_err(), "{id}/{guidance:?}");
+            }
+            // `phi` 0 or `alpha` 0 is the exact bypass: the request plans exactly like one without NAG.
+            for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
+                let bypass = with_nag(&request, phi, alpha);
+                g.validate(&bypass)
+                    .unwrap_or_else(|error| panic!("{id}: phi {phi} alpha {alpha}: {error}"));
+                assert_eq!(plan(&bypass).unwrap(), plan(&request).unwrap(), "{id}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod model_inference_device;
