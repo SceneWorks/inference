@@ -30,9 +30,11 @@ use candle_gen::driver::{
     DriverStepInfo, DriverSupport, FamilyDriver, SliceInput, SliceSpec, StepHooks,
 };
 use candle_gen::gen_core::imageops::{resize_lanczos_u8, resize_nearest_u8};
+use candle_gen::gen_core::nag::AttnNag;
 use candle_gen::gen_core::sampling::init_time_step;
 use candle_gen::gen_core::{
-    self, AdapterSpec, CancelFlag, Conditioning, GenerationRequest, Image, PidWeights, Progress,
+    self, AdapterSpec, CancelFlag, Conditioning, GenerationRequest, Image, NagConfig, PidWeights,
+    Progress,
 };
 use candle_gen::{CandleError, Result as CResult};
 use candle_gen_flux2::vae::Flux2Vae;
@@ -606,6 +608,18 @@ pub fn render(
     let id_tensor = Tensor::from_vec(ids_u32, (1, ids.len()), device)?;
     let attn = Tensor::ones((1, ids.len()), DType::U32, device)?;
     let te_out = comps.te.prompt_embeds(&id_tensor, &attn)?;
+    let nag = req.active_nag();
+    let nag_text = match req
+        .negative_conditioning_prompt(false)
+        .filter(|_| nag.is_some())
+    {
+        Some(negative) => Some(encode_prompt_ids(
+            &comps.te,
+            &comps.tokenize(negative)?,
+            device,
+        )?),
+        None => None,
+    };
     candle_gen::for_each_image_seed(base_seed, req.count, |seed| {
         let z = denoise(
             &comps.cond,
@@ -619,6 +633,7 @@ pub fn render(
             guidance,
             seed,
             edit.as_ref(),
+            nag_text_of(nag, nag_text.as_ref()),
             device,
             on_progress,
         )?;
@@ -674,8 +689,19 @@ pub fn render_staged(
             "ideogram: empty prompt token sequence".into(),
         ));
     }
-    let te_out = candle_gen::gen_core::with_prompt_encoding(on_progress, || {
-        encode_prompt(&text, &ids, device)
+    let nag = req.active_nag();
+    let negative_ids = req
+        .negative_conditioning_prompt(false)
+        .filter(|_| nag.is_some())
+        .map(|negative| tokenize(&text.tokenizer, negative))
+        .transpose()?;
+    let (te_out, nag_text) = candle_gen::gen_core::with_prompt_encoding(on_progress, || {
+        let te_out = encode_prompt(&text, &ids, device)?;
+        let nag_text = negative_ids
+            .as_deref()
+            .map(|ids| encode_prompt(&text, ids, device))
+            .transpose()?;
+        Ok::<_, CandleError>((te_out, nag_text))
     })?;
     text.release()?;
 
@@ -734,6 +760,7 @@ pub fn render_staged(
             guidance,
             seed,
             edit.as_ref(),
+            nag_text_of(nag, nag_text.as_ref()),
             device,
             on_progress,
         )?);
@@ -807,6 +834,20 @@ pub fn render_staged(
 /// plus an optional [`Conditioning::Mask`]. Returns `(source, mask, strength)`; `None` for pure
 /// text-to-image. A per-reference strength wins over `req.strength`, else the img2img/inpaint default.
 /// More than one `Reference`/`Mask`, or a `Mask` without a `Reference`, is an error.
+/// Denoise steps one Ideogram 4 image runs: an edit skips the noisiest leading steps.
+pub(crate) fn executed_steps(req: &GenerationRequest, turbo: bool) -> CResult<usize> {
+    let default_steps = if turbo {
+        DEFAULT_TURBO_STEPS
+    } else {
+        DEFAULT_STEPS
+    };
+    let steps = req.steps.unwrap_or(default_steps) as usize;
+    Ok(match resolve_edit(req)? {
+        Some((_, _, strength)) => init_time_step(steps, Some(strength)),
+        None => steps,
+    })
+}
+
 fn resolve_edit(req: &GenerationRequest) -> CResult<Option<(&Image, Option<&Image>, f32)>> {
     let mut source: Option<(&Image, Option<f32>)> = None;
     let mut mask: Option<&Image> = None;
@@ -1086,10 +1127,18 @@ struct ProductionIdeogramForward<'a> {
     prepared: &'a PreparedConditioning,
     neg: Option<IdeogramNegativeForward<'a>>,
     text_z_padding: &'a Tensor,
+    /// NAG (SW-7519): the packed rows and the latent padding of the trailing negative caption.
+    nag: Option<IdeogramNagForward<'a>>,
     num_text: usize,
     num_img: usize,
     attention_budget: usize,
     device: &'a Device,
+}
+
+#[derive(Clone, Copy)]
+struct IdeogramNagForward<'a> {
+    attn: AttnNag<'a>,
+    padding: &'a Tensor,
 }
 
 struct IdeogramNegativeForward<'a> {
@@ -1110,8 +1159,11 @@ impl IdeogramVelocityForward for ProductionIdeogramForward<'_> {
         cancel: &CancelFlag,
     ) -> CResult<Tensor> {
         let t = Tensor::from_vec(vec![t_val], 1, self.device)?;
-        let pos_z = Tensor::cat(&[self.text_z_padding, z], 1)?; // [1, seq, ch]
-        let pos_out = self.cond.forward_prepared(
+        let pos_z = match self.nag {
+            Some(nag) => Tensor::cat(&[self.text_z_padding, z, nag.padding], 1)?,
+            None => Tensor::cat(&[self.text_z_padding, z], 1)?,
+        }; // [1, seq, ch]
+        let pos_out = self.cond.forward_prepared_guided(
             &pos_z,
             &t,
             self.llm_features,
@@ -1120,6 +1172,7 @@ impl IdeogramVelocityForward for ProductionIdeogramForward<'_> {
             self.prepared,
             self.attention_budget,
             cancel,
+            self.nag.map(|nag| nag.attn),
         )?;
         Ok(pos_out.narrow(1, self.num_text, self.num_img)?)
     }
@@ -1159,6 +1212,19 @@ impl IdeogramVelocityForward for ProductionIdeogramForward<'_> {
     }
 }
 
+/// An encoded NAG negative caption (SW-7519): Qwen3-VL features `[1, tokens, llm_dim]`.
+#[derive(Clone, Copy)]
+pub(crate) struct NagText<'a> {
+    pub(crate) config: &'a NagConfig,
+    pub(crate) text: &'a Tensor,
+}
+
+fn nag_text_of<'a>(config: Option<&'a NagConfig>, text: Option<&'a Tensor>) -> Option<NagText<'a>> {
+    config
+        .zip(text)
+        .map(|(config, text)| NagText { config, text })
+}
+
 /// One flow-matching denoise → packed image latent `[1, num_img, 128]` (f32). With `edit = Some`
 /// (img2img / inpaint) the denoise starts from the source latent noised to a strength-derived step
 /// and (with a mask) pins the keep region per step; `edit = None` is the original text-to-image path.
@@ -1175,6 +1241,7 @@ fn denoise(
     guidance: f32,
     seed: u64,
     edit: Option<&EditInit>,
+    nag: Option<NagText<'_>>,
     device: &Device,
     on_progress: &mut dyn FnMut(Progress),
 ) -> CResult<Tensor> {
@@ -1187,12 +1254,22 @@ fn denoise(
     let llm_dim = dit.llm_features_dim;
     let ch = dit.in_channels;
 
+    // NAG (SW-7519): the negative caption joins the end of the one conditional sequence.
+    let num_neg = nag.map_or(Ok(0), |nag| nag.text.dim(1))?;
+    let seq = seq + num_neg;
     let llm_zeros = Tensor::zeros((1, num_img, llm_dim), ENC_DTYPE, device)?;
-    let llm_features = Tensor::cat(&[te_out, &llm_zeros], 1)?; // [1, seq, llm_dim]
+    let llm_features = match nag {
+        Some(nag) => Tensor::cat(&[te_out, &llm_zeros, nag.text], 1)?,
+        None => Tensor::cat(&[te_out, &llm_zeros], 1)?,
+    }; // [1, seq, llm_dim]
 
     // ── Packed positions / segments / role indicators (host-built) ──
-    let pack = Packing::build(num_text, grid_h, grid_w);
+    let pack = Packing::with_negative_text(num_text, &[], grid_h, grid_w, num_neg);
     let position_ids = Tensor::from_vec(pack.position_ids.clone(), (1, seq, 3), device)?;
+    let nag_layout = nag
+        .map(|_| crate::transformer::model::nag_layout(num_text, 0, num_img, num_neg))
+        .transpose()
+        .map_err(|error| CandleError::Msg(error.to_string()))?;
 
     // ── Flow-matching schedule (mu/std from the V4 preset for this step count) ──
     let (mu_eff, std_eff) = preset_mu_std(steps);
@@ -1215,7 +1292,8 @@ fn denoise(
         None => noise.clone(),
     };
     let text_z_padding = Tensor::zeros((1, num_text, ch), DType::F32, device)?;
-    let prepared_input = Tensor::cat(&[&text_z_padding, &z0], 1)?;
+    let nag_z_padding = Tensor::zeros((1, num_neg, ch), DType::F32, device)?;
+    let prepared_input = Tensor::cat(&[&text_z_padding, &z0, &nag_z_padding], 1)?;
     let prepared_host = HostConditioningIdentity::new(&pack.indicator, &pack.segment_ids);
     let prepared = cond.prepare_from_host(
         &llm_features,
@@ -1225,7 +1303,8 @@ fn denoise(
         &position_ids,
         prepared_host,
     )?;
-    let neg = match uncond {
+    // NAG replaces CFG: the unconditional DiT does not run.
+    let neg = match uncond.filter(|_| nag.is_none()) {
         Some(uncond_dit) => {
             let neg_position_ids =
                 Tensor::from_vec(pack.neg_position_ids.clone(), (1, num_img, 3), device)?;
@@ -1274,7 +1353,7 @@ fn denoise(
     candle_gen::execution::policy("ideogram_attention_budget", attention_budget.into());
 
     let driver = IdeogramEulerDriver::new(
-        if neg.is_some() {
+        if uncond.is_some() {
             "candle_ideogram_euler_quality"
         } else {
             "candle_ideogram_euler_turbo"
@@ -1303,6 +1382,15 @@ fn denoise(
                     },
                 ),
             text_z_padding: &text_z_padding,
+            nag: nag
+                .zip(nag_layout.as_ref())
+                .map(|(nag, layout)| IdeogramNagForward {
+                    attn: AttnNag {
+                        layout,
+                        config: nag.config,
+                    },
+                    padding: &nag_z_padding,
+                }),
             num_text,
             num_img,
             attention_budget,
@@ -1642,15 +1730,24 @@ struct Packing {
 }
 
 impl Packing {
-    fn build(num_text: usize, grid_h: usize, grid_w: usize) -> Self {
-        Self::with_references(num_text, &[], grid_h, grid_w)
-    }
-
     fn with_references(
         num_text: usize,
         references: &[[i32; 3]],
         grid_h: usize,
         grid_w: usize,
+    ) -> Self {
+        Self::with_negative_text(num_text, references, grid_h, grid_w, 0)
+    }
+
+    /// `[text, references, image]` followed by `negative_text` rows of a NAG negative caption
+    /// (SW-7519). Its positions restart at the origin, as they would alone, and it shares the
+    /// sample's segment, so the packed segment mask covers both prompt branches.
+    fn with_negative_text(
+        num_text: usize,
+        references: &[[i32; 3]],
+        grid_h: usize,
+        grid_w: usize,
+        negative_text: usize,
     ) -> Self {
         let num_cond = num_text + references.len();
         let num_img = grid_h * grid_w;
@@ -1683,7 +1780,12 @@ impl Packing {
             neg_position_ids.extend_from_slice(&p);
             indicator.push(OUTPUT_IMAGE_INDICATOR);
         }
-        let seq = num_cond + num_img;
+        for i in 0..negative_text {
+            let i = i as i64;
+            position_ids.extend_from_slice(&[i, i, i]);
+            indicator.push(LLM_TOKEN_INDICATOR);
+        }
+        let seq = num_cond + num_img + negative_text;
         Self {
             position_ids,
             segment_ids: vec![1; seq],
@@ -1707,6 +1809,23 @@ mod tests {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// NAG (SW-7519): the negative caption follows the image, restarts its positions at the
+    /// origin, and shares the segment of the sample.
+    #[test]
+    fn nag_packing_appends_the_negative_caption_at_the_origin() {
+        let plain = Packing::with_references(3, &[[3, 9, 9]], 1, 2);
+        let nag = Packing::with_negative_text(3, &[[3, 9, 9]], 1, 2, 2);
+        let rows = plain.indicator.len();
+        assert_eq!(&nag.indicator[..rows], &plain.indicator[..]);
+        assert_eq!(&nag.position_ids[..rows * 3], &plain.position_ids[..]);
+        assert_eq!(&nag.indicator[rows..], &[LLM_TOKEN_INDICATOR; 2]);
+        assert_eq!(&nag.position_ids[rows * 3..], &[0, 0, 0, 1, 1, 1]);
+        assert_eq!(nag.segment_ids, vec![1; rows + 2]);
+        // The CFG unconditional packing is untouched.
+        assert_eq!(nag.neg_indicator, plain.neg_indicator);
+        assert_eq!(nag.neg_position_ids, plain.neg_position_ids);
     }
 
     #[test]

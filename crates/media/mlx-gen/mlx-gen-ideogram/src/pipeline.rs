@@ -31,7 +31,9 @@ use mlx_gen::driver::{
     DriverStepInfo, DriverSupport, FamilyDriver, SliceInput, SliceSpec, StepHooks,
 };
 use mlx_gen::gen_core;
+use mlx_gen::gen_core::nag::AttnNag;
 use mlx_gen::gen_core::sampling::init_time_step;
+use mlx_gen::gen_core::NagConfig;
 use mlx_gen::image::{resize_lanczos_u8, resize_nearest_u8};
 use mlx_gen::media::Image;
 use mlx_gen::runtime::AdapterSpec;
@@ -301,6 +303,15 @@ pub struct IdeogramRunOptions<'a> {
     pub attention_plan: AttentionPlan<'a>,
     pub decode_tiling: Option<&'a TilingConfig>,
     pub block_window: Option<usize>,
+    /// NAG (SW-7519): the active settings and the encoded negative caption. CFG does not run.
+    pub nag: Option<IdeogramNag<'a>>,
+}
+
+/// An encoded NAG negative caption: Qwen3-VL features `[1, tokens, llm_dim]`.
+#[derive(Clone, Copy)]
+pub struct IdeogramNag<'a> {
+    pub config: &'a NagConfig,
+    pub text: &'a Array,
 }
 
 impl Default for IdeogramRunOptions<'_> {
@@ -309,6 +320,7 @@ impl Default for IdeogramRunOptions<'_> {
             attention_plan: AttentionPlan::UNBOUNDED,
             decode_tiling: None,
             block_window: None,
+            nag: None,
         }
     }
 }
@@ -321,7 +333,10 @@ struct ProductionIdeogramForward<'a> {
         &'a crate::transformer::model::PreparedConditioning,
     )>,
     text_z_padding: &'a Array,
+    /// NAG (SW-7519): the packed rows and the latent padding of the trailing negative caption.
+    nag: Option<(AttnNag<'a>, &'a Array)>,
     num_text: i32,
+    num_img: i32,
     attention_plan: AttentionPlan<'a>,
     block_window: Option<(usize, &'a CancelFlag)>,
 }
@@ -329,18 +344,27 @@ struct ProductionIdeogramForward<'a> {
 impl IdeogramVelocityForward for ProductionIdeogramForward<'_> {
     fn predict_cond(&self, z: &Array, t_val: f32, _schedule_step: usize) -> Result<Array> {
         let t = Array::from_slice(&[t_val], &[1]);
-        let pos_z = concatenate_axis(&[self.text_z_padding, z], 1)?;
-        let pos_out = self.cond.forward_prepared_with_options(
+        let pos_z = match self.nag {
+            Some((_, padding)) => concatenate_axis(&[self.text_z_padding, z, padding], 1)?,
+            None => concatenate_axis(&[self.text_z_padding, z], 1)?,
+        };
+        let pos_out = self.cond.forward_prepared_guided(
             &pos_z,
             &t,
             self.cond_prep,
             None,
             self.attention_plan,
             self.block_window,
+            self.nag.map(|(nag, _)| nag),
         )?;
         // Image-token velocities = the `[num_text..seq)` suffix — a zero-copy strided split at the
         // fixed text/image boundary, vs. an arange `take_axis` gather rebuilt every step (F-152).
-        Ok(split_sections(&pos_out, &[self.num_text], 1)?.swap_remove(1))
+        // With NAG the negative caption follows the image.
+        Ok(match self.nag {
+            Some(_) => split_sections(&pos_out, &[self.num_text, self.num_text + self.num_img], 1)?
+                .swap_remove(1),
+            None => split_sections(&pos_out, &[self.num_text], 1)?.swap_remove(1),
+        })
     }
 
     fn predict_uncond(
@@ -819,15 +843,32 @@ impl Ideogram4Heavy {
         let num_img = grid_h * grid_w;
         // `num_text` is the phase-A embed length (single unpadded prompt → positions 0..num_text).
         let num_text = te_out.shape()[1];
-        let seq = num_text + num_img;
+        // NAG (SW-7519): the negative caption joins the end of the one conditional sequence.
+        let num_neg = options.nag.map_or(0, |nag| nag.text.shape()[1]);
+        let seq = num_text + num_img + num_neg;
         let llm_dim = self.dit.llm_features_dim;
         let ch = self.dit.in_channels;
 
         // ── Text conditioning: the pre-encoded Qwen3-VL embeds padded with image-token zeros ──
-        let llm_features = concatenate_axis(&[te_out, &zeros(&[1, num_img, llm_dim])?], 1)?; // [1, seq, llm_dim]
+        let image_llm = zeros(&[1, num_img, llm_dim])?;
+        let llm_features = match options.nag {
+            Some(nag) => concatenate_axis(&[te_out, &image_llm, nag.text], 1)?,
+            None => concatenate_axis(&[te_out, &image_llm], 1)?,
+        }; // [1, seq, llm_dim]
 
         // ── Packed positions / segments / role indicators (host-built) ──
-        let pack = Packing::build(num_text, grid_h, grid_w);
+        let pack = Packing::build(num_text, grid_h, grid_w, num_neg);
+        let nag_layout = options
+            .nag
+            .map(|_| {
+                crate::transformer::model::nag_layout(
+                    num_text as usize,
+                    0,
+                    num_img as usize,
+                    num_neg as usize,
+                )
+            })
+            .transpose()?;
         let position_ids = Array::from_slice(&pack.position_ids, &[1, seq, 3]);
         let indicator = Array::from_slice(&pack.indicator, &[1, seq]);
         // Step-invariant conditioning (role masks + MRoPE) built ONCE per branch, not per step (F-029).
@@ -839,7 +880,8 @@ impl Ideogram4Heavy {
         // The unconditional (negative) branch runs over the image-only slice. Built only in quality
         // mode — turbo (`uncond=None`) skips it entirely, avoiding both the second DiT forward and
         // the large `neg_llm` zero tensor (num_img × 53248 f32, ~0.9 GB at 1024²).
-        let neg = match self.uncond.as_ref() {
+        // NAG replaces CFG: the unconditional DiT does not run.
+        let neg = match self.uncond.as_ref().filter(|_| options.nag.is_none()) {
             Some(uncond) => {
                 let neg_position_ids = Array::from_slice(&pack.neg_position_ids, &[1, num_img, 3]);
                 let neg_indicator = Array::from_slice(&pack.neg_indicator, &[1, num_img]);
@@ -882,6 +924,7 @@ impl Ideogram4Heavy {
             None => noise.clone(),
         };
         let text_z_padding = zeros(&[1, num_text, ch])?;
+        let nag_z_padding = zeros(&[1, num_neg, ch])?;
 
         // ── Flow-matching Euler denoise (high → low noise) via typed FamilyDriver (`SW-6970`) ──
         // PiD `from_ldm` early-stop (sc-8048): stop at `run_from` instead of `0`, so only the
@@ -896,7 +939,7 @@ impl Ideogram4Heavy {
         let previews = mlx_gen::preview::PreviewCounter::new(&preview_sigmas);
         let cfg_active = neg.is_some();
         let driver = IdeogramEulerDriver::new(
-            if cfg_active {
+            if self.uncond.is_some() {
                 "mlx_ideogram_euler_quality"
             } else {
                 "mlx_ideogram_euler_turbo"
@@ -911,7 +954,17 @@ impl Ideogram4Heavy {
                 cond_prep: &cond_prep,
                 neg: neg.as_ref().map(|(u, p)| (*u, p)),
                 text_z_padding: &text_z_padding,
+                nag: options.nag.zip(nag_layout.as_ref()).map(|(nag, layout)| {
+                    (
+                        AttnNag {
+                            layout,
+                            config: nag.config,
+                        },
+                        &nag_z_padding,
+                    )
+                }),
                 num_text,
+                num_img,
                 attention_plan: options.attention_plan,
                 block_window: options.block_window.map(|size| (size, cancel)),
             },
@@ -1330,7 +1383,9 @@ struct Packing {
 }
 
 impl Packing {
-    fn build(num_text: i32, grid_h: i32, grid_w: i32) -> Self {
+    /// `[text, image]`, followed by `negative_text` rows of a NAG negative caption (SW-7519) whose
+    /// positions restart at the origin, as they would alone.
+    fn build(num_text: i32, grid_h: i32, grid_w: i32, negative_text: i32) -> Self {
         let num_img = grid_h * grid_w;
         let mut position_ids = Vec::new();
         let mut indicator = Vec::new();
@@ -1354,6 +1409,10 @@ impl Packing {
             neg_position_ids.extend_from_slice(&p);
             indicator.push(OUTPUT_IMAGE_INDICATOR);
         }
+        for i in 0..negative_text {
+            position_ids.extend_from_slice(&[i, i, i]);
+            indicator.push(LLM_TOKEN_INDICATOR);
+        }
         // NOTE: the packed sequence is a single segment (segment_ids ≡ 1), so no segment tensor is
         // stored — the DiT denoise runs with `mask = None` (F-029). The public `Ideogram4Transformer::
         // forward` still accepts an explicit `segment_ids` for the parity golden.
@@ -1370,6 +1429,22 @@ impl Packing {
 mod tests {
     use super::*;
     use mlx_rs::transforms::eval;
+
+    /// NAG (SW-7519): the negative caption follows the image and restarts its positions at the
+    /// origin. Kept equal to the Candle test.
+    #[test]
+    fn nag_packing_appends_the_negative_caption_at_the_origin() {
+        let plain = Packing::build(3, 1, 2, 0);
+        let nag = Packing::build(3, 1, 2, 2);
+        let rows = plain.indicator.len();
+        assert_eq!(&nag.indicator[..rows], &plain.indicator[..]);
+        assert_eq!(&nag.position_ids[..rows * 3], &plain.position_ids[..]);
+        assert_eq!(&nag.indicator[rows..], &[LLM_TOKEN_INDICATOR; 2]);
+        assert_eq!(&nag.position_ids[rows * 3..], &[0, 0, 0, 1, 1, 1]);
+        // The CFG unconditional packing is untouched.
+        assert_eq!(nag.neg_indicator, plain.neg_indicator);
+        assert_eq!(nag.neg_position_ids, plain.neg_position_ids);
+    }
 
     /// F-002: a request-supplied mask with a short pixel buffer must be a typed error, not an OOB
     /// panic in the luma indexing (same-size path) or the resampler (resize path).
