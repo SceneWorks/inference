@@ -507,6 +507,8 @@ pub(crate) fn route_sdxl_control() -> gen_core::RouteRecord {
         gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("sdxl_unet"));
     // NAG guides the UNet text cross-attention; every ControlNet reads the positive caption only.
     crate::bind_sdxl_route_nag(&mut route);
+    // The ControlNet provider runs the `lightning` sampler CFG-free, like the plain route.
+    crate::bind_sdxl_lightning_nag_default(&mut route);
     route.structure.memory_contract = None;
     route.bindings = gen_core::RouteBindings::generator(control_route_descriptor, load_control)
         .with_feature_route(Some(MODEL_ID), control_route_descriptor);

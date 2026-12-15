@@ -1350,6 +1350,28 @@ pub fn sdxl_route_nag_capability(default_guidance: f32) -> gen_core::NagCapabili
     gen_core::NagCapability::new(default_guidance, 1.0).with_workspace(SDXL_NAG_WORKSPACE)
 }
 
+/// The CFG default the SDXL UNet's few-step `lightning` sampler selects: it is trained and run
+/// CFG-free, so an omitted `guidance` means `1.0` (the plain pipeline's `use_guide` and the
+/// ControlNet provider's effective guidance both run it CFG off). `None` for every other sampler,
+/// which keeps the route default.
+pub(crate) fn lightning_default_guidance(req: &GenerationRequest) -> Option<f32> {
+    (req.sampler.as_deref() == Some(pipeline::LIGHTNING_SAMPLER)).then_some(1.0)
+}
+
+/// [`lightning_default_guidance`] as the NAG selected default of the routes whose provider runs the
+/// `lightning` sampler CFG-free (the plain route and its ControlNet twin), so NAG on Lightning needs
+/// no `guidance` (SW-F405).
+pub const SDXL_NAG_SELECTED_DEFAULT: gen_core::nag::NagSelectedDefault =
+    gen_core::nag::NagSelectedDefault::new(lightning_default_guidance);
+
+/// Declare [`SDXL_NAG_SELECTED_DEFAULT`] on a route bound by [`bind_sdxl_route_nag`] whose provider
+/// runs the `lightning` sampler CFG-free.
+pub(crate) fn bind_sdxl_lightning_nag_default(route: &mut gen_core::RouteRecord) {
+    if let gen_core::ModelBinding::FamilyModel(spec) = &mut route.structure.denoiser {
+        spec.nag_selected_default = Some(SDXL_NAG_SELECTED_DEFAULT);
+    }
+}
+
 /// Bind [`sdxl_route_nag_capability`] to a route's UNet at the route's own default guidance. The
 /// guided rows are the latent queries of each text cross-attention; ControlNet residuals and the
 /// IP-Adapter image term stay outside the guidance.
@@ -1402,7 +1424,8 @@ pub(crate) fn route_sdxl() -> gen_core::RouteRecord {
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new("sdxl_unet")
                     .with_low_res_start()
-                    .with_nag(sdxl_nag_capability()),
+                    .with_nag(sdxl_nag_capability())
+                    .with_nag_selected_default(SDXL_NAG_SELECTED_DEFAULT),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("sdxl_vae"),

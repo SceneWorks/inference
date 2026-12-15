@@ -114,13 +114,14 @@ fn every_sdxl_route_declares_the_shared_nag_capability() {
     };
     let base = crate::descriptor();
     assert_eq!(base.capabilities.nag, Some(crate::sdxl_nag_capability()));
-    for (descriptor, default_guidance) in [
-        (base, 7.0),
-        (crate::route_wrappers::ip_adapter_descriptor(), 5.0),
-        (crate::route_wrappers::edit_descriptor(), 5.0),
-        (crate::route_wrappers::detail_descriptor(), 5.0),
-        (crate::route_wrappers::control_route_descriptor(), 7.0),
-        (crate::control_provider::control_descriptor(), 7.0),
+    // Only the providers that run the `lightning` sampler CFG-free declare its selected default.
+    for (descriptor, default_guidance, lightning_cfg_free) in [
+        (base, 7.0, true),
+        (crate::route_wrappers::ip_adapter_descriptor(), 5.0, false),
+        (crate::route_wrappers::edit_descriptor(), 5.0, false),
+        (crate::route_wrappers::detail_descriptor(), 5.0, false),
+        (crate::route_wrappers::control_route_descriptor(), 7.0, true),
+        (crate::control_provider::control_descriptor(), 7.0, true),
     ] {
         let id = descriptor.id;
         let capabilities = &descriptor.capabilities;
@@ -155,6 +156,26 @@ fn every_sdxl_route_declares_the_shared_nag_capability() {
             (nag.phi, nag.alpha) = (phi, alpha);
             assert!(capabilities.resolve_nag(&off).unwrap().is_none(), "{id}");
         }
+        // The `lightning` sampler runs CFG-free where the provider says so: NAG there needs no
+        // `guidance`, and an explicit CFG scale is still refused.
+        let lightning = |guidance: Option<f32>| GenerationRequest {
+            sampler: Some("lightning".into()),
+            ..guided(guidance)
+        };
+        assert_eq!(
+            capabilities.nag_selected_default,
+            lightning_cfg_free.then_some(crate::SDXL_NAG_SELECTED_DEFAULT),
+            "{id}"
+        );
+        assert_eq!(
+            capabilities.resolve_nag(&lightning(None)).is_ok(),
+            lightning_cfg_free,
+            "{id}"
+        );
+        assert!(
+            capabilities.resolve_nag(&lightning(Some(7.0))).is_err(),
+            "{id}"
+        );
     }
 }
 

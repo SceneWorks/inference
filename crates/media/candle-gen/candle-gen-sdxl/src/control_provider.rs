@@ -46,12 +46,12 @@ fn observe_component_compute(component: &str, device: &Device, dtype: DType) {
 
 /// Resolve the guidance actually used by the selected denoise loop. Lightning is trained and run
 /// CFG-free, so an omitted value means `1.0`; ordinary SDXL retains its production default `7.0`.
+/// The Lightning default is [`crate::lightning_default_guidance`], which the route also declares as
+/// its NAG selected default.
 fn effective_guidance(req: &GenerationRequest) -> f64 {
-    if req.sampler.as_deref() == Some("lightning") {
-        req.guidance.unwrap_or(1.0) as f64
-    } else {
-        req.guidance.unwrap_or(DEFAULT_GUIDANCE as f32) as f64
-    }
+    req.guidance
+        .or_else(|| crate::lightning_default_guidance(req))
+        .unwrap_or(DEFAULT_GUIDANCE as f32) as f64
 }
 
 /// The denoise steps a request runs: Lightning's few-step default, else the ordinary SDXL default.
@@ -820,8 +820,9 @@ mod tests {
     }
 
     /// The ControlNet route (and the base route loaded with a ControlNet) advertises the SDXL NAG
-    /// capability, receipts every curated or Lightning step, and refuses NAG under CFG — Lightning
-    /// included, whose capability default guidance (7.0) is CFG on until the request sets 1.0.
+    /// capability, receipts every curated or Lightning step, and refuses NAG under CFG. Lightning
+    /// runs CFG-free, so its declared selected default (1.0) lets NAG omit `guidance` there, while
+    /// an explicit CFG scale is still refused.
     #[test]
     fn control_nag_receipt_counts_every_step_and_refuses_cfg() {
         let descriptor = control_descriptor();
@@ -856,7 +857,18 @@ mod tests {
         let mut off = nag(None, None, Some(1.0));
         off.features.nag.as_mut().unwrap().alpha = 0.0;
         assert_eq!(active(&off), None);
-        assert!(control_nag_report(&descriptor, &nag(Some("lightning"), None, None)).is_err());
+        assert_eq!(
+            descriptor.capabilities.nag_selected_default,
+            Some(crate::SDXL_NAG_SELECTED_DEFAULT)
+        );
+        let omitted = nag(Some("lightning"), None, None);
+        assert!((effective_guidance(&omitted) - 1.0).abs() < f64::EPSILON);
+        assert_eq!(active(&omitted), Some(4));
+        assert!(descriptor
+            .capabilities
+            .validate_request("sdxl_control", &omitted)
+            .is_ok());
+        assert!(control_nag_report(&descriptor, &nag(Some("lightning"), None, Some(7.0))).is_err());
         assert!(control_nag_report(&descriptor, &nag(None, None, Some(7.0))).is_err());
         assert!(descriptor
             .capabilities

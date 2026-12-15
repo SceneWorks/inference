@@ -203,6 +203,16 @@ pub fn sdxl_nag_capability() -> mlx_gen::gen_core::NagCapability {
     mlx_gen::gen_core::NagCapability::new(7.0, 1.0).with_workspace(SDXL_NAG_WORKSPACE)
 }
 
+fn nag_selected_default(req: &GenerationRequest) -> Option<f32> {
+    crate::sampling::default_guidance(req)
+}
+
+/// The request's CFG default under its selected sampler, from the resolution the sampler uses: the
+/// distilled `lcm`, `lightning` and `hyper` samplers default to CFG off, so NAG on them needs no
+/// `guidance` (SW-F405). Declared beside [`sdxl_nag_capability`].
+pub const SDXL_NAG_SELECTED_DEFAULT: mlx_gen::gen_core::nag::NagSelectedDefault =
+    mlx_gen::gen_core::nag::NagSelectedDefault::new(nag_selected_default);
+
 /// The NAG receipt of a finished SDXL render: the resolved controls and the denoise steps they
 /// guided (the plan's executed steps, else the resolved sampling's).
 fn nag_execution_report(
@@ -278,7 +288,8 @@ pub(crate) fn route_sdxl() -> mlx_gen::gen_core::RouteRecord {
             denoiser: mlx_gen::gen_core::ModelBinding::family_model(
                 mlx_gen::gen_core::FamilyModelSpec::new("sdxl_unet")
                     .with_low_res_start()
-                    .with_nag(sdxl_nag_capability()),
+                    .with_nag(sdxl_nag_capability())
+                    .with_nag_selected_default(SDXL_NAG_SELECTED_DEFAULT),
             ),
             latent_codec: mlx_gen::gen_core::LatentCodecDeclaration {
                 codec_id: Some("sdxl_vae"),
@@ -3897,6 +3908,45 @@ mod tests {
         let mut off = guided(Some(1.0));
         off.features.nag.as_mut().unwrap().alpha = 0.0;
         assert!(nag_execution_report(&d, &off, None).unwrap().is_none());
+
+        // The distilled samplers default to CFG off, from the resolution the sampler uses: NAG on
+        // them needs no `guidance`, and an explicit CFG scale is still refused.
+        assert_eq!(
+            d.capabilities.nag_selected_default,
+            Some(SDXL_NAG_SELECTED_DEFAULT)
+        );
+        for (sampler, steps) in [("lcm", 8), ("lightning", 4), ("hyper", 4)] {
+            let omitted = GenerationRequest {
+                sampler: Some(sampler.into()),
+                steps: None,
+                ..guided(None)
+            };
+            let resolved = crate::sampling::ResolvedSampling::resolve(&omitted).unwrap();
+            assert_eq!(resolved.steps(), steps, "{sampler}");
+            assert!(
+                validate_request(&d.capabilities, &omitted).is_ok(),
+                "{sampler}"
+            );
+            assert!(
+                d.capabilities.resolve_nag(&omitted).unwrap().is_some(),
+                "{sampler}"
+            );
+            assert!(
+                d.capabilities
+                    .resolve_nag(&GenerationRequest {
+                        guidance: Some(4.0),
+                        ..omitted.clone()
+                    })
+                    .is_err(),
+                "{sampler}"
+            );
+        }
+        // An ordinary sampler keeps the production default of CFG on.
+        let euler = GenerationRequest {
+            sampler: Some("euler".into()),
+            ..guided(None)
+        };
+        assert!(d.capabilities.resolve_nag(&euler).is_err());
     }
 
     #[test]
