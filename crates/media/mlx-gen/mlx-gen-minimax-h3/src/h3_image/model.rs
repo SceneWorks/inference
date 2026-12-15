@@ -18,6 +18,12 @@
 //!   leave the request the one it is without them. The composition's denoising-step curve (SW-7368)
 //!   re-mixes every slot, native references too, toward its blur per step, as on H3 video.
 //!
+//! * **NAG** (SW-7517) — with any of the above, an active `nag` config suppresses its negative
+//!   prompt inside the same six steps. The negative prompt is encoded through the same text encoder
+//!   in the `text2image` presentation, behind an edit's positive vision rows
+//!   ([`gen_core_h3::h3_image_nag`]), and bound to the denoiser ([`ImageDenoiser`]). `guidance` and
+//!   `negative_prompt` stay unsupported.
+//!
 //! # Phases (staged; nothing is co-resident)
 //!
 //! 1. **Conditioning.** The prompt is tokenized verbatim — no chat template, no special tokens —
@@ -71,15 +77,17 @@ use mlx_gen::{default_seed, Error, Result};
 
 use crate::config::LATENT_CHANNELS;
 use crate::denoise::schedule::SigmaSchedule;
-use crate::h3_image::dit::{ImageDenoiser, MiniMaxH3ImageDit, IMAGE_DIT_COMPONENT};
+use crate::h3_image::dit::{ImageDenoiser, MiniMaxH3ImageDit, NegativeText, IMAGE_DIT_COMPONENT};
 use crate::h3_image::layout::ImageLayout;
 use crate::image_vae::{MiniMaxH3ImageVae, MiniMaxH3ImageVaeEncoder, IMAGE_VAE_COMPONENT};
 use crate::model::TEXT_ENCODER_COMPONENT;
 use crate::pipeline::{patchify_video_latents, unpatchify_video_rows, PIXEL_MEAN, PIXEL_STD};
 use crate::spatial_tiling::SpatialTiling;
 use crate::text_encoder::{
-    MiniMaxH3TeConfig, MiniMaxH3TextEncoder, MiniMaxH3Tokenizer, LM_PREFIX, VISION_PREFIX,
+    GroundedVision, MiniMaxH3TeConfig, MiniMaxH3TextEncoder, MiniMaxH3Tokenizer, LM_PREFIX,
+    VISION_PREFIX,
 };
+use gen_core_h3::h3_image_nag::vision_prefix_rows;
 use gen_core_h3::h3_image_refmod::H3ImageStepRows;
 
 /// The published provider id.
@@ -108,8 +116,9 @@ pub struct MiniMaxH3Image {
     /// runtime admission ([`MiniMaxH3Image::requested_transformer_window`]) both read, so the two
     /// cannot disagree about whether the rung exists (SW-7094).
     load_shape: mlx_gen::gen_core::LoadShape,
-    /// The sources' header-derived weight bytes, which price a RefMod request's slots
-    /// ([`crate::h3_image::memory::admit_refmod_slots`]). `None` when the headers cannot be read.
+    /// The sources' header-derived weight bytes, which price a request's RefMod slots
+    /// and NAG rows
+    /// ([`crate::h3_image::memory::admit_unpriced_rows`]). `None` when the headers cannot be read.
     memory_facts: Option<crate::h3_image::admission::ImageMemoryFacts>,
 }
 
@@ -157,7 +166,8 @@ pub fn route() -> RouteRecord {
             },
             denoiser: ModelBinding::family_driver(
                 FamilyDriverSpec::new(crate::drivers::h3_driver_support(IMAGE_MODEL_ID))
-                    .with_pag(mlx_gen::gen_core::h3_image::minimax_h3_image_pag_capability()),
+                    .with_pag(mlx_gen::gen_core::h3_image::minimax_h3_image_pag_capability())
+                    .with_nag(mlx_gen::gen_core::h3_image::minimax_h3_image_nag_capability()),
             ),
             latent_codec: LatentCodecDeclaration {
                 codec_id: Some("minimax_h3_image_vae"),
@@ -268,7 +278,8 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
 
 /// [`load`] without the box — the trainer (SW-7097) encodes its dataset and renders its previews
 /// through the generator's own phases.
-pub(crate) fn load_image(spec: &LoadSpec) -> Result<MiniMaxH3Image> {
+#[doc(hidden)]
+pub fn load_image(spec: &LoadSpec) -> Result<MiniMaxH3Image> {
     let root = match &spec.weights {
         WeightsSource::Dir(p) => p.clone(),
         WeightsSource::File(_) => {
@@ -605,6 +616,67 @@ fn release<T>(component: T) {
     mlx_gen::residency::drain_allocator_cache();
 }
 
+/// One caption's layer-50 context, with the vision rows `grounded` fills when it has image pads.
+/// Forced before it returns: a lazy context still references every encoder weight. Forced inside
+/// the prompt encoding, so that its progress events bound the encoder's work.
+fn encode_caption(
+    te: &MiniMaxH3TextEncoder,
+    ids: &[i32],
+    grounded: Option<&GroundedVision>,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<Array> {
+    let len = ids.len() as i32;
+    let input_ids = Array::from_slice(ids, &[1, len]);
+    let mask = Array::from_slice(&vec![1i32; ids.len()], &[1, len]);
+    mlx_gen::gen_core::with_prompt_encoding(on_progress, || {
+        let context = match grounded {
+            None => te.forward(&input_ids, &mask),
+            Some(grounded) => te.forward_with_images(
+                &input_ids,
+                &mask,
+                &grounded.embeds,
+                &grounded.deepstack,
+                &grounded.grids,
+            ),
+        }?;
+        mlx_gen::exec_policy::materialize(&context)?;
+        Ok(context)
+    })
+}
+
+/// The negative caption as text alone, in the `text2image` presentation.
+fn encode_text_negative(
+    te: &MiniMaxH3TextEncoder,
+    tok: &MiniMaxH3Tokenizer,
+    prompt: &str,
+    cancel: &mlx_gen::CancelFlag,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<NegativeText> {
+    if cancel.is_cancelled() {
+        return Err(Error::Canceled);
+    }
+    let ids = t2i_prompt_ids(tok.ids(prompt)?)?;
+    Ok(NegativeText {
+        context: encode_caption(te, &ids, None, on_progress)?,
+        tags: vec![mlx_gen::gen_core::h3_image::TEXT_TAG; ids.len()],
+        shared_rows: 0,
+    })
+}
+
+/// Put the positive edit caption's rows through its last vision block in front of `text`, to be
+/// shared by both branches.
+fn reuse_vision(context: &Array, tags: &[i32], text: NegativeText) -> Result<NegativeText> {
+    let shared_rows = vision_prefix_rows(tags);
+    let prefix = crate::tensor::slice_axis(context, 1, 0, shared_rows as i32)?;
+    let context = mlx_rs::ops::concatenate_axis(&[&prefix, &text.context], 1)?;
+    mlx_gen::exec_policy::materialize(&context)?;
+    Ok(NegativeText {
+        context,
+        tags: [&tags[..shared_rows], &text.tags[..]].concat(),
+        shared_rows,
+    })
+}
+
 impl MiniMaxH3Image {
     /// The snapshot root this generator reads.
     pub fn root(&self) -> &Path {
@@ -659,11 +731,23 @@ impl MiniMaxH3Image {
         cancel: &mlx_gen::CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Array> {
+        Ok(self
+            .encode_prompts(prompt, None, window, cancel, on_progress)?
+            .0)
+    }
+
+    /// [`Self::encode_prompt`], and the negative caption of active NAG through the same text
+    /// encoder.
+    fn encode_prompts(
+        &self,
+        prompt: &str,
+        negative: Option<&str>,
+        window: Option<u32>,
+        cancel: &mlx_gen::CancelFlag,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<(Array, Option<NegativeText>)> {
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
         let ids = t2i_prompt_ids(tok.ids(prompt)?)?;
-        let len = ids.len() as i32;
-        let input_ids = Array::from_slice(&ids, &[1, len]);
-        let mask = Array::from_slice(&vec![1i32; ids.len()], &[1, len]);
         // Under a window the shard map is skipped: `from_dir_deferred` reads only `embed_tokens`,
         // and a retained map would keep every layer tensor reachable across the windowed walk.
         let w = match window {
@@ -675,12 +759,12 @@ impl MiniMaxH3Image {
         };
         let cfg = MiniMaxH3TeConfig::qwen3_vl_32b();
         let te = self.build_te(w.as_ref(), &cfg, window, cancel)?;
-        let context =
-            mlx_gen::gen_core::with_prompt_encoding(on_progress, || te.forward(&input_ids, &mask))?;
-        // Force before the encoder is dropped: a lazy context still references every weight.
-        mlx_gen::exec_policy::materialize(&context)?;
+        let context = encode_caption(&te, &ids, None, on_progress)?;
+        let negative = negative
+            .map(|prompt| encode_text_negative(&te, &tok, prompt, cancel, on_progress))
+            .transpose()?;
         release((te, w));
-        Ok(context)
+        Ok((context, negative))
     }
 
     /// The `edit` presentation (`MiniMaxH3ImageEditTextEncoderStep`): H3's Qwen3-VL vision tower
@@ -694,6 +778,22 @@ impl MiniMaxH3Image {
         cancel: &mlx_gen::CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<(Array, Vec<i32>)> {
+        let (context, tags, _) =
+            self.encode_edit_prompts(prompt, None, vision_images, window, cancel, on_progress)?;
+        Ok((context, tags))
+    }
+
+    /// [`Self::encode_edit_prompt`], and the negative caption of active NAG: its prompt through the
+    /// same text encoder alone, behind the positive caption's vision rows.
+    fn encode_edit_prompts(
+        &self,
+        prompt: &str,
+        negative: Option<&str>,
+        vision_images: &[mlx_gen::media::Image],
+        window: Option<u32>,
+        cancel: &mlx_gen::CancelFlag,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<(Array, Vec<i32>, Option<NegativeText>)> {
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
         let shard = self.text_encoder_dir.join(format!(
             "model-{:05}-of-00014.safetensors",
@@ -723,9 +823,6 @@ impl MiniMaxH3Image {
         w.remove_prefix(VISION_PREFIX);
 
         let (ids, tags) = tok.image_edit_ids(prompt, &grounded.counts)?;
-        let len = ids.len() as i32;
-        let input_ids = Array::from_slice(&ids, &[1, len]);
-        let mask = Array::from_slice(&vec![1i32; ids.len()], &[1, len]);
         let cfg = MiniMaxH3TeConfig::qwen3_vl_32b();
         // Under a window the mapped shards are released before the encoder is built: the deferred
         // loader reopens the staged directory per window (H3's `encode_prompt_grounded`).
@@ -737,17 +834,7 @@ impl MiniMaxH3Image {
             }
         };
         let te = self.build_te(w.as_ref(), &cfg, window, cancel)?;
-        let context = mlx_gen::gen_core::with_prompt_encoding(on_progress, || {
-            te.forward_with_images(
-                &input_ids,
-                &mask,
-                &grounded.embeds,
-                &grounded.deepstack,
-                &grounded.grids,
-            )
-        })?;
-        mlx_gen::exec_policy::materialize(&context)?;
-        release((te, w, grounded));
+        let context = encode_caption(&te, &ids, Some(&grounded), on_progress)?;
         if context.shape()[1] != tags.len() as i32 {
             return Err(Error::Msg(format!(
                 "{IMAGE_MODEL_ID}: the edit context has {} rows but {} modality tags",
@@ -755,7 +842,16 @@ impl MiniMaxH3Image {
                 tags.len()
             )));
         }
-        Ok((context, tags))
+        // The negative prompt alone, behind the positive caption's vision rows
+        // (`gen_core_h3::h3_image_nag`).
+        let negative = negative
+            .map(|prompt| {
+                let text = encode_text_negative(&te, &tok, prompt, cancel, on_progress)?;
+                reuse_vision(&context, &tags, text)
+            })
+            .transpose()?;
+        release((te, w, grounded));
+        Ok((context, tags, negative))
     }
 
     /// Every VAE-resized reference's conditioning latent `[1, 24, h, w]` on its own grid
@@ -844,6 +940,8 @@ impl MiniMaxH3Image {
             .descriptor
             .capabilities
             .resolve_pag(IMAGE_MODEL_ID, req)?;
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
+        let negative_prompt = nag.map(|nag| nag.negative_prompt.as_str());
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
@@ -903,12 +1001,19 @@ impl MiniMaxH3Image {
         // An edit's references are resized once per consumer; neither copy is resized to the
         // generated image's size.
         on_progress(Progress::Loading(mlx_gen::gen_core::LoadPhase::TextEncoder));
-        let (context, text_tags, native_latents) = if references.is_empty() {
-            let context = self.encode_prompt(&req.prompt, window, &req.cancel, on_progress)?;
+        let (context, text_tags, negative, native_latents) = if references.is_empty() {
+            let (context, negative) = self.encode_prompts(
+                &req.prompt,
+                negative_prompt,
+                window,
+                &req.cancel,
+                on_progress,
+            )?;
             let n = context.shape()[1];
             (
                 context,
                 vec![mlx_gen::gen_core::h3_image::TEXT_TAG; n as usize],
+                negative,
                 Vec::new(),
             )
         } else {
@@ -916,8 +1021,9 @@ impl MiniMaxH3Image {
                 .iter()
                 .map(|r| resize_reference(r, reference_vision_size(r.width, r.height)))
                 .collect::<Result<Vec<_>>>()?;
-            let (context, tags) = self.encode_edit_prompt(
+            let (context, tags, negative) = self.encode_edit_prompts(
                 &req.prompt,
+                negative_prompt,
                 &vision_images,
                 window,
                 &req.cancel,
@@ -932,7 +1038,7 @@ impl MiniMaxH3Image {
                 .map(|r| resize_reference(r, reference_vae_size(r.width, r.height)))
                 .collect::<Result<Vec<_>>>()?;
             let latents = self.encode_reference_latents(&vae_images, seed, patch)?;
-            (context, tags, latents)
+            (context, tags, negative, latents)
         };
         // RefMod slots follow every native slot; from here on a slot is a slot.
         let slot_latents = SlotLatents::new(
@@ -992,16 +1098,19 @@ impl MiniMaxH3Image {
                 req.cancel.clone(),
             )?,
         };
+        if let Some((config, negative)) = nag.zip(negative.as_ref()) {
+            denoiser.bind_negative(negative, config)?;
+        }
         // Rung 3 (SW-7094): every block's attention on whole heads, resident or windowed.
         if let Some((budget, axis)) = crate::h3_image::memory::requested_bounded_attention(
             req.memory,
-            layout.seq_len() as u64,
+            denoiser.packed_rows() as u64,
         )
         .map_err(Error::from)?
         {
             denoiser.set_bounded_attention(budget, axis);
         }
-        release(context);
+        release((context, negative));
         let steps = denoiser.num_steps() as u32;
         let total = steps * count;
         let mut latents = Vec::with_capacity(count as usize);
@@ -1113,6 +1222,7 @@ impl MiniMaxH3Image {
         let mut report =
             mlx_gen::gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
         report.pag = resolved_pag.as_ref().map(|pag| pag.execution_report(steps));
+        report.nag = nag.map(|nag| nag.execution_report(steps));
         if retries != 0 {
             report.warnings.push(mlx_gen::gen_core::GenerationWarning {
                 code: crate::model::GPU_VISIBILITY_RECOVERED.to_owned(),
@@ -1221,7 +1331,7 @@ impl Generator for MiniMaxH3Image {
         context: &mlx_gen::gen_core::MemoryRunContext,
         _plan: Option<&mlx_gen::gen_core::RenderPlan>,
     ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
-        crate::h3_image::memory::admit_refmod_slots(
+        crate::h3_image::memory::admit_unpriced_rows(
             self.memory_facts.as_ref(),
             &self.memory_strategy,
             context,
@@ -1934,5 +2044,107 @@ mod tests {
         ] {
             assert!(validate_request(&d.capabilities, &bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// Active NAG is accepted for `text2image` and `edit` on the shared capability alone. CFG, the
+    /// ordinary negative prompt, PAG and phases stay refused beside it, and settings that change
+    /// nothing resolve to the ordinary path.
+    #[test]
+    fn nag_capability_matches_shared_contract_and_refuses_pag_cfg_and_phases() {
+        use mlx_gen::gen_core::{GenerationPhase, NagConfig, PagConfig};
+        let d = descriptor();
+        assert!(mlx_gen::gen_core::registry::model_descriptor_errors(&d).is_empty());
+        let caps = d.capabilities;
+        assert_eq!(
+            caps.nag,
+            Some(mlx_gen::gen_core::h3_image::minimax_h3_image_nag_capability())
+        );
+        assert!(!caps.supports_guidance && !caps.supports_negative_prompt);
+
+        let nag = NagConfig {
+            negative_prompt: "a red car".into(),
+            ..Default::default()
+        };
+        let with = |base: GenerationRequest, nag: &NagConfig| {
+            let mut r = base;
+            r.features.nag = Some(nag.clone());
+            r
+        };
+        let t2i = with(req(2048, 2048), &nag);
+        for ok in [
+            t2i.clone(),
+            GenerationRequest {
+                guidance: Some(1.0),
+                ..t2i.clone()
+            },
+            with(with_refs(16, 64, 64), &nag),
+        ] {
+            validate_request(&caps, &ok).unwrap();
+            assert_eq!(caps.resolve_nag(&ok).unwrap(), Some(&nag));
+        }
+
+        let pag = |scale| PagConfig {
+            scale,
+            ..Default::default()
+        };
+        let mut with_pag = t2i.clone();
+        with_pag.features.pag = Some(pag(1.2));
+        let mut with_phases = t2i.clone();
+        with_phases.features.phases = Some(vec![GenerationPhase {
+            steps: 6,
+            guidance: Some(1.0),
+            ..Default::default()
+        }]);
+        for bad in [
+            with_pag.clone(),
+            with_phases,
+            GenerationRequest {
+                guidance: Some(4.0),
+                ..t2i.clone()
+            },
+            GenerationRequest {
+                negative_prompt: Some("blurry".into()),
+                ..t2i.clone()
+            },
+            with(
+                req(2048, 2048),
+                &NagConfig {
+                    negative_prompt: " ".into(),
+                    ..nag.clone()
+                },
+            ),
+        ] {
+            assert!(validate_request(&caps, &bad).is_err(), "{bad:?}");
+        }
+
+        for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
+            with_pag.features.nag = Some(NagConfig {
+                phi,
+                alpha,
+                ..nag.clone()
+            });
+            validate_request(&caps, &with_pag).unwrap();
+            assert!(caps.resolve_nag(&with_pag).unwrap().is_none());
+        }
+    }
+
+    /// The reused vision rows lead the negative caption with their own tags, and only they are
+    /// shared.
+    #[test]
+    fn reused_vision_rows_lead_the_negative_caption() {
+        let rows = |values: &[f32]| Array::from_slice(values, &[1, values.len() as i32, 1]);
+        let text = NegativeText {
+            context: rows(&[8.0, 9.0]),
+            tags: vec![1, 1],
+            shared_rows: 0,
+        };
+        let negative =
+            reuse_vision(&rows(&[0.0, 1.0, 2.0, 3.0, 4.0]), &[1, 0, 0, 1, 1], text).unwrap();
+        assert_eq!(
+            negative.context.as_slice::<f32>(),
+            &[0.0, 1.0, 2.0, 8.0, 9.0]
+        );
+        assert_eq!(negative.tags, [1, 0, 0, 1, 1]);
+        assert_eq!(negative.shared_rows, 3);
     }
 }

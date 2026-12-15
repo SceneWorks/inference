@@ -11,9 +11,10 @@
 //! `alias_free::transposed_conv1d`: see that function for why every transposed convolution
 //! in the audio decoder runs as zero-insert + forward `conv1d` on both backends.
 
-use candle_gen::attention::{AttentionBudget, AttentionPlan};
+use candle_gen::attention::{attend_nag, AttentionBudget, AttentionPlan, AttnInputs};
 use candle_gen::candle_core::{DType, Tensor, D};
 use candle_gen::candle_nn::ops::sigmoid;
+use candle_gen::gen_core::nag::AttnNag;
 use candle_gen::gen_core::CancelFlag;
 use candle_gen::Result;
 
@@ -182,9 +183,20 @@ pub(crate) fn prepare_dit_dense_accounting(
     v: &Tensor,
     cancel: Option<&CancelFlag>,
 ) -> Result<DitAttentionAccounting> {
+    prepare_dit_accounting(q, k, v, (q.dim(2)?, k.dim(2)?), cancel)
+}
+
+/// [`prepare_dit_dense_accounting`] of a call that reads `(sq, sk)` query and key rows of these
+/// operands.
+fn prepare_dit_accounting(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    (sq, sk): (usize, usize),
+    cancel: Option<&CancelFlag>,
+) -> Result<DitAttentionAccounting> {
     let plan = attention_plan(cancel);
-    let (b, h, sq, _) = q.dims4()?;
-    let sk = k.dim(2)?;
+    let (b, h, _, _) = q.dims4()?;
     let (query_rows, score_elements) = materializing_chunk_shape(b, h, sq, sk, plan.budget)?;
     let force_materialized = force_materialized_attention();
     let kernel = if force_materialized {
@@ -247,6 +259,36 @@ pub fn sdpa_planned(
         |_q, _k, _v, _scale| Ok(None),
     )?;
     accounting.record()?;
+    Ok(out)
+}
+
+/// [`sdpa_planned`] at its default scale over packed prompt branches: two attention calls, each
+/// priced before any work and recorded at its own size.
+pub(crate) fn sdpa_planned_nag(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    nag: AttnNag<'_>,
+    cancel: Option<&CancelFlag>,
+) -> Result<Tensor> {
+    if differentiable_attention() {
+        return Err(candle_gen::CandleError::Unsupported(
+            "minimax-h3: NAG cannot be combined with training".into(),
+        ));
+    }
+    let [positive, negative] = nag.layout.branch_shapes();
+    let accounting = [
+        prepare_dit_accounting(q, k, v, positive, cancel)?,
+        prepare_dit_accounting(q, k, v, negative, cancel)?,
+    ];
+    let out = attend_nag(
+        "minimax_h3",
+        AttnInputs::new(q, k, v).with_nag(nag),
+        dit_attention_policy(q, cancel),
+    )?;
+    for branch in accounting {
+        branch.record()?;
+    }
     Ok(out)
 }
 
@@ -716,6 +758,68 @@ mod tests {
         )
         .unwrap();
         assert_eq!(flat(&got), flat(&want));
+    }
+
+    #[test]
+    fn nag_attention_is_recorded_once_per_branch_and_refuses_training_and_unbounded_rows() {
+        use candle_gen::gen_core::nag::{NagLayout, NagSpan};
+        let dev = Device::Cpu;
+        let layout = NagLayout::joint([
+            NagSpan::positive(3),
+            NagSpan::shared(4),
+            NagSpan::target(2),
+            NagSpan::negative(2),
+        ])
+        .unwrap();
+        let config = candle_gen::gen_core::NagConfig {
+            negative_prompt: "blur".into(),
+            ..Default::default()
+        };
+        let nag = AttnNag {
+            layout: &layout,
+            config: &config,
+        };
+        let wave = |step: f32| {
+            let values: Vec<f32> = (0..2 * 11 * 4).map(|i| (i as f32 * step).sin()).collect();
+            Tensor::from_vec(values, (1, 2, 11, 4), &dev).unwrap()
+        };
+        let (q, k, v) = (wave(0.37), wave(0.59), wave(0.83));
+        let run = |elements: u64| {
+            reset_attention_execution_report();
+            let budget = AttentionBudget::from_score_elements(elements, false);
+            let out = with_attention_budget(budget, || sdpa_planned_nag(&q, &k, &v, nag, None));
+            (out, attention_execution_report())
+        };
+        // Two heads: the positive branch reads 9 keys in 18-element query rows, the negative one 8
+        // keys in 16-element rows.
+        let (out, report) = run(37);
+        assert_eq!(
+            report,
+            AttentionExecutionReport {
+                materialized_calls: 2,
+                maximum_query_rows: 2,
+                maximum_materialized_score_elements: 36,
+                ..Default::default()
+            }
+        );
+        let rows = |x: &Tensor, rows: usize| x.narrow(2, 0, rows).unwrap();
+        let positive = sdpa_planned(&rows(&q, 9), &rows(&k, 9), &rows(&v, 9), 0.5, None).unwrap();
+        assert_eq!(flat(&rows(&out.unwrap(), 7)), flat(&rows(&positive, 7)));
+
+        // The budget holds a row of each branch, never of both prompts together.
+        let (out, report) = run(18);
+        out.unwrap();
+        assert_eq!(report.maximum_materialized_score_elements, 18);
+        let (out, report) = run(17);
+        assert!(out.is_err());
+        assert_eq!(report, AttentionExecutionReport::default());
+
+        with_differentiable_attention(|| {
+            assert!(matches!(
+                run(37).0,
+                Err(candle_gen::CandleError::Unsupported(_))
+            ));
+        });
     }
 
     /// SW-7091: half-dtype attention keeps its scores and softmax in f32. The CPU backend has no

@@ -24,6 +24,11 @@
 //!   which lets the whole run's modulation be projected once and `adaln_proj` evicted — H3's own
 //!   [`AdaLnCache::precompute_and_evict`].
 //!
+//! **NAG (SW-7517).** `ImageDenoiser::bind_negative` appends the negative caption's rows to the
+//! packed sequence, `[text | image | negative text]`, and every block runs the shared attention
+//! guidance over the layout [`gen_core_h3::h3_image_nag`] declares. Rows already packed keep their
+//! index, position and modulation.
+//!
 //! The sampler is the H3-Image checkpoint's: the [`SigmaSchedule::h3_image_distilled`] grid (or a
 //! ComfyUI scheduler's grid, [`SigmaSchedule::h3_image`], SW-7224), and the `velocity` Euler form
 //! its scheduler config selects ([`ImageDenoiser::step`]), or ComfyUI's stochastic LCM or ancestral
@@ -44,6 +49,8 @@ use mlx_gen::attention::{AttentionBudget, AttentionChunkAxis, AttentionPlan, Bou
 use mlx_gen::block_residency::BlockPlan;
 use mlx_gen::block_stack::{BlockStackConfig, NoopBlockHooks};
 use mlx_gen::gen_core::h3_image::{H3ImageSampler, REFERENCE_NOISE_AUG};
+use mlx_gen::gen_core::nag::{AttnNag, NagLayout};
+use mlx_gen::gen_core::NagConfig;
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, Result};
 
@@ -51,10 +58,11 @@ use crate::residency::{precompute_adaln_windowed, DitBlockStream};
 
 use crate::denoise::schedule::SigmaSchedule;
 use crate::dit::adaln::{AdaLnCache, AdaLnResidency, TimestepSchedule};
-use crate::dit::block::{AdaLnModulation, DitBlock};
+use crate::dit::block::{AdaLnModulation, BlockGuidance, DitBlock};
 use crate::dit::config::MiniMaxH3ImageDitConfig;
 use crate::dit::heads::{AdaLayerNormOut, ImageDitProjections, NormOutModulation};
 use crate::dit::model::UnverifiedSources;
+use crate::dit::positions::to_array;
 use crate::dit::refiner::TokenRefiner;
 use crate::dit::rope::{MmRope, MmRopeTables};
 use crate::h3_image::layout::ImageLayout;
@@ -444,6 +452,25 @@ pub fn image_adapter_target_paths(cfg: &MiniMaxH3ImageDitConfig) -> Vec<String> 
     v
 }
 
+/// The negative caption of an active NAG request, as [`ImageDenoiser::bind_negative`] takes it.
+pub(crate) struct NegativeText {
+    /// `[1, rows, text_dim]`, the whole negative caption.
+    pub(crate) context: Array,
+    /// One modality tag per context row.
+    pub(crate) tags: Vec<i32>,
+    /// Leading rows that are refined with this caption but not packed again: both branches read the
+    /// positive caption's.
+    pub(crate) shared_rows: usize,
+}
+
+/// [`NegativeText`] as the blocks read it.
+struct BoundNegative {
+    /// Refined rows, appended after the image rows.
+    rows: Array,
+    config: NagConfig,
+    layout: NagLayout,
+}
+
 /// The image DiT as the fixed 6-step sampler's velocity model: everything constant across a
 /// request (refined text rows, rotary tables, the whole run's modulation and the per-step gather
 /// indices) built once, so a step is "project, concat, 50 blocks, norm, head `i`".
@@ -471,6 +498,8 @@ pub struct ImageDenoiser {
     /// ([`crate::h3_image::memory::requested_bounded_attention`]).
     attention_budget: AttentionBudget,
     attention_axis: AttentionChunkAxis,
+    /// `Some` while NAG is active.
+    negative: Option<BoundNegative>,
     /// DiT forward passes evaluated so far (`1` per unperturbed step, `2` per active PAG step).
     forwards: std::cell::Cell<usize>,
 }
@@ -671,6 +700,7 @@ impl ImageDenoiser {
             window_cancel: CancelFlag::default(),
             attention_budget: AttentionBudget::UNBOUNDED,
             attention_axis: AttentionChunkAxis::Heads,
+            negative: None,
             forwards: std::cell::Cell::new(0),
         })
     }
@@ -727,8 +757,84 @@ impl ImageDenoiser {
             window_cancel: cancel,
             attention_budget: AttentionBudget::UNBOUNDED,
             attention_axis: AttentionChunkAxis::Heads,
+            negative: None,
             forwards: std::cell::Cell::new(0),
         })
+    }
+
+    /// Run NAG on every step: append `negative`'s rows to the packed sequence, with their positions
+    /// and the step's own modulation. Call it once, before the first step.
+    pub(crate) fn bind_negative(
+        &mut self,
+        negative: &NegativeText,
+        config: &NagConfig,
+    ) -> Result<()> {
+        if self.negative.is_some() {
+            return Err(Error::Msg(
+                "minimax-h3-image dit: a negative caption is already bound".into(),
+            ));
+        }
+        let NegativeText {
+            context,
+            tags,
+            shared_rows,
+        } = negative;
+        let refined = self.dit.embed_context(context)?;
+        let caption_rows = refined.shape()[1];
+        if tags.len() != caption_rows as usize {
+            return Err(Error::Msg(format!(
+                "minimax-h3-image dit: the negative context has {caption_rows} rows but {} \
+                 modality tags",
+                tags.len()
+            )));
+        }
+        let (positions, layout) = gen_core_h3::h3_image_nag::negative_rows(
+            self.layout.num_text_tokens() as usize,
+            tags.len(),
+            *shared_rows,
+            self.layout.num_reference_rows() as usize,
+            self.layout.num_image_rows() as usize,
+        )?;
+        let rows = slice_axis(&refined, 1, *shared_rows as i32, caption_rows)?;
+        let tables = self.dit.rope.tables(&to_array(&positions)?)?;
+        let append = |to: &mut Array, rows: &Array| -> Result<()> {
+            *to = concatenate_axis(&[&*to, rows], 0)?;
+            Ok(())
+        };
+        append(&mut self.tables.cos, &tables.cos)?;
+        append(&mut self.tables.sin, &tables.sin)?;
+        // Row class 0, the step's timestep, like every other text row.
+        let added = positions.len() as i32;
+        let classes = Array::from_slice(&vec![0i32; positions.len()], &[added]);
+        let tags = Array::from_slice(&tags[*shared_rows..], &[added]);
+        for step in 0..self.adaln_indices.len() {
+            let indices = self.cache.schedule().adaln_indices(step, &classes, &tags)?;
+            append(
+                &mut self.timestep_indices[step],
+                &AdaLayerNormOut::timestep_indices_from_adaln(&indices)?,
+            )?;
+            append(&mut self.adaln_indices[step], &indices)?;
+        }
+        // Forced now, so that the caller can release the context.
+        mlx_gen::exec_policy::materialize_all([&rows, &self.tables.cos, &self.tables.sin])?;
+        self.negative = Some(BoundNegative {
+            rows,
+            config: config.clone(),
+            layout,
+        });
+        Ok(())
+    }
+
+    fn attn_nag(&self) -> Option<AttnNag<'_>> {
+        self.negative.as_ref().map(|negative| AttnNag {
+            layout: &negative.layout,
+            config: &negative.config,
+        })
+    }
+
+    /// Rows every block runs over: the layout's, then a bound negative caption's.
+    pub(crate) fn packed_rows(&self) -> i32 {
+        self.tables.cos.shape()[0]
     }
 
     /// Rung 3: the attention plan every block runs under, resident and windowed. The generator
@@ -826,13 +932,16 @@ impl ImageDenoiser {
             Some(m) => m,
             None => self.cache.modulation(layer)?,
         };
-        block.forward_bounded(
+        block.forward_bounded_guided(
             hidden,
             modulation,
             adaln,
             &self.dit.rope,
             &self.tables,
             self.bounded_attention(),
+            None,
+            self.attn_nag()
+                .map_or(BlockGuidance::Ordinary(None), BlockGuidance::Nag),
         )
     }
 
@@ -886,6 +995,11 @@ impl ImageDenoiser {
                 "minimax-h3-image dit: PAG layer {bad} is outside 0..{num_layers}"
             )));
         }
+        if self.negative.is_some() && !perturbed_layers.is_empty() {
+            return Err(Error::Unsupported(
+                "minimax-h3-image dit: NAG cannot be combined with PAG".into(),
+            ));
+        }
         // The step's output heads: head `step` on the published grid, ComfyUI's dt-weighted mix of
         // the spanned heads when a scheduler's step crosses grid points (SW-7224). Checked before
         // the 50 blocks run.
@@ -915,16 +1029,23 @@ impl ImageDenoiser {
             .proj_in
             .forward(image_rows)?
             .as_dtype(stream)?;
-        let x = concatenate_axis(&[self.text_rows.clone(), image], 1)?;
+        let mut packed = vec![&self.text_rows, &image];
+        packed.extend(self.negative.as_ref().map(|negative| &negative.rows));
+        let x = concatenate_axis(&packed, 1)?;
+        let guidance = |layer: usize| match self.attn_nag() {
+            Some(nag) => BlockGuidance::Nag(nag),
+            None => BlockGuidance::Ordinary(
+                perturbed_layers
+                    .contains(&(layer as u32))
+                    .then_some(prefix_len),
+            ),
+        };
         let x =
             match (&self.block_window, self.dit.stream()) {
                 (None, None) => {
                     let mut x = x;
                     for (layer, block) in self.dit.blocks.iter().enumerate() {
-                        let pag_prefix = perturbed_layers
-                            .contains(&(layer as u32))
-                            .then_some(prefix_len);
-                        x = block.forward_bounded_pag(
+                        x = block.forward_bounded_guided(
                             &x,
                             self.cache.modulation(layer)?,
                             adaln,
@@ -932,7 +1053,7 @@ impl ImageDenoiser {
                             &self.tables,
                             self.bounded_attention(),
                             None,
-                            pag_prefix,
+                            guidance(layer),
                         )?;
                         if let Some(trace) = trace.as_deref_mut() {
                             if trace.layers.contains(&layer) {
@@ -959,10 +1080,7 @@ impl ImageDenoiser {
                         |hidden: &Array| mlx_gen::exec_policy::materialize(hidden),
                         |block, hidden, _kv, ctx| {
                             let layer = ctx.local_index;
-                            let pag_prefix = perturbed_layers
-                                .contains(&(layer as u32))
-                                .then_some(prefix_len);
-                            let next = block.forward_bounded_pag(
+                            let next = block.forward_bounded_guided(
                                 &hidden,
                                 self.cache.modulation(layer)?,
                                 adaln,
@@ -970,7 +1088,7 @@ impl ImageDenoiser {
                                 &self.tables,
                                 self.bounded_attention(),
                                 None,
-                                pag_prefix,
+                                guidance(layer),
                             )?;
                             if let Some(trace) = trace.as_deref_mut() {
                                 if trace.layers.contains(&layer) {
@@ -1198,23 +1316,19 @@ mod tests {
         assert_eq!(image_row_classes(&t2i), vec![0, 0, 0]);
     }
 
-    #[test]
-    #[ignore = "model inference; explicit model-proof workflow"]
-    fn image_denoiser_pag_perturbs_only_generated_suffix_across_tiers_adapters_adaln_and_stream() {
-        use mlx_gen::gen_core::h3_image::minimax_h3_image_pag_capability;
-        use mlx_gen::gen_core::{AdapterKind, AdapterSpec, PagConfig};
+    fn save(path: &Path, tensors: Vec<(String, Array)>, meta: &[(&str, &str)]) {
+        let refs: Vec<(&str, &Array)> = tensors.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let meta: std::collections::HashMap<String, String> = meta
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        Array::save_safetensors(refs, Some(&meta), path).unwrap();
+    }
 
-        let scratch = tempfile::tempdir().unwrap();
-        let save = |path: &Path, tensors: Vec<(String, Array)>, meta: &[(&str, &str)]| {
-            let refs: Vec<(&str, &Array)> = tensors.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            let meta: std::collections::HashMap<String, String> = meta
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect();
-            Array::save_safetensors(refs, Some(&meta), path).unwrap();
-        };
-
-        let lora_path = scratch.path().join("pag_lora.safetensors");
+    /// A LoRA and a LoKr on block 0's `to_q`.
+    fn lora_and_lokr(dir: &Path) -> Vec<mlx_gen::gen_core::AdapterSpec> {
+        use mlx_gen::gen_core::{AdapterKind, AdapterSpec};
+        let lora_path = dir.join("pag_lora.safetensors");
         save(
             &lora_path,
             vec![
@@ -1229,7 +1343,7 @@ mod tests {
             ],
             &[("alpha", "2")],
         );
-        let lokr_path = scratch.path().join("pag_lokr.safetensors");
+        let lokr_path = dir.join("pag_lokr.safetensors");
         save(
             &lokr_path,
             vec![
@@ -1244,83 +1358,102 @@ mod tests {
             ],
             &[("networkType", "lokr")],
         );
-        let adapters = vec![
+        vec![
             AdapterSpec::new(lora_path, 0.5, AdapterKind::Lora),
             AdapterSpec::new(lokr_path, 0.25, AdapterKind::Lokr),
-        ];
+        ]
+    }
 
-        let stage_dir = |name: &str, bits: Option<i32>| -> std::path::PathBuf {
-            let dir = scratch.path().join(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            let fixture = Path::new(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/dit_block.safetensors"
+    /// A synthetic 2-block, 6-head DiT over the committed fixture weights. `zero_ffn` silences the
+    /// feed-forwards, which leaves every block linear in its attention output.
+    fn stage_dir(dir: &Path, bits: Option<i32>, zero_ffn: bool) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let fixture = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/dit_block.safetensors"
+        ));
+        let loaded = Array::load_safetensors(fixture).unwrap();
+        let mut tensors: Vec<(String, Array)> = loaded.into_iter().collect();
+        if zero_ffn {
+            for (name, tensor) in &mut tensors {
+                if name.starts_with("transformer_blocks.") && name.ends_with(".ff.net.2.weight") {
+                    *tensor = Array::zeros::<f32>(tensor.shape()).unwrap();
+                }
+            }
+        }
+        if let Some(bits) = bits {
+            let pos = tensors
+                .iter()
+                .position(|(k, _)| k == "transformer_blocks.0.attn.to_q.weight")
+                .unwrap();
+            let dense = tensors.swap_remove(pos).1;
+            let (wq, scales, biases) = mlx_rs::ops::quantize(&dense, Some(64), Some(bits)).unwrap();
+            tensors.push(("transformer_blocks.0.attn.to_q.weight".into(), wq));
+            tensors.push(("transformer_blocks.0.attn.to_q.scales".into(), scales));
+            tensors.push(("transformer_blocks.0.attn.to_q.biases".into(), biases));
+        }
+        for head in 0..6 {
+            let vals: Vec<f32> = (0..96 * 64)
+                .map(|i| ((i as f32 * 0.13 + head as f32 * 0.7).sin()) * 0.02)
+                .collect();
+            let bias: Vec<f32> = (0..96)
+                .map(|i| ((i + head) as f32 * 0.05).cos() * 0.005)
+                .collect();
+            tensors.push((
+                format!("pdd_proj_out.{head}.weight"),
+                Array::from_slice(&vals, &[96, 64]),
             ));
-            let loaded = Array::load_safetensors(fixture).unwrap();
-            let mut tensors: Vec<(String, Array)> = loaded.into_iter().collect();
-            if let Some(bits) = bits {
-                let pos = tensors
-                    .iter()
-                    .position(|(k, _)| k == "transformer_blocks.0.attn.to_q.weight")
-                    .unwrap();
-                let dense = tensors.swap_remove(pos).1;
-                let (wq, scales, biases) =
-                    mlx_rs::ops::quantize(&dense, Some(64), Some(bits)).unwrap();
-                tensors.push(("transformer_blocks.0.attn.to_q.weight".into(), wq));
-                tensors.push(("transformer_blocks.0.attn.to_q.scales".into(), scales));
-                tensors.push(("transformer_blocks.0.attn.to_q.biases".into(), biases));
-            }
-            for head in 0..6 {
-                let vals: Vec<f32> = (0..96 * 64)
-                    .map(|i| ((i as f32 * 0.13 + head as f32 * 0.7).sin()) * 0.02)
-                    .collect();
-                let bias: Vec<f32> = (0..96)
-                    .map(|i| ((i + head) as f32 * 0.05).cos() * 0.005)
-                    .collect();
-                tensors.push((
-                    format!("pdd_proj_out.{head}.weight"),
-                    Array::from_slice(&vals, &[96, 64]),
-                ));
-                tensors.push((
-                    format!("pdd_proj_out.{head}.bias"),
-                    Array::from_slice(&bias, &[96]),
-                ));
-            }
-            save(&dir.join("model.safetensors"), tensors, &[]);
-            let mut cfg_json = serde_json::json!({
-                "_class_name": "MiniMaxH3ImageTransformer2DModel",
-                "num_attention_heads": 4,
-                "attention_head_dim": 24,
-                "hidden_size": 64,
-                "num_layers": 2,
-                "num_refiner_layers": 2,
-                "ffn_dim": 32,
-                "in_channels": 24,
-                "patch_size": [1, 2, 2],
-                "text_dim": 40,
-                "freq_dim": 16,
-                "time_embed_hidden_dim": 64,
-                "time_embed_dim": 48,
-                "rope_freq_dim": 2,
-                "rope_theta": 10000.0,
-                "norm_eps": 1e-5,
-                "qk_norm_eps": 1e-5,
-                "final_norm_eps": 1e-5,
-                "num_pdd_heads": 6
+            tensors.push((
+                format!("pdd_proj_out.{head}.bias"),
+                Array::from_slice(&bias, &[96]),
+            ));
+        }
+        save(&dir.join("model.safetensors"), tensors, &[]);
+        let mut cfg_json = serde_json::json!({
+            "_class_name": "MiniMaxH3ImageTransformer2DModel",
+            "num_attention_heads": 4,
+            "attention_head_dim": 24,
+            "hidden_size": 64,
+            "num_layers": 2,
+            "num_refiner_layers": 2,
+            "ffn_dim": 32,
+            "in_channels": 24,
+            "patch_size": [1, 2, 2],
+            "text_dim": 40,
+            "freq_dim": 16,
+            "time_embed_hidden_dim": 64,
+            "time_embed_dim": 48,
+            "rope_freq_dim": 2,
+            "rope_theta": 10000.0,
+            "norm_eps": 1e-5,
+            "qk_norm_eps": 1e-5,
+            "final_norm_eps": 1e-5,
+            "num_pdd_heads": 6
+        });
+        if let Some(bits) = bits {
+            cfg_json["quantization"] = serde_json::json!({
+                "bits": bits,
+                "group_size": 64
             });
-            if let Some(bits) = bits {
-                cfg_json["quantization"] = serde_json::json!({
-                    "bits": bits,
-                    "group_size": 64
-                });
-            }
-            std::fs::write(
-                dir.join("config.json"),
-                serde_json::to_string_pretty(&cfg_json).unwrap(),
-            )
-            .unwrap();
-            dir
-        };
+        }
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_string_pretty(&cfg_json).unwrap(),
+        )
+        .unwrap();
+        dir.to_path_buf()
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn image_denoiser_pag_perturbs_only_generated_suffix_across_tiers_adapters_adaln_and_stream() {
+        use mlx_gen::gen_core::h3_image::minimax_h3_image_pag_capability;
+        use mlx_gen::gen_core::PagConfig;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let adapters = lora_and_lokr(scratch.path());
+
+        let stage_dir = |name: &str, bits| stage_dir(&scratch.path().join(name), bits, false);
 
         let schedule = SigmaSchedule::h3_image_distilled().unwrap();
         let cap = minimax_h3_image_pag_capability();
@@ -1504,5 +1637,256 @@ mod tests {
 
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED h3_image::dit::tests::image_denoiser_pag_perturbs_only_generated_suffix_across_tiers_adapters_adaln_and_stream");
+    }
+
+    /// `[1, rows, width]` deterministic values.
+    fn wave(rows: i32, width: i32, phase: f32) -> Array {
+        let values: Vec<f32> = (0..rows * width)
+            .map(|i| (i as f32 * 0.19 + phase).sin() * 0.4)
+            .collect();
+        Array::from_slice(&values, &[1, rows, width])
+    }
+
+    /// One prompt pair of a NAG request and the ordinary runs its two branches must equal.
+    struct NagCase {
+        label: &'static str,
+        positive: ImageLayout,
+        /// The layout of a separate run with the negative caption.
+        separate: ImageLayout,
+        context: Array,
+        negative: NegativeText,
+    }
+
+    /// Text-to-image, and an edit whose negative caption shares the positive vision rows. A separate
+    /// run has the shared rows at the same positions only when both captions have the same length,
+    /// so the edit keeps them equal.
+    fn nag_cases() -> Vec<NagCase> {
+        let t2i = |rows| ImageLayout::t2i(rows, 4, 4, [1, 2, 2]).unwrap();
+        let edit =
+            |tags: &[i32]| ImageLayout::edit(tags, &[(2, 2), (4, 2)], 4, 4, [1, 2, 2]).unwrap();
+        let grounded = wave(5, 40, 0.0);
+        let reused = concatenate_axis(
+            &[&slice_axis(&grounded, 1, 0, 3).unwrap(), &wave(2, 40, 2.0)],
+            1,
+        )
+        .unwrap();
+        let case =
+            |label, positive, separate, context, negative, tags: &[i32], shared_rows| NagCase {
+                label,
+                positive,
+                separate,
+                context,
+                negative: NegativeText {
+                    context: negative,
+                    tags: tags.to_vec(),
+                    shared_rows,
+                },
+            };
+        let edit_tags = [1, 0, 0, 1, 1];
+        vec![
+            case(
+                "t2i",
+                t2i(3),
+                t2i(5),
+                wave(3, 40, 0.0),
+                wave(5, 40, 2.0),
+                &[1; 5],
+                0,
+            ),
+            case(
+                "edit",
+                edit(&edit_tags),
+                edit(&edit_tags),
+                grounded,
+                reused,
+                &edit_tags,
+                3,
+            ),
+        ]
+    }
+
+    /// Every block of a NAG step against two ordinary denoisers, one per caption, built without any
+    /// NAG code: one with the positive caption, one with the negative caption in its place. `load`
+    /// must give a DiT with silent feed-forwards: a block is then linear in its attention output,
+    /// and an unclamped `pos + phi * (pos - neg)` can be checked on its result. The swapped
+    /// `neg + phi * (neg - pos)` is refused, so captions that trade roles cannot pass.
+    fn assert_nag_blocks_match_two_ordinary_runs(tier: &str, load: &dyn Fn() -> MiniMaxH3ImageDit) {
+        let schedule = SigmaSchedule::h3_image_distilled().unwrap();
+        let config = NagConfig {
+            negative_prompt: "x".into(),
+            phi: 2.0,
+            tau: 20.0,
+            alpha: 1.0,
+        };
+        let step = 2;
+        for case in nag_cases() {
+            let run = |layout: &ImageLayout, context: &Array| {
+                ImageDenoiser::new(load(), layout.clone(), context, schedule.clone()).unwrap()
+            };
+            let positive = run(&case.positive, &case.context);
+            let separate = run(&case.separate, &case.negative.context);
+            let mut guided = run(&case.positive, &case.context);
+            guided.bind_negative(&case.negative, &config).unwrap();
+
+            let text = case.positive.num_text_tokens();
+            let target = case.positive.num_conditioning_rows();
+            let end = case.positive.seq_len();
+            let shared = case.negative.shared_rows as i32;
+            let total = end + case.separate.num_text_tokens() - shared;
+            assert_eq!(guided.packed_rows(), total);
+            let part = |x: &Array, from, to| slice_axis(x, 1, from, to).unwrap();
+            let join = |parts: &[&Array]| concatenate_axis(parts, 1).unwrap();
+
+            let image = wave(case.positive.num_packed_image_rows(), 96, 1.0);
+            let mut trace = ImageDitTrace::new(&[0, 1]);
+            guided.velocity_traced(step, &image, &mut trace).unwrap();
+            let own = part(&separate.text_rows, shared, separate.text_rows.shape()[1]);
+            let projected = guided.dit.projections.proj_in.forward(&image).unwrap();
+            let mut hidden = join(&[&positive.text_rows, &projected, &own]);
+            for (layer, got) in trace.hidden {
+                assert_eq!(got.shape()[1], total);
+                let p = positive
+                    .block_forward(step, layer, &part(&hidden, 0, end), None)
+                    .unwrap();
+                let caption = join(&[&part(&hidden, 0, shared), &part(&hidden, end, total)]);
+                let n = separate
+                    .block_forward(
+                        step,
+                        layer,
+                        &join(&[&caption, &part(&hidden, text, end)]),
+                        None,
+                    )
+                    .unwrap();
+                let (p_target, n_target) = (
+                    part(&p, target, end),
+                    part(&n, n.shape()[1] - (end - target), n.shape()[1]),
+                );
+                // `a + phi * (a - b)`.
+                let guide = |a: &Array, b: &Array| {
+                    let push = mlx_rs::ops::subtract(a, b).unwrap();
+                    let push = mlx_rs::ops::multiply(&push, Array::from_f32(config.phi)).unwrap();
+                    mlx_rs::ops::add(a, &push).unwrap()
+                };
+                let want = join(&[
+                    &part(&p, 0, target),
+                    &guide(&p_target, &n_target),
+                    &part(&n, shared, shared + total - end),
+                ]);
+                let diff = mlx_gen::testing::max_abs_diff_f32(&got, &want);
+                assert!(diff < 1e-4, "{tier} {} block {layer}: {diff}", case.label);
+                let moved = mlx_gen::testing::max_abs_diff_f32(&p_target, &n_target);
+                assert!(moved > 1e-2, "{tier} {} block {layer}: {moved}", case.label);
+                let got_target = part(&got, target, end);
+                let (oriented, reversed) = (
+                    mlx_gen::testing::max_abs_diff_f32(&got_target, &guide(&p_target, &n_target)),
+                    mlx_gen::testing::max_abs_diff_f32(&got_target, &guide(&n_target, &p_target)),
+                );
+                println!(
+                    "{tier} {} block {layer}: target |NAG - (P + phi(P - N))| = {oriented:.3e}, \
+                     |NAG - (N + phi(N - P))| = {reversed:.3e}, |P - N| = {moved:.3e}",
+                    case.label
+                );
+                assert!(
+                    reversed > 1e-2,
+                    "{tier} {} block {layer}: the target follows the swapped branches",
+                    case.label
+                );
+                // The per-block diagnostic runs the same guided block as the whole forward.
+                let direct = guided.block_forward(step, layer, &hidden, None).unwrap();
+                let diff = mlx_gen::testing::max_abs_diff_f32(&direct, &got);
+                assert!(
+                    diff < 1e-5,
+                    "{tier} {} block_forward {layer}: {diff}",
+                    case.label
+                );
+                hidden = got;
+            }
+
+            let e = guided.velocity_perturbed(step, &image, &[0]).unwrap_err();
+            assert!(matches!(e, Error::Unsupported(_)), "{e}");
+            assert!(guided.bind_negative(&case.negative, &config).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn image_denoiser_nag_matches_a_two_branch_oracle_across_tiers_adapters_and_stream() {
+        let scratch = tempfile::tempdir().unwrap();
+        let adapters = lora_and_lokr(scratch.path());
+        let schedule = SigmaSchedule::h3_image_distilled().unwrap();
+        let config = NagConfig {
+            negative_prompt: "x".into(),
+            ..Default::default()
+        };
+        for (tier, bits) in [("dense", None), ("q8", Some(8)), ("q4", Some(4))] {
+            let load = |dir: &Path, windowed: bool| {
+                let load = if windowed {
+                    MiniMaxH3ImageDit::load_dir_deferred
+                } else {
+                    MiniMaxH3ImageDit::load_dir
+                };
+                let mut dit = load(dir, Dtype::Float32).unwrap();
+                crate::adapters::apply_minimax_h3_image_adapters(&mut dit, &adapters).unwrap();
+                dit.materialize_streamed_adapters().unwrap();
+                dit
+            };
+            let linear = stage_dir(&scratch.path().join(format!("{tier}_linear")), bits, true);
+            assert_nag_blocks_match_two_ordinary_runs(tier, &|| load(&linear, false));
+
+            // Six whole steps: block streaming and head chunks give the resident result, and an
+            // edit's reference rows ride unchanged.
+            let dir = stage_dir(&scratch.path().join(tier), bits, false);
+            for case in nag_cases() {
+                let image = wave(case.positive.num_packed_image_rows(), 96, 1.0);
+                let run = |nag: bool, windowed: bool, budget: Option<AttentionBudget>| {
+                    let (dit, layout) = (load(&dir, windowed), case.positive.clone());
+                    let mut denoiser = if windowed {
+                        ImageDenoiser::new_windowed(
+                            dit,
+                            layout,
+                            &case.context,
+                            schedule.clone(),
+                            1,
+                            CancelFlag::new(),
+                        )
+                    } else {
+                        ImageDenoiser::new(dit, layout, &case.context, schedule.clone())
+                    }
+                    .unwrap();
+                    if nag {
+                        denoiser.bind_negative(&case.negative, &config).unwrap();
+                    }
+                    if let Some(budget) = budget {
+                        denoiser.set_bounded_attention(budget, AttentionChunkAxis::Heads);
+                    }
+                    let out = denoiser
+                        .denoise(&image, &CancelFlag::new(), &mut |_| {})
+                        .unwrap();
+                    assert_eq!(denoiser.forwards(), 6);
+                    out
+                };
+                let off = run(false, false, None);
+                let on = run(true, false, None);
+                let diff = mlx_gen::testing::max_abs_diff_f32;
+                let label = case.label;
+                assert!(
+                    diff(&on, &off) > 1e-3,
+                    "{tier} {label}: NAG changed nothing"
+                );
+                let one_head = AttentionBudget::from_score_elements(1024, true);
+                for (windowed, budget) in [(true, None), (false, Some(one_head))] {
+                    let moved = diff(&run(true, windowed, budget), &on);
+                    assert!(moved < 1e-4, "{tier} {label} windowed={windowed}: {moved}");
+                }
+                let references = case.positive.num_reference_rows();
+                if references > 0 {
+                    let rows = |x: &Array| slice_axis(x, 1, 0, references).unwrap();
+                    assert_eq!(diff(&rows(&on), &rows(&image)), 0.0);
+                }
+            }
+        }
+
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED h3_image::dit::tests::image_denoiser_nag_matches_a_two_branch_oracle_across_tiers_adapters_and_stream");
     }
 }

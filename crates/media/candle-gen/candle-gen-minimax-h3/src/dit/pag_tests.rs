@@ -10,7 +10,8 @@ use candle_gen::gen_core::h3_image::{minimax_h3_image_pag_capability, H3ImageSam
 use candle_gen::gen_core::{AdapterKind, AdapterSpec, CancelFlag, PagConfig};
 use gen_core_h3::h3_schedule::SigmaSchedule;
 
-fn config() -> MiniMaxH3DitConfig {
+/// A two-block image DiT.
+pub(super) fn config() -> MiniMaxH3DitConfig {
     MiniMaxH3DitConfig {
         num_attention_heads: 4,
         attention_head_dim: 24,
@@ -23,14 +24,14 @@ fn config() -> MiniMaxH3DitConfig {
         time_embed_hidden_dim: 64,
         time_embed_dim: 48,
         rope_freq_dim: 2,
+        audio_in_channels: 0,
+        variant: crate::dit::DitVariant::Image { num_pdd_heads: 6 },
         ..Default::default()
     }
 }
 
-#[test]
-#[ignore = "model inference; explicit model-proof workflow"]
-fn image_dit_pag_perturbs_only_generated_suffix_across_tiers_adapters_adaln_and_stream() {
-    let dir = tempfile::tempdir().unwrap();
+/// A LoRA and a LoKr on block 0's query projection, written into `dir`.
+pub(super) fn adapters(dir: &std::path::Path) -> [AdapterSpec; 2] {
     let write_adapter = |name: &str, tensors: Vec<(String, Tensor)>, meta: &[(&str, &str)]| {
         let bytes: Vec<(String, Vec<usize>, Vec<u8>)> = tensors
             .iter()
@@ -61,7 +62,7 @@ fn image_dit_pag_perturbs_only_generated_suffix_across_tiers_adapters_adaln_and_
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
-        let path = dir.path().join(name);
+        let path = dir.join(name);
         safetensors::serialize_to_file(views, &Some(meta), &path).unwrap();
         path
     };
@@ -94,14 +95,67 @@ fn image_dit_pag_perturbs_only_generated_suffix_across_tiers_adapters_adaln_and_
         ],
         &[("networkType", "lokr")],
     );
-    let adapters = [
+    [
         AdapterSpec::new(lora_path, 0.5, AdapterKind::Lora),
         AdapterSpec::new(lokr_path, 0.25, AdapterKind::Lokr),
-    ];
+    ]
+}
 
-    let mut img_cfg = config();
-    img_cfg.audio_in_channels = 0;
-    img_cfg.variant = crate::dit::DitVariant::Image { num_pdd_heads: 6 };
+/// [`config`]'s weights; `bits` packs block 0's query projection.
+pub(super) fn image_weights(bits: Option<usize>, dev: &Device) -> Weights {
+    let mut map = candle_gen::candle_core::safetensors::load(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/dit_block.safetensors"
+        ),
+        dev,
+    )
+    .unwrap();
+    if let Some(bits) = bits {
+        let lanes = 32 / bits;
+        let mask = (1u32 << bits) - 1;
+        let codes: Vec<u32> = (0..96 * 64 / lanes)
+            .map(|i| (0..lanes).fold(0, |w, j| w | (((i + j) as u32 & mask) << (j * bits))))
+            .collect();
+        map.insert(
+            "transformer_blocks.0.attn.to_q.weight".into(),
+            Tensor::from_vec(codes, (96, 64 / lanes), dev).unwrap(),
+        );
+        map.insert(
+            "transformer_blocks.0.attn.to_q.scales".into(),
+            Tensor::full(0.002f32, (96, 1), dev).unwrap(),
+        );
+        map.insert(
+            "transformer_blocks.0.attn.to_q.biases".into(),
+            Tensor::full(-0.01f32, (96, 1), dev).unwrap(),
+        );
+    }
+    for head in 0..6 {
+        let vals: Vec<f32> = (0..96 * 64)
+            .map(|i| ((i as f32 * 0.13 + head as f32 * 0.7).sin()) * 0.02)
+            .collect();
+        let bias: Vec<f32> = (0..96)
+            .map(|i| ((i + head) as f32 * 0.05).cos() * 0.005)
+            .collect();
+        map.insert(
+            format!("pdd_proj_out.{head}.weight"),
+            Tensor::from_vec(vals, (96, 64), dev).unwrap(),
+        );
+        map.insert(
+            format!("pdd_proj_out.{head}.bias"),
+            Tensor::from_vec(bias, 96, dev).unwrap(),
+        );
+    }
+    Weights::from_map(map)
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn image_dit_pag_perturbs_only_generated_suffix_across_tiers_adapters_adaln_and_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapters = adapters(dir.path());
+
+    let img_cfg = config();
     let schedule = SigmaSchedule::h3_image_distilled().unwrap();
     let cap = minimax_h3_image_pag_capability();
     let active_pag = cap
@@ -120,53 +174,6 @@ fn image_dit_pag_perturbs_only_generated_suffix_across_tiers_adapters_adaln_and_
         .unwrap();
 
     let device = Device::Cpu;
-    let image_weights = |bits: Option<usize>, dev: &Device| {
-        let mut map = candle_gen::candle_core::safetensors::load(
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/dit_block.safetensors"
-            ),
-            dev,
-        )
-        .unwrap();
-        if let Some(bits) = bits {
-            let lanes = 32 / bits;
-            let mask = (1u32 << bits) - 1;
-            let codes: Vec<u32> = (0..96 * 64 / lanes)
-                .map(|i| (0..lanes).fold(0, |w, j| w | (((i + j) as u32 & mask) << (j * bits))))
-                .collect();
-            map.insert(
-                "transformer_blocks.0.attn.to_q.weight".into(),
-                Tensor::from_vec(codes, (96, 64 / lanes), dev).unwrap(),
-            );
-            map.insert(
-                "transformer_blocks.0.attn.to_q.scales".into(),
-                Tensor::full(0.002f32, (96, 1), dev).unwrap(),
-            );
-            map.insert(
-                "transformer_blocks.0.attn.to_q.biases".into(),
-                Tensor::full(-0.01f32, (96, 1), dev).unwrap(),
-            );
-        }
-        for head in 0..6 {
-            let vals: Vec<f32> = (0..96 * 64)
-                .map(|i| ((i as f32 * 0.13 + head as f32 * 0.7).sin()) * 0.02)
-                .collect();
-            let bias: Vec<f32> = (0..96)
-                .map(|i| ((i + head) as f32 * 0.05).cos() * 0.005)
-                .collect();
-            map.insert(
-                format!("pdd_proj_out.{head}.weight"),
-                Tensor::from_vec(vals, (96, 64), dev).unwrap(),
-            );
-            map.insert(
-                format!("pdd_proj_out.{head}.bias"),
-                Tensor::from_vec(bias, 96, dev).unwrap(),
-            );
-        }
-        Weights::from_map(map)
-    };
-
     let build_prepared = |bits: Option<usize>, streamed: bool, has_refs: bool| {
         let source_dev = if streamed {
             Device::Cpu

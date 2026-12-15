@@ -41,6 +41,7 @@ use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::BoundedAttention;
+use mlx_gen::gen_core::nag::AttnNag;
 use mlx_gen::nn::silu;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -49,6 +50,15 @@ use crate::dit::config::{MiniMaxH3DitConfig, MODALITY_NUM, MODULATION_PARAMS};
 use crate::dit::layers::{DitAttention, DitFeedForward, RmsNorm};
 use crate::dit::rope::{MmRope, MmRopeTables};
 use crate::tensor::slice_axis;
+
+/// The attention guidance of one block call. The two kinds cannot be combined.
+#[derive(Clone, Copy)]
+pub(crate) enum BlockGuidance<'a> {
+    /// Ordinary attention. `Some(prefix_len)` is the PAG perturbation of the rows after the prefix.
+    Ordinary(Option<i32>),
+    /// Normalized Attention Guidance over the packed rows its layout declares.
+    Nag(AttnNag<'a>),
+}
 
 /// The six modulation vectors of one block, each `[num_timesteps · MODALITY_NUM, hidden_size]`.
 ///
@@ -470,7 +480,7 @@ impl DitBlock {
         bounded: BoundedAttention<'_>,
         veda: Option<(&crate::veda::VedaRuntime, usize, usize)>,
     ) -> Result<Array> {
-        self.forward_bounded_pag(
+        self.forward_bounded_guided(
             x,
             modulation,
             adaln_indices,
@@ -478,12 +488,12 @@ impl DitBlock {
             tables,
             bounded,
             veda,
-            None,
+            BlockGuidance::Ordinary(None),
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_bounded_pag(
+    pub(crate) fn forward_bounded_guided(
         &self,
         x: &Array,
         modulation: &AdaLnModulation,
@@ -492,7 +502,7 @@ impl DitBlock {
         tables: &MmRopeTables,
         bounded: BoundedAttention<'_>,
         veda: Option<(&crate::veda::VedaRuntime, usize, usize)>,
-        pag_prefix_len: Option<i32>,
+        guidance: BlockGuidance<'_>,
     ) -> Result<Array> {
         let s = x.shape();
         if s.len() != 3 {
@@ -515,12 +525,12 @@ impl DitBlock {
             &modulation.shift_msa,
             adaln_indices,
         )?;
-        let attn = self.attn.forward_bounded_pag(
+        let attn = self.attn.forward_bounded_guided(
             &normed,
             Some((rope, tables)),
             bounded,
             veda,
-            pag_prefix_len,
+            guidance,
         )?;
         let gate = gate_rows(&modulation.gate_msa, adaln_indices, x.dtype())?;
         let x = add(x, &multiply(&gate, &attn)?)?;

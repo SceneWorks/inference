@@ -803,33 +803,13 @@ fn terminal_device_sample(_device: &Device) -> serde_json::Value {
     serde_json::json!({"method": "unavailable_without_cuda", "poolAvailable": false})
 }
 
-/// **The text-only conditioner pass**: map the Qwen3-VL-32B layer-50 tap from `te_dir`, run it
-/// over `(ids, mask)`, release it and synchronize — the phase H3 `t2va` and MiniMax-H3-Image
-/// `text2image` (SW-7091) both run, over the byte-identical `text_encoder/`.
-///
-/// The prefix trim is what keeps this to the 50 layers the tap runs: `lm_prefixes` names
-/// `embed_tokens` and layers `0..50`, so the header-only mmap never materializes layers 50-63,
-/// the final norm or `lm_head`.
+/// One conditioner pass over an already-loaded encoder: the prompt (and an edit's grounded vision
+/// rows) through the layer-50 tap. Shared by the staged [`with_conditioner`] and a resident
+/// generator's warm encoder.
 ///
 /// With `grounded`, the pass is the vision-grounded one MiniMax-H3-Image `edit` (SW-7092) runs:
 /// the tower's merged embeds spliced over the `<|image_pad|>` runs and its deepstack features
 /// injected (`forward_with_images`). The tower itself was run, and released, before this.
-pub(crate) fn run_conditioner(
-    te_dir: &Path,
-    ids: &candle_gen::candle_core::Tensor,
-    mask: &candle_gen::candle_core::Tensor,
-    grounded: Option<&crate::text_encoder::GroundedVision>,
-    device: &Device,
-    on_progress: &mut dyn FnMut(Progress),
-) -> Result<candle_gen::candle_core::Tensor> {
-    with_conditioner(te_dir, device, |te| {
-        conditioner_forward(te, ids, mask, grounded, on_progress)
-    })
-}
-
-/// One conditioner pass over an already-loaded encoder: the prompt (and an edit's grounded vision
-/// rows) through the layer-50 tap. Shared by the staged [`run_conditioner`] and a resident
-/// generator's warm encoder.
 pub(crate) fn conditioner_forward(
     te: &MiniMaxH3TextEncoder,
     ids: &candle_gen::candle_core::Tensor,
@@ -837,14 +817,31 @@ pub(crate) fn conditioner_forward(
     grounded: Option<&crate::text_encoder::GroundedVision>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<candle_gen::candle_core::Tensor> {
-    candle_gen::gen_core::with_prompt_encoding(on_progress, || match grounded {
-        None => te.forward(ids, mask),
-        Some(g) => te.forward_with_images(ids, mask, &g.embeds, &g.deepstack, &g.grids),
+    candle_gen::gen_core::with_prompt_encoding(on_progress, || {
+        let context = match grounded {
+            None => __model_proof_output!(te.forward(ids, mask)),
+            Some(g) => __model_proof_output!(te.forward_with_images(
+                ids,
+                mask,
+                &g.embeds,
+                &g.deepstack,
+                &g.grids
+            )),
+        }?;
+        // The prompt encoding's progress events bound the encoder's work, not its launch.
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(context.device().clone()),
+        )?;
+        Ok(context)
     })
 }
 
 /// Load the layer-50 conditioner onto `device` — or, inside a streamed request (rung 4), onto the
 /// host with its one-layer device window prepared. The one conditioner load site.
+///
+/// The prefix trim is what keeps this to the 50 layers the tap runs: `lm_prefixes` names
+/// `embed_tokens` and layers `0..50`, so the header-only mmap never materializes layers 50-63,
+/// the final norm or `lm_head`.
 pub(crate) fn load_conditioner(te_dir: &Path, device: &Device) -> Result<MiniMaxH3TextEncoder> {
     let cfg = MiniMaxH3TeConfig::from_component_dir(te_dir)?;
     let shards = candle_gen::loader::sorted_safetensors(te_dir, "minimax-h3 te")?;
