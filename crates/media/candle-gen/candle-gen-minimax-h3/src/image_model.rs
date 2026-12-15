@@ -438,6 +438,44 @@ struct Prompts<'a> {
     negative: Option<&'a str>,
 }
 
+/// One request's NAG, resolved once through the route's capability before any encode (SW-F405 E2):
+/// the negative caption the conditioning phase encodes after the positive one, and the config its
+/// rows are bound to the DiT with. `generate_impl` reads NAG only through this. `phi = 0` or
+/// `alpha = 0` resolves like no config: nothing is encoded or bound, so the request runs the
+/// NAG-off path bit for bit.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RequestNag<'a>(Option<&'a gen_core::NagConfig>);
+
+impl<'a> RequestNag<'a> {
+    pub(crate) fn resolve(
+        capabilities: &gen_core::Capabilities,
+        req: &'a GenerationRequest,
+    ) -> Result<Self> {
+        Ok(Self(capabilities.resolve_nag(req)?))
+    }
+
+    /// The caption to encode after the positive one.
+    pub(crate) fn negative_prompt(self) -> Option<&'a str> {
+        self.0.map(|nag| nag.negative_prompt.as_str())
+    }
+
+    /// Bind the encoded negative caption's rows to `model` when NAG runs.
+    pub(crate) fn bind(self, model: &mut ImageDit, negative: Option<&NegativeText>) -> Result<()> {
+        if let Some((negative, nag)) = negative.zip(self.0) {
+            model.bind_negative(negative, nag)?;
+        }
+        Ok(())
+    }
+
+    /// The receipt of a render that ran `active_steps` steps.
+    pub(crate) fn execution_report(
+        self,
+        active_steps: u32,
+    ) -> Option<gen_core::NagExecutionReport> {
+        self.0.map(|nag| nag.execution_report(active_steps))
+    }
+}
+
 /// One tokenized caption.
 struct Caption<'a> {
     ids: Tensor,
@@ -1100,7 +1138,7 @@ impl MiniMaxH3Image {
             .descriptor
             .capabilities
             .resolve_pag(IMAGE_MODEL_ID, req)?;
-        let resolved_nag = self.descriptor.capabilities.resolve_nag(req)?;
+        let nag = RequestNag::resolve(&self.descriptor.capabilities, req)?;
         // Admission priced the references by count; re-price the admitted selection at their
         // actual sizes before any phase runs (a non-square reference outgrows the count bound).
         if let Some(context) = crate::memory_strategy::active_context() {
@@ -1246,7 +1284,7 @@ impl MiniMaxH3Image {
             },
             Prompts {
                 positive: &req.prompt,
-                negative: resolved_nag.map(|nag| nag.negative_prompt.as_str()),
+                negative: nag.negative_prompt(),
             },
             &references,
             seed,
@@ -1330,9 +1368,7 @@ impl MiniMaxH3Image {
         );
         let mut model = ImageDit::from_prepared(prepared, &layout, &context)?;
         model.set_cancel(&req.cancel);
-        if let Some((negative, nag)) = negative.as_ref().zip(resolved_nag) {
-            model.bind_negative(negative, nag)?;
-        }
+        nag.bind(&mut model, negative.as_ref())?;
         drop((context, negative));
         let noise = initial_image_rows(latent_h, latent_w, patch, seed, &self.device)?;
         let (initial, step_rows) = slot_latents.pack(noise, seed, patch, &self.device)?;
@@ -1410,7 +1446,7 @@ impl MiniMaxH3Image {
                 image,
             ]));
         report.pag = resolved_pag.as_ref().map(|pag| pag.execution_report(total));
-        report.nag = resolved_nag.map(|nag| nag.execution_report(total));
+        report.nag = nag.execution_report(total);
         Ok(report)
     }
 }
