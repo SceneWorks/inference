@@ -38,6 +38,8 @@ use std::time::Instant;
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, DiffPatchPart};
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+use mlx_gen::gen_core::nag::{AttnNag, NagLayout};
+use mlx_gen::gen_core::NagConfig;
 use mlx_gen::{Error, Result};
 use mlx_gen_wan::patchify::unpatchify;
 use mlx_gen_wan::{normalize_wan_key, CausalPackedAttention, WanTransformer};
@@ -1120,6 +1122,96 @@ impl CausalKvCache {
     }
 }
 
+/// The text one causal chunk's cross-attention reads.
+#[derive(Clone, Copy)]
+pub enum KreaCrossText<'a> {
+    /// The positive prompt's per-layer cached text K/V
+    /// ([`CausalKreaTransformer::prepare_cross_kv`]): the ordinary, unguided forward.
+    Positive(&'a [(Array, Array)]),
+    /// Normalized Attention Guidance: both prompts' cached text K/V
+    /// ([`CausalKreaTransformer::prepare_nag_cross_kv`]).
+    Nag(&'a KreaNagCrossKv),
+}
+
+impl KreaCrossText<'_> {
+    fn layer_kv(&self) -> &[(Array, Array)] {
+        match self {
+            Self::Positive(kv) => kv,
+            Self::Nag(nag) => nag.layer_kv(),
+        }
+    }
+
+    /// The NAG row declaration of a chunk of `chunk_tokens` video tokens, if guided.
+    fn nag_layout(&self, chunk_tokens: usize) -> Result<Option<NagLayout>> {
+        match self {
+            Self::Positive(_) => Ok(None),
+            Self::Nag(nag) => Ok(Some(krea_cross_nag_layout(
+                chunk_tokens,
+                nag.positive_rows,
+                nag.negative_rows,
+            )?)),
+        }
+    }
+
+    fn nag_config(&self) -> Option<&NagConfig> {
+        match self {
+            Self::Positive(_) => None,
+            Self::Nag(nag) => Some(&nag.config),
+        }
+    }
+}
+
+/// The cross-attention cache of a NAG render: per layer, the positive prompt's cached text K/V
+/// followed on the row axis by the negative prompt's, each computed by its own text pass and kept for
+/// the whole clip (the negative branch's counterpart of `_initialize_crossattn_cache`). Built once per
+/// prompt pair by [`CausalKreaTransformer::prepare_nag_cross_kv`]; only an active NAG config builds
+/// one.
+pub struct KreaNagCrossKv {
+    kv: Vec<(Array, Array)>,
+    positive_rows: usize,
+    negative_rows: usize,
+    config: NagConfig,
+}
+
+impl KreaNagCrossKv {
+    /// The guidance controls every guided chunk applies.
+    pub fn config(&self) -> &NagConfig {
+        &self.config
+    }
+
+    /// Cached positive-prompt text rows per layer.
+    pub fn positive_rows(&self) -> usize {
+        self.positive_rows
+    }
+
+    /// Cached negative-prompt text rows per layer.
+    pub fn negative_rows(&self) -> usize {
+        self.negative_rows
+    }
+
+    /// Per layer, the packed `[positive ‖ negative]` text `(k, v)`, each `[B, n, rows, head_dim]`.
+    pub fn layer_kv(&self) -> &[(Array, Array)] {
+        &self.kv
+    }
+}
+
+/// The NAG rows of one causal chunk's text cross-attention: the chunk's `chunk_tokens` video tokens
+/// are the only queries and the only guided rows; the keys are the positive prompt's cached text
+/// followed by the negative prompt's. Self-attention is never part of a layout, so the KV cache of
+/// earlier chunks and of warmed reference/first frames is read identically by both branches and is
+/// never guided.
+pub fn krea_cross_nag_layout(
+    chunk_tokens: usize,
+    positive_rows: usize,
+    negative_rows: usize,
+) -> Result<NagLayout> {
+    Ok(NagLayout::cross(
+        chunk_tokens,
+        positive_rows,
+        negative_rows,
+    )?)
+}
+
 /// The Krea Realtime 14B **causal autoregressive** transformer: the reused Wan 2.1 14B DiT
 /// ([`WanTransformer`]) plus the AR self-attention regime (block-causal mask + KV cache + causal RoPE
 /// offset). Load the DiT with [`load_krea_realtime_transformer`](crate::load_krea_realtime_transformer),
@@ -1190,6 +1282,52 @@ impl CausalKreaTransformer {
         self.inner.prepare_cross_kv(context_batch)
     }
 
+    /// The NAG cross-attention cache: `positive` from [`prepare_cross_kv`](Self::prepare_cross_kv)
+    /// followed, per layer, by the negative prompt's own text pass over `negative_context_batch`
+    /// (`[B, text_len, dim]` from [`WanTransformer::embed_text`]). Built once per prompt pair and
+    /// reused by every guided chunk forward. Refuses an inactive `config`: the caller bypasses NAG
+    /// entirely there, so no negative text pass runs.
+    pub fn prepare_nag_cross_kv(
+        &self,
+        positive: Vec<(Array, Array)>,
+        negative_context_batch: &Array,
+        config: NagConfig,
+    ) -> Result<KreaNagCrossKv> {
+        if !config.is_active() {
+            return Err(Error::Msg(
+                "krea NAG: an inactive config must bypass NAG before the negative text pass".into(),
+            ));
+        }
+        let negative = self.inner.prepare_cross_kv(negative_context_batch)?;
+        if positive.len() != negative.len() || positive.is_empty() {
+            return Err(Error::Msg(format!(
+                "krea NAG: {} positive and {} negative cross-attention layers",
+                positive.len(),
+                negative.len()
+            )));
+        }
+        let positive_rows = positive[0].0.shape()[2] as usize;
+        let negative_rows = negative[0].0.shape()[2] as usize;
+        let kv = positive
+            .iter()
+            .zip(&negative)
+            .map(|((pk, pv), (nk, nv))| -> Result<(Array, Array)> {
+                Ok((
+                    concatenate_axis(&[pk, nk], 2)?,
+                    concatenate_axis(&[pv, nv], 2)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        drop((positive, negative));
+        MlxExecPolicy::new().materialize_all(kv.iter().flat_map(|(k, v)| [k, v]))?;
+        Ok(KreaNagCrossKv {
+            kv,
+            positive_rows,
+            negative_rows,
+            config,
+        })
+    }
+
     /// Denoise one autoregressive chunk `latent_chunk` `[C, F_chunk, H, W]` (f32) at timestep `t`,
     /// attending over the persistent `cache` (earlier chunks) plus itself, and appending this chunk's
     /// self-attention K/V to `cache`. `current_start_token` is the global token index where this chunk
@@ -1209,8 +1347,28 @@ impl CausalKreaTransformer {
         current_start_token: usize,
         cache: &mut CausalKvCache,
     ) -> Result<Array> {
+        self.forward_chunk_text(
+            latent_chunk,
+            t,
+            KreaCrossText::Positive(cross_kv),
+            current_start_token,
+            cache,
+        )
+    }
+
+    /// [`forward_chunk`](Self::forward_chunk) over either text cache: [`KreaCrossText::Nag`] guides
+    /// this chunk's video tokens in every block's text cross-attention, and the self-attention K/V it
+    /// commits are those of the guided forward.
+    pub fn forward_chunk_text(
+        &self,
+        latent_chunk: &Array,
+        t: f32,
+        text: KreaCrossText<'_>,
+        current_start_token: usize,
+        cache: &mut CausalKvCache,
+    ) -> Result<Array> {
         let (velocity, new_kv) =
-            self.denoise_chunk_inner(latent_chunk, t, cross_kv, current_start_token, cache)?;
+            self.denoise_chunk_inner(latent_chunk, t, text, current_start_token, cache)?;
         cache.append(new_kv)?;
         Ok(velocity)
     }
@@ -1234,8 +1392,27 @@ impl CausalKreaTransformer {
         current_start_token: usize,
         cache: &mut CausalKvCache,
     ) -> Result<Array> {
+        self.forward_chunk_text_readonly(
+            latent_chunk,
+            t,
+            KreaCrossText::Positive(cross_kv),
+            current_start_token,
+            cache,
+        )
+    }
+
+    /// [`forward_chunk_readonly`](Self::forward_chunk_readonly) over either text cache (see
+    /// [`forward_chunk_text`](Self::forward_chunk_text)).
+    pub fn forward_chunk_text_readonly(
+        &self,
+        latent_chunk: &Array,
+        t: f32,
+        text: KreaCrossText<'_>,
+        current_start_token: usize,
+        cache: &mut CausalKvCache,
+    ) -> Result<Array> {
         let (velocity, _new_kv) =
-            self.denoise_chunk_inner(latent_chunk, t, cross_kv, current_start_token, cache)?;
+            self.denoise_chunk_inner(latent_chunk, t, text, current_start_token, cache)?;
         Ok(velocity)
     }
 
@@ -1251,7 +1428,7 @@ impl CausalKreaTransformer {
         &self,
         latent_chunk: &Array,
         t: f32,
-        cross_kv: &[(Array, Array)],
+        text: KreaCrossText<'_>,
         current_start_token: usize,
         cache: &mut CausalKvCache,
     ) -> Result<(Array, Vec<LayerKv>)> {
@@ -1273,6 +1450,12 @@ impl CausalKreaTransformer {
 
         let (tokens, grid) = self.inner.patch_embed_tokens(latent_chunk)?;
         let s_new = grid.0 * grid.1 * grid.2;
+        let cross_kv = text.layer_kv();
+        let nag_layout = text.nag_layout(s_new)?;
+        let nag = nag_layout
+            .as_ref()
+            .zip(text.nag_config())
+            .map(|(layout, config)| AttnNag { layout, config });
         let start_frame = current_start_token / self.frame_seq_length;
         let (cos, sin) = self
             .inner
@@ -1320,7 +1503,7 @@ impl CausalKreaTransformer {
                 dispatched_outputs: Vec::with_capacity(40),
             };
             let packed_started = Instant::now();
-            let mut packed_result = self.inner.forward_causal_chunk_with_packed_attention(
+            let mut packed_result = self.inner.forward_causal_chunk_with_packed_attention_nag(
                 &tokens,
                 t,
                 cross_kv,
@@ -1329,6 +1512,7 @@ impl CausalKreaTransformer {
                 &[],
                 mask.as_ref(),
                 &mut backend,
+                nag,
             );
             // MLX custom kernels compile and execute lazily. Force every packed layer output while
             // the unchanged dense cache is still available, so a JIT/command-buffer failure is
@@ -1364,7 +1548,7 @@ impl CausalKreaTransformer {
                         self.inner.num_blocks()
                     ));
                     let (prev_kv, _) = cache.window_prev(s_new)?;
-                    self.inner.forward_causal_chunk(
+                    self.inner.forward_causal_chunk_nag(
                         &tokens,
                         t,
                         cross_kv,
@@ -1372,13 +1556,14 @@ impl CausalKreaTransformer {
                         &sin,
                         &prev_kv,
                         mask.as_ref(),
+                        nag,
                     )?
                 }
                 Err(error) if error.to_string().contains(PACKED_DISPATCH_ERROR_PREFIX) => {
                     cache.packed_metal_dense_fallbacks += 1;
                     cache.last_packed_metal_fallback = Some(error.to_string());
                     let (prev_kv, _) = cache.window_prev(s_new)?;
-                    self.inner.forward_causal_chunk(
+                    self.inner.forward_causal_chunk_nag(
                         &tokens,
                         t,
                         cross_kv,
@@ -1386,13 +1571,14 @@ impl CausalKreaTransformer {
                         &sin,
                         &prev_kv,
                         mask.as_ref(),
+                        nag,
                     )?
                 }
                 Err(error) => return Err(error),
             }
         } else {
             let (prev_kv, _) = cache.window_prev(s_new)?;
-            self.inner.forward_causal_chunk(
+            self.inner.forward_causal_chunk_nag(
                 &tokens,
                 t,
                 cross_kv,
@@ -1400,6 +1586,7 @@ impl CausalKreaTransformer {
                 &sin,
                 &prev_kv,
                 mask.as_ref(),
+                nag,
             )?
         };
 
@@ -1552,6 +1739,23 @@ impl AdaptableHost for CausalKreaTransformer {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    /// SW-7522: a guided chunk declares only its video tokens as queries (all guided) and the two
+    /// prompts' cached text as keys, positive first. Self-attention is never in a layout, so cached
+    /// earlier-chunk and warmed reference K/V are not guided.
+    #[test]
+    fn cross_nag_layout_guides_only_the_chunk_video_tokens() {
+        let layout = krea_cross_nag_layout(12, 8, 5).unwrap();
+        assert_eq!(layout, NagLayout::cross(12, 8, 5).unwrap());
+        assert_eq!(
+            (layout.query_rows(), layout.target_rows(), layout.key_rows()),
+            (12, 12, 13)
+        );
+        // (queries, keys) of the positive and the negative branch.
+        assert_eq!(layout.branch_shapes(), [(12, 8), (12, 5)]);
+        assert!(krea_cross_nag_layout(0, 8, 5).is_err());
+        assert!(krea_cross_nag_layout(12, 8, 0).is_err());
+    }
 
     #[test]
     fn packed_acceptance_requires_every_intended_layer() {

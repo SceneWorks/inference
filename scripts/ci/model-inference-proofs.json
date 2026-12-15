@@ -221477,6 +221477,105 @@
     }
   },
   {
+    "package": "mlx-gen-krea-realtime",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "causal_forward::nag_cached_chunked_matches_uncached_full_forward",
+    "source": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/causal_forward.rs",
+    "fixture_identity": "synthetic tiny Krea Realtime causal DiT (dim 64, 2 layers) with synthetic positive/negative UMT5 contexts: SW-7522 NAG through the cached chunked causal path vs one uncached guided pass under the block-causal mask (velocity + committed K/V), and guided vs unguided; crates/media/mlx-gen/mlx-gen-krea-realtime/tests/causal_forward.rs::causal_forward::nag_cached_chunked_matches_uncached_full_forward",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/causal_forward.rs::causal_forward::nag_cached_chunked_matches_uncached_full_forward",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/causal_forward.rs::causal_forward::nag_cached_chunked_matches_uncached_full_forward",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-gen-krea-realtime",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "ar_generate::nag_off_is_bit_identical_on_the_cached_ar_path",
+    "source": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/ar_generate.rs",
+    "fixture_identity": "synthetic tiny Krea Realtime causal DiT AR loop: SW-7522 NAG phi 0 and alpha 0 bit-identical latents and committed KV cache vs no NAG; active NAG changes both; crates/media/mlx-gen/mlx-gen-krea-realtime/tests/ar_generate.rs::ar_generate::nag_off_is_bit_identical_on_the_cached_ar_path",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/ar_generate.rs::ar_generate::nag_off_is_bit_identical_on_the_cached_ar_path",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/ar_generate.rs::ar_generate::nag_off_is_bit_identical_on_the_cached_ar_path",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-gen-krea-realtime",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "ar_generate::nag_guides_generated_tokens_but_not_the_warmed_reference",
+    "source": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/ar_generate.rs",
+    "fixture_identity": "synthetic tiny Krea Realtime causal DiT i2v AR loop: SW-7522 NAG leaves the warmed reference frame K/V bit-identical and guides only the generated chunks; crates/media/mlx-gen/mlx-gen-krea-realtime/tests/ar_generate.rs::ar_generate::nag_guides_generated_tokens_but_not_the_warmed_reference",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/ar_generate.rs::ar_generate::nag_guides_generated_tokens_but_not_the_warmed_reference",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/ar_generate.rs::ar_generate::nag_guides_generated_tokens_but_not_the_warmed_reference",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
     "package": "mlx-gen-ltx",
     "target": "integration",
     "target_kind": "test",

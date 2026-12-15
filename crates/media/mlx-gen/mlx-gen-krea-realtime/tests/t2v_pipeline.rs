@@ -333,6 +333,7 @@ fn params(seed: u64, frames: usize) -> ArGenParams {
         latent_width: 4,
         fps: 16,
         memory: Default::default(),
+        nag: None,
     }
 }
 

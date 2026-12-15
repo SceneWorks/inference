@@ -43,6 +43,29 @@ use crate::t2v::{
 /// knows this model runs the AR few-step regime.
 pub const SELF_FORCING_SAMPLER: &str = "self_forcing";
 
+/// Extra activation geometry of NAG on the causal Wan 2.1 14B DiT text cross-attention (SW-7522): the
+/// 5120-wide trunk with its 13824-wide FFN, the 512-row, 4096-wide UMT5 context, and one token per 16
+/// pixels (z16 VAE ×8, patch 2). Krea Realtime is a T2V backbone with no reference-image branch, so
+/// the edit row bound equals the text bound.
+pub const KREA_REALTIME_NAG_WORKSPACE: mlx_gen::gen_core::NagWorkspace =
+    mlx_gen::gen_core::NagWorkspace {
+        hidden_size: 5120,
+        intermediate_size: 13824,
+        text_embedding_width: 4096,
+        max_text_tokens: 512,
+        max_edit_text_tokens: 512,
+        activation_element_bytes: 4,
+        image_patch_edge: 16,
+    };
+
+/// NAG on Krea Realtime (SW-7522): the Self-Forcing sampler is CFG-off (guidance 1.0) by
+/// construction and the route accepts no guidance, so every request satisfies the CFG-off
+/// requirement; NAG carries its own negative prompt. Declared on the denoiser of every route
+/// (t2v, i2v and v2v share one generator).
+pub fn krea_realtime_nag_capability() -> mlx_gen::gen_core::NagCapability {
+    mlx_gen::gen_core::NagCapability::new(1.0, 1.0).with_workspace(KREA_REALTIME_NAG_WORKSPACE)
+}
+
 /// Primary typed route declaration for Krea Realtime 14B (`REG-1`, `AP5`).
 pub fn route() -> RouteRecord {
     RouteRecord {
@@ -74,9 +97,10 @@ pub fn route() -> RouteRecord {
                 requires_sigma_shift: false,
                 supports_h3_image_sampler: false,
             },
-            denoiser: ModelBinding::family_driver(FamilyDriverSpec::new(
-                crate::generate::krea_realtime_driver_support(),
-            )),
+            denoiser: ModelBinding::family_driver(
+                FamilyDriverSpec::new(crate::generate::krea_realtime_driver_support())
+                    .with_nag(krea_realtime_nag_capability()),
+            ),
             latent_codec: LatentCodecDeclaration {
                 codec_id: Some("wan_z16_vae"),
                 output_latent_space: Some(&WAN_Z16_VIDEO_LATENT_SPACE),
@@ -332,6 +356,7 @@ impl Generator for KreaRealtime {
         })?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
         report.adapter_apply_reports = self.current_adapter_apply_reports();
+        report.nag = self.nag_execution_report(req)?;
         Ok(report)
     }
 
@@ -346,6 +371,7 @@ impl Generator for KreaRealtime {
             })?;
             let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
             report.adapter_apply_reports = self.current_adapter_apply_reports();
+            report.nag = self.nag_execution_report(req)?;
             Ok(report)
         })
     }
@@ -419,6 +445,18 @@ impl KreaRealtime {
         // sc-20265 & PIPE-16: compile and validate the complete pre-load render/residency plan
         // before opening or allocating any weights. Both `validate` and `run` route through here.
         KreaRealtimeRenderPlan::from_generation_request(&self.config, req)
+    }
+
+    /// The NAG receipt of a finished render of `req`: the plan's resolved controls and guided
+    /// steps, or `None` for the ordinary path.
+    fn nag_execution_report(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::NagExecutionReport>> {
+        Ok(self
+            .validate_and_compile_plan(req)?
+            .nag
+            .map(|nag| nag.execution_report()))
     }
 
     /// Validate `req` and compile its pre-load [`KreaRealtimeRenderPlan`] without touching model
@@ -513,6 +551,7 @@ impl KreaRealtime {
             seed: req.seed.unwrap_or_else(default_seed),
             steps: req.steps.map(|s| s as usize),
             memory: req.memory.unwrap_or_default(),
+            nag: plan.nag.as_ref().map(|nag| &nag.config),
         };
 
         // Route on the pre-load `plan.route` (sc-8440 S7): a `VideoClip` source -> v2v; else a
@@ -1247,6 +1286,169 @@ mod tests {
                 "{crossed_mode:?}: {error}"
             );
         }
+    }
+
+    fn nag_request(base: GenerationRequest, phi: f32, alpha: f32) -> GenerationRequest {
+        GenerationRequest {
+            features: mlx_gen::gen_core::FeatureParams {
+                nag: Some(mlx_gen::gen_core::NagConfig {
+                    negative_prompt: "blurry, distorted".into(),
+                    phi,
+                    tau: 2.5,
+                    alpha,
+                }),
+                ..Default::default()
+            },
+            ..base
+        }
+    }
+
+    fn i2v_request() -> GenerationRequest {
+        GenerationRequest {
+            width: 512,
+            height: 512,
+            frames: Some(9),
+            count: 1,
+            conditioning: vec![Conditioning::Reference {
+                image: Image {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![0; 3],
+                },
+                strength: None,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// SW-7522: NAG is declared by the route (never a model-id rule) on the one denoiser that serves
+    /// t2v, i2v and v2v, with CFG off by construction (the Self-Forcing sampler accepts no guidance),
+    /// and a valid workspace that matches the 14B DiT and UMT5 geometry.
+    #[test]
+    fn the_route_declares_nag_with_cfg_off_and_the_14b_workspace() {
+        let descriptor = descriptor();
+        assert_eq!(
+            descriptor.capabilities.nag,
+            Some(krea_realtime_nag_capability())
+        );
+        let workspace = KREA_REALTIME_NAG_WORKSPACE;
+        assert!(workspace.is_valid());
+        let cfg = KreaRealtimeConfig::krea_realtime_14b();
+        assert_eq!(workspace.hidden_size as usize, cfg.wan.dim);
+        assert_eq!(workspace.intermediate_size as usize, cfg.wan.ffn_dim);
+        assert_eq!(workspace.text_embedding_width as usize, cfg.wan.text_dim);
+        assert_eq!(workspace.max_text_tokens as usize, cfg.wan.text_len);
+        assert_eq!(
+            workspace.image_patch_edge as usize,
+            cfg.wan.patch_size.1 * crate::t2v::SPATIAL_STRIDE
+        );
+        let request = route();
+        let ModelBinding::FamilyDriver(driver) = &request.structure.denoiser else {
+            panic!("Krea Realtime is a family driver");
+        };
+        assert_eq!(driver.nag, Some(krea_realtime_nag_capability()));
+    }
+
+    /// SW-7522: every route resolves an active NAG request to the ordinary path's replacement, an
+    /// inactive one (phi 0 or alpha 0) to the exact bypass, and refuses — with a typed error, before
+    /// any weight — a NAG request combined with guidance or PAG.
+    #[test]
+    fn nag_resolves_on_every_route_and_refuses_guidance_and_pag() {
+        let provider = unloaded();
+        let t2v = GenerationRequest {
+            width: 832,
+            height: 480,
+            count: 1,
+            ..Default::default()
+        };
+        for (label, base) in [
+            ("t2v", t2v.clone()),
+            ("i2v", i2v_request()),
+            ("v2v", v2v_request(13)),
+        ] {
+            let on = nag_request(base.clone(), 4.0, 0.25);
+            Generator::validate(&provider, &on).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(
+                provider
+                    .descriptor
+                    .capabilities
+                    .resolve_nag(&on)
+                    .unwrap()
+                    .is_some(),
+                "{label}"
+            );
+            for off in [
+                nag_request(base.clone(), 0.0, 0.25),
+                nag_request(base.clone(), 4.0, 0.0),
+            ] {
+                Generator::validate(&provider, &off).unwrap();
+                assert!(provider.render_plan(&off).unwrap().nag.is_none(), "{label}");
+            }
+
+            let guided = GenerationRequest {
+                guidance: Some(1.0),
+                ..on.clone()
+            };
+            assert!(
+                Generator::validate(&provider, &guided).is_err(),
+                "{label}: the CFG-off route refuses a guidance value"
+            );
+            let mut pag = on.clone();
+            pag.features.pag = Some(mlx_gen::gen_core::PagConfig {
+                scale: 1.5,
+                ..Default::default()
+            });
+            assert!(
+                Generator::validate(&provider, &pag).is_err(),
+                "{label}: NAG with active PAG is refused"
+            );
+            assert!(provider.descriptor.capabilities.resolve_nag(&pag).is_err());
+        }
+    }
+
+    /// SW-7522: the pre-load NAG plan derives from the declared capability: one chunk's video tokens
+    /// are the guided rows of a forward, every generated chunk's steps are guided, and the
+    /// reservation covers the declared workspace plus the negative prompt's resident cross-attention
+    /// K/V in every layer.
+    #[test]
+    fn nag_plan_prices_one_guided_chunk_and_the_retained_negative_text_kv() {
+        let provider = unloaded();
+        let req = nag_request(
+            GenerationRequest {
+                width: 832,
+                height: 480,
+                count: 1,
+                ..Default::default()
+            },
+            4.0,
+            0.25,
+        );
+        let plan = provider.render_plan(&req).unwrap();
+        let nag = plan.nag.as_ref().expect("active NAG plans");
+        let cfg = &plan.resolved_config;
+        assert_eq!(nag.guided_rows_per_forward, 3 * 1560);
+        assert_eq!(nag.text_rows, 512);
+        assert_eq!(nag.active_steps as usize, plan.total_outer_steps);
+        let retained = (cfg.wan.num_layers * 2 * 512 * cfg.wan.dim * 2) as u64;
+        assert_eq!(nag.retained_negative_text_kv_bytes, retained);
+        let workspace =
+            KREA_REALTIME_NAG_WORKSPACE.incremental_workspace_bytes(832, 480, 3, 512, 512, 0);
+        assert_eq!(nag.workspace_bytes, workspace + retained);
+        let report = nag.execution_report();
+        assert_eq!(report.active_steps as usize, plan.total_outer_steps);
+        assert_eq!(
+            Some(&nag.config),
+            req.features.nag.as_ref(),
+            "the plan carries the resolved request controls"
+        );
+        assert!(provider
+            .render_plan(&GenerationRequest {
+                features: Default::default(),
+                ..req
+            })
+            .unwrap()
+            .nag
+            .is_none());
     }
 
     #[test]
