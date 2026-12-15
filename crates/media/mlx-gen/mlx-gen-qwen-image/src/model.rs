@@ -25,7 +25,7 @@ use std::path::Path;
 use crate::loader;
 use crate::pipeline::{
     add_noise_by_interpolation, create_noise, encode_init_latents, encode_prompt, init_time_step,
-    negative_or_fallback, qwen_samplers, qwen_schedulers, resolve_run_params, LIGHTNING_SAMPLER,
+    nonblank_or_fallback, qwen_samplers, qwen_schedulers, resolve_run_params, LIGHTNING_SAMPLER,
     PID_BACKBONE,
 };
 use crate::text_encoder::QwenTextEncoder;
@@ -53,6 +53,25 @@ pub fn pag_capability() -> gen_core::PagCapability {
         recommended_scale: 1.5,
         max_scale: gen_core::DEFAULT_PAG_MAX_SCALE,
     }
+}
+
+/// Extra activation geometry of one NAG denoise: the 3072-wide MMDiT (24 × 128 heads, 4× GELU
+/// MLP) over 3584-wide Qwen2.5-VL caption rows, activations in f32. A text caption keeps at most
+/// 1024 rows after the template drop; an edit caption adds the reference's vision tokens.
+pub const QWEN_IMAGE_NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
+    hidden_size: 3072,
+    intermediate_size: 12288,
+    text_embedding_width: 3584,
+    max_text_tokens: 1024,
+    max_edit_text_tokens: 2048,
+    activation_element_bytes: 4,
+    image_patch_edge: 16,
+};
+
+/// NAG on the text-to-image and edit routes: the request's guidance is true CFG and must be off
+/// (`1.0`); `default_guidance` is the route's default CFG scale.
+pub fn nag_capability(default_guidance: f32) -> gen_core::NagCapability {
+    gen_core::NagCapability::new(default_guidance, 1.0).with_workspace(QWEN_IMAGE_NAG_WORKSPACE)
 }
 
 /// Primary typed route declaration for Qwen-Image T2I (`REG-1`, `AP5`).
@@ -96,7 +115,8 @@ pub(crate) fn route_qwen_image() -> gen_core::RouteRecord {
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new("qwen_image_mmdit")
                     .with_low_res_start()
-                    .with_pag(pag_capability()),
+                    .with_pag(pag_capability())
+                    .with_nag(nag_capability(crate::pipeline::DEFAULT_GUIDANCE)),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("qwen_vae"),
@@ -617,6 +637,7 @@ impl QwenImage {
         }
         let resolved_pag = self.descriptor.capabilities.resolve_pag(MODEL_ID, req)?;
         mlx_gen::image_execution::policy_debug("qwen-image.pag", &resolved_pag);
+        let resolved_nag = self.descriptor.capabilities.resolve_nag(req)?;
         let crate::pipeline::RequestRungs {
             block_window,
             attention_budget,
@@ -670,15 +691,15 @@ impl QwenImage {
             |te: &QwenTextEncoder| {
                 let encode_body = || -> Result<_> {
                     let pos = encode_prompt(&self.tokenizer, te, &req.prompt, MODEL_ID)?;
-                    let neg = if params.guidance == 1.0 {
-                        None
-                    } else {
-                        Some(encode_prompt(
+                    // The NAG negative when NAG is active (CFG off), else the CFG negative.
+                    let neg = match req.negative_conditioning_prompt(params.guidance != 1.0) {
+                        Some(negative) => Some(encode_prompt(
                             &self.tokenizer,
                             te,
-                            negative_or_fallback(req),
+                            nonblank_or_fallback(negative),
                             MODEL_ID,
-                        )?)
+                        )?),
+                        None => None,
                     };
                     let encoded = (pos, neg);
                     crate::pipeline::finish_conditioning(req, MODEL_ID, || {
@@ -794,6 +815,7 @@ impl QwenImage {
                             attention_budget,
                             block_window,
                             resolved_pag.as_ref(),
+                            resolved_nag,
                             run,
                             &req.cancel,
                             &req.preview,
@@ -817,6 +839,7 @@ impl QwenImage {
             pag: resolved_pag
                 .as_ref()
                 .map(|p| p.execution_report(actual_steps)),
+            nag: resolved_nag.map(|n| n.execution_report(actual_steps)),
             ..gen_core::GenerationReport::from_output(output)
         })
     }
@@ -1059,6 +1082,58 @@ pub const MEMORY_EXECUTION_REGISTRATION: mlx_gen::gen_core::MemoryExecutionRegis
 mod tests {
     use super::*;
     use mlx_gen::Conditioning;
+
+    #[test]
+    fn routes_advertise_nag_with_cfg_off_and_refuse_it_elsewhere() {
+        let request = |guidance: Option<f32>, phi: f32| GenerationRequest {
+            prompt: "a fox".into(),
+            guidance,
+            features: mlx_gen::gen_core::FeatureParams {
+                nag: Some(mlx_gen::gen_core::NagConfig {
+                    negative_prompt: "blurry".into(),
+                    phi,
+                    tau: 2.5,
+                    alpha: 0.25,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(QWEN_IMAGE_NAG_WORKSPACE.is_valid());
+        for desc in [descriptor(), crate::model_edit::descriptor()] {
+            let caps = &desc.capabilities;
+            assert_eq!(
+                caps.nag,
+                Some(nag_capability(crate::pipeline::DEFAULT_GUIDANCE)),
+                "{}",
+                desc.id
+            );
+            assert!(caps
+                .resolve_nag(&request(Some(1.0), 4.0))
+                .unwrap()
+                .is_some());
+            assert!(caps
+                .resolve_nag(&request(Some(1.0), 0.0))
+                .unwrap()
+                .is_none());
+            assert!(matches!(
+                caps.resolve_nag(&request(None, 4.0)),
+                Err(gen_core::Error::Msg(_))
+            ));
+            let mut with_pag = request(Some(1.0), 4.0);
+            with_pag.features.pag = Some(mlx_gen::gen_core::PagConfig {
+                scale: 1.5,
+                ..Default::default()
+            });
+            assert!(caps.resolve_nag(&with_pag).is_err());
+        }
+        let control = crate::model_control::descriptor();
+        assert!(control.capabilities.nag.is_none());
+        assert!(matches!(
+            control.capabilities.resolve_nag(&request(Some(1.0), 4.0)),
+            Err(gen_core::Error::Unsupported(_))
+        ));
+    }
 
     /// Documents + guards the PiD `from_ldm` capture-index policy (sc-7993) on the **production
     /// flow-match** schedule — the 50-step trajectory the sc-7843 runB validation captured. A σ ceiling

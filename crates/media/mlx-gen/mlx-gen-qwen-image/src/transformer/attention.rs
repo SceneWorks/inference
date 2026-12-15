@@ -10,7 +10,11 @@ use mlx_rs::ops::{concatenate_axis, split_sections};
 use mlx_rs::Array;
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
-use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionPlan};
+use mlx_gen::attention::{
+    sdpa_budgeted_bhsd, AttentionChunkAxis, AttentionOp, AttentionPlan, AttnInputs, AttnMask,
+    AttnPerturbation, AttnPolicy, AttnScale,
+};
+use mlx_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
@@ -146,17 +150,25 @@ impl QwenJointAttention {
         mask: Option<&Array>,
         plan: AttentionPlan<'_>,
     ) -> Result<(Array, Array)> {
-        self.forward_budgeted_pag(
-            img, txt, img_cos, img_sin, txt_cos, txt_sin, mask, plan, None,
+        self.forward_guided(
+            img,
+            txt,
+            img_cos,
+            img_sin,
+            txt_cos,
+            txt_sin,
+            mask,
+            plan,
+            JointGuidance::Ordinary,
         )
     }
 
-    /// Joint attention with optional PAG perturbation (`perturb_target_tokens = Some(n)`):
-    /// `txt` and any Edit `ref` tokens (`img[n..]`) run normal SDPA over full `[txt, img]` keys
-    /// and values, while the target noise tokens (`img[..n]`) bypass spatial self-attention and
-    /// receive `V_noise` directly before `to_out`.
+    /// Joint attention under `guidance`. PAG: `txt` and any Edit `ref` tokens (`img[n..]`) attend
+    /// over the full `[txt, img]` keys and values, while the noise tokens (`img[..n]`) bypass
+    /// spatial self-attention and receive `V_noise` before `to_out`. NAG: `txt` rows are
+    /// `[positive; negative]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_budgeted_pag(
+    pub(crate) fn forward_guided(
         &self,
         img: &Array,
         txt: &Array,
@@ -166,7 +178,7 @@ impl QwenJointAttention {
         txt_sin: &Array,
         mask: Option<&Array>,
         plan: AttentionPlan<'_>,
-        perturb_target_tokens: Option<usize>,
+        guidance: JointGuidance<'_>,
     ) -> Result<(Array, Array)> {
         let (b, img_seq) = (img.shape()[0], img.shape()[1]);
         let txt_seq = txt.shape()[1];
@@ -193,26 +205,16 @@ impl QwenJointAttention {
         let txt_q = apply_rope_qwen(&txt_q, txt_cos, txt_sin)?;
         let txt_k = apply_rope_qwen(&txt_k, txt_cos, txt_sin)?;
 
-        if let Some(target_tokens) = perturb_target_tokens {
-            let layout = pag_joint_segments(txt_seq as usize, img_seq as usize, target_tokens)?;
-            let target_len = layout.noise_len as i32;
-            let ref_len = layout.ref_len as i32;
-
-            let k_all = concatenate_axis(&[&txt_k, &img_k], 1)?.transpose_axes(&[0, 2, 1, 3])?;
-            let v_all = concatenate_axis(&[&txt_v, &img_v], 1)?.transpose_axes(&[0, 2, 1, 3])?;
-
-            let txt_q_bhsd = txt_q.transpose_axes(&[0, 2, 1, 3])?;
-            let txt_o = sdpa_budgeted_bhsd(&txt_q_bhsd, &k_all, &v_all, self.scale, mask, plan)?
-                .transpose_axes(&[0, 2, 1, 3])?
-                .reshape(&[b, txt_seq, h * hd])?;
-
-            let noise_v = if ref_len == 0 {
-                img_v
-            } else {
-                split_sections(&img_v, &[target_len], 1)?.swap_remove(0)
-            };
-            let noise_o = noise_v.reshape(&[b, target_len, h * hd])?;
-            let img_o = if ref_len > 0 {
+        if let JointGuidance::Pag { target_tokens } = guidance {
+            if target_tokens == 0 || target_tokens > img_seq as usize {
+                return Err(Error::Msg(format!(
+                    "qwen-image PAG: target_tokens ({target_tokens}) must lie in 1..={img_seq}"
+                )));
+            }
+            let target_len = target_tokens as i32;
+            let ref_len = img_seq - target_len;
+            // Reference rows (edit) are not perturbed: they attend normally in a second call.
+            let ref_q = if ref_len > 0 {
                 let ref_img = split_sections(img, &[target_len], 1)?.swap_remove(1);
                 let ref_cos = img_cos.index((target_len..img_seq, ..));
                 let ref_sin = img_sin.index((target_len..img_seq, ..));
@@ -221,17 +223,24 @@ impl QwenJointAttention {
                     &self.norm_q,
                     RMS_EPS,
                 )?;
-                let ref_q = apply_rope_qwen(&ref_q, &ref_cos, &ref_sin)?;
-                let ref_q_bhsd = ref_q.transpose_axes(&[0, 2, 1, 3])?;
-                let ref_o =
-                    sdpa_budgeted_bhsd(&ref_q_bhsd, &k_all, &v_all, self.scale, mask, plan)?
-                        .transpose_axes(&[0, 2, 1, 3])?
-                        .reshape(&[b, ref_len, h * hd])?;
-                concatenate_axis(&[&noise_o, &ref_o], 1)?
+                Some(apply_rope_qwen(&ref_q, &ref_cos, &ref_sin)?)
             } else {
-                noise_o
+                None
             };
-
+            let (txt_o, img_o) = joint_pag_attention(
+                &JointHeads {
+                    txt_q: &txt_q,
+                    txt_k: &txt_k,
+                    txt_v: &txt_v,
+                    img_k: &img_k,
+                    img_v: &img_v,
+                },
+                ref_q.as_ref(),
+                target_len,
+                self.scale,
+                mask,
+                plan,
+            )?;
             let txt_attn = self.to_add_out.forward(&txt_o)?;
             let img_attn = self.to_out.forward(&img_o)?;
             return Ok((img_attn, txt_attn));
@@ -239,6 +248,27 @@ impl QwenJointAttention {
 
         let img_q = rms_norm(&to_heads(&self.to_q, img, img_seq)?, &self.norm_q, RMS_EPS)?;
         let img_q = apply_rope_qwen(&img_q, img_cos, img_sin)?;
+
+        if let JointGuidance::Nag { nag, positive_rows } = guidance {
+            let (txt_o, img_o) = joint_nag_attention(
+                &JointHeads {
+                    txt_q: &txt_q,
+                    txt_k: &txt_k,
+                    txt_v: &txt_v,
+                    img_k: &img_k,
+                    img_v: &img_v,
+                },
+                &img_q,
+                positive_rows,
+                nag,
+                self.scale,
+                mask,
+                plan,
+            )?;
+            let txt_attn = self.to_add_out.forward(&txt_o)?;
+            let img_attn = self.to_out.forward(&img_o)?;
+            return Ok((img_attn, txt_attn));
+        }
 
         // joint [txt, img] over the sequence axis, then to [B, heads, seq, head_dim] for SDPA.
         let q = concatenate_axis(&[&txt_q, &img_q], 1)?.transpose_axes(&[0, 2, 1, 3])?;
@@ -260,29 +290,144 @@ impl QwenJointAttention {
     }
 }
 
-/// Pure segment lengths for Qwen-Image 1.0 / Edit `[txt, noise, ref0, ...]` PAG perturbation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PagJointSegments {
-    pub(crate) txt_len: usize,
-    pub(crate) noise_len: usize,
-    pub(crate) ref_len: usize,
+/// How one block's joint attention runs.
+#[derive(Clone, Copy)]
+pub(crate) enum JointGuidance<'a> {
+    Ordinary,
+    /// Perturbed-attention guidance over the first `target_tokens` image rows (the noise latent).
+    Pag {
+        target_tokens: usize,
+    },
+    /// Normalized attention guidance: the text rows are `[positive; negative]`, the first
+    /// `positive_rows` of them positive.
+    Nag {
+        nag: AttnNag<'a>,
+        positive_rows: i32,
+    },
 }
 
-pub(crate) fn pag_joint_segments(
-    txt_seq: usize,
-    img_seq: usize,
-    target_tokens: usize,
-) -> Result<PagJointSegments> {
-    if target_tokens == 0 || target_tokens > img_seq {
+/// Rotated `[B, S, H, D]` heads of the text and image streams.
+pub(crate) struct JointHeads<'a> {
+    pub(crate) txt_q: &'a Array,
+    pub(crate) txt_k: &'a Array,
+    pub(crate) txt_v: &'a Array,
+    pub(crate) img_k: &'a Array,
+    pub(crate) img_v: &'a Array,
+}
+
+fn merge_heads(o_bhsd: &Array) -> Result<Array> {
+    let s = o_bhsd.shape();
+    Ok(o_bhsd
+        .transpose_axes(&[0, 2, 1, 3])?
+        .reshape(&[s[0], s[2], s[1] * s[3]])?)
+}
+
+/// PAG joint attention over `[txt, noise, refs]` through the shared op's `PagPrefix`: text rows
+/// attend over every key, noise rows bypass to their values, and reference rows (`ref_q`, edit
+/// only) attend over every key in an ordinary call. Returns `(txt_o, img_o)` as `[B, S, H·D]`.
+pub(crate) fn joint_pag_attention(
+    heads: &JointHeads<'_>,
+    ref_q: Option<&Array>,
+    target_len: i32,
+    scale: f32,
+    mask: Option<&Array>,
+    plan: AttentionPlan<'_>,
+) -> Result<(Array, Array)> {
+    let txt_seq = heads.txt_q.shape()[1];
+    let k_all = concatenate_axis(&[heads.txt_k, heads.img_k], 1)?.transpose_axes(&[0, 2, 1, 3])?;
+    let v_all = concatenate_axis(&[heads.txt_v, heads.img_v], 1)?.transpose_axes(&[0, 2, 1, 3])?;
+    let o = AttentionOp::attend_bhsd(
+        &heads.txt_q.transpose_axes(&[0, 2, 1, 3])?,
+        &k_all,
+        &v_all,
+        scale,
+        mask.map_or(AttnMask::None, AttnMask::Additive),
+        AttnPolicy::dense()
+            .with_plan(plan)
+            .with_chunk_axis(AttentionChunkAxis::QueryRows)
+            .with_perturbation(AttnPerturbation::PagPrefix {
+                prefix_len: txt_seq as usize,
+            }),
+    )?;
+    let mut parts = split_sections(&merge_heads(&o)?, &[txt_seq, txt_seq + target_len], 1)?;
+    let noise_o = parts.swap_remove(1);
+    let txt_o = parts.swap_remove(0);
+    let img_o = match ref_q {
+        Some(rq) => {
+            let ref_o = sdpa_budgeted_bhsd(
+                &rq.transpose_axes(&[0, 2, 1, 3])?,
+                &k_all,
+                &v_all,
+                scale,
+                mask,
+                plan,
+            )?;
+            concatenate_axis(&[&noise_o, &merge_heads(&ref_o)?], 1)?
+        }
+        None => noise_o,
+    };
+    Ok((txt_o, img_o))
+}
+
+/// Roles of the packed joint rows `[positive text, noise, refs, negative text]`.
+pub(crate) fn nag_joint_layout(
+    positive: usize,
+    target: usize,
+    shared: usize,
+    negative: usize,
+) -> Result<NagLayout> {
+    Ok(NagLayout::joint([
+        NagSpan::positive(positive),
+        NagSpan::target(target),
+        NagSpan::shared(shared),
+        NagSpan::negative(negative),
+    ])?)
+}
+
+/// NAG joint attention: packs `[positive text, image, negative text]`, attends through the shared
+/// op and splits back. Returns `(txt_o, img_o)` as `[B, S, H·D]`, text rows `[positive; negative]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn joint_nag_attention(
+    heads: &JointHeads<'_>,
+    img_q: &Array,
+    positive_rows: i32,
+    nag: AttnNag<'_>,
+    scale: f32,
+    mask: Option<&Array>,
+    plan: AttentionPlan<'_>,
+) -> Result<(Array, Array)> {
+    if mask.is_some() {
+        return Err(Error::Unsupported(
+            "qwen-image NAG: padded caption masks are not supported".into(),
+        ));
+    }
+    let txt_seq = heads.txt_q.shape()[1];
+    let img_seq = img_q.shape()[1];
+    if !(0..=txt_seq).contains(&positive_rows) {
         return Err(Error::Msg(format!(
-            "qwen-image PAG: target_tokens ({target_tokens}) must lie in 1..={img_seq}"
+            "qwen-image NAG: {positive_rows} positive rows exceed {txt_seq} text rows"
         )));
     }
-    Ok(PagJointSegments {
-        txt_len: txt_seq,
-        noise_len: target_tokens,
-        ref_len: img_seq - target_tokens,
-    })
+    let pack = |text: &Array, image: &Array| -> Result<Array> {
+        let text = split_sections(text, &[positive_rows], 1)?;
+        Ok(concatenate_axis(&[&text[0], image, &text[1]], 1)?.transpose_axes(&[0, 2, 1, 3])?)
+    };
+    let q = pack(heads.txt_q, img_q)?;
+    let k = pack(heads.txt_k, heads.img_k)?;
+    let v = pack(heads.txt_v, heads.img_v)?;
+    let o = mlx_gen::nag::attend(
+        AttnInputs::new(&q, &k, &v).with_nag(nag),
+        AttnPolicy::dense()
+            .with_plan(plan)
+            .with_scale(AttnScale::Explicit(scale)),
+    )?;
+    let parts = split_sections(
+        &merge_heads(&o)?,
+        &[positive_rows, positive_rows + img_seq],
+        1,
+    )?;
+    let txt_o = concatenate_axis(&[&parts[0], &parts[2]], 1)?;
+    Ok((txt_o, parts[1].clone()))
 }
 
 /// Interleaved complex RoPE: pairs `(x_2i, x_2i+1)` rotated by `(cos_i, sin_i)`. `x`:
@@ -325,20 +470,135 @@ mod sc2963 {
         assert_eq!(max_abs_diff(&ci, &ei), 0.0, "rope_rotate imag");
     }
 
+    /// The pre-SW-7518 private PAG split, kept verbatim as the oracle of the shared-op path.
+    fn legacy_pag_split(
+        heads: &super::JointHeads<'_>,
+        ref_q: Option<&mlx_rs::Array>,
+        target_len: i32,
+        scale: f32,
+        plan: mlx_gen::attention::AttentionPlan<'_>,
+    ) -> (mlx_rs::Array, mlx_rs::Array) {
+        use mlx_gen::attention::sdpa_budgeted_bhsd;
+        use mlx_rs::ops::{concatenate_axis, split_sections};
+        let s = heads.img_v.shape();
+        let (b, h, hd) = (s[0], s[2], s[3]);
+        let txt_seq = heads.txt_q.shape()[1];
+        let k_all = concatenate_axis(&[heads.txt_k, heads.img_k], 1)
+            .unwrap()
+            .transpose_axes(&[0, 2, 1, 3])
+            .unwrap();
+        let v_all = concatenate_axis(&[heads.txt_v, heads.img_v], 1)
+            .unwrap()
+            .transpose_axes(&[0, 2, 1, 3])
+            .unwrap();
+        let txt_q_bhsd = heads.txt_q.transpose_axes(&[0, 2, 1, 3]).unwrap();
+        let txt_o = sdpa_budgeted_bhsd(&txt_q_bhsd, &k_all, &v_all, scale, None, plan)
+            .unwrap()
+            .transpose_axes(&[0, 2, 1, 3])
+            .unwrap()
+            .reshape(&[b, txt_seq, h * hd])
+            .unwrap();
+        let noise_v = split_sections(heads.img_v, &[target_len], 1)
+            .unwrap()
+            .swap_remove(0);
+        let noise_o = noise_v.reshape(&[b, target_len, h * hd]).unwrap();
+        let img_o = match ref_q {
+            Some(rq) => {
+                let ref_len = rq.shape()[1];
+                let ref_o = sdpa_budgeted_bhsd(
+                    &rq.transpose_axes(&[0, 2, 1, 3]).unwrap(),
+                    &k_all,
+                    &v_all,
+                    scale,
+                    None,
+                    plan,
+                )
+                .unwrap()
+                .transpose_axes(&[0, 2, 1, 3])
+                .unwrap()
+                .reshape(&[b, ref_len, h * hd])
+                .unwrap();
+                concatenate_axis(&[&noise_o, &ref_o], 1).unwrap()
+            }
+            None => noise_o,
+        };
+        (txt_o, img_o)
+    }
+
     #[test]
-    fn pag_joint_segments_handles_t2i_and_edit_layouts() {
-        let t2i = super::pag_joint_segments(12, 64, 64).unwrap();
-        assert_eq!(t2i.txt_len, 12);
-        assert_eq!(t2i.noise_len, 64);
-        assert_eq!(t2i.ref_len, 0);
+    fn pag_through_the_shared_op_is_bit_identical_to_the_private_split() {
+        use mlx_gen::attention::{AttentionBudget, AttentionPlan};
+        let (b, h, hd, txt, noise, refs) = (1i32, 2i32, 128i32, 5i32, 6i32, 4i32);
+        let scale = (hd as f32).powf(-0.5);
+        for (dtype, with_refs) in [
+            (Float32, false),
+            (Float32, true),
+            (mlx_rs::Dtype::Bfloat16, true),
+        ] {
+            let img = if with_refs { noise + refs } else { noise };
+            let mut seed = 0u64;
+            let mut r = |s: i32| {
+                seed += 1;
+                let x = mlx_rs::random::normal::<f32>(
+                    &[b, s, h, hd],
+                    None,
+                    None,
+                    Some(&mlx_rs::random::key(seed).unwrap()),
+                )
+                .unwrap();
+                x.as_dtype(dtype).unwrap()
+            };
+            let (txt_q, txt_k, txt_v) = (r(txt), r(txt), r(txt));
+            let (img_k, img_v) = (r(img), r(img));
+            let rq = with_refs.then(|| r(refs));
+            let heads = super::JointHeads {
+                txt_q: &txt_q,
+                txt_k: &txt_k,
+                txt_v: &txt_v,
+                img_k: &img_k,
+                img_v: &img_v,
+            };
+            for plan in [
+                AttentionPlan::UNBOUNDED,
+                AttentionPlan::budgeted(AttentionBudget::from_score_elements(64, false)),
+            ] {
+                let (old_txt, old_img) = legacy_pag_split(&heads, rq.as_ref(), noise, scale, plan);
+                let (new_txt, new_img) =
+                    super::joint_pag_attention(&heads, rq.as_ref(), noise, scale, None, plan)
+                        .unwrap();
+                assert_eq!(max_abs_diff(&old_txt, &new_txt), 0.0, "text rows {dtype:?}");
+                assert_eq!(
+                    max_abs_diff(&old_img, &new_img),
+                    0.0,
+                    "image rows {dtype:?}"
+                );
+                assert_eq!(new_img.shape(), &[b, img, h * hd]);
+            }
+        }
+    }
 
-        // Edit layout places target noise tokens between txt and trailing reference latents.
-        let edit = super::pag_joint_segments(12, 100, 64).unwrap();
-        assert_eq!(edit.txt_len, 12);
-        assert_eq!(edit.noise_len, 64);
-        assert_eq!(edit.ref_len, 36);
-
-        assert!(super::pag_joint_segments(12, 64, 0).is_err());
-        assert!(super::pag_joint_segments(12, 64, 65).is_err());
+    #[test]
+    fn nag_layout_guides_only_noise_rows_and_shares_references() {
+        use mlx_gen::gen_core::nag::{NagBranch, NagOutput};
+        let (pos, noise, refs, neg) = (7, 16, 9, 4);
+        let layout = super::nag_joint_layout(pos, noise, refs, neg).unwrap();
+        assert_eq!(layout.target_rows(), noise);
+        assert_eq!(
+            layout.outputs(),
+            vec![
+                (NagOutput::Positive, 0..pos),
+                (NagOutput::Guided, pos..pos + noise),
+                (NagOutput::Positive, pos + noise..pos + noise + refs),
+                (
+                    NagOutput::Negative,
+                    pos + noise + refs..pos + noise + refs + neg
+                ),
+            ]
+        );
+        assert_eq!(
+            layout.key_ranges(NagBranch::Negative),
+            vec![pos..pos + noise + refs + neg]
+        );
+        assert!(super::nag_joint_layout(pos, noise, refs, 0).is_err());
     }
 }

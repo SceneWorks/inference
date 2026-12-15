@@ -63,7 +63,11 @@ pub(crate) fn route_qwen_image_edit() -> gen_core::RouteRecord {
     route.structure.conditioning.module_specs =
         vec![crate::transformer::transformer::qwen_image_edit_ref_concat_module_spec()];
     route.structure.denoiser = gen_core::ModelBinding::family_model(
-        gen_core::FamilyModelSpec::new("qwen_image_mmdit_edit").with_pag(pag_capability()),
+        gen_core::FamilyModelSpec::new("qwen_image_mmdit_edit")
+            .with_pag(pag_capability())
+            .with_nag(crate::model::nag_capability(
+                crate::pipeline::DEFAULT_GUIDANCE,
+            )),
     );
     route.bindings =
         gen_core::RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
@@ -341,15 +345,10 @@ impl QwenImageEdit {
             .collect();
         let vision = vl.encode_vision(&pre.pixel_values, &grids)?;
         let pos = self.encode_edit(vl, &req.prompt, pre.n_image_tokens, &vision)?;
-        let neg = if cfg_off {
-            None
-        } else {
-            Some(self.encode_edit(
-                vl,
-                req.negative_prompt.as_deref().unwrap_or(""),
-                pre.n_image_tokens,
-                &vision,
-            )?)
+        // The NAG negative when NAG is active (CFG off), else the CFG negative.
+        let neg = match req.negative_conditioning_prompt(!cfg_off) {
+            Some(negative) => Some(self.encode_edit(vl, negative, pre.n_image_tokens, &vision)?),
+            None => None,
         };
         Ok((pos, neg))
     }
@@ -540,6 +539,7 @@ impl QwenImageEdit {
         }
         let resolved_pag = self.descriptor.capabilities.resolve_pag(MODEL_ID, req)?;
         mlx_gen::image_execution::policy_debug("qwen-image.pag", &resolved_pag);
+        let resolved_nag = self.descriptor.capabilities.resolve_nag(req)?;
         let crate::pipeline::RequestRungs {
             block_window,
             attention_budget,
@@ -688,6 +688,7 @@ impl QwenImageEdit {
                                 attention_budget,
                                 block_window,
                                 resolved_pag.as_ref(),
+                                resolved_nag,
                                 run,
                                 &req.cancel,
                                 &req.preview,
@@ -711,6 +712,7 @@ impl QwenImageEdit {
             pag: resolved_pag
                 .as_ref()
                 .map(|p| p.execution_report(actual_steps)),
+            nag: resolved_nag.map(|n| n.execution_report(actual_steps)),
             ..gen_core::GenerationReport::from_output(output)
         })
     }
