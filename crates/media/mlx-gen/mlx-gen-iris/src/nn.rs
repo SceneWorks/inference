@@ -648,7 +648,37 @@ pub fn attention_budgeted(
     Ok(out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, n, h * d])?)
 }
 
-/// Whether the current default device runs MLX's fused kernels (`rms_norm`, SDPA) — any device but
+/// [`attention_budgeted`] over packed prompt branches (SW-7519): the same operand cast, the grouped
+/// KV heads expanded, then the shared NAG op ([`mlx_gen::nag::attend`]) under `plan` at the scale of
+/// [`attention_budgeted`]. Twin of `candle_gen_iris::nn::attention_nag`.
+pub fn attention_nag(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    compute: Dtype,
+    plan: mlx_gen::AttentionPlan<'_>,
+    nag: mlx_gen::gen_core::nag::AttnNag<'_>,
+) -> Result<Array> {
+    use mlx_gen::attention::{AttnInputs, AttnPolicy, AttnScale};
+    let sh = q.shape();
+    let (b, n, h, d) = (sh[0], sh[1], sh[2], sh[3]);
+    let groups = h / k.shape()[2];
+    let k = mlx_gen::nn::repeat_kv(k, groups)?;
+    let v = mlx_gen::nn::repeat_kv(v, groups)?;
+    let t =
+        |a: &Array| -> Result<Array> { Ok(a.as_dtype(compute)?.transpose_axes(&[0, 2, 1, 3])?) };
+    let (q, k, v) = (t(q)?, t(&k)?, t(&v)?);
+    let scale = 1.0 / (d as f32).sqrt();
+    let out = mlx_gen::nag::attend(
+        AttnInputs::new(&q, &k, &v).with_nag(nag),
+        AttnPolicy::dense()
+            .with_plan(plan)
+            .with_scale(AttnScale::Explicit(scale)),
+    )?;
+    Ok(out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, n, h * d])?)
+}
+
+/// Whether the current default device runs MLX's fused kernels/// Whether the current default device runs MLX's fused kernels (`rms_norm`, SDPA) — any device but
 /// the CPU, whose backend runs their unfused fallbacks. On the GPU, MLX 0.32 runs every Iris
 /// attention as a fused kernel that streams its scores (`sdpa_full` above 8 query rows at head
 /// widths 64/80/128, `sdpa_vector` at most 8 at 64/96/128/256; Iris's are 128 — trunk, refiner,

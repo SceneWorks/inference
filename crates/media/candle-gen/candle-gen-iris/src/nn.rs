@@ -1205,7 +1205,55 @@ pub fn attention(
     Ok(out.transpose(1, 2)?.reshape((b, n, h * d))?)
 }
 
-/// Which shared attention entry point [`attention_kernel`] calls (SW-6130).
+/// [`attention`] over packed prompt branches (SW-7519): the same operand rounding and grouped-query
+/// expansion, then the shared NAG op ([`candle_gen::attention::attend_nag`]) under the request's
+/// attention scope. Inference only: a training forward never declares NAG.
+pub fn attention_nag(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    compute: DType,
+    nag: candle_gen::gen_core::nag::AttnNag<'_>,
+) -> Result<Tensor> {
+    let (b, n, h, d) = q.dims4()?;
+    let kv = k.dim(2)?;
+    if q.track_op() || k.track_op() || v.track_op() {
+        return Err(Error::Unsupported(
+            "iris: NAG is an inference control; the training forward does not take it".into(),
+        ));
+    }
+    let kernel = kernel_dtype(q.device(), compute);
+    let t = |a: &Tensor| -> Result<Tensor> {
+        Ok(to(&to(a, compute)?, kernel)?
+            .transpose(1, 2)?
+            .contiguous()?)
+    };
+    let q = t(q)?;
+    let k = repeat_kv(&t(k)?, h / kv)?;
+    let v = repeat_kv(&t(v)?, h / kv)?;
+    let scope = attention_scope();
+    if scope.as_ref().is_some_and(|s| s.cancel.is_cancelled()) {
+        return Err(Error::Canceled);
+    }
+    let budget = scope
+        .as_ref()
+        .map_or(candle_gen::ATTN_SCORES_BUDGET, |s| s.budget);
+    let plan = AttentionPlan::budgeted(candle_gen::attention::attention_budget_from_usize(budget));
+    let plan = match &scope {
+        Some(scope) => plan.with_cancel(&scope.cancel),
+        None => plan,
+    };
+    // The policy's default scale is `head_dim^-0.5`, the scale of [`attention`].
+    let out = candle_gen::attention::attend_nag(
+        "iris",
+        candle_gen::attention::AttnInputs::new(&q, &k, &v).with_nag(nag),
+        candle_gen::attention::AttnPolicy::dense().with_plan(plan),
+    )?;
+    let out = to(&out, compute)?;
+    Ok(out.transpose(1, 2)?.reshape((b, n, h * d))?)
+}
+
+/// Which shared attention entry point [`attention_kernel`] calls (SW-6130)./// Which shared attention entry point [`attention_kernel`] calls (SW-6130).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Materialize {
     /// The flash-eligible helpers: the fused kernel when the shared router allows it. Only with a
