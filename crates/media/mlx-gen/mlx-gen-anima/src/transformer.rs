@@ -293,6 +293,41 @@ impl Qkv {
     }
 }
 
+/// The NAG negative caption of a render: the conditioner output for the negative prompt,
+/// `[1 or B, 512, text_embed_dim]`, and its resolved controls. Only the DiT text cross-attention
+/// reads it; self-attention, the timestep/adaLN path and the conditioner never do. Mirrors
+/// `candle-gen-anima`.
+#[derive(Clone, Debug)]
+pub struct AnimaNag {
+    negative: Array,
+    config: mlx_gen::gen_core::NagConfig,
+}
+
+impl AnimaNag {
+    pub fn new(negative: Array, config: mlx_gen::gen_core::NagConfig) -> Self {
+        Self { negative, config }
+    }
+
+    pub fn config(&self) -> &mlx_gen::gen_core::NagConfig {
+        &self.config
+    }
+
+    /// The negative caption for a call of `batch` samples. One encoded prompt serves every sample.
+    fn rows(&self, batch: i32) -> Result<Array> {
+        let shape = self.negative.shape();
+        match shape[0] {
+            rows if rows == batch => Ok(self.negative.clone()),
+            1 => Ok(mlx_rs::ops::broadcast_to(
+                &self.negative,
+                &[batch, shape[1], shape[2]],
+            )?),
+            rows => Err(mlx_gen::Error::Msg(format!(
+                "anima NAG: {rows} negative caption rows for a batch of {batch}"
+            ))),
+        }
+    }
+}
+
 /// `CosmosAttention` — self (attn1: q/k/v from hidden, RoPE) or cross (attn2: q from hidden, k/v from
 /// text, no RoPE). Per-head q/k RMSNorm; heads == kv_heads (no GQA repeat for Anima).
 #[derive(Clone)]
@@ -414,6 +449,56 @@ impl Attention {
         } else {
             mlx_gen::attention::sdpa_budgeted_bhsd(&q, &k, &v, self.scale, None, plan)?
         };
+        self.to_out.forward(&qkv::merge_heads(&o)?)
+    }
+
+    /// The text cross-attention with Normalized Attention Guidance: the keys and values are the
+    /// positive caption followed by the negative caption ([`AnimaNag`]), the queries are computed
+    /// once, and the shared [`mlx_gen::nag::attend`] op guides the latent rows. Without `nag` this is
+    /// [`Self::forward`].
+    fn forward_cross_nag(
+        &self,
+        hidden: &Array,
+        encoder: &Array,
+        nag: Option<&AnimaNag>,
+        plan: mlx_gen::attention::AttentionPlan<'_>,
+    ) -> Result<Array> {
+        let Some(nag) = nag else {
+            return self.forward(hidden, Some(encoder), None, plan);
+        };
+        if self.qkv.is_self() {
+            return Err(mlx_gen::Error::Msg(
+                "anima: NAG reached a self-attention; only the text cross-attention is guided"
+                    .into(),
+            ));
+        }
+        let negative = nag.rows(hidden.shape()[0])?.as_dtype(encoder.dtype())?;
+        let text = concatenate_axis(&[encoder, &negative], 1)?;
+        let spec = AttnPrepSpec::new(self.heads, self.head_dim).with_qk_norm(QkNormSpec::per_head(
+            &self.norm_q,
+            &self.norm_k,
+            ATTN_QK_NORM_EPS,
+        ));
+        let projected = self.qkv.project(hidden, &text)?;
+        let heads = qkv::prepare(projected.source(), &spec)?;
+        let layout = mlx_gen::gen_core::nag::NagLayout::cross(
+            hidden.shape()[1] as usize,
+            encoder.shape()[1] as usize,
+            negative.shape()[1] as usize,
+        )?;
+        let o = mlx_gen::nag::attend(
+            mlx_gen::attention::AttnInputs::new(&heads.q, &heads.k, &heads.v).with_nag(
+                mlx_gen::gen_core::nag::AttnNag {
+                    layout: &layout,
+                    config: &nag.config,
+                },
+            ),
+            mlx_gen::attention::AttnPolicy::dense()
+                .with_plan(plan)
+                .with_scale(mlx_gen::gen_core::attention::AttnScale::Explicit(
+                    self.scale,
+                )),
+        )?;
         self.to_out.forward(&qkv::merge_heads(&o)?)
     }
 }
@@ -630,6 +715,7 @@ impl Block {
         plan: mlx_gen::attention::AttentionPlan<'_>,
         tokens: i32,
         read_bytes: u64,
+        nag: Option<&AnimaNag>,
     ) -> Result<Array> {
         let scratch = self.quantum_scratch(
             hidden.shape()[0],
@@ -641,7 +727,7 @@ impl Block {
             Backend::current(),
         );
         mlx_gen::ios_quantum::run(DIT_BLOCK_QUANTUM, scratch, || {
-            self.forward(hidden, encoder, embedded, temb, rope, plan)
+            self.forward_nag(hidden, encoder, embedded, temb, rope, plan, nag)
         })
     }
 
@@ -654,6 +740,21 @@ impl Block {
         rope: (&Array, &Array),
         plan: mlx_gen::attention::AttentionPlan<'_>,
     ) -> Result<Array> {
+        self.forward_nag(hidden, encoder, embedded, temb, rope, plan, None)
+    }
+
+    /// [`Self::forward`] with the NAG negative caption bound on the text cross-attention only.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_nag(
+        &self,
+        hidden: &Array,
+        encoder: &Array,
+        embedded: &Array,
+        temb: &Array,
+        rope: (&Array, &Array),
+        plan: mlx_gen::attention::AttentionPlan<'_>,
+        nag: Option<&AnimaNag>,
+    ) -> Result<Array> {
         // 1. self attention (RoPE)
         let (normed, gate) = self.norm1.forward(hidden, embedded, temb)?;
         let attn = self.attn1.forward(&normed, None, Some(rope), plan)?;
@@ -665,7 +766,7 @@ impl Block {
         // are zero vectors, not −inf, so they share logit 0; matching the reference means no mask here.
         // Do NOT "fix" this into a mask — that would introduce a conditioning divergence, not remove one.
         let (normed, gate) = self.norm2.forward(&hidden, embedded, temb)?;
-        let attn = self.attn2.forward(&normed, Some(encoder), None, plan)?;
+        let attn = self.attn2.forward_cross_nag(&normed, encoder, nag, plan)?;
         let hidden = mlx_gen::nn::gated(&hidden, &gate, &attn)?;
         // 3. feed forward
         let (normed, gate) = self.norm3.forward(&hidden, embedded, temb)?;
@@ -861,6 +962,7 @@ impl CosmosDiT {
         num_blocks: Option<usize>,
         plan: mlx_gen::attention::AttentionPlan<'_>,
         window: Option<crate::residency::BlockWindow<'_>>,
+        nag: Option<&AnimaNag>,
     ) -> Result<(Array, (i32, i32, i32), Array, Array)> {
         let sh = latents.shape();
         let (pt, ph, pw) = self.cfg.patch_size;
@@ -893,7 +995,7 @@ impl CosmosDiT {
                     ));
                 }
                 self.run_windowed_blocks(
-                    hidden, encoder, &embedded, &temb, &rope, plan, window, tokens,
+                    hidden, encoder, &embedded, &temb, &rope, plan, window, tokens, nag,
                 )?
             }
             None => {
@@ -908,6 +1010,7 @@ impl CosmosDiT {
                         plan,
                         tokens,
                         0,
+                        nag,
                     )?;
                 }
                 hidden
@@ -934,6 +1037,7 @@ impl CosmosDiT {
         plan: mlx_gen::attention::AttentionPlan<'_>,
         window: crate::residency::BlockWindow<'_>,
         tokens: i32,
+        nag: Option<&AnimaNag>,
     ) -> Result<Array> {
         let stream = self.block_stream.as_ref().ok_or_else(|| {
             mlx_gen::Error::Unsupported(
@@ -984,6 +1088,7 @@ impl CosmosDiT {
                     plan,
                     tokens,
                     *weight_bytes,
+                    nag,
                 )
             },
         )?;
@@ -1024,9 +1129,25 @@ impl CosmosDiT {
         plan: mlx_gen::attention::AttentionPlan<'_>,
         window: Option<crate::residency::BlockWindow<'_>>,
     ) -> Result<Array> {
+        self.forward_bounded_nag(latents, sigma, encoder, dtype, plan, window, None)
+    }
+
+    /// [`Self::forward_bounded`] with the NAG negative caption bound on every block's text
+    /// cross-attention.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_bounded_nag(
+        &self,
+        latents: &Array,
+        sigma: &Array,
+        encoder: &Array,
+        dtype: Dtype,
+        plan: mlx_gen::attention::AttentionPlan<'_>,
+        window: Option<crate::residency::BlockWindow<'_>>,
+        nag: Option<&AnimaNag>,
+    ) -> Result<Array> {
         let _quantum_scope = mlx_gen::ios_quantum::Scope::try_new()?;
         let (hidden, (pe_t, pe_h, pe_w), embedded, temb) =
-            self.run_blocks(latents, sigma, encoder, dtype, None, plan, window)?;
+            self.run_blocks(latents, sigma, encoder, dtype, None, plan, window, nag)?;
         // 6. output norm + projection + unpatchify, priced at its own counted body.
         let scratch = self.output_quantum_scratch(
             hidden.shape()[0],
@@ -1630,6 +1751,7 @@ impl CosmosDiT {
                 dtype,
                 num_blocks,
                 mlx_gen::attention::AttentionPlan::UNBOUNDED,
+                None,
                 None,
             )?
             .0)
