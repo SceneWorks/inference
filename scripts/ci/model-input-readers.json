@@ -424,6 +424,12 @@
         "reader-binding"
       ]
     },
+    "candle-gen::Weights::from_authenticated_buffers": {
+      "role": "model-weights",
+      "grades": [
+        "reader-binding"
+      ]
+    },
     "candle-gen::Weights::from_file_filtered": {
       "role": "model-weights",
       "grades": [
@@ -437,6 +443,18 @@
       ]
     },
     "candle-gen::Weights::from_files_filtered": {
+      "role": "model-weights",
+      "grades": [
+        "reader-binding"
+      ]
+    },
+    "candle-gen::Weights::from_files_filtered_host_packed": {
+      "role": "model-weights",
+      "grades": [
+        "reader-binding"
+      ]
+    },
+    "candle-gen::Weights::from_files_filtered_staged": {
       "role": "model-weights",
       "grades": [
         "reader-binding"
