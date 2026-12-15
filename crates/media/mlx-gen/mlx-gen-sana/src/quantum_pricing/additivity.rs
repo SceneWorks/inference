@@ -409,6 +409,7 @@ fn fixture_conditioning(encoder: &Gemma2, sprint: bool) -> Result<SanaConditioni
         cond,
         cond_mask,
         uncond,
+        nag: None,
     };
     if crate::quantum::retired_lifecycle()? {
         crate::pipeline::materialize_conditioning_if_retired(&conditioning)?;

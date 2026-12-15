@@ -309,6 +309,7 @@ pub fn conditioning(cfg: &SanaTransformerConfig, sprint: bool) -> SanaConditioni
                 Array::ones::<f32>(&[1, 300]).unwrap(),
             )
         }),
+        nag: None,
     };
     cond.cond.eval().unwrap();
     if let Some((u, _)) = &cond.uncond {
