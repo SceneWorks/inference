@@ -15,7 +15,11 @@
 //! sequence mask is sc-3838; the generate path is sc-3839.
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, LinearFacts};
-use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionPlan};
+use mlx_gen::attention::{
+    sdpa_budgeted_bhsd, AttentionPlan, AttnInputs, AttnMask, AttnPolicy, AttnScale,
+};
+use mlx_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
+use mlx_gen::gen_core::NagConfig;
 use mlx_gen::nn::{gated, gelu_tanh_compiled, silu};
 /// Re-exported so the model's denoise loop can enable the shared `mx.compile` fusion of the DiT's
 /// elementwise glue (adaLN modulate + gated residuals), matching FLUX.1/FLUX.2 (F-101/F-102).
@@ -191,6 +195,9 @@ fn rotate_joint(x: &Array, rope: &RopeTable) -> Result<Array> {
 /// which is byte-for-byte the historical `scaled_dot_product_attention` call. A bounded plan splits
 /// the query rows, each block attending over the **complete** k/v, and narrows the per-query
 /// `[B,1,S,S]` mask onto each block; precision, scale, seed and schedule are untouched.
+///
+/// With `nag` (SW-7519) the rows are `[positive text, image, negative text]` and the shared op guides
+/// the image rows; the one packed additive mask is sliced per branch by that op.
 fn sdpa(
     q: &Array,
     k: &Array,
@@ -198,13 +205,99 @@ fn sdpa(
     hd: i32,
     mask: Option<&Array>,
     plan: AttentionPlan<'_>,
+    nag: Option<NagRows<'_>>,
 ) -> Result<Array> {
     let b = q.shape()[0];
     let scale = (hd as f32).powf(-0.5);
     // `&Array` is taken as an *additive* mask (Chroma's 0/1 mask is added to the scores).
-    let y = sdpa_budgeted_bhsd(q, k, v, scale, mask, plan)?;
+    let y = match nag {
+        None => sdpa_budgeted_bhsd(q, k, v, scale, mask, plan)?,
+        Some(nag) => mlx_gen::nag::attend(
+            AttnInputs::new(q, k, v)
+                .with_mask(mask.map_or(AttnMask::None, AttnMask::Additive))
+                .with_nag(nag.attn),
+            AttnPolicy::dense()
+                .with_plan(plan)
+                .with_scale(AttnScale::Explicit(scale)),
+        )?,
+    };
     Ok(y.transpose_axes(&[0, 2, 1, 3])?
         .reshape(&[b, -1, q.shape()[1] * hd])?)
+}
+
+// ============================ Normalized Attention Guidance (SW-7519) ============================
+
+/// NAG for one Chroma forward: the text stream carries the positive caption rows followed by the
+/// negative caption rows. Twin of `candle_gen_chroma::transformer::ChromaNag`.
+#[derive(Clone, Copy)]
+pub(crate) struct ChromaNag<'a> {
+    pub(crate) config: &'a NagConfig,
+    /// Rows of the positive caption at the head of the text stream.
+    pub(crate) positive_rows: i32,
+}
+
+/// The declaration one attention call carries, plus the positive caption rows it splits at.
+#[derive(Clone, Copy)]
+pub(crate) struct NagRows<'a> {
+    attn: AttnNag<'a>,
+    positive_rows: i32,
+}
+
+/// The packed joint rows of a NAG forward: positive caption, image (the only guided rows), negative
+/// caption. Both captions sit at the RoPE origin, so neither needs a position shift.
+pub(crate) fn nag_layout(positive: i32, image: i32, negative: i32) -> Result<NagLayout> {
+    let rows = |n: i32| usize::try_from(n).map_err(|_| Error::Msg("chroma: negative rows".into()));
+    Ok(NagLayout::joint([
+        NagSpan::positive(rows(positive)?),
+        NagSpan::target(rows(image)?),
+        NagSpan::negative(rows(negative)?),
+    ])?)
+}
+
+/// Join the text and image rows along `axis`: `[text, image]`, or with NAG `[positive text, image,
+/// negative text]`.
+fn join_rows(text: &Array, image: &Array, axis: i32, nag: Option<NagRows<'_>>) -> Result<Array> {
+    match nag {
+        None => Ok(concatenate_axis(&[text, image], axis)?),
+        Some(nag) => {
+            let p = nag.positive_rows;
+            let total = text.shape()[axis as usize];
+            Ok(concatenate_axis(
+                &[
+                    &mlx_gen::attention::slice_axis(text, axis, 0, p)?,
+                    image,
+                    &mlx_gen::attention::slice_axis(text, axis, p, total - p)?,
+                ],
+                axis,
+            )?)
+        }
+    }
+}
+
+/// Split joint `[B, S, inner]` rows back into `(text, image)`; inverse of [`join_rows`] on axis 1.
+fn split_rows(
+    joint: &Array,
+    text_rows: i32,
+    image_rows: i32,
+    nag: Option<NagRows<'_>>,
+) -> Result<(Array, Array)> {
+    match nag {
+        None => Ok((
+            seq_slice(joint, 0, text_rows)?,
+            seq_slice(joint, text_rows, image_rows)?,
+        )),
+        Some(nag) => {
+            let p = nag.positive_rows;
+            let text = concatenate_axis(
+                &[
+                    &seq_slice(joint, 0, p)?,
+                    &seq_slice(joint, p + image_rows, text_rows - p)?,
+                ],
+                1,
+            )?;
+            Ok((text, seq_slice(joint, p, image_rows)?))
+        }
+    }
 }
 
 // ============================ embeddings + Approximator (sc-3836) ============================
@@ -349,6 +442,7 @@ impl DoubleAttn {
         rope: &RopeTable,
         mask: Option<&Array>,
         attention: AttentionPlan<'_>,
+        nag: Option<NagRows<'_>>,
     ) -> Result<(Array, Array)> {
         let hd = self.head_dim;
         // SC-18319 — **knob 8's concat-then-RoPE arm**, and the reason that knob exists. Chroma joins
@@ -368,13 +462,22 @@ impl DoubleAttn {
             QkvSource::Packed(&self.txt_qkv.forward_packed(encoder)?),
             &txt_spec,
         )?;
-        let joint = StreamOrder::TextFirst.join(&img, &txt)?;
-        let q = rotate_joint(&joint.q, rope)?;
-        let k = rotate_joint(&joint.k, rope)?;
-        let out = sdpa(&q, &k, &joint.v, hd, mask, attention)?; // [B, S, inner]
-        let st = encoder.shape()[1];
-        let txt = seq_slice(&out, 0, st)?;
-        let img = seq_slice(&out, st, hidden.shape()[1])?;
+        let (q, k, v) = match nag {
+            None => {
+                let joint = StreamOrder::TextFirst.join(&img, &txt)?;
+                (joint.q, joint.k, joint.v)
+            }
+            // NAG: `[positive text, image, negative text]`, still one RoPE table over the joint rows.
+            Some(_) => (
+                join_rows(&txt.q, &img.q, 2, nag)?,
+                join_rows(&txt.k, &img.k, 2, nag)?,
+                join_rows(&txt.v, &img.v, 2, nag)?,
+            ),
+        };
+        let q = rotate_joint(&q, rope)?;
+        let k = rotate_joint(&k, rope)?;
+        let out = sdpa(&q, &k, &v, hd, mask, attention, nag)?; // [B, S, inner]
+        let (txt, img) = split_rows(&out, encoder.shape()[1], hidden.shape()[1], nag)?;
         Ok((self.to_out.forward(&img)?, self.to_add_out.forward(&txt)?))
     }
 
@@ -541,6 +644,7 @@ impl DoubleBlock {
 
     /// `temb` is the 12-row modulation slice `[B,12,inner]` (`[:6]` image, `[6:]` text). Each stream's
     /// rows are `(shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp)`.
+    #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
         hidden: &Array,
@@ -549,6 +653,7 @@ impl DoubleBlock {
         rope: &RopeTable,
         mask: Option<&Array>,
         attention: AttentionPlan<'_>,
+        nag: Option<NagRows<'_>>,
     ) -> Result<(Array, Array)> {
         let norm_hidden = modulate(
             &layer_norm(hidden, None, None, LN_EPS)?,
@@ -563,7 +668,7 @@ impl DoubleBlock {
 
         let (attn_img, attn_txt) =
             self.attn
-                .forward(&norm_hidden, &norm_encoder, rope, mask, attention)?;
+                .forward(&norm_hidden, &norm_encoder, rope, mask, attention, nag)?;
 
         // image stream.
         let hidden = gated(hidden, &row(temb, 2)?, &attn_img)?;
@@ -644,6 +749,7 @@ impl SingleAttn {
         rope: &RopeTable,
         mask: Option<&Array>,
         attention: AttentionPlan<'_>,
+        nag: Option<NagRows<'_>>,
     ) -> Result<Array> {
         // SC-18319 — the shared prologue. Chroma's knob selection: separate q/k/v (knob 9), per-head
         // QK-RMSNorm computed in f32 with the whole stream (including `v`) promoted, adjacent-pair
@@ -658,7 +764,15 @@ impl SingleAttn {
                 Some(rope),
             ),
         )?;
-        sdpa(&heads.q, &heads.k, &heads.v, self.head_dim, mask, attention)
+        sdpa(
+            &heads.q,
+            &heads.k,
+            &heads.v,
+            self.head_dim,
+            mask,
+            attention,
+            nag,
+        )
     }
 
     fn quantize(&mut self, bits: i32) -> Result<()> {
@@ -711,6 +825,7 @@ impl SingleBlock {
         rope: &RopeTable,
         mask: Option<&Array>,
         attention: AttentionPlan<'_>,
+        nag: Option<NagRows<'_>>,
     ) -> Result<Array> {
         let norm_hidden = modulate(
             &layer_norm(hidden, None, None, LN_EPS)?,
@@ -718,7 +833,9 @@ impl SingleBlock {
             &row(temb, 0)?,
         )?;
         let mlp = gelu_tanh_compiled(&self.proj_mlp.forward(&norm_hidden)?)?;
-        let attn = self.attn.forward(&norm_hidden, rope, mask, attention)?;
+        let attn = self
+            .attn
+            .forward(&norm_hidden, rope, mask, attention, nag)?;
         let proj = self
             .proj_out
             .forward(&concatenate_axis(&[&attn, &mlp], 2)?)?;
@@ -997,10 +1114,41 @@ impl ChromaTransformer {
         attention: AttentionPlan<'_>,
         window: Option<crate::residency::ChromaBlockWindow<'_>>,
     ) -> Result<Array> {
+        self.forward_guided(
+            hidden, encoder, pooled, rope, mask_ref, attention, window, None,
+        )
+    }
+
+    /// [`Self::forward_prepared`] with optional NAG (SW-7519). With `nag`, `encoder` holds the
+    /// positive caption rows followed by the negative ones, and `rope` / `mask_ref` cover the packed
+    /// `[positive text, image, negative text]` rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_guided(
+        &self,
+        hidden: &Array,
+        encoder: &Array,
+        pooled: &Array,
+        rope: &RopeTable,
+        mask_ref: Option<&Array>,
+        attention: AttentionPlan<'_>,
+        window: Option<crate::residency::ChromaBlockWindow<'_>>,
+        nag: Option<ChromaNag<'_>>,
+    ) -> Result<Array> {
         let hidden = self.x_embedder.forward(hidden)?;
         let encoder = self.context_embedder.forward(encoder)?;
 
         let st = encoder.shape()[1];
+        let si = hidden.shape()[1];
+        let layout = nag
+            .map(|nag| nag_layout(nag.positive_rows, si, st - nag.positive_rows))
+            .transpose()?;
+        let nag = nag.zip(layout.as_ref()).map(|(nag, layout)| NagRows {
+            attn: AttnNag {
+                layout,
+                config: nag.config,
+            },
+            positive_rows: nag.positive_rows,
+        });
         let n_single = self.cfg.num_single_layers as i32;
         let img_offset = 3 * n_single;
         let txt_offset = img_offset + 6 * self.cfg.num_layers as i32;
@@ -1027,7 +1175,7 @@ impl ChromaTransformer {
                 for (i, block) in self.double_blocks.iter().enumerate() {
                     let temb = double_temb(i)?;
                     let (e, h) =
-                        block.forward(&hidden, &encoder, &temb, rope, mask_ref, attention)?;
+                        block.forward(&hidden, &encoder, &temb, rope, mask_ref, attention, nag)?;
                     encoder = e;
                     hidden = h;
                 }
@@ -1067,7 +1215,7 @@ impl ChromaTransformer {
                         let i = ctx.local_index;
                         let temb = double_temb(i)?;
                         block
-                            .forward(&hidden, &encoder, &temb, rope, mask_ref, attention)
+                            .forward(&hidden, &encoder, &temb, rope, mask_ref, attention, nag)
                             .map_err(|error| {
                                 Error::Msg(format!(
                                     "chroma block stream: double block {i} forward: {error}"
@@ -1080,12 +1228,12 @@ impl ChromaTransformer {
             }
         }
 
-        let mut joint = concatenate_axis(&[&encoder, &hidden], 1)?; // [B, S, inner]
+        let mut joint = join_rows(&encoder, &hidden, 1, nag)?; // [B, S, inner]
         match window {
             None => {
                 for (i, block) in self.single_blocks.iter().enumerate() {
                     let temb = rows(pooled, 3 * i as i32, 3)?;
-                    joint = block.forward(&joint, &temb, rope, mask_ref, attention)?;
+                    joint = block.forward(&joint, &temb, rope, mask_ref, attention, nag)?;
                 }
             }
             Some(window) => {
@@ -1120,7 +1268,7 @@ impl ChromaTransformer {
                         let i = ctx.local_index;
                         let temb = rows(pooled, 3 * i as i32, 3)?;
                         block
-                            .forward(&joint, &temb, rope, mask_ref, attention)
+                            .forward(&joint, &temb, rope, mask_ref, attention, nag)
                             .map_err(|error| {
                                 Error::Msg(format!(
                                     "chroma block stream: single block {i} forward: {error}"
@@ -1133,7 +1281,7 @@ impl ChromaTransformer {
         }
 
         // Drop the text tokens; pruned `norm_out` (shift, scale = pooled[-2:]); proj_out.
-        let hidden = seq_slice(&joint, st, joint.shape()[1] - st)?;
+        let (_, hidden) = split_rows(&joint, st, si, nag)?;
         let n = self.cfg.mod_index_len() as i32;
         let no = rows(pooled, n - 2, 2)?;
         let hidden = modulate(
@@ -1278,5 +1426,198 @@ impl AdaptableHost for ChromaTransformer {
             }
         }
         out
+    }
+}
+
+/// Normalized Attention Guidance (SW-7519): Chroma declares its packed rows and calls the shared op.
+/// Twin of `candle_gen_chroma::transformer::nag_tests`.
+#[cfg(test)]
+mod nag_tests {
+    use super::*;
+    use mlx_gen::testing::max_abs_diff;
+
+    fn config(phi: f32) -> NagConfig {
+        NagConfig {
+            negative_prompt: "blur".into(),
+            phi,
+            tau: 2.5,
+            alpha: 0.25,
+        }
+    }
+
+    fn values(x: &Array) -> Vec<f32> {
+        x.as_dtype(Dtype::Float32)
+            .unwrap()
+            .as_slice::<f32>()
+            .to_vec()
+    }
+
+    #[test]
+    fn nag_layout_labels_caption_branches() {
+        assert_eq!(
+            nag_layout(5, 16, 3).unwrap(),
+            NagLayout::joint([
+                NagSpan::positive(5),
+                NagSpan::target(16),
+                NagSpan::negative(3),
+            ])
+            .unwrap()
+        );
+        assert!(nag_layout(5, 16, 0).is_err());
+    }
+
+    #[test]
+    fn joined_rows_split_back_into_streams() {
+        let text = Array::from_slice(&(0..10).map(|v| v as f32).collect::<Vec<_>>(), &[1, 5, 2]);
+        let image = Array::from_slice(&[100f32, 101., 102., 103.], &[1, 2, 2]);
+        let layout = nag_layout(3, 2, 2).unwrap();
+        let cfg = config(4.0);
+        let nag = NagRows {
+            attn: AttnNag {
+                layout: &layout,
+                config: &cfg,
+            },
+            positive_rows: 3,
+        };
+        let joint = join_rows(&text, &image, 1, Some(nag)).unwrap();
+        assert_eq!(
+            values(&joint),
+            [0., 1., 2., 3., 4., 5., 100., 101., 102., 103., 6., 7., 8., 9.]
+        );
+        let (t, i) = split_rows(&joint, 5, 2, Some(nag)).unwrap();
+        assert_eq!(values(&t), values(&text));
+        assert_eq!(values(&i), values(&image));
+    }
+
+    fn tiny() -> (ChromaTransformerConfig, ChromaTransformer) {
+        let cfg = ChromaTransformerConfig {
+            in_channels: 4,
+            num_layers: 1,
+            num_single_layers: 1,
+            num_attention_heads: 2,
+            attention_head_dim: 8,
+            joint_attention_dim: 12,
+            axes_dims_rope: [2, 2, 4],
+            approximator_num_channels: 8,
+            approximator_hidden_dim: 16,
+            approximator_layers: 2,
+        };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/chroma_tiny_weights.safetensors");
+        let weights = Weights::from_file(&path).unwrap();
+        (cfg, ChromaTransformer::from_weights(weights, cfg).unwrap())
+    }
+
+    fn ids(rows: &[[f32; 3]]) -> Array {
+        let flat: Vec<f32> = rows.iter().flatten().copied().collect();
+        Array::from_slice(&flat, &[rows.len() as i32, 3])
+    }
+
+    /// The learned proof over the committed tiny diffusers fixture: NAG off is the ordinary forward
+    /// bit for bit; identical captions under one packed T5 mask reproduce the masked ordinary forward
+    /// (the mask reaches both branches); a real negative caption moves the image.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_guides_the_tiny_chroma_dit() {
+        let (cfg, model) = tiny();
+        let (p, n) = (3i32, 2i32);
+        let img_ids = ids(&[[0., 0., 0.], [0., 0., 1.], [0., 1., 0.], [0., 1., 1.]]);
+        let si = 4i32;
+        let zeros = |rows: i32| ids(&vec![[0f32; 3]; rows as usize]);
+        let draw = |shape: &[i32], seed: u64| {
+            let key = mlx_rs::random::key(seed).unwrap();
+            mlx_rs::random::normal::<f32>(shape, None, None, Some(&key)).unwrap()
+        };
+        let hidden = draw(&[1, si, cfg.in_channels as i32], 1);
+        let pos = draw(&[1, p, 12], 2);
+        let neg = draw(&[1, n, 12], 3);
+        let pooled = model
+            .pooled_temb(&Array::from_slice(&[0.5f32], &[1]))
+            .unwrap();
+        let rope = model.build_rope_table(&zeros(p), &img_ids).unwrap();
+        let pos_mask = Array::from_slice(&[1f32, 1., 0.], &[1, 3]);
+        let ones = Array::ones::<f32>(&[1, si]).unwrap();
+        let mask = ChromaTransformer::attention_mask2d(Some(
+            &concatenate_axis(&[&pos_mask, &ones], 1).unwrap(),
+        ))
+        .unwrap();
+        let plan = AttentionPlan::UNBOUNDED;
+        let on = config(4.0);
+
+        let ordinary = model
+            .forward_prepared(&hidden, &pos, &pooled, &rope, mask.as_ref(), plan, None)
+            .unwrap();
+        let off = model
+            .forward_guided(
+                &hidden,
+                &pos,
+                &pooled,
+                &rope,
+                mask.as_ref(),
+                plan,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(values(&off), values(&ordinary), "NAG off");
+
+        let rope_same = model
+            .build_rope_table(
+                &zeros(p),
+                &concatenate_axis(&[&img_ids, &zeros(p)], 0).unwrap(),
+            )
+            .unwrap();
+        let mask_same = ChromaTransformer::attention_mask2d(Some(
+            &crate::model::nag_full_mask(&pos_mask, si, &pos_mask).unwrap(),
+        ))
+        .unwrap();
+        let guide = Some(ChromaNag {
+            config: &on,
+            positive_rows: p,
+        });
+        let same = model
+            .forward_guided(
+                &hidden,
+                &concatenate_axis(&[&pos, &pos], 1).unwrap(),
+                &pooled,
+                &rope_same,
+                mask_same.as_ref(),
+                plan,
+                None,
+                guide,
+            )
+            .unwrap();
+        let d = max_abs_diff(&same, &ordinary);
+        assert!(d < 1e-4, "identical captions under one packed mask: {d}");
+
+        let rope_nag = model
+            .build_rope_table(
+                &zeros(p),
+                &concatenate_axis(&[&img_ids, &zeros(n)], 0).unwrap(),
+            )
+            .unwrap();
+        let guided = model
+            .forward_guided(
+                &hidden,
+                &concatenate_axis(&[&pos, &neg], 1).unwrap(),
+                &pooled,
+                &rope_nag,
+                None,
+                plan,
+                None,
+                guide,
+            )
+            .unwrap();
+        let unmasked = model
+            .forward_prepared(&hidden, &pos, &pooled, &rope, None, plan, None)
+            .unwrap();
+        assert!(
+            max_abs_diff(&guided, &unmasked) > 1e-4,
+            "NAG moves the image"
+        );
+
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::nag_tests::nag_guides_the_tiny_chroma_dit");
     }
 }

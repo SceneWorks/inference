@@ -12,6 +12,7 @@
 //! slices this v1 wires **txt2img + LoRA/LoKr**, including packed Q4/Q8 base tiers; ControlNet /
 //! IP-Adapter remain separate combinations.
 
+use candle_gen::gen_core;
 #[cfg(test)]
 use candle_gen::gen_core::Modality;
 use candle_gen::gen_core::ModelDescriptor;
@@ -93,6 +94,24 @@ impl ChromaVariant {
         crate::route_for(self).compute_descriptor()
     }
 }
+
+/// Normalized Attention Guidance (SW-7519) on a Chroma route: `true_cfg` is the CFG scale (`1.0`
+/// off), and NAG requires it off. The workspace bounds the second caption the text stream carries.
+/// Kept equal to `mlx_gen_chroma::config::nag_capability`.
+pub fn nag_capability(variant: ChromaVariant) -> gen_core::NagCapability {
+    gen_core::NagCapability::new(variant.default_true_cfg(), 1.0).with_workspace(NAG_WORKSPACE)
+}
+
+/// 24 heads x 128, a 4x MLP, T5-XXL rows of 4096, at most 512 caption tokens, f32 activations.
+pub const NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
+    hidden_size: 3072,
+    intermediate_size: 12_288,
+    text_embedding_width: 4096,
+    max_text_tokens: 512,
+    max_edit_text_tokens: 512,
+    activation_element_bytes: 4,
+    image_patch_edge: 16,
+};
 
 /// Static dims of `ChromaTransformer2DModel` (diffusers defaults — identical across the three
 /// variants; only the weights and sampling profile differ).
