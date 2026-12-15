@@ -1053,8 +1053,10 @@ fn shared_pag_span_is_bit_identical_to_the_retired_private_edit_split() {
                 let retired =
                     retired_edit_body_attention(&q, &k, &v, &reference, text, perturb, None)
                         .unwrap();
-                let shared =
-                    edit_body_attention(&q, &k, &v, &reference, text, perturb, None).unwrap();
+                let shared = __model_proof_output!(edit_body_attention(
+                    &q, &k, &v, &reference, text, perturb, None
+                ))
+                .unwrap();
                 let case = format!("{dtype:?} text {text} perturb {perturb}");
                 assert_eq!(retired.dims(), shared.dims(), "{case}");
                 assert_eq!(retired.dtype(), shared.dtype(), "{case}");

@@ -2971,7 +2971,10 @@ mod attention_layout_tests {
                         let (retired, shared) = with_attention_budget(budget, || {
                             (
                                 retired_attention_with_pag(&q, &k, &v, &r, HEADS, video).unwrap(),
-                                attention_with_pag(&q, &k, &v, &r, HEADS, video).unwrap(),
+                                __model_proof_output!(attention_with_pag(
+                                    &q, &k, &v, &r, HEADS, video
+                                ))
+                                .unwrap(),
                             )
                         });
                         let case =

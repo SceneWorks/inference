@@ -2867,8 +2867,11 @@ mod tests {
                 let case = format!("refs {ref_rows} {dtype:?} {:?}", plan.budget);
                 let (old_txt, old_img) =
                     retired_pag_prefix_composition(&heads, rq.as_ref(), noise, plan).unwrap();
-                let (new_txt, new_img) =
-                    joint_pag_attention(&heads, rq.as_ref(), noise, plan).unwrap();
+                let (new_txt, new_img) = __model_proof_output!(
+                    joint_pag_attention(&heads, rq.as_ref(), noise, plan),
+                    pair
+                )
+                .unwrap();
                 assert_eq!(old_txt.dims(), new_txt.dims(), "{case}");
                 assert_eq!(old_img.dims(), new_img.dims(), "{case}");
                 assert_eq!(old_img.dtype(), new_img.dtype(), "{case}");

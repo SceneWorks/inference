@@ -799,7 +799,9 @@ mod tests {
                             let out = if retired {
                                 retired_sdpa_planned_pag(&q, &k, &v, scale, prefix, None)
                             } else {
-                                sdpa_planned_pag(&q, &k, &v, scale, prefix, None)
+                                __model_proof_output!(sdpa_planned_pag(
+                                    &q, &k, &v, scale, prefix, None
+                                ))
                             };
                             (out.unwrap(), attention_execution_report())
                         };

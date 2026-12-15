@@ -1890,7 +1890,10 @@ mod tests {
                         (
                             retired_pag_prefix_composition(&q, &k, &v, bounds, placements, compute)
                                 .unwrap(),
-                            packed_attention_pag(&q, &k, &v, bounds, placements, compute).unwrap(),
+                            __model_proof_output!(packed_attention_pag(
+                                &q, &k, &v, bounds, placements, compute
+                            ))
+                            .unwrap(),
                         )
                     });
                     let case = format!("{compute:?} {budget:?} {bounds:?} {placements:?}");

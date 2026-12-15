@@ -4763,7 +4763,7 @@ mod pag_rows_tests {
                                 softmax_last_dim,
                                 budget,
                             );
-                            let shared = AttentionOp::attend_bhsd_pag(
+                            let shared = __model_proof_output!(AttentionOp::attend_bhsd_pag(
                                 &query,
                                 &k,
                                 &v,
@@ -4772,14 +4772,14 @@ mod pag_rows_tests {
                                 mask,
                                 softmax_last_dim,
                                 budget,
-                            );
-                            let through_attend = AttentionOp::attend(
+                            ));
+                            let through_attend = __model_proof_output!(AttentionOp::attend(
                                 AttnInputs::new(&query, &k, &v)
                                     .with_mask(mask.map_or(AttnMask::None, AttnMask::Additive)),
                                 AttnPolicy::dense()
                                     .with_plan(budget)
                                     .with_perturbation(AttnPerturbation::PagPrefix { prefix_len }),
-                            );
+                            ));
                             match retired {
                                 Ok(retired) => {
                                     let bits = |t: &Tensor| -> Vec<u64> {

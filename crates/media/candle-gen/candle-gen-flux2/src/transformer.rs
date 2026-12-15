@@ -2335,7 +2335,7 @@ mod tests {
                     let retired =
                         retired_pag_prefix_composition(&q, &k, &v, d, plan, text, declared_target)
                             .unwrap();
-                    let shared = joint_attention(
+                    let shared = __model_proof_output!(joint_attention(
                         &q,
                         &k,
                         &v,
@@ -2345,7 +2345,7 @@ mod tests {
                             text_rows: text,
                             target_rows: declared_target,
                         },
-                    )
+                    ))
                     .unwrap();
                     let case =
                         format!("text {text} target {target} refs {refs} {dtype:?} {budget}");

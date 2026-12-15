@@ -1604,7 +1604,10 @@ mod tests {
                 for prefix_len in [0, 4, s - 1] {
                     let retired =
                         retired_pag_attention_bhsd(&q, &k, &v, 0.5, prefix_len, plan).unwrap();
-                    let shared = pag_attention_bhsd(&q, &k, &v, 0.5, prefix_len, plan).unwrap();
+                    let shared = __model_proof_output!(pag_attention_bhsd(
+                        &q, &k, &v, 0.5, prefix_len, plan
+                    ))
+                    .unwrap();
                     let case = format!("{dtype:?} {:?} {prefix_len}", plan.budget);
                     assert_eq!(retired.dims(), shared.dims(), "{case}");
                     assert_eq!(retired.dtype(), shared.dtype(), "{case}");

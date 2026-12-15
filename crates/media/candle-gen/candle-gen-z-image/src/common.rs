@@ -1170,7 +1170,9 @@ mod tests {
                 for x_len in [None, Some(3), Some(total)] {
                     let retired =
                         retired_apply_attention_with_pag(&q, &k, &v, x_len, sdpa).unwrap();
-                    let shared = apply_attention_with_pag(&q, &k, &v, x_len, sdpa).unwrap();
+                    let shared =
+                        __model_proof_output!(apply_attention_with_pag(&q, &k, &v, x_len, sdpa))
+                            .unwrap();
                     let case = format!("{dtype:?} {:?} {x_len:?}", plan.budget);
                     assert_eq!(retired.dims(), shared.dims(), "{case}");
                     assert_eq!(retired.dtype(), shared.dtype(), "{case}");
