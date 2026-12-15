@@ -1889,4 +1889,98 @@ mod tests {
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED h3_image::dit::tests::image_denoiser_nag_matches_a_two_branch_oracle_across_tiers_adapters_and_stream");
     }
+
+    /// SW-F405 E2 on H3 Image: `phi = 0` or `alpha = 0` is the ordinary run. The generator's own
+    /// capabilities resolve such a config to no NAG, and the denoiser is then bound as
+    /// `generate_impl` binds it: nothing is appended, the same six forwards run, and the output is
+    /// bit-identical to a run without a config. An active config on the same request does change
+    /// the output, so the comparison can see NAG.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn image_denoiser_inactive_nag_is_bit_identical_to_nag_off() {
+        let scratch = tempfile::tempdir().unwrap();
+        let schedule = SigmaSchedule::h3_image_distilled().unwrap();
+        let dir = stage_dir(&scratch.path().join("dense"), None, false);
+        let capabilities = crate::h3_image::model::descriptor().capabilities;
+        let request = |nag: Option<(f32, f32)>| {
+            let mut req = mlx_gen::GenerationRequest {
+                prompt: "a lighthouse at dusk".into(),
+                width: 1024,
+                height: 1024,
+                count: 1,
+                ..Default::default()
+            };
+            req.features.nag = nag.map(|(phi, alpha)| NagConfig {
+                negative_prompt: "x".into(),
+                phi,
+                alpha,
+                ..Default::default()
+            });
+            req
+        };
+        let bits = |a: &Array| -> Vec<u32> {
+            let a = a.as_dtype(Dtype::Float32).unwrap();
+            a.as_slice::<f32>().iter().map(|v| v.to_bits()).collect()
+        };
+        for case in nag_cases() {
+            let label = case.label;
+            let image = wave(case.positive.num_packed_image_rows(), 96, 1.0);
+            let run = |nag: Option<&NagConfig>| {
+                let dit = MiniMaxH3ImageDit::load_dir(&dir, Dtype::Float32).unwrap();
+                let mut denoiser =
+                    ImageDenoiser::new(dit, case.positive.clone(), &case.context, schedule.clone())
+                        .unwrap();
+                if let Some(config) = nag {
+                    denoiser.bind_negative(&case.negative, config).unwrap();
+                }
+                let rows = denoiser.packed_rows();
+                let out = denoiser
+                    .denoise(&image, &CancelFlag::new(), &mut |_| {})
+                    .unwrap();
+                (out, rows, denoiser.forwards())
+            };
+
+            let off_request = request(None);
+            assert!(capabilities.resolve_nag(&off_request).unwrap().is_none());
+            let (off, off_rows, off_forwards) = run(None);
+            assert_eq!(off_rows, case.positive.seq_len(), "{label}");
+            assert_eq!(off_forwards, 6, "{label}");
+            let off_bits = bits(&off);
+
+            for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0), (0.0, 0.0)] {
+                let req = request(Some((phi, alpha)));
+                let resolved = capabilities.resolve_nag(&req).unwrap();
+                assert!(resolved.is_none(), "{label} phi={phi} alpha={alpha}");
+                assert!(
+                    req.active_nag().is_none(),
+                    "{label} phi={phi} alpha={alpha}"
+                );
+                let (out, rows, forwards) = run(resolved);
+                assert_eq!(
+                    (rows, forwards),
+                    (off_rows, off_forwards),
+                    "{label} phi={phi} alpha={alpha}: extra work"
+                );
+                assert!(
+                    bits(&out) == off_bits,
+                    "{label} phi={phi} alpha={alpha}: the output is not bit-identical to NAG off"
+                );
+            }
+
+            let req = request(Some((4.0, 0.25)));
+            let resolved = capabilities.resolve_nag(&req).unwrap();
+            assert!(resolved.is_some(), "{label}");
+            let (on, rows, forwards) = run(resolved);
+            assert!(rows > off_rows, "{label}");
+            assert_eq!(forwards, off_forwards, "{label}");
+            let moved = mlx_gen::testing::max_abs_diff_f32(&on, &off);
+            println!(
+                "{label}: inactive NAG bit-identical to NAG off; active NAG moved {moved:.3e}"
+            );
+            assert!(moved > 1e-3, "{label}: active NAG changed nothing");
+        }
+
+        crate::model_inference_device::record_model_inference_device();
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED h3_image::dit::tests::image_denoiser_inactive_nag_is_bit_identical_to_nag_off");
+    }
 }

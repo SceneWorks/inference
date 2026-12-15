@@ -236406,6 +236406,39 @@
     "package": "mlx-gen-minimax-h3",
     "target": "mlx_gen_minimax_h3",
     "target_kind": "lib",
+    "fqn": "h3_image::dit::tests::image_denoiser_inactive_nag_is_bit_identical_to_nag_off",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic 2-block 6-PDD-head dense H3-Image DiT, text-to-image and a NAG edit sharing the positive vision rows; phi 0 / alpha 0 resolved through the generator's own capabilities against NAG off, and an active config",
+    "configuration_source": "body-local construction",
+    "output_contract": "inactive NAG output bit-identical to NAG off with the same packed rows and forwards; active NAG moves the output; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/h3_image/dit.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/h3_image/dit.rs::h3_image::dit::tests::image_denoiser_inactive_nag_is_bit_identical_to_nag_off"
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "mlx_gen_minimax_h3",
+    "target_kind": "lib",
     "fqn": "h3_image::dit::tests::image_denoiser_pag_perturbs_only_generated_suffix_across_tiers_adapters_adaln_and_stream",
     "execution_role": "direct",
     "backend": "mlx",
