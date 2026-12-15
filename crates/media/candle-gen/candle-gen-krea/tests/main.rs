@@ -52,6 +52,9 @@ mod lossy_attention_job_real_weights;
 #[path = "low_res_start_real_weights.rs"]
 mod low_res_start_real_weights;
 
+#[path = "nag_render_real_weights.rs"]
+mod nag_render_real_weights;
+
 #[path = "nvfp4_adapters_real_weights.rs"]
 mod nvfp4_adapters_real_weights;
 

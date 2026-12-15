@@ -1189,6 +1189,19 @@ jobs:
         run: >-
           python3 scripts/ci/run_ci_collection.py -- python3 scripts/ci/test_suites.py audited-safe -- cargo test --locked --no-fail-fast -p candle-gen -p candle-gen-qwen-image-2-1 --features metal
           --test integration
+      # The audited raw NAG attention controls run automatically: both branches take Candle's Metal
+      # SDPA, each with its own keys' mask. Only the controls listed in safe_controls.json execute;
+      # every other candle-layers lib test compiles only. candle-layers maps to macos_metal.
+      - name: Test Candle Metal attention controls
+        if: >-
+          ${{ !cancelled() && steps.mlx_checkout.outcome == 'success'
+          && steps.mlx_versions.outcome == 'success' && steps.mlx_metal.outcome == 'success'
+          && steps.mlx_rust.outcome == 'success' && steps.mlx_prebuilt.outcome == 'success'
+          && steps.mlx_setup.outcome == 'success'
+          && env.CI_COLLECTION_RESOURCE_FAILURE != 'true' && env.CI_COLLECTION_NATIVE_FATAL != 'true' }}
+        run: >-
+          python3 scripts/ci/run_ci_collection.py -- python3 scripts/ci/test_suites.py audited-safe -- cargo test --locked --no-fail-fast -p candle-layers --features metal
+          --lib
       # Epic 16774 E3: the explicit device-harness package now shares the root SDK workspace
       # and Cargo.lock, preserving compiled dependency identity across SDK/capture and relocation.
       # Keep these named package lanes and target directory; --config matches the root profile.

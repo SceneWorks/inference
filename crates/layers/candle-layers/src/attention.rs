@@ -11,14 +11,15 @@
 //!   optimization (`attend_bhsd_key_prefix`).
 //! - MiniMax-H3 half-dtype `f32`-score materialized fallback (`attend_bhsd_f32_scores`, `SW-7091`).
 //! - Perturbed-Attention Guidance (`PagPrefix`) and Spatio-Temporal Guidance (`StgBypass`).
+//! - Normalized Attention Guidance over packed prompt branches (`AttnInputs::with_nag`, SW-7516).
 //! - Structured sparse dispatch seam (`Veda` with automatic dense fallback).
 //! - Block-diagonal `cu_seqlens` vision attention (`attend_windowed_cu_seqlens`) and 3-D `[H, S, D]`
 //!   attention (`attend_3d_hsd`).
 //! - Specialized exact numeric modes: GPT-OSS learnable per-head sinks (`attend_bhsd_sinks`),
 //!   Gemma-2 soft-cap (`attend_bhsd_softcap`), T5/UMT5 relative-position bias
 //!   (`attend_bhsd_rel_pos_bias`), MOSS-Image edit `bf16`-rounded eager
-//!   (`attend_bhsd_bf16_rounded`), and Z-Image Metal `candle_nn::ops::sdpa`
-//!   (`attend_bhsd_metal_sdpa`).
+//!   (`attend_bhsd_bf16_rounded`), and the Metal `candle_nn::ops::sdpa` that
+//!   [`AttnPolicy::metal_sdpa`] asks for (`attend_bhsd_metal_sdpa`).
 //! - LLM attention suite: dense/causal FlashAttention-2 (`attend_llm`), ragged varlen
 //!   FlashAttention-2 (`attend_llm_varlen`), zero-copy GQA folded matmul (`attend_llm_gqa`),
 //!   i32-safe tiled eager attention with sliding-window / additive-sliding masks, and CUDA
@@ -39,6 +40,7 @@ pub use gen_core::attention::{
     AttnMaskMode, AttnPerturbation, AttnPolicy, AttnScale, AttnSparseMode, KeyPrefixPlan,
     PagPrefixPlan, CONSTRAINED_ATTN_SCORES_BUDGET, VIDEO_ATTENTION_SCORE_ELEMENTS,
 };
+pub use gen_core::nag::AttnNag;
 
 use crate::{CandleError, Result};
 
@@ -133,6 +135,8 @@ pub struct AttnInputs<'a> {
     pub sinks: Option<&'a Tensor>,
     /// Optional additive relative-position bias `[1 | B, H, Sq, Sk]` (T5 / UMT5).
     pub rel_pos_bias: Option<&'a Tensor>,
+    /// Optional declaration that the rows pack a positive and a negative prompt branch.
+    pub nag: Option<AttnNag<'a>>,
 }
 
 impl<'a> AttnInputs<'a> {
@@ -145,6 +149,7 @@ impl<'a> AttnInputs<'a> {
             mask: AttnMask::None,
             sinks: None,
             rel_pos_bias: None,
+            nag: None,
         }
     }
 
@@ -163,6 +168,12 @@ impl<'a> AttnInputs<'a> {
     /// Attach a relative-position attention bias tensor.
     pub const fn with_rel_pos_bias(mut self, rel_pos_bias: &'a Tensor) -> Self {
         self.rel_pos_bias = Some(rel_pos_bias);
+        self
+    }
+
+    /// Declare packed positive and negative conditioning rows for Normalized Attention Guidance.
+    pub const fn with_nag(mut self, nag: AttnNag<'a>) -> Self {
+        self.nag = Some(nag);
         self
     }
 }
@@ -1175,6 +1186,9 @@ pub fn requested_opt_ins(
 }
 
 pub fn requested_lossy_attention() -> LossyAttentionOptIns {
+    if EXACT_SCOPE.get() {
+        return LossyAttentionOptIns::OFF;
+    }
     requested_opt_ins(
         in_int8_attention_scope().then(int8_attention_config),
         in_sol_attention_scope().then(sol_attention_config),
@@ -1194,6 +1208,28 @@ pub fn flash_attention_enabled() -> bool {
 
 thread_local! {
     static MATERIALIZED_SCOPE: Cell<u32> = const { Cell::new(0) };
+    static EXACT_SCOPE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Hide every lossy opt-in (thread scopes and the job switch) from this thread's attention calls
+/// until the guard drops. FlashAttention-2 is exact and stays available.
+pub(crate) fn enter_exact_attention() -> ExactAttentionScope {
+    ExactAttentionScope {
+        previous: EXACT_SCOPE.replace(true),
+        _thread_bound: std::marker::PhantomData,
+    }
+}
+
+#[must_use = "the exact-attention scope ends when this guard drops"]
+pub(crate) struct ExactAttentionScope {
+    previous: bool,
+    _thread_bound: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for ExactAttentionScope {
+    fn drop(&mut self) {
+        EXACT_SCOPE.set(self.previous);
+    }
 }
 
 pub fn with_materialized_attention<T>(f: impl FnOnce() -> T) -> T {
@@ -2098,6 +2134,9 @@ pub struct AttentionOp;
 impl AttentionOp {
     /// Unified entry point dispatching [`AttnInputs`] under [`AttnPolicy`].
     pub fn attend(inputs: AttnInputs<'_>, policy: AttnPolicy<'_>) -> Result<Tensor> {
+        if let Some(nag) = inputs.nag {
+            return crate::nag::attend(nag, inputs, policy);
+        }
         let head_dim = inputs.q.dims().last().copied().unwrap_or(0);
         let scale = effective_scale_f64(head_dim, policy.scale);
         let composable = crate::op_mode::any_composable(&[inputs.q, inputs.k, inputs.v]);
@@ -2180,7 +2219,18 @@ impl AttentionOp {
             let sk = inputs.k.dim(2)?;
             let (per_chunk, chunks_heads) =
                 policy.effective_head_chunks(b as u64, h as u64, sq as u64, sk as u64);
-            if chunks_heads {
+            if chunks_heads
+                && !launches_heads_whole(policy, || {
+                    takes_metal_sdpa(inputs, policy)
+                        || route_attention_kernel(
+                            inputs.q,
+                            inputs.k,
+                            inputs.v,
+                            inputs.mask.as_additive(),
+                        )
+                        .is_fused()
+                })
+            {
                 return Self::attend_head_chunked(inputs, policy, (per_chunk as usize).max(1));
             }
             chunk_probe::record_head_chunk_count(1);
@@ -2249,6 +2299,28 @@ impl AttentionOp {
                     composable_softmax,
                     policy.plan,
                 )
+            }
+            AttnKernelPreference::Auto
+            | AttnKernelPreference::FusedOnly
+            | AttnKernelPreference::AutoF32Scores
+                if takes_metal_sdpa(inputs, policy) =>
+            {
+                let (b, h, sq, _d) = inputs.q.dims4()?;
+                let sk = inputs.k.dim(2)?;
+                let mask = inputs
+                    .mask
+                    .as_additive()
+                    .map(|m| metal_sdpa_mask(m, inputs.q.dtype(), (b, h, sq, sk)))
+                    .transpose()?;
+                Ok(Self::attend_bhsd_metal_sdpa(
+                    inputs.q,
+                    inputs.k,
+                    inputs.v,
+                    mask.as_ref(),
+                    false,
+                    scale as f32,
+                    1.0,
+                )?)
             }
             AttnKernelPreference::Auto
             | AttnKernelPreference::FusedOnly
@@ -2936,9 +3008,9 @@ impl AttentionOp {
         Ok(output.to_dtype(v.dtype())?)
     }
 
-    /// Accelerated Metal SDPA via `candle_nn::ops::sdpa` (Z-Image Metal path), falling back to
-    /// differentiable composable attention whenever [`crate::op_mode::OpMode::Composable`] is
-    /// active or any operand is gradient-tracked.
+    /// Accelerated Metal SDPA via `candle_nn::ops::sdpa` ([`AttnPolicy::metal_sdpa`]), falling
+    /// back to differentiable composable attention whenever
+    /// [`crate::op_mode::OpMode::Composable`] is active or any operand is gradient-tracked.
     pub fn attend_bhsd_metal_sdpa(
         q: &Tensor,
         k: &Tensor,
@@ -3307,6 +3379,58 @@ impl AttentionOp {
     ) -> candle_core::Result<Tensor> {
         candle_quant_kernels::decode_attention(q, k, v, start, spec)
     }
+}
+
+/// Whether a call whose budget asks for head chunks runs as one launch anyway. Those chunks bound a
+/// score tensor that a fused kernel never builds. An explicit `head_chunk_size` is always obeyed.
+pub(crate) fn launches_heads_whole(policy: AttnPolicy<'_>, fused: impl FnOnce() -> bool) -> bool {
+    policy.head_chunk_size.is_none() && is_routed(policy) && fused()
+}
+
+/// Whether `policy` asks for Candle's Metal SDPA and this call can take it; see
+/// [`AttnPolicy::metal_sdpa`].
+pub(crate) fn takes_metal_sdpa(inputs: AttnInputs<'_>, policy: AttnPolicy<'_>) -> bool {
+    policy.metal_sdpa
+        && is_routed(policy)
+        && inputs.q.device().is_metal()
+        && match inputs.mask {
+            AttnMask::None => true,
+            // Candle applies a mask only on its full kernel, which needs more than eight query
+            // rows and no more query rows than keys. Its vector kernel drops the mask silently.
+            AttnMask::Additive(_) => matches!(
+                (inputs.q.dims(), inputs.k.dims()),
+                ([.., rows, _], [.., keys, _]) if *rows > 8 && rows <= keys
+            ),
+            _ => false,
+        }
+}
+
+/// The additive mask as Candle's Metal kernel reads it: in `dtype`, broadcast to `[B, H, Sq, Sk]`.
+/// The kernel binds the mask buffer from its first element and takes the key axis as dense, so a
+/// view that starts later or strides its keys is copied first. `contiguous()` would keep the offset.
+fn metal_sdpa_mask(
+    mask: &Tensor,
+    dtype: DType,
+    shape: (usize, usize, usize, usize),
+) -> Result<Tensor> {
+    let mask = mask.to_dtype(dtype)?;
+    let mask = if mask.layout().start_offset() != 0 || mask.stride().last() != Some(&1) {
+        mask.force_contiguous()?
+    } else {
+        mask
+    };
+    Ok(mask.broadcast_as(shape)?)
+}
+
+/// Whether `policy` lets the fused-kernel router choose the kernel.
+pub(crate) fn is_routed(policy: AttnPolicy<'_>) -> bool {
+    policy.softcap.is_none()
+        && matches!(
+            policy.kernel,
+            AttnKernelPreference::Auto
+                | AttnKernelPreference::FusedOnly
+                | AttnKernelPreference::AutoF32Scores
+        )
 }
 
 fn materialize_mask_bhsd(q: &Tensor, k: &Tensor, mask: AttnMask<'_>) -> Result<Option<Tensor>> {
@@ -4037,5 +4161,41 @@ mod gqa_fallback_tests {
             .to_scalar::<f32>()
             .unwrap();
         assert_eq!(diff, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod metal_sdpa_mask_tests {
+    use super::*;
+    use candle_core::Device;
+
+    /// A NAG branch or a head chunk hands the Metal arm a mask view that starts past the buffer's
+    /// first element, or one whose keys are strided; the kernel can read neither.
+    #[test]
+    fn metal_sdpa_mask_copies_views_the_kernel_cannot_read() {
+        let packed = Tensor::arange(0f32, 24., &Device::Cpu)
+            .unwrap()
+            .reshape((1, 1, 2, 12))
+            .unwrap();
+        let offset = packed.narrow(3, 5, 7).unwrap();
+        let strided = packed
+            .transpose(2, 3)
+            .unwrap()
+            .contiguous()
+            .unwrap()
+            .transpose(2, 3)
+            .unwrap();
+        for (case, view) in [("offset", offset), ("strided keys", strided)] {
+            let (rows, keys) = (view.dim(2).unwrap(), view.dim(3).unwrap());
+            let mask = metal_sdpa_mask(&view, DType::F32, (1, 3, rows, keys)).unwrap();
+            assert_eq!(mask.layout().start_offset(), 0, "{case}");
+            assert_eq!(mask.stride()[3], 1, "{case}");
+            let expected = view.broadcast_as((1, 3, rows, keys)).unwrap();
+            assert_eq!(
+                mask.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                expected.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                "{case}"
+            );
+        }
     }
 }

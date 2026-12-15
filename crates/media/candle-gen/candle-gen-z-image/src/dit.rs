@@ -9,16 +9,19 @@
 use std::sync::Arc;
 
 use candle_core::{DType, Device, Module, Result, Tensor, TensorId, D};
+use candle_gen::attention::{attend_nag, AttnInputs, AttnMask, AttnPolicy};
 use candle_gen::block_stack::{
     AttnPerturbationSerde, BlockGroupKind, BlockGroupLayout, BlockHookContext,
     BlockPerturbationAction, BlockPostResult, BlockStackConfig, BlockStackDiagnostics,
     BlockStackHooks, BlockStackLayout, CandleBlockStack, CandlePostBlockHook, CompositeBlockHooks,
     NoopBlockHooks,
 };
+use candle_gen::candle_layers::attention::AttentionOp;
 use candle_gen::gen_core;
 #[cfg(test)]
 use candle_gen::gen_core::attention_budget::AttentionBudget;
 use candle_gen::gen_core::attention_budget::AttentionPlan;
+use candle_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan, NagTextShift};
 use candle_gen::modulate::{adaln_chain_scale_only, adaln_scale_only, AdaLn, AdaLnChain};
 use candle_gen::op_mode::{with_op_mode, OpMode};
 use candle_gen::quant::{AdaptLinear, PackedWeightSidecars};
@@ -535,68 +538,24 @@ impl ZImageAttention {
         let scale = 1.0 / (self.head_dim as f64).sqrt();
         let context = match guidance {
             BlockGuidance::Ordinary(pag_x_len) => {
-                let ctx =
-                    crate::common::apply_attention_with_pag(&q, &k, &v, pag_x_len, |q, k, v| {
-                        self.attention_dispatch(q, k, v, attention_mask, scale, attention_plan)
-                    })?;
-                ctx.transpose(1, 2)?.reshape((b, seq_len, ()))?
+                crate::common::apply_attention_with_pag(&q, &k, &v, pag_x_len, |q, k, v| {
+                    self.attention_dispatch(q, k, v, attention_mask, scale, attention_plan)
+                })?
             }
             BlockGuidance::Nag(nag) => {
-                let pos_end = nag.image_tokens + nag.positive_caption_tokens;
-                let neg_len = seq_len - pos_end;
-                let pos = self.attention_dispatch(
-                    &q.narrow(2, 0, pos_end)?,
-                    &k.narrow(2, 0, pos_end)?,
-                    &v.narrow(2, 0, pos_end)?,
-                    attention_mask,
-                    scale,
-                    attention_plan,
-                )?;
-                // Main-stack ordering is image first, caption last in both branches. Reuse the
-                // same projected and rotated image rows in each SDPA invocation.
-                let branch = |x: &Tensor| {
-                    Tensor::cat(
-                        &[
-                            x.narrow(2, 0, nag.image_tokens)?,
-                            x.narrow(2, pos_end, neg_len)?,
-                        ],
-                        2,
-                    )
-                };
-                let neg = self.attention_dispatch(
-                    &branch(&q)?,
-                    &branch(&k)?,
-                    &branch(&v)?,
-                    nag.negative_mask.as_ref(),
-                    scale,
-                    attention_plan,
-                )?;
-                let image = candle_gen::sampler::normalized_attention_guidance_bhsd(
-                    &pos.narrow(2, 0, nag.image_tokens)?,
-                    &neg.narrow(2, 0, nag.image_tokens)?,
-                    &nag.config,
-                    attention_plan,
-                )?;
-                let caption = |x: &Tensor, len| {
-                    x.narrow(2, nag.image_tokens, len)?
-                        .transpose(1, 2)?
-                        .contiguous()?
-                        .reshape((b, len, self.n_heads * self.head_dim))
-                };
-                candle_gen::execution::policy(
-                    "z-image/nag/shared_image_target_rows",
-                    nag.image_tokens.into(),
-                );
-                Tensor::cat(
-                    &[
-                        image,
-                        caption(&pos, nag.positive_caption_tokens)?,
-                        caption(&neg, neg_len)?,
-                    ],
-                    1,
+                let mask = Self::additive_mask(attention_mask, q.dtype())?;
+                let inputs = AttnInputs::new(&q, &k, &v).with_nag(nag);
+                attend_nag(
+                    "z-image",
+                    match &mask {
+                        Some(mask) => inputs.with_mask(AttnMask::Additive(mask)),
+                        None => inputs,
+                    },
+                    self.attention_policy(attention_plan),
                 )?
             }
         };
+        let context = context.transpose(1, 2)?.reshape((b, seq_len, ()))?;
         Ok(self.to_out.forward(&context)?)
     }
 
@@ -613,6 +572,14 @@ impl ZImageAttention {
         self.to_out
             .visit_inference(&format!("{prefix}.to_out.0"), f)?;
         Ok(())
+    }
+
+    /// The policy of every non-training attention call, ordinary and NAG. `use_accelerated_attn`
+    /// asks the shared op for Candle's fused Metal SDPA, which it ignores off Metal.
+    fn attention_policy<'a>(&self, plan: AttentionPlan<'a>) -> AttnPolicy<'a> {
+        AttnPolicy::dense()
+            .with_plan(plan)
+            .with_metal_sdpa(self.use_accelerated_attn)
     }
 
     /// Attention dispatch. The Z-Image DiT **always** passes an attention mask (from `prepare_inputs`),
@@ -645,32 +612,20 @@ impl ZImageAttention {
                 )
             });
         }
+        // Off Metal, `attention_basic` keeps its softmax for gradient-tracked operands, which
+        // `AttentionOp::attend` would change.
         if self.use_accelerated_attn && q.device().is_metal() {
-            Ok(self.attention_metal(q, k, v, mask, scale)?)
-        } else {
-            self.attention_basic(q, k, v, mask, scale, attention_plan)
+            let mask = Self::additive_mask(mask, q.dtype())?;
+            let inputs = AttnInputs::new(q, k, v);
+            return AttentionOp::attend(
+                match &mask {
+                    Some(mask) => inputs.with_mask(AttnMask::Additive(mask)),
+                    None => inputs,
+                },
+                self.attention_policy(attention_plan),
+            );
         }
-    }
-
-    #[cfg_attr(not(feature = "metal"), allow(dead_code))]
-    fn attention_metal(
-        &self,
-        q: &Tensor,
-        k: &Tensor,
-        v: &Tensor,
-        mask: Option<&Tensor>,
-        scale: f64,
-    ) -> Result<Tensor> {
-        let sdpa_mask = self.prepare_sdpa_mask(mask, q, k.dim(2)?)?;
-        candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_metal_sdpa(
-            q,
-            k,
-            v,
-            sdpa_mask.as_ref(),
-            false,
-            scale as f32,
-            1.0,
-        )
+        self.attention_basic(q, k, v, mask, scale, attention_plan)
     }
 
     fn attention_basic(
@@ -704,20 +659,6 @@ impl ZImageAttention {
             (mask - 1.0)? * 1e9
         })
         .transpose()
-    }
-
-    fn prepare_sdpa_mask(
-        &self,
-        mask: Option<&Tensor>,
-        q: &Tensor,
-        k_len: usize,
-    ) -> Result<Option<Tensor>> {
-        Self::additive_mask(mask, q.dtype())?
-            .map(|mask| {
-                let (batch, _, queries, _) = q.dims4()?;
-                mask.broadcast_as((batch, self.n_heads, queries, k_len))
-            })
-            .transpose()
     }
 
     fn base_weight_bytes(&self) -> u64 {
@@ -1311,14 +1252,13 @@ pub struct ZImageTransformer2DModel {
 #[derive(Clone, Copy)]
 enum BlockGuidance<'a> {
     Ordinary(Option<usize>),
-    Nag(&'a PreparedNag),
+    Nag(AttnNag<'a>),
 }
 
+/// NAG declaration of the main-stack rows [image, positive caption, negative caption].
 struct PreparedNag {
     config: gen_core::NagConfig,
-    image_tokens: usize,
-    positive_caption_tokens: usize,
-    negative_mask: Option<Tensor>,
+    layout: NagLayout,
 }
 
 /// Request-owned geometry conditioning. RoPE tables and the refined caption stream are independent of
@@ -1342,6 +1282,70 @@ pub(crate) struct PreparedConditioning {
     /// `None` when the caption padding was trimmed ([`caption_padding_trim`]): every remaining key
     /// is valid. `Some` keeps the original key-padding mask.
     unified_attn_mask: Option<Tensor>,
+}
+
+impl PreparedConditioning {
+    /// Append the negative caption to this positive conditioning, so one main-stack pass carries
+    /// [image, positive caption, negative caption]. `shift` moves each caption's coordinates to the
+    /// shared image origin.
+    fn bind_negative(
+        mut self,
+        negative: Self,
+        shift: NagTextShift,
+        config: &gen_core::NagConfig,
+        rope_embedder: &RopeEmbedder,
+    ) -> candle_gen::Result<Self> {
+        let images = self.img_seq_len;
+        let (pos_len, neg_len) = (self.cap.dim(1)?, negative.cap.dim(1)?);
+        let caption_rope = |branch: &Self, length, shift| -> Result<(Tensor, Tensor)> {
+            if shift == 0 {
+                return Ok((
+                    branch.unified_cos.narrow(0, images, length)?,
+                    branch.unified_sin.narrow(0, images, length)?,
+                ));
+            }
+            let positions =
+                create_coordinate_grid((length, 1, 1), (1 + shift, 0, 0), branch.cap.device())?;
+            rope_embedder.forward(&positions)
+        };
+        let (pc, ps) = caption_rope(&self, pos_len, shift.positive)?;
+        let (nc, ns) = caption_rope(&negative, neg_len, shift.negative)?;
+        // The branch that does not move already has its image rows at the shared origin. Candle
+        // patchify produces only real image rows (no synthetic pad rows).
+        let image = if shift.positive == 0 {
+            &self
+        } else {
+            &negative
+        };
+        let cos = Tensor::cat(&[image.unified_cos.narrow(0, 0, images)?, pc, nc], 0)?;
+        let sin = Tensor::cat(&[image.unified_sin.narrow(0, 0, images)?, ps, ns], 0)?;
+        // A caption without a mask is all valid. Without any mask the fused kernels stay eligible.
+        if self.unified_attn_mask.is_some() || negative.unified_attn_mask.is_some() {
+            let batch = self.cap.dim(0)?;
+            let ones = |rows| Tensor::ones((batch, rows), DType::U8, self.cap.device());
+            let pos_mask = match &self.unified_attn_mask {
+                Some(mask) => mask.clone(),
+                None => ones(images + pos_len)?,
+            };
+            let neg_mask = match &negative.unified_attn_mask {
+                Some(mask) => mask.narrow(1, images, neg_len)?,
+                None => ones(neg_len)?,
+            };
+            self.unified_attn_mask = Some(Tensor::cat(&[pos_mask, neg_mask], 1)?);
+        }
+        self.unified_cos = cos;
+        self.unified_sin = sin;
+        self.cap = Tensor::cat(&[self.cap, negative.cap], 1)?;
+        self.nag = Some(PreparedNag {
+            config: config.clone(),
+            layout: NagLayout::joint([
+                NagSpan::target(images),
+                NagSpan::positive(pos_len),
+                NagSpan::negative(neg_len),
+            ])?,
+        });
+        Ok(self)
+    }
 }
 
 /// The exact key-padding rewrite of one prepared request (SW-6130): `Some(valid)` when every caption
@@ -2009,7 +2013,10 @@ impl ZImageTransformer2DModel {
         };
         let guidance_from_ctx = |ctx: &BlockHookContext<'_>| -> BlockGuidance<'_> {
             match nag {
-                Some(nag) => BlockGuidance::Nag(nag),
+                Some(nag) => BlockGuidance::Nag(AttnNag {
+                    layout: &nag.layout,
+                    config: &nag.config,
+                }),
                 None => BlockGuidance::Ordinary(match ctx.perturbation {
                     BlockPerturbationAction::Attention(AttnPerturbationSerde::PagPrefix {
                         prefix_len,
@@ -2320,7 +2327,7 @@ impl ZImageTransformer2DModel {
         nag: Option<&gen_core::NagConfig>,
         plan: AttentionPlan<'_>,
     ) -> candle_gen::Result<(PreparedConditioning, Option<PreparedConditioning>)> {
-        let mut pos = self.prepare_conditioning(latent, features, mask, plan)?;
+        let pos = self.prepare_conditioning(latent, features, mask, plan)?;
         let Some((neg_features, neg_mask)) = negative else {
             if nag.is_some() {
                 return Err(candle_gen::CandleError::Msg(
@@ -2333,40 +2340,11 @@ impl ZImageTransformer2DModel {
         let Some(config) = nag else {
             return Ok((pos, Some(neg)));
         };
-        let pos_padded = features.dim(1)?;
-        let neg_padded = neg_features.dim(1)?;
-        let max_padded = pos_padded.max(neg_padded);
         // Both image streams originally start at padded_caption_len+1. Translate each branch's
         // whole coordinate frame along time to the later origin; all its relative RoPE positions
-        // stay the same. Candle patchify produces only real image rows (no synthetic pad rows).
-        let common_image = if pos_padded >= neg_padded { &pos } else { &neg };
-        let images = pos.img_seq_len;
-        let caption_rope = |branch: &PreparedConditioning, padded| -> Result<(Tensor, Tensor)> {
-            let length = branch.cap.dim(1)?;
-            let shift = max_padded - padded;
-            if shift == 0 {
-                return Ok((
-                    branch.unified_cos.narrow(0, images, length)?,
-                    branch.unified_sin.narrow(0, images, length)?,
-                ));
-            }
-            let positions =
-                create_coordinate_grid((length, 1, 1), (1 + shift, 0, 0), latent.device())?;
-            self.rope_embedder.forward(&positions)
-        };
-        let (pc, ps) = caption_rope(&pos, pos_padded)?;
-        let (nc, ns) = caption_rope(&neg, neg_padded)?;
-        let cos = Tensor::cat(&[common_image.unified_cos.narrow(0, 0, images)?, pc, nc], 0)?;
-        let sin = Tensor::cat(&[common_image.unified_sin.narrow(0, 0, images)?, ps, ns], 0)?;
-        pos.unified_cos = cos;
-        pos.unified_sin = sin;
-        pos.nag = Some(PreparedNag {
-            config: config.clone(),
-            image_tokens: images,
-            positive_caption_tokens: pos.cap.dim(1)?,
-            negative_mask: neg.unified_attn_mask,
-        });
-        pos.cap = Tensor::cat(&[pos.cap, neg.cap], 1)?;
+        // stay the same.
+        let shift = NagTextShift::later_origin(features.dim(1)?, neg_features.dim(1)?);
+        let pos = pos.bind_negative(neg, shift, config, &self.rope_embedder)?;
         Ok((pos, None))
     }
 
@@ -3759,6 +3737,139 @@ mod inference_tests {
             r2.is_err(),
             "a LoHa adapter must be rejected on the packed additive path"
         );
+    }
+}
+
+#[cfg(test)]
+mod nag_tests {
+    use super::*;
+
+    const IMAGES: usize = 4;
+
+    /// One branch as `prepare_conditioning` returns it, without the caption refiner: caption rows
+    /// are filled with `fill`, and `padded` places the image.
+    fn prepared(
+        rope: &RopeEmbedder,
+        rows: usize,
+        padded: usize,
+        fill: f32,
+        mask: Option<&[u8]>,
+    ) -> PreparedConditioning {
+        let dev = Device::Cpu;
+        let image = create_coordinate_grid((1, 2, 2), (padded + 1, 0, 0), &dev).unwrap();
+        let caption = create_coordinate_grid((rows, 1, 1), (1, 0, 0), &dev).unwrap();
+        let (cos, sin) = rope
+            .forward(&Tensor::cat(&[image, caption], 0).unwrap())
+            .unwrap();
+        let unified_attn_mask = mask.map(|mask| {
+            let mask = [&[1u8; IMAGES][..], mask].concat();
+            Tensor::from_vec(mask, (1, IMAGES + rows), &dev).unwrap()
+        });
+        PreparedConditioning {
+            geometry: (1, 16, 1, 4, 4),
+            owner: Arc::new(()),
+            dtype: DType::F32,
+            device: dev.location(),
+            orig_size: (1, 4, 4),
+            img_seq_len: IMAGES,
+            x_cos: cos.narrow(0, 0, IMAGES).unwrap(),
+            x_sin: sin.narrow(0, 0, IMAGES).unwrap(),
+            x_attn_mask: None,
+            cap: Tensor::full(fill, (1, rows, 3), &dev).unwrap(),
+            nag: None,
+            unified_cos: cos,
+            unified_sin: sin,
+            unified_attn_mask,
+        }
+    }
+
+    fn config() -> gen_core::NagConfig {
+        gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        }
+    }
+
+    fn rope() -> RopeEmbedder {
+        let cfg = Config::z_image_turbo();
+        RopeEmbedder::new(
+            cfg.rope_theta,
+            cfg.axes_dims.clone(),
+            cfg.axes_lens.clone(),
+            &Device::Cpu,
+            DType::F32,
+        )
+        .unwrap()
+    }
+
+    fn values(x: &Tensor) -> Vec<f32> {
+        let x = x.to_dtype(DType::F32).unwrap().flatten_all().unwrap();
+        x.to_vec1::<f32>().unwrap()
+    }
+
+    #[test]
+    fn nag_layout_labels_caption_branches() {
+        let rope = rope();
+        for (pos, neg) in [((3, 32), (35, 64)), ((35, 64), (3, 32)), ((5, 32), (7, 32))] {
+            let positive = prepared(&rope, pos.0, pos.1, 1.0, None);
+            let negative = prepared(&rope, neg.0, neg.1, 9.0, None);
+            let shift = NagTextShift::later_origin(pos.1, neg.1);
+            let joint = positive
+                .bind_negative(negative, shift, &config(), &rope)
+                .unwrap();
+            let expected = NagLayout::joint([
+                NagSpan::target(IMAGES),
+                NagSpan::positive(pos.0),
+                NagSpan::negative(neg.0),
+            ])
+            .unwrap();
+            assert_eq!(joint.nag.as_ref().unwrap().layout, expected);
+            assert!(joint.unified_attn_mask.is_none());
+            let captions = values(&joint.cap.narrow(2, 0, 1).unwrap());
+            assert_eq!(captions, [vec![1.0; pos.0], vec![9.0; neg.0]].concat());
+
+            // Every caption keeps the distance to the image that it has on its own.
+            let dev = Device::Cpu;
+            let origin = pos.1.max(neg.1) + 1;
+            let grid = |size, start| create_coordinate_grid(size, (start, 0, 0), &dev).unwrap();
+            let positions = [
+                grid((1, 2, 2), origin),
+                grid((pos.0, 1, 1), origin - pos.1),
+                grid((neg.0, 1, 1), origin - neg.1),
+            ];
+            let (cos, sin) = rope.forward(&Tensor::cat(&positions, 0).unwrap()).unwrap();
+            assert_eq!(values(&joint.unified_cos), values(&cos));
+            assert_eq!(values(&joint.unified_sin), values(&sin));
+        }
+    }
+
+    /// The packed mask keeps each caption's padding. A branch without a mask is all valid.
+    #[test]
+    fn nag_mask_packs_both_captions() {
+        let rope = rope();
+        let (holes, tail) = ([0u8, 1, 1], [1u8, 0]);
+        for (pos, neg) in [
+            (Some(&holes[..]), Some(&tail[..])),
+            (Some(&holes[..]), None),
+            (None, Some(&tail[..])),
+        ] {
+            let joint = prepared(&rope, 3, 32, 1.0, pos)
+                .bind_negative(
+                    prepared(&rope, 2, 32, 9.0, neg),
+                    NagTextShift::later_origin(32, 32),
+                    &config(),
+                    &rope,
+                )
+                .unwrap();
+            let mask = joint.unified_attn_mask.unwrap();
+            let expected = [
+                &[1u8; IMAGES][..],
+                pos.unwrap_or(&[1; 3]),
+                neg.unwrap_or(&[1; 2]),
+            ]
+            .concat();
+            assert_eq!(mask.to_vec2::<u8>().unwrap(), [expected]);
+        }
     }
 }
 

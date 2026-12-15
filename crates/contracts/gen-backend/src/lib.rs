@@ -13,11 +13,13 @@ pub mod tensor;
 pub mod train;
 
 pub use dtype::{promote_dtype, DType};
+pub use gen_core::attention_budget::AttentionPlan;
 pub use gen_core::exec_policy::{ExecPolicy, FuseRegion};
 pub use gen_core::layer_kit::{
     ActivationKind, ConvLayout, NormDtype, PatchOrder, QkNormPlacement, QkvPart, RopeDtype,
     RopeStyle, RotationAxes, SinusoidSpec,
 };
+pub use gen_core::nag::AttnNag;
 pub use gen_core::op_mode::OpMode;
 pub use layers::LayerBackend;
 pub use tensor::TensorBackend;
@@ -504,6 +506,29 @@ macro_rules! delegate_layer_backend {
                     v,
                     scale,
                     additive_mask,
+                )
+            }
+
+            #[inline]
+            fn sdpa_bhsd_nag(
+                &self,
+                q: &Self::Tensor,
+                k: &Self::Tensor,
+                v: &Self::Tensor,
+                scale: Option<f64>,
+                additive_mask: Option<&Self::Tensor>,
+                nag: $crate::AttnNag<'_>,
+                plan: $crate::AttentionPlan<'_>,
+            ) -> ::core::result::Result<Self::Tensor, Self::Error> {
+                <$inner as $crate::LayerBackend>::sdpa_bhsd_nag(
+                    &self.$field,
+                    q,
+                    k,
+                    v,
+                    scale,
+                    additive_mask,
+                    nag,
+                    plan,
                 )
             }
 
@@ -1140,6 +1165,33 @@ mod tests {
             Ok(q.clone())
         }
 
+        /// Encodes every argument in the returned shape.
+        fn sdpa_bhsd_nag(
+            &self,
+            q: &ShapeTensor,
+            k: &ShapeTensor,
+            v: &ShapeTensor,
+            scale: Option<f64>,
+            additive_mask: Option<&ShapeTensor>,
+            nag: AttnNag<'_>,
+            plan: AttentionPlan<'_>,
+        ) -> Result<ShapeTensor> {
+            Ok(ShapeTensor {
+                dims: vec![
+                    q.dims[2],
+                    k.dims[2],
+                    v.dims[3],
+                    scale.unwrap() as usize,
+                    additive_mask.unwrap().dims[3],
+                    nag.layout.target_rows(),
+                    nag.config.phi as usize,
+                    plan.budget.max_score_elements() as usize,
+                    usize::from(plan.is_cancelled()),
+                ],
+                dtype: q.dtype,
+            })
+        }
+
         fn patchify_2d(
             &self,
             x: &ShapeTensor,
@@ -1208,5 +1260,43 @@ mod tests {
         assert_eq!(heads.dims, vec![2, 8, 4, 32]);
         let merged = field_b.merge_heads(&heads).unwrap();
         assert_eq!(merged.dims, vec![2, 8, 128]);
+    }
+
+    #[test]
+    fn delegated_backend_forwards_sdpa_bhsd_nag() {
+        fn attend<B: LayerBackend<Tensor = ShapeTensor, Device = (), Error = Error>>(
+            backend: &B,
+        ) -> ShapeTensor {
+            let zeros = |shape: [usize; 4]| backend.zeros(&shape, DType::F32, &()).unwrap();
+            let layout = gen_core::nag::NagLayout::cached_prefix(3, 7, 2).unwrap();
+            let config = gen_core::NagConfig {
+                negative_prompt: "blur".into(),
+                phi: 6.0,
+                ..Default::default()
+            };
+            let cancel = CancelFlag::new();
+            cancel.cancel();
+            let budget =
+                gen_core::attention_budget::AttentionBudget::from_score_elements(4096, false);
+            backend
+                .sdpa_bhsd_nag(
+                    &zeros([1, 4, 7, 16]),
+                    &zeros([1, 4, 12, 16]),
+                    &zeros([1, 4, 12, 24]),
+                    Some(5.0),
+                    Some(&zeros([1, 1, 1, 12])),
+                    AttnNag {
+                        layout: &layout,
+                        config: &config,
+                    },
+                    AttentionPlan::budgeted(budget).with_cancel(&cancel),
+                )
+                .unwrap()
+        }
+
+        let expected = vec![7, 12, 24, 5, 12, 7, 6, 4096, 1];
+        assert_eq!(attend(&ShapeBackend::default()).dims, expected);
+        assert_eq!(attend(&TupleDelegatedBackend::default()).dims, expected);
+        assert_eq!(attend(&FieldDelegatedBackend::default()).dims, expected);
     }
 }

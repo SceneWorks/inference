@@ -170,6 +170,11 @@ pub struct AttnPolicy<'a> {
     pub softcap: Option<f32>,
     /// Whether materialized/eager paths enforce signed 32-bit element indexing bounds.
     pub i32_guard: bool,
+    /// Ask Candle for its fused Metal SDPA kernel. Honoured on a Metal device for calls the router
+    /// chooses a kernel for (`Auto`, `FusedOnly`, `AutoF32Scores`, no softcap) with no mask, or with
+    /// an additive one when there are more than eight query rows and no more query rows than keys;
+    /// every other call, and MLX, ignores it.
+    pub metal_sdpa: bool,
 }
 
 impl AttnPolicy<'static> {
@@ -186,6 +191,7 @@ impl AttnPolicy<'static> {
             scale: AttnScale::Default,
             softcap: None,
             i32_guard: true,
+            metal_sdpa: false,
         }
     }
 }
@@ -210,6 +216,7 @@ impl<'a> AttnPolicy<'a> {
             scale: self.scale,
             softcap: self.softcap,
             i32_guard: self.i32_guard,
+            metal_sdpa: self.metal_sdpa,
         }
     }
 
@@ -229,6 +236,7 @@ impl<'a> AttnPolicy<'a> {
             scale: self.scale,
             softcap: self.softcap,
             i32_guard: self.i32_guard,
+            metal_sdpa: self.metal_sdpa,
         }
     }
 
@@ -248,6 +256,7 @@ impl<'a> AttnPolicy<'a> {
             scale: self.scale,
             softcap: self.softcap,
             i32_guard: self.i32_guard,
+            metal_sdpa: self.metal_sdpa,
         }
     }
 
@@ -364,6 +373,12 @@ impl<'a> AttnPolicy<'a> {
     /// Enable or disable the signed 32-bit element-index chunking guard.
     pub const fn with_i32_guard(mut self, i32_guard: bool) -> Self {
         self.i32_guard = i32_guard;
+        self
+    }
+
+    /// Ask for Candle's fused Metal SDPA kernel; see [`Self::metal_sdpa`].
+    pub const fn with_metal_sdpa(mut self, metal_sdpa: bool) -> Self {
+        self.metal_sdpa = metal_sdpa;
         self
     }
 
@@ -772,11 +787,13 @@ mod tests {
         assert_eq!(default_policy.scale, AttnScale::Default);
         assert_eq!(default_policy.softcap, None);
         assert!(default_policy.i32_guard);
+        assert!(!default_policy.metal_sdpa);
 
         let budget = AttentionBudget::from_score_elements(32 * 1024 * 1024, false);
         let built = AttnPolicy::dense()
             .with_budget(budget)
             .with_eval_per_chunk(true)
+            .with_metal_sdpa(true)
             .with_cancel(&cancel)
             .with_chunk_axis(AttnChunkAxis::HeadsRecomputed)
             .with_mask_mode(AttnMaskMode::SlidingCausal { window: 512 })
@@ -803,6 +820,7 @@ mod tests {
         assert_eq!(built.scale, AttnScale::Explicit(0.125));
         assert_eq!(built.softcap, Some(50.0));
         assert!(!built.i32_guard);
+        assert!(built.metal_sdpa);
 
         let replanned = built.with_plan(AttentionPlan::budgeted(AttentionBudget::CONSTRAINED));
         assert_eq!(
@@ -811,6 +829,8 @@ mod tests {
         );
         assert!(!replanned.is_cancelled());
         assert_eq!(replanned.softcap, Some(50.0));
+        assert!(replanned.metal_sdpa);
+        assert!(replanned.with_maybe_cancel(None).metal_sdpa);
     }
 
     #[test]

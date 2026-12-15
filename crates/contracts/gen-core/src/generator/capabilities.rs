@@ -777,10 +777,13 @@ impl Capabilities {
             .map(|phase| phase.guidance)
             .collect();
         let pag_active = req.effective_pag()?.is_some_and(|pag| pag.scale > 0.0);
-        crate::resolve_nag(
+        crate::resolve_nag_guided(
             self.nag.as_ref(),
             Some(config),
             req.guidance,
+            // The support gate refuses a `true_cfg` the route does not read. Until then it must not
+            // count as CFG off.
+            req.true_cfg.filter(|_| self.supports_true_cfg),
             &phases,
             pag_active,
         )

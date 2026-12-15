@@ -19,10 +19,12 @@ use crate::loader::{
 };
 use crate::nvfp4_dit::{BlockLeaf, DitPlan};
 use crate::quant::QLinear;
-use candle_gen::attention::repeat_kv_bshd;
+use candle_gen::attention::{attend_nag, repeat_kv_bshd, AttnInputs, AttnPolicy};
+use candle_gen::gen_core::attention::AttnChunkAxis;
 #[cfg(test)]
 use candle_gen::gen_core::attention_budget::AttentionBudget;
 use candle_gen::gen_core::attention_budget::AttentionPlan;
+use candle_gen::gen_core::nag::AttnNag;
 use candle_gen::quant::AdaptLinear;
 use candle_gen::train::projection::FrozenProjectionPack;
 
@@ -31,66 +33,7 @@ use candle_gen::train::projection::FrozenProjectionPack;
 #[derive(Clone, Copy)]
 pub(super) enum BlockGuidance<'a> {
     Ordinary(Option<usize>),
-    Nag(NagTokenLayout<'a>),
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct NagTokenLayout<'a> {
-    pub config: &'a candle_gen::gen_core::NagConfig,
-    pub image_start: usize,
-    pub target_start: usize,
-    pub negative_start: usize,
-}
-
-impl NagTokenLayout<'_> {
-    fn attend(
-        self,
-        q: &Tensor,
-        k: &Tensor,
-        v: &Tensor,
-        scale: f64,
-        plan: AttentionPlan<'_>,
-    ) -> candle_gen::Result<Tensor> {
-        let Self {
-            config,
-            image_start,
-            target_start,
-            negative_start,
-        } = self;
-        let (batch, heads, length, head_dim) = q.dims4()?;
-        let attend = |query_start: usize, query_end: usize, key_start: usize, key_end: usize| {
-            sdpa_planned(
-                &q.narrow(2, query_start, query_end - query_start)?,
-                &k.narrow(2, key_start, key_end - key_start)?,
-                &v.narrow(2, key_start, key_end - key_start)?,
-                scale,
-                plan,
-            )
-        };
-        // Bidirectional attention is invariant under the joint permutation of keys and values.
-        // These views therefore share projected image keys/values without copying either branch.
-        let positive = attend(0, negative_start, 0, negative_start)?;
-        let negative = attend(target_start, length, image_start, length)?;
-        let target_len = negative_start - target_start;
-        let flatten = |x: &Tensor| {
-            x.transpose(1, 2)?
-                .contiguous()?
-                .reshape((batch, x.dim(2)?, heads * head_dim))
-        };
-        let guided = candle_gen::sampler::normalized_attention_guidance_bhsd(
-            &positive.narrow(2, target_start, target_len)?,
-            &negative.narrow(2, 0, target_len)?,
-            config,
-            plan,
-        )?;
-        let parts = [
-            flatten(&positive.narrow(2, 0, target_start)?)?,
-            guided,
-            flatten(&negative.narrow(2, target_len, length - negative_start)?)?,
-        ];
-        candle_gen::execution::policy("krea/nag/shared_image_target_rows", target_len.into());
-        Ok(Tensor::cat(&parts, 1)?)
-    }
+    Nag(AttnNag<'a>),
 }
 
 fn plan_from_budget(budget: usize) -> AttentionPlan<'static> {
@@ -607,9 +550,15 @@ impl GatedAttention {
         let k = k.transpose(1, 2)?;
         let v = v.transpose(1, 2)?;
         let o = match guidance {
-            BlockGuidance::Nag(layout) => layout.attend(&q, &k, &v, self.scale, attention_plan)?,
+            BlockGuidance::Nag(nag) => attend_nag(
+                "krea",
+                AttnInputs::new(&q, &k, &v).with_nag(nag),
+                AttnPolicy::dense()
+                    .with_plan(attention_plan)
+                    .with_chunk_axis(AttnChunkAxis::Heads),
+            )?,
             BlockGuidance::Ordinary(perturb_after_prefix) => {
-                let o = if candle_gen::op_mode::is_composable_mode()
+                if candle_gen::op_mode::is_composable_mode()
                     || q.track_op()
                     || k.track_op()
                     || v.track_op()
@@ -653,10 +602,10 @@ impl GatedAttention {
                         }
                         None => sdpa_planned(&q, &k, &v, self.scale, attention_plan)?,
                     }
-                };
-                o.transpose(1, 2)?.contiguous()?.reshape((b, s, nh * hd))?
+                }
             }
         };
+        let o = o.transpose(1, 2)?.contiguous()?.reshape((b, s, nh * hd))?;
 
         // Sigmoid gate the attention output, then the shared output projection.
         let gated =

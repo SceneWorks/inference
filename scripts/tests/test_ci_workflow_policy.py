@@ -1617,6 +1617,29 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         self.assertIn('--test integration', run)
         self.assertNotIn('--ignored', run)
 
+    def test_raw_metal_nag_attention_controls_run_automatically(self) -> None:
+        root = WORKFLOW.parents[2]
+        controls = json.loads((root / 'scripts/ci/safe_controls.json').read_text(encoding='utf-8'))['controls']
+        entries = [control for control in controls if control['package'] == 'candle-layers' and 'metal' in control.get('features', [])]
+        self.assertEqual(
+            sorted(entry['test'] for entry in entries),
+            [
+                'nag::tests::metal_sdpa_masks_a_text_first_negative_branch_at_its_own_keys',
+                'nag::tests::metal_sdpa_request_runs_both_nag_branches_through_metal_sdpa',
+            ],
+        )
+        for entry in entries:
+            self.assertEqual((entry['kind'], entry['target'], entry['protocol']), ('lib', 'candle_layers', 'libtest'))
+            self.assertEqual(entry['platforms'], ['darwin'])
+            self.assertEqual(entry['features'], ['metal'])
+            self.assertEqual(entry['source'], 'crates/layers/candle-layers/src/nag.rs')
+        job = yaml.safe_load(WORKFLOW.read_text(encoding='utf-8'))['jobs']['macos-metal']
+        run = next(step['run'] for step in job['steps'] if step.get('name') == 'Test Candle Metal attention controls')
+        self.assertIn('test_suites.py audited-safe -- cargo test', run)
+        self.assertIn('-p candle-layers --features metal', run)
+        self.assertIn('--lib', run)
+        self.assertNotIn('--ignored', run)
+
     def test_macos_metal_builds_one_target_generation_without_cargo_clean(self) -> None:
         # Until 2026-08-23 this lane ran `cargo clean` twice mid-job because the full-debuginfo test
         # graph grew `target/` to 35 GB. Each clean discarded the cache-restored `pmetal-mlx-sys`
@@ -1657,10 +1680,11 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             "Test LLM+audio macOS bundle",
             "Clippy Candle Metal packages",
             "Test Candle Metal reduce pins",
+            "Test Candle Metal attention controls",
         ]
         indices = [names.index(name) for name in order]
         self.assertEqual(indices, sorted(indices))
-        automatic = steps[names.index(order[-1])]["run"]
+        automatic = steps[names.index("Test Candle Metal reduce pins")]["run"]
         self.assertIn("audited-safe -- cargo test", automatic)
         self.assertIn("--test integration", automatic)
         manual = yaml.safe_load((WORKFLOW.parent / "model-test-suites.yml").read_text(encoding="utf-8"))

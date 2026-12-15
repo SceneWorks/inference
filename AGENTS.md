@@ -59,6 +59,8 @@ constants. Preserve existing public crate names, provider IDs, serialized fields
 and weight keys unless making an explicit compatibility change. Keep contract
 crates tensor-neutral. Compose media providers through family/platform catalogs;
 do not introduce `inventory` registrations, global loaders, or force-link anchors.
+Add Normalized Attention Guidance (NAG) to a model by following the module docs of
+`crates/contracts/gen-core/src/nag.rs`; `scripts/check_attention_op.py` rejects private copies.
 Review authors and remediation work must also follow the repository-wide
 [code-review finding reference convention](CONTRIBUTING.md#code-review-finding-references).
 

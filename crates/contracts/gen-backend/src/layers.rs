@@ -6,9 +6,11 @@
 //! Candle CUDA BF16 fused AdaLN vs MLX eager modulation, FlashAttention-2 / budgeted SDPA vs
 //! MLX `AttentionOp`) while preserving bit-identical per-backend numerics.
 
+use gen_core::attention_budget::AttentionPlan;
 use gen_core::layer_kit::{
     ActivationKind, ConvLayout, NormDtype, PatchOrder, RopeDtype, RopeStyle, RotationAxes,
 };
+use gen_core::nag::AttnNag;
 
 use crate::tensor::TensorBackend;
 
@@ -135,6 +137,26 @@ pub trait LayerBackend: TensorBackend {
         scale: Option<f64>,
         additive_mask: Option<&Self::Tensor>,
     ) -> Result<Self::Tensor, Self::Error>;
+
+    /// [`Self::sdpa_bhsd`] over packed positive and negative conditioning, guided as `nag` declares
+    /// (see [`gen_core::nag`]). The result has the rows of `q` in their packed order.
+    ///
+    /// `plan` carries the family's attention budget and cancel flag. `additive_mask` covers the
+    /// packed rows and describes padding only. A backend without an override refuses the call.
+    #[allow(clippy::too_many_arguments)]
+    fn sdpa_bhsd_nag(
+        &self,
+        q: &Self::Tensor,
+        k: &Self::Tensor,
+        v: &Self::Tensor,
+        scale: Option<f64>,
+        additive_mask: Option<&Self::Tensor>,
+        nag: AttnNag<'_>,
+        plan: AttentionPlan<'_>,
+    ) -> Result<Self::Tensor, Self::Error> {
+        let _ = (q, k, v, scale, additive_mask, nag, plan);
+        Err(gen_core::Error::Unsupported("NAG is unsupported on this layer backend".into()).into())
+    }
 
     /// Two-layer dense MLP `down(act(up(x)))`.
     fn feed_forward(

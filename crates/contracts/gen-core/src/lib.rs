@@ -82,6 +82,7 @@ pub mod control;
 pub mod convrot_int8;
 pub mod driver;
 pub mod multistream;
+pub mod nag;
 pub use driver::{
     run_driver_slices, DriverEvaluationKind, DriverHistoryPolicy, DriverRefusalReasons,
     DriverRunState, DriverStepInfo, DriverSupport, FamilyDriver, GlobalRngTrajectoryGate,
@@ -125,11 +126,12 @@ pub use feature::{
     HookPointMetadata, HookTiming, InertPhaseSplitFeature, KreaMultiphaseFeature,
     LowResStartExecutionReport, LowResStartFeature, LowResStartMemoryProfile,
     LowResStartQualificationReport, LowResStartQualityMetrics, LowResStartSpec,
-    LowResStartTraceSummary, LowResStartWorkProfile, PagFeature, Pass0ConditioningRequirement,
-    PhaseTransitionAction, ResolvedLowResStartPlan, TrajectoryObserverFeature, TransitionResidency,
-    WanExpertSwitchFeature, LOW_RES_START_ENDPOINT_ESTIMATOR_ID,
-    LOW_RES_START_PREVIOUS_ESTIMATOR_ID, LOW_RES_START_RECIPE_ID,
-    LOW_RES_START_TRANSITION_ARITHMETIC_ID, LOW_RES_START_TRANSITION_DOMAIN,
+    LowResStartTraceSummary, LowResStartWorkProfile, NagFeature, PagFeature,
+    Pass0ConditioningRequirement, PhaseTransitionAction, ResolvedLowResStartPlan,
+    TrajectoryObserverFeature, TransitionResidency, WanExpertSwitchFeature,
+    LOW_RES_START_ENDPOINT_ESTIMATOR_ID, LOW_RES_START_PREVIOUS_ESTIMATOR_ID,
+    LOW_RES_START_RECIPE_ID, LOW_RES_START_TRANSITION_ARITHMETIC_ID,
+    LOW_RES_START_TRANSITION_DOMAIN,
 };
 pub mod flux3;
 pub mod generator;
@@ -561,7 +563,8 @@ pub use transform::{
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use gen_core_nag_policy::{
-    resolve_nag, NagCapability, NagConfig, NagExecutionReport, NagPolicyError, NagWorkspace,
+    resolve_nag, resolve_nag_guided, NagCapability, NagConfig, NagExecutionReport, NagGuidance,
+    NagPolicyError, NagWorkspace, NAG_COMBINE_ROWS,
 };
 
 pub mod pag;

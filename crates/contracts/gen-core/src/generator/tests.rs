@@ -2548,6 +2548,88 @@ fn non_finite_guidance_and_true_cfg_are_rejected() {
         .is_ok());
 }
 
+#[test]
+fn nag_resolution_reads_true_cfg_only_where_the_route_does() {
+    let request = |guidance, true_cfg| GenerationRequest {
+        guidance,
+        true_cfg,
+        features: FeatureParams {
+            nag: Some(crate::NagConfig {
+                negative_prompt: "blur".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..base_req()
+    };
+    let route = |nag, supports_true_cfg| Capabilities {
+        supports_guidance: true,
+        supports_true_cfg,
+        nag: Some(nag),
+        ..caps()
+    };
+
+    let distilled = route(
+        crate::NagCapability::new(1.0, 1.0).with_embedded_guidance(),
+        true,
+    );
+    for true_cfg in [None, Some(1.0)] {
+        let req = request(Some(3.5), true_cfg);
+        assert!(distilled.resolve_nag(&req).unwrap().is_some());
+        distilled.validate_request("m", &req).unwrap();
+    }
+    let err = distilled
+        .resolve_nag(&request(Some(3.5), Some(4.0)))
+        .unwrap_err();
+    assert!(matches!(err, Error::Msg(_)), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "NAG requires CFG off throughout the denoise trajectory"
+    );
+
+    // A default of 3.5 is active CFG. An off `true_cfg` hides it only where the route reads it.
+    let cfg = crate::NagCapability::new(3.5, 1.0);
+    let req = request(None, Some(1.0));
+    assert!(route(cfg, true).resolve_nag(&req).unwrap().is_some());
+    assert!(route(cfg, false).resolve_nag(&req).is_err());
+    // An unsupported `true_cfg` keeps its own typed refusal.
+    assert!(matches!(
+        route(cfg, false)
+            .validate_request("m", &request(Some(1.0), Some(4.0)))
+            .unwrap_err(),
+        Error::Unsupported(message) if message.contains("true_cfg is not supported")
+    ));
+}
+
+#[test]
+fn negative_conditioning_prompt_prefers_active_nag() {
+    let request = |phi, negative_prompt: Option<&str>| GenerationRequest {
+        negative_prompt: negative_prompt.map(Into::into),
+        features: FeatureParams {
+            nag: Some(crate::NagConfig {
+                negative_prompt: "blur".into(),
+                phi,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..base_req()
+    };
+    let active = request(4.0, Some("cfg"));
+    assert!(active.active_nag().is_some());
+    for cfg_on in [false, true] {
+        assert_eq!(active.negative_conditioning_prompt(cfg_on), Some("blur"));
+    }
+
+    // Inactive NAG leaves the request exactly as it would be without it.
+    let inactive = request(0.0, Some("cfg"));
+    assert!(inactive.active_nag().is_none());
+    assert_eq!(inactive.negative_conditioning_prompt(false), None);
+    assert_eq!(inactive.negative_conditioning_prompt(true), Some("cfg"));
+    let unset = request(0.0, None);
+    assert_eq!(unset.negative_conditioning_prompt(true), Some(""));
+}
+
 // ---- Prompted audio editing (sc-12847) -------------------------------------------------
 
 /// An audio-edit capability surface: admits the `AudioEdit` kind and advertises two modes.

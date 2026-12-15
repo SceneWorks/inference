@@ -438,7 +438,23 @@ fn hook4_removing_structural_precondition_flips_applicability_with_zero_table_ed
         .iter()
         .any(|r| r.code == FeatureInapplicabilityCode::MissingPagCapability));
 
-    // 7. Removing Reference conditioning flips hires_fix off with MissingProducedReferenceSupport.
+    // 7. Declaring a NAG capability on the denoiser flips nag on.
+    assert!(!base_apps["nag"].applicable);
+    assert_eq!(
+        base_apps["nag"]
+            .reasons
+            .iter()
+            .map(|r| r.code)
+            .collect::<Vec<_>>(),
+        [FeatureInapplicabilityCode::MissingNagCapability]
+    );
+    let mut with_nag = base.clone();
+    if let ModelBinding::FamilyModel(ref mut spec) = with_nag.structure.denoiser {
+        spec.nag = Some(crate::NagCapability::new(0.0, 0.0));
+    }
+    assert!(features.evaluate_route_record(&with_nag)["nag"].applicable);
+
+    // 8. Removing Reference conditioning flips hires_fix off with MissingProducedReferenceSupport.
     let mut no_ref = base.clone();
     no_ref.structure.conditioning.kinds.clear();
     let no_ref_apps = features.evaluate_route_record(&no_ref);
@@ -448,7 +464,7 @@ fn hook4_removing_structural_precondition_flips_applicability_with_zero_table_ed
         .iter()
         .any(|r| r.code == FeatureInapplicabilityCode::MissingProducedReferenceSupport));
 
-    // 8. Enabling multiphase_denoise or expert_switching flips those features on automatically.
+    // 9. Enabling multiphase_denoise or expert_switching flips those features on automatically.
     let mut with_phases = base.clone();
     if let ModelBinding::FamilyModel(ref mut spec) = with_phases.structure.denoiser {
         spec.supports_multiphase_denoise = true;

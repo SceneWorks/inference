@@ -12,7 +12,7 @@ This is a pure source scan (no build, no GPU). Comments, string/char literals, `
 `#[cfg(all(..., test, ...))]` items are masked out before scanning so tests and documentation
 never false-positive.
 
-Three classes of regressions are rejected:
+Four classes of regressions are rejected:
 1. `mlx-raw-sdpa`: raw `scaled_dot_product_attention(` or `ScaledDotProductAttentionMask` outside
    `crates/layers/mlx-layers/src/attention.rs`.
 2. `candle-raw-sdpa`: raw calls or `use`-imports of `candle_nn::ops::sdpa` / `ops::sdpa`,
@@ -23,6 +23,11 @@ Three classes of regressions are rejected:
    before and after a non-callback `softmax_axis(` / `softmax_last_dim(` / `ops::softmax(` /
    bare `softmax(` call inside the same production function) outside the two canonical
    `AttentionOp` files and the explicit, staleness-checked allowlist below.
+4. `private-nag`: a private copy of Normalized Attention Guidance (SW-7516). A family declares its
+   rows with `gen_core::nag::NagLayout`; only the two `nag.rs` files beside the `AttentionOp` files
+   split the branches and reduce them. Rules 1-3 still apply to those two files, and this rule
+   applies to the `AttentionOp` files. A copy has to read `phi` out of the resolved `NagConfig`,
+   so that read is refused even when no NAG name is reused.
 """
 
 from __future__ import annotations
@@ -37,6 +42,17 @@ ROOT = Path(__file__).resolve().parents[1]
 MLX_OWNER = "crates/layers/mlx-layers/src/attention.rs"
 CANDLE_OWNER = "crates/layers/candle-layers/src/attention.rs"
 CANONICAL_OWNERS = frozenset({MLX_OWNER, CANDLE_OWNER})
+
+# The only production code that may split NAG branches and reduce them.
+NAG_OWNERS = frozenset(
+    {
+        "crates/layers/candle-layers/src/nag.rs",
+        "crates/layers/mlx-layers/src/nag.rs",
+    }
+)
+# Records the applied controls in the execution receipt, so it may read `phi`. Not otherwise exempt.
+NAG_RECEIPT = "crates/media/mlx-gen/src/nag.rs"
+NAG_CONTRACT = "crates/contracts/gen-core/src/nag.rs"
 
 SCAN_SUBTREES = ("crates/media", "crates/llm", "crates/layers")
 IGNORED_DIR_PARTS = frozenset({"vendor", "tests", "examples", "benches", "target", ".git"})
@@ -128,6 +144,28 @@ CANDLE_GLOBAL_BANS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|\buse\s+candle_quant_kernels::\{[^;]*\bdecode_attention::"
             r"(?:decode_attention\b|\{[^;]*\bdecode_attention\b)"
         ),
+    ),
+)
+
+# Names of a private NAG implementation.
+NAG_BANS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("normalized_attention_guidance", re.compile(r"\bnormalized_attention_guidance\w*")),
+    ("NagOps", re.compile(r"\bNagOps\b")),
+    ("guided_target", re.compile(r"\bguided_target\b")),
+    ("private NAG layout type", re.compile(r"\b(?:struct|enum|type)\s+Nag\w*Layout\b")),
+    ("NAG branch ranges", re.compile(r"\bNag(?:Branch|Output)\b")),
+)
+# Reads of `phi`: field access, shorthand destructuring, and renamed destructuring. Constructors
+# (`NagConfig { phi: 7.0, .. }`) do not match.
+NAG_PHI_BANS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (".phi", re.compile(r"\.\s*phi\b")),
+    (
+        "NagConfig { phi }",
+        re.compile(r"\bNagConfig\s*\{(?:[^{}]*,)?\s*(?:ref\s+)?phi\s*[,}]"),
+    ),
+    (
+        "let NagConfig { phi: .. }",
+        re.compile(r"\bNagConfig\s*\{[^{}]*\bphi\b[^{}]*\}\s*(?:=(?!=)|:(?!:))"),
     ),
 )
 
@@ -395,8 +433,20 @@ def iter_production_rust_files(root: Path = ROOT) -> list[Path]:
     return files
 
 
+def _private_nag_violations(rel: str, mask: str) -> list[str]:
+    if rel in NAG_OWNERS:
+        return []
+    bans = NAG_BANS if rel == NAG_RECEIPT else NAG_BANS + NAG_PHI_BANS
+    return [
+        f"{rel}:{_line_number(mask, m.start())}: [private-nag] forbidden `{label}` - declare a "
+        f"`gen_core::nag::NagLayout` and use `AttentionOp`; see `{NAG_CONTRACT}`"
+        for label, pattern in bans
+        for m in pattern.finditer(mask)
+    ]
+
+
 def check(root: Path = ROOT) -> list[str]:
-    """Scan `root` for raw backend SDPA calls and manual SDPA regressions outside `AttentionOp`."""
+    """Scan `root` for raw SDPA, manual SDPA and private NAG outside their shared owners."""
     violations: list[str] = []
     matched_fn_allowlist: set[tuple[str, str]] = set()
     existing_files: set[str] = set()
@@ -404,11 +454,12 @@ def check(root: Path = ROOT) -> list[str]:
     for path in iter_production_rust_files(root):
         rel = path.relative_to(root).as_posix()
         existing_files.add(rel)
-        if rel in CANONICAL_OWNERS:
-            continue
-
         text = path.read_text(encoding="utf-8")
         mask = rust_production_mask(text)
+
+        violations.extend(_private_nag_violations(rel, mask))
+        if rel in CANONICAL_OWNERS:
+            continue
 
         # 1. Hard ban: MLX raw SDPA outside crates/layers/mlx-layers/src/attention.rs.
         for label, pattern in MLX_GLOBAL_BANS:

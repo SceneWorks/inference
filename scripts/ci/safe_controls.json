@@ -291,6 +291,36 @@
       "reason": "312 raw rank-5/6 sum/mean/min/max/argmin/argmax and strided-index comparisons on synthetic f32 values; tensor views, scalar scaling and readback only. No learned model/module/layer, inference path, backward or optimizer executes."
     },
     {
+      "package": "candle-layers",
+      "kind": "lib",
+      "target": "candle_layers",
+      "test": "nag::tests::metal_sdpa_request_runs_both_nag_branches_through_metal_sdpa",
+      "source": "crates/layers/candle-layers/src/nag.rs",
+      "protocol": "libtest",
+      "platforms": [
+        "darwin"
+      ],
+      "features": [
+        "metal"
+      ],
+      "reason": "Raw NAG attention on synthetic f32 q/k/v and 1/0 key masks: Candle's Metal SDPA kernel per branch, the NAG reducer, and readback against the same kernel on hand-sliced rows. No learned model/module/layer, weights, backward or optimizer executes."
+    },
+    {
+      "package": "candle-layers",
+      "kind": "lib",
+      "target": "candle_layers",
+      "test": "nag::tests::metal_sdpa_masks_a_text_first_negative_branch_at_its_own_keys",
+      "source": "crates/layers/candle-layers/src/nag.rs",
+      "protocol": "libtest",
+      "platforms": [
+        "darwin"
+      ],
+      "features": [
+        "metal"
+      ],
+      "reason": "Raw NAG attention on synthetic f32 q/k/v and 1/0 key masks: Candle's Metal SDPA kernel per branch, the NAG reducer, and readback against the same kernel on hand-sliced rows. No learned model/module/layer, weights, backward or optimizer executes."
+    },
+    {
       "package": "sceneworks-gen-cv",
       "kind": "lib",
       "target": "sceneworks_gen_cv",

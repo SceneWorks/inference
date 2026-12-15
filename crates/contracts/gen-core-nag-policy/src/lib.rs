@@ -2,6 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Target rows combined at once in float32, on both backends.
+///
+/// The strip bounds the scratch memory of the reduction and gives a cancellation point. 128 is fixed
+/// for the routes whose earlier output must be reproduced (Krea, Z-Image); it is not tuned for
+/// video. On Candle the strip bounds only the reduction, because attention runs whole. On MLX each
+/// strip costs two attention calls and one synchronous `eval`, so a 32,760-row video target means
+/// 256 evals per layer per step.
+pub const NAG_COMBINE_ROWS: usize = 128;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "AuthoredNagConfig")]
 pub struct NagConfig {
@@ -51,6 +60,11 @@ impl Default for NagConfig {
 }
 
 impl NagConfig {
+    pub const PHI_MAX: f32 = 20.0;
+    pub const TAU_MIN: f32 = 0.01;
+    pub const TAU_MAX: f32 = 20.0;
+    pub const ALPHA_MAX: f32 = 1.0;
+
     /// Check the authored JSON numbers before converting them to the engine's float32 dtype.
     pub fn from_authored(
         negative_prompt: String,
@@ -80,17 +94,17 @@ impl NagConfig {
         alpha: f64,
         tau_floor: f64,
     ) -> Result<(), NagPolicyError> {
-        if !(0.0..=20.0).contains(&phi) {
+        if !(0.0..=f64::from(Self::PHI_MAX)).contains(&phi) {
             return Err(NagPolicyError::Invalid(
                 "nag.phi must be finite and in [0,20]",
             ));
         }
-        if !(tau_floor..=20.0).contains(&tau) {
+        if !(tau_floor..=f64::from(Self::TAU_MAX)).contains(&tau) {
             return Err(NagPolicyError::Invalid(
                 "nag.tau must be finite and in [0.01,20]",
             ));
         }
-        if !(0.0..=1.0).contains(&alpha) {
+        if !(0.0..=f64::from(Self::ALPHA_MAX)).contains(&alpha) {
             return Err(NagPolicyError::Invalid(
                 "nag.alpha must be finite and in [0,1]",
             ));
@@ -114,7 +128,7 @@ impl NagConfig {
             f64::from(self.phi),
             f64::from(self.tau),
             f64::from(self.alpha),
-            f64::from(0.01_f32),
+            f64::from(Self::TAU_MIN),
         )?;
         if self.is_active() && self.negative_prompt.trim().is_empty() {
             return Err(NagPolicyError::Invalid(
@@ -196,7 +210,7 @@ impl NagWorkspace {
         let text = negative_tokens
             .saturating_mul(text_width)
             .saturating_mul(bytes);
-        let reducer = target.min(128) * hidden * 8 * 4;
+        let reducer = target.min(NAG_COMBINE_ROWS as u64) * hidden * 8 * 4;
         packed
             .saturating_add(text)
             .saturating_add(reducer)
@@ -204,13 +218,39 @@ impl NagWorkspace {
     }
 }
 
+/// What the request's `guidance` number means on a route.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NagGuidance {
+    /// `guidance` is classifier-free guidance, and so is `true_cfg` where the route reads it.
+    #[default]
+    Cfg,
+    /// `guidance` is a distilled embedding, a network input. Only `true_cfg` is classifier-free
+    /// guidance.
+    Embedded,
+}
+
+impl NagGuidance {
+    /// Whether this is [`NagGuidance::Cfg`], which is left out of the serialized capability.
+    pub const fn is_cfg(&self) -> bool {
+        matches!(self, Self::Cfg)
+    }
+}
+
+/// NAG support of one route.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NagCapability {
+    /// Classifier-free guidance when the request sets none: the route's default `guidance`, or its
+    /// default `true_cfg` with [`NagGuidance::Embedded`].
     pub default_guidance: f32,
+    /// The value that turns classifier-free guidance off.
     pub cfg_off_guidance: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<NagWorkspace>,
+    /// Which request numbers are classifier-free guidance.
+    #[serde(default, skip_serializing_if = "NagGuidance::is_cfg")]
+    pub guidance: NagGuidance,
 }
 
 impl NagCapability {
@@ -219,11 +259,34 @@ impl NagCapability {
             default_guidance,
             cfg_off_guidance,
             workspace: None,
+            guidance: NagGuidance::Cfg,
         }
     }
     pub const fn with_workspace(mut self, workspace: NagWorkspace) -> Self {
         self.workspace = Some(workspace);
         self
+    }
+    /// Declare that `guidance` is a distilled embedding. Both numbers given to [`Self::new`] then
+    /// describe `true_cfg`.
+    pub const fn with_embedded_guidance(mut self) -> Self {
+        self.guidance = NagGuidance::Embedded;
+        self
+    }
+
+    /// Whether these request values leave classifier-free guidance off. This is the only such test.
+    ///
+    /// Every supplied value that is classifier-free guidance must be off: two different values are
+    /// refused instead of guessing which one the route reads. If the request supplies none, the
+    /// route's default decides.
+    pub fn cfg_is_off(&self, guidance: Option<f32>, true_cfg: Option<f32>) -> bool {
+        let guidance = guidance.filter(|_| self.guidance.is_cfg());
+        if guidance.is_none() && true_cfg.is_none() {
+            return self.default_guidance == self.cfg_off_guidance;
+        }
+        guidance
+            .into_iter()
+            .chain(true_cfg)
+            .all(|value| value == self.cfg_off_guidance)
     }
 }
 
@@ -252,11 +315,34 @@ impl std::fmt::Display for NagPolicyError {
 }
 impl std::error::Error for NagPolicyError {}
 
-/// Resolve CFG using the actual per-phase inherited guidance, including a Raw model's nonzero default.
+/// [`resolve_nag_guided`] for a request without `true_cfg`.
 pub fn resolve_nag<'a>(
     capability: Option<&NagCapability>,
     config: Option<&'a NagConfig>,
     guidance: Option<f32>,
+    phase_guidance: &[Option<f32>],
+    pag_active: bool,
+) -> Result<Option<&'a NagConfig>, NagPolicyError> {
+    resolve_nag_guided(
+        capability,
+        config,
+        guidance,
+        None,
+        phase_guidance,
+        pag_active,
+    )
+}
+
+/// Decide whether NAG runs, for the engine, the API and the worker. `Ok(None)` means the ordinary
+/// path.
+///
+/// Classifier-free guidance must be off in every phase. A phase without its own `guidance` inherits
+/// the request's, and then the route's default. Pass `true_cfg` only if the route reads it.
+pub fn resolve_nag_guided<'a>(
+    capability: Option<&NagCapability>,
+    config: Option<&'a NagConfig>,
+    guidance: Option<f32>,
+    true_cfg: Option<f32>,
     phase_guidance: &[Option<f32>],
     pag_active: bool,
 ) -> Result<Option<&'a NagConfig>, NagPolicyError> {
@@ -268,15 +354,14 @@ pub fn resolve_nag<'a>(
         return Ok(None);
     }
     let capability = capability.ok_or(NagPolicyError::Unsupported)?;
-    let guidance = guidance.unwrap_or(capability.default_guidance);
-    let cfg_active = if phase_guidance.is_empty() {
-        guidance != capability.cfg_off_guidance
+    let cfg_off = if phase_guidance.is_empty() {
+        capability.cfg_is_off(guidance, true_cfg)
     } else {
         phase_guidance
             .iter()
-            .any(|phase| phase.unwrap_or(guidance) != capability.cfg_off_guidance)
+            .all(|phase| capability.cfg_is_off(phase.or(guidance), true_cfg))
     };
-    if cfg_active {
+    if !cfg_off {
         return Err(NagPolicyError::Invalid(
             "NAG requires CFG off throughout the denoise trajectory",
         ));
@@ -346,5 +431,146 @@ mod tests {
             serde_json::to_value(NagCapability::new(3.5, 0.0)).unwrap(),
             serde_json::json!({"defaultGuidance":3.5,"cfgOffGuidance":0.0})
         );
+    }
+
+    fn active() -> NagConfig {
+        NagConfig {
+            negative_prompt: "blur".into(),
+            ..Default::default()
+        }
+    }
+
+    const CFG_ON: NagPolicyError =
+        NagPolicyError::Invalid("NAG requires CFG off throughout the denoise trajectory");
+
+    #[test]
+    fn embedded_guidance_checks_true_cfg_only() {
+        let config = active();
+        let resolve = |route: NagCapability, guidance, true_cfg, phases: &[Option<f32>]| {
+            resolve_nag_guided(
+                Some(&route),
+                Some(&config),
+                guidance,
+                true_cfg,
+                phases,
+                false,
+            )
+        };
+        let distilled = NagCapability::new(1.0, 1.0).with_embedded_guidance();
+        for phases in [&[][..], &[Some(3.5), None][..]] {
+            for (guidance, true_cfg, expected) in [
+                (Some(3.5), None, Ok(Some(&config))),
+                (Some(3.5), Some(1.0), Ok(Some(&config))),
+                (Some(3.5), Some(4.0), Err(CFG_ON)),
+                // An embedding that happens to equal the off value does not hide active CFG.
+                (Some(1.0), Some(4.0), Err(CFG_ON)),
+            ] {
+                assert_eq!(
+                    resolve(distilled, guidance, true_cfg, phases),
+                    expected,
+                    "{guidance:?} {true_cfg:?} {phases:?}"
+                );
+            }
+        }
+        assert_eq!(
+            resolve(NagCapability::new(1.0, 1.0), Some(3.5), None, &[]),
+            Err(CFG_ON)
+        );
+        // A route whose default `true_cfg` is on needs the request to turn it off.
+        let default_on = NagCapability::new(4.0, 1.0).with_embedded_guidance();
+        assert_eq!(resolve(default_on, Some(1.0), None, &[]), Err(CFG_ON));
+        assert_eq!(
+            resolve(default_on, Some(3.5), Some(1.0), &[]),
+            Ok(Some(&config))
+        );
+    }
+
+    #[test]
+    fn five_argument_resolve_accepts_embedded_guidance() {
+        let config = active();
+        let distilled = NagCapability::new(1.0, 1.0).with_embedded_guidance();
+        for phases in [&[][..], &[Some(2.0)][..]] {
+            assert_eq!(
+                resolve_nag(Some(&distilled), Some(&config), Some(3.5), phases, false),
+                Ok(Some(&config))
+            );
+        }
+    }
+
+    #[test]
+    fn cfg_routes_require_every_supplied_number_off() {
+        let route = NagCapability::new(4.0, 1.0);
+        for (guidance, true_cfg, off) in [
+            (None, None, false),
+            (None, Some(1.0), true),
+            (Some(1.0), None, true),
+            (Some(1.0), Some(1.0), true),
+            (Some(4.0), Some(1.0), false),
+            (Some(1.0), Some(4.0), false),
+            (Some(f32::NAN), Some(1.0), false),
+        ] {
+            assert_eq!(
+                route.cfg_is_off(guidance, true_cfg),
+                off,
+                "{guidance:?} {true_cfg:?}"
+            );
+        }
+        assert!(NagCapability::new(1.0, 1.0).cfg_is_off(None, None));
+
+        // A phase replaces the request's `guidance`, never its `true_cfg`.
+        let config = active();
+        for (guidance, true_cfg, phases, expected) in [
+            (Some(4.0), None, &[Some(1.0)][..], Ok(Some(&config))),
+            (Some(1.0), None, &[None, Some(4.0)][..], Err(CFG_ON)),
+            (None, Some(4.0), &[Some(1.0)][..], Err(CFG_ON)),
+            (None, Some(1.0), &[None][..], Ok(Some(&config))),
+        ] {
+            assert_eq!(
+                resolve_nag_guided(
+                    Some(&route),
+                    Some(&config),
+                    guidance,
+                    true_cfg,
+                    phases,
+                    false
+                ),
+                expected,
+                "{guidance:?} {true_cfg:?} {phases:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg_capability_wire_form_is_unchanged() {
+        let cfg = NagCapability::new(3.5, 0.0).with_workspace(NagWorkspace {
+            hidden_size: 8,
+            intermediate_size: 16,
+            text_embedding_width: 4,
+            max_text_tokens: 2,
+            max_edit_text_tokens: 3,
+            activation_element_bytes: 2,
+            image_patch_edge: 16,
+        });
+        let embedded = NagCapability::new(1.0, 1.0).with_embedded_guidance();
+        for (capability, wire) in [
+            (
+                cfg,
+                concat!(
+                    r#"{"defaultGuidance":3.5,"cfgOffGuidance":0.0,"workspace":{"hiddenSize":8,"#,
+                    r#""intermediateSize":16,"textEmbeddingWidth":4,"maxTextTokens":2,"#,
+                    r#""maxEditTextTokens":3,"activationElementBytes":2,"imagePatchEdge":16}}"#
+                ),
+            ),
+            (
+                embedded,
+                r#"{"defaultGuidance":1.0,"cfgOffGuidance":1.0,"guidance":"embedded"}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&capability).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_str::<NagCapability>(wire).unwrap(),
+                capability
+            );
+        }
     }
 }
