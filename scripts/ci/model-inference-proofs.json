@@ -188595,6 +188595,41 @@
     }
   },
   {
+    "package": "mlx-gen-flux",
+    "target": "mlx_gen_flux",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::nag_identical_caption_reproduces_the_unguided_render_and_a_distinct_one_guides",
+    "source": "crates/media/mlx-gen/mlx-gen-flux/src/transformer.rs",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "crates/media/mlx-gen/mlx-gen-flux/src/transformer.rs :: source-local seeded full-width FLUX.1 linears (one joint + one single block) and seeded latents/captions",
+    "configuration_source": "original body/helper construction preserved verbatim",
+    "output_contract": "original assertions preserved; actual selected-stream readback; late body completion after required work",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "no_default_features": false,
+    "cargo_target_metadata": {
+      "name": "mlx_gen_flux",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "required_environment": [],
+    "reachable_helper_trace": [
+      "crates/media/mlx-gen/mlx-gen-flux/src/transformer.rs RandomLinears::transformer -> FluxTransformer::forward_injected_memory_windowed_pag"
+    ],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux/src/transformer.rs@sha256:5847b525a0b34e855bab68f125ee35eec119d146155c59e4b8c09e1e9cff9982::transformer::tests::nag_identical_caption_reproduces_the_unguided_render_and_a_distinct_one_guides; positive source lineage from own candidate+case scan",
+      "requirements": []
+    }
+  },
+  {
     "package": "mlx-gen-flux2",
     "target": "integration",
     "target_kind": "test",
