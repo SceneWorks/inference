@@ -825,6 +825,13 @@ impl ImageDenoiser {
         Ok(())
     }
 
+    fn attn_nag(&self) -> Option<AttnNag<'_>> {
+        self.negative.as_ref().map(|negative| AttnNag {
+            layout: &negative.layout,
+            config: &negative.config,
+        })
+    }
+
     /// Rows every block runs over: the layout's, then a bound negative caption's.
     pub(crate) fn packed_rows(&self) -> i32 {
         self.tables.cos.shape()[0]
@@ -925,13 +932,16 @@ impl ImageDenoiser {
             Some(m) => m,
             None => self.cache.modulation(layer)?,
         };
-        block.forward_bounded(
+        block.forward_bounded_guided(
             hidden,
             modulation,
             adaln,
             &self.dit.rope,
             &self.tables,
             self.bounded_attention(),
+            None,
+            self.attn_nag()
+                .map_or(BlockGuidance::Ordinary(None), BlockGuidance::Nag),
         )
     }
 
@@ -1022,11 +1032,8 @@ impl ImageDenoiser {
         let mut packed = vec![&self.text_rows, &image];
         packed.extend(self.negative.as_ref().map(|negative| &negative.rows));
         let x = concatenate_axis(&packed, 1)?;
-        let guidance = |layer: usize| match &self.negative {
-            Some(negative) => BlockGuidance::Nag(AttnNag {
-                layout: &negative.layout,
-                config: &negative.config,
-            }),
+        let guidance = |layer: usize| match self.attn_nag() {
+            Some(nag) => BlockGuidance::Nag(nag),
             None => BlockGuidance::Ordinary(
                 perturbed_layers
                     .contains(&(layer as u32))
@@ -1772,6 +1779,14 @@ mod tests {
                 assert!(diff < 1e-4, "{tier} {} block {layer}: {diff}", case.label);
                 let moved = mlx_gen::testing::max_abs_diff_f32(&p_target, &n_target);
                 assert!(moved > 1e-2, "{tier} {} block {layer}: {moved}", case.label);
+                // The per-block diagnostic runs the same guided block as the whole forward.
+                let direct = guided.block_forward(step, layer, &hidden, None).unwrap();
+                let diff = mlx_gen::testing::max_abs_diff_f32(&direct, &got);
+                assert!(
+                    diff < 1e-5,
+                    "{tier} {} block_forward {layer}: {diff}",
+                    case.label
+                );
                 hidden = got;
             }
 
