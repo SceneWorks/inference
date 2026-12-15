@@ -284,6 +284,7 @@ fn dfr_ab_fast_motion_records_detail_retention() {
         audio_ctx: &audio_ctx,
         negative_video_ctx: None,
         negative_audio_ctx: None,
+        nag: None,
         variant: TransformerVariant::Distilled,
         audio_pos: &audio_pos,
     };

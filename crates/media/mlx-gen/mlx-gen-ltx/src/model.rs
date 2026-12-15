@@ -86,7 +86,7 @@ use crate::positions::{
 };
 use crate::text_encoder::LtxTextEncoder;
 use crate::tokenizer::{GemmaAssets, Ltx25Tokenizer, LtxTokenizer};
-use crate::transformer::{AvDiT, Precision};
+use crate::transformer::{AvDiT, LtxNagText, Precision};
 use crate::upsampler::LatentUpsampler;
 use crate::vae::LtxVideoVae;
 use crate::vocoder::LtxVocoder;
@@ -289,6 +289,8 @@ struct StagedTextConditioning {
     audio: Array,
     negative_video: Option<Array>,
     negative_audio: Option<Array>,
+    /// The NAG negative prompt's video context of a distilled render with active NAG (SW-7522).
+    nag: Option<LtxNagText>,
 }
 
 /// The LTX-2.5-only components which turn the shared 2.3 A/V shell into the declared 2.5

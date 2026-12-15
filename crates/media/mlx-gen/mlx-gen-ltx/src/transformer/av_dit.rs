@@ -416,6 +416,7 @@ impl AvDiT {
             rope_epoch,
             perturbation,
             None,
+            None,
         )
     }
 
@@ -436,8 +437,9 @@ impl AvDiT {
         rope_epoch: Option<u64>,
         perturbation: AvPerturbation,
         adapter_scales: Option<&ScaleContext<'_>>,
+        nag: Option<LtxVideoNag<'_>>,
     ) -> Result<(Array, Array)> {
-        let (v_vel, a_vel, _) = self.forward_controlled_with_hooks(
+        let (v_vel, a_vel, _) = self.forward_av_with_hooks(
             video_latent,
             video_timestep,
             video_context,
@@ -452,6 +454,7 @@ impl AvDiT {
             rope_epoch,
             perturbation,
             adapter_scales,
+            nag,
             None,
             &mut mlx_gen::block_stack::NoopBlockHooks,
         )?;
@@ -484,6 +487,53 @@ impl AvDiT {
     where
         H: mlx_gen::block_stack::BlockStackHooks<(Array, Array)>,
     {
+        self.forward_av_with_hooks(
+            video_latent,
+            video_timestep,
+            video_context,
+            video_mask,
+            video_positions,
+            audio_latent,
+            audio_timestep,
+            audio_context,
+            audio_mask,
+            audio_positions,
+            video_keyframes_mask,
+            rope_epoch,
+            perturbation,
+            adapter_scales,
+            None,
+            stack_config,
+            hooks,
+        )
+    }
+
+    /// [`Self::forward_controlled_with_hooks`] with optional NAG on the video text
+    /// cross-attention (SW-7522). Audio text attention is never guided.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_av_with_hooks<H>(
+        &self,
+        video_latent: &Array,
+        video_timestep: &Array,
+        video_context: &Array,
+        video_mask: Option<&Array>,
+        video_positions: &Array,
+        audio_latent: &Array,
+        audio_timestep: &Array,
+        audio_context: &Array,
+        audio_mask: Option<&Array>,
+        audio_positions: &Array,
+        video_keyframes_mask: Option<&Array>,
+        rope_epoch: Option<u64>,
+        perturbation: AvPerturbation,
+        adapter_scales: Option<&ScaleContext<'_>>,
+        nag: Option<LtxVideoNag<'_>>,
+        stack_config: Option<mlx_gen::block_stack::BlockStackConfig>,
+        hooks: &mut H,
+    ) -> Result<(Array, Array, mlx_gen::block_stack::BlockStackDiagnostics)>
+    where
+        H: mlx_gen::block_stack::BlockStackHooks<(Array, Array)>,
+    {
         let vp = self.video.prepare(
             video_latent,
             video_timestep,
@@ -503,7 +553,11 @@ impl AvDiT {
             adapter_scales,
         )?;
         let (vx0, ax0) = (vp.x.clone(), ap.x.clone());
-        let (va, aa) = (vp.args(video_mask), ap.args(audio_mask));
+        let video_nag = prepare_video_nag(nag, &vp.context, vp.x.shape()[1])?;
+        let (va, aa) = (
+            vp.args(video_mask).with_video_nag(nag, video_nag.as_ref()),
+            ap.args(audio_mask),
+        );
         let stack = mlx_gen::block_stack::MlxBlockStack::new(self.block_stack_layout())?;
         let (branch, policy) = perturbation.to_block_stack_policy();
         let mut step_hooks = mlx_gen::step_cache::StepCachePairBothBlockHooks::new(hooks);
@@ -616,6 +670,7 @@ impl AvDiT {
             rope_epoch,
             perturbation,
             None,
+            None,
         )
     }
 
@@ -631,6 +686,7 @@ impl AvDiT {
         rope_epoch: Option<u64>,
         perturbation: AvPerturbation,
         adapter_scales: Option<&ScaleContext<'_>>,
+        nag: Option<LtxVideoNag<'_>>,
     ) -> Result<Array> {
         let vp = self.video.prepare(
             video_latent,
@@ -641,7 +697,8 @@ impl AvDiT {
             rope_epoch,
             adapter_scales,
         )?;
-        let va = vp.args(video_mask);
+        let video_nag = prepare_video_nag(nag, &vp.context, vp.x.shape()[1])?;
+        let va = vp.args(video_mask).with_video_nag(nag, video_nag.as_ref());
         let stack = mlx_gen::block_stack::MlxBlockStack::new(self.block_stack_layout())?;
         let (branch, policy) = perturbation.to_block_stack_policy();
         let vx = match &self.blocks {

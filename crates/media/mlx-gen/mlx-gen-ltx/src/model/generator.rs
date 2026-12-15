@@ -182,6 +182,19 @@ pub(super) fn validate_request_for(
     validate_request_with_route(model_id, caps, family, variant, has_temporal_upsampler, req)
 }
 
+/// The NAG receipt of a finished LTX render that guided `steps` denoise transitions.
+pub(super) fn nag_execution_report(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+    steps: u32,
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::NagExecutionReport>> {
+    Ok(descriptor
+        .capabilities
+        .resolve_nag(req)?
+        .filter(|_| steps > 0)
+        .map(|config| config.execution_report(steps)))
+}
+
 pub(super) fn validate_request_with_route(
     model_id: &str,
     caps: &Capabilities,
@@ -192,6 +205,12 @@ pub(super) fn validate_request_with_route(
 ) -> Result<()> {
     if req.prompt.is_empty() {
         return Err(Error::Msg(format!("{model_id}: prompt must not be empty")));
+    }
+    // The dev guider's refusal names the reason, ahead of the floor's generic capability refusal.
+    if variant.is_dev() && req.active_nag().is_some() {
+        return Err(Error::Unsupported(
+            gen_core_ltx::nag::LTX_DEV_NAG_REFUSAL.into(),
+        ));
     }
     // DFR knobs (sc-18789): the 2.3 checkpoint has no learned keyframe-slot marker
     // (`use_keyframes_abs_pos_embedding: false`), so generated keyframe slots would be denoised as
@@ -441,7 +460,7 @@ impl Ltx {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationOutput> {
-        self.generate_impl(req, on_progress, &mut Vec::new())
+        self.generate_impl(req, on_progress, &mut Vec::new(), &mut 0)
             .map_err(Into::into)
     }
 }
@@ -519,13 +538,15 @@ impl Generator for Ltx {
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationReport> {
         let mut warnings = Vec::new();
+        let mut nag_steps = 0;
         let (output_res, step_cache) = mlx_gen::step_cache::with_step_cache(req.step_cache, || {
-            self.generate_impl(req, on_progress, &mut warnings)
+            self.generate_impl(req, on_progress, &mut warnings, &mut nag_steps)
         });
         let output = output_res?;
         Ok(GenerationReport {
             warnings,
             step_cache,
+            nag: nag_execution_report(&self.descriptor, req, nag_steps)?,
             ..GenerationReport::from_output(output)
         })
     }
