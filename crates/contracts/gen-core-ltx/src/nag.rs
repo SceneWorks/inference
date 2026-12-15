@@ -46,6 +46,13 @@ pub const fn ltx_distilled_nag_capability() -> NagCapability {
     NagCapability::new(1.0, 1.0).with_workspace(LTX_NAG_WORKSPACE)
 }
 
+/// The typed refusal of NAG on the LTX-2.5 dev checkpoint, shared by both providers: its stage one
+/// is the fixed four-branch CFG + STG + modality-isolation guider, which NAG cannot replace and a
+/// request cannot turn off.
+pub const LTX_DEV_NAG_REFUSAL: &str =
+    "ltx_2_5 dev: NAG is unavailable because the dev checkpoint's fixed CFG + STG guider cannot be \
+     turned off; use the distilled checkpoint for NAG";
+
 /// Roles of the video query rows of one sample, in token order, from its per-token denoise mask,
 /// the length of its generated grid (`target_tokens`, the leading rows) and the token range of its
 /// generated-keyframe slots (DFR), if any.

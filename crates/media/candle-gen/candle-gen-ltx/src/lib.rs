@@ -2190,22 +2190,22 @@ impl Pipeline {
                 .and_then(|ext| ext.temporal_upsample_rounds)
                 .is_some_and(|rounds| rounds > 0);
         if uses_dfr {
-            return self
-                .render_dfr(
-                    req,
-                    comps,
-                    frames,
-                    fps,
-                    seed,
-                    &video_ctx,
-                    &audio_ctx,
-                    negative_context
-                        .as_ref()
-                        .map(|(video, audio)| (video, audio)),
-                    nag.as_ref(),
-                    on_progress,
-                )
-                .inspect(|_| self.record_nag_receipt(nag.as_ref()));
+            let output = self.render_dfr(
+                req,
+                comps,
+                frames,
+                fps,
+                seed,
+                &video_ctx,
+                &audio_ctx,
+                negative_context
+                    .as_ref()
+                    .map(|(video, audio)| (video, audio)),
+                nag.as_ref(),
+                on_progress,
+            )?;
+            self.record_nag_receipt(nag.as_ref());
+            return Ok(output);
         }
 
         let geometry = pipeline::two_stage_geometry(frames, req.width, req.height);
@@ -2547,11 +2547,7 @@ fn needs_ltx_vae_encoder(req: &GenerationRequest) -> bool {
     !req.conditioning.is_empty()
 }
 
-/// The typed refusal of NAG on the LTX-2.5 dev checkpoint: its stage one is the fixed four-branch
-/// CFG + STG + modality-isolation guider, which NAG cannot replace and a request cannot turn off.
-pub(crate) const LTX_DEV_NAG_REFUSAL: &str =
-    "ltx_2_5 dev: NAG is unavailable because the dev checkpoint's fixed CFG + STG guider cannot be \
-     turned off; use the distilled checkpoint for NAG";
+pub(crate) use gen_core_ltx::nag::LTX_DEV_NAG_REFUSAL;
 
 /// The NAG receipt of a finished LTX render that guided `steps` denoise transitions.
 fn nag_execution_report(
