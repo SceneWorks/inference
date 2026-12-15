@@ -15,9 +15,11 @@ use mlx_rs::ops::{add, concatenate_axis, multiply, subtract};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::block_residency::BlockPlan;
+use mlx_gen::gen_core::NagConfig;
 use mlx_gen::CancelFlag;
 use mlx_gen::Result;
 use mlx_gen_wan::patchify::unpatchify;
+use mlx_gen_wan::transformer::WanCrossNag;
 use mlx_gen_wan::{RopeTable, WanBlockStream, WanTransformer};
 
 use crate::guidance::{normalized_guidance, normalized_guidance_chain, MomentumBuffer};
@@ -228,6 +230,36 @@ impl PackedForward {
         t: f32,
         cross_kv: &[(Array, Array)],
     ) -> Result<Array> {
+        self.velocity_pre_nag(trunk, target, sources, t, cross_kv, None)
+    }
+
+    /// [`Self::velocity`] with the request's NAG on the DiT text cross-attention (SW-7522): the
+    /// packed source rows stay unguided and only the trailing target rows are guided
+    /// ([`gen_core_family::wan_nag::bernini_packed_query_spans`]). `nag: None` is exactly
+    /// [`Self::velocity`].
+    pub fn velocity_nag(
+        &self,
+        trunk: Trunk<'_>,
+        target: &Array,
+        sources: &[(Array, f64)],
+        t: f32,
+        cross_kv: &[(Array, Array)],
+        nag: Option<PackedNag<'_>>,
+    ) -> Result<Array> {
+        let embedded = self.embed_sources(trunk.dit, sources)?;
+        self.velocity_pre_nag(trunk, target, &embedded, t, cross_kv, nag)
+    }
+
+    /// [`Self::velocity_pre`] with the request's NAG (see [`Self::velocity_nag`]).
+    pub fn velocity_pre_nag(
+        &self,
+        trunk: Trunk<'_>,
+        target: &Array,
+        sources: &[Segment],
+        t: f32,
+        cross_kv: &[(Array, Array)],
+        nag: Option<PackedNag<'_>>,
+    ) -> Result<Array> {
         let mut toks = Vec::with_capacity(sources.len() + 1);
         let mut coss = Vec::with_capacity(sources.len() + 1);
         let mut sins = Vec::with_capacity(sources.len() + 1);
@@ -253,11 +285,45 @@ impl PackedForward {
         // `time_embed`, same per-block call, same head — so the parity contract is `Exact` rather
         // than a tolerance; `mlx_gen_wan`'s
         // `a_windowed_forward_is_bit_identical_to_the_resident_one` executes that equality.
+        let cross_nag = nag
+            .map(|nag| {
+                let positive_rows = cross_kv
+                    .first()
+                    .map(|(k, _)| k.shape()[2] as usize)
+                    .ok_or_else(|| mlx_gen::Error::Msg("bernini NAG: no text K/V".into()))?;
+                let total = tokens.shape()[1] as usize;
+                let queries = gen_core_family::wan_nag::bernini_packed_query_spans(
+                    total - l_t as usize,
+                    l_t as usize,
+                );
+                WanCrossNag::from_prepared(
+                    nag.negative_kv.to_vec(),
+                    positive_rows,
+                    &queries,
+                    nag.config.clone(),
+                )
+            })
+            .transpose()?;
         let out = match trunk.window {
-            None => trunk.dit.forward_packed(&tokens, t, cross_kv, &cos, &sin)?,
-            Some((stream, plan, cancel)) => trunk
-                .dit
-                .forward_packed_windowed(&tokens, t, cross_kv, &cos, &sin, stream, plan, cancel)?,
+            None => trunk.dit.forward_packed_nag(
+                &tokens,
+                t,
+                cross_kv,
+                cross_nag.as_ref(),
+                &cos,
+                &sin,
+            )?,
+            Some((stream, plan, cancel)) => trunk.dit.forward_packed_windowed_nag(
+                &tokens,
+                t,
+                cross_kv,
+                cross_nag.as_ref(),
+                &cos,
+                &sin,
+                stream,
+                plan,
+                cancel,
+            )?,
         }; // [1, total, out·∏patch]
         let total = out.shape()[1];
         let op = out.shape()[2];
@@ -299,6 +365,15 @@ impl PackedForward {
             vi,
         }
     }
+}
+
+/// The request's Normalized Attention Guidance for one expert's packed forward (SW-7522): the NAG
+/// negative context's per-block text K/V, prepared by that expert like its positive `cross_kv`, and
+/// the resolved controls.
+#[derive(Clone, Copy)]
+pub struct PackedNag<'a> {
+    pub negative_kv: &'a [(Array, Array)],
+    pub config: &'a NagConfig,
 }
 
 /// All the per-step guidance knobs (the omegas are already `omega_scale`-rescaled when the low-noise
@@ -459,6 +534,51 @@ pub fn num_momentum_buffers(mode: Mode) -> usize {
         Mode::R2vApg => 2,
         _ => 0,
     }
+}
+
+/// The renderer velocity while NAG is active (SW-7522): every guidance mode collapses to its one fully
+/// conditioned pass ([`guided_velocity`]'s `cond` forward over the mode's full combo: target only for
+/// `t2v`/`t2v_apg`, the images for `r2v_apg`, every video and image for the video modes), with NAG
+/// guiding the packed target rows against `nag`'s negative K/V. No unconditional pass, no guidance
+/// chain and no APG momentum run.
+#[allow(clippy::too_many_arguments)]
+pub fn nag_conditional_velocity(
+    pf: &PackedForward,
+    mode: Mode,
+    trunk: Trunk<'_>,
+    noisy: &Array,
+    videos: &[Array],
+    images: &[Array],
+    t: f32,
+    cross_kv_cond: &[(Array, Array)],
+    nag: PackedNag<'_>,
+) -> Result<Array> {
+    let c = pf.build_combos(videos, images);
+    let sources = match mode {
+        Mode::T2v | Mode::T2vApg => &c.none,
+        Mode::R2vApg => &c.i,
+        Mode::V2v | Mode::V2vChain | Mode::V2vApg | Mode::Rv2v => &c.vi,
+    };
+    pf.velocity_nag(trunk, noisy, sources, t, cross_kv_cond, Some(nag))
+}
+
+/// The full-Bernini velocity while NAG is active (SW-7522): every ViT mode collapses to its fully
+/// conditioned pass `wvae · wtxt_wvit` (the term each mode's chain ends on), with NAG guiding the
+/// packed target rows against `nag`'s negative prompt-embed stream. The `wtxt_wovit`, `wotxt_wvit`
+/// and `wotxt_wovit` streams are not evaluated.
+#[allow(clippy::too_many_arguments)]
+pub fn vit_nag_velocity(
+    pf: &PackedForward,
+    trunk: Trunk<'_>,
+    noisy: &Array,
+    images: &[(Array, f64)],
+    videos: &[(Array, f64)],
+    t: f32,
+    wtxt_wvit: &[(Array, Array)],
+    nag: PackedNag<'_>,
+) -> Result<Array> {
+    let wvae = ordered_wvae_sources(videos, images);
+    pf.velocity_nag(trunk, noisy, &wvae, t, wtxt_wvit, Some(nag))
 }
 
 // ---------------------------------------------------------------------------
@@ -983,6 +1103,351 @@ mod tests {
         );
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED forward::tests::conditioning_source_preserves_target_shape");
+    }
+
+    fn nag_config() -> NagConfig {
+        NagConfig {
+            negative_prompt: "blurry".into(),
+            phi: 0.5,
+            tau: 20.0,
+            alpha: 1.0,
+        }
+    }
+
+    fn normal(shape: &[i32], seed: u64) -> Array {
+        let key = mlx_rs::random::key(seed).unwrap();
+        mlx_rs::random::normal::<f32>(shape, None, None, Some(&key)).unwrap()
+    }
+
+    fn pf_for(cfg: &WanModelConfig) -> PackedForward {
+        PackedForward::new(
+            cfg.dim / cfg.num_heads,
+            cfg.out_dim,
+            cfg.patch_size,
+            5.0,
+            true,
+        )
+    }
+
+    /// Projected text K/V of a seeded synthetic caption of `rows` rows.
+    fn text_kv(
+        dit: &WanTransformer,
+        cfg: &WanModelConfig,
+        rows: i32,
+        seed: u64,
+    ) -> Vec<(Array, Array)> {
+        let ctx = dit
+            .embed_text(&normal(&[rows, cfg.text_dim as i32], seed))
+            .unwrap();
+        dit.prepare_cross_kv(&ctx).unwrap()
+    }
+
+    /// The target velocity of one packed forward bound with an explicit query layout (`spans`),
+    /// assembled exactly as [`PackedForward::velocity_pre_nag`] assembles it: the reference the
+    /// Bernini NAG proofs compare against.
+    #[allow(clippy::too_many_arguments)]
+    fn packed_target_with_spans(
+        pf: &PackedForward,
+        dit: &WanTransformer,
+        target: &Array,
+        sources: &[(Array, f64)],
+        t: f32,
+        cross_kv: &[(Array, Array)],
+        negative_kv: &[(Array, Array)],
+        spans: &[mlx_gen::gen_core::nag::NagSpan],
+    ) -> Array {
+        let mut toks = Vec::new();
+        let mut coss = Vec::new();
+        let mut sins = Vec::new();
+        for (lat, sid) in sources {
+            let (tk, c, s, _) = pf.embed_segment(dit, lat, *sid).unwrap();
+            toks.push(tk);
+            coss.push(c);
+            sins.push(s);
+        }
+        let (tk, c, s, grid) = pf.embed_segment(dit, target, 0.0).unwrap();
+        let l_t = (grid.0 * grid.1 * grid.2) as i32;
+        toks.push(tk);
+        coss.push(c);
+        sins.push(s);
+        let tokens = concatenate_axis(&toks.iter().collect::<Vec<_>>(), 1).unwrap();
+        let cos = concatenate_axis(&coss.iter().collect::<Vec<_>>(), 0)
+            .unwrap()
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let sin = concatenate_axis(&sins.iter().collect::<Vec<_>>(), 0)
+            .unwrap()
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let nag = WanCrossNag::from_prepared(
+            negative_kv.to_vec(),
+            cross_kv[0].0.shape()[2] as usize,
+            spans,
+            nag_config(),
+        )
+        .unwrap();
+        let out = dit
+            .forward_packed_nag(&tokens, t, cross_kv, Some(&nag), &cos, &sin)
+            .unwrap();
+        let total = out.shape()[1];
+        let op = out.shape()[2];
+        let idx = Array::from_slice(&((total - l_t)..total).collect::<Vec<i32>>(), &[l_t]);
+        let target_tokens = out.take_axis(&idx, 1).unwrap().reshape(&[l_t, op]).unwrap();
+        unpatchify(&target_tokens, grid, pf.out_dim, pf.patch_size).unwrap()
+    }
+
+    /// SW-7522 / SW-7521: Bernini Image (`frames == 1`, a one-frame target with a one-frame reference
+    /// image packed ahead of it). NAG through [`PackedForward::velocity_nag`] is exactly the packed
+    /// forward with the reference rows shared and only the target rows guided; guiding the reference
+    /// rows too would change the target (the two-block DiT's self-attention carries them into it), so
+    /// the reference rows demonstrably stay unguided. NAG moves the target velocity, a negative equal
+    /// to the positive caption reproduces the unguided velocity, and `nag: None` is the plain
+    /// `velocity` bit for bit.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_guides_only_the_target_rows_of_a_bernini_image_packed_forward() {
+        let w = load("s5_low.safetensors");
+        let cfg = tiny_cfg();
+        let dit = WanTransformer::from_weights(&w, &cfg).expect("DiT");
+        let pf = pf_for(&cfg);
+        let target = normal(&[16, 1, 4, 4], 21);
+        let sources = [(normal(&[16, 1, 4, 4], 22), 1.0)];
+        let kv = text_kv(&dit, &cfg, 3, 23);
+        let neg_kv = text_kv(&dit, &cfg, 5, 24);
+        let config = nag_config();
+        let nag = PackedNag {
+            negative_kv: &neg_kv,
+            config: &config,
+        };
+        let trunk = Trunk::resident(&dit);
+        let t = 833.0f32;
+
+        let plain = pf.velocity(trunk, &target, &sources, t, &kv).unwrap();
+        let unbound = pf
+            .velocity_nag(trunk, &target, &sources, t, &kv, None)
+            .unwrap();
+        assert_eq!(max_abs_diff(&unbound, &plain), 0.0, "nag None");
+        let guided = pf
+            .velocity_nag(trunk, &target, &sources, t, &kv, Some(nag))
+            .unwrap();
+        assert_eq!(guided.shape(), target.shape());
+        let effect = max_abs_diff(&guided, &plain);
+        assert!(effect > 0.0, "NAG moves the target velocity");
+        // Four reference rows (one 2x2-patched frame), then four target rows.
+        let shared_reference = packed_target_with_spans(
+            &pf,
+            &dit,
+            &target,
+            &sources,
+            t,
+            &kv,
+            &neg_kv,
+            &[
+                mlx_gen::gen_core::nag::NagSpan::shared(4),
+                mlx_gen::gen_core::nag::NagSpan::target(4),
+            ],
+        );
+        assert_eq!(
+            max_abs_diff(&guided, &shared_reference),
+            0.0,
+            "the reference rows are shared, the target rows guided"
+        );
+        let all_guided = packed_target_with_spans(
+            &pf,
+            &dit,
+            &target,
+            &sources,
+            t,
+            &kv,
+            &neg_kv,
+            &[mlx_gen::gen_core::nag::NagSpan::target(8)],
+        );
+        assert!(
+            max_abs_diff(&guided, &all_guided) > 0.0,
+            "guiding the reference rows would change the target"
+        );
+        let neutral = pf
+            .velocity_nag(
+                trunk,
+                &target,
+                &sources,
+                t,
+                &kv,
+                Some(PackedNag {
+                    negative_kv: &kv,
+                    config: &config,
+                }),
+            )
+            .unwrap();
+        assert!(
+            max_abs_diff(&neutral, &plain) < 0.05 * effect,
+            "only the text cross-attention reads the negative caption"
+        );
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED forward::tests::nag_guides_only_the_target_rows_of_a_bernini_image_packed_forward");
+    }
+
+    /// SW-7522: while NAG is active every renderer mode and every full-Bernini ViT mode collapses to
+    /// its fully conditioned pass with NAG: one packed forward over the mode's full conditioning (the
+    /// renderer: target only, the images, or every video and image; the full route: `wvae`, videos
+    /// before images, over `wtxt_wvit`), never an unconditional or partial pass. Covers a one-frame
+    /// (Bernini Image) and a video target.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_collapses_every_bernini_mode_to_the_guided_conditional_pass() {
+        let w = load("s5_low.safetensors");
+        let cfg = tiny_cfg();
+        let dit = WanTransformer::from_weights(&w, &cfg).expect("DiT");
+        let pf = pf_for(&cfg);
+        let trunk = Trunk::resident(&dit);
+        let kv = text_kv(&dit, &cfg, 3, 31);
+        let neg_kv = text_kv(&dit, &cfg, 4, 32);
+        let config = nag_config();
+        let nag = PackedNag {
+            negative_kv: &neg_kv,
+            config: &config,
+        };
+        let vid = normal(&[16, 2, 4, 4], 33);
+        let im = normal(&[16, 1, 4, 4], 34);
+        for frames in [1i32, 2] {
+            let noisy = normal(&[16, frames, 4, 4], 35);
+            for mode in [
+                Mode::T2v,
+                Mode::T2vApg,
+                Mode::V2v,
+                Mode::V2vChain,
+                Mode::V2vApg,
+                Mode::R2vApg,
+                Mode::Rv2v,
+            ] {
+                let (videos, images): (Vec<Array>, Vec<Array>) = match mode {
+                    Mode::T2v | Mode::T2vApg => (vec![], vec![]),
+                    Mode::R2vApg | Mode::V2v => (vec![], vec![im.clone()]),
+                    _ => (vec![vid.clone()], vec![im.clone()]),
+                };
+                let got = nag_conditional_velocity(
+                    &pf, mode, trunk, &noisy, &videos, &images, 700.0, &kv, nag,
+                )
+                .unwrap();
+                let combos = pf.build_combos(&videos, &images);
+                let full = match mode {
+                    Mode::T2v | Mode::T2vApg => &combos.none,
+                    Mode::R2vApg => &combos.i,
+                    _ => &combos.vi,
+                };
+                assert_eq!(full.len(), videos.len() + images.len(), "{mode:?}");
+                let want = pf
+                    .velocity_nag(trunk, &noisy, full, 700.0, &kv, Some(nag))
+                    .unwrap();
+                assert_eq!(
+                    max_abs_diff(&got, &want),
+                    0.0,
+                    "{mode:?}/{frames}: the fully conditioned NAG pass"
+                );
+            }
+            #[allow(clippy::type_complexity)]
+            let cases: [(Vec<(Array, f64)>, Vec<(Array, f64)>); 3] = [
+                (vec![(im.clone(), 1.0)], vec![]),
+                (vec![(im.clone(), 2.0)], vec![(vid.clone(), 1.0)]),
+                (vec![], vec![(vid.clone(), 1.0)]),
+            ];
+            for (images, videos) in cases {
+                let got = vit_nag_velocity(&pf, trunk, &noisy, &images, &videos, 700.0, &kv, nag)
+                    .unwrap();
+                let wvae: Vec<(Array, f64)> = videos.iter().chain(&images).cloned().collect();
+                let want = pf
+                    .velocity_nag(trunk, &noisy, &wvae, 700.0, &kv, Some(nag))
+                    .unwrap();
+                assert_eq!(
+                    max_abs_diff(&got, &want),
+                    0.0,
+                    "full route {frames}: wvae over wtxt_wvit with NAG"
+                );
+            }
+        }
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED forward::tests::nag_collapses_every_bernini_mode_to_the_guided_conditional_pass");
+    }
+
+    /// SW-7522: the rung-4 windowed trunk (a deferred stack driven out of a block stream, the
+    /// low-memory residency) binds NAG on every block it materializes, with the negative K/V prepared
+    /// through the same plan as the positive, so a Bernini Image NAG velocity matches the resident
+    /// trunk.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_windowed_trunk_matches_the_resident_trunk() {
+        let w = load("s5_low.safetensors");
+        let cfg = tiny_cfg();
+        let resident = WanTransformer::from_weights(&w, &cfg).expect("DiT");
+        let deferred = WanTransformer::from_weights_deferred(&w, &cfg).expect("deferred DiT");
+        let stream = WanBlockStream::new(
+            mlx_gen::WeightsSource::File(std::path::PathBuf::from(format!(
+                "{}/../mlx-gen-wan/tests/fixtures/s5_low.safetensors",
+                env!("CARGO_MANIFEST_DIR")
+            ))),
+            cfg.clone(),
+            &[],
+        )
+        .unwrap();
+        let plan = BlockPlan::new(cfg.num_layers, 1).unwrap();
+        let cancel = CancelFlag::new();
+        let pf = pf_for(&cfg);
+        let target = normal(&[16, 1, 4, 4], 41);
+        let sources = [(normal(&[16, 1, 4, 4], 42), 1.0)];
+        let ctx = resident
+            .embed_text(&normal(&[3, cfg.text_dim as i32], 43))
+            .unwrap();
+        let neg = resident
+            .embed_text(&normal(&[5, cfg.text_dim as i32], 44))
+            .unwrap();
+        let config = nag_config();
+
+        let kv = resident.prepare_cross_kv(&ctx).unwrap();
+        let neg_kv = resident.prepare_cross_kv(&neg).unwrap();
+        let want = pf
+            .velocity_nag(
+                Trunk::resident(&resident),
+                &target,
+                &sources,
+                833.0,
+                &kv,
+                Some(PackedNag {
+                    negative_kv: &neg_kv,
+                    config: &config,
+                }),
+            )
+            .unwrap();
+        let windowed = Trunk::for_load(&deferred, Some(&stream), Some(&plan), &cancel);
+        let w_kv = stream
+            .prepare_cross_kv_windowed(&ctx, &plan, &cancel)
+            .unwrap();
+        let w_neg_kv = stream
+            .prepare_cross_kv_windowed(&neg, &plan, &cancel)
+            .unwrap();
+        let got = pf
+            .velocity_nag(
+                windowed,
+                &target,
+                &sources,
+                833.0,
+                &w_kv,
+                Some(PackedNag {
+                    negative_kv: &w_neg_kv,
+                    config: &config,
+                }),
+            )
+            .unwrap();
+        let plain = pf
+            .velocity(Trunk::resident(&resident), &target, &sources, 833.0, &kv)
+            .unwrap();
+        let effect = max_abs_diff(&want, &plain);
+        assert!(effect > 0.0, "NAG moves the target velocity");
+        assert!(
+            max_abs_diff(&got, &want) < 0.05 * effect,
+            "the windowed trunk binds NAG like the resident one"
+        );
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED forward::tests::nag_windowed_trunk_matches_the_resident_trunk");
     }
 
     #[test]

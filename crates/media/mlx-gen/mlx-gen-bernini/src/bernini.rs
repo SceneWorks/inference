@@ -43,8 +43,8 @@ use mlx_rs::{random, Array, Dtype};
 
 use mlx_gen::block_residency::BlockPlan;
 use mlx_gen::gen_core::{
-    FamilyDriverSpec, ModelBinding, ResidencyPhaseKind, ResidencyPhaseNode, RouteBindings,
-    RouteRecord, TextEncoderDeclaration,
+    FamilyDriverSpec, ModelBinding, NagConfig, ResidencyPhaseKind, ResidencyPhaseNode,
+    RouteBindings, RouteRecord, TextEncoderDeclaration,
 };
 use mlx_gen::media::Image;
 use mlx_gen::tiling::TilingConfig;
@@ -65,9 +65,12 @@ use crate::config::BerniniKnobs;
 use crate::connector::MlpConnector;
 use crate::forward::{PackedForward, Trunk, VitGuidanceParams, VitMode};
 use crate::mar::{
-    mar_schedule, post_process_input_embeds, sample_vit_embed, SampledStreams, StreamState, VitCfg,
+    mar_schedule, planner_context, post_process_input_embeds, sample_vit_embed, SampledStreams,
+    StreamState, VitCfg,
 };
-use crate::pipeline::{denoise_bernini_wvitcfg, BVitExpert};
+use crate::pipeline::{
+    denoise_bernini_wvit_nag, denoise_bernini_wvitcfg, BVitExpert, BVitNagExpert,
+};
 use crate::process::{
     build_attention_mask_4d, generate_unified_inputs, mrope_position_ids, MRopeConfig,
 };
@@ -575,11 +578,12 @@ pub fn route_full() -> RouteRecord {
         TextEncoderDeclaration::new("umt5_xxl", Some(512)),
     ];
     route.structure.conditioning.modules = vec!["mar_planner", "source_id_rotary_packing"];
-    // No `with_nag`, as on the renderer: the text cross-attention runs inside the shared Wan DiT,
-    // which has no NAG-guided cross-attention seam yet (see `nag_refusal_tests` in `lib.rs`).
+    // NAG (SW-7522, SW-7521) through the shared Bernini declaration, as on the renderer; see the
+    // crate docs for the negative of each planner stream.
     route.structure.denoiser = ModelBinding::family_driver(
         FamilyDriverSpec::new(crate::pipeline::bernini_stage2_driver_support("bernini"))
-            .with_expert_switching(),
+            .with_expert_switching()
+            .with_nag(gen_core_family::wan_nag::bernini_nag_capability()),
     );
     route.structure.residency.lifetime_graph = vec![
         ResidencyPhaseNode::new(
@@ -694,10 +698,16 @@ impl Generator for Bernini {
             exec.validate_admitted_request(req)?;
         }
         mlx_gen::video_execution::complete(self.descriptor(), &req.cancel, || {
-            self.generate_execution_attempt(req, &mut |event| {
+            let output = self.generate_execution_attempt(req, &mut |event| {
                 mlx_gen::video_execution::without_capture(|| on_progress(event));
-            })
-            .map(mlx_gen::gen_core::GenerationReport::from_output)
+            })?;
+            let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
+            report.nag = gen_core_family::wan_nag::bernini_nag_report(
+                &self.descriptor,
+                req,
+                self.render_plan(req)?.steps,
+            )?;
+            Ok(report)
         })
     }
 
@@ -786,13 +796,23 @@ impl Bernini {
     ) -> Result<GenerationOutput> {
         let render_plan = self.render_plan(req)?;
         let full = self.resolve_full_request(req, &render_plan);
+        // NAG (SW-7522, SW-7521): resolved through the declared capability, so an active request
+        // already ran CFG off at validation. `None` (absent, `phi` 0 or `alpha` 0) is the unchanged
+        // path: no extra planner stream, no extra encode.
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
 
         // --- Stage 1: planner (loaded → 3 streams + MAR loop → freed) ---
-        let planned = self.run_planner(req, &full, &render_plan, on_progress)?;
+        let planned = self.run_planner(req, &full, &render_plan, nag, on_progress)?;
 
         // --- Stage 2: T5 prompt encode + concat_with_zero_init for the 4 renderer streams ---
+        // Under NAG the negative caption is the NAG negative, paired with the NAG planner stream; the
+        // CFG negative caption is not encoded (the collapsed pass never reads a `wotxt_*` stream).
         let tokenizer = load_tokenizer(self.root.join("tokenizer.json"), self.config.text_len)?;
-        let (t5_pos, t5_neg) = self.encode_t5(&tokenizer, req, &full.neg, on_progress)?;
+        let neg_caption = match nag {
+            Some(config) => config.negative_prompt.as_str(),
+            None => full.neg.as_str(),
+        };
+        let (t5_pos, t5_neg) = self.encode_t5(&tokenizer, req, neg_caption, on_progress)?;
         // Residency discipline (sc-10840): the UMT5-XXL text encoder is now dropped (end of
         // `encode_t5`) and `t5_pos`/`t5_neg` are materialized — flush its freed pages before the
         // two ~28 GB expert loads, the same F-174/F-175 seam discipline applied at the planner drop.
@@ -802,8 +822,32 @@ impl Bernini {
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
-        let renderer_streams =
-            renderer_streams(&t5_pos, &t5_neg, &planned.streams, planned.max_seq)?;
+        let renderer_streams = match (nag, &planned.nag_stream) {
+            (Some(config), Some(nag_stream)) => RendererStreams::Nag {
+                positive: drop_stream_batch(concat_with_zero_init(
+                    &t5_pos,
+                    &planned.streams[0],
+                    planned.max_seq,
+                )?)?,
+                negative: drop_stream_batch(concat_with_zero_init(
+                    &t5_neg,
+                    nag_stream,
+                    planned.max_seq,
+                )?)?,
+                config,
+            },
+            (None, None) => RendererStreams::Guided(renderer_streams(
+                &t5_pos,
+                &t5_neg,
+                &planned.streams,
+                planned.max_seq,
+            )?),
+            _ => {
+                return Err(Error::Msg(
+                    "bernini: the NAG planner stream exists exactly when NAG resolved".into(),
+                ))
+            }
+        };
 
         // --- Stage 3: load both experts, ViT-conditioned APG denoise ---
         let key = random::key(full.seed)?;
@@ -872,6 +916,7 @@ impl Bernini {
         req: &GenerationRequest,
         full: &FullRequest<'_>,
         render_plan: &BerniniRenderPlan,
+        nag: Option<&NagConfig>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<PlannerStage> {
         // F-135: sc-9093 threaded cancel into the MAR loop, both denoise loops, and VAE decode, but
@@ -894,6 +939,9 @@ impl Bernini {
         let planner = BerniniPlanner::load(&self.root, self.quant, &req.cancel)?;
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
+        }
+        if nag.is_some() {
+            refuse_nag_beyond_priced_context(planner.knobs.max_sequence_length)?;
         }
 
         let (videos, images) = self.encode_sources(&planner, req, full.seed)?;
@@ -934,6 +982,36 @@ impl Bernini {
             },
         )?;
 
+        // NAG (SW-7522): the negative of the one stream the collapsed pass reads (`wtxt_wvit`) is
+        // that stream with the caption swapped for the NAG negative caption: the same source visuals
+        // and the same finished plan, through the same `planner_context` derivation.
+        let nag_stream = match nag {
+            Some(config) => {
+                let (h, w) = (full.height as i64, full.width as i64);
+                let (stream, _) = build_stream(
+                    &planner,
+                    full.task,
+                    &config.negative_prompt,
+                    &images,
+                    &videos,
+                    gen_grid,
+                    full.out_video,
+                    h,
+                    w,
+                )?;
+                let context = planner_context(
+                    &planner.backbone,
+                    &planner.connector,
+                    &stream,
+                    &streams.pred_vit_embed,
+                )?
+                .as_dtype(Dtype::Bfloat16)?;
+                materialize_all([&context])?;
+                Some(context)
+            }
+            None => None,
+        };
+
         // VAE-encoded source latents carry into the renderer; free the planner before the renderer.
         let bf16 = |a: &Array| a.as_dtype(Dtype::Bfloat16);
         let renderer_inputs = [
@@ -954,6 +1032,7 @@ impl Bernini {
         clear_cache();
         Ok(PlannerStage {
             streams: renderer_inputs,
+            nag_stream,
             src_videos,
             src_images,
             max_seq,
@@ -1071,7 +1150,7 @@ impl Bernini {
         full: &FullRequest<'_>,
         render_plan: &BerniniRenderPlan,
         planned: &PlannerStage,
-        renderer_streams: &[Array; 4],
+        renderer_streams: &RendererStreams<'_>,
         init_noise: &Array,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Array> {
@@ -1130,22 +1209,9 @@ impl Bernini {
                 },
                 clear_cache,
             )?;
-        let streams4 = [
-            &renderer_streams[0],
-            &renderer_streams[1],
-            &renderer_streams[2],
-            &renderer_streams[3],
-        ];
-        let low = BVitExpert::build(
-            Trunk::for_load(&low_dit, low_stream.as_ref(), plan.as_ref(), &req.cancel),
-            streams4,
-        )?;
-        req.cancel.check_or(|| Error::Canceled)?;
-        let high = BVitExpert::build(
-            Trunk::for_load(&high_dit, high_stream.as_ref(), plan.as_ref(), &req.cancel),
-            streams4,
-        )?;
-        req.cancel.check_or(|| Error::Canceled)?;
+        let low_trunk = Trunk::for_load(&low_dit, low_stream.as_ref(), plan.as_ref(), &req.cancel);
+        let high_trunk =
+            Trunk::for_load(&high_dit, high_stream.as_ref(), plan.as_ref(), &req.cancel);
         let pf = PackedForward::new(
             cfg.dim / cfg.num_heads,
             cfg.out_dim,
@@ -1162,23 +1228,65 @@ impl Bernini {
                 total: planned.total,
             })
         };
-        denoise_bernini_wvitcfg(
-            &pf,
-            full.mode,
-            &low,
-            &high,
-            boundary,
-            cfg.num_train_timesteps,
-            full.steps,
-            render_plan.shift as f32,
-            init_noise,
-            &image_srcs,
-            &video_srcs,
-            &base_g,
-            render_plan.omega_scale,
-            &req.cancel,
-            &mut on_step,
-        )
+        match renderer_streams {
+            RendererStreams::Guided(renderer_streams) => {
+                let streams4 = [
+                    &renderer_streams[0],
+                    &renderer_streams[1],
+                    &renderer_streams[2],
+                    &renderer_streams[3],
+                ];
+                let low = BVitExpert::build(low_trunk, streams4)?;
+                req.cancel.check_or(|| Error::Canceled)?;
+                let high = BVitExpert::build(high_trunk, streams4)?;
+                req.cancel.check_or(|| Error::Canceled)?;
+                denoise_bernini_wvitcfg(
+                    &pf,
+                    full.mode,
+                    &low,
+                    &high,
+                    boundary,
+                    cfg.num_train_timesteps,
+                    full.steps,
+                    render_plan.shift as f32,
+                    init_noise,
+                    &image_srcs,
+                    &video_srcs,
+                    &base_g,
+                    render_plan.omega_scale,
+                    &req.cancel,
+                    &mut on_step,
+                )
+            }
+            RendererStreams::Nag {
+                positive,
+                negative,
+                config,
+            } => {
+                let low = BVitNagExpert::build(low_trunk, positive, negative)?;
+                req.cancel.check_or(|| Error::Canceled)?;
+                let high = BVitNagExpert::build(high_trunk, positive, negative)?;
+                req.cancel.check_or(|| Error::Canceled)?;
+                denoise_bernini_wvit_nag(
+                    &pf,
+                    full.mode,
+                    &low,
+                    &high,
+                    boundary,
+                    cfg.num_train_timesteps,
+                    full.steps,
+                    render_plan.shift as f32,
+                    init_noise,
+                    &image_srcs,
+                    &video_srcs,
+                    &base_g,
+                    render_plan.omega_scale,
+                    config,
+                    &req.cancel,
+                    &mut on_step,
+                )
+            }
+        }
     }
 
     /// Source ids (videos first, then images — mirrors `PackedForward::build_combos`/packing_vae).
@@ -1349,6 +1457,9 @@ struct FullRequest<'r> {
 /// them (only the planner itself is freed before the renderer).
 struct PlannerStage {
     streams: [Array; 4],
+    /// The NAG negative of `streams[0]` (`wtxt_wvit`): the planner context of the NAG negative
+    /// caption over the same visuals and plan, present exactly when NAG is active (SW-7522).
+    nag_stream: Option<Array>,
     src_videos: Vec<Array>,
     src_images: Vec<Array>,
     max_seq: i32,
@@ -1475,16 +1586,44 @@ fn renderer_streams(
     [s_wtxt_wvit, s_wtxt_wovit, s_wotxt_wvit, s_wotxt_wovit]: &[Array; 4],
     max_seq: i32,
 ) -> Result<[Array; 4]> {
-    let drop0 = |a: Array| -> Result<Array> {
-        let s = a.shape().to_vec();
-        Ok(a.reshape(&[s[1], s[2]])?)
-    };
     Ok([
-        drop0(concat_with_zero_init(t5_pos, s_wtxt_wvit, max_seq)?)?,
-        drop0(concat_with_zero_init(t5_pos, s_wtxt_wovit, max_seq)?)?,
-        drop0(concat_with_zero_init(t5_neg, s_wotxt_wvit, max_seq)?)?,
-        drop0(concat_with_zero_init(t5_neg, s_wotxt_wovit, max_seq)?)?,
+        drop_stream_batch(concat_with_zero_init(t5_pos, s_wtxt_wvit, max_seq)?)?,
+        drop_stream_batch(concat_with_zero_init(t5_pos, s_wtxt_wovit, max_seq)?)?,
+        drop_stream_batch(concat_with_zero_init(t5_neg, s_wotxt_wvit, max_seq)?)?,
+        drop_stream_batch(concat_with_zero_init(t5_neg, s_wotxt_wovit, max_seq)?)?,
     ])
+}
+
+/// Drop the leading batch axis of a `[1, S, W]` prompt-embed stream (see [`renderer_streams`]).
+fn drop_stream_batch(a: Array) -> Result<Array> {
+    let s = a.shape().to_vec();
+    Ok(a.reshape(&[s[1], s[2]])?)
+}
+
+/// The renderer prompt-embed streams one full-Bernini request denoises with: the four guidance
+/// streams, or under NAG (SW-7522) the positive `wtxt_wvit` stream and its NAG negative.
+enum RendererStreams<'r> {
+    Guided([Array; 4]),
+    Nag {
+        positive: Array,
+        negative: Array,
+        config: &'r NagConfig,
+    },
+}
+
+/// NAG prices the Wan text cross-attention at `WAN_TEXT_TOKENS` rows per branch
+/// (`gen_core_family::wan_nag::WAN_14B_NAG_WORKSPACE`). A planner whose `max_sequence_length`
+/// exceeds it would bind a longer context than the reservation covers, so NAG on it refuses typed
+/// instead of running unpriced. The shipped planner uses 512.
+pub(crate) fn refuse_nag_beyond_priced_context(max_sequence_length: i32) -> Result<()> {
+    let priced = gen_core_family::wan_nag::WAN_14B_NAG_WORKSPACE.max_text_tokens;
+    if i64::from(max_sequence_length) > i64::from(priced) {
+        return Err(Error::Unsupported(format!(
+            "bernini: NAG prices the text cross-attention at {priced} rows per branch, but this \
+             planner's max_sequence_length is {max_sequence_length}"
+        )));
+    }
+    Ok(())
 }
 
 /// Reject empty / non-`1+4k` conditioning video clips before the full pipeline dereferences

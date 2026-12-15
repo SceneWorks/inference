@@ -28677,6 +28677,168 @@
     "package": "candle-gen-bernini",
     "target": "candle_gen_bernini",
     "target_kind": "lib",
+    "fqn": "forward::tests::nag_streamed_blocks_match_the_resident_dit",
+    "source": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_bernini",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-fixed CPU tiny/committed learned module, retained projection, encoder, model, training or explicitly CPU real-weight parity; crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_streamed_blocks_match_the_resident_dit",
+    "configuration_source": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_streamed_blocks_match_the_resident_dit",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_streamed_blocks_match_the_resident_dit/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_streamed_blocks_match_the_resident_dit",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-bernini",
+    "target": "candle_gen_bernini",
+    "target_kind": "lib",
+    "fqn": "forward::tests::nag_collapses_every_bernini_mode_to_the_guided_conditional_pass",
+    "source": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_bernini",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-fixed CPU tiny/committed learned module, retained projection, encoder, model, training or explicitly CPU real-weight parity; crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_collapses_every_bernini_mode_to_the_guided_conditional_pass",
+    "configuration_source": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_collapses_every_bernini_mode_to_the_guided_conditional_pass",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_collapses_every_bernini_mode_to_the_guided_conditional_pass/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_collapses_every_bernini_mode_to_the_guided_conditional_pass",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-bernini",
+    "target": "candle_gen_bernini",
+    "target_kind": "lib",
+    "fqn": "forward::tests::nag_guides_only_the_target_rows_of_a_bernini_image_packed_forward",
+    "source": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_bernini",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-fixed CPU tiny/committed learned module, retained projection, encoder, model, training or explicitly CPU real-weight parity; crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_guides_only_the_target_rows_of_a_bernini_image_packed_forward",
+    "configuration_source": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_guides_only_the_target_rows_of_a_bernini_image_packed_forward",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_guides_only_the_target_rows_of_a_bernini_image_packed_forward/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_guides_only_the_target_rows_of_a_bernini_image_packed_forward",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-bernini",
+    "target": "candle_gen_bernini",
+    "target_kind": "lib",
     "fqn": "forward::tests::v2v_apg_momentum_persists_across_steps",
     "source": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs",
     "cargo_target_metadata": {
@@ -144866,6 +145028,60 @@
     "package": "candle-gen-wan",
     "target": "candle_gen_wan",
     "target_kind": "lib",
+    "fqn": "transformer::tests::nag_guides_only_the_packed_target_rows_of_forward_packed",
+    "source": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny synthetic two-block Wan DiT (16-wide, z16) with random positive and negative captions, a pinned conditioning frame, resident and one-block streamed stacks and a linear two-branch NAG oracle; crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::nag_guides_only_the_packed_target_rows_of_forward_packed",
+    "configuration_source": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::nag_guides_only_the_packed_target_rows_of_forward_packed",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::nag_guides_only_the_packed_target_rows_of_forward_packed/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::nag_guides_only_the_packed_target_rows_of_forward_packed",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-wan",
+    "target": "candle_gen_wan",
+    "target_kind": "lib",
     "fqn": "tests::ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical",
     "source": "crates/media/candle-gen/candle-gen-wan/src/lib.rs",
     "cargo_target_metadata": {
@@ -183790,6 +184006,96 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/mlx-gen/mlx-gen-bernini/src/forward.rs@sha256:08cad1bc1849f0c2cab6aad73e012c39e702f5a2f3984b32fce6cfc8e0b84c88::forward::tests::t2v_mode_matches_manual_cfg; positive source lineage from own candidate+case scan",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-bernini",
+    "target": "mlx_gen_bernini",
+    "target_kind": "lib",
+    "fqn": "forward::tests::nag_collapses_every_bernini_mode_to_the_guided_conditional_pass",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "s5_low.safetensors",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_bernini",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-bernini/src/forward.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-bernini/src/forward.rs::forward::tests::nag_collapses_every_bernini_mode_to_the_guided_conditional_pass; positive source lineage from own candidate+case scan",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-bernini",
+    "target": "mlx_gen_bernini",
+    "target_kind": "lib",
+    "fqn": "forward::tests::nag_guides_only_the_target_rows_of_a_bernini_image_packed_forward",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "s5_low.safetensors",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_bernini",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-bernini/src/forward.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-bernini/src/forward.rs::forward::tests::nag_guides_only_the_target_rows_of_a_bernini_image_packed_forward; positive source lineage from own candidate+case scan",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-bernini",
+    "target": "mlx_gen_bernini",
+    "target_kind": "lib",
+    "fqn": "forward::tests::nag_windowed_trunk_matches_the_resident_trunk",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "s5_low.safetensors",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_bernini",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-bernini/src/forward.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-bernini/src/forward.rs::forward::tests::nag_windowed_trunk_matches_the_resident_trunk; positive source lineage from own candidate+case scan",
       "requirements": []
     }
   },
@@ -293685,6 +293991,36 @@
       "fixture_kind": "source-defined",
       "requirements": [],
       "source_identity": "crates/media/mlx-gen/mlx-gen-wan/src/transformer_nag_tests.rs::transformer::nag_tests::nag_guides_only_target_video_rows_of_the_text_cross_attention"
+    }
+  },
+  {
+    "package": "mlx-gen-wan",
+    "target": "mlx_gen_wan",
+    "target_kind": "lib",
+    "fqn": "transformer::nag_tests::nag_guides_only_the_packed_target_rows_of_forward_packed",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Committed tiny 2-block Wan fixture (tests/fixtures/s5_low.safetensors) with seeded synthetic captions, hidden states and a packed one-frame source plus one-frame target; resident, one-block, attached-stream and windowed packed stacks and a linear two-branch NAG oracle; crates/media/mlx-gen/mlx-gen-wan/src/transformer_nag_tests.rs::transformer::nag_tests::nag_guides_only_the_packed_target_rows_of_forward_packed",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-wan/src/transformer_nag_tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-wan/src/transformer_nag_tests.rs::transformer::nag_tests::nag_guides_only_the_packed_target_rows_of_forward_packed"
     }
   },
   {

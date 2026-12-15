@@ -822,6 +822,27 @@ impl WanCrossNag {
         })
     }
 
+    /// Bind NAG from a negative K/V the caller already prepared per block (one `(K, V)` per block,
+    /// each `[B, heads, rows, head_dim]`), e.g. through a block stream's windowed preparation
+    /// (Bernini's low-VRAM trunk, SW-7522). `positive_rows` and `queries` as in [`Self::new`].
+    pub fn from_prepared(
+        negative_kv: Vec<(Array, Array)>,
+        positive_rows: usize,
+        queries: &[mlx_gen::gen_core::nag::NagSpan],
+        config: mlx_gen::gen_core::NagConfig,
+    ) -> Result<Self> {
+        let negative_rows = negative_kv
+            .first()
+            .map(|(k, _)| k.shape()[2] as usize)
+            .ok_or_else(|| Error::Msg("wan NAG: no prepared negative K/V".into()))?;
+        let layout = gen_core_family::wan_nag::cross_layout(queries, positive_rows, negative_rows)?;
+        Ok(Self {
+            negative_kv,
+            layout,
+            config,
+        })
+    }
+
     /// Every array this binding holds, for one evaluation with the request caches.
     pub fn arrays(&self) -> Vec<&Array> {
         self.negative_kv.iter().flat_map(|(k, v)| [k, v]).collect()
@@ -1470,6 +1491,27 @@ impl WanTransformer {
         plan: &mlx_gen::block_residency::BlockPlan,
         cancel: &mlx_gen::CancelFlag,
     ) -> Result<Array> {
+        self.forward_packed_windowed_nag(tokens, t, cross_kv, None, cos, sin, stream, plan, cancel)
+    }
+
+    /// [`forward_packed_windowed`](Self::forward_packed_windowed) with the request's NAG bound on
+    /// every block as its window materializes it (SW-7522). `nag`'s negative K/V is the full
+    /// per-block cache, prepared like `cross_kv` (e.g.
+    /// [`WanBlockStream::prepare_cross_kv_windowed`](crate::residency::WanBlockStream::prepare_cross_kv_windowed)
+    /// then [`WanCrossNag::from_prepared`]). `nag: None` is exactly the unguided windowed forward.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_packed_windowed_nag(
+        &self,
+        tokens: &Array,
+        t: f32,
+        cross_kv: &[(Array, Array)],
+        nag: Option<&WanCrossNag>,
+        cos: &Array,
+        sin: &Array,
+        stream: &crate::residency::WanBlockStream,
+        plan: &mlx_gen::block_residency::BlockPlan,
+        cancel: &mlx_gen::CancelFlag,
+    ) -> Result<Array> {
         if plan.n_blocks() != self.num_blocks() || stream.n_blocks() != self.num_blocks() {
             return Err(Error::Msg(format!(
                 "wan: windowed forward plan covers {} blocks and the stream {}, but the transformer \
@@ -1504,7 +1546,10 @@ impl WanTransformer {
                 MlxExecPolicy::new().materialize(x)?;
                 Ok(())
             },
-            |block, x, _kv, ctx| block.forward(&x, &e0, &cross_kv[ctx.local_index], cos, sin),
+            |block, x, _kv, ctx| {
+                let block_nag = nag.map(|nag| nag.block(ctx.local_index)).transpose()?;
+                block.forward_nag(&x, &e0, &cross_kv[ctx.local_index], block_nag, cos, sin)
+            },
         )?;
         self.apply_head(&x, &e)
     }
@@ -2364,6 +2409,23 @@ impl WanTransformer {
         cos: &Array,
         sin: &Array,
     ) -> Result<Array> {
+        self.forward_packed_nag(tokens, t, cross_kv, None, cos, sin)
+    }
+
+    /// [`forward_packed`](Self::forward_packed) with the request's NAG on every block's text
+    /// cross-attention (SW-7522): `nag` declares which packed rows are guided (the target segment)
+    /// and which stay unguided (the packed conditioning sources). A deferred stack with an attached
+    /// block stream runs [`forward_packed_windowed_nag`](Self::forward_packed_windowed_nag). `nag:
+    /// None` is exactly [`forward_packed`](Self::forward_packed).
+    pub fn forward_packed_nag(
+        &self,
+        tokens: &Array,
+        t: f32,
+        cross_kv: &[(Array, Array)],
+        nag: Option<&WanCrossNag>,
+        cos: &Array,
+        sin: &Array,
+    ) -> Result<Array> {
         if self.blocks_deferred {
             let (stream, window, cancel) = self.attached_stream.as_ref().ok_or_else(|| {
                 Error::Msg(
@@ -2373,13 +2435,15 @@ impl WanTransformer {
                 )
             })?;
             let plan = mlx_gen::block_residency::BlockPlan::new(self.num_blocks(), *window)?;
-            return self
-                .forward_packed_windowed(tokens, t, cross_kv, cos, sin, stream, &plan, cancel);
+            return self.forward_packed_windowed_nag(
+                tokens, t, cross_kv, nag, cos, sin, stream, &plan, cancel,
+            );
         }
         let (e, e0) = self.time_embed(t)?;
         let mut x = tokens.clone();
-        for (block, kv) in self.blocks.iter().zip(cross_kv.iter()) {
-            x = block.forward(&x, &e0, kv, cos, sin)?;
+        for (index, (block, kv)) in self.blocks.iter().zip(cross_kv.iter()).enumerate() {
+            let block_nag = nag.map(|nag| nag.block(index)).transpose()?;
+            x = block.forward_nag(&x, &e0, kv, block_nag, cos, sin)?;
         }
         self.apply_head(&x, &e)
     }
