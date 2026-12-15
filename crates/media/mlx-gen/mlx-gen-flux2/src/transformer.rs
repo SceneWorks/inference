@@ -309,15 +309,25 @@ impl JointRows {
     }
 
     /// The NAG declaration of these rows: only the leading `target` image rows are guided; the
-    /// references after them are context of both branches.
-    pub(crate) fn nag_layout(self, target: i32) -> Result<NagLayout> {
+    /// references after them are context of both branches. On a cached reference K/V step the keys
+    /// carry `spliced` more reference rows than the queries, spliced in after the image rows and
+    /// before the negative caption (`Flux2KvCache::apply_with_tail`); those reference keys are
+    /// context of both branches too. `spliced == 0` is the joint layout.
+    pub(crate) fn nag_layout(self, target: i32, spliced: i32) -> Result<NagLayout> {
         let target = target.clamp(0, self.image.max(0));
-        Ok(NagLayout::joint([
-            NagSpan::positive(self.positive.max(0) as usize),
-            NagSpan::target(target as usize),
-            NagSpan::shared((self.image.max(0) - target) as usize),
-            NagSpan::negative(self.negative.max(0) as usize),
-        ])?)
+        let references = (self.image.max(0) - target) as usize;
+        let spans = |references: usize| {
+            [
+                NagSpan::positive(self.positive.max(0) as usize),
+                NagSpan::target(target as usize),
+                NagSpan::shared(references),
+                NagSpan::negative(self.negative.max(0) as usize),
+            ]
+        };
+        Ok(NagLayout::new(
+            spans(references),
+            spans(references + spliced.max(0) as usize),
+        )?)
     }
 
     /// `[txt, img]` -> `[positive txt, img, negative txt]` along `axis`; the text stream carries both
@@ -558,8 +568,9 @@ impl DoubleAttention {
         // SC-20686: the read window opens on q + the FRESH K/V, so a cached step's splice of the
         // stored reference K/V (the concatenation) is materialized inside the window.
         let sc20686 = sc20686_joint_read(cache, Stream::Double, &q, &k, &v)?;
+        // Under NAG the negative caption rows follow the reference span.
         let (k, v) = match cache {
-            Some((c, idx)) => c.apply(Stream::Double, idx, k, v)?,
+            Some((c, idx)) => c.apply_with_tail(Stream::Double, idx, k, v, rows.negative)?,
             None => (k, v),
         };
         let o = joint_attention(&q, &k, &v, self.head_dim, attention_plan, guidance)?;
@@ -698,8 +709,8 @@ impl SingleBlock {
         Ok(())
     }
 
-    /// `mod`: `(shift, scale, gate)`. `cache` (9b-kv edit) stores/splices the trailing reference
-    /// K/V for this single-stream layer post-RoPE.
+    /// `mod`: `(shift, scale, gate)`. `cache` (9b-kv edit) stores/splices the reference K/V for
+    /// this single-stream layer post-RoPE; `rows` is the packing of `hidden`.
     #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
@@ -709,6 +720,7 @@ impl SingleBlock {
         sin: &Array,
         cache: CacheSlot<'_>,
         attention_plan: AttentionPlan<'_>,
+        rows: JointRows,
         guidance: JointGuidance<'_>,
     ) -> Result<Array> {
         let (shift, scale, gate) = m;
@@ -736,8 +748,9 @@ impl SingleBlock {
         // SC-20686: the read window opens on q + the FRESH K/V, so a cached step's splice of the
         // stored reference K/V (the concatenation) is materialized inside the window.
         let sc20686 = sc20686_joint_read(cache, Stream::Single, &q, &k, &v)?;
+        // Under NAG the negative caption rows follow the reference span.
         let (k, v) = match cache {
-            Some((c, idx)) => c.apply(Stream::Single, idx, k, v)?,
+            Some((c, idx)) => c.apply_with_tail(Stream::Single, idx, k, v, rows.negative)?,
             None => (k, v),
         };
         let attn = joint_attention(&q, &k, &v, self.head_dim, attention_plan, guidance)?;
@@ -1196,7 +1209,8 @@ impl Flux2Transformer {
     }
 
     /// As [`Self::forward_with_mem`] with optional Perturbed-Attention Guidance `(layers, target_seq)`
-    /// or active NAG (which refuses active PAG and the KV cache).
+    /// or active NAG (which refuses active PAG). NAG composes with the reference K/V cache: the
+    /// cached reference keys are context of both branches.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_with_mem_pag(
         &self,
@@ -1328,17 +1342,10 @@ impl Flux2Transformer {
         pag: Option<(&[u32], i32)>,
         nag: Option<Flux2Nag<'_>>,
     ) -> Result<Array> {
-        if nag.is_some() {
-            if pag.is_some_and(|(layers, _)| !layers.is_empty()) {
-                return Err(Error::Unsupported(
-                    "flux2: NAG cannot be combined with active PAG".to_owned(),
-                ));
-            }
-            if cache.is_some() {
-                return Err(Error::Unsupported(
-                    "flux2: NAG is not supported with the reference K/V cache".to_owned(),
-                ));
-            }
+        if nag.is_some() && pag.is_some_and(|(layers, _)| !layers.is_empty()) {
+            return Err(Error::Unsupported(
+                "flux2: NAG cannot be combined with active PAG".to_owned(),
+            ));
         }
         let temb = self.temb(timestep, guidance)?;
         let img = self
@@ -1395,7 +1402,10 @@ impl Flux2Transformer {
                     )));
                 }
                 bound.rows.negative = negative.shape()[1];
-                bound.nag = Some((bound.rows.nag_layout(nag.target_rows)?, nag.config));
+                // A cached reference K/V step splices the stored reference keys in front of the
+                // negative caption; they are context of both branches.
+                let spliced = cache.map_or(0, Flux2KvCache::spliced_rows);
+                bound.nag = Some((bound.rows.nag_layout(nag.target_rows, spliced)?, nag.config));
                 (
                     concatenate_axis(&[&txt, &negative], 1)?,
                     concatenate_axis(&[&cos, &neg_cos], 0)?,
@@ -1633,6 +1643,7 @@ impl Flux2Transformer {
                             &sin,
                             cache.map(|c| (c, idx)),
                             attention_plan,
+                            bound.rows,
                             bound.guidance(ctx.perturbation.is_active().then_some(target_seq)),
                         )
                     };
@@ -1695,6 +1706,7 @@ impl Flux2Transformer {
                                 &sin,
                                 cache.map(|c| (c, idx)),
                                 attention_plan,
+                                bound.rows,
                                 bound.guidance(ctx.perturbation.is_active().then_some(target_seq)),
                             )
                         },
@@ -3411,7 +3423,7 @@ mod tests {
             image: 7,
             negative: 2,
         };
-        let layout = rows.nag_layout(4).unwrap();
+        let layout = rows.nag_layout(4, 0).unwrap();
         assert_eq!(layout.target_rows(), 4);
         // Both branches see the 3 reference rows as keys; reference queries attend in the positive
         // branch only.
@@ -3435,6 +3447,46 @@ mod tests {
     }
 
     #[test]
+    fn cached_reference_keys_keep_the_uncached_branch_domains() {
+        use mlx_gen::gen_core::nag::NagBranch;
+        // Uncached edit: `[positive 3 | target 4 | ref 3 | negative 2]` as queries and keys.
+        let uncached = JointRows {
+            positive: 3,
+            image: 7,
+            negative: 2,
+        }
+        .nag_layout(4, 0)
+        .unwrap();
+        // Cached step: the queries drop the references, the keys get them spliced back in front of
+        // the negative caption.
+        let rows = JointRows {
+            positive: 3,
+            image: 4,
+            negative: 2,
+        };
+        let cached = rows.nag_layout(4, 3).unwrap();
+        assert_eq!((cached.query_rows(), cached.key_rows()), (9, 12));
+        assert_eq!(cached.target_rows(), 4);
+        for branch in [NagBranch::Positive, NagBranch::Negative] {
+            assert_eq!(cached.key_ranges(branch), uncached.key_ranges(branch));
+        }
+        assert_eq!(cached.query_ranges(NagBranch::Positive), vec![0..7]);
+        assert_eq!(cached.query_ranges(NagBranch::Negative), vec![3..9]);
+        // The guided target rows read the same domains in both: identical guided outputs.
+        assert_eq!(cached.branch_shapes(), [(7, 10), (6, 9)]);
+        // No splice is the joint layout.
+        assert_eq!(
+            rows.nag_layout(4, 0).unwrap(),
+            NagLayout::joint([
+                NagSpan::positive(3),
+                NagSpan::target(4),
+                NagSpan::negative(2)
+            ])
+            .unwrap()
+        );
+    }
+
+    #[test]
     fn nag_attention_guides_only_target_rows_and_references_reach_both_branches() {
         let rows = JointRows {
             positive: 3,
@@ -3448,7 +3500,7 @@ mod tests {
         let k = bhsd_values(h, s, d, -0.9);
         let v = bhsd_values(h, s, d, 1.7);
         let plan = AttentionPlan::UNBOUNDED;
-        let layout = rows.nag_layout(target).unwrap();
+        let layout = rows.nag_layout(target, 0).unwrap();
         let config = NagConfig {
             negative_prompt: "blurry".into(),
             ..Default::default()
