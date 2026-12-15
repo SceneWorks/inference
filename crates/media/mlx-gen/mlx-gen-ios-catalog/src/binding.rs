@@ -64,6 +64,7 @@ impl fmt::Debug for GenerationView<'_> {
             .field("prompt_enhancement", &r.prompt_enhancement)
             .field("memory", &r.memory)
             .field("approximation", &r.approximation)
+            .field("step_cache", &r.step_cache)
             .field("audio", &r.audio)
             .field("features", &r.features)
             .field("extensions", &r.extensions)
@@ -316,6 +317,14 @@ pub(crate) mod tests {
         check(&request);
         request.features.pag = Some(mlx_gen::gen_core::PagConfig {
             scale: 1.2,
+            ..Default::default()
+        });
+        check(&request);
+        // SW-7444: explicit step caching skips DiT blocks and changes the rendered work.
+        request.step_cache = Some(mlx_gen::gen_core::StepCacheConfig::default());
+        check(&request);
+        request.step_cache = Some(mlx_gen::gen_core::StepCacheConfig {
+            strategy: mlx_gen::gen_core::StepCacheStrategy::TeaCache,
             ..Default::default()
         });
         check(&request);
