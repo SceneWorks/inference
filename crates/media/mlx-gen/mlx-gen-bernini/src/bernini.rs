@@ -575,6 +575,8 @@ pub fn route_full() -> RouteRecord {
         TextEncoderDeclaration::new("umt5_xxl", Some(512)),
     ];
     route.structure.conditioning.modules = vec!["mar_planner", "source_id_rotary_packing"];
+    // No `with_nag`, as on the renderer: the text cross-attention runs inside the shared Wan DiT,
+    // which has no NAG-guided cross-attention seam yet (see `nag_refusal_tests` in `lib.rs`).
     route.structure.denoiser = ModelBinding::family_driver(
         FamilyDriverSpec::new(crate::pipeline::bernini_stage2_driver_support("bernini"))
             .with_expert_switching(),

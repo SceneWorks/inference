@@ -149,6 +149,10 @@ pub fn route_renderer() -> RouteRecord {
                 requires_sigma_shift: false,
                 supports_h3_image_sampler: false,
             },
+            // No `with_nag`: the text cross-attention runs inside the shared Wan DiT
+            // (`WanTransformer::forward_packed`), which has no NAG-guided cross-attention seam yet.
+            // Request validation therefore refuses an active NAG request (typed `Unsupported`) before
+            // any weight access; see `nag_refusal_tests` in `lib.rs`.
             denoiser: ModelBinding::family_driver(
                 FamilyDriverSpec::new(bernini_stage2_driver_support("bernini_renderer"))
                     .with_expert_switching(),
