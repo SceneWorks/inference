@@ -97,6 +97,7 @@ pub mod sdxl_ldm;
 pub mod seedvr2_video;
 pub mod sensenova_u1;
 pub mod svd;
+pub mod wan_nag;
 
 pub use sd3_encoder_artifacts::{
     resolve_sd3_text_encoder_artifacts, Sd3TextEncoderArtifactError, Sd3TextEncoderArtifacts,
