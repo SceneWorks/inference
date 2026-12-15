@@ -80,7 +80,7 @@ use candle_gen::gen_core::{
     SizeFloor, StepSupport, WeightsSource,
 };
 use candle_gen::{CandleError, Result};
-use gen_core_h3::h3_image_nag::{vision_prefix_rows, NegativeEdit};
+use gen_core_h3::h3_image_nag::vision_prefix_rows;
 use gen_core_h3::h3_image_refmod::H3ImageStepRows;
 use gen_core_h3::h3_schedule::SigmaSchedule;
 
@@ -523,8 +523,6 @@ pub struct MiniMaxH3Image {
     /// Immutable source bytes retained in system RAM while GPU components stage by phase.
     /// Owned by this generator, so the worker's ordinary idle/model eviction releases them.
     host_weights: candle_gen::loader::host_cache::HostWeightCache,
-    /// How a NAG edit encodes its negative prompt, until SW-7517 has compared the two ways.
-    nag_negative_edit: NegativeEdit,
 }
 
 impl MiniMaxH3Image {
@@ -599,14 +597,7 @@ impl MiniMaxH3Image {
             host_weights: candle_gen::loader::host_cache::HostWeightCache::new(
                 gen_core::core_llm::available_host_memory_bytes().unwrap_or(0) / 2,
             ),
-            nag_negative_edit: NegativeEdit::default(),
         })
-    }
-
-    /// Choose how a NAG edit encodes its negative prompt. For the SW-7517 render comparison only.
-    #[doc(hidden)]
-    pub fn set_nag_negative_edit(&mut self, variant: NegativeEdit) {
-        self.nag_negative_edit = variant;
     }
 
     /// The resolved DiT's config — the staged tier directory when `LoadSpec.components` names
@@ -683,17 +674,15 @@ impl MiniMaxH3Image {
             })
         };
         let positive = grounded_caption(prompts.positive)?;
-        // With the leading positive rows that the negative caption shares.
+        // The negative prompt alone, behind the positive caption's vision rows
+        // (`gen_core_h3::h3_image_nag`).
         let negative = prompts
             .negative
             .map(|prompt| -> Result<_> {
-                Ok(match self.nag_negative_edit {
-                    NegativeEdit::Full => (grounded_caption(prompt)?, 0),
-                    NegativeEdit::ReuseVision => (
-                        self.text_caption(&tok, prompt)?,
-                        vision_prefix_rows(&positive.tags),
-                    ),
-                })
+                Ok((
+                    self.text_caption(&tok, prompt)?,
+                    vision_prefix_rows(&positive.tags),
+                ))
             })
             .transpose()?;
         let (context, negative) =
@@ -2271,7 +2260,6 @@ mod tests {
             sources: Default::default(),
             warm: Default::default(),
             host_weights: candle_gen::loader::host_cache::HostWeightCache::new(0),
-            nag_negative_edit: NegativeEdit::default(),
             memory_facts: None,
         };
         (tmp, model)
@@ -2342,7 +2330,6 @@ mod tests {
             load_shape: model.load_shape,
             warm: Default::default(),
             host_weights: candle_gen::loader::host_cache::HostWeightCache::new(0),
-            nag_negative_edit: NegativeEdit::default(),
             memory_facts: None,
         }
     }
@@ -2567,7 +2554,6 @@ mod tests {
             sources: Default::default(),
             warm: Default::default(),
             host_weights: candle_gen::loader::host_cache::HostWeightCache::new(0),
-            nag_negative_edit: NegativeEdit::default(),
         };
         assert_eq!(image.dit_config().unwrap().patch_size, [1, 2, 2]);
         // The root has no `transformer_diffusers/`: reading it there is what failed every edit.

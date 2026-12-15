@@ -19,8 +19,10 @@
 //!   re-mixes every slot, native references too, toward its blur per step, as on H3 video.
 //!
 //! * **NAG** (SW-7517) — with any of the above, an active `nag` config suppresses its negative
-//!   prompt inside the same six steps. The negative caption is encoded like the positive one and
-//!   bound to the denoiser ([`ImageDenoiser`]). `guidance` and `negative_prompt` stay unsupported.
+//!   prompt inside the same six steps. The negative prompt is encoded through the same text encoder
+//!   in the `text2image` presentation, behind an edit's positive vision rows
+//!   ([`gen_core_h3::h3_image_nag`]), and bound to the denoiser ([`ImageDenoiser`]). `guidance` and
+//!   `negative_prompt` stay unsupported.
 //!
 //! # Phases (staged; nothing is co-resident)
 //!
@@ -85,7 +87,7 @@ use crate::text_encoder::{
     GroundedVision, MiniMaxH3TeConfig, MiniMaxH3TextEncoder, MiniMaxH3Tokenizer, LM_PREFIX,
     VISION_PREFIX,
 };
-use gen_core_h3::h3_image_nag::{vision_prefix_rows, NegativeEdit};
+use gen_core_h3::h3_image_nag::vision_prefix_rows;
 use gen_core_h3::h3_image_refmod::H3ImageStepRows;
 
 /// The published provider id.
@@ -118,8 +120,6 @@ pub struct MiniMaxH3Image {
     /// and NAG rows
     /// ([`crate::h3_image::memory::admit_unpriced_rows`]). `None` when the headers cannot be read.
     memory_facts: Option<crate::h3_image::admission::ImageMemoryFacts>,
-    /// Where an edit's negative vision rows come from, for the SW-7517 comparison.
-    nag_negative_edit: NegativeEdit,
 }
 
 /// Primary typed route declaration for MiniMax-H3-Image (`REG-1`, `AP5`).
@@ -277,7 +277,7 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
 }
 
 /// [`load`] without the box — the trainer (SW-7097) encodes its dataset and renders its previews
-/// through the generator's own phases, and the NAG proof selects its edit variant.
+/// through the generator's own phases.
 #[doc(hidden)]
 pub fn load_image(spec: &LoadSpec) -> Result<MiniMaxH3Image> {
     let root = match &spec.weights {
@@ -334,7 +334,6 @@ pub fn load_image(spec: &LoadSpec) -> Result<MiniMaxH3Image> {
         adapters: spec.adapters.clone(),
         load_shape: spec.load_shape,
         memory_facts: crate::h3_image::admission::ImageMemoryFacts::resolve(spec).ok(),
-        nag_negative_edit: NegativeEdit::default(),
     })
 }
 
@@ -684,12 +683,6 @@ impl MiniMaxH3Image {
         &self.root
     }
 
-    /// Select the edit variant of the SW-7517 comparison.
-    #[doc(hidden)]
-    pub fn set_nag_negative_edit(&mut self, variant: NegativeEdit) {
-        self.nag_negative_edit = variant;
-    }
-
     /// The resolved DiT directory (the staged tier's `transformer_diffusers/`).
     pub fn dit_dir(&self) -> &Path {
         &self.dit_dir
@@ -790,8 +783,8 @@ impl MiniMaxH3Image {
         Ok((context, tags))
     }
 
-    /// [`Self::encode_edit_prompt`], and the negative caption of active NAG through the same vision
-    /// output and text encoder.
+    /// [`Self::encode_edit_prompt`], and the negative caption of active NAG: its prompt through the
+    /// same text encoder alone, behind the positive caption's vision rows.
     fn encode_edit_prompts(
         &self,
         prompt: &str,
@@ -849,25 +842,12 @@ impl MiniMaxH3Image {
                 tags.len()
             )));
         }
+        // The negative prompt alone, behind the positive caption's vision rows
+        // (`gen_core_h3::h3_image_nag`).
         let negative = negative
-            .map(|prompt| -> Result<NegativeText> {
-                match self.nag_negative_edit {
-                    NegativeEdit::Full => {
-                        if cancel.is_cancelled() {
-                            return Err(Error::Canceled);
-                        }
-                        let (ids, tags) = tok.image_edit_ids(prompt, &grounded.counts)?;
-                        Ok(NegativeText {
-                            context: encode_caption(&te, &ids, Some(&grounded), on_progress)?,
-                            tags,
-                            shared_rows: 0,
-                        })
-                    }
-                    NegativeEdit::ReuseVision => {
-                        let text = encode_text_negative(&te, &tok, prompt, cancel, on_progress)?;
-                        reuse_vision(&context, &tags, text)
-                    }
-                }
+            .map(|prompt| {
+                let text = encode_text_negative(&te, &tok, prompt, cancel, on_progress)?;
+                reuse_vision(&context, &tags, text)
             })
             .transpose()?;
         release((te, w, grounded));
@@ -1551,7 +1531,6 @@ mod tests {
             adapters: Vec::new(),
             load_shape: shape,
             memory_facts: None,
-            nag_negative_edit: NegativeEdit::default(),
         }
     }
 

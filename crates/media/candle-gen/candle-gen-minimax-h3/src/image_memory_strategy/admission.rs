@@ -297,9 +297,13 @@ pub struct ImageRequestRows {
     pub image_rows: u64,
     /// Text rows: the prompt plus every reference's merged vision block and label.
     pub text_rows: u64,
-    /// Rows of a NAG request's negative caption, encoded with the references as the positive one
-    /// is; `0` without NAG. They are in neither [`Self::text_rows`] nor [`Self::sequence_rows`].
+    /// Rows of a NAG request's negative caption: an edit's vision blocks and labels, which it shares
+    /// with the positive caption, then its own prompt; `0` without NAG.
     pub negative_rows: u64,
+    /// Rows the negative caption adds to the packed DiT sequence and runs through the conditioner:
+    /// its prompt alone; `0` without NAG. They are in neither [`Self::text_rows`] nor
+    /// [`Self::sequence_rows`].
+    pub negative_prompt_rows: u64,
     /// DiT token rows of each reference's VAE copy.
     pub reference_rows: Vec<u64>,
     /// DiT token rows of each RefMod slot.
@@ -346,6 +350,7 @@ impl ImageRequestRows {
             negative_rows: shape
                 .nag_prompt_tokens
                 .map_or(0, |n| u64::from(n) + vision_rows),
+            negative_prompt_rows: shape.nag_prompt_tokens.map_or(0, u64::from),
             reference_rows,
             refmod_rows: shape
                 .refmods
@@ -727,8 +732,8 @@ fn estimate_at(
     // --- 2. conditioning --------------------------------------------------------------------------
     let te_weights = facts.te.peak_bytes(streamed.then_some(1));
     let d = facts.te_dims;
-    // A NAG request's two captions run one after the other.
-    let caption_rows = rows.text_rows.max(rows.negative_rows);
+    // A NAG request's two captions run one after the other; the negative prompt runs alone.
+    let caption_rows = rows.text_rows.max(rows.negative_prompt_rows);
     let te_work = block_working_bytes(
         caption_rows,
         d.hidden,
@@ -833,8 +838,9 @@ fn estimate_at(
     } else {
         0
     };
-    // The packed negative rows and the second attention call, on the canvas that is rendered.
-    let nag = if rows.negative_rows > 0 {
+    // The packed negative prompt rows and the second attention call, on the canvas that is
+    // rendered.
+    let nag = if rows.negative_prompt_rows > 0 {
         let workspace = contract::minimax_h3_image_nag_capability()
             .workspace
             .expect("the H3-Image NAG capability has a workspace");
@@ -845,7 +851,7 @@ fn estimate_at(
                 rows.canvas.1,
                 1,
                 rows.text_rows,
-                rows.negative_rows,
+                rows.negative_prompt_rows,
                 rows.slot_rows(),
             ),
         ])?
@@ -2014,8 +2020,14 @@ mod tests {
             let with = estimate(&c, &facts, &guided, &selection).unwrap();
             let without = estimate(&c, &facts, &ordinary, &selection).unwrap();
 
-            let negative = 4 + 64 + vision_rows;
-            let context = negative * 5120 * 4;
+            // The caption shares an edit's vision rows; only its prompt is packed.
+            let rows = ImageRequestRows::of(&guided);
+            let negative = 4 + 64;
+            assert_eq!(
+                (rows.negative_rows, rows.negative_prompt_rows),
+                (negative + vision_rows, negative)
+            );
+            let context = (negative + vision_rows) * 5120 * 4;
             let packed = (4096 + vision_rows) + slot_rows + 4096 + negative;
             let workspace = packed * 6 * 7168 * 4
                 + negative * (12 * 7168 + 3 * 14_336 + 5120) * 4
