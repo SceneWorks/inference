@@ -1057,6 +1057,11 @@ mod tests {
     }
 
     fn production_reference_placement_is_valid(source: &str) -> bool {
+        // Only the source ahead of this test module is production: every anchor below also occurs
+        // as a literal in this module, so a renamed production item must fail, not match here.
+        let Some((source, _)) = source.split_once("\n#[cfg(test)]\nmod tests {\n") else {
+            return false;
+        };
         let Some((_, adapter_tail)) = source.split_once(
             "impl Sd3ReferencePreparer<Image, Array, Error> for MlxReferencePreparer<'_> {",
         ) else {
@@ -1066,7 +1071,9 @@ mod tests {
             return false;
         };
 
-        let Some((_, generate_tail)) = source.split_once("    fn generate_impl(") else {
+        // SW-7014 (1c82608544) renamed `generate_impl` to `generate_planned_with_observer`.
+        let Some((_, generate_tail)) = source.split_once("    fn generate_planned_with_observer(")
+        else {
             return false;
         };
         let Some((generate_body, _)) =
@@ -1076,7 +1083,8 @@ mod tests {
         };
 
         let encode = "pipeline::encode_reference(";
-        let eval = "mlx_rs::transforms::eval([&clean])";
+        // SW-6987 (3aae0ff1d5) moved the eager evaluation onto the shared exec policy.
+        let eval = "MlxExecPolicy::new().materialize(&clean)";
         let adapter_order_is_encode_then_eval = adapter_body
             .find(encode)
             .zip(adapter_body.find(eval))
@@ -1224,10 +1232,10 @@ mod tests {
                 "reference eval moved into the per-output closure",
                 move_prepare_operation_into_output(
                     source,
-                    "mlx_rs::transforms::eval([&clean])",
-                    "mlx_rs::transforms::eval_moved_for_mutation([&clean])",
+                    "MlxExecPolicy::new().materialize(&clean)",
+                    "MlxExecPolicy::new().materialize_moved_for_mutation(&clean)",
                     "                        let _mutation = \
-                         mlx_rs::transforms::eval([&clean]);\n",
+                         MlxExecPolicy::new().materialize(&clean);\n",
                 ),
             ),
             (

@@ -983,8 +983,11 @@ mod tests {
             }
         }
         assert_eq!(media_eligible, 33, "macos-mlx eligible media route count");
+        // 2e4347cc71 registered the MLX `ideogram_4_6_dev` route after these counts were fixed.
+        // Like `ideogram_4` and `ideogram_4_turbo` it registers no pre-load RenderPlan, so the
+        // chain refuses it with `missing_render_plan`: 35 -> 36 ineligible.
         assert_eq!(
-            media_ineligible, 35,
+            media_ineligible, 36,
             "macos-mlx ineligible media route count"
         );
 
