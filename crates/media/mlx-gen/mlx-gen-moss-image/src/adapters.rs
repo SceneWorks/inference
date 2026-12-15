@@ -541,7 +541,7 @@ pub(crate) fn apply_pinned(
         || pins
             .iter()
             .zip(specs)
-            .any(|(pin, spec)| pin.loader_path() != spec.path)
+            .any(|(pin, spec)| !pin.pins_path(&spec.path))
     {
         return Err(Error::Unsupported(
             "MOSS adapter source-token set does not match requested stack".into(),
