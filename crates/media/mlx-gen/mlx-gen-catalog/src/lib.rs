@@ -848,6 +848,10 @@ mod tests {
                 "flux" | "chroma" | "z-image" | "pulid" => Some(&FLUX1_LATENT_SPACE),
                 "sd3" => Some(&SD3_LATENT_SPACE),
                 "sdxl" | "kolors" | "instantid" => Some(&SDXL_LATENT_SPACE),
+                // Ideogram 4.6 Dev normalizes with its own per-channel shift/scale and upstream
+                // channel order, not the FLUX.2 BatchNorm statistics, so (like its Candle twin)
+                // the route advertises no shared space and fails closed against decoder swaps.
+                "ideogram" if descriptor.id == "ideogram_4_6_dev" => None,
                 "flux2" | "ideogram" => Some(&FLUX2_PACKED_LATENT_SPACE),
                 // FLUX 3's packed 16× latent (its own autoencoder with BatchNorm-stat tokens)
                 // has no shared decoder consumer, so nothing is advertised (sc-26234).
@@ -1132,9 +1136,12 @@ mod tests {
         // 50 -> 51), `mochi_1` joins the 12-surface group (+12, 51 -> 52), and `svd_xt` leaves
         // `resident_only` to publish dense bf16 x 2 policies x 2 load shapes (+4) — 686 total
         // with SW-7439's `flux3_klein`/`flux3_klein_base`/`supra2_img`/`moss_image_{base,sft}` upgrades.
+        // `ideogram_4_6_dev` (2e4347cc71) first registered a BF16-only universe (+4); 606c24ed24
+        // admitted its exact Q4/Q8 affine packs and moved it to the standard MLX universe, so it
+        // joins the 12-apiece group — 52 -> 53, 690 -> 698.
         assert_eq!(
             surfaces.len(),
-            52 * 12 + 12 + 4 + 4 + 12 + 12 + 2 + 4 + 8 + 4 + 4
+            53 * 12 + 12 + 4 + 4 + 12 + 12 + 2 + 4 + 8 + 4
         );
         // The MLX catalog's only composed memory routes are Iris depth (a provider-specific API)
         // and Iris restoration (a transform): real routes with no gen-core generator registration.
@@ -1841,6 +1848,7 @@ mod tests {
                 "anima_aesthetic",
                 "anima_turbo",
                 "flux3_klein_base",
+                "ideogram_4_6_dev",
                 "iris_3b",
                 "iris_3b_depth",
                 "iris_3b_restore",
