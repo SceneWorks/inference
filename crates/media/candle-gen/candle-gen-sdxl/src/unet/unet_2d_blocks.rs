@@ -1,6 +1,6 @@
 //! 2D UNet Building Blocks
 //!
-use super::attention::{CrossAttention, SpatialTransformer, SpatialTransformerConfig};
+use super::attention::{CrossAttention, NagText, SpatialTransformer, SpatialTransformerConfig};
 use super::conv::{conv2d, Conv2d};
 use super::resnet::{ResnetBlock2D, ResnetBlock2DConfig};
 use candle_core::{Module, Result, Tensor, D};
@@ -215,10 +215,21 @@ impl UNetMidBlock2DCrossAttn {
         temb: Option<&Tensor>,
         encoder_hidden_states: Option<&Tensor>,
     ) -> Result<Tensor> {
+        self.forward_nag(xs, temb, encoder_hidden_states, None)
+    }
+
+    /// [`forward`](Self::forward) with the NAG negative text bound on the text cross-attention.
+    pub fn forward_nag(
+        &self,
+        xs: &Tensor,
+        temb: Option<&Tensor>,
+        encoder_hidden_states: Option<&Tensor>,
+        nag: Option<&NagText>,
+    ) -> Result<Tensor> {
         let _enter = self.span.enter();
         let mut xs = self.resnet.forward(xs, temb)?;
         for (attn, resnet) in self.attn_resnets.iter() {
-            xs = resnet.forward(&attn.forward(&xs, encoder_hidden_states)?, temb)?
+            xs = resnet.forward(&attn.forward_nag(&xs, encoder_hidden_states, nag)?, temb)?
         }
         Ok(xs)
     }
@@ -527,12 +538,23 @@ impl CrossAttnDownBlock2D {
         temb: Option<&Tensor>,
         encoder_hidden_states: Option<&Tensor>,
     ) -> Result<(Tensor, Vec<Tensor>)> {
+        self.forward_nag(xs, temb, encoder_hidden_states, None)
+    }
+
+    /// [`forward`](Self::forward) with the NAG negative text bound on the text cross-attention.
+    pub fn forward_nag(
+        &self,
+        xs: &Tensor,
+        temb: Option<&Tensor>,
+        encoder_hidden_states: Option<&Tensor>,
+        nag: Option<&NagText>,
+    ) -> Result<(Tensor, Vec<Tensor>)> {
         let _enter = self.span.enter();
         let mut output_states = vec![];
         let mut xs = xs.clone();
         for (resnet, attn) in self.downblock.resnets.iter().zip(self.attentions.iter()) {
             xs = resnet.forward(&xs, temb)?;
-            xs = attn.forward(&xs, encoder_hidden_states)?;
+            xs = attn.forward_nag(&xs, encoder_hidden_states, nag)?;
             output_states.push(xs.clone());
         }
         let xs = match &self.downblock.downsampler {
@@ -851,13 +873,26 @@ impl CrossAttnUpBlock2D {
         upsample_size: Option<(usize, usize)>,
         encoder_hidden_states: Option<&Tensor>,
     ) -> Result<Tensor> {
+        self.forward_nag(xs, res_xs, temb, upsample_size, encoder_hidden_states, None)
+    }
+
+    /// [`forward`](Self::forward) with the NAG negative text bound on the text cross-attention.
+    pub fn forward_nag(
+        &self,
+        xs: &Tensor,
+        res_xs: &[Tensor],
+        temb: Option<&Tensor>,
+        upsample_size: Option<(usize, usize)>,
+        encoder_hidden_states: Option<&Tensor>,
+        nag: Option<&NagText>,
+    ) -> Result<Tensor> {
         let _enter = self.span.enter();
         let mut xs = xs.clone();
         for (index, resnet) in self.upblock.resnets.iter().enumerate() {
             xs = Tensor::cat(&[&xs, &res_xs[res_xs.len() - index - 1]], 1)?;
             xs = xs.contiguous()?;
             xs = resnet.forward(&xs, temb)?;
-            xs = self.attentions[index].forward(&xs, encoder_hidden_states)?;
+            xs = self.attentions[index].forward_nag(&xs, encoder_hidden_states, nag)?;
         }
         match &self.upblock.upsampler {
             Some(upsampler) => upsampler.forward(&xs, upsample_size),

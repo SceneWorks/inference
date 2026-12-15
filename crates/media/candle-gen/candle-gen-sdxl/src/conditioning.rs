@@ -321,6 +321,25 @@ Tokenizer,
             .encode(&self.tok_g, &plan_g, &texts, chunks, &self.device)?;
         combine_clip_embeddings(l, g)
     }
+
+    /// The text conditioning of a NAG render: the prompt's hidden states and pooled vector (one row
+    /// each), and the NAG negative prompt encoded the same way as the cross-attention's negative
+    /// text. Both prompts share one window count, exactly as the `[uncond, cond]` rows of a CFG
+    /// render. `family` names the route in the execution receipt.
+    pub fn encode_nag(
+        &self,
+        prompt: &str,
+        config: &candle_gen::gen_core::NagConfig,
+        family: &'static str,
+    ) -> Result<(Tensor, Tensor, crate::NagText)> {
+        let (hidden, pooled) = self.encode(prompt, &config.negative_prompt, true)?;
+        let row = |t: &Tensor, index: usize| t.narrow(0, index, 1)?.contiguous();
+        Ok((
+            row(&hidden, 1)?,
+            row(&pooled, 1)?,
+            crate::NagText::new(family, row(&hidden, 0)?, config.clone()),
+        ))
+    }
 }
 
 #[cfg(test)]

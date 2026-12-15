@@ -27,7 +27,7 @@ use crate::denoise::{
 use crate::loaders::{load_instantid_unet_with_adapters, load_sdxl_controlnet, load_sdxl_vae};
 use crate::pipeline::{lightning_policy, sdxl_alpha_schedule, SdxlComponents};
 use crate::unet::{ControlNet, ControlResiduals, UNet2DConditionModel};
-use crate::{descriptor, SdxlArtifactSeal, SdxlVaeDecoder, MODEL_ID, SIZE_MULTIPLE};
+use crate::{SdxlArtifactSeal, SdxlVaeDecoder, MODEL_ID, SIZE_MULTIPLE};
 
 const DTYPE: DType = DType::F16;
 const DEFAULT_STEPS: usize = 30;
@@ -596,8 +596,13 @@ fn preprocess_generic_control_image(
     Ok(hwc.permute((2, 0, 1))?.unsqueeze(0)?.contiguous()?)
 }
 
-fn control_descriptor() -> ModelDescriptor {
-    let mut descriptor = descriptor();
+pub(crate) fn control_descriptor() -> ModelDescriptor {
+    // The ControlNet denoise does not bind NAG, so this route does not advertise it.
+    let mut route = crate::route_sdxl();
+    if let candle_gen::gen_core::ModelBinding::FamilyModel(spec) = &mut route.structure.denoiser {
+        spec.nag = None;
+    }
+    let mut descriptor = route.compute_descriptor();
     descriptor.control_kinds = Some(AcceptedControlKinds::Any);
     descriptor.capabilities.conditioning = vec![ConditioningKind::Control];
     descriptor

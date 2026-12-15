@@ -110,9 +110,10 @@ pub mod preview;
 // IdentityNet ControlNet, and the euler-ancestral sampler. Driven by the `candle-gen-instantid` glue.
 pub mod denoise;
 pub use denoise::{
-    decode_image, decode_image_with_tiling, denoise_curated, denoise_ip_control,
-    denoise_ip_multi_control, preprocess_control_image, seeded_prior, seeded_sigma_prior,
-    text_time_ids, ControlContext, Denoiser, SdxlAncestralDriver, SdxlAncestralForward,
+    decode_image, decode_image_with_tiling, denoise_curated, denoise_curated_nag,
+    denoise_ip_control, denoise_ip_multi_control, denoise_ip_multi_control_nag,
+    preprocess_control_image, seeded_prior, seeded_sigma_prior, text_time_ids, ControlContext,
+    Denoiser, SdxlAncestralDriver, SdxlAncestralForward,
 };
 pub use pipeline::{SdxlLightningDriver, SdxlLightningForward};
 
@@ -149,8 +150,8 @@ pub use vae_decoder::SdxlVaeDecoder;
 // `sdxl_unet_config` + `UNet2DConditionModelConfig`/`BlockConfig` are re-exported too so the Kolors
 // IP-Adapter provider (sc-5488) can build the same vendored stack from the SDXL-family Kolors UNet.
 pub use unet::{
-    sdxl_unet_config, BlockConfig, UNet2DConditionModel, UNet2DConditionModelConfig,
-    VaeMomentsEncoder,
+    cross_nag_layout, sdxl_unet_config, BlockConfig, NagText, UNet2DConditionModel,
+    UNet2DConditionModelConfig, VaeMomentsEncoder,
 };
 
 // SDXL IP-Adapter-Plus reference-image provider (sc-5488, epic 5480) — the [`ip_adapter`] +
@@ -550,7 +551,14 @@ impl SdxlGenerator {
             self.ldm.clone(),
             self.quant,
         )?;
-        let negative = req.negative_prompt.as_deref().unwrap_or("");
+        // NAG encodes its own negative prompt in the uncond row and binds it to the cross-attention;
+        // the denoise then runs CFG off over the cond row.
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
+        let negative = req.negative_conditioning_prompt(true).unwrap_or_default();
+        let bind_nag = |text: pipeline::TextConditioning| match nag {
+            Some(config) => text.with_nag(config),
+            None => Ok(text),
+        };
         verify_artifacts(&self.artifact_seal)?;
         let tokenizers = self.tokenizers()?;
         let images = with_request_attention_budget(req, || -> candle_gen::Result<_> {
@@ -574,7 +582,7 @@ impl SdxlGenerator {
                         } else {
                             encode_text()?
                         };
-                        state.0 = Some(encoded);
+                        state.0 = Some(bind_nag(encoded)?);
                         Ok(())
                     },
                     |_| {
@@ -659,6 +667,7 @@ impl SdxlGenerator {
                             pipe.text_embeddings_resident(&tokenizers, &text, &req.prompt, negative)
                         })?
                     };
+                    let embeddings = bind_nag(embeddings)?;
                     if let Some(ref run) = run {
                         run.begin_rendering()
                             .map_err(candle_gen::CandleError::from)?;
@@ -1045,7 +1054,9 @@ impl Generator for SdxlGenerator {
             );
         }
         let output = self.run_generate(req, None, None, on_progress)?;
-        Ok(gen_core::GenerationReport::from_output(output))
+        let mut report = gen_core::GenerationReport::from_output(output);
+        report.nag = nag_execution_report(&self.descriptor, req, None)?;
+        Ok(report)
     }
 
     fn generate_planned_with_memory_execution(
@@ -1077,6 +1088,7 @@ impl Generator for SdxlGenerator {
         let output = self.run_generate(req.as_ref(), Some(plan), Some(run), on_progress)?;
         let mut report = gen_core::GenerationReport::from_output(output);
         report.low_res_start = plan.low_res_start_execution_report("f16", 4, "base_unet")?;
+        report.nag = nag_execution_report(&self.descriptor, req.as_ref(), Some(plan))?;
         Ok(report)
     }
 
@@ -1163,6 +1175,29 @@ impl Generator for SdxlGenerator {
             .output
             .ok_or_else(|| gen_core::Error::Msg("sdxl: generator returned no output".into()))
     }
+}
+
+/// The NAG receipt of a finished render: the resolved controls and the denoise steps they guided.
+fn nag_execution_report(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+    plan: Option<&gen_core::RenderPlan>,
+) -> gen_core::Result<Option<gen_core::NagExecutionReport>> {
+    let Some(config) = descriptor.capabilities.resolve_nag(req)? else {
+        return Ok(None);
+    };
+    let steps = match plan {
+        Some(plan) => plan.executed_steps(),
+        None => req.steps.map_or(
+            if req.sampler.as_deref() == Some(pipeline::LIGHTNING_SAMPLER) {
+                pipeline::LIGHTNING_DEFAULT_STEPS
+            } else {
+                pipeline::DEFAULT_STEPS
+            },
+            |steps| steps as usize,
+        ),
+    };
+    Ok((steps > 0).then(|| config.execution_report(steps as u32)))
 }
 
 fn verify_artifacts(seal: &Option<SdxlArtifactSeal>) -> candle_gen::Result<()> {
@@ -1260,6 +1295,26 @@ pub(crate) fn enter_attention_memory(
     AttentionMemoryGuard(previous, previous_cfg)
 }
 
+/// Extra activation geometry of NAG on the SDXL UNet's text cross-attention: the widest
+/// cross-attention level (1280 channels, 5120-wide GEGLU), one 77-token dual-CLIP window (2048
+/// wide) per caption and one token per 16 pixels at the finest attention level. Mirrors
+/// `mlx-gen-sdxl`.
+pub const SDXL_NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
+    hidden_size: 1280,
+    intermediate_size: 5120,
+    text_embedding_width: 2048,
+    max_text_tokens: 77,
+    max_edit_text_tokens: 77,
+    activation_element_bytes: 4,
+    image_patch_edge: 16,
+};
+
+/// NAG on the SDXL UNet: classifier-free guidance (default 7.0) must be off (1.0); the guided
+/// rows are each text cross-attention's latent queries.
+pub fn sdxl_nag_capability() -> gen_core::NagCapability {
+    gen_core::NagCapability::new(7.0, 1.0).with_workspace(SDXL_NAG_WORKSPACE)
+}
+
 /// Primary typed route declaration for Candle SDXL (`REG-1`, `AP5`).
 pub(crate) fn route_sdxl() -> gen_core::RouteRecord {
     gen_core::RouteRecord {
@@ -1297,7 +1352,9 @@ pub(crate) fn route_sdxl() -> gen_core::RouteRecord {
                 ..Default::default()
             },
             denoiser: gen_core::ModelBinding::family_model(
-                gen_core::FamilyModelSpec::new("sdxl_unet").with_low_res_start(),
+                gen_core::FamilyModelSpec::new("sdxl_unet")
+                    .with_low_res_start()
+                    .with_nag(sdxl_nag_capability()),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("sdxl_vae"),

@@ -184,6 +184,7 @@ fn real_weight_instantid() {
         // Character Studio smoke (sc-8386).
         use_pid: false,
         cancel: CancelFlag::new(),
+        nag: None,
     };
 
     // --- 1) Identity (engine `generate`, W×H letterboxed) ---

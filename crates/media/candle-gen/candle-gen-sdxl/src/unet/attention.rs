@@ -138,6 +138,68 @@ fn flash_attn(_: &Tensor, _: &Tensor, _: &Tensor, _: f32, _: bool) -> Result<Ten
 fn takes_native_fused_path(kernel: candle_gen::AttentionKernel) -> bool {
     kernel.is_fused()
 }
+/// The negative text of Normalized Attention Guidance (NAG, [`candle_gen::gen_core::nag`]) for the
+/// UNet's text cross-attention.
+///
+/// Encoded once per render through the same text encoders as the positive context. Only the
+/// cross-attention (`attn2`) of the UNet reads it: self-attention, the IP-Adapter image branch and a
+/// ControlNet never do, and pooled text and `time_ids` stay positive-only.
+#[derive(Clone, Debug)]
+pub struct NagText {
+    family: &'static str,
+    negative: Tensor,
+    config: candle_gen::gen_core::NagConfig,
+}
+
+impl NagText {
+    /// `negative` is the encoded negative prompt, `[1 or B, rows, cross_attention_dim]`, in the
+    /// context dtype. `family` names the route in the execution receipt.
+    pub fn new(
+        family: &'static str,
+        negative: Tensor,
+        config: candle_gen::gen_core::NagConfig,
+    ) -> Self {
+        Self {
+            family,
+            negative,
+            config,
+        }
+    }
+
+    /// The encoded negative prompt.
+    pub fn negative(&self) -> &Tensor {
+        &self.negative
+    }
+
+    /// The resolved guidance controls.
+    pub fn config(&self) -> &candle_gen::gen_core::NagConfig {
+        &self.config
+    }
+
+    /// The negative rows for a call of `batch` samples. One encoded prompt serves every sample.
+    fn negative_rows(&self, batch: usize) -> Result<Tensor> {
+        let (rows, len, dim) = self.negative.dims3()?;
+        match rows {
+            _ if rows == batch => Ok(self.negative.clone()),
+            1 => self.negative.broadcast_as((batch, len, dim))?.contiguous(),
+            _ => {
+                candle_core::bail!("sdxl NAG: {rows} negative caption rows for a batch of {batch}")
+            }
+        }
+    }
+}
+
+/// The NAG layout of one text cross-attention: the latent rows are the guided queries, and the
+/// keys are the positive caption rows followed by the negative caption rows.
+pub fn cross_nag_layout(
+    target: usize,
+    positive: usize,
+    negative: usize,
+) -> Result<candle_gen::gen_core::nag::NagLayout> {
+    candle_gen::gen_core::nag::NagLayout::cross(target, positive, negative)
+        .map_err(|err| candle_core::Error::Msg(err.to_string()))
+}
+
 #[derive(Clone, Debug)]
 pub struct CrossAttention {
     training_pack: Option<FrozenProjectionPack>,
@@ -463,6 +525,93 @@ impl CrossAttention {
         self.to_out.forward(&xs)
     }
 
+    /// [`forward`](Self::forward) with the NAG negative text bound. A self-attention, or a call
+    /// without NAG, is exactly [`forward`](Self::forward). Otherwise the text cross-attention reads
+    /// the positive and negative caption rows packed on the key axis, with one query, through the
+    /// shared NAG attention; the IP-Adapter branch is added afterwards from the same query, unguided.
+    pub fn forward_nag(
+        &self,
+        xs: &Tensor,
+        context: Option<&Tensor>,
+        nag: Option<&NagText>,
+    ) -> Result<Tensor> {
+        let (Some(nag), Some(context), false) = (nag, context, self.self_attention) else {
+            return self.forward(xs, context);
+        };
+        let _enter = self.span.enter();
+        let (batch, target, _) = xs.dims3()?;
+        let negative = nag.negative_rows(batch)?;
+        let layout = cross_nag_layout(target, context.dim(1)?, negative.dim(1)?)?;
+        let text = Tensor::cat(&[context, &negative], 1)?.contiguous()?;
+        let query = self.to_q.forward(xs)?;
+        let key = self.to_k.forward(&text)?;
+        let value = self.to_v.forward(&text)?;
+        let to_heads = |t: &Tensor| -> Result<Tensor> {
+            let (b, rows, dim) = t.dims3()?;
+            t.reshape((b, rows, self.heads, dim / self.heads))?
+                .transpose(1, 2)?
+                .contiguous()
+        };
+        let guided = self.nag_attention(
+            &to_heads(&query)?,
+            &to_heads(&key)?,
+            &to_heads(&value)?,
+            &layout,
+            nag,
+        )?;
+        let (b, heads, rows, dim) = guided.dims4()?;
+        let mut xs = guided.transpose(1, 2)?.reshape((b, rows, heads * dim))?;
+        if let Some((key_ip, value_ip)) = &self.ip_kv {
+            let query = self.reshape_heads_to_batch_dim(&query)?;
+            let ip_out = self.attention(&query, key_ip, value_ip)?;
+            xs = (xs + (ip_out * self.ip_scale)?)?;
+        }
+        self.to_out.forward(&xs)
+    }
+
+    /// The shared NAG attention over `[B, heads, rows, head_dim]` operands. Like
+    /// [`attention`](Self::attention), a fused kernel keeps the native dtype and the materialized
+    /// route runs in f32.
+    fn nag_attention(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        layout: &candle_gen::gen_core::nag::NagLayout,
+        nag: &NagText,
+    ) -> Result<Tensor> {
+        use candle_gen::attention::{
+            attend_nag, attention_budget_from_usize, AttnInputs, AttnPolicy,
+        };
+        let _enter = self.span_attn.enter();
+        let in_dtype = q.dtype();
+        let fused = takes_native_fused_path(candle_gen::fused_attention::route_attention_kernel(
+            q, k, v, None,
+        ));
+        let cast = |t: &Tensor| {
+            if fused {
+                Ok(t.clone())
+            } else {
+                t.to_dtype(DType::F32)
+            }
+        };
+        let (q, k, v) = (cast(q)?, cast(k)?, cast(v)?);
+        let mut policy = AttnPolicy::dense().with_budget(attention_budget_from_usize(
+            crate::request_attention_budget(),
+        ));
+        policy.scale = candle_gen::gen_core::attention::AttnScale::Explicit(self.scale as f32);
+        let inputs = AttnInputs::new(&q, &k, &v).with_nag(candle_gen::gen_core::nag::AttnNag {
+            layout,
+            config: &nag.config,
+        });
+        attend_nag(nag.family, inputs, policy)
+            .map_err(|err| match err {
+                candle_gen::CandleError::Candle(err) => err,
+                other => candle_core::Error::Msg(other.to_string()),
+            })?
+            .to_dtype(in_dtype)
+    }
+
     /// Visit the four adaptable projections (`to_q`/`to_k`/`to_v`/`to_out.0`) so a
     /// [`LoraHost`](candle_gen::train::lora::LoraHost) can install or clear adapters (sc-5165).
     pub fn visit_lora_mut(
@@ -599,15 +748,26 @@ impl BasicTransformerBlock {
     }
 
     fn forward(&self, xs: &Tensor, context: Option<&Tensor>) -> Result<Tensor> {
+        self.forward_nag(xs, context, None)
+    }
+
+    /// The block with the NAG negative text bound: only `attn2` reads it.
+    fn forward_nag(
+        &self,
+        xs: &Tensor,
+        context: Option<&Tensor>,
+        nag: Option<&NagText>,
+    ) -> Result<Tensor> {
         let _enter = self.span.enter();
         let xs = (self
             .attn1
             .forward(&layer_norm_training(&self.norm1, xs)?, None)?
             + xs)?;
-        let xs = (self
-            .attn2
-            .forward(&layer_norm_training(&self.norm2, &xs)?, context)?
-            + xs)?;
+        let xs =
+            (self
+                .attn2
+                .forward_nag(&layer_norm_training(&self.norm2, &xs)?, context, nag)?
+                + xs)?;
         self.ff.forward(&layer_norm_training(&self.norm3, &xs)?)? + xs
     }
 
@@ -927,6 +1087,16 @@ impl SpatialTransformer {
     }
 
     pub fn forward(&self, xs: &Tensor, context: Option<&Tensor>) -> Result<Tensor> {
+        self.forward_nag(xs, context, None)
+    }
+
+    /// [`forward`](Self::forward) with the NAG negative text bound on every block's `attn2`.
+    pub fn forward_nag(
+        &self,
+        xs: &Tensor,
+        context: Option<&Tensor>,
+        nag: Option<&NagText>,
+    ) -> Result<Tensor> {
         let _enter = self.span.enter();
         let (batch, _channel, height, weight) = xs.dims4()?;
         let residual = xs;
@@ -991,14 +1161,14 @@ impl SpatialTransformer {
                     }
                     Ok(block)
                 },
-                |block, cur_xs, _kv, _ctx| Ok(block.forward(&cur_xs, context)?),
+                |block, cur_xs, _kv, _ctx| Ok(block.forward_nag(&cur_xs, context, nag)?),
             )
             .map_err(|err| candle_core::Error::Msg(err.to_string()))?;
             out
         } else {
             let mut xs = xs;
             for block in self.transformer_blocks.iter() {
-                xs = block.forward(&xs, context)?;
+                xs = block.forward_nag(&xs, context, nag)?;
             }
             xs
         };
@@ -1875,3 +2045,7 @@ mod fused_route_tests {
         )));
     }
 }
+
+#[cfg(test)]
+#[path = "nag_tests.rs"]
+mod nag_tests;

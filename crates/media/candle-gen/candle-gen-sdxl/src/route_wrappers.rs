@@ -483,8 +483,11 @@ pub(crate) fn route_sdxl_ip_adapter() -> gen_core::RouteRecord {
     route.structure.sampling.guidance_methods = vec!["cfg"];
     route.structure.weight_plan.requires_ip_adapter_overlay = true;
     route.structure.weight_plan.plan = Some(crate::weight_plan::sdxl_ip_adapter_weight_plan());
+    // NAG guides the text cross-attention; the IP image tokens are a separate, unguided term.
     route.structure.denoiser =
-        gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("sdxl_unet"));
+        gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("sdxl_unet").with_nag(
+            gen_core::NagCapability::new(5.0, 1.0).with_workspace(crate::SDXL_NAG_WORKSPACE),
+        ));
     route.defaults.guidance = Some(5.0);
     route.defaults.sampler = Some("euler_ancestral");
     route.defaults.schedule = Some("discrete");
@@ -507,6 +510,26 @@ struct SdxlIpAdapterGenerator {
 impl Generator for SdxlIpAdapterGenerator {
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
+    }
+
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let output = self.generate(req, on_progress)?;
+        let mut report = gen_core::GenerationReport::from_output(output);
+        let steps = req
+            .steps
+            .map_or(IpAdapterSdxlRequest::default().steps, |steps| {
+                steps as usize
+            });
+        report.nag = self
+            .descriptor
+            .capabilities
+            .resolve_nag(req)?
+            .map(|config| config.execution_report(steps as u32));
+        Ok(report)
     }
 
     fn generate_with_execution_report(
@@ -559,6 +582,7 @@ impl Generator for SdxlIpAdapterGenerator {
         let ip_adapter_scale =
             resolve_strength(strength, request.strength, defaults.ip_adapter_scale);
         let base_seed = request.seed.unwrap_or(0);
+        let nag = self.descriptor.capabilities.resolve_nag(request)?.cloned();
         let mut model = self.model.borrow_mut();
         let mut images = Vec::with_capacity(request.count as usize);
         for idx in 0..request.count {
@@ -576,6 +600,7 @@ impl Generator for SdxlIpAdapterGenerator {
                 use_pid: request.use_pid(),
                 cancel: request.cancel.clone(),
                 preview: request.preview.clone(),
+                nag: nag.clone(),
             };
             images.push(
                 model

@@ -497,6 +497,7 @@ impl SdxlEdit {
             &[],
             conditioning,
             "sdxl/edit_provider/cfg_on",
+            None,
             || observe_component_compute("unet", &self.device, DTYPE),
             |step_idx, latents| {
                 // Inpaint: pin the kept (mask=0) region to the source re-noised to this step's
