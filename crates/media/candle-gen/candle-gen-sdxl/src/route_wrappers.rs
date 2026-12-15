@@ -43,6 +43,47 @@ fn require_dir_weights(spec: &LoadSpec, route_id: &str) -> gen_core::Result<std:
     }
 }
 
+/// The NAG receipt of a finished render that guided `executed_steps` denoise steps; `None` when NAG
+/// was off or inactive, or no step ran.
+fn nag_report(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+    executed_steps: usize,
+) -> gen_core::Result<Option<gen_core::NagExecutionReport>> {
+    Ok(descriptor
+        .capabilities
+        .resolve_nag(req)?
+        .filter(|_| executed_steps > 0)
+        .map(|config| config.execution_report(executed_steps as u32)))
+}
+
+/// The edit receipt counts the `round(steps·strength)` ancestral steps the edit runs.
+fn edit_nag_report(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<gen_core::NagExecutionReport>> {
+    let (_, strength, _) = extract_edit_inputs(req)?;
+    let defaults = SdxlEditRequest::default();
+    let steps = req.steps.map_or(defaults.steps, |steps| steps as usize);
+    let strength = resolve_strength(strength, req.strength, defaults.strength);
+    let executed =
+        crate::edit_provider::edit_strength_steps(steps, strength.clamp(0.0, 1.0) as f64);
+    nag_report(descriptor, req, executed)
+}
+
+/// The detail receipt counts the strength-truncated ancestral prefix the refinement runs.
+fn detail_nag_report(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<gen_core::NagExecutionReport>> {
+    let (_, _, strength, _) = extract_detail_inputs(req)?;
+    let defaults = SdxlDetailRequest::default();
+    let steps = req.steps.map_or(defaults.steps, |steps| steps as usize);
+    let strength = resolve_strength(strength, req.strength, defaults.strength);
+    let executed = crate::detail_provider::ancestral_strength_steps(steps, strength);
+    nag_report(descriptor, req, executed)
+}
+
 // -------------------------------------------------------------------------------------------------
 // sdxl_edit
 // -------------------------------------------------------------------------------------------------
@@ -68,6 +109,9 @@ pub(crate) fn route_sdxl_edit() -> gen_core::RouteRecord {
     route.defaults.sampler = Some("euler_ancestral");
     route.defaults.schedule = Some("discrete");
     route.defaults.strength = Some(DEFAULT_EDIT_STRENGTH);
+    // NAG guides the text cross-attention of the img2img / inpaint denoise; the mask blend and the
+    // source latent stay outside the guidance.
+    crate::bind_sdxl_route_nag(&mut route);
     route.structure.memory_contract = None;
     route.bindings = gen_core::RouteBindings::generator(edit_descriptor, load_edit)
         .with_feature_route(Some(MODEL_ID), edit_descriptor);
@@ -124,6 +168,17 @@ impl Generator for SdxlEditGenerator {
         &self.descriptor
     }
 
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let output = self.generate(req, on_progress)?;
+        let mut report = gen_core::GenerationReport::from_output(output);
+        report.nag = edit_nag_report(&self.descriptor, req)?;
+        Ok(report)
+    }
+
     fn generate_with_execution_report(
         &self,
         req: &GenerationRequest,
@@ -166,6 +221,7 @@ impl Generator for SdxlEditGenerator {
         let guidance = request.guidance.unwrap_or(defaults.guidance);
         let strength = resolve_strength(strength, request.strength, defaults.strength);
         let base_seed = request.seed.unwrap_or(0);
+        let nag = self.descriptor.capabilities.resolve_nag(request)?.cloned();
         let mut images = Vec::with_capacity(request.count as usize);
         for idx in 0..request.count {
             let edit_req = SdxlEditRequest {
@@ -180,6 +236,7 @@ impl Generator for SdxlEditGenerator {
                 use_pid: request.use_pid(),
                 cancel: request.cancel.clone(),
                 preview: request.preview.clone(),
+                nag: nag.clone(),
             };
             let image = match mask {
                 Some(mask_img) => {
@@ -253,6 +310,8 @@ pub(crate) fn route_sdxl_detail() -> gen_core::RouteRecord {
     route.defaults.sampler = Some("euler_ancestral");
     route.defaults.schedule = Some("discrete");
     route.defaults.strength = Some(0.55);
+    // NAG guides the UNet text cross-attention; the tile ControlNet reads the positive caption only.
+    crate::bind_sdxl_route_nag(&mut route);
     route.structure.memory_contract = None;
     route.bindings = gen_core::RouteBindings::generator(detail_descriptor, load_detail)
         .with_feature_route(Some(MODEL_ID), detail_descriptor);
@@ -312,6 +371,17 @@ impl Generator for SdxlDetailGenerator {
         &self.descriptor
     }
 
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let output = self.generate(req, on_progress)?;
+        let mut report = gen_core::GenerationReport::from_output(output);
+        report.nag = detail_nag_report(&self.descriptor, req)?;
+        Ok(report)
+    }
+
     fn generate_with_execution_report(
         &self,
         req: &GenerationRequest,
@@ -361,6 +431,7 @@ impl Generator for SdxlDetailGenerator {
             .or(request.control_scale)
             .unwrap_or(defaults.control_scale);
         let base_seed = request.seed.unwrap_or(defaults.seed);
+        let nag = self.descriptor.capabilities.resolve_nag(request)?.cloned();
         let mut images = Vec::with_capacity(request.count as usize);
         for idx in 0..request.count {
             let detail_req = SdxlDetailRequest {
@@ -375,6 +446,7 @@ impl Generator for SdxlDetailGenerator {
                 seed: base_seed.wrapping_add(idx as u64),
                 cancel: request.cancel.clone(),
                 preview: request.preview.clone(),
+                nag: nag.clone(),
             };
             images.push(
                 self.model
@@ -433,6 +505,8 @@ pub(crate) fn route_sdxl_control() -> gen_core::RouteRecord {
     route.structure.weight_plan.plan = Some(crate::weight_plan::sdxl_control_weight_plan());
     route.structure.denoiser =
         gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("sdxl_unet"));
+    // NAG guides the UNet text cross-attention; every ControlNet reads the positive caption only.
+    crate::bind_sdxl_route_nag(&mut route);
     route.structure.memory_contract = None;
     route.bindings = gen_core::RouteBindings::generator(control_route_descriptor, load_control)
         .with_feature_route(Some(MODEL_ID), control_route_descriptor);
@@ -483,15 +557,14 @@ pub(crate) fn route_sdxl_ip_adapter() -> gen_core::RouteRecord {
     route.structure.sampling.guidance_methods = vec!["cfg"];
     route.structure.weight_plan.requires_ip_adapter_overlay = true;
     route.structure.weight_plan.plan = Some(crate::weight_plan::sdxl_ip_adapter_weight_plan());
-    // NAG guides the text cross-attention; the IP image tokens are a separate, unguided term.
     route.structure.denoiser =
-        gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("sdxl_unet").with_nag(
-            gen_core::NagCapability::new(5.0, 1.0).with_workspace(crate::SDXL_NAG_WORKSPACE),
-        ));
+        gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("sdxl_unet"));
     route.defaults.guidance = Some(5.0);
     route.defaults.sampler = Some("euler_ancestral");
     route.defaults.schedule = Some("discrete");
     route.defaults.strength = Some(DEFAULT_IP_ADAPTER_SCALE);
+    // NAG guides the text cross-attention; the IP image tokens are a separate, unguided term.
+    crate::bind_sdxl_route_nag(&mut route);
     route.structure.memory_contract = None;
     route.bindings = gen_core::RouteBindings::generator(ip_adapter_descriptor, load_ip_adapter)
         .with_feature_route(Some(MODEL_ID), ip_adapter_descriptor);
@@ -524,11 +597,7 @@ impl Generator for SdxlIpAdapterGenerator {
             .map_or(IpAdapterSdxlRequest::default().steps, |steps| {
                 steps as usize
             });
-        report.nag = self
-            .descriptor
-            .capabilities
-            .resolve_nag(req)?
-            .map(|config| config.execution_report(steps as u32));
+        report.nag = nag_report(&self.descriptor, req, steps)?;
         Ok(report)
     }
 
@@ -742,6 +811,74 @@ mod tests {
                 "{id} must refuse unimplemented guidance method cfg_pp"
             );
         }
+    }
+
+    fn nag_request(strength: Option<f32>, steps: Option<u32>) -> GenerationRequest {
+        GenerationRequest {
+            prompt: "studio portrait".into(),
+            width: 1024,
+            height: 1024,
+            steps,
+            guidance: Some(1.0),
+            conditioning: vec![Conditioning::Reference {
+                image: dummy_image(),
+                strength,
+            }],
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blurry".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// The edit and detail receipts count exactly the strength-truncated ancestral steps their
+    /// denoise guides (edit: `round(steps·strength)`, detail: `floor(steps·strength)`), carry no
+    /// receipt when that tail is empty or NAG is inactive, and refuse NAG under CFG.
+    #[test]
+    fn sdxl_edit_and_detail_nag_receipts_count_the_executed_tail() {
+        let edit = edit_descriptor();
+        let detail = detail_descriptor();
+        let steps = |report: Option<gen_core::NagExecutionReport>| report.map(|r| r.active_steps);
+        // round(30·0.55) = 17 (16.5 rounds half away from zero); floor(30·0.55) = 16.
+        let req = nag_request(Some(0.55), Some(30));
+        assert_eq!(steps(edit_nag_report(&edit, &req).unwrap()), Some(17));
+        assert_eq!(steps(detail_nag_report(&detail, &req).unwrap()), Some(16));
+        // Provider defaults: edit 30·0.8 = 24, detail floor(24·0.55) = 13.
+        let req = nag_request(None, None);
+        assert_eq!(steps(edit_nag_report(&edit, &req).unwrap()), Some(24));
+        assert_eq!(steps(detail_nag_report(&detail, &req).unwrap()), Some(13));
+        // An empty tail guides nothing: no receipt.
+        let req = nag_request(Some(0.0), Some(30));
+        assert_eq!(edit_nag_report(&edit, &req).unwrap(), None);
+        assert_eq!(detail_nag_report(&detail, &req).unwrap(), None);
+        // Inactive NAG is the ordinary path: no receipt.
+        let mut off = nag_request(Some(0.5), Some(30));
+        off.features.nag.as_mut().unwrap().phi = 0.0;
+        assert_eq!(edit_nag_report(&edit, &off).unwrap(), None);
+        assert_eq!(detail_nag_report(&detail, &off).unwrap(), None);
+        // NAG replaces CFG: guidance left at the route default (CFG on) is refused.
+        let mut cfg = nag_request(Some(0.5), Some(30));
+        cfg.guidance = None;
+        assert!(edit_nag_report(&edit, &cfg).is_err());
+        assert!(detail_nag_report(&detail, &cfg).is_err());
+        assert!(edit
+            .capabilities
+            .validate_request("sdxl_edit", &cfg)
+            .is_err());
+        assert!(detail
+            .capabilities
+            .validate_request("sdxl_detail", &cfg)
+            .is_err());
+        let ok = nag_request(Some(0.5), Some(30));
+        assert!(edit.capabilities.validate_request("sdxl_edit", &ok).is_ok());
+        assert!(detail
+            .capabilities
+            .validate_request("sdxl_detail", &ok)
+            .is_ok());
     }
 
     #[test]

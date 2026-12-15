@@ -41,6 +41,20 @@ fn extract_control<'a>(
     }
 }
 
+/// The NAG receipt of a finished render: the resolved settings over the denoise steps it guided
+/// (the native leading-Euler and the curated schedule both run `steps`).
+fn nag_report(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<gen_core::NagExecutionReport>> {
+    let steps = req.steps.map_or(DEFAULT_STEPS, |steps| steps as usize);
+    Ok(descriptor
+        .capabilities
+        .resolve_nag(req)?
+        .filter(|_| steps > 0)
+        .map(|config| config.execution_report(steps as u32)))
+}
+
 pub(crate) fn route_ip_adapter() -> gen_core::RouteRecord {
     let mut route = crate::route_base();
     route.route_id = "kolors_ip_adapter";
@@ -49,8 +63,10 @@ pub(crate) fn route_ip_adapter() -> gen_core::RouteRecord {
         gen_core::Pass0ConditioningRequirement::RequiresReference;
     route.structure.conditioning.modules = vec!["kolors_ip_adapter"];
     route.structure.weight_plan.requires_ip_adapter_overlay = true;
-    route.structure.denoiser =
-        gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("kolors_sdxl_unet"));
+    // NAG guides the UNet text cross-attention; the IP image tokens stay an unguided term.
+    route.structure.denoiser = gen_core::ModelBinding::family_model(
+        gen_core::FamilyModelSpec::new("kolors_sdxl_unet").with_nag(crate::kolors_nag_capability()),
+    );
     route.defaults.strength = Some(DEFAULT_IP_ADAPTER_SCALE);
     route.structure.memory_contract = None;
     route.bindings = gen_core::RouteBindings::generator(ip_adapter_descriptor, load_ip_adapter)
@@ -70,6 +86,17 @@ struct KolorsIpAdapterGenerator {
 impl Generator for KolorsIpAdapterGenerator {
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
+    }
+
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let output = self.generate(req, on_progress)?;
+        let mut report = gen_core::GenerationReport::from_output(output);
+        report.nag = nag_report(&self.descriptor, req)?;
+        Ok(report)
     }
 
     fn generate_with_execution_report(
@@ -115,6 +142,7 @@ impl Generator for KolorsIpAdapterGenerator {
         let guidance = request.guidance.unwrap_or(DEFAULT_GUIDANCE);
         let ip_adapter_scale = strength.unwrap_or(DEFAULT_IP_ADAPTER_SCALE);
         let base_seed = request.seed.unwrap_or(0);
+        let nag = self.descriptor.capabilities.resolve_nag(request)?.cloned();
         let mut model = self.model.borrow_mut();
         let mut images = Vec::with_capacity(request.count as usize);
         for idx in 0..request.count {
@@ -131,6 +159,7 @@ impl Generator for KolorsIpAdapterGenerator {
                 seed: base_seed.wrapping_add(idx as u64),
                 cancel: request.cancel.clone(),
                 preview: request.preview.clone(),
+                nag: nag.clone(),
             };
             images.push(
                 model
@@ -193,8 +222,11 @@ pub(crate) fn route_control() -> gen_core::RouteRecord {
         gen_core::Pass0ConditioningRequirement::RequiresControl;
     route.structure.conditioning.modules = vec!["kolors_controlnet_pose"];
     route.structure.weight_plan.requires_control_overlay = true;
-    route.structure.denoiser =
-        gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("kolors_sdxl_unet"));
+    // NAG guides the UNet text cross-attention; the pose ControlNet reads its own projection of the
+    // positive caption, unguided.
+    route.structure.denoiser = gen_core::ModelBinding::family_model(
+        gen_core::FamilyModelSpec::new("kolors_sdxl_unet").with_nag(crate::kolors_nag_capability()),
+    );
     route.defaults.strength = Some(DEFAULT_CONTROL_SCALE);
     route.structure.memory_contract = None;
     route.bindings = gen_core::RouteBindings::generator(control_descriptor, load_control)
@@ -214,6 +246,17 @@ struct KolorsControlGenerator {
 impl Generator for KolorsControlGenerator {
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
+    }
+
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let output = self.generate(req, on_progress)?;
+        let mut report = gen_core::GenerationReport::from_output(output);
+        report.nag = nag_report(&self.descriptor, req)?;
+        Ok(report)
     }
 
     fn generate_with_execution_report(
@@ -261,6 +304,7 @@ impl Generator for KolorsControlGenerator {
             .or(request.control_scale)
             .unwrap_or(DEFAULT_CONTROL_SCALE);
         let base_seed = request.seed.unwrap_or(0);
+        let nag = self.descriptor.capabilities.resolve_nag(request)?.cloned();
         let mut images = Vec::with_capacity(request.count as usize);
         for idx in 0..request.count {
             let control_req = KolorsControlRequest {
@@ -277,6 +321,7 @@ impl Generator for KolorsControlGenerator {
                 use_pid: request.use_pid(),
                 cancel: request.cancel.clone(),
                 preview: request.preview.clone(),
+                nag: nag.clone(),
             };
             images.push(
                 self.model
@@ -325,4 +370,107 @@ pub(crate) fn load_control(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generato
         descriptor: control_descriptor(),
         model,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Kolors IP-Adapter and ControlNet receipts count every leading-Euler or curated step the
+    /// guided UNet runs, carry none for an inactive setting or an empty schedule, and refuse NAG
+    /// under CFG.
+    #[test]
+    fn kolors_ip_and_control_nag_receipts_count_every_step() {
+        let request = |steps: Option<u32>, guidance: Option<f32>| GenerationRequest {
+            prompt: "a lantern".into(),
+            steps,
+            guidance,
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blurry".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for descriptor in [ip_adapter_descriptor(), control_descriptor()] {
+            let id = descriptor.id;
+            let active = |req: &GenerationRequest| {
+                nag_report(&descriptor, req)
+                    .unwrap()
+                    .map(|report| report.active_steps)
+            };
+            assert_eq!(active(&request(None, Some(1.0))), Some(50), "{id}");
+            assert_eq!(active(&request(Some(20), Some(1.0))), Some(20), "{id}");
+            assert_eq!(active(&request(Some(0), Some(1.0))), None, "{id}");
+            let mut off = request(Some(20), Some(1.0));
+            off.features.nag.as_mut().unwrap().alpha = 0.0;
+            assert_eq!(active(&off), None, "{id}");
+            assert!(
+                nag_report(&descriptor, &request(None, None)).is_err(),
+                "{id}"
+            );
+            assert!(
+                nag_report(&descriptor, &request(None, Some(5.0))).is_err(),
+                "{id}"
+            );
+        }
+    }
+
+    /// The IP-Adapter and ControlNet providers encode the NAG negative caption once, only for an
+    /// active setting with CFG off: an inactive setting is the ordinary path (no extra encode), and
+    /// an active one under CFG is refused before any encode.
+    #[test]
+    fn kolors_nag_negative_is_encoded_only_when_active_and_cfg_off() {
+        use candle_gen::candle_core::{Device, Tensor};
+        let active = gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let encoded = std::cell::RefCell::new(Vec::new());
+        let encode = |prompt: &str| {
+            encoded.borrow_mut().push(prompt.to_owned());
+            let context =
+                Tensor::ones((1, 3, 4), candle_gen::candle_core::DType::F32, &Device::Cpu)?;
+            let pooled = Tensor::ones((1, 4), candle_gen::candle_core::DType::F32, &Device::Cpu)?;
+            Ok((context, pooled))
+        };
+        let family = "kolors_ip_adapter";
+        assert!(
+            crate::pipeline::nag_negative_context(None, false, family, encode)
+                .unwrap()
+                .is_none()
+        );
+        for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
+            let inactive = gen_core::NagConfig {
+                phi,
+                alpha,
+                ..active.clone()
+            };
+            // Inactive is a bypass even under CFG.
+            for use_guide in [false, true] {
+                assert!(crate::pipeline::nag_negative_context(
+                    Some(&inactive),
+                    use_guide,
+                    family,
+                    encode
+                )
+                .unwrap()
+                .is_none());
+            }
+        }
+        assert!(encoded.borrow().is_empty());
+        let refused = crate::pipeline::nag_negative_context(Some(&active), true, family, encode);
+        assert!(matches!(
+            refused,
+            Err(candle_gen::CandleError::Unsupported(_))
+        ));
+        assert!(encoded.borrow().is_empty());
+        let negative = crate::pipeline::nag_negative_context(Some(&active), false, family, encode)
+            .unwrap()
+            .unwrap();
+        assert_eq!(negative.dims(), [1, 3, 4]);
+        assert_eq!(*encoded.borrow(), ["blurry"]);
+    }
 }

@@ -241,11 +241,12 @@ impl KolorsUnet {
             } => Ok(Self::Packed {
                 unet: unet.clone(),
                 encoder_hid_proj: encoder_hid_proj.clone(),
-                nag: Some(Arc::new(NagText::new(
+                nag: Some(Arc::new(project_nag_text(
                     "kolors",
-                    encoder_hid_proj.forward(negative_context)?,
-                    config.clone(),
-                ))),
+                    encoder_hid_proj,
+                    negative_context,
+                    config,
+                )?)),
             }),
         }
     }
@@ -263,17 +264,45 @@ pub(crate) fn nag_unet_build(req: &GenerationRequest) -> bool {
 fn encode_nag_negative(
     req: &GenerationRequest,
     use_guide: bool,
+    encode: impl FnMut(&str) -> Result<(Tensor, Tensor)>,
+) -> Result<Option<Tensor>> {
+    nag_negative_context(req.active_nag(), use_guide, "kolors", encode)
+}
+
+/// The raw ChatGLM3 context of the NAG negative prompt for any Kolors route that runs the shared
+/// UNet text cross-attention: `None` without NAG or for an inactive setting (the ordinary path, no
+/// extra encode). NAG replaces classifier-free guidance, so it is refused alongside it.
+pub(crate) fn nag_negative_context(
+    nag: Option<&gen_core::NagConfig>,
+    use_guide: bool,
+    family: &str,
     mut encode: impl FnMut(&str) -> Result<(Tensor, Tensor)>,
 ) -> Result<Option<Tensor>> {
-    let Some(config) = req.active_nag() else {
+    let Some(config) = nag.filter(|config| config.is_active()) else {
         return Ok(None);
     };
     if use_guide {
-        return Err(CandleError::Unsupported(
-            "kolors: NAG requires CFG off (guidance 1.0)".into(),
-        ));
+        return Err(CandleError::Unsupported(format!(
+            "{family}: NAG requires CFG off (guidance 1.0)"
+        )));
     }
     Ok(Some(encode(&config.negative_prompt)?.0))
+}
+
+/// The NAG negative text of a Kolors UNet text cross-attention: the raw ChatGLM3 context of the NAG
+/// negative prompt, projected by the UNet's own `encoder_hid_proj` exactly like the positive
+/// context. A ControlNet's separately trained projection never sees it.
+pub(crate) fn project_nag_text(
+    family: &'static str,
+    encoder_hid_proj: &QLinear,
+    negative_context: &Tensor,
+    config: &gen_core::NagConfig,
+) -> Result<NagText> {
+    Ok(NagText::new(
+        family,
+        encoder_hid_proj.forward(negative_context)?,
+        config.clone(),
+    ))
 }
 
 /// The loaded Kolors components, `Arc`-shared so the generator can cache them across `generate` calls.

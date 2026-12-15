@@ -360,29 +360,18 @@ impl IpAdapterSdxl {
 
         // Everything that borrows `&self`, computed into owned values BEFORE the `&mut self.unet`
         // `set_ip_context` (so the disjoint-field borrows don't overlap — the InstantID pattern).
-        if req.nag.is_some() && cfg_on {
-            return Err(CandleError::Unsupported(
-                "sdxl_ip_adapter: NAG requires CFG off (guidance 1.0)".into(),
-            ));
-        }
+        crate::conditioning::active_route_nag(req.nag.as_ref(), cfg_on, "sdxl_ip_adapter")?;
         let (conditioning, pooled, nag) = candle_gen::gen_core::with_prompt_encoding(
             on_progress,
             || -> std::result::Result<_, candle_gen::CandleError> {
                 observe_component_compute("text_conditioner", &self.device, DTYPE);
-                match &req.nag {
-                    Some(config) => {
-                        let (conditioning, pooled, nag) =
-                            self.conditioner
-                                .encode_nag(&req.prompt, config, "sdxl_ip_adapter")?;
-                        Ok((conditioning, pooled, Some(nag)))
-                    }
-                    None => {
-                        let (conditioning, pooled) =
-                            self.conditioner
-                                .encode(&req.prompt, &req.negative, cfg_on)?;
-                        Ok((conditioning, pooled, None))
-                    }
-                }
+                self.conditioner.encode_guided(
+                    &req.prompt,
+                    &req.negative,
+                    cfg_on,
+                    req.nag.as_ref(),
+                    "sdxl_ip_adapter",
+                )
             },
         )?;
         let batch = conditioning.dim(0)?;

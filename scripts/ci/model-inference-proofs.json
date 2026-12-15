@@ -61845,6 +61845,114 @@
     }
   },
   {
+    "package": "candle-gen-kolors",
+    "target": "candle_gen_kolors",
+    "target_kind": "lib",
+    "fqn": "control::nag_route_proofs::ip_adapter_nag_projects_the_negative_and_leaves_the_ip_tokens_unguided",
+    "source": "crates/media/candle-gen/candle-gen-kolors/src/nag_route_proofs.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_kolors",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny vendored Kolors UNet with encoder_hid_proj and IP-Adapter K/V, fixed synthetic weights, leading-Euler and curated schedules, verbatim pre-NAG IP denoise oracle and a two-caption leading-Euler oracle; crates/media/candle-gen/candle-gen-kolors/src/nag_route_proofs.rs::control::nag_route_proofs::ip_adapter_nag_projects_the_negative_and_leaves_the_ip_tokens_unguided",
+    "configuration_source": "crates/media/candle-gen/candle-gen-kolors/src/nag_route_proofs.rs::control::nag_route_proofs::ip_adapter_nag_projects_the_negative_and_leaves_the_ip_tokens_unguided",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-kolors/src/nag_route_proofs.rs::control::nag_route_proofs::ip_adapter_nag_projects_the_negative_and_leaves_the_ip_tokens_unguided/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-kolors/src/nag_route_proofs.rs::control::nag_route_proofs::ip_adapter_nag_projects_the_negative_and_leaves_the_ip_tokens_unguided",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-kolors",
+    "target": "candle_gen_kolors",
+    "target_kind": "lib",
+    "fqn": "control::nag_route_proofs::control_nag_projects_the_negative_and_leaves_the_pose_controlnet_unguided",
+    "source": "crates/media/candle-gen/candle-gen-kolors/src/nag_route_proofs.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_kolors",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny vendored Kolors UNet and pose ControlNet with separate encoder_hid_proj pair, fixed synthetic weights, leading-Euler and curated schedules, verbatim pre-NAG control denoise oracle and a two-caption leading-Euler oracle; crates/media/candle-gen/candle-gen-kolors/src/nag_route_proofs.rs::control::nag_route_proofs::control_nag_projects_the_negative_and_leaves_the_pose_controlnet_unguided",
+    "configuration_source": "crates/media/candle-gen/candle-gen-kolors/src/nag_route_proofs.rs::control::nag_route_proofs::control_nag_projects_the_negative_and_leaves_the_pose_controlnet_unguided",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-kolors/src/nag_route_proofs.rs::control::nag_route_proofs::control_nag_projects_the_negative_and_leaves_the_pose_controlnet_unguided/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-kolors/src/nag_route_proofs.rs::control::nag_route_proofs::control_nag_projects_the_negative_and_leaves_the_pose_controlnet_unguided",
+      "requirements": []
+    }
+  },
+  {
     "package": "candle-gen-krea",
     "target": "candle_gen_krea",
     "target_kind": "lib",
@@ -133101,6 +133209,168 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-sdxl/src/unet/nag_tests.rs::unet::attention::nag_tests::nag_guides_only_the_text_cross_attention",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-sdxl",
+    "target": "candle_gen_sdxl",
+    "target_kind": "lib",
+    "fqn": "nag_route_proofs::edit_nag_guides_the_text_and_keeps_the_inpaint_blend_outside",
+    "source": "crates/media/candle-gen/candle-gen-sdxl/src/nag_route_proofs.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_sdxl",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny SDXL UNet with fixed synthetic weights, img2img and inpaint ancestral edit schedules, verbatim pre-NAG edit denoise oracle and a two-caption ancestral oracle; crates/media/candle-gen/candle-gen-sdxl/src/nag_route_proofs.rs::nag_route_proofs::edit_nag_guides_the_text_and_keeps_the_inpaint_blend_outside",
+    "configuration_source": "crates/media/candle-gen/candle-gen-sdxl/src/nag_route_proofs.rs::nag_route_proofs::edit_nag_guides_the_text_and_keeps_the_inpaint_blend_outside",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-sdxl/src/nag_route_proofs.rs::nag_route_proofs::edit_nag_guides_the_text_and_keeps_the_inpaint_blend_outside/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-sdxl/src/nag_route_proofs.rs::nag_route_proofs::edit_nag_guides_the_text_and_keeps_the_inpaint_blend_outside",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-sdxl",
+    "target": "candle_gen_sdxl",
+    "target_kind": "lib",
+    "fqn": "nag_route_proofs::detail_nag_guides_the_text_and_leaves_the_tile_controlnet_unguided",
+    "source": "crates/media/candle-gen/candle-gen-sdxl/src/nag_route_proofs.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_sdxl",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny SDXL UNet and tile ControlNet with fixed synthetic weights, strength-truncated ancestral schedule, pre-NAG denoise_ip_control oracle and a two-caption ancestral oracle; crates/media/candle-gen/candle-gen-sdxl/src/nag_route_proofs.rs::nag_route_proofs::detail_nag_guides_the_text_and_leaves_the_tile_controlnet_unguided",
+    "configuration_source": "crates/media/candle-gen/candle-gen-sdxl/src/nag_route_proofs.rs::nag_route_proofs::detail_nag_guides_the_text_and_leaves_the_tile_controlnet_unguided",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-sdxl/src/nag_route_proofs.rs::nag_route_proofs::detail_nag_guides_the_text_and_leaves_the_tile_controlnet_unguided/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-sdxl/src/nag_route_proofs.rs::nag_route_proofs::detail_nag_guides_the_text_and_leaves_the_tile_controlnet_unguided",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-sdxl",
+    "target": "candle_gen_sdxl",
+    "target_kind": "lib",
+    "fqn": "nag_route_proofs::control_nag_guides_the_text_and_leaves_the_controlnet_unguided",
+    "source": "crates/media/candle-gen/candle-gen-sdxl/src/nag_route_proofs.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_sdxl",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny SDXL UNet and ControlNet with fixed synthetic weights, curated euler and Lightning schedules, verbatim pre-NAG Lightning control oracle and a two-caption Lightning oracle; crates/media/candle-gen/candle-gen-sdxl/src/nag_route_proofs.rs::nag_route_proofs::control_nag_guides_the_text_and_leaves_the_controlnet_unguided",
+    "configuration_source": "crates/media/candle-gen/candle-gen-sdxl/src/nag_route_proofs.rs::nag_route_proofs::control_nag_guides_the_text_and_leaves_the_controlnet_unguided",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-sdxl/src/nag_route_proofs.rs::nag_route_proofs::control_nag_guides_the_text_and_leaves_the_controlnet_unguided/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-sdxl/src/nag_route_proofs.rs::nag_route_proofs::control_nag_guides_the_text_and_leaves_the_controlnet_unguided",
       "requirements": []
     }
   },

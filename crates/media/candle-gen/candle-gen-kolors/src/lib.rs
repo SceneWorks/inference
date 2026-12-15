@@ -881,8 +881,10 @@ pub(crate) fn route_ip_composed() -> gen_core::RouteRecord {
         gen_core::Pass0ConditioningRequirement::RequiresReference;
     route.structure.conditioning.modules = vec!["kolors_ip_adapter"];
     route.structure.weight_plan.requires_ip_adapter_overlay = true;
-    route.structure.denoiser =
-        gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("kolors_sdxl_unet"));
+    // The composed IP-Adapter route runs the same NAG-capable UNet text cross-attention.
+    route.structure.denoiser = gen_core::ModelBinding::family_model(
+        gen_core::FamilyModelSpec::new("kolors_sdxl_unet").with_nag(kolors_nag_capability()),
+    );
     route.structure.memory_contract = Some(memory_strategy::memory_contract_spec(
         memory_strategy::IP_PROVIDER_ID,
     ));
@@ -905,8 +907,10 @@ pub(crate) fn route_control_composed() -> gen_core::RouteRecord {
         gen_core::Pass0ConditioningRequirement::RequiresControl;
     route.structure.conditioning.modules = vec!["kolors_controlnet_pose"];
     route.structure.weight_plan.requires_control_overlay = true;
-    route.structure.denoiser =
-        gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("kolors_sdxl_unet"));
+    // The composed pose route runs the same NAG-capable UNet text cross-attention.
+    route.structure.denoiser = gen_core::ModelBinding::family_model(
+        gen_core::FamilyModelSpec::new("kolors_sdxl_unet").with_nag(kolors_nag_capability()),
+    );
     route.structure.memory_contract = Some(memory_strategy::memory_contract_spec(
         memory_strategy::CONTROL_PROVIDER_ID,
     ));
@@ -1590,11 +1594,13 @@ mod tests {
         assert_eq!(img_plan.executed_steps(), 4);
     }
 
-    /// Kolors guides its text cross-attention with NAG (CFG off) on the base route, whose UNet is
-    /// then the vendored build; the composed ControlNet and IP-Adapter routes refuse it.
+    /// Kolors guides its UNet text cross-attention with NAG (CFG off) on every route: the base route
+    /// (whose UNet is then the vendored build) and the IP-Adapter and pose ControlNet routes, registered
+    /// and composed, which keep their image and control branches unguided (MLX serves the same modes
+    /// with NAG through its single Kolors route). All declare the one capability over the one workspace.
     #[test]
-    fn kolors_declares_nag_on_the_base_route_only() {
-        use candle_gen::gen_core::{FeatureParams, NagConfig};
+    fn kolors_declares_nag_on_every_route() {
+        use candle_gen::gen_core::{FeatureParams, NagConfig, PagConfig};
         let guided = |guidance: Option<f32>| GenerationRequest {
             prompt: "a lantern".into(),
             guidance,
@@ -1610,21 +1616,49 @@ mod tests {
         let base = descriptor();
         assert_eq!(base.capabilities.nag, Some(kolors_nag_capability()));
         let request = guided(Some(1.0));
-        assert!(base.capabilities.resolve_nag(&request).unwrap().is_some());
-        assert!(base.capabilities.resolve_nag(&guided(None)).is_err());
         assert!(pipeline::nag_unet_build(&request));
         let mut off = guided(Some(1.0));
         off.features.nag.as_mut().unwrap().phi = 0.0;
-        assert!(base.capabilities.resolve_nag(&off).unwrap().is_none());
         assert!(!pipeline::nag_unet_build(&off));
         assert!(!pipeline::nag_unet_build(&GenerationRequest::default()));
-        for route in [route_ip_composed(), route_control_composed()] {
-            let composed = route.compute_descriptor();
-            assert!(composed.capabilities.nag.is_none(), "{}", composed.id);
-            assert!(matches!(
-                composed.capabilities.resolve_nag(&request),
-                Err(gen_core::Error::Unsupported(_))
-            ));
+        for descriptor in [
+            base,
+            route_ip_composed().compute_descriptor(),
+            route_control_composed().compute_descriptor(),
+            route_wrappers::ip_adapter_descriptor(),
+            route_wrappers::control_descriptor(),
+        ] {
+            let id = descriptor.id;
+            let capabilities = &descriptor.capabilities;
+            assert_eq!(capabilities.nag, Some(kolors_nag_capability()), "{id}");
+            assert_eq!(
+                capabilities.nag.unwrap().workspace,
+                Some(KOLORS_NAG_WORKSPACE),
+                "{id}"
+            );
+            let resolved = capabilities.resolve_nag(&request).unwrap();
+            assert_eq!(resolved.unwrap().negative_prompt, "blurry", "{id}");
+            // CFG (the 5.0 default or explicit) and PAG are refused alongside NAG.
+            assert!(capabilities.resolve_nag(&guided(None)).is_err(), "{id}");
+            assert!(
+                capabilities.resolve_nag(&guided(Some(5.0))).is_err(),
+                "{id}"
+            );
+            let mut pag = guided(Some(1.0));
+            pag.features.pag = Some(PagConfig {
+                scale: 1.5,
+                ..Default::default()
+            });
+            assert!(capabilities.resolve_nag(&pag).is_err(), "{id}");
+            for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
+                let mut inactive = guided(Some(1.0));
+                let nag = inactive.features.nag.as_mut().unwrap();
+                (nag.phi, nag.alpha) = (phi, alpha);
+                assert!(
+                    capabilities.resolve_nag(&inactive).unwrap().is_none(),
+                    "{id}"
+                );
+            }
         }
     }
 }
