@@ -108,7 +108,8 @@ pub const RESTORE_MEMORY_MODE: &str = "restoration";
 /// not a measured activation/footprint bound. iOS admission still needs capture evidence.
 pub const ATTENTION_CHUNK_SIZE: u32 = 67_108_864;
 
-/// Encoder-free routes have no request attention carrier and retain their resident baseline.
+/// Historical reason string from before `SW-7439` graduated query-row attention on the
+/// encoder-free routes; no current contract declaration publishes it.
 pub const ATTENTION_NOT_ENABLED: &str =
     "encoder-free Iris routes have no request-selected attention carrier";
 
@@ -1277,8 +1278,9 @@ fn generation_request_validator(
 /// The executable admission seam (`SW-7014`). Generation opens the shared MLX execution plan whose
 /// request validator bounds the request's images by the admitted batch and whose non-destructive
 /// merge writes the admitted `GenerationMemory` onto the request that [`crate::model::Iris3b`]
-/// honours. Depth and restoration run their resident baseline only (unless rung-4 windowed) and take
-/// no `GenerationRequest`, so an admitted resident request opens no execution handle.
+/// honours. Depth and restoration take no `GenerationRequest`: an admitted resident request opens no
+/// execution handle, and an optimized one (bounded attention since `SW-7439`, or a rung-4 window)
+/// opens the plan without a request validator.
 pub(crate) fn registered_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
