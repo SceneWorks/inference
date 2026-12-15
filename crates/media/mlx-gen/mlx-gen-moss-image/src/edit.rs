@@ -505,6 +505,8 @@ pub(crate) struct EditSampling<'a> {
     pub negative: &'a [Array],
     pub references: &'a [Array],
     pub use_cache: bool,
+    /// Active NAG; CFG and PAG are off with it.
+    pub nag: Option<&'a mlx_gen::gen_core::NagConfig>,
 }
 impl EditSampling<'_> {
     pub(crate) fn run(
@@ -556,7 +558,26 @@ impl EditSampling<'_> {
                         )?
                         .as_dtype(Dtype::Float32)?)
                 };
-                let prediction = predict(positive, &[])?;
+                let prediction = match self.nag {
+                    Some(config) => self
+                        .transformer
+                        .forward_edit_nag(
+                            &current,
+                            sigma,
+                            crate::transformer::EditConditioning {
+                                context: positive,
+                                references: self.references,
+                                cache: cache.as_ref(),
+                            },
+                            self.negative.get(sample).ok_or_else(|| {
+                                Error::Msg("MOSS NAG negative conditioning is missing".into())
+                            })?,
+                            config,
+                            cancel,
+                        )?
+                        .as_dtype(Dtype::Float32)?,
+                    None => predict(positive, &[])?,
+                };
                 let negative = if self.resolved.guidance != 1.0 {
                     Some(predict(&self.negative[sample], &[])?)
                 } else {

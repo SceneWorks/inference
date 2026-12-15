@@ -346,6 +346,8 @@ pub(crate) struct Sampling<'a> {
     pub positive: &'a [Array],
     pub negative: &'a [Array],
     pub dataspace: Option<(&'a Array, &'a [f32])>,
+    /// Active NAG; CFG, skip-layer guidance and PAG are off with it.
+    pub nag: Option<&'a mlx_gen::gen_core::NagConfig>,
 }
 impl Sampling<'_> {
     pub(crate) fn run(
@@ -436,6 +438,21 @@ impl Sampling<'_> {
         let actual = sigmas.len() - 1;
         let predict = |latent: &Array, step: usize, sigma: f32, cancel: &CancelFlag| {
             let time = [sigma * 1000.0];
+            if let Some(config) = self.nag {
+                return Ok(self
+                    .transformer
+                    .forward_nag(
+                        latent,
+                        &time,
+                        self.positive,
+                        crate::transformer::NagTexts {
+                            negatives: self.negative,
+                            config,
+                        },
+                        cancel,
+                    )?
+                    .as_dtype(Dtype::Float32)?);
+            }
             let conditional = self
                 .transformer
                 .forward(latent, &time, self.positive, &[], cancel)?
