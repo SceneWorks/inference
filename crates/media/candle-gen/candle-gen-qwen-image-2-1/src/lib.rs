@@ -97,13 +97,16 @@ const _: fn() = || {
 use std::path::Path;
 use std::sync::Mutex;
 
-use candle_core::Device;
+use candle_core::{Device, Tensor};
+use candle_gen::attention::AttentionPlan;
+use candle_gen::gen_core::nag::NagTextShift;
 use candle_gen::gen_core::{
     self, Capabilities, GenerationOutput, GenerationRequest, Generator, LoadSpec, Modality,
     ModelDescriptor, OutputChannels, Precision, Progress, Quant, SizeFloor,
 };
 use candle_gen::residency::Residency;
 use candle_gen::{CandleError as Error, Result};
+use gen_core_family::qwen_image_2_1::nag::qwen_image_2_1_nag_capability;
 use gen_core_family::qwen_image_2_1::pag::{
     qwen_image_2_1_pag_capability, qwen_image_2_1_turbo_pag_capability,
 };
@@ -156,11 +159,12 @@ pub use loader::{
 pub use memory_strategy::{admission_geometry, AdmissionGeometry};
 pub use pipeline::{
     create_noise, decode_rgb, decode_rgba, decode_tiling, denoise, denoise_reported,
-    denoise_reported_with_pag, denoise_reported_with_pag_and_run, encode_prompt, encode_references,
-    joint_branch, joint_images, joint_layout, missing_vision_tower, pack_latents,
-    prepare_conditioning_references, rgba_to_rgb_over_white, text_rows, unpack_latents,
-    DenoiseInputs, DenoiseReport, EvaluationPath, JointBranch, KvCacheMode, KvCachePath,
-    ModelEvaluation, PromptBranch, ReferenceConditioning, DECODE_OVERLAP, DECODE_TILE_EDGE,
+    denoise_reported_with_nag, denoise_reported_with_pag, denoise_reported_with_pag_and_run,
+    encode_prompt, encode_references, joint_branch, joint_images, joint_layout,
+    missing_vision_tower, pack_latents, prepare_conditioning_references, rgba_to_rgb_over_white,
+    text_rows, unpack_latents, DenoiseInputs, DenoiseReport, EvaluationPath, JointBranch,
+    KvCacheMode, KvCachePath, ModelEvaluation, PromptBranch, ReferenceConditioning, DECODE_OVERLAP,
+    DECODE_TILE_EDGE,
 };
 pub use quant::{Tier, GROUP_SIZE};
 pub use reference::{
@@ -174,8 +178,8 @@ pub use text_encoder::{
 };
 pub use training::{QwenImage21Trainer, ADAPTER_PROVENANCE, TRAINER_ID};
 pub use transformer::{
-    JointLayout, PrefixKvCache, QwenImage21Transformer, Segment, BLOCK_ADAPTER_TARGETS,
-    GLOBAL_ADAPTER_TARGETS,
+    nag_cached_prefix_layout, JointLayout, NagGuide, NegativePrefix, PrefixKvCache,
+    QwenImage21Transformer, Segment, BLOCK_ADAPTER_TARGETS, GLOBAL_ADAPTER_TARGETS,
 };
 pub use vae::QwenImage21Vae;
 
@@ -327,7 +331,8 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new(dit_id)
                     .with_low_res_start()
-                    .with_pag(pag),
+                    .with_pag(pag)
+                    .with_nag(qwen_image_2_1_nag_capability()),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("qwen_image_2_1_z64_vae"),
@@ -984,6 +989,12 @@ impl QwenImage21 {
             .capabilities
             .resolve_pag(self.variant.id(), req)?;
         Self::record_pag_policy(resolved_pag.as_ref());
+        // Resolved before any encode or weight access; `None` is the ordinary path, unchanged.
+        let resolved_nag = self.descriptor.capabilities.resolve_nag(req)?;
+        candle_gen::execution::policy(
+            "qwen21/nag",
+            serde_json::to_value(resolved_nag).unwrap_or(serde_json::Value::Null),
+        );
         let mut params = match &self.schedule {
             Schedule::Shifted(scheduler) => resolve_run_params(scheduler, req)?,
             Schedule::Saved(schedule) => resolve_turbo_run_params(schedule, req)?,
@@ -1079,6 +1090,12 @@ impl QwenImage21 {
                 // mode: the cache is only valid on a `causal_condition` model (both released
                 // checkpoints are), and a caller that priced a cached render must not be handed a
                 // prefill one in silence.
+                // NAG replaces true CFG: `neg` is then the NAG negative branch, which becomes a
+                // negative prefix rather than a second denoise branch.
+                let (neg, nag_branch) = match resolved_nag {
+                    Some(_) => (None, neg),
+                    None => (neg, None),
+                };
                 if kv_cache.is_cached() && !heavy.transformer.config().causal_condition {
                     return Err(Error::Unsupported(format!(
                         "{}: prefix_kv_cache=cached was selected, but this checkpoint is not \
@@ -1095,6 +1112,8 @@ impl QwenImage21 {
                 // prefill: never cached above its price, never a failed render.
                 let overflow = if kv_cache.is_cached() {
                     let mut prefixes = vec![pos.layout.prefix_len() as u64];
+                    // The NAG negative prefix is held in both modes and priced by the route's
+                    // NAG workspace, not by the cache.
                     prefixes.extend(neg.as_ref().map(|neg| neg.layout.prefix_len() as u64));
                     memory_strategy::prefix_kv_cache_overflow(
                         heavy.transformer.config(),
@@ -1128,6 +1147,31 @@ impl QwenImage21 {
                 let reference_latents =
                     crate::pipeline::encode_references(&heavy.vae, &references)?;
                 let conditioned = !references.is_empty();
+                // The NAG negative prefix: ONE text pass of the negative prompt and the same
+                // references, laid out against the positive target, held for every image and step.
+                let negative_prefix = match &nag_branch {
+                    Some(negative) => {
+                        let frame_shift = NagTextShift::keep_positive(
+                            pos.layout.target_frame() as usize,
+                            negative.layout.target_frame() as usize,
+                        );
+                        let references: Vec<&Tensor> = reference_latents.iter().collect();
+                        Some(heavy.transformer.extract_negative_prefix(
+                            &negative.text,
+                            &references,
+                            &negative.layout,
+                            frame_shift,
+                            AttentionPlan::budgeted(attention_budget).with_cancel(&req.cancel),
+                            transformer_window,
+                            &req.cancel,
+                        )?)
+                    }
+                    None => None,
+                };
+                let nag_guide = negative_prefix
+                    .as_ref()
+                    .zip(resolved_nag)
+                    .map(|(prefix, config)| NagGuide { prefix, config });
                 if let Some(run) = run {
                     run.begin_rendering()?;
                 }
@@ -1172,6 +1216,7 @@ impl QwenImage21 {
                             kv_cache: loop_mode,
                         },
                         resolved_pag.as_ref(),
+                        nag_guide,
                         run,
                         attention_budget,
                         transformer_window,
@@ -1232,7 +1277,7 @@ impl QwenImage21 {
             pag: resolved_pag
                 .as_ref()
                 .map(|p| p.execution_report(actual_steps)),
-            nag: None,
+            nag: resolved_nag.map(|nag| nag.execution_report(actual_steps)),
             low_res_start: None,
             chained_denoise: None,
             step_cache: None,
@@ -1259,6 +1304,10 @@ pub(crate) struct ReferenceBranches {
 ///
 /// Factored out of `generate` so the edit trainer's equivalence test compares against the code
 /// the render path actually runs, not a re-implementation of it.
+///
+/// `neg` is encoded from [`GenerationRequest::negative_conditioning_prompt`]: the NAG negative
+/// prompt when NAG is active, otherwise the CFG one when `use_negative`. Each branch is encoded
+/// with the same references, so the negative prefix sees them exactly as the positive one does.
 pub(crate) fn assemble_reference_branches(
     te: &QwenImage21TextEncoder,
     tokenizer: &TextTokenizer,
@@ -1273,11 +1322,10 @@ pub(crate) fn assemble_reference_branches(
         pipeline::joint_branch(&conditioning, &references, req.width, req.height)
     };
     let pos = branch(&req.prompt)?;
-    let neg = if use_negative {
-        Some(branch(req.negative_prompt.as_deref().unwrap_or(""))?)
-    } else {
-        None
-    };
+    let neg = req
+        .negative_conditioning_prompt(use_negative)
+        .map(branch)
+        .transpose()?;
     Ok(ReferenceBranches {
         pos,
         neg,
@@ -2076,6 +2124,63 @@ mod execution_policy_tests {
             report(Some(4.0), None, Some("negative")),
             report(Some(5.0), None, Some("negative"))
         );
+    }
+
+    /// SW-7520: both ids advertise the shared NAG capability; it resolves with CFG off (unset or
+    /// 1.0), refuses true CFG and PAG with typed reasons, phi 0 resolves to the ordinary path, and
+    /// the NAG negative prompt (not the CFG one) is the negative text that gets encoded.
+    #[test]
+    fn descriptors_advertise_qwen21_nag_and_refuse_cfg_and_pag() {
+        let nag = candle_gen::gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        for desc in [descriptor(), descriptor_turbo()] {
+            let caps = &desc.capabilities;
+            assert_eq!(caps.nag, Some(qwen_image_2_1_nag_capability()));
+            let request = |guidance, true_cfg, pag_scale: f32| GenerationRequest {
+                prompt: "a red fox".into(),
+                negative_prompt: Some("cfg negative".into()),
+                guidance,
+                true_cfg,
+                features: candle_gen::gen_core::FeatureParams {
+                    nag: Some(nag.clone()),
+                    pag: (pag_scale > 0.0).then(|| candle_gen::gen_core::PagConfig {
+                        scale: pag_scale,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let on = request(None, None, 0.0);
+            assert!(validate_request(caps, &on).is_ok());
+            assert_eq!(caps.resolve_nag(&on).unwrap(), Some(&nag));
+            assert_eq!(on.negative_conditioning_prompt(false), Some("blurry"));
+            assert!(caps
+                .resolve_nag(&request(Some(1.0), Some(1.0), 0.0))
+                .unwrap()
+                .is_some());
+            // CFG on and active PAG are invalid NAG requests, typed by the shared policy.
+            for refused in [request(None, Some(4.0), 0.0), request(Some(4.0), None, 0.0)] {
+                let result = caps.resolve_nag(&refused);
+                assert!(
+                    matches!(&result, Err(candle_gen::gen_core::Error::Msg(m)) if m.contains("CFG off")),
+                    "{result:?}"
+                );
+            }
+            let with_pag = request(None, None, 2.0);
+            let result = caps.resolve_nag(&with_pag);
+            assert!(
+                matches!(&result, Err(candle_gen::gen_core::Error::Msg(m)) if m.contains("PAG")),
+                "{result:?}"
+            );
+            let mut off = on.clone();
+            off.features.nag.as_mut().unwrap().phi = 0.0;
+            assert!(caps.resolve_nag(&off).unwrap().is_none());
+            // Without active NAG and with CFG off, no negative text is encoded.
+            assert_eq!(off.negative_conditioning_prompt(false), None);
+        }
     }
 
     #[test]
