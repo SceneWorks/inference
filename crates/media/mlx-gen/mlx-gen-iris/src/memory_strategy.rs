@@ -8,7 +8,7 @@
 //! | 0 | [`MemoryStrategy::Resident`] | implemented | implemented | implemented |
 //! | 1 | [`MemoryStrategy::StagedResidency`] | **implemented** — the Qwen3-VL tower is loaded, encodes, and is dropped before the backbone loads | not applicable — no text encoder | not applicable — no text encoder |
 //! | 2 | [`MemoryStrategy::BoundedDecode`] | not applicable — pixel space, no decoder | not applicable | not applicable |
-//! | 3 | [`MemoryStrategy::BoundedAttention`] | implemented (query rows, per-row PiT stage) | missing | missing |
+//! | 3 | [`MemoryStrategy::BoundedAttention`] | implemented (query rows, per-row PiT stage) | implemented (query rows, `SW-7439`) | implemented (query rows, `SW-7439`) |
 //! | 4 | [`MemoryStrategy::BoundedTransformerResidency`] | **implemented on a deferred load** — the backbone's four block stacks and the Qwen3-VL tower's layers by window ([`crate::stream`]) | implemented on a deferred load (backbone) | implemented on a deferred load (backbone) |
 //!
 //! # What each declaration is true of
@@ -29,11 +29,12 @@
 //!   [`gen_core_iris::restoration`]) on every request larger than one tile, whatever is selected,
 //!   and has no untiled path. Its accelerator transient is therefore bounded by one tile and stops
 //!   growing with the output; what does grow with the output is the host-side fusion canvas. That
-//!   is why the contract publishes [`MemoryStrategy::Resident`] only and a pixel-count formula: a
-//!   tiling "rung" would be one the engine could not decline.
+//!   is why the contract prices the tiling inside [`MemoryStrategy::Resident`] with a pixel-count
+//!   formula and publishes no tiling rung: one the engine could not decline.
 //! * **Rung 3** is request-selected on generation, including the GQA trunk, text adapter and pixel
 //!   stage, and runs the PiT stage one batch row at a time (its rows never attend to each other).
-//!   It is tolerance-equivalent, not bit-exact. Encoder-free routes keep resident attention.
+//!   It is tolerance-equivalent, not bit-exact. The encoder-free routes chunk their backbone's
+//!   query rows at the one published chunk size (`SW-7439`, `downstream_attention_plan`).
 //! * **Rung 4** exists only on a `LoadShape::DeferredMaterialization` load (the shared prerequisite):
 //!   such a load holds each component's skeleton and reads its block stacks per window
 //!   ([`crate::stream`], `BlockStream`, [`crate::text_encoder::IrisTextEncoder::load_streamed`]).
@@ -107,7 +108,8 @@ pub const RESTORE_MEMORY_MODE: &str = "restoration";
 /// not a measured activation/footprint bound. iOS admission still needs capture evidence.
 pub const ATTENTION_CHUNK_SIZE: u32 = 67_108_864;
 
-/// Encoder-free routes have no request attention carrier and retain their resident baseline.
+/// Historical reason string from before `SW-7439` graduated query-row attention on the
+/// encoder-free routes; no current contract declaration publishes it.
 pub const ATTENTION_NOT_ENABLED: &str =
     "encoder-free Iris routes have no request-selected attention carrier";
 
@@ -1276,8 +1278,9 @@ fn generation_request_validator(
 /// The executable admission seam (`SW-7014`). Generation opens the shared MLX execution plan whose
 /// request validator bounds the request's images by the admitted batch and whose non-destructive
 /// merge writes the admitted `GenerationMemory` onto the request that [`crate::model::Iris3b`]
-/// honours. Depth and restoration run their resident baseline only (unless rung-4 windowed) and take
-/// no `GenerationRequest`, so an admitted resident request opens no execution handle.
+/// honours. Depth and restoration take no `GenerationRequest`: an admitted resident request opens no
+/// execution handle, and an optimized one (bounded attention since `SW-7439`, or a rung-4 window)
+/// opens the plan without a request validator.
 pub(crate) fn registered_prepare_execution(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,

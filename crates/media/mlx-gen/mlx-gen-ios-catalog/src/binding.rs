@@ -64,6 +64,7 @@ impl fmt::Debug for GenerationView<'_> {
             .field("prompt_enhancement", &r.prompt_enhancement)
             .field("memory", &r.memory)
             .field("approximation", &r.approximation)
+            .field("step_cache", &r.step_cache)
             .field("audio", &r.audio)
             .field("features", &r.features)
             .field("extensions", &r.extensions)
@@ -87,6 +88,7 @@ impl fmt::Debug for TransformView<'_> {
             .field("steps", &r.steps)
             .field("input_sizing", &r.input_sizing)
             .field("color_fix", &r.color_fix)
+            .field("memory", &r.memory)
             .field("cancel", neutral_cancel())
             .finish()
     }
@@ -98,6 +100,7 @@ impl fmt::Debug for DepthView<'_> {
         f.debug_struct("DepthRequest")
             .field("image", &self.0.image)
             .field("resolution", &self.0.resolution)
+            .field("memory", &self.0.memory)
             .field("cancel", neutral_cancel())
             .finish()
     }
@@ -269,6 +272,22 @@ pub(crate) mod tests {
         r.extensions.h3_mut().terminal_telemetry = true;
         assert_ne!(work_binding(&works[0]), before_telemetry);
         assert_eq!(work_binding(&works[0]), tiny_reference(&works[0]));
+        // SW-7439: restoration and depth carry request-scoped memory rungs (bounded attention),
+        // so they are bound exactly like the generation request's memory controls.
+        let chunked = Some(mlx_gen::gen_core::GenerationMemory {
+            chunk_attention: true,
+            ..Default::default()
+        });
+        for work in &mut works[1..] {
+            let before_memory = work_binding(work);
+            match work {
+                IosWork::Restore(r) => r.memory = chunked,
+                IosWork::Depth(r) => r.memory = chunked,
+                IosWork::Generate(_) => unreachable!(),
+            }
+            assert_ne!(work_binding(work), before_memory);
+            assert_eq!(work_binding(work), tiny_reference(work));
+        }
     }
 
     #[test]
@@ -316,6 +335,14 @@ pub(crate) mod tests {
         check(&request);
         request.features.pag = Some(mlx_gen::gen_core::PagConfig {
             scale: 1.2,
+            ..Default::default()
+        });
+        check(&request);
+        // SW-7444: explicit step caching skips DiT blocks and changes the rendered work.
+        request.step_cache = Some(mlx_gen::gen_core::StepCacheConfig::default());
+        check(&request);
+        request.step_cache = Some(mlx_gen::gen_core::StepCacheConfig {
+            strategy: mlx_gen::gen_core::StepCacheStrategy::TeaCache,
             ..Default::default()
         });
         check(&request);

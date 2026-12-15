@@ -205,6 +205,7 @@ pub const NVRTC_SOURCES: &[KernelSource] = &[
     adaln_chain::ADALN_CHAIN_SRC,
     dit_elementwise::DIT_ELEMENTWISE_SRC,
     cublaslt::SCALAR_FP8_SOURCE,
+    weight_only::NF4_SOURCE,
     cublaslt::W4A8_DEQUANT_SOURCE,
     cublaslt::KITCHEN_INT8_SOURCE,
     w4a8_gemm::W4A8_GEMM_SRC,

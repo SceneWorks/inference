@@ -71,8 +71,17 @@ pub fn route() -> gen_core::RouteRecord {
         gen_core::LatentNormalizationStats::from_vectors(MODEL_ID, &LATENT_SHIFT, &LATENT_SCALE),
     ));
     route.structure.upsamplers = Default::default();
+    // Dev admits plain transformer LoRA only (no LoKr), routed through the same canonical
+    // Ideogram table as the 4.0 routes and the Candle Dev twin: PEFT `transformer.` keys strip to
+    // the native DiT module paths `adapters::dev_adapters` installs onto.
     route.structure.adapters =
-        gen_core::AdapterSurface::lora_only(gen_core::AdapterInstallPolicy::ForwardResidual);
+        gen_core::AdapterSurface::lora_only(gen_core::AdapterInstallPolicy::ForwardResidual)
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "ideogram-mlx",
+                "transformer",
+                gen_core::adapter_routing::families::ideogram_alias_table(),
+                true,
+            ));
     route.structure.residency.lifetime_graph[1].components = vec!["ideogram_4_6_dit", "flux2_ae"];
     route.structure.weight_plan.supported_quants = &[gen_core::Quant::Q4, gen_core::Quant::Q8];
     route.structure.weight_plan.plan = Some(crate::weight_plan::ideogram_46_weight_plan(MODEL_ID));

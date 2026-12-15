@@ -20,9 +20,10 @@
 //!
 //! ## What the hook sees on each route
 //!
-//! All three shipped Qwen-Image render routes drive [`candle_gen::run_flow_sampler`], so all three
-//! opt in with a projector closure rather than by restructuring a loop, and all three hand the hook
-//! the sampler's running latent — which is structurally the single **target** token sequence:
+//! All three shipped Qwen-Image render routes drive a [`candle_gen::run_flow_sampler`]-family flow
+//! driver (the planned span drivers since SW-6947a / SW-7049), so all three opt in with a projector
+//! closure rather than by restructuring a loop, and all three hand the hook the sampler's running
+//! latent — which is structurally the single **target** token sequence:
 //!
 //! * **CFG never reaches the preview.** Every route is true-CFG, and both the positive and negative
 //!   forwards plus `pipeline::compute_guided_noise` run *inside* the predict closure, which returns
@@ -669,41 +670,80 @@ mod tests {
 
     // --- Route inventory ---------------------------------------------------------------------------
 
-    /// [`candle_gen::run_flow_sampler`]'s argument count before the predict closure. Pinned so a
-    /// signature change — or a scanner mis-split — fails this inventory loudly instead of quietly
-    /// shifting which argument "the one before the closure" names.
-    const SAMPLER_ARGUMENTS_BEFORE_PREDICT: usize = 8;
+    /// One flow driver a render route can call, with its parameter counts around `predict`.
+    struct SamplerDriver {
+        /// The driver's name followed by its open paren — what the textual scan matches.
+        call: &'static str,
+        /// Parameters before `predict`; the last of them is `preview`. Pinned so a signature change
+        /// — or a scanner mis-split — fails this inventory loudly instead of quietly shifting which
+        /// argument "the one before the predict" names.
+        before_predict: usize,
+        /// `predict` itself plus every parameter after it.
+        from_predict: usize,
+    }
 
-    /// The arguments of every `run_flow_sampler` call in `source`, one entry per call site, covering
-    /// the arguments **before** the predict closure — the window the `preview` argument sits in.
+    /// Every flow driver a Qwen-Image route reaches. [`candle_gen::run_flow_sampler`] is the
+    /// unplanned driver; SW-6947a (31a8a0ab68) gave base txt2img a planned
+    /// [`candle_gen::run_flow_sampler_with_phase_transition_spans`] branch (spans, phase scope and
+    /// first-phase flag before `predict`, a phase-boundary callback after it), and SW-7049
+    /// (de52ef8622) moved the edit and 2512-Fun control routes onto the planned
+    /// [`candle_gen::run_flow_sampler_spans`].
+    const SAMPLER_DRIVERS: [SamplerDriver; 3] = [
+        SamplerDriver {
+            call: "run_flow_sampler(",
+            before_predict: 8,
+            from_predict: 1,
+        },
+        SamplerDriver {
+            call: "run_flow_sampler_spans(",
+            before_predict: 11,
+            from_predict: 1,
+        },
+        SamplerDriver {
+            call: "run_flow_sampler_with_phase_transition_spans(",
+            before_predict: 11,
+            from_predict: 2,
+        },
+    ];
+
+    /// Every flow-driver call in `source` as `(driver call, arguments before predict)`, one entry per
+    /// call site — the window the `preview` argument sits in.
     ///
-    /// Ported from sc-16950's Krea inventory. The window is bounded by the call's own bracket balance
-    /// and ends at the first top-level `|`; it deliberately does not key off a closure parameter name,
-    /// because a route naming that parameter something else would otherwise widen the window to the
-    /// next call site (or to end of file) and let any `Some(&preview)` in the swallowed text — prose
-    /// included — satisfy a route that was left dark. A missing bound is a failure, not a wider window.
+    /// Ported from sc-16950's Krea inventory. The window is bounded by the call's own bracket balance:
+    /// it ends at the first top-level `|` when `predict` is an inline closure, and otherwise at the
+    /// call's own close paren, where the whole argument list must have exactly the driver's arity. It
+    /// deliberately does not key off a closure parameter name, because a route naming that parameter
+    /// something else would otherwise widen the window to the next call site (or to end of file) and
+    /// let any `Some(&preview)` in the swallowed text — prose included — satisfy a route that was left
+    /// dark. A missing bound is a failure, not a wider window.
     ///
-    /// The match is textual, so writing the driver's name followed by an open paren in prose is read
-    /// as a call site: name it without the paren in comments.
-    fn sampler_call_sites(file: &str, source: &str) -> Vec<Vec<String>> {
-        const CALL: &str = "run_flow_sampler(";
+    /// The match is textual, so writing a driver's name followed by an open paren in prose is read as
+    /// a call site: name it without the paren in comments.
+    fn sampler_call_sites(file: &str, source: &str) -> Vec<(&'static str, Vec<String>)> {
         let mut sites = Vec::new();
-        let mut cursor = 0usize;
-        while let Some(at) = source[cursor..].find(CALL) {
-            let args_start = cursor + at + CALL.len();
-            sites.push(sampler_call_arguments(
-                file,
-                sites.len(),
-                &source[args_start..],
-            ));
-            cursor = args_start;
+        for driver in &SAMPLER_DRIVERS {
+            let mut cursor = 0usize;
+            while let Some(at) = source[cursor..].find(driver.call) {
+                let args_start = cursor + at + driver.call.len();
+                sites.push((
+                    driver.call,
+                    sampler_call_arguments(file, driver, sites.len(), &source[args_start..]),
+                ));
+                cursor = args_start;
+            }
         }
         sites
     }
 
-    /// The comma-separated top-level arguments of one call, given everything after its open paren.
-    fn sampler_call_arguments(file: &str, index: usize, rest: &str) -> Vec<String> {
-        let site = format!("{file}: run_flow_sampler call #{index}");
+    /// The comma-separated top-level arguments of one call before its `predict`, given everything
+    /// after its open paren.
+    fn sampler_call_arguments(
+        file: &str,
+        driver: &SamplerDriver,
+        index: usize,
+        rest: &str,
+    ) -> Vec<String> {
+        let site = format!("{file}: {}..) call #{index}", driver.call);
         let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
 
         let mut args: Vec<String> = Vec::new();
@@ -764,11 +804,23 @@ mod tests {
                 }
                 ')' | ']' | '}' => {
                     depth -= 1;
-                    assert!(
-                        depth > 0,
-                        "{site} closes without a predict closure — the scan cannot bound its \
-                         preview argument, so no assertion about that argument would mean anything"
-                    );
+                    if depth == 0 {
+                        // A named `predict` binding: the call's own close paren bounds the list,
+                        // which must then carry the driver's exact arity for the position to mean
+                        // anything.
+                        let trailing = normalize(&current);
+                        if !trailing.is_empty() {
+                            args.push(trailing);
+                        }
+                        assert_eq!(
+                            args.len(),
+                            driver.before_predict + driver.from_predict,
+                            "{site} closes without a predict closure, so its whole argument list \
+                             must have the driver's arity, parsed {args:?}"
+                        );
+                        args.truncate(driver.before_predict);
+                        return args;
+                    }
                     current.push(ch);
                 }
                 ',' if depth == 1 => {
@@ -785,6 +837,12 @@ mod tests {
                          predict closure — the scan cannot be trusted to have found the preview \
                          argument"
                     );
+                    assert_eq!(
+                        args.len(),
+                        driver.before_predict,
+                        "{site}: expected {} arguments before the predict closure, parsed {args:?}",
+                        driver.before_predict
+                    );
                     return args;
                 }
                 _ => current.push(ch),
@@ -794,42 +852,53 @@ mod tests {
     }
 
     /// Every shipped Qwen-Image render route emits previews, pinned at the source level: base txt2img
-    /// (`lib.rs`), reference edit (`edit.rs`), and the 2512-Fun ControlNet lane (`control_fun.rs`) —
-    /// one sampler site each, all three passing a hook. A route left unwired shows the user nothing,
-    /// and no weights-free test can otherwise reach a route that needs a 20B DiT.
+    /// (`lib.rs`: the planned phase-transition driver when a render plan is bound, the unplanned
+    /// driver otherwise), reference edit (`edit.rs`), and the 2512-Fun ControlNet lane
+    /// (`control_fun.rs`, both on the planned span driver) — every sampler site passing a hook. A
+    /// route left unwired shows the user nothing, and no weights-free test can otherwise reach a
+    /// route that needs a 20B DiT.
     ///
     /// This is the crate-local half of the epic-16948 guard; `candle-gen-catalog`'s
     /// `preview_advertising` module carries the same counts as the family's route inventory and ties
     /// them to the advertised `supports_preview`.
     #[test]
     fn every_qwen_image_render_route_passes_a_preview_hook() {
-        for (file, source) in [
-            ("lib.rs", include_str!("lib.rs")),
-            ("edit.rs", include_str!("edit.rs")),
-            ("control_fun.rs", include_str!("control_fun.rs")),
+        for (file, source, drivers) in [
+            (
+                "lib.rs",
+                include_str!("lib.rs"),
+                &[
+                    "run_flow_sampler(",
+                    "run_flow_sampler_with_phase_transition_spans(",
+                ][..],
+            ),
+            (
+                "edit.rs",
+                include_str!("edit.rs"),
+                &["run_flow_sampler_spans("][..],
+            ),
+            (
+                "control_fun.rs",
+                include_str!("control_fun.rs"),
+                &["run_flow_sampler_spans("][..],
+            ),
         ] {
             let sites = sampler_call_sites(file, source);
+            let found: Vec<&str> = sites.iter().map(|(call, _)| *call).collect();
             assert_eq!(
-                sites.len(),
-                1,
-                "{file}: expected exactly 1 sampler call site, found {}. A new render route must \
-                 pass a preview hook and be named in this inventory (and in the catalog's).",
-                sites.len()
+                found, drivers,
+                "{file}: unexpected sampler call sites. A new render route must pass a preview hook \
+                 and be named in this inventory (and in the catalog's)."
             );
-            let args = &sites[0];
-            assert_eq!(
-                args.len(),
-                SAMPLER_ARGUMENTS_BEFORE_PREDICT,
-                "{file}: expected {SAMPLER_ARGUMENTS_BEFORE_PREDICT} arguments before the predict \
-                 closure, parsed {args:?}"
-            );
-            // Positional, not `contains`: the preview is the argument immediately before the predict
-            // closure, so this cannot be satisfied by the word appearing anywhere else.
-            assert_eq!(
-                args.last().map(String::as_str),
-                Some("Some(&preview)"),
-                "{file} does not pass a preview hook: {args:?}"
-            );
+            for (call, args) in &sites {
+                // Positional, not `contains`: the preview is the argument immediately before
+                // `predict`, so this cannot be satisfied by the word appearing anywhere else.
+                assert_eq!(
+                    args.last().map(String::as_str),
+                    Some("Some(&preview)"),
+                    "{file}: {call}..) does not pass a preview hook: {args:?}"
+                );
+            }
         }
     }
 

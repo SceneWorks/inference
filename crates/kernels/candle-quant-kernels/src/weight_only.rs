@@ -11,8 +11,10 @@ pub const fn cuda_floor(dialect: WeightOnlyDialect) -> (i32, i32) {
     }
 }
 
-#[cfg(feature = "cuda")]
-const NF4_SOURCE: crate::nvrtc::KernelSource = crate::nvrtc::KernelSource {
+/// The NF4-only build of `scalar_fp8.cu`. Declared on every build (like
+/// [`crate::cublaslt`]'s `SCALAR_FP8_SOURCE`) so [`crate::NVRTC_SOURCES`] lists it and the
+/// all-kernels checks cover it.
+pub(crate) const NF4_SOURCE: crate::nvrtc::KernelSource = crate::nvrtc::KernelSource {
     name: "candle_quant_kernels_publisher_nf4",
     cc_floor: cuda_floor(WeightOnlyDialect::BitsAndBytesNf4),
     src: concat!(

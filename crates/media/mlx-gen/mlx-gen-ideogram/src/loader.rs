@@ -877,8 +877,16 @@ mod tests {
         let snapshot = tempfile::tempdir().unwrap();
         let source = WeightsSource::Dir(snapshot.path().into());
         let absent = LoadSpec::new(source.clone()).with_quant(Quant::Q4);
+        // The DiT is resolved before the text encoder (it anchors the runtime pack root), and
+        // each affine component must be staged explicitly.
         let error = DevSnapshot::from_spec(&absent).err().unwrap().to_string();
-        assert!(error.contains("text_encoder"), "{error}");
+        assert!(error.contains("component 'transformer'"), "{error}");
+        let dit_only = absent.clone().with_component(
+            "transformer",
+            WeightsSource::Dir(snapshot.path().join("transformer")),
+        );
+        let error = DevSnapshot::from_spec(&dit_only).err().unwrap().to_string();
+        assert!(error.contains("component 'text_encoder'"), "{error}");
 
         let non_affine = LoadSpec::new(source.clone()).with_quant(Quant::Fp8Rowwise);
         let error = DevSnapshot::from_spec(&non_affine)
