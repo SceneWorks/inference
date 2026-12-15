@@ -735,6 +735,105 @@ impl CrossAttention {
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
         self.o.forward(&out)
     }
+
+    /// [`Self::forward`] under NAG (SW-7522): one query over the positive text keys followed by the
+    /// negative ones, guided by the shared [`mlx_gen::nag::attend`] op on the declared target rows.
+    fn forward_nag(&self, x: &Array, kv: &(Array, Array), nag: BlockNag<'_>) -> Result<Array> {
+        let (n, d) = (self.num_heads as i32, self.head_dim as i32);
+        let b = x.shape()[0];
+        let s = x.shape()[1];
+        let q = rms_norm(&self.q.forward(&bf16(x)?)?, &self.norm_q, self.eps)?
+            .reshape(&[b, s, n, d])?
+            .transpose_axes(&[0, 2, 1, 3])?;
+        let k = concatenate_axis(&[&kv.0, &nag.kv.0.as_dtype(kv.0.dtype())?], 2)?;
+        let v = concatenate_axis(&[&kv.1, &nag.kv.1.as_dtype(kv.1.dtype())?], 2)?;
+        let out = mlx_gen::nag::attend(
+            mlx_gen::attention::AttnInputs::new(&q, &k, &v).with_nag(
+                mlx_gen::gen_core::nag::AttnNag {
+                    layout: nag.layout,
+                    config: nag.config,
+                },
+            ),
+            AttnPolicy::dense()
+                .with_plan(AttentionPlan::budgeted(self.attn_budget))
+                .with_scale(mlx_gen::gen_core::attention::AttnScale::Explicit(
+                    self.scale,
+                )),
+        )?;
+        let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
+        self.o.forward(&out)
+    }
+}
+
+/// Normalized Attention Guidance on the Wan text cross-attention of one request (SW-7522): every
+/// block's negative-prompt K/V (prepared once, like the positive cache, through the transformer that
+/// runs), the declared query rows and the resolved controls. Only the generated video rows are
+/// guided; conditioning rows ([`mlx_gen::gen_core::nag::NagSpan::shared`]) keep the positive result.
+/// Self-attention, the FFN and the time modulation never read the negative prompt.
+pub struct WanCrossNag {
+    negative_kv: Vec<(Array, Array)>,
+    layout: mlx_gen::gen_core::nag::NagLayout,
+    config: mlx_gen::gen_core::NagConfig,
+}
+
+/// One block's NAG operands.
+#[derive(Clone, Copy)]
+pub(crate) struct BlockNag<'a> {
+    kv: &'a (Array, Array),
+    layout: &'a mlx_gen::gen_core::nag::NagLayout,
+    config: &'a mlx_gen::gen_core::NagConfig,
+}
+
+impl WanCrossNag {
+    /// Bind NAG for `transformer`: `negative` is the negative prompt's projected context
+    /// ([`WanTransformer::embed_text`] of the same transformer), `positive_rows` the positive
+    /// caption's rows and `queries` the video token rows.
+    pub fn new(
+        transformer: &WanTransformer,
+        negative: &Array,
+        positive_rows: usize,
+        queries: &[mlx_gen::gen_core::nag::NagSpan],
+        config: mlx_gen::gen_core::NagConfig,
+    ) -> Result<Self> {
+        let layout = gen_core_family::wan_nag::cross_layout(
+            queries,
+            positive_rows,
+            negative.shape()[1] as usize,
+        )?;
+        let negative_kv = transformer.prepare_cross_kv(negative)?;
+        Ok(Self {
+            negative_kv,
+            layout,
+            config,
+        })
+    }
+
+    /// Every array this binding holds, for one evaluation with the request caches.
+    pub fn arrays(&self) -> Vec<&Array> {
+        self.negative_kv.iter().flat_map(|(k, v)| [k, v]).collect()
+    }
+
+    /// The resolved controls.
+    pub fn config(&self) -> &mlx_gen::gen_core::NagConfig {
+        &self.config
+    }
+
+    /// The declared rows.
+    pub fn layout(&self) -> &mlx_gen::gen_core::nag::NagLayout {
+        &self.layout
+    }
+
+    pub(crate) fn block(&self, index: usize) -> Result<BlockNag<'_>> {
+        let kv = self
+            .negative_kv
+            .get(index)
+            .ok_or_else(|| Error::Msg(format!("wan NAG: no negative K/V for block {index}")))?;
+        Ok(BlockNag {
+            kv,
+            layout: &self.layout,
+            config: &self.config,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -852,6 +951,20 @@ impl Block {
         cos: &Array,
         sin: &Array,
     ) -> Result<Array> {
+        self.forward_nag(x, e, kv, None, cos, sin)
+    }
+
+    /// [`Self::forward`] with the request's NAG on the text cross-attention (SW-7522). `None` is
+    /// exactly [`Self::forward`].
+    pub(crate) fn forward_nag(
+        &self,
+        x: &Array,
+        e: &Array,
+        kv: &(Array, Array),
+        nag: Option<BlockNag<'_>>,
+        cos: &Array,
+        sin: &Array,
+    ) -> Result<Array> {
         // adaLN-6vec modulation, f32 (promotes the residual stream). [1,6,dim] + [1,L_e,6,dim] →
         // [1,L_e,6,dim], split into 6 × [1,L_e,dim] (shift/scale/gate for self-attn, then FFN).
         let dim = self.self_attn.num_heads as i32 * self.self_attn.head_dim as i32;
@@ -869,7 +982,11 @@ impl Block {
 
         // Cross-attention (affine LayerNorm on context-side query, no modulation).
         let x_cross = layer_norm(&x, Some(&self.norm3_w), Some(&self.norm3_b), self.eps)?;
-        let x = add(&x, &self.cross_attn.forward(&x_cross, kv)?)?;
+        let cross = match nag {
+            None => self.cross_attn.forward(&x_cross, kv)?,
+            Some(nag) => self.cross_attn.forward_nag(&x_cross, kv, nag)?,
+        };
+        let x = add(&x, &cross)?;
 
         // Gated-GELU FFN (bf16 matmuls; the reference's `x.astype(w_dtype)`).
         let x_mod = modulate(&ln(&x, self.eps)?, &e4, &e3)?;
@@ -1797,7 +1914,18 @@ impl WanTransformer {
         batch: usize,
         trunk: Option<&mut crate::feature_cache::TrunkCache>,
         prune: Option<&crate::token_pruning::TokenPruner>,
+        nag: Option<&WanCrossNag>,
     ) -> Result<Vec<Array>> {
+        if nag.is_some() && (batch != 1 || prune.is_some() || trunk.is_some()) {
+            return Err(Error::Unsupported(
+                "wan: NAG runs CFG off on the exact denoise path (no CFG batch, token pruning or \
+                 feature cache)"
+                    .into(),
+            ));
+        }
+        let block_nag = |index: usize| -> Result<Option<BlockNag<'_>>> {
+            nag.map(|nag| nag.block(index)).transpose()
+        };
         // Patchify + embed once; cast to bf16 to start the block stream (reference casts to w_dtype).
         let (tokens, grid) = patchify(latent, self.cfg.patch_size)?;
         let l = (grid.0 * grid.1 * grid.2) as i32;
@@ -1838,7 +1966,14 @@ impl WanTransformer {
                     |block, state, _kv, ctx| {
                         let kv = &cross_kv[ctx.local_index];
                         match prune {
-                            None => block.forward(&state, e0, kv, cos, sin),
+                            None => block.forward_nag(
+                                &state,
+                                e0,
+                                kv,
+                                block_nag(ctx.local_index)?,
+                                cos,
+                                sin,
+                            ),
                             Some(pruner) => {
                                 let keep = pruner.keep_for_block(ctx.local_index)?;
                                 block.forward_pruned(&state, e0, kv, cos, sin, keep)
@@ -1857,10 +1992,28 @@ impl WanTransformer {
                         x = mlx_gen::step_cache::run_single_stream(
                             self.blocks.len(),
                             x,
-                            |h_in| first_block.forward(&h_in, e0, first_kv, cos, sin),
+                            |h_in| {
+                                first_block.forward_nag(
+                                    &h_in,
+                                    e0,
+                                    first_kv,
+                                    block_nag(0)?,
+                                    cos,
+                                    sin,
+                                )
+                            },
                             |mut h| {
-                                for (block, kv) in rest_blocks.iter().zip(rest_kvs.iter()) {
-                                    h = block.forward(&h, e0, kv, cos, sin)?;
+                                for (index, (block, kv)) in
+                                    rest_blocks.iter().zip(rest_kvs.iter()).enumerate()
+                                {
+                                    h = block.forward_nag(
+                                        &h,
+                                        e0,
+                                        kv,
+                                        block_nag(index + 1)?,
+                                        cos,
+                                        sin,
+                                    )?;
                                 }
                                 Ok(h)
                             },
@@ -2069,8 +2222,61 @@ impl WanTransformer {
         trunk: Option<&mut crate::feature_cache::TrunkCache>,
         prune: Option<&crate::token_pruning::TokenPruner>,
     ) -> Result<Vec<Array>> {
+        self.forward_cached_approx_nag(latent, t, cross_kv, cos, sin, batch, trunk, prune, None)
+    }
+
+    /// [`forward_cached_approx`](Self::forward_cached_approx) with the request's NAG (SW-7522).
+    /// NAG runs only on the exact B=1 path: a feature cache, token pruning or a CFG batch alongside
+    /// it is refused with a typed error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_cached_approx_nag(
+        &self,
+        latent: &Array,
+        t: f32,
+        cross_kv: &[(Array, Array)],
+        cos: &Array,
+        sin: &Array,
+        batch: usize,
+        trunk: Option<&mut crate::feature_cache::TrunkCache>,
+        prune: Option<&crate::token_pruning::TokenPruner>,
+        nag: Option<&WanCrossNag>,
+    ) -> Result<Vec<Array>> {
         let (e, e0) = self.time_embed(t)?;
-        self.forward_with_modulation(latent, &e, &e0, cross_kv, cos, sin, batch, trunk, prune)
+        self.forward_with_modulation(
+            latent, &e, &e0, cross_kv, cos, sin, batch, trunk, prune, nag,
+        )
+    }
+
+    /// [`forward_cached`](Self::forward_cached) with the request's NAG on every block's text
+    /// cross-attention (SW-7522); `nag: None` is exactly [`forward_cached`](Self::forward_cached).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_cached_nag(
+        &self,
+        latent: &Array,
+        t: f32,
+        cross_kv: &[(Array, Array)],
+        cos: &Array,
+        sin: &Array,
+        batch: usize,
+        nag: Option<&WanCrossNag>,
+    ) -> Result<Vec<Array>> {
+        self.forward_cached_approx_nag(latent, t, cross_kv, cos, sin, batch, None, None, nag)
+    }
+
+    /// [`forward_tokens_cached`](Self::forward_tokens_cached) with the request's NAG (SW-7522).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tokens_cached_nag(
+        &self,
+        latent: &Array,
+        t_tokens: &Array,
+        cross_kv: &[(Array, Array)],
+        cos: &Array,
+        sin: &Array,
+        batch: usize,
+        nag: Option<&WanCrossNag>,
+    ) -> Result<Vec<Array>> {
+        let (e, e0) = self.time_embed_tokens(t_tokens)?;
+        self.forward_with_modulation(latent, &e, &e0, cross_kv, cos, sin, batch, None, None, nag)
     }
 
     /// Full DiT forward for a single latent (B=1). `latent`: `[C, F, H, W]` (f32). `t`: integer-valued
@@ -2319,7 +2525,7 @@ impl WanTransformer {
         // step, so a residual captured under one blend state is not the same quantity a later step
         // needs. `Wan::generate` refuses a non-exact plan on that route by name rather than silently
         // running it exactly. See `crate::feature_cache`.
-        self.forward_with_modulation(latent, &e, &e0, cross_kv, cos, sin, batch, None, None)
+        self.forward_with_modulation(latent, &e, &e0, cross_kv, cos, sin, batch, None, None, None)
     }
 
     /// B=1 per-token convenience wrapper (builds the caches on the fly + runs [`Self::forward_tokens_cached`]
@@ -2466,3 +2672,7 @@ pub(crate) enum AttentionCasts {
     /// One cast per side — the pruned path, whose query stream is a distinct gathered tensor.
     Separate,
 }
+
+#[cfg(test)]
+#[path = "transformer_nag_tests.rs"]
+pub(crate) mod nag_tests;

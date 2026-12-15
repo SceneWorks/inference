@@ -287,6 +287,11 @@ impl Generator for Wan {
         let output = output_res?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
         report.step_cache = step_cache;
+        report.nag = crate::nag::nag_execution_report(
+            &self.descriptor,
+            req,
+            req.steps.map_or(self.config.sample_steps, |s| s as usize),
+        )?;
         report.adapter_apply_reports = self
             .adapter_reports
             .lock()
@@ -325,6 +330,11 @@ impl Generator for Wan {
             let output = output_res?;
             let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
             report.step_cache = step_cache;
+            report.nag = crate::nag::nag_execution_report(
+                &self.descriptor,
+                req,
+                req.steps.map_or(self.config.sample_steps, |s| s as usize),
+            )?;
             report.adapter_apply_reports = self
                 .adapter_reports
                 .lock()

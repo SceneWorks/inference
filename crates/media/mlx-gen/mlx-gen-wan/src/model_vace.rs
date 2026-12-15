@@ -50,7 +50,7 @@ use crate::pipeline::{
 use crate::scheduler::{compute_sigmas, integer_timesteps, SolverKind};
 use crate::text_encoder::encode_text_staged_for_tier_with_progress;
 use crate::vace::{
-    build_vace_control, denoise_vace, denoise_vace_moe, denoise_vace_slice, prepare_masks,
+    build_vace_control, denoise_vace_moe_nag, denoise_vace_nag, denoise_vace_slice, prepare_masks,
     prepare_video_latents, vace_control_scales, WanVaceTransformer,
 };
 
@@ -106,6 +106,9 @@ struct VacePrep {
     kind: SolverKind,
     context: Array,
     context_null: Option<Array>,
+    /// The NAG negative prompt's raw (padded) context when NAG is active (SW-7522); CFG is then off
+    /// and `context_null` is `None`.
+    nag_negative: Option<Array>,
     control: Array,
     t_total: i32,
     scales: Vec<f32>,
@@ -146,6 +149,7 @@ fn vace_prep(
     cfg_disabled: bool,
     load_quant: Option<Quant>,
     on_progress: &mut dyn FnMut(Progress),
+    nag: Option<&mlx_gen::gen_core::NagConfig>,
 ) -> Result<VacePrep> {
     let base = &config.base;
     let clip = req.control_clip().expect("validated present");
@@ -158,10 +162,15 @@ fn vace_prep(
     let height = align_dim(req.height, base.patch_size.1, VAE_S);
     let (steps, shift, kind, seed) =
         resolve_sampler_knobs(req, base.sample_steps, base.sample_shift);
-    let neg_prompt = req
-        .negative_prompt
-        .clone()
-        .unwrap_or_else(|| base.sample_neg_prompt.clone());
+    // NAG (SW-7522) carries its own negative prompt with CFG off: the negative encode slot then holds
+    // the NAG negative, never a CFG uncond.
+    let neg_prompt = match nag {
+        Some(config) => config.negative_prompt.clone(),
+        None => req
+            .negative_prompt
+            .clone()
+            .unwrap_or_else(|| base.sample_neg_prompt.clone()),
+    };
 
     // Control video [-1,1] + mask [0,1] (diffusers `clamp((m+1)/2)`), each [3, F, H, W].
     let control_video = preprocess_clip(clip.frames, width, height)?;
@@ -187,7 +196,7 @@ fn vace_prep(
         base,
         &req.prompt,
         &neg_prompt,
-        cfg_disabled,
+        cfg_disabled && nag.is_none(),
         load_quant,
         on_progress,
     )?;
@@ -198,6 +207,10 @@ fn vace_prep(
     let context_null = context_null
         .map(|null| vace_text_context(&null, base))
         .transpose()?;
+    let (context_null, nag_negative) = match nag {
+        Some(_) => (None, context_null),
+        None => (context_null, None),
+    };
 
     // --- Stage 2: z16 VAE encode the control + mask → 96-ch control latent ---
     let control = {
@@ -246,12 +259,32 @@ fn vace_prep(
         kind,
         context,
         context_null,
+        nag_negative,
         control,
         t_total,
         scales,
         init_noise,
         num_ref,
     })
+}
+
+/// The VACE NAG request of a prepared render (SW-7522): the encoded NAG negative, the resolved
+/// controls, and the leading reference-image latent frames, which stay unguided.
+fn vace_nag_request<'a>(
+    nag: Option<&'a mlx_gen::gen_core::NagConfig>,
+    prep: &'a VacePrep,
+) -> Result<Option<crate::vace::VaceNag<'a>>> {
+    match (nag, &prep.nag_negative) {
+        (None, _) => Ok(None),
+        (Some(config), Some(negative)) => Ok(Some(crate::vace::VaceNag {
+            negative,
+            config,
+            reference_frames: prep.num_ref,
+        })),
+        (Some(_), None) => Err(Error::Msg(
+            "wan vace NAG: the negative prompt was not encoded".into(),
+        )),
+    }
 }
 
 /// The shared VACE decode tail (Stage 4, F-072): drop the leading reference latent frames, then
@@ -339,7 +372,8 @@ pub(crate) fn route_vace() -> mlx_gen::gen_core::RouteRecord {
                 supports_h3_image_sampler: false,
             },
             denoiser: mlx_gen::gen_core::ModelBinding::family_model(
-                mlx_gen::gen_core::FamilyModelSpec::new("wan_vace_dit"),
+                mlx_gen::gen_core::FamilyModelSpec::new("wan_vace_dit")
+                    .with_nag(crate::nag::vace_nag_capability()),
             ),
             latent_codec: mlx_gen::gen_core::LatentCodecDeclaration {
                 codec_id: Some("wan_z16_vae"),
@@ -606,6 +640,12 @@ impl Generator for WanVace {
         let output = output_res?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
         report.step_cache = step_cache;
+        report.nag = crate::nag::nag_execution_report(
+            &self.descriptor,
+            req,
+            req.steps
+                .map_or(self.config.base.sample_steps, |s| s as usize),
+        )?;
         report.adapter_apply_reports = self
             .adapter_reports
             .lock()
@@ -642,6 +682,12 @@ impl Generator for WanVace {
             let output = output_res?;
             let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
             report.step_cache = step_cache;
+            report.nag = crate::nag::nag_execution_report(
+                &self.descriptor,
+                req,
+                req.steps
+                    .map_or(self.config.base.sample_steps, |s| s as usize),
+            )?;
             report.adapter_apply_reports = self
                 .adapter_reports
                 .lock()
@@ -758,6 +804,7 @@ impl WanVace {
         let cfg_disabled = guidance <= 1.0;
 
         // Stages 1–2 + noise seeding (shared with the dual-expert path, F-072).
+        let nag = self.descriptor.capabilities.resolve_nag(req)?.cloned();
         let prep = vace_prep(
             &self.root,
             &self.config,
@@ -765,7 +812,9 @@ impl WanVace {
             cfg_disabled,
             self.quantize,
             on_progress,
+            nag.as_ref(),
         )?;
+        let nag_request = vace_nag_request(nag.as_ref(), &prep)?;
 
         // --- Stage 3: load the VACE DiT, embed contexts, CFG denoise ---
         if sequential {
@@ -821,7 +870,7 @@ impl WanVace {
                     total,
                 })
             };
-            denoise_vace(
+            denoise_vace_nag(
                 &dit,
                 &prep.control,
                 &prep.scales,
@@ -835,6 +884,7 @@ impl WanVace {
                 &prep.init_noise,
                 &req.cancel,
                 &mut on_step,
+                nag_request,
             )?
         };
 
@@ -960,7 +1010,9 @@ pub(crate) fn route_vace_fun() -> mlx_gen::gen_core::RouteRecord {
     let mut route = route_vace();
     route.route_id = MODEL_ID_VACE_FUN;
     route.structure.denoiser = mlx_gen::gen_core::ModelBinding::family_model(
-        mlx_gen::gen_core::FamilyModelSpec::new("wan_vace_fun_dit_moe").with_expert_switching(),
+        mlx_gen::gen_core::FamilyModelSpec::new("wan_vace_fun_dit_moe")
+            .with_expert_switching()
+            .with_nag(crate::nag::vace_nag_capability()),
     );
     route.structure.residency.supports_sequential_offload = true;
     route.structure.weight_plan.plan = Some(crate::weight_plan::wan_vace_weight_plan(
@@ -1100,6 +1152,7 @@ impl WanVaceFun {
         block_window: Option<usize>,
         cancel: &mlx_gen::CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
+        nag: Option<crate::vace::VaceNag<'_>>,
     ) -> Result<Array> {
         let sigmas = compute_sigmas(steps, shift, num_train_timesteps);
         let timesteps = integer_timesteps(&sigmas, num_train_timesteps);
@@ -1164,6 +1217,7 @@ impl WanVaceFun {
                 cancel,
                 &mut state.driver_state,
                 &mut on_step,
+                nag,
             )
         };
 
@@ -1296,6 +1350,12 @@ impl Generator for WanVaceFun {
         let output = output_res?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
         report.step_cache = step_cache;
+        report.nag = crate::nag::nag_execution_report(
+            &self.descriptor,
+            req,
+            req.steps
+                .map_or(self.config.base.sample_steps, |s| s as usize),
+        )?;
         report.adapter_apply_reports = self.current_adapter_apply_reports();
         Ok(report)
     }
@@ -1328,6 +1388,12 @@ impl Generator for WanVaceFun {
             let output = output_res?;
             let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
             report.step_cache = step_cache;
+            report.nag = crate::nag::nag_execution_report(
+                &self.descriptor,
+                req,
+                req.steps
+                    .map_or(self.config.base.sample_steps, |s| s as usize),
+            )?;
             report.adapter_apply_reports = self.current_adapter_apply_reports();
             Ok(report)
         })
@@ -1437,6 +1503,7 @@ impl WanVaceFun {
         let cfg_disabled = low_gs <= 1.0 && high_gs <= 1.0;
 
         // Stages 1–2 + noise seeding (shared with the single-expert path, F-072).
+        let nag = self.descriptor.capabilities.resolve_nag(req)?.cloned();
         let prep = vace_prep(
             &self.root,
             &self.config,
@@ -1444,7 +1511,9 @@ impl WanVaceFun {
             cfg_disabled,
             self.quantize,
             on_progress,
+            nag.as_ref(),
         )?;
+        let nag_request = vace_nag_request(nag.as_ref(), &prep)?;
 
         if sequential {
             // `vace_prep` materializes the raw text contexts and control latent before returning;
@@ -1473,6 +1542,7 @@ impl WanVaceFun {
                 block_window,
                 &req.cancel,
                 on_progress,
+                nag_request,
             )?
         } else {
             // High-noise expert = `transformer/`; low-noise = `transformer_2/` (diffusers naming, the
@@ -1526,7 +1596,7 @@ impl WanVaceFun {
                     total,
                 })
             };
-            denoise_vace_moe(
+            denoise_vace_moe_nag(
                 &low_dit,
                 &high_dit,
                 &prep.control,
@@ -1543,6 +1613,7 @@ impl WanVaceFun {
                 &prep.init_noise,
                 &req.cancel,
                 &mut on_step,
+                nag_request,
             )?
         };
 
@@ -1630,6 +1701,8 @@ fn validate_vace_clip(
     req: &GenerationRequest,
 ) -> Result<()> {
     descriptor.capabilities.validate_request(id, req)?;
+    // NAG (SW-7522): CFG off, PAG refused — from the route capability.
+    descriptor.capabilities.resolve_nag(req)?;
     // sc-12607/sc-12308: reject an off-grid or over-area geometry rather than silently align-down
     // refitting it — candle hard-errors both on the same request (the widest of the three backend
     // behaviours was mlx's silent refit). Wan2.1's `vace-14B` aligns to `patch · VAE_S` = 16 like the
