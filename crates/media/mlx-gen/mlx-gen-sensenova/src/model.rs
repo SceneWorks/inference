@@ -1107,16 +1107,19 @@ impl SenseNova {
     }
 }
 
-/// VQA and interleave run outside the image routes' NAG capability: a NAG request is refused, never
-/// run unguided.
+/// VQA and interleave run outside the image routes' NAG capability. The shared policy decides, with
+/// no capability: an active NAG request is refused (never run unguided), and an inactive one
+/// (`phi` or `alpha` 0) is the ordinary path, as on every route.
 fn refuse_direct_nag(request: &GenerationRequest) -> Result<()> {
-    if request.features.nag.is_some() {
-        return Err(Error::Unsupported(
-            "sensenova: NAG guides only the image routes; VQA and interleave do not support it"
-                .into(),
-        ));
-    }
-    Ok(())
+    gen_core::resolve_nag(None, request.features.nag.as_ref(), None, &[], false)
+        .map(|_| ())
+        .map_err(|error| match error {
+            gen_core::NagPolicyError::Unsupported => Error::Unsupported(
+                "sensenova: NAG guides only the image routes; VQA and interleave do not support it"
+                    .into(),
+            ),
+            gen_core::NagPolicyError::Invalid(message) => Error::Msg(message.into()),
+        })
 }
 
 /// Reject internal image-prefix sentinels before the prompt reaches the token/grid expansion
@@ -1520,7 +1523,8 @@ mod tests {
                 refuse_direct_nag(&request(Some(1.0), None)),
                 Err(Error::Unsupported(_))
             ));
-            assert!(refuse_direct_nag(&off).is_err());
+            // Inactive NAG is the ordinary path there too, like every route without the capability.
+            assert!(refuse_direct_nag(&off).is_ok());
             assert!(refuse_direct_nag(&GenerationRequest::default()).is_ok());
         }
     }
