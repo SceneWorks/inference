@@ -85077,6 +85077,60 @@
     "package": "candle-gen-minimax-h3",
     "target": "candle_gen_minimax_h3",
     "target_kind": "lib",
+    "fqn": "dit::model::nag_tests::inactive_nag_is_the_nag_off_request_bit_for_bit",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/dit/nag_tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Deterministic synthetic 2-block 6-PDD-head dense H3-Image DiT, text-to-image and two-reference edit layouts, NAG off vs phi 0 and alpha 0 through the shared NAG policy with an active-NAG control; crates/media/candle-gen/candle-gen-minimax-h3/src/dit/nag_tests.rs::dit::model::nag_tests::inactive_nag_is_the_nag_off_request_bit_for_bit",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/dit/nag_tests.rs::dit::model::nag_tests::inactive_nag_is_the_nag_off_request_bit_for_bit",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/dit/nag_tests.rs::dit::model::nag_tests::inactive_nag_is_the_nag_off_request_bit_for_bit/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/dit/nag_tests.rs::dit::model::nag_tests::inactive_nag_is_the_nag_off_request_bit_for_bit",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "candle_gen_minimax_h3",
+    "target_kind": "lib",
     "fqn": "dit::model::warm_tests::one_prepared_image_dit_serves_every_adapter_stack_and_mode",
     "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/dit/warm_tests.rs",
     "cargo_target_metadata": {
