@@ -233,6 +233,49 @@
       ]
     },
     {
+      "id": "ideogram-4-6-non-commercial",
+      "spdx_id": "LicenseRef-Ideogram-4-6-Non-Commercial",
+      "name": "Ideogram 4.6 Non-Commercial Model Agreement",
+      "text_url": "https://github.com/ideogram-oss/ideogram4.6/blob/8d4685de27e2ba222dee8c757842c923f4cbb67d/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL",
+      "terms": [
+        {
+          "term": "revenue_ceiling",
+          "amount_usd": 1000000,
+          "boundary": "inclusive"
+        },
+        {
+          "term": "downstream_restrictions",
+          "family": "ideogram-4-6-non-commercial"
+        },
+        {
+          "term": "downstream_license_copy",
+          "family": "ideogram-4-6-non-commercial"
+        },
+        {
+          "term": "notice_file_required"
+        },
+        {
+          "term": "attribution_required"
+        },
+        {
+          "term": "acceptable_use_policy",
+          "url": "https://ideogram.ai/legal/usage-policy"
+        },
+        {
+          "term": "deployer_obligation",
+          "text": "Commercial Model Services require a separate written agreement with Ideogram."
+        },
+        {
+          "term": "deployer_obligation",
+          "text": "Mark modified files prominently when redistributing model derivatives."
+        },
+        {
+          "term": "deployer_obligation",
+          "text": "Implement appropriate safety measures, including content filters and human oversight."
+        }
+      ]
+    },
+    {
       "id": "ideogram-4-non-commercial",
       "spdx_id": "LicenseRef-Ideogram-4-Non-Commercial",
       "name": "Ideogram Non-Commercial Model Agreement",
