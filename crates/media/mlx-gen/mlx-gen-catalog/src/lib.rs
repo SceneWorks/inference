@@ -1905,8 +1905,12 @@ mod tests {
         // sc-24213 adds `supra2_img` (its own complete row): 80 / 70.
         // SW-7090 adds `minimax_h3_image` (a generator with its own complete row): 81 / 71.
         // SW-6982 adds `instantid` (a generator with its own component row): 82 / 72.
-        assert_eq!(distinct.len(), 71);
-        assert_eq!(super::MLX_MEDIA_PROVIDER_COMPONENTS.len(), 67);
+        // 2e4347cc71 adds the `ideogram_4_6_dev` generator with its own complete component row
+        // (the ea1160ec3c trainer reuses that id), so both counts gain one: 71 -> 72 distinct ids,
+        // 67 -> 68 component rows — the same +1 `licenses::tests` already counts (registered 72,
+        // mapped 68).
+        assert_eq!(distinct.len(), 72);
+        assert_eq!(super::MLX_MEDIA_PROVIDER_COMPONENTS.len(), 68);
     }
 
     /// Every shipped generator that advertises [`ConditioningKind::Control`] must also say **which**
