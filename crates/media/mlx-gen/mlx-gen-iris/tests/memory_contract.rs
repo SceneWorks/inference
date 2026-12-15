@@ -322,11 +322,22 @@ fn the_encoder_free_tasks_publish_their_registered_contract_when_loaded_body() {
                 contract.architecture_facts.activation_dtype_width,
                 Some(if precision == Precision::Fp32 { 4 } else { 2 })
             );
-            // Resident only: nothing optimized is implemented on an encoder-free route.
-            assert!(contract.strategies.iter().all(|capability| {
-                (capability.strategy == MemoryStrategy::Resident)
-                    == (capability.support == MemoryStrategySupport::Implemented)
-            }));
+            // An eager encoder-free load implements the resident baseline and request-selected
+            // bounded attention (graduated by SW-7439 / OPT-12) and nothing else: rung 1 and
+            // rung 2 are structurally absent and rung 4 needs a deferred-materialization load.
+            for capability in &contract.strategies {
+                assert_eq!(
+                    capability.support == MemoryStrategySupport::Implemented,
+                    matches!(
+                        capability.strategy,
+                        MemoryStrategy::Resident | MemoryStrategy::BoundedAttention
+                    ),
+                    "{}: {:?} is {:?}",
+                    contract.provider_id,
+                    capability.strategy,
+                    capability.support
+                );
+            }
         }
 
         // The loaded safety checks: the route's own mode at the model's own precision.

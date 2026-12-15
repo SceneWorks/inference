@@ -8,7 +8,7 @@
 //! | 0 | [`MemoryStrategy::Resident`] | implemented | implemented | implemented |
 //! | 1 | [`MemoryStrategy::StagedResidency`] | **implemented** — the Qwen3-VL tower is loaded, encodes, and is dropped before the backbone loads | not applicable — no text encoder | not applicable — no text encoder |
 //! | 2 | [`MemoryStrategy::BoundedDecode`] | not applicable — pixel space, no decoder | not applicable | not applicable |
-//! | 3 | [`MemoryStrategy::BoundedAttention`] | implemented (query rows, per-row PiT stage) | missing | missing |
+//! | 3 | [`MemoryStrategy::BoundedAttention`] | implemented (query rows, per-row PiT stage) | implemented (query rows, `SW-7439`) | implemented (query rows, `SW-7439`) |
 //! | 4 | [`MemoryStrategy::BoundedTransformerResidency`] | **implemented on a deferred load** — the backbone's four block stacks and the Qwen3-VL tower's layers by window ([`crate::stream`]) | implemented on a deferred load (backbone) | implemented on a deferred load (backbone) |
 //!
 //! # What each declaration is true of
@@ -29,11 +29,12 @@
 //!   [`gen_core_iris::restoration`]) on every request larger than one tile, whatever is selected,
 //!   and has no untiled path. Its accelerator transient is therefore bounded by one tile and stops
 //!   growing with the output; what does grow with the output is the host-side fusion canvas. That
-//!   is why the contract publishes [`MemoryStrategy::Resident`] only and a pixel-count formula: a
-//!   tiling "rung" would be one the engine could not decline.
+//!   is why the contract prices the tiling inside [`MemoryStrategy::Resident`] with a pixel-count
+//!   formula and publishes no tiling rung: one the engine could not decline.
 //! * **Rung 3** is request-selected on generation, including the GQA trunk, text adapter and pixel
 //!   stage, and runs the PiT stage one batch row at a time (its rows never attend to each other).
-//!   It is tolerance-equivalent, not bit-exact. Encoder-free routes keep resident attention.
+//!   It is tolerance-equivalent, not bit-exact. The encoder-free routes chunk their backbone's
+//!   query rows at the one published chunk size (`SW-7439`, `downstream_attention_plan`).
 //! * **Rung 4** exists only on a `LoadShape::DeferredMaterialization` load (the shared prerequisite):
 //!   such a load holds each component's skeleton and reads its block stacks per window
 //!   ([`crate::stream`], `BlockStream`, [`crate::text_encoder::IrisTextEncoder::load_streamed`]).
