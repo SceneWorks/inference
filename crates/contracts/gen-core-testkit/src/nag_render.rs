@@ -31,6 +31,8 @@ pub struct Case {
     /// Edit the checked-in reference photograph instead of generating from text alone.
     pub edit: bool,
     pub nag: bool,
+    /// NAG `(phi, alpha)` in place of the defaults; `tau` keeps its default.
+    pub nag_strength: Option<(f32, f32)>,
 }
 
 pub const KREA_TEXT_TO_IMAGE: Case = Case {
@@ -42,6 +44,7 @@ pub const KREA_TEXT_TO_IMAGE: Case = Case {
     negative_prompt: "Vivid blue background, deep cobalt blue wall and blue tabletop.",
     edit: false,
     nag: true,
+    nag_strength: None,
 };
 
 /// The negative prompt names the rug behind the dog, so the edit and NAG push the same way.
@@ -260,9 +263,15 @@ fn request(case: &Case) -> GenerationRequest {
         seed: Some(SEED),
         conditioning,
         features: FeatureParams {
-            nag: case.nag.then(|| NagConfig {
-                negative_prompt: case.negative_prompt.into(),
-                ..Default::default()
+            nag: case.nag.then(|| {
+                let defaults = NagConfig::default();
+                let (phi, alpha) = case.nag_strength.unwrap_or((defaults.phi, defaults.alpha));
+                NagConfig {
+                    negative_prompt: case.negative_prompt.into(),
+                    phi,
+                    alpha,
+                    ..defaults
+                }
             }),
             ..Default::default()
         },
@@ -404,6 +413,26 @@ mod tests {
             assert!(nag.is_active());
             assert_eq!(format!("{on:?}"), format!("{off:?}"), "{}", case.provider);
         }
+    }
+
+    /// A strength override changes only `phi` and `alpha`; `tau` and the negative stay.
+    #[test]
+    fn a_strength_override_sets_phi_and_alpha_only() {
+        let defaults = NagConfig::default();
+        let nag = request(&H3_IMAGE_EDIT).features.nag.unwrap();
+        assert_eq!((nag.phi, nag.alpha), (defaults.phi, defaults.alpha));
+        let strong = request(&Case {
+            nag_strength: Some((8.0, 0.5)),
+            ..H3_IMAGE_EDIT
+        })
+        .features
+        .nag
+        .unwrap();
+        assert_eq!(
+            (strong.phi, strong.alpha, strong.tau),
+            (8.0, 0.5, defaults.tau)
+        );
+        assert_eq!(strong.negative_prompt, H3_IMAGE_EDIT.negative_prompt);
     }
 
     /// The H3 negatives name a detail of the render without NAG that the prompt does not ask for;
