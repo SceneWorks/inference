@@ -618,7 +618,8 @@ fn release<T>(component: T) {
 }
 
 /// One caption's layer-50 context, with the vision rows `grounded` fills when it has image pads.
-/// Forced before it returns: a lazy context still references every encoder weight.
+/// Forced before it returns: a lazy context still references every encoder weight. Forced inside
+/// the prompt encoding, so that its progress events bound the encoder's work.
 fn encode_caption(
     te: &MiniMaxH3TextEncoder,
     ids: &[i32],
@@ -628,18 +629,20 @@ fn encode_caption(
     let len = ids.len() as i32;
     let input_ids = Array::from_slice(ids, &[1, len]);
     let mask = Array::from_slice(&vec![1i32; ids.len()], &[1, len]);
-    let context = mlx_gen::gen_core::with_prompt_encoding(on_progress, || match grounded {
-        None => te.forward(&input_ids, &mask),
-        Some(grounded) => te.forward_with_images(
-            &input_ids,
-            &mask,
-            &grounded.embeds,
-            &grounded.deepstack,
-            &grounded.grids,
-        ),
-    })?;
-    mlx_gen::exec_policy::materialize(&context)?;
-    Ok(context)
+    mlx_gen::gen_core::with_prompt_encoding(on_progress, || {
+        let context = match grounded {
+            None => te.forward(&input_ids, &mask),
+            Some(grounded) => te.forward_with_images(
+                &input_ids,
+                &mask,
+                &grounded.embeds,
+                &grounded.deepstack,
+                &grounded.grids,
+            ),
+        }?;
+        mlx_gen::exec_policy::materialize(&context)?;
+        Ok(context)
+    })
 }
 
 /// The negative caption as text alone, in the `text2image` presentation.

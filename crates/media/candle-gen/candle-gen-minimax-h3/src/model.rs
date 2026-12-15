@@ -817,15 +817,20 @@ pub(crate) fn conditioner_forward(
     grounded: Option<&crate::text_encoder::GroundedVision>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<candle_gen::candle_core::Tensor> {
-    candle_gen::gen_core::with_prompt_encoding(on_progress, || match grounded {
-        None => __model_proof_output!(te.forward(ids, mask)),
-        Some(g) => __model_proof_output!(te.forward_with_images(
-            ids,
-            mask,
-            &g.embeds,
-            &g.deepstack,
-            &g.grids
-        )),
+    candle_gen::gen_core::with_prompt_encoding(on_progress, || {
+        let context = match grounded {
+            None => __model_proof_output!(te.forward(ids, mask)),
+            Some(g) => __model_proof_output!(te.forward_with_images(
+                ids,
+                mask,
+                &g.embeds,
+                &g.deepstack,
+                &g.grids
+            )),
+        }?;
+        // The prompt encoding's progress events bound the encoder's work, not its launch.
+        context.device().synchronize()?;
+        Ok(context)
     })
 }
 
