@@ -595,9 +595,25 @@ pub fn h3_row_bound(req: Request<'_>) -> Result<(u64, u64)> {
     h3_row_bound_with_patch(req, STOCK_PATCH)
 }
 
+///
+/// An active NAG request (SW-7522) packs its negative caption's rows too, and its attention runs a
+/// second branch: the packed bound adds [`crate::h3_image_nag::video_nag_workspace_rows`].
 pub fn h3_row_bound_with_patch(req: Request<'_>, patch: [usize; 3]) -> Result<(u64, u64)> {
-    let (_, _, globals, seq) = layout_envelope_with_patch(req, patch)?;
-    Ok((seq as u64, globals as u64))
+    let (grid, _, globals, seq) = layout_envelope_with_patch(req, patch)?;
+    let packed = match req.nag_negative_prompt {
+        Some(negative) => {
+            let target = grid
+                .iter()
+                .try_fold(1u64, |n, &axis| n.checked_mul(axis as u64))
+                .ok_or_else(|| bad("grid size overflow"))?;
+            let negative = crate::h3_image_nag::video_negative_rows_bound(negative) as u64;
+            (seq as u64).saturating_add(crate::h3_image_nag::video_nag_workspace_rows(
+                seq as u64, target, negative,
+            ))
+        }
+        None => seq as u64,
+    };
+    Ok((packed, globals as u64))
 }
 
 /// Target followed by ordered visual reference grids in DiT patch units. Audio-only carriers
@@ -829,6 +845,11 @@ fn layout_envelope_with_patch(req: Request<'_>, patch: [usize; 3]) -> Result<Lay
             ],
         );
     }
+    // SW-7522: an active NAG request appends its negative caption's own rows after the generated
+    // video; they are text rows like the prompt's.
+    if let Some(negative) = req.nag_negative_prompt {
+        globals = globals.saturating_add(crate::h3_image_nag::video_negative_rows_bound(negative));
+    }
     let volume = |g: &[usize; 3]| {
         g.iter()
             .try_fold(1usize, |n, &axis| n.checked_mul(axis))
@@ -923,6 +944,41 @@ mod tests {
             ..Default::default()
         }
     }
+    /// SW-7522: an active NAG request prices its negative caption's rows as packed text rows and
+    /// its second attention branch as the declared workspace's rows; NAG off prices nothing.
+    #[test]
+    fn active_nag_prices_the_negative_caption_rows_and_nag_off_prices_nothing() {
+        let plain = req();
+        let base = h3_row_bound((&plain).into()).unwrap();
+        let mut guided = req();
+        guided.features.nag = Some(gen_core::NagConfig {
+            negative_prompt: "blurry, distorted".into(),
+            ..Default::default()
+        });
+        let rows = crate::h3_image_nag::video_negative_rows_bound("blurry, distorted") as u64;
+        let (target, _) = h3_visual_grids((&plain).into()).unwrap();
+        let workspace = crate::h3_image_nag::video_nag_workspace_rows(
+            base.0 + rows,
+            target.iter().product(),
+            rows,
+        );
+        assert_eq!(
+            h3_row_bound((&guided).into()).unwrap(),
+            (base.0 + rows + workspace, base.1 + rows)
+        );
+        // The visual grids, and so Veda's tiling, do not move.
+        assert_eq!(
+            h3_visual_grids((&guided).into()).unwrap(),
+            h3_visual_grids((&plain).into()).unwrap()
+        );
+        for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
+            let nag = guided.features.nag.as_mut().unwrap();
+            (nag.phi, nag.alpha) = (phi, alpha);
+            assert_eq!(Request::from(&guided).nag_negative_prompt, None);
+            assert_eq!(h3_row_bound((&guided).into()).unwrap(), base);
+        }
+    }
+
     /// sc-26691: a duration-only request is priced at the frame count the engine resolves from
     /// that duration (aligned upward onto the lattice), not at the 124-frame floor.
     #[test]
