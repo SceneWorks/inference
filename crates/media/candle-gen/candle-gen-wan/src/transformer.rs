@@ -943,6 +943,17 @@ impl Block {
         Ok(())
     }
 
+    /// This block's text cross-attention alone over a prepared (possibly NAG-bound) cache, for the
+    /// row-level NAG proofs of the stacks built on [`Block`].
+    #[cfg(test)]
+    pub(crate) fn text_cross_attention(
+        &self,
+        hidden: &Tensor,
+        kv: &PreparedBlockCrossKv,
+    ) -> Result<Tensor> {
+        self.attn2.forward_prepared(hidden, kv, None)
+    }
+
     /// [`Self::prepare_cross_kv`] with the request's NAG bound, for a block that loads inside a
     /// streamed window.
     pub(crate) fn prepare_cross_kv_nag(

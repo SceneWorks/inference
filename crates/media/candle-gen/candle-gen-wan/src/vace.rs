@@ -1016,8 +1016,11 @@ mod tests {
 
     /// SW-7522 Wan-VACE NAG, weight-free: NAG binds on the base Wan blocks only (the VACE control
     /// stack keeps the positive prompt), the leading reference-image latent frame is a shared,
-    /// unguided query frame, the resident and streamed stacks agree under NAG, a neutral negative
-    /// prompt reproduces the unguided forward, and an unbound cache is the ordinary forward.
+    /// unguided query frame (on one main-block cross-attention its rows keep the positive result
+    /// while the generated rows follow the two-branch oracle, and the production denoise range
+    /// differs from one that guides the reference frame too), the resident and streamed stacks
+    /// agree under NAG, a neutral negative prompt reproduces the unguided forward, and an unbound
+    /// cache is the ordinary forward.
     #[test]
     #[ignore = "model inference; explicit model-proof workflow"]
     fn vace_nag_guides_the_base_stack_and_leaves_control_and_references_unguided() {
@@ -1043,6 +1046,7 @@ mod tests {
             tau: 20.0,
             alpha: 1.0,
         };
+        let config_for_render = config.clone();
         let dim = vace_cfg.base.dim;
         // Frame 0 is the prepended reference image, frame 1 the generated frame.
         let latents = Tensor::randn(0f32, 1f32, (1, 16, 2, 4, 4), &dev).unwrap();
@@ -1061,8 +1065,43 @@ mod tests {
             ],
             "the reference frame stays unguided"
         );
-        let nag = WanCrossNag::new(3, negative, &queries, config.clone()).unwrap();
+        let nag = WanCrossNag::new(3, negative.clone(), &queries, config.clone()).unwrap();
         let timestep = 600.0;
+
+        // One main-block text cross-attention: the reference-image rows keep the positive result,
+        // the generated rows follow the two-branch oracle `(1 + phi) * positive - phi * negative`
+        // (alpha 1, a tau that never clips).
+        let block = &resident.blocks[0];
+        let hidden = Tensor::randn(0f32, 1f32, (1, 8, dim), &dev).unwrap();
+        let positive_only = __model_proof_output!(
+            block.text_cross_attention(&hidden, &block.prepare_cross_kv(&positive).unwrap())
+        )
+        .unwrap();
+        let negative_only = block
+            .text_cross_attention(&hidden, &block.prepare_cross_kv(&negative).unwrap())
+            .unwrap();
+        let mut bound = block.prepare_cross_kv(&positive).unwrap();
+        block.bind_cross_nag(&mut bound, &nag).unwrap();
+        let block_guided = block.text_cross_attention(&hidden, &bound).unwrap();
+        let oracle = ((&positive_only * 1.5).unwrap() - (&negative_only * 0.5).unwrap()).unwrap();
+        let rows = |t: &Tensor, start: usize| t.narrow(1, start, 4).unwrap();
+        let diff = candle_gen::testkit::tensor_max_abs_diff;
+        assert!(
+            diff(&rows(&positive_only, 4), &rows(&negative_only, 4)) > 1e-3,
+            "the two captions differ"
+        );
+        assert!(
+            diff(&rows(&block_guided, 4), &rows(&oracle, 4)) < 1e-4,
+            "generated rows follow the two-branch oracle"
+        );
+        assert!(
+            diff(&rows(&block_guided, 4), &rows(&positive_only, 4)) > 1e-3,
+            "NAG moves the generated rows"
+        );
+        assert!(
+            diff(&rows(&block_guided, 0), &rows(&positive_only, 0)) < 1e-5,
+            "the reference-image rows keep the positive result"
+        );
 
         let unguided_kv = resident.prepare_cross_kv(&positive).unwrap();
         let unguided = resident
@@ -1151,6 +1190,47 @@ mod tests {
         assert!(
             candle_gen::testkit::tensor_max_abs_diff(&neutral_out, &unguided) < 1e-4,
             "only the base text cross-attention reads the negative prompt"
+        );
+
+        // The production denoise range: its reference span keeps the reference frame unguided.
+        // Through the second block's self-attention the reference rows' cross-attention output
+        // reaches the generated frame, so a render that guides the reference frame too (no
+        // reference span) must differ from it.
+        let render = |reference_frames: usize| {
+            let mut latents = latents.clone();
+            denoise_vace_slice(
+                &resident,
+                &control,
+                &scales,
+                Sampler::parse(Some("euler")),
+                2,
+                5.0,
+                1.0,
+                &positive,
+                None,
+                Some(VaceNag {
+                    negative: &negative,
+                    config: &config_for_render,
+                    reference_frames,
+                }),
+                &mut latents,
+                0..2,
+                0,
+                &cos,
+                &sin,
+                &mut candle_gen::driver::DriverRunState::new(),
+                &CancelFlag::new(),
+                &mut |_| {},
+            )
+            .unwrap();
+            latents
+        };
+        let with_reference = render(1);
+        let all_target = render(0);
+        let generated = |t: &Tensor| t.narrow(2, 1, 1).unwrap();
+        assert!(
+            diff(&generated(&with_reference), &generated(&all_target)) > 1e-5,
+            "the production denoise leaves the reference-image rows unguided"
         );
 
         #[cfg(feature = "model-inference-proof")]

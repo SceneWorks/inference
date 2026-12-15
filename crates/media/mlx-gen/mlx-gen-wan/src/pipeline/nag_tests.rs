@@ -35,8 +35,10 @@ fn frame(latents: &Array, index: i32) -> Array {
 
 /// SW-7522 TI2V-5B denoise with NAG, weight-free: the request resolves NAG through the route
 /// capability, guided denoising moves the generated frame while the pinned first frame stays the
-/// clean conditioning bit for bit, the dense T2V loop is guided too, NAG alongside a CFG uncond is
-/// refused, and a request with phi 0 or alpha 0 denoises bit-identically to one without NAG.
+/// clean conditioning bit for bit, the production denoise leaves the pinned frame's rows unguided
+/// (guiding them too moves the generated frame), the dense T2V loop is guided too, NAG alongside a
+/// CFG uncond is refused, and a request with phi 0 or alpha 0 denoises bit-identically to one
+/// without NAG.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical() {
@@ -112,6 +114,23 @@ fn ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical() {
         max_abs_diff_f32(&frame(&guided, 0), &z_img),
         0.0,
         "the pinned frame stays the clean conditioning"
+    );
+    // The mask blend resets the pinned frame whatever the DiT predicts there, so its latent
+    // proves nothing about the span. Through the second block's self-attention the pinned rows'
+    // cross-attention output reaches frame 1, so guiding every row (no shared frame) must move
+    // frame 1 away from the production run.
+    let all_target = ti2v(Some(WanNagRequest {
+        shared_frames: &[],
+        ..nag
+    }));
+    assert!(
+        max_abs_diff_f32(&frame(&all_target, 1), &frame(&guided, 1)) > 0.0,
+        "the production denoise leaves the pinned frame's rows unguided"
+    );
+    assert_eq!(
+        max_abs_diff_f32(&frame(&all_target, 0), &z_img),
+        0.0,
+        "the blend still pins frame 0 when it is guided"
     );
     for request in off_requests() {
         let resolved = descriptor.capabilities.resolve_nag(&request).unwrap();

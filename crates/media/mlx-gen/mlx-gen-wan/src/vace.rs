@@ -2229,6 +2229,18 @@ mod tests {
         .unwrap();
         let guided_render = run(Some(nag), None).unwrap();
         assert!(max_abs_diff_f32(&guided_render, &plain) > 0.0);
+        let all_target_render = run(
+            Some(VaceNag {
+                reference_frames: 0,
+                ..nag
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(
+            max_abs_diff_f32(&all_target_render, &guided_render) > 0.0,
+            "the production denoise leaves the reference-image rows unguided"
+        );
         assert!(
             run(Some(nag), Some(&raw)).is_err(),
             "NAG alongside a CFG uncond is refused"
