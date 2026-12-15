@@ -24,6 +24,9 @@
 //!   own channel-cat on top.
 
 use candle_gen::candle_core::{DType, Device, Error as CoreError, IndexOp, Module, Tensor};
+use candle_gen::candle_layers::attention::{
+    AttentionOp, AttnInputs, AttnPerturbation, AttnPolicy, PagSpan,
+};
 use candle_gen::candle_nn::VarBuilder;
 use candle_gen::codecs::kl2d::{
     AutoencoderKl2d, Kl2dAttentionOp, Kl2dAttentionVariant, Kl2dConfig, Kl2dHooks, Kl2dKeyDialect,
@@ -678,26 +681,25 @@ impl<'a> PagStepContext<'a> {
 /// Apply Z-Image PAG attention perturbation on `[B, H, seq_len, D]` BHSD tensors when
 /// `pag_x_len` is `Some(x_len)`: image prefix `0..x_len` receives `V_x` directly, while caption
 /// tail `x_len..seq_len` runs `sdpa(&q_cap, k, v)` against the full `[K_x, K_cap]` and
-/// `[V_x, V_cap]`.
+/// `[V_x, V_cap]`. The image rows are the shared op's leading [`PagSpan`]; `sdpa` is Z-Image's own
+/// attention dispatch for the attended rows.
 pub(crate) fn apply_attention_with_pag(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
     pag_x_len: Option<usize>,
-    sdpa: impl FnOnce(&Tensor, &Tensor, &Tensor) -> Result<Tensor>,
+    mut sdpa: impl FnMut(&Tensor, &Tensor, &Tensor) -> Result<Tensor>,
 ) -> Result<Tensor> {
     let Some(x_len) = pag_x_len else {
         return sdpa(q, k, v);
     };
-    let seq_len = q.dim(2)?;
-    let split = PagAttentionSplit::from_total(x_len, seq_len)?;
-    let v_x = v.narrow(2, 0, split.x_len)?;
-    if split.cap_len == 0 {
-        return Ok(v_x);
-    }
-    let q_cap = q.narrow(2, split.x_len, split.cap_len)?;
-    let o_cap = sdpa(&q_cap, k, v)?;
-    Ok(Tensor::cat(&[&v_x, &o_cap], 2)?)
+    let split = PagAttentionSplit::from_total(x_len, q.dim(2)?)?;
+    AttentionOp::attend_with_kernel(
+        AttnInputs::new(q, k, v),
+        AttnPolicy::dense()
+            .with_perturbation(AttnPerturbation::PagSpan(PagSpan::leading(split.x_len))),
+        |rows| sdpa(rows.q, rows.k, rows.v),
+    )
 }
 
 #[cfg(test)]
@@ -1097,6 +1099,94 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(max_diff < 1e-6, "caption tail diverged by {max_diff}");
+    }
+
+    /// The private Z-Image PAG split this crate carried until SW-F405 (the caption tail through
+    /// `sdpa`, concatenated after `V_x`), kept verbatim as the oracle of the shared leading span.
+    fn retired_apply_attention_with_pag(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        pag_x_len: Option<usize>,
+        sdpa: impl FnOnce(&Tensor, &Tensor, &Tensor) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        let Some(x_len) = pag_x_len else {
+            return sdpa(q, k, v);
+        };
+        let seq_len = q.dim(2)?;
+        let split = PagAttentionSplit::from_total(x_len, seq_len)?;
+        let v_x = v.narrow(2, 0, split.x_len)?;
+        if split.cap_len == 0 {
+            return Ok(v_x);
+        }
+        let q_cap = q.narrow(2, split.x_len, split.cap_len)?;
+        let o_cap = sdpa(&q_cap, k, v)?;
+        Ok(Tensor::cat(&[&v_x, &o_cap], 2)?)
+    }
+
+    /// The shared leading [`PagSpan`] is bit-identical to the retired private split: a partial
+    /// image prefix, every row perturbed, F32 and F16 (CPU matmul has no BF16 kernel), unbounded
+    /// and query-chunked; invalid splits refuse alike, and no PAG is plain attention.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn shared_pag_span_is_bit_identical_to_the_retired_private_split() {
+        use candle_gen::gen_core::attention_budget::AttentionPlan;
+        let dev = Device::Cpu;
+        let (b, h, total, hd) = (2usize, 2usize, 7usize, 16usize);
+        let random = |seed: f64, dtype: DType| {
+            (Tensor::randn(0f32, 1f32, (b, h, total, hd), &dev).unwrap() * seed)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap()
+        };
+        let bits = |t: &Tensor| -> Vec<u32> {
+            t.to_dtype(DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        };
+        for dtype in [DType::F32, DType::F16] {
+            let (q, k, v) = (random(1.0, dtype), random(0.7, dtype), random(1.3, dtype));
+            for plan in [
+                AttentionPlan::UNBOUNDED,
+                AttentionPlan::budgeted(candle_gen::attention::attention_budget_from_usize(16)),
+            ] {
+                let sdpa = |qs: &Tensor, ks: &Tensor, vs: &Tensor| {
+                    candle_gen::sdpa_planned_bhsd(
+                        qs,
+                        ks,
+                        vs,
+                        1.0 / (hd as f64).sqrt(),
+                        None,
+                        candle_gen::candle_nn::ops::softmax_last_dim,
+                        plan,
+                    )
+                };
+                for x_len in [None, Some(3), Some(total)] {
+                    let retired =
+                        retired_apply_attention_with_pag(&q, &k, &v, x_len, sdpa).unwrap();
+                    let shared = apply_attention_with_pag(&q, &k, &v, x_len, sdpa).unwrap();
+                    let case = format!("{dtype:?} {:?} {x_len:?}", plan.budget);
+                    assert_eq!(retired.dims(), shared.dims(), "{case}");
+                    assert_eq!(retired.dtype(), shared.dtype(), "{case}");
+                    assert_eq!(bits(&retired), bits(&shared), "{case}");
+                }
+                for bad in [0, total + 1] {
+                    assert!(retired_apply_attention_with_pag(&q, &k, &v, Some(bad), sdpa).is_err());
+                    assert!(apply_attention_with_pag(&q, &k, &v, Some(bad), sdpa).is_err());
+                }
+            }
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED common::tests::shared_pag_span_is_bit_identical_to_the_retired_private_split"
+        );
     }
 
     #[test]
