@@ -1,0 +1,25 @@
+// Verbatim retired private PAG split (SW-F405): crates/media/candle-gen/candle-gen-z-image/src/common.rs::apply_attention_with_pag at 6ff130160a^.
+/// Apply Z-Image PAG attention perturbation on `[B, H, seq_len, D]` BHSD tensors when
+/// `pag_x_len` is `Some(x_len)`: image prefix `0..x_len` receives `V_x` directly, while caption
+/// tail `x_len..seq_len` runs `sdpa(&q_cap, k, v)` against the full `[K_x, K_cap]` and
+/// `[V_x, V_cap]`.
+pub(crate) fn apply_attention_with_pag(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    pag_x_len: Option<usize>,
+    sdpa: impl FnOnce(&Tensor, &Tensor, &Tensor) -> Result<Tensor>,
+) -> Result<Tensor> {
+    let Some(x_len) = pag_x_len else {
+        return sdpa(q, k, v);
+    };
+    let seq_len = q.dim(2)?;
+    let split = PagAttentionSplit::from_total(x_len, seq_len)?;
+    let v_x = v.narrow(2, 0, split.x_len)?;
+    if split.cap_len == 0 {
+        return Ok(v_x);
+    }
+    let q_cap = q.narrow(2, split.x_len, split.cap_len)?;
+    let o_cap = sdpa(&q_cap, k, v)?;
+    Ok(Tensor::cat(&[&v_x, &o_cap], 2)?)
+}

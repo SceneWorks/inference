@@ -1,0 +1,54 @@
+// Verbatim retired private PAG split (SW-F405): crates/media/candle-gen/candle-gen-flux2/src/transformer.rs::joint_attention at fcdf5a25a7^.
+/// Joint attention over post-RoPE `[B,H,S,D]` q/k/v, returning `[B, S, H·D]`.
+pub(crate) fn joint_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    head_dim: usize,
+    plan: AttentionPlan<'_>,
+    guidance: JointGuidance<'_>,
+) -> GenResult<Tensor> {
+    let out = match guidance {
+        JointGuidance::Ordinary => return attention(q, k, v, head_dim, plan),
+        JointGuidance::Pag {
+            text_rows,
+            target_rows,
+        } => {
+            let q_seq = q.dim(2)?;
+            let end = (text_rows + target_rows).min(q_seq);
+            let q_text = q.narrow(2, 0, text_rows)?.contiguous()?;
+            // `[attended text ; V of every later row]`, of which the target rows are kept.
+            let prefix = AttentionOp::attend(
+                AttnInputs::new(&q_text, k, v),
+                AttnPolicy::dense().with_plan(plan).with_perturbation(
+                    AttnPerturbation::PagPrefix {
+                        prefix_len: text_rows,
+                    },
+                ),
+            )?
+            .narrow(2, 0, end)?;
+            if q_seq > end {
+                let q_ref = q.narrow(2, end, q_seq - end)?.contiguous()?;
+                let scale = (head_dim as f64).powf(-0.5);
+                let refs = candle_gen::sdpa_planned_bhsd(
+                    &q_ref,
+                    k,
+                    v,
+                    scale,
+                    None,
+                    softmax_last_dim,
+                    plan,
+                )?;
+                Tensor::cat(&[&prefix, &refs], 2)?
+            } else {
+                prefix
+            }
+        }
+        JointGuidance::Nag(nag) => attend_nag(
+            "flux2",
+            AttnInputs::new(q, k, v).with_nag(nag),
+            AttnPolicy::dense().with_plan(plan),
+        )?,
+    };
+    Ok(candle_gen::qkv::merge_heads(&out)?)
+}

@@ -61,6 +61,9 @@ crates tensor-neutral. Compose media providers through family/platform catalogs;
 do not introduce `inventory` registrations, global loaders, or force-link anchors.
 Add Normalized Attention Guidance (NAG) to a model by following the module docs of
 `crates/contracts/gen-core/src/nag.rs`; `scripts/check_attention_op.py` rejects private copies.
+Perturbed-Attention Guidance (PAG) rows are declared with `AttnPerturbation::PagPrefix` /
+`PagSpan` on `AttentionOp` (`attend_with_kernel` for a family kernel); the same guard rejects
+hand-assembled PAG row splits.
 Review authors and remediation work must also follow the repository-wide
 [code-review finding reference convention](CONTRIBUTING.md#code-review-finding-references).
 

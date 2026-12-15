@@ -444,6 +444,7 @@ class AttentionOpGuardTests(unittest.TestCase):
         self.assertEqual(guard.check(root), [])
 
     def test_private_pag_split_is_not_nag(self) -> None:
+        # A PAG split is refused by its own rule (5), never as private NAG.
         src = """
         struct PagTokenLayout { image_start: usize }
         fn pag(q: &Array, k: &Array, v: &Array, split: PagTokenLayout) -> Result<Array> {
@@ -451,7 +452,138 @@ class AttentionOpGuardTests(unittest.TestCase):
             Ok(concatenate_axis(&[&caption, &v.narrow(split.image_start)], 2)?)
         }
         """
-        self.assertEqual(guard.check(self.tree({self.MLX_FAMILY: src})), [])
+        violations = guard.check(self.tree({self.MLX_FAMILY: src}))
+        self.assertEqual(len(violations), 1, violations)
+        self.assertNotIn("[private-nag]", violations[0])
+        self.assertIn("[private-pag] `pag`", violations[0])
+
+    PAG_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "private_pag"
+
+    def private_pag(self, rel: str, src: str) -> list[str]:
+        violations = guard.check(self.tree({rel: src}))
+        for violation in violations:
+            self.assertIn("[private-pag]", violation)
+            self.assertTrue(violation.startswith(f"{rel}:"), violation)
+            self.assertIn("AttnPerturbation::PagPrefix", violation)
+        return violations
+
+    def test_retired_family_pag_splits_fail(self) -> None:
+        # Verbatim from history: MOSS-Image and FLUX 3 (gap A), FLUX.2 and Qwen-Image, Z-Image,
+        # MiniMax-H3 and Krea, each before its move onto the shared op.
+        fixtures = sorted(self.PAG_FIXTURES.glob("*.rs.txt"))
+        names = {path.name.removesuffix(".rs.txt") for path in fixtures}
+        for required in (
+            "candle_moss_image_t2i",
+            "candle_moss_image_edit",
+            "mlx_moss_image_t2i",
+            "mlx_moss_image_edit",
+            "candle_flux3",
+            "mlx_flux3",
+        ):
+            self.assertIn(required, names)
+        for path in fixtures:
+            backend = "candle" if path.name.startswith("candle_") else "mlx"
+            rel = f"crates/media/{backend}-gen/{backend}-gen-demo/src/attention.rs"
+            with self.subTest(fixture=path.name):
+                src = path.read_text(encoding="utf-8")
+                self.assertGreaterEqual(len(self.private_pag(rel, src)), 1)
+
+    def test_attention_output_beside_value_rows_fails_without_a_pag_name(self) -> None:
+        # The reviewer's mutation: the retired MOSS edit split put back, no `pag` word anywhere.
+        src = """
+        fn edit_body_attention(q: &Tensor, k: &Tensor, v: &Tensor, text: usize) -> Result<Tensor> {
+            let q_text = q.narrow(2, 0, text)?;
+            let o_text = attend_with_kernel_budgeted(&q_text, k, v)?;
+            let v_video = v.narrow(2, text, v.dim(2)? - text)?;
+            Ok(Tensor::cat(&[&o_text, &v_video], 2)?)
+        }
+        """
+        violations = self.private_pag(self.CANDLE_FAMILY, src)
+        self.assertEqual(len(violations), 1, violations)
+        self.assertIn("`edit_body_attention`", violations[0])
+
+    def test_two_attention_outputs_in_a_pag_function_fail(self) -> None:
+        # The retired FLUX.2 / Qwen-Image shape: PagPrefix over the text rows plus a second family
+        # call for the reference rows.
+        src = """
+        fn joint_attention(q: &Array, k: &Array, v: &Array, guidance: JointGuidance) -> Result<Array> {
+            let text = AttentionOp::attend(
+                AttnInputs::new(&slice_axis(q, 2, 0, t)?, k, v),
+                policy.with_perturbation(AttnPerturbation::PagPrefix { prefix_len: t }),
+            )?;
+            let refs = sdpa_budgeted_bhsd(&slice_axis(q, 2, t + n, r)?, k, v, scale, None, plan)?;
+            Ok(concatenate_axis(&[&text, &refs], 2)?)
+        }
+        """
+        self.assertEqual(len(self.private_pag(self.MLX_FAMILY, src)), 1)
+
+    def test_shared_pag_and_ordinary_concatenations_pass(self) -> None:
+        src = """
+        fn joint_attention(q: &Tensor, k: &Tensor, v: &Tensor, text: usize) -> Result<Tensor> {
+            // One shared call; the text / image outputs are split and re-joined afterwards.
+            let o = AttentionOp::attend(
+                AttnInputs::new(q, k, v),
+                AttnPolicy::dense().with_perturbation(AttnPerturbation::PagSpan(PagSpan::leading(text))),
+            )?;
+            let txt_o = o.narrow(2, 0, text)?;
+            let img_o = o.narrow(2, text, o.dim(2)? - text)?;
+            Ok(Tensor::cat(&[&img_o, &txt_o], 2)?)
+        }
+
+        fn pag_kernel(q: &Tensor, k: &Tensor, v: &Tensor, prefix_len: usize) -> Result<Tensor> {
+            AttentionOp::attend_with_kernel(
+                AttnInputs::new(q, k, v),
+                AttnPolicy::dense().with_perturbation(AttnPerturbation::PagPrefix { prefix_len }),
+                |rows| family_sdpa(rows.q, rows.k, rows.v),
+            )
+        }
+
+        fn forward(&self, x: &Tensor, mode: Mode) -> Result<Tensor> {
+            // Shadowed `o` in separate arms: each arm's binding replaces the last.
+            let o = match mode {
+                Mode::Single => {
+                    let o = attention(&q, &k, &v)?;
+                    o
+                }
+                Mode::Joint => {
+                    let v = v.narrow(1, 0, n)?;
+                    let o = v.clone();
+                    o
+                }
+            };
+            Ok(Tensor::cat(&[&o, &x], 1)?)
+        }
+
+        fn forward_cfg_device_step(&self, cond: &Tensor, uncond: &Tensor) -> Result<Tensor> {
+            // Classifier-free guidance batch: two attentions, but no PAG and no value rows.
+            let c = self.attention(cond)?;
+            let u = self.attention(uncond)?;
+            Ok(Tensor::cat(&[&c, &u], 0)?)
+        }
+
+        fn per_sample(q: &Tensor, k: &Tensor, v: &Tensor, page: usize) -> Result<Tensor> {
+            let mut chunks = Vec::new();
+            for i in 0..page {
+                chunks.push(sdpa_planned_bhsd(&q.i(i)?, &k.i(i)?, &v.i(i)?, scale)?);
+            }
+            Ok(Tensor::cat(&chunks, 0)?)
+        }
+        """
+        for rel in (self.CANDLE_FAMILY, self.MLX_FAMILY):
+            with self.subTest(rel=rel):
+                self.assertEqual(guard.check(self.tree({rel: src})), [])
+
+    def test_pag_split_in_attention_op_owner_and_test_code_passes(self) -> None:
+        split = (self.PAG_FIXTURES / "candle_z_image.rs.txt").read_text(encoding="utf-8")
+        root = self.tree(
+            {
+                "crates/layers/candle-layers/src/attention.rs": split,
+                "crates/media/candle-gen/candle-gen-demo/src/lib.rs": (
+                    "#[cfg(test)]\nmod tests {\n" + split + "\n}\n"
+                ),
+            }
+        )
+        self.assertEqual(guard.check(root), [])
 
     def test_nag_names_in_comments_strings_and_cfg_test_pass(self) -> None:
         src = """
