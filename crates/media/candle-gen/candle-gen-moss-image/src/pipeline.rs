@@ -563,6 +563,12 @@ pub(crate) fn sample_graph(
     let images = positive.rows.len() * count;
     let ops = CandleLatentOps;
     let (z, samples) = initial_noise(req, inputs, positive, transformer.channels(), device)?;
+    let nag = req.active_nag();
+    if nag.is_some() && negative.is_none() {
+        return Err(CandleError::Msg(
+            "MOSS NAG negative conditioning is missing".into(),
+        ));
+    }
 
     let eval_batch = |input: &Tensor,
                       time: f32,
@@ -583,6 +589,23 @@ pub(crate) fn sample_graph(
             let latent = input.narrow(0, image, 1)?;
             let ctx = &positive.rows[row];
             let mask = vec![1; ctx.dim(1)?];
+            if let Some(config) = nag {
+                // NAG replaces CFG, skip-layer guidance and PAG, which the request resolution
+                // refuses alongside it.
+                let negative = &negative.expect("validated NAG conditioning").rows[row];
+                velocities.push(
+                    transformer
+                        .forward_nag(
+                            &latent,
+                            time,
+                            ctx,
+                            crate::transformer::NagText { negative, config },
+                            cancel,
+                        )?
+                        .to_dtype(DType::F32)?,
+                );
+                continue;
+            }
             let cond = transformer
                 .forward(&latent, time, ctx, &mask, &[], cancel)?
                 .to_dtype(DType::F32)?;
@@ -844,6 +867,7 @@ pub(crate) fn sample_edit(
         references,
         use_cache: inputs.use_kv_cache,
         images_per_prompt: req.count as usize,
+        nag: req.active_nag(),
     }
     .run(&noise, &req.cancel, progress)?;
     if tensor_f32(&latents)?.iter().any(|v| !v.is_finite()) {

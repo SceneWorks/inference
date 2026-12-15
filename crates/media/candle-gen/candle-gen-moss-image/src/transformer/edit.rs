@@ -52,6 +52,7 @@ pub(crate) fn edit_body_attention(
     reference: &(Tensor, Tensor),
     text: usize,
     perturb_video: bool,
+    nag: Option<AttnNag<'_>>,
 ) -> Result<Tensor> {
     let seq_len = v.dim(2)?;
     if text > seq_len {
@@ -72,6 +73,9 @@ pub(crate) fn edit_body_attention(
     };
     let k_all = insert(k, &reference.0)?;
     let v_all = insert(v, &reference.1)?;
+    if let Some(nag) = nag {
+        return nag_heads_attention(q, &k_all, &v_all, nag);
+    }
     if !perturb_video {
         return attention(q, &k_all, &v_all);
     }
@@ -143,11 +147,12 @@ impl Block {
         m: &Tensor,
         text: usize,
         perturb_video: bool,
+        nag: Option<AttnNag<'_>>,
         cancel: &CancelFlag,
     ) -> Result<Tensor> {
         check_cancel(cancel)?;
         let (q, k, v) = self.edit_qkv(x, rope, m)?;
-        let attended = edit_body_attention(&q, &k, &v, reference, text, perturb_video)?;
+        let attended = edit_body_attention(&q, &k, &v, reference, text, perturb_video, nag)?;
         let next = self.edit_finish(x, &attended, m)?;
         candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
             &candle_gen::exec_policy::CandleExecPolicy::new(x.device().clone()),
@@ -341,6 +346,30 @@ impl Transformer {
         pag_layers: &[u32],
         cancel: &CancelFlag,
     ) -> Result<Tensor> {
+        self.forward_edit_inner(latent, time, conditioning, pag_layers, None, cancel)
+    }
+    /// One conditional edit forward under normalized attention guidance against `nag.negative`.
+    /// The body packs `[positive text, video, negative text]`; the reference keys and values are
+    /// context of both branches and the video rows are guided.
+    pub(crate) fn forward_edit_nag(
+        &self,
+        latent: &Tensor,
+        time: f32,
+        conditioning: EditConditioning<'_>,
+        nag: NagText<'_>,
+        cancel: &CancelFlag,
+    ) -> Result<Tensor> {
+        self.forward_edit_inner(latent, time, conditioning, &[], Some(nag), cancel)
+    }
+    fn forward_edit_inner(
+        &self,
+        latent: &Tensor,
+        time: f32,
+        conditioning: EditConditioning<'_>,
+        pag_layers: &[u32],
+        nag: Option<NagText<'_>>,
+        cancel: &CancelFlag,
+    ) -> Result<Tensor> {
         let EditConditioning {
             context,
             references,
@@ -358,11 +387,22 @@ impl Transformer {
             || w == 0
             || cache.is_some_and(|c| c.keys_values.len() != self.layers.len())
             || pag_layers.iter().any(|i| *i as usize >= self.layers.len())
+            || nag.is_some_and(|n| {
+                n.negative.dims3().map_or(true, |(nb, rows, width)| {
+                    nb != 1 || rows == 0 || width != td
+                })
+            })
         {
             return Err(CandleError::Msg(
                 "MOSS edit latent/context/cache shape mismatch".into(),
             ));
         }
+        if nag.is_some() && !pag_layers.is_empty() {
+            return Err(CandleError::Unsupported(
+                "MOSS NAG cannot be combined with PAG".into(),
+            ));
+        }
+        let negative_len = nag.map_or(0, |n| n.negative.dim(1).unwrap_or(0));
         let video = self.video.forward(
             &latent
                 .reshape((1, c, h * w))?
@@ -370,19 +410,61 @@ impl Transformer {
                 .to_dtype(self.video.dtype())?
                 .contiguous()?,
         )?;
-        let original = self.rope_table(h, w, text_len, video.dtype())?;
-        let text_rope = original.narrow(1, h * w, text_len)?;
-        let mut text = self.project_context(context)?;
-        for block in &self.text_blocks {
-            check_cancel(cancel)?;
-            text = block.forward_with_edit_precision(&text, &text_rope, true)?;
-            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                &candle_gen::exec_policy::CandleExecPolicy::new(self.device().clone()),
-            )?;
-            check_cancel(cancel)?;
-        }
-        let mut body = Tensor::cat(&[text, video], 1)?;
-        let body_rope = Tensor::cat(&[&text_rope, &original.narrow(1, 0, h * w)?], 1)?;
+        let original = self.rope_table(h, w, text_len.max(negative_len), video.dtype())?;
+        // Caption refiners see only their own rows; their rope rows do not depend on the caption
+        // length.
+        let refine = |caption: &Tensor| -> Result<Tensor> {
+            let rope = original.narrow(1, h * w, caption.dim(1)?)?;
+            let mut text = self.project_context(caption)?;
+            for block in &self.text_blocks {
+                check_cancel(cancel)?;
+                text = block.forward_with_edit_precision(&text, &rope, true)?;
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device().clone()),
+                )?;
+                check_cancel(cancel)?;
+            }
+            Ok(text)
+        };
+        let text = refine(context)?;
+        let video_rope = original.narrow(1, 0, h * w)?;
+        let (mut body, body_rope, layout) = match nag {
+            None => (
+                Tensor::cat(&[text, video], 1)?,
+                Tensor::cat(&[&original.narrow(1, h * w, text_len)?, &video_rope], 1)?,
+                None,
+            ),
+            Some(nag) => {
+                let negative = refine(nag.negative)?;
+                let (positive_rope, negative_rope) =
+                    nag_caption_ropes(&original, h * w, text_len, negative_len)?;
+                let references = match cache {
+                    Some(cache) => cache.keys_values[0].0.dim(2)?,
+                    None => references
+                        .iter()
+                        .map(|r| Ok(r.dim(2)? * r.dim(3)?))
+                        .sum::<Result<usize>>()?,
+                };
+                let layout = NagLayout::new(
+                    [
+                        NagSpan::positive(text_len),
+                        NagSpan::target(h * w),
+                        NagSpan::negative(negative_len),
+                    ],
+                    [
+                        NagSpan::positive(text_len),
+                        NagSpan::shared(references),
+                        NagSpan::target(h * w),
+                        NagSpan::negative(negative_len),
+                    ],
+                )?;
+                (
+                    Tensor::cat(&[text, video, negative], 1)?,
+                    Tensor::cat(&[&positive_rope, &video_rope, &negative_rope], 1)?,
+                    Some(layout),
+                )
+            }
+        };
         let (m, head) = self.edit_time(time)?;
         let (ref_m, _) = self.edit_time(0.)?;
         let mut uncached = if cache.is_none() {
@@ -408,6 +490,10 @@ impl Transformer {
                 &m,
                 text_len,
                 pag_layers.contains(&(index as u32)),
+                nag.zip(layout.as_ref()).map(|(nag, layout)| AttnNag {
+                    layout,
+                    config: nag.config,
+                }),
                 cancel,
             )?;
         }
