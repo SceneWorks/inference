@@ -2,7 +2,8 @@
 use candle_gen::candle_core::{DType, Device, IndexOp, Tensor};
 use candle_gen::candle_nn::{self, Module};
 use candle_gen::elementwise::{add_scaled, AddScale};
-use candle_gen::gen_core::CancelFlag;
+use candle_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan, NagTextShift};
+use candle_gen::gen_core::{CancelFlag, NagConfig};
 use candle_gen::rope::{RopeLayout, RopeMath, RopeSpec};
 use candle_gen::train::projection::FrozenProjectionPack;
 use candle_gen::weights::Weights;
@@ -675,6 +676,121 @@ fn fused_inference_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Optio
 fn attention(q: &Tensor, k: &Tensor, v: &Tensor, r: &Tensor, heads: usize) -> Result<Tensor> {
     attention_with_pag(q, k, v, r, heads, None)
 }
+/// The attention plan of the active scores budget.
+fn active_attention_plan() -> candle_gen::attention::AttentionPlan<'static> {
+    candle_gen::attention::AttentionPlan::budgeted(
+        candle_gen::attention::attention_budget_from_usize(active_attn_scores_budget()),
+    )
+}
+/// Normalized attention guidance over `[B, H, S, W]` heads through the shared op; `nag` maps the
+/// packed query and key rows to their guidance branches. Operands stay in the value dtype.
+pub(crate) fn nag_heads_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    nag: AttnNag<'_>,
+) -> Result<Tensor> {
+    candle_gen::attention::attend_nag(
+        "moss-image",
+        candle_gen::attention::AttnInputs::new(q, k, v).with_nag(nag),
+        candle_gen::attention::AttnPolicy::dense().with_plan(active_attention_plan()),
+    )
+}
+/// Joint NAG self-attention on `[B, S, D]` rows `[video, positive text, negative text]`.
+fn nag_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    r: &Tensor,
+    heads: usize,
+    nag: AttnNag<'_>,
+) -> Result<Tensor> {
+    let (b, s, d) = q.dims3()?;
+    let output_dtype = v.dtype();
+    let qh = rotated_heads(q, output_dtype, r, heads)?;
+    let kh = rotated_heads(k, output_dtype, r, heads)?;
+    let vh = v.reshape((b, s, heads, d / heads))?.transpose(1, 2)?;
+    Ok(nag_heads_attention(&qh, &kh, &vh, nag)?
+        .to_dtype(output_dtype)?
+        .transpose(1, 2)?
+        .reshape((b, s, d))?)
+}
+/// One single-stream block's attention: ordinary, video-perturbed (PAG), or NAG-guided.
+#[derive(Clone, Copy)]
+pub(crate) enum BlockGuidance<'a> {
+    Ordinary,
+    Pag { video_len: usize },
+    Nag(AttnNag<'a>),
+}
+/// The negative caption that normalized attention guidance steers away from, for one forward.
+#[derive(Clone, Copy)]
+pub(crate) struct NagText<'a> {
+    /// Negative caption embeds `[1, N, text_dim]`, every row valid.
+    pub negative: &'a Tensor,
+    /// Active, resolved NAG settings.
+    pub config: &'a NagConfig,
+}
+/// Caption rope rows for a text-to-image NAG pair, whose media origin follows the caption length:
+/// both captions move to the later origin ([`NagTextShift::later_origin`]), so the rotated video
+/// rows are one set shared by both branches and every text-to-video offset is kept. `table` is the
+/// [`rope`] table at the longer caption length. Edits use [`nag_edit_negative_ropes`].
+pub(crate) fn nag_caption_ropes(
+    table: &Tensor,
+    video_len: usize,
+    positive: usize,
+    negative: usize,
+) -> Result<(Tensor, Tensor)> {
+    let shift = NagTextShift::later_origin(positive, negative);
+    Ok((
+        table.narrow(1, video_len + shift.positive, positive)?,
+        table.narrow(1, video_len + shift.negative, negative)?,
+    ))
+}
+/// Caption rows of the [`rope`] table at temporal positions `start..start + rows`, built the same
+/// way: the text rows of `rope(h, w, text, ..)` are `caption_rope(0, text, ..)`. `start` may be
+/// negative.
+pub(crate) fn caption_rope(
+    start: i64,
+    rows: usize,
+    head_dim: usize,
+    dtype: DType,
+    device: &Device,
+) -> Result<Tensor> {
+    let bands = head_dim / 8;
+    let frequencies: Vec<f32> = (0..bands)
+        .map(|i| 1.0 / 10000_f32.powf(i as f32 / bands as f32))
+        .collect();
+    let mut values = Vec::with_capacity(rows * head_dim);
+    for row in 0..rows {
+        let coordinate = [0.0, (start + row as i64) as f32, 0.0, 0.0];
+        for trig in 0..2 {
+            for c in coordinate {
+                for f in &frequencies {
+                    let p = c * f;
+                    values.push(if trig == 0 { p.sin() } else { p.cos() });
+                }
+            }
+        }
+    }
+    Ok(Tensor::from_vec(values, (1, rows, head_dim), device)?.to_dtype(dtype)?)
+}
+/// Rope rows of an edit's NAG negative caption: `(refiner, joint)`. The edit references carry
+/// absolute positions, so the video and the positive caption keep their ordinary table
+/// ([`NagTextShift::keep_positive`]) and only the negative caption moves, keeping its own
+/// text-to-video offsets. Its refiner rows are those of the negative caption alone.
+pub(crate) fn nag_edit_negative_ropes(
+    positive: usize,
+    negative: usize,
+    head_dim: usize,
+    dtype: DType,
+    device: &Device,
+) -> Result<(Tensor, Tensor)> {
+    let shift = NagTextShift::keep_positive(positive, negative);
+    Ok((
+        caption_rope(0, negative, head_dim, dtype, device)?,
+        caption_rope(shift, negative, head_dim, dtype, device)?,
+    ))
+}
 pub(crate) fn attention_with_pag(
     q: &Tensor,
     k: &Tensor,
@@ -999,6 +1115,22 @@ impl Block {
         m: &Tensor,
         perturbed_video_len: Option<usize>,
     ) -> Result<Tensor> {
+        self.forward_guided(
+            x,
+            r,
+            m,
+            perturbed_video_len.map_or(BlockGuidance::Ordinary, |video_len| BlockGuidance::Pag {
+                video_len,
+            }),
+        )
+    }
+    fn forward_guided(
+        &self,
+        x: &Tensor,
+        r: &Tensor,
+        m: &Tensor,
+        guidance: BlockGuidance<'_>,
+    ) -> Result<Tensor> {
         let part = |i| m.i((.., i, ..))?.unsqueeze(1);
         let dtype = if x.dtype() == DType::F32 || m.dtype() == DType::F32 {
             DType::F32
@@ -1026,14 +1158,14 @@ impl Block {
             .kn
             .forward(&k.reshape((b, s, self.heads, d / self.heads))?)?
             .reshape((b, s, d))?;
-        let projected = self.o.forward(&attention_with_pag(
-            &q,
-            &k,
-            &v,
-            r,
-            self.heads,
-            perturbed_video_len,
-        )?)?;
+        let attended = match guidance {
+            BlockGuidance::Ordinary => attention_with_pag(&q, &k, &v, r, self.heads, None)?,
+            BlockGuidance::Pag { video_len } => {
+                attention_with_pag(&q, &k, &v, r, self.heads, Some(video_len))?
+            }
+            BlockGuidance::Nag(nag) => nag_attention(&q, &k, &v, r, self.heads, nag)?,
+        };
+        let projected = self.o.forward(&attended)?;
         // Selective custom targets can widen Q without widening O (or vice versa). Promote
         // the actual multiplication/addition operands, never infer O's dtype from Q.
         let x = gated_residual(x, &projected, &part(2)?)?;
@@ -1993,7 +2125,49 @@ impl Transformer {
         pag_layers: &[u32],
         cancel: &CancelFlag,
     ) -> Result<Tensor> {
+        self.forward_inner(x, time, context, mask, skip, pag_layers, None, cancel)
+    }
+
+    /// One conditional forward under normalized attention guidance against `nag.negative`: the
+    /// video rows are guided, both captions are refined and attended in one packed sequence.
+    pub(crate) fn forward_nag(
+        &self,
+        x: &Tensor,
+        time: f32,
+        context: &Tensor,
+        nag: NagText<'_>,
+        cancel: &CancelFlag,
+    ) -> Result<Tensor> {
+        let mask = vec![1; context.dim(1)?];
+        self.forward_inner(x, time, context, &mask, &[], &[], Some(nag), cancel)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_inner(
+        &self,
+        x: &Tensor,
+        time: f32,
+        context: &Tensor,
+        mask: &[u8],
+        skip: &[u32],
+        pag_layers: &[u32],
+        nag: Option<NagText<'_>>,
+        cancel: &CancelFlag,
+    ) -> Result<Tensor> {
         check_cancel(cancel)?;
+        if let Some(nag) = nag {
+            let (nb, rows, width) = nag.negative.dims3()?;
+            if x.dim(0)? != 1 || nb != 1 || rows == 0 || width != self.g.text {
+                return Err(CandleError::Msg(
+                    "MOSS NAG needs one latent and a [1, N, text] negative caption".into(),
+                ));
+            }
+            if !skip.is_empty() || !pag_layers.is_empty() {
+                return Err(CandleError::Unsupported(
+                    "MOSS NAG cannot be combined with skip-layer guidance or PAG".into(),
+                ));
+            }
+        }
         let (batch, c, h, w) = x.dims4()?;
         let (cb, s, td) = context.dims3()?;
         if c != self.g.channels
@@ -2055,17 +2229,55 @@ impl Transformer {
                 .to_dtype(self.video.dtype())?
                 .contiguous()?;
             let video = self.video.forward(&video)?;
-            let r = self.rope_table(h, w, indices.len(), video.dtype())?;
-            let mut text = self.project_context(&ctx)?;
-            for block in &self.text_blocks {
-                check_cancel(cancel)?;
-                text = block.forward(&text, &r.narrow(1, video_len, indices.len())?)?;
-                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                    &candle_gen::exec_policy::CandleExecPolicy::new(x.device().clone()),
-                )?;
-                check_cancel(cancel)?;
-            }
-            let mut y = Tensor::cat(&[video, text], 1)?;
+            let positive_rows = indices.len();
+            let negative_rows = nag.map_or(0, |n| n.negative.dim(1).unwrap_or(0));
+            let r = self.rope_table(h, w, positive_rows.max(negative_rows), video.dtype())?;
+            // Caption refiners see only their own rows; their rope rows do not depend on the
+            // caption length.
+            let refine = |caption: &Tensor| -> Result<Tensor> {
+                let rows = caption.dim(1)?;
+                let mut text = self.project_context(caption)?;
+                for block in &self.text_blocks {
+                    check_cancel(cancel)?;
+                    text = block.forward(&text, &r.narrow(1, video_len, rows)?)?;
+                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(x.device().clone()),
+                    )?;
+                    check_cancel(cancel)?;
+                }
+                Ok(text)
+            };
+            let text = refine(&ctx)?;
+            let (mut y, r, layout) = match nag {
+                None => (Tensor::cat(&[video, text], 1)?, r, None),
+                Some(nag) => {
+                    let negative = refine(nag.negative)?;
+                    let (positive_rope, negative_rope) =
+                        nag_caption_ropes(&r, video_len, positive_rows, negative_rows)?;
+                    let rope = Tensor::cat(
+                        &[&r.narrow(1, 0, video_len)?, &positive_rope, &negative_rope],
+                        1,
+                    )?;
+                    let layout = NagLayout::joint([
+                        NagSpan::target(video_len),
+                        NagSpan::positive(positive_rows),
+                        NagSpan::negative(negative_rows),
+                    ])?;
+                    (
+                        Tensor::cat(&[video, text, negative], 1)?,
+                        rope,
+                        Some(layout),
+                    )
+                }
+            };
+            let guidance = |layer: usize| match (nag, layout.as_ref()) {
+                (Some(nag), Some(layout)) => BlockGuidance::Nag(AttnNag {
+                    layout,
+                    config: nag.config,
+                }),
+                _ if pag_layers.contains(&(layer as u32)) => BlockGuidance::Pag { video_len },
+                _ => BlockGuidance::Ordinary,
+            };
             if let Some(streamed) = &self.streamed {
                 let stack_cfg =
                     candle_gen::block_stack::BlockStackConfig::windowed(streamed.window_size);
@@ -2098,10 +2310,8 @@ impl Transformer {
                     |block, cur_y, _kv, ctx| {
                         check_cancel(cancel)?;
                         let next_y = if let Some(block) = block {
-                            let perturbed = pag_layers
-                                .contains(&(ctx.local_index as u32))
-                                .then_some(video_len);
-                            let out = block.forward_with_pag(&cur_y, &r, &m, perturbed)?;
+                            let out =
+                                block.forward_guided(&cur_y, &r, &m, guidance(ctx.local_index))?;
                             candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
                                 &candle_gen::exec_policy::CandleExecPolicy::new(x.device().clone()),
                             )?;
@@ -2118,8 +2328,7 @@ impl Transformer {
                 for (i, block) in self.layers.iter().enumerate() {
                     check_cancel(cancel)?;
                     if !skip.contains(&(i as u32)) {
-                        let perturbed = pag_layers.contains(&(i as u32)).then_some(video_len);
-                        y = block.forward_with_pag(&y, &r, &m, perturbed)?;
+                        y = block.forward_guided(&y, &r, &m, guidance(i))?;
                         candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
                             &candle_gen::exec_policy::CandleExecPolicy::new(x.device().clone()),
                         )?;
@@ -2425,6 +2634,117 @@ mod attention_layout_tests {
     }
 
     #[test]
+    fn nag_edit_negative_ropes_keep_the_positive_frame_and_the_negative_offsets() {
+        let (h, w, head, heads) = (2, 3, 16, 1);
+        let video = h * w;
+        let cpu = &Device::Cpu;
+        let bits = |t: &Tensor| -> Vec<u32> {
+            t.flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        };
+        let dot = |a: &Tensor, b: &Tensor| -> f32 {
+            (a * b)
+                .unwrap()
+                .sum_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap()
+        };
+        // `caption_rope(0, n)` is exactly the text part of the ordinary table.
+        for rows in [1, 4, 9] {
+            let table = rope(h, w, rows, head, DType::F32, cpu).unwrap();
+            assert_eq!(
+                bits(&caption_rope(0, rows, head, DType::F32, cpu).unwrap()),
+                bits(&table.narrow(1, video, rows).unwrap())
+            );
+        }
+        let q = Tensor::randn(0f32, 1., (1, video, heads, head), cpu).unwrap();
+        for (positive, negative) in [(3, 5), (5, 3), (4, 4)] {
+            // The video keeps the positive caption's ordinary rows, so the reference offsets of the
+            // positive branch are those of an edit without NAG.
+            let positive_table = rope(h, w, positive, head, DType::F32, cpu).unwrap();
+            let shared_video = rotate(&q, &positive_table.narrow(1, 0, video).unwrap()).unwrap();
+            let (refiner, joint) =
+                nag_edit_negative_ropes(positive, negative, head, DType::F32, cpu).unwrap();
+            let own = rope(h, w, negative, head, DType::F32, cpu).unwrap();
+            assert_eq!(
+                bits(&refiner),
+                bits(&own.narrow(1, video, negative).unwrap())
+            );
+            let own_video = rotate(&q, &own.narrow(1, 0, video).unwrap()).unwrap();
+            let k = Tensor::randn(0f32, 1., (1, negative, heads, head), cpu).unwrap();
+            let shifted = rotate(&k, &joint).unwrap();
+            let original = rotate(&k, &own.narrow(1, video, negative).unwrap()).unwrap();
+            for v in 0..video {
+                for t in 0..negative {
+                    let a = dot(
+                        &shared_video.narrow(1, v, 1).unwrap(),
+                        &shifted.narrow(1, t, 1).unwrap(),
+                    );
+                    let b = dot(
+                        &own_video.narrow(1, v, 1).unwrap(),
+                        &original.narrow(1, t, 1).unwrap(),
+                    );
+                    assert!(
+                        (a - b).abs() < 1e-4,
+                        "{positive}/{negative} v{v} t{t}: {a} vs {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nag_caption_ropes_keep_every_text_to_video_offset() {
+        // Rotated video-text scores at the later origin equal those of each caption's own table.
+        let (h, w, head, heads) = (2, 3, 16, 1);
+        let video = h * w;
+        let dot = |a: &Tensor, b: &Tensor| -> f32 {
+            (a * b)
+                .unwrap()
+                .sum_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap()
+        };
+        let q = Tensor::randn(0f32, 1., (1, video, heads, head), &Device::Cpu).unwrap();
+        for (positive, negative) in [(3, 5), (5, 3), (4, 4)] {
+            let later = rope(h, w, positive.max(negative), head, DType::F32, &Device::Cpu).unwrap();
+            let (pos_rope, neg_rope) =
+                nag_caption_ropes(&later, video, positive, negative).unwrap();
+            let shared_video = rotate(&q, &later.narrow(1, 0, video).unwrap()).unwrap();
+            for (rows, caption_rope) in [(positive, &pos_rope), (negative, &neg_rope)] {
+                let own = rope(h, w, rows, head, DType::F32, &Device::Cpu).unwrap();
+                let own_video = rotate(&q, &own.narrow(1, 0, video).unwrap()).unwrap();
+                let k = Tensor::randn(0f32, 1., (1, rows, heads, head), &Device::Cpu).unwrap();
+                let shifted = rotate(&k, caption_rope).unwrap();
+                let original = rotate(&k, &own.narrow(1, video, rows).unwrap()).unwrap();
+                for v in 0..video {
+                    for t in 0..rows {
+                        let a = dot(
+                            &shared_video.narrow(1, v, 1).unwrap(),
+                            &shifted.narrow(1, t, 1).unwrap(),
+                        );
+                        let b = dot(
+                            &own_video.narrow(1, v, 1).unwrap(),
+                            &original.narrow(1, t, 1).unwrap(),
+                        );
+                        assert!(
+                            (a - b).abs() < 1e-4,
+                            "{positive}/{negative} v{v} t{t}: {a} vs {b}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pag_attention_perturbs_video_and_preserves_text_and_edit_reference_kv() {
         let flatten = |x: &Tensor| {
             x.to_dtype(DType::F32)
@@ -2477,10 +2797,12 @@ mod attention_layout_tests {
             let ref_kv_a = (make_4d(5, 13), make_4d(5, 17));
             let ref_kv_b = (make_4d(5, 21), make_4d(5, 25));
 
-            let normal_a = edit::edit_body_attention(&q, &k, &v, &ref_kv_a, 3, false).unwrap();
-            let normal_b = edit::edit_body_attention(&q, &k, &v, &ref_kv_b, 3, false).unwrap();
-            let pert_a = edit::edit_body_attention(&q, &k, &v, &ref_kv_a, 3, true).unwrap();
-            let pert_b = edit::edit_body_attention(&q, &k, &v, &ref_kv_b, 3, true).unwrap();
+            let normal_a =
+                edit::edit_body_attention(&q, &k, &v, &ref_kv_a, 3, false, None).unwrap();
+            let normal_b =
+                edit::edit_body_attention(&q, &k, &v, &ref_kv_b, 3, false, None).unwrap();
+            let pert_a = edit::edit_body_attention(&q, &k, &v, &ref_kv_a, 3, true, None).unwrap();
+            let pert_b = edit::edit_body_attention(&q, &k, &v, &ref_kv_b, 3, true, None).unwrap();
 
             assert_eq!(pert_a.dims(), [1, HEADS, 7, WIDTH]);
             assert_eq!(pert_a.dtype(), dtype);
@@ -2509,7 +2831,7 @@ mod attention_layout_tests {
                 flatten(&normal_b.narrow(2, 3, 4).unwrap()),
                 "Unperturbed edit blocks must attend to cached reference_kv on video queries"
             );
-            assert!(edit::edit_body_attention(&q, &k, &v, &ref_kv_a, 8, true).is_err());
+            assert!(edit::edit_body_attention(&q, &k, &v, &ref_kv_a, 8, true, None).is_err());
         }
     }
 
@@ -2559,7 +2881,7 @@ mod attention_layout_tests {
             let joint = || attention(&q, &k, &v, &r, H).unwrap();
             let pag = || attention_with_pag(&q, &k, &v, &r, H, Some(video)).unwrap();
             let edit =
-                || edit::edit_body_attention(&qh, &kh, &vh, &reference, text, false).unwrap();
+                || edit::edit_body_attention(&qh, &kh, &vh, &reference, text, false, None).unwrap();
             let routes: [(&str, &dyn Fn() -> Tensor); 3] =
                 [("joint", &joint), ("pag", &pag), ("edit", &edit)];
             for (route, run) in routes {

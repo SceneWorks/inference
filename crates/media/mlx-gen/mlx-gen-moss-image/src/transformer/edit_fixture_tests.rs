@@ -612,6 +612,7 @@ fn sampler_precision(f: &Value) {
             )
             .unwrap();
             let sampling = crate::edit::EditSampling {
+                nag: None,
                 transformer: &model,
                 resolved: &resolved,
                 positive: &positive,
@@ -836,6 +837,7 @@ fn request_local_lifecycle(f: &Value) {
                           cancel: &CancelFlag,
                           progress: &mut dyn FnMut(mlx_gen::Progress)| {
                 crate::edit::EditSampling {
+                    nag: None,
                     transformer,
                     resolved: &resolved,
                     positive: &positive,
@@ -877,6 +879,7 @@ fn request_local_lifecycle(f: &Value) {
             // Fail inside the actual network after preparing K/V, then enter another run.
             let bad_context = [slice_axis(&positive[0], 2, 0, 11).unwrap()];
             assert!(crate::edit::EditSampling {
+                nag: None,
                 transformer: &models[model_index],
                 resolved: &resolved,
                 positive: &bad_context,
@@ -938,6 +941,7 @@ fn request_local_lifecycle(f: &Value) {
             || {
                 lifecycle_values(
                     &crate::edit::EditSampling {
+                        nag: None,
                         transformer: &models[0],
                         resolved: &resolved,
                         positive: &positive_batch,
@@ -1157,6 +1161,7 @@ fn run_oracle(cpu_only: bool) {
         let positive_batch = [positive.clone()];
         let negative_batch = [masked(&input["negative"], &input["negative_mask"])];
         let sampling = crate::edit::EditSampling {
+            nag: None,
             transformer: &model,
             resolved: &resolved,
             positive: &positive_batch,
@@ -1226,6 +1231,7 @@ fn run_oracle(cpu_only: bool) {
         )
         .unwrap();
         let zero_pag_sampled = crate::edit::EditSampling {
+            nag: None,
             transformer: &model,
             resolved: &zero_pag_resolved,
             positive: &positive_batch,
@@ -1269,6 +1275,7 @@ fn run_oracle(cpu_only: bool) {
             )
             .unwrap();
             let cached_pag = crate::edit::EditSampling {
+                nag: None,
                 transformer: &model,
                 resolved: &active_pag_resolved,
                 positive: &positive_batch,
@@ -1283,6 +1290,7 @@ fn run_oracle(cpu_only: bool) {
             .run(&hidden, &CancelFlag::new(), &mut |_| {})
             .unwrap();
             let uncached_pag = crate::edit::EditSampling {
+                nag: None,
                 transformer: &model,
                 resolved: &active_pag_resolved,
                 positive: &positive_batch,
@@ -1314,4 +1322,110 @@ fn run_oracle(cpu_only: bool) {
         model.prepare_edit_cache(&references, &cancel),
         Err(Error::Canceled)
     ));
+}
+
+/// NAG through the tiny MOSS DiT (checked-in synthetic weights), text-to-image and edit. A negative
+/// caption equal to the positive one reproduces the ordinary forward, which needs the edit
+/// reference keys to reach the negative branch exactly as the positive one; a different negative,
+/// shorter or longer, moves the output; inactive settings never reach attention.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn nag_guides_video_rows_and_shares_references_with_both_branches() {
+    let mut f: Value = serde_json::from_str(include_str!(
+        "../../../../../contracts/gen-core/tests/fixtures/moss_image/tiny_edit_v2/fixture.json"
+    ))
+    .unwrap();
+    let extra: Value = serde_json::from_str(include_str!(
+        "../../../../../contracts/gen-core/tests/fixtures/moss_image/tiny_edit_multi/fixture.json"
+    ))
+    .unwrap();
+    f["cases"]
+        .as_array_mut()
+        .unwrap()
+        .extend(extra["cases"].as_array().unwrap().iter().cloned());
+    let model = fixture_model(&f, true);
+    let input = &f["inputs"];
+    let f32 = |a: Array| a.as_dtype(Dtype::Float32).unwrap();
+    let hidden = f32(array(&input["hidden_states"]));
+    let positive = f32(masked(&input["positive"], &input["positive_mask"]));
+    let shorter = f32(masked(&input["negative"], &input["negative_mask"]));
+    let longer = concatenate_axis(&[&shorter, &shorter], 1).unwrap();
+    let references: Vec<_> = input["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| f32(array(v)))
+        .collect();
+    let cancel = CancelFlag::new();
+    let config = NagConfig {
+        negative_prompt: "blurry".into(),
+        phi: 4.0,
+        tau: 2.5,
+        alpha: 0.25,
+    };
+    let off = NagConfig {
+        phi: 0.0,
+        ..config.clone()
+    };
+    let delta = |a: &Array, b: &Array| -> f32 {
+        let (a, b) = (
+            logical_f32_readback(a).unwrap(),
+            logical_f32_readback(b).unwrap(),
+        );
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(&b)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max)
+    };
+    let cache = model.prepare_edit_cache(&references, &cancel).unwrap();
+    let contexts = [positive.clone()];
+    for mode in ["t2i", "edit", "edit-cached"] {
+        let conditioning = || EditConditioning {
+            context: &positive,
+            references: &references,
+            cache: (mode == "edit-cached").then_some(&cache),
+        };
+        let forward = |negative: Option<(&Array, &NagConfig)>| -> Result<Array> {
+            match (mode, negative) {
+                ("t2i", None) => model.forward(&hidden, &[500.0], &contexts, &[], &cancel),
+                ("t2i", Some((n, c))) => model.forward_nag(
+                    &hidden,
+                    &[500.0],
+                    &contexts,
+                    NagTexts {
+                        negatives: std::slice::from_ref(n),
+                        config: c,
+                    },
+                    &cancel,
+                ),
+                (_, None) => model.forward_edit(&hidden, 0.73, conditioning(), &cancel),
+                (_, Some((n, c))) => {
+                    model.forward_edit_nag(&hidden, 0.73, conditioning(), n, c, &cancel)
+                }
+            }
+        };
+        let ordinary = forward(None).unwrap();
+        let mirrored = forward(Some((&positive, &config))).unwrap();
+        assert_eq!(mirrored.shape(), ordinary.shape());
+        let d = delta(&mirrored, &ordinary);
+        assert!(d < 1e-4, "{mode}: mirrored negative moved output by {d}");
+        for negative in [&shorter, &longer] {
+            let guided = forward(Some((negative, &config))).unwrap();
+            let moved = delta(&guided, &ordinary);
+            assert!(
+                moved.is_finite() && moved > 1e3 * d.max(f32::EPSILON),
+                "{mode}: NAG moved the output by only {moved}"
+            );
+        }
+        assert!(
+            forward(Some((&shorter, &off))).is_err(),
+            "{mode}: inactive NAG reached attention"
+        );
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED transformer::edit_fixture_tests::nag_guides_video_rows_and_shares_references_with_both_branches"
+    );
 }

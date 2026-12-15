@@ -255,6 +255,7 @@ fn sampler_precision(f: &Value, device: &Device, fp32: bool) {
             references: &refs,
             use_cache: true,
             images_per_prompt: 1,
+            nag: None,
         };
         crate::edit::SAMPLING_TRACE.with(|t| *t.borrow_mut() = Some(Vec::new()));
         let output = sampling
@@ -441,6 +442,7 @@ fn request_local_lifecycle(f: &Value, device: &Device) {
                     references: &references,
                     use_cache,
                     images_per_prompt: 1,
+                    nag: None,
                 }
                 .run(&noise, cancel, progress)
             };
@@ -483,6 +485,7 @@ fn request_local_lifecycle(f: &Value, device: &Device) {
                 references: &references,
                 use_cache: true,
                 images_per_prompt: 1,
+                nag: None,
             }
             .run(&noise, &CancelFlag::new(), &mut |_| {})
             .is_err());
@@ -547,6 +550,7 @@ fn request_local_lifecycle(f: &Value, device: &Device) {
                         references: &refs,
                         use_cache: true,
                         images_per_prompt: 1,
+                        nag: None,
                     }
                     .run(&hidden, &CancelFlag::new(), &mut |_| {})
                     .unwrap(),
@@ -696,6 +700,7 @@ fn run(device: &Device) {
             references: refs,
             use_cache: true,
             images_per_prompt: 1,
+            nag: None,
         };
         let mut steps = Vec::new();
         let sampled = sampling
@@ -860,4 +865,108 @@ fn frozen_edit_strict_f32_sampler_cuda() {
     );
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::edit::tests::frozen_edit_strict_f32_sampler_cuda");
+}
+
+/// NAG through the tiny MOSS DiT (checked-in synthetic weights), text-to-image and edit. A negative
+/// caption equal to the positive one reproduces the ordinary forward, which needs the edit
+/// reference keys to reach the negative branch exactly as the positive one; a different negative,
+/// shorter or longer, moves the output; inactive settings never reach attention.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn nag_guides_video_rows_and_shares_references_with_both_branches() {
+    let device = Device::Cpu;
+    let f = multi_fixture();
+    let model = model(&f, &device, true);
+    let input = &f["inputs"];
+    let hidden = array(&input["hidden_states"], &device)
+        .to_dtype(DType::F32)
+        .unwrap();
+    let positive = masked(&input["positive"], &input["positive_mask"], &device)
+        .to_dtype(DType::F32)
+        .unwrap();
+    let shorter = masked(&input["negative"], &input["negative_mask"], &device)
+        .to_dtype(DType::F32)
+        .unwrap();
+    let longer = Tensor::cat(&[&shorter, &shorter], 1).unwrap();
+    let references: Vec<_> = input["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| array(v, &device).to_dtype(DType::F32).unwrap())
+        .collect();
+    let cancel = CancelFlag::new();
+    let config = candle_gen::gen_core::NagConfig {
+        negative_prompt: "blurry".into(),
+        phi: 4.0,
+        tau: 2.5,
+        alpha: 0.25,
+    };
+    let off = candle_gen::gen_core::NagConfig {
+        phi: 0.0,
+        ..config.clone()
+    };
+    let cache = model.prepare_edit_cache(&references, &cancel).unwrap();
+    let edit = |cached: bool| crate::transformer::EditConditioning {
+        context: &positive,
+        references: &references,
+        cache: cached.then_some(&cache),
+    };
+    for mode in ["t2i", "edit", "edit-cached"] {
+        let forward = |negative: Option<(&Tensor, &candle_gen::gen_core::NagConfig)>| match (
+            mode, negative,
+        ) {
+            ("t2i", None) => model.forward(
+                &hidden,
+                500.0,
+                &positive,
+                &vec![1; positive.dim(1)?],
+                &[],
+                &cancel,
+            ),
+            ("t2i", Some((n, c))) => model.forward_nag(
+                &hidden,
+                500.0,
+                &positive,
+                crate::transformer::NagText {
+                    negative: n,
+                    config: c,
+                },
+                &cancel,
+            ),
+            (_, None) => model.forward_edit(&hidden, 0.73, edit(mode == "edit-cached"), &cancel),
+            (_, Some((n, c))) => model.forward_edit_nag(
+                &hidden,
+                0.73,
+                edit(mode == "edit-cached"),
+                crate::transformer::NagText {
+                    negative: n,
+                    config: c,
+                },
+                &cancel,
+            ),
+        };
+        let ordinary = forward(None).unwrap();
+        let mirrored = forward(Some((&positive, &config))).unwrap();
+        assert_eq!(mirrored.dims(), ordinary.dims());
+        let d = delta(&mirrored, &ordinary);
+        assert!(d < 1e-4, "{mode}: mirrored negative moved output by {d}");
+        for negative in [&shorter, &longer] {
+            let guided = forward(Some((negative, &config))).unwrap();
+            assert!(values(&guided).iter().all(|v| v.is_finite()));
+            let moved = delta(&guided, &ordinary);
+            assert!(
+                moved > 1e3 * d.max(f32::EPSILON),
+                "{mode}: NAG moved the output by only {moved}"
+            );
+        }
+        assert!(
+            forward(Some((&shorter, &off))).is_err(),
+            "{mode}: inactive NAG reached attention"
+        );
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED transformer::edit::tests::nag_guides_video_rows_and_shares_references_with_both_branches"
+    );
 }

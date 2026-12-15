@@ -77,6 +77,7 @@ fn build_edit_request(
         cancel: request.cancel.clone(),
         preview: request.preview.clone(),
         pag: request.features.pag.clone(),
+        nag: request.features.nag.clone(),
     }
 }
 
@@ -232,6 +233,7 @@ impl QwenEditGenerator {
         drop(admitted_guard);
         let mut images = Vec::with_capacity(request.count as usize);
         let mut pag = None;
+        let mut nag = None;
         for idx in 0..request.count {
             if let Some(run) = run {
                 run.reset_image_denoise_phases();
@@ -255,6 +257,9 @@ impl QwenEditGenerator {
             if pag.is_none() {
                 pag = report.pag;
             }
+            if nag.is_none() {
+                nag = report.nag;
+            }
             if let Some(GenerationOutput::Images(mut imgs)) = report.output {
                 images.append(&mut imgs);
             }
@@ -264,6 +269,7 @@ impl QwenEditGenerator {
         }
         Ok(gen_core::GenerationReport {
             pag,
+            nag,
             ..gen_core::GenerationReport::from_output(GenerationOutput::Images(images))
         })
     }
@@ -537,7 +543,13 @@ fn route_edit_alias(
     route.structure.conditioning.module_specs =
         vec![crate::transformer::QwenTransformer::edit_ref_concat_module_spec()];
     route.structure.denoiser = gen_core::ModelBinding::family_model(
-        gen_core::FamilyModelSpec::new("qwen_image_mmdit").with_pag(crate::pag_capability()),
+        gen_core::FamilyModelSpec::new("qwen_image_mmdit")
+            .with_pag(crate::pag_capability())
+            .with_nag(crate::nag_capability(if lightning {
+                LIGHTNING_DEFAULT_GUIDANCE
+            } else {
+                DEFAULT_GUIDANCE
+            })),
     );
     route.structure.memory_contract = None;
     if lightning {

@@ -29,6 +29,7 @@ use mlx_gen::{
 use crate::control_transformer::QwenFunControlBranch;
 use crate::sampler::{lightning_sigmas, LIGHTNING_SHIFT};
 use crate::text_encoder::QwenTextEncoder;
+use crate::transformer::transformer::NagText;
 use crate::transformer::QwenTransformer;
 use crate::vae::QwenVae;
 
@@ -181,6 +182,15 @@ pub fn negative_or_fallback(req: &GenerationRequest) -> &str {
     match req.negative_prompt.as_deref() {
         Some(s) if !s.trim().is_empty() => s,
         _ => NEGATIVE_FALLBACK,
+    }
+}
+
+/// `negative` when non-blank, else [`NEGATIVE_FALLBACK`].
+pub fn nonblank_or_fallback(negative: &str) -> &str {
+    if negative.trim().is_empty() {
+        NEGATIVE_FALLBACK
+    } else {
+        negative
     }
 }
 
@@ -629,6 +639,7 @@ pub(crate) fn denoise_with_progress_windowed_pag(
         window_size,
         pag,
         None,
+        None,
         cancel,
         preview,
         on_progress,
@@ -651,6 +662,7 @@ pub(crate) fn denoise_with_progress_windowed_pag_and_run(
     attention_budget: AttentionBudget,
     window_size: Option<usize>,
     pag: Option<&PagResolved>,
+    nag: Option<&mlx_gen::gen_core::NagConfig>,
     run: Option<&mlx_gen::gen_core::RenderRun<'_, '_>>,
     cancel: &CancelFlag,
     preview: &PreviewSink,
@@ -703,6 +715,22 @@ pub(crate) fn denoise_with_progress_windowed_pag_and_run(
             None => (width, height, lh, lw, false),
         };
         crate::preview::emit_preview(preview, &previews, sliced, sigma, latents, step_w, step_h);
+        if let Some(config) = nag {
+            let negative = neg_embeds.ok_or_else(|| {
+                Error::Msg("qwen_image: NAG negative conditioning is missing".into())
+            })?;
+            return transformer.forward_windowed_nag(
+                latents,
+                pos_embeds,
+                NagText { negative, config },
+                sigma,
+                step_lh,
+                step_lw,
+                &[],
+                attention,
+                block_window,
+            );
+        }
         let pos = transformer.forward_windowed(
             latents,
             pos_embeds,
@@ -1210,6 +1238,7 @@ pub(crate) fn denoise_edit_with_progress_windowed_pag(
         window_size,
         pag,
         None,
+        None,
         cancel,
         preview,
         on_progress,
@@ -1233,6 +1262,7 @@ pub(crate) fn denoise_edit_with_progress_windowed_pag_and_run(
     attention_budget: AttentionBudget,
     window_size: Option<usize>,
     pag: Option<&PagResolved>,
+    nag: Option<&mlx_gen::gen_core::NagConfig>,
     run: Option<&mlx_gen::gen_core::RenderRun<'_, '_>>,
     cancel: &CancelFlag,
     preview: &PreviewSink,
@@ -1259,6 +1289,25 @@ pub(crate) fn denoise_edit_with_progress_windowed_pag_and_run(
         crate::preview::emit_preview(preview, &previews, sigmas, sigma, latents, width, height);
         let noise_seq = latents.shape()[1];
         let hidden = concatenate_axis(&[latents, static_image_latents], 1)?;
+        if let Some(config) = nag {
+            let negative = neg_embeds.ok_or_else(|| {
+                Error::Msg("qwen_image_edit: NAG negative conditioning is missing".into())
+            })?;
+            return slice_seq(
+                &transformer.forward_windowed_nag(
+                    &hidden,
+                    pos_embeds,
+                    NagText { negative, config },
+                    sigma,
+                    lh,
+                    lw,
+                    cond_grids,
+                    attention,
+                    block_window,
+                )?,
+                noise_seq,
+            );
+        }
         let pos = slice_seq(
             &transformer.forward_windowed(
                 &hidden,

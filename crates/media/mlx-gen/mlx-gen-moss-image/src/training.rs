@@ -1555,6 +1555,7 @@ impl LoadedTrainer {
             );
             let noise = Array::from_slice(&values, &[1, 128, latent_h as i32, latent_w as i32]);
             let latent = crate::pipeline::Sampling {
+                nag: None,
                 transformer: dmd
                     .as_ref()
                     .map(|value| &value.0)

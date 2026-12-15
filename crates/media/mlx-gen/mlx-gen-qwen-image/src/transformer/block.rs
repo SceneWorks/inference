@@ -10,6 +10,8 @@ use mlx_rs::Array;
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::AttentionPlan;
+
+use super::attention::JointGuidance;
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::silu;
@@ -178,7 +180,7 @@ impl QwenTransformerBlock {
         modulate_index: Option<&Array>,
         attention: AttentionPlan<'_>,
     ) -> Result<(Array, Array)> {
-        self.forward_budgeted_pag(
+        self.forward_guided(
             hidden_states,
             encoder_hidden_states,
             text_embeddings,
@@ -189,13 +191,13 @@ impl QwenTransformerBlock {
             mask,
             modulate_index,
             attention,
-            None,
+            JointGuidance::Ordinary,
         )
     }
 
-    /// [`Self::forward_budgeted`] with optional PAG perturbation over `Some(target_tokens)`.
+    /// [`Self::forward_budgeted`] under PAG or NAG `guidance`.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_budgeted_pag(
+    pub(crate) fn forward_guided(
         &self,
         hidden_states: &Array,
         encoder_hidden_states: &Array,
@@ -207,7 +209,7 @@ impl QwenTransformerBlock {
         mask: Option<&Array>,
         modulate_index: Option<&Array>,
         attention: AttentionPlan<'_>,
-        perturb_target_tokens: Option<usize>,
+        guidance: JointGuidance<'_>,
     ) -> Result<(Array, Array)> {
         // SiLU'd timestep embedding. Under zero_cond_t this is [2B, dim]; the image modulation uses
         // the whole thing, the text modulation only the real-timestep half. SiLU is elementwise, so
@@ -232,7 +234,7 @@ impl QwenTransformerBlock {
             &txt_mod[0],
         )?;
 
-        let (img_attn, txt_attn) = self.attn.forward_budgeted_pag(
+        let (img_attn, txt_attn) = self.attn.forward_guided(
             &img_modulated,
             &txt_modulated,
             img_cos,
@@ -241,7 +243,7 @@ impl QwenTransformerBlock {
             txt_sin,
             mask,
             attention,
-            perturb_target_tokens,
+            guidance,
         )?;
 
         let hidden_states = gated(hidden_states, &img_gate1, &img_attn)?;

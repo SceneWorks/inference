@@ -8,6 +8,7 @@
 //! block parity test; the full 60-layer forward is validated end-to-end against the image golden.
 
 use mlx_rs::fast::rms_norm;
+use mlx_rs::ops::indexing::IndexOp;
 use mlx_rs::ops::{concatenate_axis, split};
 use mlx_rs::Array;
 
@@ -22,9 +23,11 @@ use mlx_gen::conditioning::{
     BoundaryRebuildSupport, ConditioningModuleSpec, ControlNetResidualInjector,
     ControlResidualSchedule, ReferenceConcatMode,
 };
+use mlx_gen::gen_core::nag::AttnNag;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
+use super::attention::{nag_joint_layout, JointGuidance};
 use super::time_text_embed::TimeTextEmbed;
 use super::{linear_from, AdaLayerNormContinuous, QwenRope3d, QwenTransformerBlock};
 use crate::control_transformer::QwenFunControlBranch;
@@ -438,6 +441,80 @@ impl QwenTransformer {
         window: Option<crate::residency::BlockWindow<'_>>,
         pag_perturb: Option<&[bool]>,
     ) -> Result<Array> {
+        self.forward_inner(
+            hidden_states,
+            encoder_hidden_states,
+            encoder_hidden_states_mask,
+            timestep,
+            latent_h,
+            latent_w,
+            cond_grids,
+            control,
+            control_scale,
+            attention,
+            window,
+            pag_perturb,
+            None,
+        )
+    }
+
+    /// [`forward_windowed`](Self::forward_windowed) under normalized attention guidance against
+    /// `nag.negative`, in one pass. Edit reference rows are context of both branches.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_windowed_nag(
+        &self,
+        hidden_states: &Array,
+        encoder_hidden_states: &Array,
+        nag: NagText<'_>,
+        timestep: f32,
+        latent_h: usize,
+        latent_w: usize,
+        cond_grids: &[(usize, usize)],
+        attention: AttentionPlan<'_>,
+        window: Option<crate::residency::BlockWindow<'_>>,
+    ) -> Result<Array> {
+        self.forward_inner(
+            hidden_states,
+            encoder_hidden_states,
+            None,
+            timestep,
+            latent_h,
+            latent_w,
+            cond_grids,
+            None,
+            0.0,
+            attention,
+            window,
+            None,
+            Some(nag),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_inner(
+        &self,
+        hidden_states: &Array,
+        encoder_hidden_states: &Array,
+        encoder_hidden_states_mask: Option<&Array>,
+        timestep: f32,
+        latent_h: usize,
+        latent_w: usize,
+        cond_grids: &[(usize, usize)],
+        control: Option<(&QwenFunControlBranch, &Array)>,
+        control_scale: f32,
+        attention: AttentionPlan<'_>,
+        window: Option<crate::residency::BlockWindow<'_>>,
+        pag_perturb: Option<&[bool]>,
+        nag: Option<NagText<'_>>,
+    ) -> Result<Array> {
+        if nag.is_some()
+            && (pag_perturb.is_some() || control.is_some() || encoder_hidden_states_mask.is_some())
+        {
+            return Err(Error::Unsupported(
+                "qwen-image NAG: cannot be combined with PAG, control or a padded caption mask"
+                    .into(),
+            ));
+        }
         if let Some(mask) = pag_perturb {
             if mask.len() != self.blocks.len() {
                 return Err(Error::Msg(format!(
@@ -458,10 +535,31 @@ impl QwenTransformer {
             .unwrap_or_default();
         let b = hidden_states.shape()[0];
         let img_seq = hidden_states.shape()[1];
-        let txt_seq = encoder_hidden_states.shape()[1];
+        let positive_rows = encoder_hidden_states.shape()[1];
+        let negative_rows = nag.map_or(0, |n| n.negative.shape()[1]);
+        // With NAG the caption rows are `[positive; negative]`.
+        let packed;
+        let caption_rows = match nag {
+            Some(n) => {
+                if n.negative.shape()[0] != b || n.negative.dtype() != encoder_hidden_states.dtype()
+                {
+                    return Err(Error::Msg(format!(
+                        "qwen-image NAG: negative caption {:?}/{:?} does not match positive {:?}/{:?}",
+                        n.negative.shape(),
+                        n.negative.dtype(),
+                        encoder_hidden_states.shape(),
+                        encoder_hidden_states.dtype()
+                    )));
+                }
+                packed = concatenate_axis(&[encoder_hidden_states, n.negative], 1)?;
+                &packed
+            }
+            None => encoder_hidden_states,
+        };
+        let txt_seq = positive_rows.max(negative_rows);
 
         let hidden = self.img_in.forward(hidden_states)?;
-        let encoder = rms_norm(encoder_hidden_states, &self.txt_norm_w, self.eps)?;
+        let encoder = rms_norm(caption_rows, &self.txt_norm_w, self.eps)?;
         let encoder = self.txt_in.forward(&encoder)?;
 
         let ts = Array::from_slice(&vec![timestep; b as usize], &[b]);
@@ -487,6 +585,42 @@ impl QwenTransformer {
         shapes.extend_from_slice(cond_grids);
         let (img_cos, img_sin, txt_cos, txt_sin) =
             self.rope.forward_multi(&shapes, txt_seq as usize)?;
+        // Qwen's text positions start at one origin past the image grids whatever the caption
+        // length, so each NAG caption takes the leading rows of one text table.
+        let (txt_cos, txt_sin) = if nag.is_some() {
+            let caption = |table: &Array| -> Result<Array> {
+                Ok(concatenate_axis(
+                    &[
+                        &table.index((0..positive_rows, ..)),
+                        &table.index((0..negative_rows, ..)),
+                    ],
+                    0,
+                )?)
+            };
+            (caption(&txt_cos)?, caption(&txt_sin)?)
+        } else {
+            (txt_cos, txt_sin)
+        };
+        let target_rows = target_tokens;
+        let layout = nag
+            .map(|_| {
+                nag_joint_layout(
+                    positive_rows as usize,
+                    target_rows,
+                    (img_seq as usize).saturating_sub(target_rows),
+                    negative_rows as usize,
+                )
+            })
+            .transpose()?;
+        let nag_guidance = nag
+            .zip(layout.as_ref())
+            .map(|(n, layout)| JointGuidance::Nag {
+                nag: AttnNag {
+                    layout,
+                    config: n.config,
+                },
+                positive_rows,
+            });
         let mask = build_joint_mask(encoder_hidden_states_mask, b, img_seq)?;
 
         // VACE control hints (sc-8267): computed once from the post-embedder image + text streams,
@@ -530,7 +664,12 @@ impl QwenTransformer {
                              _kv: Option<&mlx_gen::block_stack::ExtraKvPayload<()>>,
                              ctx: &mlx_gen::block_stack::BlockHookContext<'_>|
              -> Result<(Array, Array)> {
-                block.forward_budgeted_pag(
+                let guidance = match nag_guidance {
+                    Some(nag) => nag,
+                    None if ctx.perturbation.is_active() => JointGuidance::Pag { target_tokens },
+                    None => JointGuidance::Ordinary,
+                };
+                block.forward_guided(
                     &hidden,
                     &encoder,
                     &text_emb,
@@ -541,7 +680,7 @@ impl QwenTransformer {
                     mask.as_ref(),
                     modulate_index.as_ref(),
                     attention,
-                    ctx.perturbation.is_active().then_some(target_tokens),
+                    guidance,
                 )
             };
             match window {
@@ -615,6 +754,15 @@ impl QwenTransformer {
     }
 }
 
+/// The negative caption that normalized attention guidance steers away from, for one forward.
+#[derive(Clone, Copy)]
+pub(crate) struct NagText<'a> {
+    /// Negative caption embeds `[B, N, joint_attention_dim]`, encoded like the positive caption.
+    pub(crate) negative: &'a Array,
+    /// Active, resolved NAG settings.
+    pub(crate) config: &'a mlx_gen::gen_core::NagConfig,
+}
+
 /// The per-token timestep selector for `zero_cond_t` (Qwen-Image-Edit-2511): `0` for the noise
 /// latent tokens (`latent_h·latent_w`), `1` for every conditioning-image token (`Σ h·w` over the
 /// reference grids). Shape `[B, img_seq]`. Matches the fork's `_build_modulate_index` /
@@ -672,6 +820,216 @@ fn build_joint_mask(txt_mask: Option<&Array>, b: i32, img_seq: i32) -> Result<Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tiny Qwen MMDiT: one 128-wide head (the 3-axis RoPE spans 64 pairs), synthetic weights.
+    fn tiny_transformer(
+        layers: usize,
+        zero_cond_t: bool,
+    ) -> (QwenTransformer, QwenTransformerConfig) {
+        let cfg = QwenTransformerConfig {
+            in_channels: 8,
+            out_channels: 2,
+            num_layers: layers,
+            num_heads: 1,
+            head_dim: 128,
+            joint_attention_dim: 12,
+            patch_size: 2,
+            txt_norm_eps: 1e-6,
+            zero_cond_t,
+        };
+        let inner = cfg.inner_dim();
+        let mut seed = 0u64;
+        let mut tensors = std::collections::HashMap::new();
+        let mut put = |key: String, shape: &[i32], scale: f32| {
+            seed += 1;
+            let x = mlx_rs::random::normal::<f32>(
+                shape,
+                None,
+                None,
+                Some(&mlx_rs::random::key(seed).unwrap()),
+            )
+            .unwrap();
+            tensors.insert(
+                key,
+                mlx_rs::ops::multiply(&x, Array::from_f32(scale)).unwrap(),
+            );
+        };
+        let linear =
+            |put: &mut dyn FnMut(String, &[i32], f32), key: &str, o: i32, i: i32, bias: bool| {
+                put(format!("{key}.weight"), &[o, i], 0.05);
+                if bias {
+                    put(format!("{key}.bias"), &[o], 0.05);
+                }
+            };
+        linear(&mut put, "img_in", inner, cfg.in_channels, true);
+        put("txt_norm.weight".into(), &[cfg.joint_attention_dim], 1.0);
+        linear(&mut put, "txt_in", inner, cfg.joint_attention_dim, true);
+        linear(
+            &mut put,
+            "time_text_embed.timestep_embedder.linear_1",
+            inner,
+            256,
+            true,
+        );
+        linear(
+            &mut put,
+            "time_text_embed.timestep_embedder.linear_2",
+            inner,
+            inner,
+            true,
+        );
+        for i in 0..layers {
+            let b = format!("transformer_blocks.{i}");
+            linear(
+                &mut put,
+                &format!("{b}.img_mod_linear"),
+                6 * inner,
+                inner,
+                true,
+            );
+            linear(
+                &mut put,
+                &format!("{b}.txt_mod_linear"),
+                6 * inner,
+                inner,
+                true,
+            );
+            for proj in [
+                "to_q",
+                "to_k",
+                "to_v",
+                "add_q_proj",
+                "add_k_proj",
+                "add_v_proj",
+                "attn_to_out.0",
+                "to_add_out",
+            ] {
+                linear(&mut put, &format!("{b}.attn.{proj}"), inner, inner, true);
+            }
+            for norm in ["norm_q", "norm_k", "norm_added_q", "norm_added_k"] {
+                put(format!("{b}.attn.{norm}.weight"), &[cfg.head_dim], 1.0);
+            }
+            for ff in ["img_ff", "txt_ff"] {
+                linear(
+                    &mut put,
+                    &format!("{b}.{ff}.mlp_in"),
+                    2 * inner,
+                    inner,
+                    true,
+                );
+                linear(
+                    &mut put,
+                    &format!("{b}.{ff}.mlp_out"),
+                    inner,
+                    2 * inner,
+                    true,
+                );
+            }
+        }
+        linear(&mut put, "norm_out.linear", 2 * inner, inner, false);
+        linear(&mut put, "proj_out", 4 * cfg.out_channels, inner, true);
+        let w = Weights::from_map(tensors);
+        (QwenTransformer::from_weights(&w, "", &cfg).unwrap(), cfg)
+    }
+
+    fn rows(x: &Array, start: i32, len: i32) -> Array {
+        x.index((.., start..start + len, ..))
+    }
+
+    /// NAG through the tiny MMDiT, text-to-image and edit. A negative caption equal to the positive
+    /// one reproduces the ordinary forward, which needs the reference rows and the text positions to
+    /// reach the negative branch exactly as the positive one; a different negative moves only the
+    /// noise rows (one block: reference rows are positive-branch results); inactive settings never
+    /// reach attention.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_guides_noise_rows_and_shares_references_with_both_branches() {
+        use mlx_gen::testing::max_abs_diff;
+        let (lat_h, lat_w, cond) = (2usize, 3usize, [(2usize, 2usize)]);
+        let (noise, refs) = ((lat_h * lat_w) as i32, 4i32);
+        let normal = |shape: &[i32], seed: u64| {
+            mlx_rs::random::normal::<f32>(
+                shape,
+                None,
+                None,
+                Some(&mlx_rs::random::key(1000 + seed).unwrap()),
+            )
+            .unwrap()
+        };
+        let config = mlx_gen::gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            phi: 4.0,
+            tau: 2.5,
+            alpha: 0.25,
+        };
+        let plan = AttentionPlan::UNBOUNDED;
+        let sigma = 0.6;
+        for layers in [2usize, 1] {
+            let (model, cfg) = tiny_transformer(layers, true);
+            let edit_hidden = normal(&[1, noise + refs, cfg.in_channels], 1);
+            let t2i_hidden = rows(&edit_hidden, 0, noise);
+            let pos = normal(&[1, 5, cfg.joint_attention_dim], 2);
+            let neg = normal(&[1, 3, cfg.joint_attention_dim], 3);
+            for (mode, hidden, grids) in [
+                ("t2i", &t2i_hidden, &[][..]),
+                ("edit", &edit_hidden, &cond[..]),
+            ] {
+                let forward = |negative: Option<&Array>, config: &mlx_gen::gen_core::NagConfig| {
+                    match negative {
+                        None => model.forward_windowed(
+                            hidden, &pos, None, sigma, lat_h, lat_w, grids, plan, None,
+                        ),
+                        Some(negative) => model.forward_windowed_nag(
+                            hidden,
+                            &pos,
+                            NagText { negative, config },
+                            sigma,
+                            lat_h,
+                            lat_w,
+                            grids,
+                            plan,
+                            None,
+                        ),
+                    }
+                };
+                let ordinary = forward(None, &config).unwrap();
+                let mirrored = forward(Some(&pos), &config).unwrap();
+                assert_eq!(mirrored.shape(), ordinary.shape());
+                let d = max_abs_diff(&mirrored, &ordinary);
+                assert!(
+                    d < 1e-4,
+                    "{mode}/{layers}: mirrored negative moved output by {d}"
+                );
+                let guided = forward(Some(&neg), &config).unwrap();
+                let noise_d = max_abs_diff(&rows(&guided, 0, noise), &rows(&ordinary, 0, noise));
+                assert!(
+                    noise_d > 1e3 * d.max(f32::EPSILON),
+                    "{mode}/{layers}: NAG moved noise rows by only {noise_d}"
+                );
+                if mode == "edit" && layers == 1 {
+                    let ref_d =
+                        max_abs_diff(&rows(&guided, noise, refs), &rows(&ordinary, noise, refs));
+                    assert!(
+                        ref_d * 1e3 < noise_d,
+                        "reference rows were guided ({ref_d} vs noise {noise_d})"
+                    );
+                }
+                let off = mlx_gen::gen_core::NagConfig {
+                    phi: 0.0,
+                    ..config.clone()
+                };
+                assert!(
+                    forward(Some(&neg), &off).is_err(),
+                    "inactive NAG reached attention"
+                );
+            }
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::transformer::tests::nag_guides_noise_rows_and_shares_references_with_both_branches"
+        );
+    }
 
     /// F-122: the shipped `generate` paths always pass `txt_mask = None`, so the padded-mask
     /// construction was unreached. Exercise it directly so the additive-fill geometry can't drift

@@ -100601,6 +100601,60 @@
     }
   },
   {
+    "package": "candle-gen-moss-image",
+    "target": "candle_gen_moss_image",
+    "target_kind": "lib",
+    "fqn": "transformer::edit::tests::nag_guides_video_rows_and_shares_references_with_both_branches",
+    "source": "crates/media/candle-gen/candle-gen-moss-image/src/transformer/edit/tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_moss_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Checked-in tiny synthetic MOSS edit DiT (tiny_edit_v2 + multi) text-to-image, edit and cached-edit forwards with mirrored, shorter and longer NAG negatives; crates/media/candle-gen/candle-gen-moss-image/src/transformer/edit/tests.rs::transformer::edit::tests::nag_guides_video_rows_and_shares_references_with_both_branches",
+    "configuration_source": "crates/media/candle-gen/candle-gen-moss-image/src/transformer/edit/tests.rs::transformer::edit::tests::nag_guides_video_rows_and_shares_references_with_both_branches",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/transformer/edit/tests.rs::transformer::edit::tests::nag_guides_video_rows_and_shares_references_with_both_branches/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/transformer/edit/tests.rs::transformer::edit::tests::nag_guides_video_rows_and_shares_references_with_both_branches",
+      "requirements": []
+    }
+  },
+  {
     "package": "candle-gen-perceptual",
     "target": "candle_gen_perceptual",
     "target_kind": "lib",
@@ -104431,6 +104485,60 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-qwen-image/tests/vae_tiled_decode_parity.rs::vae_tiled_decode_parity::tail_only_tiling_tracks_the_single_pass_decode_but_whole_decoder_tiling_does_not",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-qwen-image",
+    "target": "candle_gen_qwen_image",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::nag_guides_noise_rows_and_shares_references_with_both_branches",
+    "source": "crates/media/candle-gen/candle-gen-qwen-image/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_qwen_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Deterministic name-seeded tiny Qwen-Image MMDiT (1-2 blocks) text-to-image and edit forwards with mirrored and distinct NAG negatives; crates/media/candle-gen/candle-gen-qwen-image/src/transformer.rs::transformer::tests::nag_guides_noise_rows_and_shares_references_with_both_branches",
+    "configuration_source": "crates/media/candle-gen/candle-gen-qwen-image/src/transformer.rs::transformer::tests::nag_guides_noise_rows_and_shares_references_with_both_branches",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-qwen-image/src/transformer.rs::transformer::tests::nag_guides_noise_rows_and_shares_references_with_both_branches/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-qwen-image/src/transformer.rs::transformer::tests::nag_guides_noise_rows_and_shares_references_with_both_branches",
       "requirements": []
     }
   },
@@ -239539,6 +239647,39 @@
     }
   },
   {
+    "package": "mlx-gen-moss-image",
+    "target": "mlx_gen_moss_image",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_gen_moss_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "transformer::edit_fixture_tests::nag_guides_video_rows_and_shares_references_with_both_branches",
+    "source": "crates/media/mlx-gen/mlx-gen-moss-image/src/transformer/edit_fixture_tests.rs",
+    "fixture_identity": "crates/media/mlx-gen/mlx-gen-moss-image/src/transformer/edit_fixture_tests.rs::transformer::edit_fixture_tests::nag_guides_video_rows_and_shares_references_with_both_branches; checked-in tiny synthetic MOSS edit DiT (tiny_edit_v2 + multi) text-to-image, edit and cached-edit forwards with mirrored, shorter and longer NAG negatives",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-moss-image/src/transformer/edit_fixture_tests.rs::transformer::edit_fixture_tests::nag_guides_video_rows_and_shares_references_with_both_branches",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-moss-image/src/transformer/edit_fixture_tests.rs::transformer::edit_fixture_tests::nag_guides_video_rows_and_shares_references_with_both_branches",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
     "package": "mlx-gen-pid",
     "target": "integration",
     "target_kind": "test",
@@ -246604,6 +246745,39 @@
       "requirements": [],
       "source_identity": "crates/media/mlx-gen/mlx-gen-qwen-image/src/vae/mod.rs::vae::quantum_tests::tiled_decode_tiles_are_guarded_quanta@b3d7d4bffe913e3e0a240f8783a1f50f8d8381f4813bf14a7368749b232bfd69"
     }
+  },
+  {
+    "package": "mlx-gen-qwen-image",
+    "target": "mlx_gen_qwen_image",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_gen_qwen_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "transformer::transformer::tests::nag_guides_noise_rows_and_shares_references_with_both_branches",
+    "source": "crates/media/mlx-gen/mlx-gen-qwen-image/src/transformer/transformer.rs",
+    "fixture_identity": "crates/media/mlx-gen/mlx-gen-qwen-image/src/transformer/transformer.rs::transformer::transformer::tests::nag_guides_noise_rows_and_shares_references_with_both_branches; seeded synthetic tiny Qwen-Image MMDiT (1-2 blocks) text-to-image and edit forwards with mirrored and distinct NAG negatives",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-qwen-image/src/transformer/transformer.rs::transformer::transformer::tests::nag_guides_noise_rows_and_shares_references_with_both_branches",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-qwen-image/src/transformer/transformer.rs::transformer::transformer::tests::nag_guides_noise_rows_and_shares_references_with_both_branches",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
   },
   {
     "package": "mlx-gen-qwen-image-2-1",

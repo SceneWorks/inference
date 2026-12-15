@@ -380,6 +380,29 @@ pub fn moss_dmd_update(noise: &[f32], velocity: &[f32]) -> Result<Vec<f32>> {
     Ok(output)
 }
 
+/// MOSS-Image's published CFG scale, which NAG requires switched off (`1.0`).
+pub const MOSS_IMAGE_DEFAULT_GUIDANCE: f32 = 3.0;
+
+/// Extra activation geometry of one NAG denoise: the 3072-wide single-stream DiT (8192-wide SwiGLU)
+/// over 4096-wide Qwen3.5 caption rows of at most `max_sequence_length` (4096) tokens, activations
+/// in f32. Edit captions carry no image tokens, so they share the text bound.
+pub const MOSS_IMAGE_NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
+    hidden_size: 3072,
+    intermediate_size: 8192,
+    text_embedding_width: 4096,
+    max_text_tokens: 4096,
+    max_edit_text_tokens: 4096,
+    activation_element_bytes: 4,
+    image_patch_edge: 16,
+};
+
+/// NAG on MOSS-Image text-to-image and edit: CFG (`guidance`) must be `1.0`, and the
+/// skip-layer/PAG guidance stay off.
+pub fn moss_image_nag_capability() -> gen_core::NagCapability {
+    gen_core::NagCapability::new(MOSS_IMAGE_DEFAULT_GUIDANCE, 1.0)
+        .with_workspace(MOSS_IMAGE_NAG_WORKSPACE)
+}
+
 pub const MOSS_VAE_DECODER_CHANNELS: [usize; 4] = [96, 192, 384, 384];
 pub const MOSS_TEXT_ENCODER_PREFIX: &str = "language_model";
 /// Optional package components required by this exact load mode. These must be included in ordinary
