@@ -13,6 +13,8 @@ autotests = false
 # Core crate — re-exports gen_core + candle, so this provider links exactly one gen-core / candle
 # build (single resolution; see scripts/check-gen-core-skew.sh).
 candle-gen = { path = "../candle-gen" }
+# Shared FLUX NAG capabilities and workspaces, declared once for both providers (SW-7518).
+sceneworks-gen-core-family = { workspace = true }
 # NVIDIA PiD optional super-resolving decoder (epic 7840 / sc-7853): FLUX.2's own `flux2` latent-space
 # student (4× SR) that consumes the packed 128-ch BN-normalized latent directly. Wired behind
 # `req.use_pid` (default off → the byte-exact native Flux2Vae `decode_packed`).
@@ -39,7 +41,7 @@ sha2 = { workspace = true, optional = true }
 sceneworks-gen-core-tokenizer = { workspace = true }
 
 [features]
-model-inference-proof = ["candle-gen-pid/model-inference-proof", "candle-gen/model-inference-proof", "candle-llm/model-inference-proof", "sceneworks-gen-core-tokenizer/model-inference-proof"]
+model-inference-proof = ["candle-gen-pid/model-inference-proof", "candle-gen/model-inference-proof", "candle-llm/model-inference-proof", "sceneworks-gen-core-tokenizer/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof"]
 # Pass the backend selection through to the core crate so a downstream `--features metal`/`cuda` on
 # this provider selects the matching candle backend everywhere.
 default = []

@@ -11,6 +11,8 @@ autotests = false
 
 [dependencies]
 mlx-gen = { path = ".." }
+# Shared FLUX NAG capabilities and workspaces, declared once for both providers (SW-7518).
+sceneworks-gen-core-family = { workspace = true }
 mlx-gen-z-image = { path = "../mlx-gen-z-image" }
 # Optional PiD super-resolving decoder (epic 7840, sc-7846): the FLUX.1 16-ch VAE latent space has a
 # PiD student, so `run_denoise` routes the final decode through `mlx_gen_pid::PidDecoder` when
@@ -52,4 +54,4 @@ name = "integration"
 path = "tests/main.rs"
 
 [features]
-model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-gen-z-image/model-inference-proof", "mlx-gen-pid/model-inference-proof", "mlx-gen-sdxl/model-inference-proof"]
+model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-gen-z-image/model-inference-proof", "mlx-gen-pid/model-inference-proof", "mlx-gen-sdxl/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof"]
