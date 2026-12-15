@@ -766,6 +766,17 @@ impl CrossAttention {
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
         self.o.forward(&out)
     }
+
+    /// [`forward_nag`](Self::forward_nag) for a per-request [`WanCrossNag`] block binding: `kv` is the
+    /// positive text cache alone and the binding's negative K/V is appended on the row axis.
+    fn forward_bound_nag(
+        &self,
+        x: &Array,
+        kv: &(Array, Array),
+        nag: BlockNag<'_>,
+    ) -> Result<Array> {
+        self.forward_nag(x, &nag.pack(kv)?, nag.attn())
+    }
 }
 
 /// Normalized Attention Guidance on the Wan text cross-attention of one request (SW-7522): every
@@ -1004,9 +1015,7 @@ impl Block {
         let x_cross = layer_norm(&x, Some(&self.norm3_w), Some(&self.norm3_b), self.eps)?;
         let cross = match nag {
             None => self.cross_attn.forward(&x_cross, kv)?,
-            Some(nag) => self
-                .cross_attn
-                .forward_nag(&x_cross, &nag.pack(kv)?, nag.attn())?,
+            Some(nag) => self.cross_attn.forward_bound_nag(&x_cross, kv, nag)?,
         };
         let x = add(&x, &cross)?;
 

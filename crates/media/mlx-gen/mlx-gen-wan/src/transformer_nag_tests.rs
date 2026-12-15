@@ -95,7 +95,7 @@ fn nag_guides_only_target_video_rows_of_the_text_cross_attention() {
     let positive_only = attn.forward(&hidden, &positive_kv).unwrap();
     let negative_only = attn.forward(&hidden, &negative_kv).unwrap();
     let guided = attn
-        .forward_nag(&hidden, &positive_kv, nag.block(0).unwrap())
+        .forward_bound_nag(&hidden, &positive_kv, nag.block(0).unwrap())
         .unwrap();
     let oracle = subtract(
         multiply(positive_only.as_dtype(Dtype::Float32).unwrap(), scalar(1.5)).unwrap(),
