@@ -493,6 +493,7 @@ pub fn noise_slot_tokens(state: &VideoTokenState, sigma: f32, seed: u64) -> Resu
 /// ([`gen_core_dfr::ANCHOR_KEYFRAME_STRENGTH`]), append the window's generated slots seeded from
 /// the video, run the **video-only** RF-ancestral loop at
 /// [`gen_core_dfr::TEMPORAL_ANCESTRAL_ETA`], and read the slots back.
+#[allow(clippy::too_many_arguments)]
 pub fn denoise_dfr_tile(
     dit: &AvDiT,
     job: &DfrTileJob<'_>,
@@ -501,6 +502,7 @@ pub fn denoise_dfr_tile(
     cancel: &CancelFlag,
     on_model_forward: &mut dyn FnMut() -> Result<()>,
     on_progress: &mut dyn FnMut(Progress),
+    nag: Option<&crate::transformer::LtxNagText>,
 ) -> candle_gen::Result<DfrTileResult> {
     let (_b, c, t, h, w) = job.tile_video.dims5()?;
     let spatial_scale = SPATIAL_SCALE as i64;
@@ -617,6 +619,7 @@ pub fn denoise_dfr_tile(
         cancel,
         on_model_forward,
         on_progress,
+        nag,
     )?;
 
     let grid = state.latent.narrow(1, 0, state.target_tokens)?;
@@ -657,6 +660,9 @@ pub struct DfrComponents<'a> {
     /// distilled checkpoint that has no CFG execution surface.
     pub negative_video_ctx: Option<&'a Tensor>,
     pub negative_audio_ctx: Option<&'a Tensor>,
+    /// The NAG negative prompt of a distilled render. It guides every distilled DFR denoise
+    /// (stage one, stage two and the temporal tiles); the dev stage one refuses it.
+    pub nag: Option<&'a crate::transformer::LtxNagText>,
     pub transformer_variant: TransformerVariant,
     pub audio_grid: &'a Tensor,
     pub audio_frames: usize,
@@ -786,8 +792,14 @@ pub fn generate_dfr_av_latents(
             cancel,
             &mut on_forward,
             on_progress,
+            parts.nag,
         )?,
         TransformerVariant::Dev => {
+            if parts.nag.is_some() {
+                return Err(candle_gen::CandleError::Unsupported(
+                    "ltx_2_5: the dev checkpoint's fixed CFG + STG guider cannot run NAG".into(),
+                ));
+            }
             let negative_video_ctx = parts.negative_video_ctx.ok_or_else(|| {
                 candle_gen::CandleError::Msg(
                     "ltx_2_5: dev DFR stage one is missing negative video conditioning".into(),
@@ -942,6 +954,7 @@ pub fn generate_dfr_av_latents(
         cancel,
         &mut on_forward,
         on_progress,
+        parts.nag,
     )?;
     let grid_tokens2 = state2.latent.narrow(1, 0, state2.target_tokens)?;
     let mut video = unflatten_latent(&grid_tokens2, g.t, g.h2, g.w2)?;
@@ -988,6 +1001,7 @@ pub fn generate_dfr_av_latents(
                 cancel,
                 &mut on_forward,
                 &mut tile_progress,
+                parts.nag,
             )
         };
         let out = run_temporal_rounds(

@@ -1649,3 +1649,120 @@ fn validate_refuses_invalid_render_plan_combinations_without_loading_weights() {
     )
     .is_err());
 }
+
+/// SW-7522: both distilled routes declare the shared LTX NAG capability (CFG-free, so NAG is always
+/// admissible), receipt only guided steps, keep CFG and PAG refused alongside it, and the LTX-2.5
+/// dev checkpoint declares none and refuses NAG with the typed reason naming its fixed guider.
+/// Metadata only: no model or attention computation.
+#[test]
+fn distilled_routes_declare_nag_and_the_dev_guider_refuses_it_typed() {
+    let nag_request = |phi: f32| GenerationRequest {
+        features: mlx_gen::gen_core::FeatureParams {
+            nag: Some(mlx_gen::gen_core::NagConfig {
+                negative_prompt: "static, blurry".into(),
+                phi,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..ltx25_request("a quiet moonlit harbor")
+    };
+    let on = nag_request(4.0);
+    let expected = Some(gen_core_ltx::nag::ltx_distilled_nag_capability());
+    for (id, descriptor) in [
+        (MODEL_ID, descriptor()),
+        (MODEL_25_ID, descriptor_25()),
+        (
+            MODEL_25_ID,
+            descriptor_25_for_variant(TransformerVariant::Distilled),
+        ),
+    ] {
+        assert_eq!(descriptor.capabilities.nag, expected, "{id}");
+        assert!(descriptor.capabilities.resolve_nag(&on).unwrap().is_some());
+        assert!(validate_request_for(id, &descriptor.capabilities, &on).is_ok());
+        assert_eq!(
+            nag_execution_report(&descriptor, &on, TOTAL_STEPS)
+                .unwrap()
+                .unwrap()
+                .active_steps,
+            TOTAL_STEPS
+        );
+        // phi 0 is the exact bypass: no receipt; a render that guided nothing has none either.
+        assert!(
+            nag_execution_report(&descriptor, &nag_request(0.0), TOTAL_STEPS)
+                .unwrap()
+                .is_none()
+        );
+        assert!(nag_execution_report(&descriptor, &on, 0).unwrap().is_none());
+        // CFG stays refused (the route reads no guidance) and PAG cannot run alongside NAG.
+        let cfg = GenerationRequest {
+            guidance: Some(3.0),
+            ..on.clone()
+        };
+        assert!(validate_request_for(id, &descriptor.capabilities, &cfg).is_err());
+        let mut pag = on.clone();
+        pag.features.pag = Some(mlx_gen::gen_core::PagConfig {
+            scale: 1.5,
+            ..Default::default()
+        });
+        assert!(descriptor.capabilities.resolve_nag(&pag).is_err());
+    }
+    weights_free_ltx25(TransformerVariant::Distilled)
+        .validate(&on)
+        .unwrap();
+
+    let dev = weights_free_ltx25(TransformerVariant::Dev);
+    assert_eq!(dev.descriptor.capabilities.nag, None);
+    let dev_on = GenerationRequest {
+        steps: Some(30),
+        ..on.clone()
+    };
+    match dev.validate(&dev_on) {
+        Err(mlx_gen::gen_core::Error::Unsupported(message)) => {
+            assert_eq!(message, gen_core_ltx::nag::LTX_DEV_NAG_REFUSAL)
+        }
+        other => panic!("dev NAG must refuse typed, got {other:?}"),
+    }
+    // A bypassed NAG block is not a NAG request: the dev route still accepts it.
+    dev.validate(&GenerationRequest {
+        steps: Some(30),
+        ..nag_request(0.0)
+    })
+    .unwrap();
+}
+
+/// SW-7522: the staged text phase encodes the NAG negative prompt and hands it to every distilled
+/// sampler route (plain / keyframes, IC-LoRA clips, DFR); the dev route refuses it before any
+/// encode. Source witness only.
+#[test]
+fn nag_negative_text_reaches_every_distilled_route() {
+    let start = GENERATE_SRC
+        .find("pub(crate) fn generate_av_from_embeddings(")
+        .expect("model/generate.rs must define the ordinary A/V provider route");
+    let body = &GENERATE_SRC[start..];
+    let dfr_start = body.find("&DfrComponents {").expect("DFR components");
+    let dfr_end = dfr_start + body[dfr_start..].find("&DfrRequest").expect("DFR request");
+    assert!(body[dfr_start..dfr_end].contains("nag,"));
+    for call in [
+        "generate_av_latents_iclora(",
+        "generate_av_latents_for_variant(",
+    ] {
+        let call_start = body.find(call).expect(call);
+        let call_end = call_start
+            + body[call_start..]
+                .find(".map(|(video, audio)|")
+                .expect("call returns into the provider output mapping");
+        assert!(
+            body[call_start..call_end].contains("nag,"),
+            "{call} no longer receives the NAG text"
+        );
+    }
+    let staging = include_str!("staging.rs");
+    let refusal = staging
+        .find("gen_core_ltx::nag::LTX_DEV_NAG_REFUSAL")
+        .expect("the staged text phase refuses dev NAG");
+    let encode = staging
+        .find("config.negative_prompt")
+        .expect("the staged text phase encodes the NAG negative prompt");
+    assert!(refusal < encode, "the dev refusal precedes any NAG encode");
+}

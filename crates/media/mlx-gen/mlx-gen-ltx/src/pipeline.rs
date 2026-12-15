@@ -50,7 +50,10 @@ use crate::conditioning::{
 };
 use crate::contiguous;
 use crate::positions::{SPATIAL_SCALE, TEMPORAL_SCALE};
-use crate::transformer::{to_denoised, AvDiT, AvPerturbation, LtxDiT};
+use crate::transformer::{
+    to_denoised, video_nag_rows_for_grid, video_nag_rows_for_state, AvDiT, AvPerturbation, LtxDiT,
+    LtxNagText, LtxVideoNag,
+};
 use crate::upsampler::{upsample_latents, LatentUpsampler};
 use crate::vae::LtxVideoVae;
 use crate::vocoder::LtxVocoder;
@@ -882,9 +885,13 @@ pub fn denoise_av(
         cancel,
         on_step,
         None,
+        None,
     )
 }
 
+/// [`denoise_av`] with adapter scales and optional NAG on the video text cross-attention: only
+/// the generated grid rows are guided, an in-place keyframe / first frame and the audio stream are
+/// not (see [`gen_core_ltx::nag`]).
 #[allow(clippy::too_many_arguments)]
 fn denoise_av_with_scales(
     dit: &AvDiT,
@@ -899,7 +906,14 @@ fn denoise_av_with_scales(
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
     adapter_scales: Option<&ScaleContext<'_>>,
+    nag: Option<&LtxNagText>,
 ) -> Result<(Array, Array)> {
+    let nag_rows = nag
+        .map(|_| video_nag_rows_for_grid(video.shape(), video_state))
+        .transpose()?;
+    let video_nag = nag
+        .zip(nag_rows.as_deref())
+        .map(|(text, rows)| LtxVideoNag { text, rows });
     mlx_gen::video_execution::sampling(
         "ltx_denoise_av",
         "distilled_euler",
@@ -943,6 +957,7 @@ fn denoise_av_with_scales(
                 rope_epoch,
                 AvPerturbation::NONE,
                 adapter_scales,
+                video_nag,
             )?;
             Ok((vvel, Some(avel)))
         },
@@ -967,6 +982,9 @@ fn denoise_av_with_scales(
         |_, s, _| Ok(s),
     )?;
     let (vlat, alat) = unwrap_xsigma_av(out);
+    if let Some(text) = nag {
+        text.record_steps(total_steps as usize);
+    }
     Ok((vlat, alat.expect("audio stream preserved in denoise_av")))
 }
 
@@ -1074,6 +1092,7 @@ fn denoise_av_dev_with_scales(
                     rope_epoch,
                     perturbation,
                     adapter_scales,
+                    None,
                 )
             };
             let (cond_v, cond_a) = forward(video_ctx, audio_ctx, AvPerturbation::NONE)?;
@@ -1185,6 +1204,7 @@ pub fn denoise_av_curated(
         cancel,
         on_progress,
         None,
+        None,
     )
 }
 
@@ -1203,7 +1223,15 @@ fn denoise_av_curated_with_scales(
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
     adapter_scales: Option<&ScaleContext<'_>>,
+    nag: Option<&LtxNagText>,
 ) -> Result<(Array, Array)> {
+    // Curated samplers run pure text-to-video: every video row is generated.
+    let nag_rows = nag
+        .map(|_| video_nag_rows_for_grid(video.shape(), None))
+        .transpose()?;
+    let video_nag = nag
+        .zip(nag_rows.as_deref())
+        .map(|(text, rows)| LtxVideoNag { text, rows });
     mlx_gen::video_execution::curated_sampling(
         "ltx_denoise_av_curated",
         sampler_name,
@@ -1256,6 +1284,7 @@ fn denoise_av_curated_with_scales(
                 rope_epoch,
                 AvPerturbation::NONE,
                 adapter_scales,
+                video_nag,
             )?;
             let vvel = vvel
                 .transpose_axes(&[0, 2, 1])?
@@ -1271,6 +1300,9 @@ fn denoise_av_curated_with_scales(
             })
         },
     )?;
+    if let Some(text) = nag {
+        text.record_steps(sigmas.len().saturating_sub(1));
+    }
     Ok((out.video, out.audio))
 }
 
@@ -1334,7 +1366,7 @@ pub fn denoise_av_tokens(
     on_step: &mut dyn FnMut(usize),
 ) -> Result<(VideoTokenState, Array)> {
     denoise_av_tokens_with_scales(
-        dit, video, audio, video_ctx, audio_ctx, audio_pos, sigmas, cancel, on_step, None,
+        dit, video, audio, video_ctx, audio_ctx, audio_pos, sigmas, cancel, on_step, None, None,
     )
 }
 
@@ -1350,7 +1382,13 @@ pub(crate) fn denoise_av_tokens_with_scales(
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
     adapter_scales: Option<&ScaleContext<'_>>,
+    nag: Option<&LtxNagText>,
 ) -> Result<(VideoTokenState, Array)> {
+    // The roles of the video rows are fixed for the whole stage by its token state.
+    let nag_rows = nag.map(|_| video_nag_rows_for_state(video)).transpose()?;
+    let video_nag = nag
+        .zip(nag_rows.as_deref())
+        .map(|(text, rows)| LtxVideoNag { text, rows });
     mlx_gen::video_execution::sampling(
         "ltx_denoise_av_tokens",
         "distilled_euler",
@@ -1392,6 +1430,7 @@ pub(crate) fn denoise_av_tokens_with_scales(
                 rope_epoch,
                 AvPerturbation::NONE,
                 adapter_scales,
+                video_nag,
             )?;
             Ok((vvel, Some(avel)))
         },
@@ -1416,6 +1455,9 @@ pub(crate) fn denoise_av_tokens_with_scales(
         |_, s, _| Ok(s),
     )?;
     let (vtok, alat) = unwrap_xsigma_av(out);
+    if let Some(text) = nag {
+        text.record_steps(total_steps as usize);
+    }
     Ok((
         VideoTokenState {
             latent: vtok,
@@ -1526,6 +1568,7 @@ pub(crate) fn denoise_av_tokens_dev_with_scales(
                     rope_epoch,
                     perturbation,
                     adapter_scales,
+                    None,
                 )
             };
             let (cond_v, cond_a) = forward(video_ctx, audio_ctx, AvPerturbation::NONE)?;
@@ -1650,7 +1693,7 @@ pub fn denoise_tokens_rf_ancestral(
     on_step: &mut dyn FnMut(usize),
 ) -> Result<(VideoTokenState, Option<Array>)> {
     denoise_tokens_rf_ancestral_with_scales(
-        dit, video, video_ctx, audio, sigmas, eta, s_noise, noise_seed, cancel, on_step, None,
+        dit, video, video_ctx, audio, sigmas, eta, s_noise, noise_seed, cancel, on_step, None, None,
     )
 }
 
@@ -1667,7 +1710,12 @@ pub(crate) fn denoise_tokens_rf_ancestral_with_scales(
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
     adapter_scales: Option<&ScaleContext<'_>>,
+    nag: Option<&LtxNagText>,
 ) -> Result<(VideoTokenState, Option<Array>)> {
+    let nag_rows = nag.map(|_| video_nag_rows_for_state(video)).transpose()?;
+    let video_nag = nag
+        .zip(nag_rows.as_deref())
+        .map(|(text, rows)| LtxVideoNag { text, rows });
     mlx_gen::video_execution::sampling(
         "ltx_denoise_tokens_rf_ancestral",
         "rf_ancestral",
@@ -1709,6 +1757,7 @@ pub(crate) fn denoise_tokens_rf_ancestral_with_scales(
                     rope_epoch,
                     AvPerturbation::NONE,
                     adapter_scales,
+                    video_nag,
                 )?;
                 Ok((vv, Some(av)))
             }
@@ -1723,6 +1772,7 @@ pub(crate) fn denoise_tokens_rf_ancestral_with_scales(
                     rope_epoch,
                     AvPerturbation::NONE,
                     adapter_scales,
+                    video_nag,
                 )?;
                 Ok((vv, None))
             }
@@ -1753,6 +1803,9 @@ pub(crate) fn denoise_tokens_rf_ancestral_with_scales(
         |_, s, _| Ok(s),
     )?;
     let (vtok, alat) = unwrap_xsigma_av(out);
+    if let Some(text) = nag {
+        text.record_steps(total_steps as usize);
+    }
 
     Ok((
         VideoTokenState {
@@ -1820,6 +1873,7 @@ pub fn generate_av_latents(
         seed,
         cancel,
         on_step,
+        None,
     )
 }
 
@@ -1849,6 +1903,7 @@ pub fn generate_av_latents_for_variant(
     seed: u64,
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
+    nag: Option<&LtxNagText>,
 ) -> Result<(Array, Array)> {
     // sc-2963 (rollout of sc-2957): compiled elementwise glue across the joint video/audio/cross-modal
     // AvDiT forward — see `generate_t2v_latents`. Bit-exact, dtype-preserving, enabled at the
@@ -1881,6 +1936,11 @@ pub fn generate_av_latents_for_variant(
     // rejected upstream and falls to the native arm here too as a belt-and-suspenders.
     let (v, a) = match variant {
         crate::dev_sampler::TransformerVariant::Dev => {
+            if nag.is_some() {
+                return Err(Error::Unsupported(
+                    gen_core_ltx::nag::LTX_DEV_NAG_REFUSAL.into(),
+                ));
+            }
             if sampler.is_some() {
                 return Err(Error::Unsupported(
                     "ltx_2_5: the dev transformer executes its native 30-step guided Euler path; \
@@ -1934,6 +1994,7 @@ pub fn generate_av_latents_for_variant(
                     }
                 },
                 Some(&stage_one_scales),
+                nag,
             )?,
             _ => denoise_av_with_scales(
                 dit,
@@ -1948,6 +2009,7 @@ pub fn generate_av_latents_for_variant(
                 cancel,
                 on_step,
                 Some(&stage_one_scales),
+                nag,
             )?,
         },
     };
@@ -2022,6 +2084,7 @@ pub fn generate_av_latents_for_variant(
                 }
             },
             Some(&stage_two_scales),
+            nag,
         ),
         _ => denoise_av_with_scales(
             dit,
@@ -2036,6 +2099,7 @@ pub fn generate_av_latents_for_variant(
             cancel,
             on_step,
             Some(&stage_two_scales),
+            nag,
         ),
     }
 }
@@ -2105,6 +2169,7 @@ pub fn generate_av_latents_iclora(
     fps: f32,
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
+    nag: Option<&LtxNagText>,
 ) -> Result<(Array, Array)> {
     // sc-2963 compiled elementwise glue at the production boundary; sc-4045/F-049 RAII guard restores
     // the render thread's prior setting on return (the shared joint denoise stays eager for parity).
@@ -2127,6 +2192,11 @@ pub fn generate_av_latents_iclora(
     let stage_one_scales = ScaleContext::new().with_pass(0);
     let (vstate, a) = match variant {
         crate::dev_sampler::TransformerVariant::Dev => {
+            if nag.is_some() {
+                return Err(Error::Unsupported(
+                    gen_core_ltx::nag::LTX_DEV_NAG_REFUSAL.into(),
+                ));
+            }
             let negative_video_ctx = negative_video_ctx.ok_or_else(|| {
                 Error::Msg(
                     "ltx_2_5: dev IC-LoRA sampling requires staged negative video conditioning"
@@ -2165,6 +2235,7 @@ pub fn generate_av_latents_iclora(
             cancel,
             on_step,
             Some(&stage_one_scales),
+            nag,
         )?,
     };
     // Read back the generated grid (the first `target_tokens` tokens) → (B, 128, f, h1, w1).
@@ -2218,6 +2289,7 @@ pub fn generate_av_latents_iclora(
         cancel,
         on_step,
         Some(&stage_two_scales),
+        nag,
     )
 }
 

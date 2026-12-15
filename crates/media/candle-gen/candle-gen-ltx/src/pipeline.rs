@@ -25,7 +25,7 @@ use crate::vocoder::LtxVocoder;
 use crate::{
     conditioning,
     params::GuiderParams,
-    transformer::{AvDiT, AvPerturbation},
+    transformer::{AvDiT, AvPerturbation, LtxNagText, LtxVideoNag},
 };
 
 pub(crate) fn resolve_candle_schedule(
@@ -422,9 +422,13 @@ pub fn denoise_av_conditioned(
         cancel,
         on_model_forward,
         on_progress,
+        None,
     )
 }
 
+/// [`denoise_av_conditioned`] with explicit adapter scales and optional NAG on the video text
+/// cross-attention. Only the generated rows of `video` are guided; its in-place and appended
+/// conditioning rows and the audio stream are not (see [`gen_core_ltx::nag`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn denoise_av_conditioned_with_scales(
     dit: &AvDiT,
@@ -439,10 +443,18 @@ pub(crate) fn denoise_av_conditioned_with_scales(
     cancel: &candle_gen::gen_core::CancelFlag,
     on_model_forward: &mut dyn FnMut() -> Result<()>,
     on_progress: &mut dyn FnMut(Progress),
+    nag: Option<&LtxNagText>,
 ) -> candle_gen::Result<(conditioning::VideoTokenState, Tensor)> {
     candle_gen::execution::schedule("ltx_conditioned_euler_v1", sigmas, "flow_velocity");
     let schedule = resolve_candle_schedule("ltx_conditioned_euler_v1", sigmas)?;
     let total_steps = schedule.num_steps();
+    // The roles of the video rows are fixed for the whole stage by its denoise mask.
+    let nag_rows = nag
+        .map(|_| crate::transformer::video_nag_rows_for_state(video))
+        .transpose()?;
+    let video_nag = nag
+        .zip(nag_rows.as_deref())
+        .map(|(text, rows)| LtxVideoNag { text, rows });
     // The conditioned state owns its final geometry (including appended clip tokens), so prepare
     // RoPE only after that state is complete and retain it for every denoise step.
     let audio_request = flatten_audio_latent(audio)?;
@@ -471,6 +483,7 @@ pub(crate) fn denoise_av_conditioned_with_scales(
                 video.keyframes_mask.as_ref(),
                 &prepared_rope,
                 scales,
+                video_nag,
             )?)
         },
     );
@@ -489,6 +502,9 @@ pub(crate) fn denoise_av_conditioned_with_scales(
         |_, s, _| Ok(s),
     )?;
     let av = unwrap_xsigma(out);
+    if let Some(text) = nag {
+        text.record_steps(total_steps as usize);
+    }
     let mut state = video.clone();
     state.latent = av.video;
     Ok((state, av.audio.expect("audio preserved")))
@@ -552,6 +568,7 @@ pub fn denoise_video_dev_conditioned(
                     video.keyframes_mask.as_ref(),
                     &perturbation,
                     &BASE_DENOISE_SCALES,
+                    None,
                 )
             };
             let conditional = forward(video_ctx, AvPerturbation::none())?;
@@ -689,6 +706,7 @@ pub(crate) fn denoise_av_dev_conditioned_with_scales(
                     &prepared_rope,
                     &perturbation,
                     scales,
+                    None,
                 )
             };
             let conditional = forward(video_ctx, audio_ctx, AvPerturbation::none())?;
@@ -756,8 +774,15 @@ pub fn denoise_tokens_rf_ancestral(
     cancel: &candle_gen::gen_core::CancelFlag,
     on_model_forward: &mut dyn FnMut() -> Result<()>,
     on_progress: &mut dyn FnMut(Progress),
+    nag: Option<&LtxNagText>,
 ) -> candle_gen::Result<(conditioning::VideoTokenState, Option<Tensor>)> {
     candle_gen::execution::schedule("ltx_dfr_rf_ancestral_v1", sigmas, "flow_velocity");
+    let nag_rows = nag
+        .map(|_| crate::transformer::video_nag_rows_for_state(video))
+        .transpose()?;
+    let video_nag = nag
+        .zip(nag_rows.as_deref())
+        .map(|(text, rows)| LtxVideoNag { text, rows });
     candle_gen::execution::policy(
         "ltx_rf_ancestral",
         serde_json::json!({"eta_bits": eta.to_bits(), "noise_bits": s_noise.to_bits()}),
@@ -792,6 +817,7 @@ pub fn denoise_tokens_rf_ancestral(
                         a.grid,
                         video.keyframes_mask.as_ref(),
                         &BASE_DENOISE_SCALES,
+                        video_nag,
                     )?;
                     Ok((vv, Some(av)))
                 }
@@ -804,6 +830,7 @@ pub fn denoise_tokens_rf_ancestral(
                         video.keyframes_mask.as_ref(),
                         &AvPerturbation::none(),
                         &BASE_DENOISE_SCALES,
+                        video_nag,
                     )?,
                     None,
                 )),
@@ -830,6 +857,9 @@ pub fn denoise_tokens_rf_ancestral(
         |_, s, _| Ok(s),
     )?;
     let av = unwrap_xsigma(out);
+    if let Some(text) = nag {
+        text.record_steps(total_steps as usize);
+    }
     let mut state = video.clone();
     state.latent = av.video;
     Ok((state, av.audio))
@@ -884,6 +914,163 @@ pub fn frames_to_images(decoded: &Tensor) -> Result<Vec<Image>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SW-7522 on the Candle LTX samplers, weight-free (tiny synthetic AvDiT): the conditioned
+    /// joint Euler (i2v / keyframes / IC clips) and the rectified-flow ancestral video sampler (DFR
+    /// tiles) guide only the generated rows, keep the conditioning rows at their clean latent,
+    /// count every guided transition for the receipt, and are bit-identical with NAG at phi 0 or
+    /// alpha 0.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_samplers_guide_generated_rows_and_bypass_exactly() {
+        use crate::conditioning::VideoTokenState;
+        use crate::transformer::{tests::tiny_cfg, tests::weights, LtxNagText};
+        use candle_gen::candle_nn::VarBuilder;
+
+        let dev = Device::Cpu;
+        let cfg = tiny_cfg();
+        let ai = cfg.audio_inner();
+        let flat_audio = (AUDIO_LATENT_CHANNELS * AUDIO_MEL_BINS) as usize;
+        let mut map = weights(&cfg, &dev);
+        // The samplers carry audio as the production `[B, 8, T, 16]` latent.
+        for (key, shape) in [
+            ("audio_patchify_proj.weight", (ai, flat_audio)),
+            ("audio_proj_out.weight", (flat_audio, ai)),
+        ] {
+            map.insert(
+                key.into(),
+                Tensor::randn(0f32, 0.08f32, shape, &dev).unwrap(),
+            );
+        }
+        map.insert(
+            "audio_proj_out.bias".into(),
+            Tensor::randn(0f32, 0.08f32, flat_audio, &dev).unwrap(),
+        );
+        let dit = AvDiT::new(VarBuilder::from_tensors(map, DType::F32, &dev), &cfg).unwrap();
+
+        // [first frame, two generated rows, an appended IC/control clip row].
+        let clean = Tensor::randn(0f32, 1f32, (1, 4, 8), &dev).unwrap();
+        let mask = Tensor::from_vec(vec![0f32, 1., 1., 0.], (1, 4, 1), &dev).unwrap();
+        let state = VideoTokenState {
+            latent: Tensor::randn(0f32, 1f32, (1, 4, 8), &dev).unwrap(),
+            clean_latent: clean.clone(),
+            denoise_mask: mask,
+            positions: Tensor::from_vec(
+                vec![
+                    0f32, 1., 1., 2., 1., 2., 0., 1., // time
+                    0., 1., 0., 1., 0., 1., 0., 1., // height
+                    0., 1., 1., 2., 0., 1., 1., 2., // width
+                ],
+                (1, 3, 4, 2),
+                &dev,
+            )
+            .unwrap(),
+            target_tokens: 3,
+            keyframes_mask: None,
+            generated_keyframe_layout: None,
+        };
+        let audio = Tensor::randn(0f32, 1f32, (1, 8, 2, 16), &dev).unwrap();
+        let audio_grid = Tensor::from_vec(vec![0f32, 1., 1., 2.], (1, 1, 2, 2), &dev).unwrap();
+        let video_ctx = Tensor::randn(0f32, 1f32, (1, 3, 12), &dev).unwrap();
+        let audio_ctx = Tensor::randn(0f32, 1f32, (1, 3, 12), &dev).unwrap();
+        let negative = Tensor::randn(0f32, 1f32, (1, 2, 12), &dev).unwrap();
+        let config = |phi: f32, alpha: f32| candle_gen::gen_core::NagConfig {
+            negative_prompt: "static, blurry".into(),
+            phi,
+            tau: 2.5,
+            alpha,
+        };
+        let sigmas = [1.0f32, 0.6, 0.0];
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let euler = |nag: Option<&LtxNagText>| {
+            denoise_av_conditioned_with_scales(
+                &dit,
+                &state,
+                &audio,
+                &video_ctx,
+                &audio_ctx,
+                2,
+                &audio_grid,
+                &sigmas,
+                &BASE_DENOISE_SCALES,
+                &cancel,
+                &mut || Ok(()),
+                &mut |_| {},
+                nag,
+            )
+            .unwrap()
+        };
+        let ancestral_run = |nag: Option<&LtxNagText>| {
+            denoise_tokens_rf_ancestral(
+                &dit,
+                &state,
+                &video_ctx,
+                None,
+                &sigmas,
+                1.0,
+                1.0,
+                7,
+                &cancel,
+                &mut || Ok(()),
+                &mut |_| {},
+                nag,
+            )
+            .map(|(state, _)| state.latent)
+        };
+        let ancestral = |nag: Option<&LtxNagText>| ancestral_run(nag).unwrap();
+        let diff = |a: &Tensor, b: &Tensor| -> f32 {
+            (a - b)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap()
+        };
+        let rows = |t: &Tensor, range: std::ops::Range<usize>| {
+            t.narrow(1, range.start, range.len()).unwrap()
+        };
+
+        let (plain, plain_audio) = euler(None);
+        let on = LtxNagText::new(negative.clone(), config(4.0, 0.25));
+        let (guided, guided_audio) = euler(Some(&on));
+        let guided_latent = guided.latent.clone();
+        assert!(diff(&rows(&guided_latent, 1..3), &rows(&plain.latent, 1..3)) > 1e-4);
+        for shared in [0..1, 3..4] {
+            assert_eq!(
+                diff(&rows(&guided_latent, shared.clone()), &rows(&clean, shared)),
+                0.0,
+                "conditioning rows stay at their clean latent"
+            );
+        }
+        assert_eq!(guided_audio.dims(), plain_audio.dims());
+        assert_eq!(
+            on.guided_steps(),
+            2,
+            "every guided Euler transition is receipted"
+        );
+
+        let plain_dfr = ancestral(None);
+        let dfr_on = LtxNagText::new(negative.clone(), config(4.0, 0.25));
+        let guided_dfr = __model_proof_output!(ancestral_run(Some(&dfr_on))).unwrap();
+        assert!(diff(&rows(&guided_dfr, 1..3), &rows(&plain_dfr, 1..3)) > 1e-4);
+        assert_eq!(dfr_on.guided_steps(), 2);
+
+        for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
+            let off = LtxNagText::new(negative.clone(), config(phi, alpha));
+            let (off_state, off_audio) = euler(Some(&off));
+            assert_eq!(diff(&off_state.latent, &plain.latent), 0.0);
+            assert_eq!(diff(&off_audio, &plain_audio), 0.0);
+            assert_eq!(diff(&ancestral(Some(&off)), &plain_dfr), 0.0);
+            assert_eq!(off.guided_steps(), 0, "a bypassed NAG is never receipted");
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED pipeline::tests::nag_samplers_guide_generated_rows_and_bypass_exactly"
+        );
+    }
 
     #[test]
     fn two_stage_geometry_requires_a_64_pixel_final_grid() {

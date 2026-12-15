@@ -49,9 +49,11 @@ pub fn route() -> RouteRecord {
                 requires_sigma_shift: false,
                 supports_h3_image_sampler: false,
             },
-            denoiser: ModelBinding::family_driver(FamilyDriverSpec::new(
-                crate::drivers::ltx_driver_support("ltx_2_3"),
-            )),
+            // The distilled transformer reads no CFG, so NAG (SW-7522) is always admissible.
+            denoiser: ModelBinding::family_driver(
+                FamilyDriverSpec::new(crate::drivers::ltx_driver_support("ltx_2_3"))
+                    .with_nag(gen_core_ltx::nag::ltx_distilled_nag_capability()),
+            ),
             latent_codec: LatentCodecDeclaration {
                 codec_id: Some("ltx_video_vae"),
                 output_latent_space: Some(&LTX_VIDEO_LATENT_SPACE),
@@ -158,9 +160,10 @@ pub fn route_25() -> RouteRecord {
     )];
     out.structure.text_encoders.supports_prompt_enhancement = true;
     out.structure.conditioning.supports_negative_prompt = true;
-    out.structure.denoiser = ModelBinding::family_driver(FamilyDriverSpec::new(
-        crate::drivers::ltx_driver_support("ltx_2_5"),
-    ));
+    out.structure.denoiser = ModelBinding::family_driver(
+        FamilyDriverSpec::new(crate::drivers::ltx_driver_support("ltx_2_5"))
+            .with_nag(gen_core_ltx::nag::ltx_distilled_nag_capability()),
+    );
     out.structure.latent_codec.supports_diffusion_decoder = true;
     out.structure.latent_codec.tiling_law = Some(&mlx_gen::codecs::LTX_DIFF_VAE_TILING_LAW);
     out.structure.upsamplers.components = vec!["ltx_spatial_upsampler", "ltx_temporal_upsampler"];
@@ -214,6 +217,8 @@ pub(super) fn descriptor_25_for_variant(variant: TransformerVariant) -> ModelDes
         }
         TransformerVariant::Dev => {
             out.capabilities.supports_negative_prompt = true;
+            // The fixed CFG + STG + modality guider cannot host NAG: no capability, typed refusal.
+            out.capabilities.nag = None;
             out.capabilities.supported_steps = StepSupport::Exact(vec![30]);
             // The non-distilled checkpoint has one native 30-step guided Euler pipeline.  The
             // curated menu swaps integrators over the baked distilled waypoints and is therefore

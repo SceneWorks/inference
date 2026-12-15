@@ -115,6 +115,7 @@ impl Ltx {
         audio_ctx: &Array,
         negative_video_ctx: Option<&Array>,
         negative_audio_ctx: Option<&Array>,
+        nag: Option<&LtxNagText>,
         video_s1: &Array,
         video_s2: &Array,
         audio_s1: &Array,
@@ -166,6 +167,7 @@ impl Ltx {
             audio_ctx,
             negative_video_ctx,
             negative_audio_ctx,
+            nag,
             video_s1,
             video_s2,
             audio_s1,
@@ -188,6 +190,7 @@ impl Ltx {
         audio_ctx: &Array,
         negative_video_ctx: Option<&Array>,
         negative_audio_ctx: Option<&Array>,
+        nag: Option<&LtxNagText>,
         video_s1: &Array,
         video_s2: &Array,
         audio_s1: &Array,
@@ -333,6 +336,7 @@ impl Ltx {
                     audio_ctx,
                     negative_video_ctx,
                     negative_audio_ctx,
+                    nag,
                     variant: self.transformer_variant(),
                     audio_pos: &audio_pos,
                 },
@@ -381,6 +385,7 @@ impl Ltx {
                     fps,
                     &req.cancel,
                     on_step,
+                    nag,
                 )
                 .map(|(video, audio)| (video, audio, fps as u32))
             } else {
@@ -406,6 +411,7 @@ impl Ltx {
                     seed,
                     &req.cancel,
                     on_step,
+                    nag,
                 )
                 .map(|(video, audio)| (video, audio, fps as u32))
             }
@@ -478,7 +484,9 @@ impl Ltx {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
         warnings: &mut Vec<GenerationWarning>,
+        nag_steps: &mut u32,
     ) -> Result<GenerationOutput> {
+        *nag_steps = 0;
         self.validate(req)?;
         // sc-10976 staged text phase: build the Gemma TE, run the optional prompt enhancer (sc-2845 —
         // rewrites `req.prompt` before encoding; default off, falls back to the original prompt on any
@@ -561,17 +569,23 @@ impl Ltx {
             seed.wrapping_add(3),
             &[1, AUDIO_LATENT_CHANNELS, af, AUDIO_MEL_BINS],
         )?;
-        self.generate_with_noise(
+        let output = self.generate_with_noise(
             req,
             &conditioning.video,
             &conditioning.audio,
             conditioning.negative_video.as_ref(),
             conditioning.negative_audio.as_ref(),
+            conditioning.nag.as_ref(),
             &video_s1,
             &video_s2,
             &audio_s1,
             &audio_s2,
             on_progress,
-        )
+        )?;
+        *nag_steps = conditioning
+            .nag
+            .as_ref()
+            .map_or(0, LtxNagText::guided_steps);
+        Ok(output)
     }
 }
