@@ -2417,3 +2417,79 @@ fn nag_layouts_guide_only_video_rows_and_share_edit_references() {
         .collect();
     assert_eq!(guided, vec![positive..positive + video]);
 }
+
+#[test]
+fn turbo_nag_defaults_to_the_turbo_cfg_off_and_still_refuses_explicit_cfg() {
+    use candle_gen::gen_core::{self, GenerationRequest, NagConfig};
+    use gen_core_moss_image::moss_image::{MossImageOptions, MOSS_IMAGE_NAG_SELECTED_DEFAULT};
+    let request = |acceleration, guidance: Option<f32>| GenerationRequest {
+        prompt: "a fox".into(),
+        guidance,
+        features: gen_core::FeatureParams {
+            nag: Some(NagConfig {
+                negative_prompt: "blurry".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        extensions: gen_core::FamilyExtensions {
+            moss_image: Some(gen_core::MossImageExtension::from_options(
+                MossImageOptions {
+                    acceleration,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for desc in [crate::descriptor_base(), crate::descriptor_sft()] {
+        assert_eq!(
+            desc.capabilities.nag_selected_default,
+            Some(MOSS_IMAGE_NAG_SELECTED_DEFAULT),
+            "{}",
+            desc.id
+        );
+    }
+    let sft = crate::descriptor_sft();
+    let caps = &sft.capabilities;
+    for turbo in [
+        MossImageAcceleration::Turbo4Fp32,
+        MossImageAcceleration::Turbo4Bf16,
+        MossImageAcceleration::Turbo8Bf16,
+        MossImageAcceleration::Turbo8Fp32,
+    ] {
+        // The turbo flow's own default is CFG off, so NAG needs no `guidance`.
+        let omitted = request(turbo, None);
+        assert_eq!(
+            MossImageResolved::resolve(MossImageVariant::Sft, &omitted)
+                .unwrap()
+                .guidance,
+            1.0
+        );
+        assert!(caps.resolve_nag(&omitted).unwrap().is_some(), "{turbo:?}");
+        caps.validate_request(sft.id, &omitted).unwrap();
+        assert!(caps
+            .resolve_nag(&request(turbo, Some(1.0)))
+            .unwrap()
+            .is_some());
+        // An explicit CFG scale is still refused.
+        assert!(
+            matches!(
+                caps.resolve_nag(&request(turbo, Some(3.0))),
+                Err(gen_core::Error::Msg(_))
+            ),
+            "{turbo:?}"
+        );
+    }
+    // Ordinary sampling defaults to the published scale 3 and DMD to no guidance: both refuse.
+    for other in [
+        MossImageAcceleration::Off,
+        MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16),
+    ] {
+        assert!(matches!(
+            caps.resolve_nag(&request(other, None)),
+            Err(gen_core::Error::Msg(_))
+        ));
+    }
+}

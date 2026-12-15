@@ -1197,7 +1197,10 @@ pub(crate) fn route(v: MossImageVariant) -> gen_core::RouteRecord {
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new("moss_image_dit")
                     .with_pag(moss_image_pag_capability())
-                    .with_nag(gen_core_moss_image::moss_image::moss_image_nag_capability()),
+                    .with_nag(gen_core_moss_image::moss_image::moss_image_nag_capability())
+                    .with_nag_selected_default(
+                        gen_core_moss_image::moss_image::MOSS_IMAGE_NAG_SELECTED_DEFAULT,
+                    ),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("flux2_vae"),

@@ -310,12 +310,7 @@ pub(crate) fn apply(
     specs: &[gen_core::AdapterSpec],
     pins: &[gen_core::PinnedWeightsFile],
 ) -> Result<Vec<gen_core::AdapterApplyReport>> {
-    if pins.len() != specs.len()
-        || pins
-            .iter()
-            .zip(specs)
-            .any(|(p, s)| p.loader_path() != s.path)
-    {
+    if pins.len() != specs.len() || pins.iter().zip(specs).any(|(p, s)| !p.pins_path(&s.path)) {
         return Err(invalid("source-token set mismatch"));
     }
     let shapes = host.projection_shapes();

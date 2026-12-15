@@ -125,6 +125,16 @@ pub struct RunParams {
     pub sigmas: Vec<f32>,
 }
 
+/// CFG scale of a request that sets neither `true_cfg` nor `guidance`: CFG off (`1.0`) on the
+/// CFG-distilled `lightning` sampler, else [`DEFAULT_GUIDANCE`]. The sampler and NAG both read it.
+pub fn default_guidance(req: &GenerationRequest) -> f32 {
+    if req.sampler.as_deref() == Some(LIGHTNING_SAMPLER) {
+        1.0
+    } else {
+        DEFAULT_GUIDANCE
+    }
+}
+
 /// Resolve the shared run parameters from a request: `sampler == "lightning"` selects the few-step
 /// static-shift schedule + its step default; otherwise the production resolution-dependent
 /// `qwen_scheduler`. The solver (integration method) is chosen separately by [`run_flow_sampler`]
@@ -165,11 +175,10 @@ pub fn resolve_run_params(req: &GenerationRequest, width: u32, height: u32) -> R
         // descriptors advertise `supports_true_cfg`, so honor a caller-supplied `true_cfg`, falling
         // back to `guidance`, then the default — instead of silently dropping `true_cfg` (F-103). The
         // default path (both unset → `DEFAULT_GUIDANCE`) is unchanged.
-        guidance: req.true_cfg.or(req.guidance).unwrap_or(if is_lightning {
-            1.0
-        } else {
-            DEFAULT_GUIDANCE
-        }),
+        guidance: req
+            .true_cfg
+            .or(req.guidance)
+            .unwrap_or_else(|| default_guidance(req)),
         base_seed: req.seed.unwrap_or_else(default_seed),
         sampler_name: req.sampler.as_deref().map(str::to_owned),
         sigmas,

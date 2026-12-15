@@ -242,7 +242,8 @@ impl NagGuidance {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NagCapability {
     /// Classifier-free guidance when the request sets none: the route's default `guidance`, or its
-    /// default `true_cfg` with [`NagGuidance::Embedded`].
+    /// default `true_cfg` with [`NagGuidance::Embedded`]. A sampler or variant with its own default
+    /// replaces it per request through [`Self::with_selected_default`].
     pub default_guidance: f32,
     /// The value that turns classifier-free guidance off.
     pub cfg_off_guidance: f32,
@@ -270,6 +271,19 @@ impl NagCapability {
     /// describe `true_cfg`.
     pub const fn with_embedded_guidance(mut self) -> Self {
         self.guidance = NagGuidance::Embedded;
+        self
+    }
+
+    /// This route's capability for a request whose sampler or variant resolves its own default
+    /// classifier-free guidance, such as a few-step distilled sampler whose default is CFG off.
+    ///
+    /// The provider supplies `selected_default` from the same resolution its sampler uses; `None`
+    /// keeps the route's [`Self::default_guidance`]. Only the default moves: a value the request
+    /// supplies is still compared with [`Self::cfg_off_guidance`].
+    pub const fn with_selected_default(mut self, selected_default: Option<f32>) -> Self {
+        if let Some(default_guidance) = selected_default {
+            self.default_guidance = default_guidance;
+        }
         self
     }
 
@@ -538,6 +552,41 @@ mod tests {
                 "{guidance:?} {true_cfg:?} {phases:?}"
             );
         }
+    }
+
+    #[test]
+    fn selected_default_replaces_only_the_route_default() {
+        let config = active();
+        let route = NagCapability::new(4.0, 1.0);
+        let resolve = |cap: NagCapability, guidance, true_cfg, phases: &[Option<f32>]| {
+            resolve_nag_guided(Some(&cap), Some(&config), guidance, true_cfg, phases, false)
+        };
+        // The route default is CFG on, so an omitted value refuses.
+        assert_eq!(resolve(route, None, None, &[]), Err(CFG_ON));
+        assert_eq!(route.with_selected_default(None), route);
+        // A selected sampler or variant whose default is CFG off resolves with nothing supplied.
+        let distilled = route.with_selected_default(Some(1.0));
+        assert_eq!(
+            (distilled.default_guidance, distilled.cfg_off_guidance),
+            (1.0, 1.0)
+        );
+        for phases in [&[][..], &[None, None][..]] {
+            assert_eq!(resolve(distilled, None, None, phases), Ok(Some(&config)));
+        }
+        // An explicit CFG value is still checked against the off value.
+        assert_eq!(resolve(distilled, Some(4.0), None, &[]), Err(CFG_ON));
+        assert_eq!(resolve(distilled, None, Some(4.0), &[]), Err(CFG_ON));
+        assert_eq!(resolve(distilled, None, None, &[Some(4.0)]), Err(CFG_ON));
+        // A selected default that is not the off value still refuses.
+        assert_eq!(
+            resolve(route.with_selected_default(Some(0.0)), None, None, &[]),
+            Err(CFG_ON)
+        );
+        // The selection is resolved per request; it never reaches the route's wire form.
+        assert_eq!(
+            serde_json::to_value(route).unwrap(),
+            serde_json::json!({"defaultGuidance":4.0,"cfgOffGuidance":1.0})
+        );
     }
 
     #[test]

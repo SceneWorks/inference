@@ -67,7 +67,8 @@ pub(crate) fn route_qwen_image_edit() -> gen_core::RouteRecord {
             .with_pag(pag_capability())
             .with_nag(crate::model::nag_capability(
                 crate::pipeline::DEFAULT_GUIDANCE,
-            )),
+            ))
+            .with_nag_selected_default(crate::model::NAG_SELECTED_DEFAULT),
     );
     route.bindings =
         gen_core::RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
