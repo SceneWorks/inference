@@ -283386,6 +283386,36 @@
     "package": "mlx-gen-sensenova",
     "target": "mlx_gen_sensenova",
     "target_kind": "lib",
+    "fqn": "qwen3::nag_tests::nag_negative_prefix_is_the_separate_run_and_cached_agrees",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic in-code arrays",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_sensenova",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-sensenova/src/qwen3.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sensenova/src/qwen3.rs::qwen3::nag_tests::nag_negative_prefix_is_the_separate_run_and_cached_agrees"
+    }
+  },
+  {
+    "package": "mlx-gen-sensenova",
+    "target": "mlx_gen_sensenova",
+    "target_kind": "lib",
     "fqn": "runtime::tests::generate_on_the_engine_is_the_pre_engine_loop",
     "execution_role": "direct",
     "backend": "mlx",

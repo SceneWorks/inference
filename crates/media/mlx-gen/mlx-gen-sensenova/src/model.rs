@@ -37,8 +37,10 @@ use mlx_gen::{
 use crate::config::NeoChatConfig;
 use crate::distill::{resolve_distill_lora, DISTILL_MERGED_MARKER};
 use crate::loader::{check_coverage, load_raw_with_companion};
+use crate::qwen3::NagGuide;
 use crate::t2i::{request_phase_bounds, smart_resize, StepReporter, T2iModel, T2iOptions};
 use crate::text::load_tokenizer;
+use gen_core_family::sensenova_u1::sensenova_u1_nag_capability;
 use mlx_gen::weights::Weights;
 
 pub const MODEL_ID: &str = "sensenova_u1_8b";
@@ -124,9 +126,10 @@ fn route_for(id: &'static str) -> gen_core::RouteRecord {
                 requires_sigma_shift: true,
                 supports_h3_image_sampler: false,
             },
-            denoiser: gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new(
-                "sensenova_u1_8b_mot",
-            )),
+            denoiser: gen_core::ModelBinding::family_model(
+                gen_core::FamilyModelSpec::new("sensenova_u1_8b_mot")
+                    .with_nag(sensenova_u1_nag_capability(id == MODEL_ID_FAST)),
+            ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: None,
                 output_latent_space: None,
@@ -277,6 +280,7 @@ impl SenseNova {
         request: &GenerationRequest,
         actual_reference_count: usize,
     ) -> Result<()> {
+        refuse_direct_nag(request)?;
         let actual_reference_count = u32::try_from(actual_reference_count)
             .map_err(|_| Error::Msg("sensenova: too many direct image references".into()))?;
         if request.image_reference_count() != actual_reference_count {
@@ -928,7 +932,14 @@ impl Generator for SenseNova {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))
+        mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))?
+            .output
+            .ok_or_else(|| {
+                gen_core::Error::Msg(format!(
+                    "{}: generation completed without output",
+                    self.descriptor.id
+                ))
+            })
     }
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
@@ -986,7 +997,6 @@ impl Generator for SenseNova {
                 let mut progress =
                     |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
                 self.generate_observed(req, &mut progress)
-                    .map(mlx_gen::gen_core::GenerationReport::from_output)
             },
         )
     }
@@ -997,7 +1007,7 @@ impl SenseNova {
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<GenerationOutput> {
+    ) -> gen_core::Result<gen_core::GenerationReport> {
         guard_pinned_artifact(self.pinned_artifact.as_ref(), || {
             self.generate_impl(req, on_progress)
         })
@@ -1014,11 +1024,38 @@ impl SenseNova {
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<GenerationOutput> {
+    ) -> Result<gen_core::GenerationReport> {
         self.validate(req)?;
+        // Resolved from the declared capability before any encode; `None` is the ordinary path,
+        // unchanged.
+        let resolved_nag = self.descriptor.capabilities.resolve_nag(req)?;
+        mlx_gen::image_execution::policy_debug("sensenova.nag", &resolved_nag);
         let references = self.references(req)?;
         let base_seed = req.seed.unwrap_or_else(default_seed);
         let (w, h) = (req.width as i32, req.height as i32);
+        let steps = self.options(req, base_seed).num_steps as u32;
+        // The NAG negative prefix: ONE prefill of the negative prompt (with the same source
+        // images) per render, laid out against the image block every image of the render uses.
+        let negative_prefix = match resolved_nag {
+            Some(config) => {
+                let opts = self.options(req, base_seed);
+                Some(gen_core::with_prompt_encoding(on_progress, || {
+                    self.model.negative_prefix(
+                        &self.tokenizer,
+                        &req.prompt,
+                        &config.negative_prompt,
+                        &references,
+                        &opts,
+                        Some(&req.cancel),
+                    )
+                })?)
+            }
+            None => None,
+        };
+        let nag = negative_prefix
+            .as_ref()
+            .zip(resolved_nag)
+            .map(|(prefix, config)| NagGuide { prefix, config });
 
         let mut images = Vec::with_capacity(req.count as usize);
         for i in 0..req.count {
@@ -1038,7 +1075,7 @@ impl SenseNova {
                 .with_prompt_encoding();
             let out = mlx_gen::image_execution::with_primary_seed(opts.seed, || -> Result<_> {
                 Ok(if references.is_empty() {
-                    self.model.generate(
+                    self.model.generate_guided(
                         &self.tokenizer,
                         &req.prompt,
                         w,
@@ -1046,9 +1083,10 @@ impl SenseNova {
                         &opts,
                         None,
                         Some(reporter),
+                        nag,
                     )?
                 } else {
-                    self.model.it2i_generate(
+                    self.model.it2i_generate_guided(
                         &self.tokenizer,
                         &req.prompt,
                         &references,
@@ -1057,13 +1095,28 @@ impl SenseNova {
                         &opts,
                         None,
                         Some(reporter),
+                        nag,
                     )?
                 })
             })?;
             images.push(decoded_to_image(&out.image)?);
         }
-        Ok(GenerationOutput::Images(images))
+        let mut report = gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
+        report.nag = resolved_nag.map(|nag| nag.execution_report(steps));
+        Ok(report)
     }
+}
+
+/// VQA and interleave run outside the image routes' NAG capability: a NAG request is refused, never
+/// run unguided.
+fn refuse_direct_nag(request: &GenerationRequest) -> Result<()> {
+    if request.features.nag.is_some() {
+        return Err(Error::Unsupported(
+            "sensenova: NAG guides only the image routes; VQA and interleave do not support it"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Reject internal image-prefix sentinels before the prompt reaches the token/grid expansion
@@ -1075,6 +1128,16 @@ fn validate_reserved_image_markers(id: &str, req: &GenerationRequest) -> Result<
     {
         return Err(Error::Unsupported(format!(
             "{id}: prompt contains reserved internal image marker {marker}"
+        )));
+    }
+    // The NAG negative prompt is built into the same condition query.
+    if let Some(marker) = req.features.nag.as_ref().and_then(|nag| {
+        RESERVED_IMAGE_MARKERS
+            .iter()
+            .find(|marker| nag.negative_prompt.contains(**marker))
+    }) {
+        return Err(Error::Unsupported(format!(
+            "{id}: NAG negative prompt contains reserved internal image marker {marker}"
         )));
     }
     Ok(())
@@ -1395,6 +1458,71 @@ mod tests {
         assert!(d.capabilities.accepts(ConditioningKind::MultiReference));
         assert!(d.capabilities.supports_guidance);
         assert!(d.capabilities.supports_true_cfg);
+    }
+
+    /// SW-7520: both ids advertise the shared SenseNova NAG capability (the Candle twin's value);
+    /// the base id's default text guidance (4.0) is CFG on and refused, guidance 1.0 resolves,
+    /// image CFG is refused, phi 0 resolves to the ordinary path, a reserved marker in the negative
+    /// prompt is refused, and VQA / interleave refuse NAG with a typed reason.
+    #[test]
+    fn descriptors_advertise_sensenova_nag_and_refuse_cfg() {
+        let nag = gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        for (desc, fast) in [(descriptor(), false), (descriptor_fast(), true)] {
+            assert_eq!(
+                desc.capabilities.nag,
+                Some(gen_core_family::sensenova_u1::sensenova_u1_nag_capability(
+                    fast
+                ))
+            );
+            let caps = &desc.capabilities;
+            let request = |guidance: Option<f32>, true_cfg: Option<f32>| GenerationRequest {
+                prompt: "a red fox".into(),
+                width: 512,
+                height: 512,
+                guidance,
+                true_cfg,
+                conditioning: vec![Conditioning::Reference {
+                    image: Image::default(),
+                    strength: None,
+                }],
+                features: gen_core::FeatureParams {
+                    nag: Some(nag.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(caps.resolve_nag(&request(None, None)).is_ok(), fast);
+            assert_eq!(
+                caps.resolve_nag(&request(Some(1.0), None)).unwrap(),
+                Some(&nag)
+            );
+            assert!(caps.resolve_nag(&request(Some(1.0), Some(1.5))).is_err());
+            assert!(caps.resolve_nag(&request(Some(2.0), None)).is_err());
+            let mut off = request(Some(1.0), None);
+            off.features.nag.as_mut().unwrap().phi = 0.0;
+            assert!(caps.resolve_nag(&off).unwrap().is_none());
+            assert!(desc
+                .capabilities
+                .validate_request(desc.id, &request(Some(1.0), None))
+                .is_ok());
+
+            let mut marked = request(Some(1.0), None);
+            marked.features.nag.as_mut().unwrap().negative_prompt = "x <img> y".into();
+            assert!(matches!(
+                validate_reserved_image_markers(desc.id, &marked),
+                Err(Error::Unsupported(message)) if message.contains("NAG negative prompt")
+            ));
+            assert!(validate_reserved_image_markers(desc.id, &request(Some(1.0), None)).is_ok());
+            assert!(matches!(
+                refuse_direct_nag(&request(Some(1.0), None)),
+                Err(Error::Unsupported(_))
+            ));
+            assert!(refuse_direct_nag(&off).is_err());
+            assert!(refuse_direct_nag(&GenerationRequest::default()).is_ok());
+        }
     }
 
     #[test]
