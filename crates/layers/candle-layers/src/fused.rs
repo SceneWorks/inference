@@ -157,8 +157,12 @@ pub fn try_fused() -> bool {
     }
 }
 
-/// Record that a leaf took the reference path because this build has no fused path at all.
-#[cfg(not(feature = "cuda"))]
+/// Record that a leaf took the reference path because its crate was built without a fused path
+/// (that crate's `cuda` feature is off).
+///
+/// Present in every build, not only without this crate's `cuda`: Cargo unifies features, so a
+/// dependent whose own `cuda` is off (`candle-llm` under `candle-gen-sana/cuda`) can be compiled
+/// against this crate with `cuda` on, and its reference leaves still report here.
 #[inline]
 pub fn note_not_attempted() {
     note_reference(REASON_CUDA_FEATURE_OFF);
