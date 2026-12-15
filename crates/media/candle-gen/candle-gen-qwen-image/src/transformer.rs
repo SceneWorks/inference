@@ -24,7 +24,7 @@ use candle_gen::conditioning::{
     BoundaryRebuildSupport, ConditioningModuleSpec, ControlNetResidualInjector,
     ControlResidualSchedule, ReferenceConcatMode,
 };
-use candle_gen::gen_core::attention::AttnPerturbation;
+use candle_gen::gen_core::attention::{AttnPerturbation, PagSpan};
 use candle_gen::gen_core::attention_budget::{AttentionBudget, AttentionPlan};
 use candle_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
 use candle_gen::quant::PackedWeightSidecars;
@@ -231,9 +231,10 @@ struct JointHeads<'a> {
     iv: &'a Tensor,
 }
 
-/// PAG joint attention over `[txt, noise, refs]` through the shared op's `PagPrefix`: text rows
-/// attend over every key, noise rows bypass to their values, and reference rows (`ref_q`, edit
-/// only) attend over every key in an ordinary call. Returns `(txt_o, img_o)` as `[B, S, H·D]`.
+/// PAG joint attention over `[txt, noise, refs]` in one shared call: text and reference rows
+/// (`ref_q`, edit only) attend over every key, while the noise rows take their values. The noise
+/// queries are never projected, so `q` is `[txt, refs]` and the span omits its queries
+/// ([`PagSpan::without_span_queries`]). Returns `(txt_o, img_o)` as `[B, S, H·D]`.
 fn joint_pag_attention(
     heads: &JointHeads<'_>,
     ref_q: Option<&Tensor>,
@@ -243,25 +244,22 @@ fn joint_pag_attention(
     let txt_seq = heads.tq.dim(2)?;
     let k_all = Tensor::cat(&[heads.tk, heads.ik], 2)?;
     let v_all = Tensor::cat(&[heads.tv, heads.iv], 2)?;
+    let q = match ref_q {
+        Some(rq) => Tensor::cat(&[heads.tq, rq], 2)?,
+        None => heads.tq.clone(),
+    };
     candle_gen::execution::policy("attention_budget", format!("{:?}", plan.budget).into());
     let o = AttentionOp::attend(
-        AttnInputs::new(heads.tq, &k_all, &v_all),
+        AttnInputs::new(&q, &k_all, &v_all),
         AttnPolicy::dense()
             .with_plan(plan)
-            .with_perturbation(AttnPerturbation::PagPrefix {
-                prefix_len: txt_seq,
-            }),
+            .with_perturbation(AttnPerturbation::PagSpan(
+                PagSpan::new(txt_seq, target_tokens, txt_seq).without_span_queries(),
+            )),
     )?;
-    let o = candle_gen::qkv::merge_heads(&o)?; // [B, txt + img, h·hd]
+    let o = candle_gen::qkv::merge_heads(&o)?; // [B, txt + noise + refs, h·hd]
     let txt_o = o.narrow(1, 0, txt_seq)?.contiguous()?;
-    let noise_o = o.narrow(1, txt_seq, target_tokens)?.contiguous()?;
-    let img_o = match ref_q {
-        Some(rq) => {
-            let ref_o = attention(rq, &k_all, &v_all, heads.tq.dim(3)?, plan)?;
-            Tensor::cat(&[&noise_o, &ref_o], 1)?
-        }
-        None => noise_o,
-    };
+    let img_o = o.narrow(1, txt_seq, o.dim(1)? - txt_seq)?.contiguous()?;
     Ok((txt_o, img_o))
 }
 
@@ -2793,6 +2791,96 @@ mod tests {
                 assert_eq!(new_img.dims(), &[b, img, h * hd]);
             }
         }
+    }
+
+    /// The SW-7518 Qwen-Image PAG composition this crate carried until SW-F405 (the text and noise
+    /// rows through the shared [`AttnPerturbation::PagPrefix`] over the text queries, the reference
+    /// rows through a second family SDPA call, concatenated), kept verbatim as the oracle of the
+    /// single shared call over a span without its queries.
+    fn retired_pag_prefix_composition(
+        heads: &JointHeads<'_>,
+        ref_q: Option<&Tensor>,
+        target_tokens: usize,
+        plan: AttentionPlan<'_>,
+    ) -> candle_gen::Result<(Tensor, Tensor)> {
+        let txt_seq = heads.tq.dim(2)?;
+        let k_all = Tensor::cat(&[heads.tk, heads.ik], 2)?;
+        let v_all = Tensor::cat(&[heads.tv, heads.iv], 2)?;
+        candle_gen::execution::policy("attention_budget", format!("{:?}", plan.budget).into());
+        let o = AttentionOp::attend(
+            AttnInputs::new(heads.tq, &k_all, &v_all),
+            AttnPolicy::dense()
+                .with_plan(plan)
+                .with_perturbation(AttnPerturbation::PagPrefix {
+                    prefix_len: txt_seq,
+                }),
+        )?;
+        let o = candle_gen::qkv::merge_heads(&o)?; // [B, txt + img, h·hd]
+        let txt_o = o.narrow(1, 0, txt_seq)?.contiguous()?;
+        let noise_o = o.narrow(1, txt_seq, target_tokens)?.contiguous()?;
+        let img_o = match ref_q {
+            Some(rq) => {
+                let ref_o = attention(rq, &k_all, &v_all, heads.tq.dim(3)?, plan)?;
+                Tensor::cat(&[&noise_o, &ref_o], 1)?
+            }
+            None => noise_o,
+        };
+        Ok((txt_o, img_o))
+    }
+
+    /// One shared [`PagSpan::without_span_queries`] call is bit-identical to the retired two-call
+    /// composition: text-to-image and edit, in F32 and F16 (CPU matmul has no BF16 kernel),
+    /// unbounded and query-chunked.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition() {
+        let dev = Device::Cpu;
+        let (b, h, hd, txt, noise, refs) = (1usize, 2usize, 128usize, 5usize, 6usize, 4usize);
+        let rand = |s: usize, seed: f32| {
+            (Tensor::randn(0f32, 1f32, (b, h, s, hd), &dev).unwrap() * f64::from(seed)).unwrap()
+        };
+        for (img, ref_rows, dtype) in [
+            (noise, 0, DType::F32),
+            (noise + refs, refs, DType::F32),
+            (noise, 0, DType::F16),
+            (noise + refs, refs, DType::F16),
+        ] {
+            let cast = |t: Tensor| t.to_dtype(dtype).unwrap();
+            let (tq, tk, tv) = (
+                cast(rand(txt, 1.0)),
+                cast(rand(txt, 0.7)),
+                cast(rand(txt, 1.3)),
+            );
+            let (ik, iv) = (cast(rand(img, 0.9)), cast(rand(img, 1.1)));
+            let rq = (ref_rows > 0).then(|| cast(rand(ref_rows, 1.2)));
+            let heads = JointHeads {
+                tq: &tq,
+                tk: &tk,
+                tv: &tv,
+                ik: &ik,
+                iv: &iv,
+            };
+            for plan in [
+                plan_from_budget(candle_gen::ATTN_SCORES_BUDGET),
+                plan_from_budget(16),
+            ] {
+                let case = format!("refs {ref_rows} {dtype:?} {:?}", plan.budget);
+                let (old_txt, old_img) =
+                    retired_pag_prefix_composition(&heads, rq.as_ref(), noise, plan).unwrap();
+                let (new_txt, new_img) =
+                    joint_pag_attention(&heads, rq.as_ref(), noise, plan).unwrap();
+                assert_eq!(old_txt.dims(), new_txt.dims(), "{case}");
+                assert_eq!(old_img.dims(), new_img.dims(), "{case}");
+                assert_eq!(old_img.dtype(), new_img.dtype(), "{case}");
+                assert_eq!(bits(&old_txt), bits(&new_txt), "text rows, {case}");
+                assert_eq!(bits(&old_img), bits(&new_img), "image rows, {case}");
+            }
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition"
+        );
     }
 
     fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {

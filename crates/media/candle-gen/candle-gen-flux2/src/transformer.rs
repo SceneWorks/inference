@@ -17,7 +17,7 @@ use candle_gen::block_stack::{
     BranchKind, BranchSet, CandleBlockStack, NoopBlockHooks,
 };
 use candle_gen::candle_core::{DType, Device, Result, Tensor, D};
-use candle_gen::candle_layers::attention::{AttentionOp, AttnPerturbation};
+use candle_gen::candle_layers::attention::{AttentionOp, AttnPerturbation, PagSpan};
 use candle_gen::candle_nn::{ops::softmax_last_dim, rms_norm, Module, RmsNorm, VarBuilder};
 use candle_gen::conditioning::{
     BoundaryRebuildSupport, ConditioningModuleSpec, ControlNetResidualInjector,
@@ -107,8 +107,8 @@ pub(crate) enum JointGuidance<'a> {
     /// Ordinary joint attention.
     Ordinary,
     /// Perturbed-attention guidance over `[txt, target, ref...]` rows: text and reference queries keep
-    /// attention while the `target_rows` after the `text_rows` take their own `V`. The text and target
-    /// rows run through the shared [`AttnPerturbation::PagPrefix`]; reference queries attend as usual.
+    /// attention while the `target_rows` after the `text_rows` take their own `V`, one shared
+    /// [`AttnPerturbation::PagSpan`] call over every row.
     Pag {
         text_rows: usize,
         target_rows: usize,
@@ -132,35 +132,20 @@ pub(crate) fn joint_attention(
             text_rows,
             target_rows,
         } => {
-            let q_seq = q.dim(2)?;
-            let end = (text_rows + target_rows).min(q_seq);
-            let q_text = q.narrow(2, 0, text_rows)?.contiguous()?;
-            // `[attended text ; V of every later row]`, of which the target rows are kept.
-            let prefix = AttentionOp::attend(
-                AttnInputs::new(&q_text, k, v),
-                AttnPolicy::dense().with_plan(plan).with_perturbation(
-                    AttnPerturbation::PagPrefix {
-                        prefix_len: text_rows,
-                    },
-                ),
+            // The target rows (at most every row after the text) take their own values; the text
+            // and reference rows attend over every key.
+            let target_rows = target_rows.min(q.dim(2)?.saturating_sub(text_rows));
+            candle_gen::execution::policy("attention_budget", format!("{:?}", plan.budget).into());
+            AttentionOp::attend(
+                AttnInputs::new(q, k, v),
+                AttnPolicy::dense()
+                    .with_plan(plan)
+                    .with_perturbation(AttnPerturbation::PagSpan(PagSpan::new(
+                        text_rows,
+                        target_rows,
+                        text_rows,
+                    ))),
             )?
-            .narrow(2, 0, end)?;
-            if q_seq > end {
-                let q_ref = q.narrow(2, end, q_seq - end)?.contiguous()?;
-                let scale = (head_dim as f64).powf(-0.5);
-                let refs = candle_gen::sdpa_planned_bhsd(
-                    &q_ref,
-                    k,
-                    v,
-                    scale,
-                    None,
-                    softmax_last_dim,
-                    plan,
-                )?;
-                Tensor::cat(&[&prefix, &refs], 2)?
-            } else {
-                prefix
-            }
         }
         JointGuidance::Nag(nag) => attend_nag(
             "flux2",
@@ -2269,6 +2254,112 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The SW-7518 FLUX.2 PAG composition this crate carried until SW-F405 (the text and target
+    /// rows through the shared [`AttnPerturbation::PagPrefix`] over a pre-sliced text `q`, the
+    /// reference rows through a second family SDPA call, concatenated), kept verbatim as the oracle
+    /// of the single shared [`PagSpan`] call.
+    fn retired_pag_prefix_composition(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        head_dim: usize,
+        plan: AttentionPlan<'_>,
+        text_rows: usize,
+        target_rows: usize,
+    ) -> GenResult<Tensor> {
+        let out = {
+            let q_seq = q.dim(2)?;
+            let end = (text_rows + target_rows).min(q_seq);
+            let q_text = q.narrow(2, 0, text_rows)?.contiguous()?;
+            // `[attended text ; V of every later row]`, of which the target rows are kept.
+            let prefix = AttentionOp::attend(
+                AttnInputs::new(&q_text, k, v),
+                AttnPolicy::dense().with_plan(plan).with_perturbation(
+                    AttnPerturbation::PagPrefix {
+                        prefix_len: text_rows,
+                    },
+                ),
+            )?
+            .narrow(2, 0, end)?;
+            if q_seq > end {
+                let q_ref = q.narrow(2, end, q_seq - end)?.contiguous()?;
+                let scale = (head_dim as f64).powf(-0.5);
+                let refs = candle_gen::sdpa_planned_bhsd(
+                    &q_ref,
+                    k,
+                    v,
+                    scale,
+                    None,
+                    softmax_last_dim,
+                    plan,
+                )?;
+                Tensor::cat(&[&prefix, &refs], 2)?
+            } else {
+                prefix
+            }
+        };
+        Ok(candle_gen::qkv::merge_heads(&out)?)
+    }
+
+    /// The single shared [`PagSpan`] call is bit-identical to the retired two-call composition:
+    /// text + target, the edit order with references, no text rows, and a target span that runs
+    /// past the sequence, unbounded and query-chunked. The DiT attends in F32 (every stream is cast
+    /// to F32 before the blocks), the dtype Candle's CPU matmul runs.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition() {
+        let dev = Device::Cpu;
+        let (b, h, d) = (1usize, 2usize, 128usize);
+        for (text, target, refs, declared_target) in [
+            (3usize, 4usize, 0usize, 4usize),
+            (5, 6, 7, 6),
+            (0, 3, 2, 3),
+            (3, 4, 0, 9),
+        ] {
+            let s = text + target + refs;
+            {
+                let dtype = DType::F32;
+                let random = || {
+                    Tensor::randn(0f32, 1f32, (b, h, s, d), &dev)
+                        .unwrap()
+                        .to_dtype(dtype)
+                        .unwrap()
+                };
+                let (q, k, v) = (random(), random(), random());
+                for budget in [u64::MAX, 11] {
+                    let plan = AttentionPlan::budgeted(AttentionBudget::from_score_elements(
+                        budget, false,
+                    ));
+                    let retired =
+                        retired_pag_prefix_composition(&q, &k, &v, d, plan, text, declared_target)
+                            .unwrap();
+                    let shared = joint_attention(
+                        &q,
+                        &k,
+                        &v,
+                        d,
+                        plan,
+                        JointGuidance::Pag {
+                            text_rows: text,
+                            target_rows: declared_target,
+                        },
+                    )
+                    .unwrap();
+                    let case =
+                        format!("text {text} target {target} refs {refs} {dtype:?} {budget}");
+                    assert_eq!(retired.dims(), shared.dims(), "{case}");
+                    assert_eq!(retired.dtype(), shared.dtype(), "{case}");
+                    assert_eq!(bits(&retired), bits(&shared), "{case}");
+                }
+            }
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition"
+        );
     }
 
     #[test]

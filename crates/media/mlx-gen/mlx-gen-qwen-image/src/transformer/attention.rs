@@ -14,6 +14,7 @@ use mlx_gen::attention::{
     sdpa_budgeted_bhsd, AttentionChunkAxis, AttentionOp, AttentionPlan, AttnInputs, AttnMask,
     AttnPerturbation, AttnPolicy, AttnScale,
 };
+use mlx_gen::gen_core::attention::PagSpan;
 use mlx_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -322,9 +323,10 @@ fn merge_heads(o_bhsd: &Array) -> Result<Array> {
         .reshape(&[s[0], s[2], s[1] * s[3]])?)
 }
 
-/// PAG joint attention over `[txt, noise, refs]` through the shared op's `PagPrefix`: text rows
-/// attend over every key, noise rows bypass to their values, and reference rows (`ref_q`, edit
-/// only) attend over every key in an ordinary call. Returns `(txt_o, img_o)` as `[B, S, H·D]`.
+/// PAG joint attention over `[txt, noise, refs]` in one shared call: text and reference rows
+/// (`ref_q`, edit only) attend over every key, while the noise rows take their values. The noise
+/// queries are never projected, so `q` is `[txt, refs]` and the span omits its queries
+/// ([`PagSpan::without_span_queries`]). Returns `(txt_o, img_o)` as `[B, S, H·D]`.
 pub(crate) fn joint_pag_attention(
     heads: &JointHeads<'_>,
     ref_q: Option<&Array>,
@@ -336,8 +338,13 @@ pub(crate) fn joint_pag_attention(
     let txt_seq = heads.txt_q.shape()[1];
     let k_all = concatenate_axis(&[heads.txt_k, heads.img_k], 1)?.transpose_axes(&[0, 2, 1, 3])?;
     let v_all = concatenate_axis(&[heads.txt_v, heads.img_v], 1)?.transpose_axes(&[0, 2, 1, 3])?;
+    let q = match ref_q {
+        Some(rq) => concatenate_axis(&[heads.txt_q, rq], 1)?,
+        None => heads.txt_q.clone(),
+    };
+    let rows = |n: i32| usize::try_from(n.max(0)).unwrap_or(0);
     let o = AttentionOp::attend_bhsd(
-        &heads.txt_q.transpose_axes(&[0, 2, 1, 3])?,
+        &q.transpose_axes(&[0, 2, 1, 3])?,
         &k_all,
         &v_all,
         scale,
@@ -345,27 +352,13 @@ pub(crate) fn joint_pag_attention(
         AttnPolicy::dense()
             .with_plan(plan)
             .with_chunk_axis(AttentionChunkAxis::QueryRows)
-            .with_perturbation(AttnPerturbation::PagPrefix {
-                prefix_len: txt_seq as usize,
-            }),
+            .with_perturbation(AttnPerturbation::PagSpan(
+                PagSpan::new(rows(txt_seq), rows(target_len), rows(txt_seq)).without_span_queries(),
+            )),
     )?;
-    let mut parts = split_sections(&merge_heads(&o)?, &[txt_seq, txt_seq + target_len], 1)?;
-    let noise_o = parts.swap_remove(1);
+    let mut parts = split_sections(&merge_heads(&o)?, &[txt_seq], 1)?;
+    let img_o = parts.swap_remove(1);
     let txt_o = parts.swap_remove(0);
-    let img_o = match ref_q {
-        Some(rq) => {
-            let ref_o = sdpa_budgeted_bhsd(
-                &rq.transpose_axes(&[0, 2, 1, 3])?,
-                &k_all,
-                &v_all,
-                scale,
-                mask,
-                plan,
-            )?;
-            concatenate_axis(&[&noise_o, &merge_heads(&ref_o)?], 1)?
-        }
-        None => noise_o,
-    };
     Ok((txt_o, img_o))
 }
 
@@ -449,7 +442,10 @@ fn apply_rope_qwen(x: &Array, cos: &Array, sin: &Array) -> Result<Array> {
 mod sc2963 {
     use crate::transformer::compile_test_util::rnd;
     use crate::transformer::set_compile_glue;
+    use mlx_gen::attention::AttentionPlan;
     use mlx_gen::testing::max_abs_diff;
+    use mlx_gen::Result;
+    use mlx_rs::Array;
     use mlx_rs::Dtype::Float32;
 
     // sc-2963: the compiled RoPE rotation this crate routes through is bit-identical to eager
@@ -575,6 +571,130 @@ mod sc2963 {
                 assert_eq!(new_img.shape(), &[b, img, h * hd]);
             }
         }
+    }
+
+    /// The SW-7518 Qwen-Image PAG composition this crate carried until SW-F405 (the text and noise
+    /// rows through the shared [`AttnPerturbation::PagPrefix`] over the text queries, the reference
+    /// rows through a second family SDPA call, concatenated), kept verbatim as the oracle of the
+    /// single shared call over a span without its queries.
+    fn retired_pag_prefix_composition(
+        heads: &super::JointHeads<'_>,
+        ref_q: Option<&Array>,
+        target_len: i32,
+        scale: f32,
+        mask: Option<&Array>,
+        plan: AttentionPlan<'_>,
+    ) -> Result<(Array, Array)> {
+        use super::merge_heads;
+        use mlx_gen::attention::{
+            sdpa_budgeted_bhsd, AttentionChunkAxis, AttentionOp, AttnMask, AttnPerturbation,
+            AttnPolicy,
+        };
+        use mlx_rs::ops::{concatenate_axis, split_sections};
+        let txt_seq = heads.txt_q.shape()[1];
+        let k_all =
+            concatenate_axis(&[heads.txt_k, heads.img_k], 1)?.transpose_axes(&[0, 2, 1, 3])?;
+        let v_all =
+            concatenate_axis(&[heads.txt_v, heads.img_v], 1)?.transpose_axes(&[0, 2, 1, 3])?;
+        let o = AttentionOp::attend_bhsd(
+            &heads.txt_q.transpose_axes(&[0, 2, 1, 3])?,
+            &k_all,
+            &v_all,
+            scale,
+            mask.map_or(AttnMask::None, AttnMask::Additive),
+            AttnPolicy::dense()
+                .with_plan(plan)
+                .with_chunk_axis(AttentionChunkAxis::QueryRows)
+                .with_perturbation(AttnPerturbation::PagPrefix {
+                    prefix_len: txt_seq as usize,
+                }),
+        )?;
+        let mut parts = split_sections(&merge_heads(&o)?, &[txt_seq, txt_seq + target_len], 1)?;
+        let noise_o = parts.swap_remove(1);
+        let txt_o = parts.swap_remove(0);
+        let img_o = match ref_q {
+            Some(rq) => {
+                let ref_o = sdpa_budgeted_bhsd(
+                    &rq.transpose_axes(&[0, 2, 1, 3])?,
+                    &k_all,
+                    &v_all,
+                    scale,
+                    mask,
+                    plan,
+                )?;
+                concatenate_axis(&[&noise_o, &merge_heads(&ref_o)?], 1)?
+            }
+            None => noise_o,
+        };
+        Ok((txt_o, img_o))
+    }
+
+    /// One shared `PagSpan::without_span_queries` call is bit-identical to the retired two-call
+    /// composition: text-to-image and edit, in F32 and BF16, unbounded and query-chunked. MLX
+    /// twin of the Candle proof of the same name.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition() {
+        use mlx_gen::attention::{AttentionBudget, AttentionPlan};
+        let (b, h, hd, txt, noise, refs) = (1i32, 2i32, 128i32, 5i32, 6i32, 4i32);
+        let scale = (hd as f32).powf(-0.5);
+        for (dtype, with_refs) in [
+            (Float32, false),
+            (Float32, true),
+            (mlx_rs::Dtype::Bfloat16, false),
+            (mlx_rs::Dtype::Bfloat16, true),
+        ] {
+            let img = if with_refs { noise + refs } else { noise };
+            let mut seed = 0u64;
+            let mut r = |s: i32| {
+                seed += 1;
+                let x = mlx_rs::random::normal::<f32>(
+                    &[b, s, h, hd],
+                    None,
+                    None,
+                    Some(&mlx_rs::random::key(seed).unwrap()),
+                )
+                .unwrap();
+                x.as_dtype(dtype).unwrap()
+            };
+            let (txt_q, txt_k, txt_v) = (r(txt), r(txt), r(txt));
+            let (img_k, img_v) = (r(img), r(img));
+            let rq = with_refs.then(|| r(refs));
+            let heads = super::JointHeads {
+                txt_q: &txt_q,
+                txt_k: &txt_k,
+                txt_v: &txt_v,
+                img_k: &img_k,
+                img_v: &img_v,
+            };
+            for plan in [
+                AttentionPlan::UNBOUNDED,
+                AttentionPlan::budgeted(AttentionBudget::from_score_elements(64, false)),
+            ] {
+                let case = format!("refs {with_refs} {dtype:?}");
+                let (old_txt, old_img) =
+                    retired_pag_prefix_composition(&heads, rq.as_ref(), noise, scale, None, plan)
+                        .unwrap();
+                let (new_txt, new_img) =
+                    super::joint_pag_attention(&heads, rq.as_ref(), noise, scale, None, plan)
+                        .unwrap();
+                assert_eq!(old_img.shape(), new_img.shape(), "{case}");
+                assert_eq!(old_img.dtype(), new_img.dtype(), "{case}");
+                for (old, new) in [(&old_txt, &new_txt), (&old_img, &new_img)] {
+                    assert!(
+                        mlx_rs::ops::array_eq(old, new, false)
+                            .unwrap()
+                            .item::<bool>(),
+                        "{case}"
+                    );
+                }
+            }
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::attention::sc2963::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition"
+        );
     }
 
     #[test]

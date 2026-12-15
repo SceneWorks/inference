@@ -18,7 +18,7 @@ use mlx_rs::{Array, Dtype};
 use mlx_gen::adapters::loader::BflTarget;
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::{
-    sdpa_budgeted_bhsd, slice_axis, AttentionChunkAxis, AttentionOp, AttentionPlan, AttnInputs,
+    sdpa_budgeted_bhsd, AttentionChunkAxis, AttentionOp, AttentionPlan, AttnInputs,
     AttnPerturbation, AttnPolicy, AttnScale,
 };
 use mlx_gen::block_stack::{
@@ -29,6 +29,7 @@ use mlx_gen::conditioning::{
     BoundaryRebuildSupport, ConditioningModuleSpec, ControlNetResidualInjector,
     ControlResidualSchedule, ReferenceConcatMode,
 };
+use mlx_gen::gen_core::attention::PagSpan;
 use mlx_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
 use mlx_gen::gen_core::NagConfig;
 use mlx_gen::nn::silu;
@@ -223,8 +224,8 @@ pub(crate) enum JointGuidance<'a> {
     Ordinary,
     /// Perturbed-attention guidance over `[txt, target, ref...]` rows: text and reference queries keep
     /// attention (over the spliced `cached_ref` K/V in `CacheMode::Cached` too) while the
-    /// `target_rows` after the `text_rows` take their own `V`. The text and target rows run through
-    /// the shared [`AttnPerturbation::PagPrefix`]; reference queries attend as usual.
+    /// `target_rows` after the `text_rows` take their own `V`, one shared
+    /// [`AttnPerturbation::PagSpan`] call over every query row.
     Pag { text_rows: i32, target_rows: i32 },
     /// Normalized attention guidance over the rows the layout declares.
     Nag(AttnNag<'a>),
@@ -252,28 +253,16 @@ pub(crate) fn joint_attention(
             text_rows,
             target_rows,
         } => {
-            let q_seq = q.shape()[2];
-            let end = (text_rows + target_rows).min(q_seq);
-            let q_text = slice_axis(q, 2, 0, text_rows)?;
-            // `[attended text ; V of every later row]`, of which the target rows are kept.
-            let prefix = slice_axis(
-                &AttentionOp::attend(
-                    AttnInputs::new(&q_text, k, v),
-                    policy().with_perturbation(AttnPerturbation::PagPrefix {
-                        prefix_len: text_rows.max(0) as usize,
-                    }),
-                )?,
-                2,
-                0,
-                end,
-            )?;
-            if q_seq > end {
-                let q_ref = slice_axis(q, 2, end, q_seq - end)?;
-                let refs = sdpa_budgeted_bhsd(&q_ref, k, v, scale, None, plan)?;
-                concatenate_axis(&[&prefix, &refs], 2)?
-            } else {
-                prefix
-            }
+            // The target rows (at most every query row after the text) take their own values; the
+            // text and reference rows attend over every key.
+            let rows = |n: i32| usize::try_from(n.max(0)).unwrap_or(0);
+            let text = rows(text_rows);
+            let target = rows(target_rows).min(rows(q.shape()[2]).saturating_sub(text));
+            AttentionOp::attend(
+                AttnInputs::new(q, k, v),
+                policy()
+                    .with_perturbation(AttnPerturbation::PagSpan(PagSpan::new(text, target, text))),
+            )?
         }
         JointGuidance::Nag(nag) => {
             mlx_gen::nag::attend(AttnInputs::new(q, k, v).with_nag(nag), policy())?
@@ -2342,6 +2331,7 @@ mod tests {
     use super::*;
     use mlx_gen::adapters::loader::LoraRowSlice;
     use mlx_gen::adapters::{install_adapter, Adapter};
+    use mlx_gen::attention::slice_axis;
 
     #[test]
     fn retained_binary_swiglu_matches_oneshot_and_preserves_numeric_contract() {
@@ -3414,6 +3404,130 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The SW-7518 FLUX.2 PAG composition this crate carried until SW-F405 (the text and target
+    /// rows through the shared [`AttnPerturbation::PagPrefix`] over a pre-sliced text `q`, the
+    /// reference rows through a second family SDPA call, concatenated), kept verbatim as the oracle
+    /// of the single shared [`PagSpan`] call.
+    fn retired_pag_prefix_composition(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        head_dim: i32,
+        plan: AttentionPlan<'_>,
+        text_rows: i32,
+        target_rows: i32,
+    ) -> Result<Array> {
+        let scale = (head_dim as f32).powf(-0.5);
+        let policy = || {
+            AttnPolicy::dense()
+                .with_plan(plan)
+                .with_chunk_axis(AttentionChunkAxis::QueryRows)
+                .with_scale(AttnScale::Explicit(scale))
+        };
+        let out = {
+            let q_seq = q.shape()[2];
+            let end = (text_rows + target_rows).min(q_seq);
+            let q_text = slice_axis(q, 2, 0, text_rows)?;
+            // `[attended text ; V of every later row]`, of which the target rows are kept.
+            let prefix = slice_axis(
+                &AttentionOp::attend(
+                    AttnInputs::new(&q_text, k, v),
+                    policy().with_perturbation(AttnPerturbation::PagPrefix {
+                        prefix_len: text_rows.max(0) as usize,
+                    }),
+                )?,
+                2,
+                0,
+                end,
+            )?;
+            if q_seq > end {
+                let q_ref = slice_axis(q, 2, end, q_seq - end)?;
+                let refs = sdpa_budgeted_bhsd(&q_ref, k, v, scale, None, plan)?;
+                concatenate_axis(&[&prefix, &refs], 2)?
+            } else {
+                prefix
+            }
+        };
+        let b = q.shape()[0];
+        Ok(out
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[b, -1, q.shape()[1] * head_dim])?)
+    }
+
+    /// The single shared [`PagSpan`] call is bit-identical to the retired two-call composition:
+    /// the packed edit, the cached KV edit (`[txt, target]` queries over `[txt, target,
+    /// cached_ref]` K/V), t2i, no text rows, and a target span past the queries, in F32 and BF16,
+    /// unbounded and query-chunked. MLX twin of the Candle proof of the same name.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition() {
+        let (h, d) = (2i32, 128i32);
+        for (txt_seq, target_seq, ref_seq, cached, declared_target) in [
+            (3i32, 2i32, 3i32, false, 2i32),
+            (3, 2, 3, true, 2),
+            (4, 5, 0, false, 5),
+            (0, 3, 2, false, 3),
+            (4, 5, 0, false, 9),
+        ] {
+            let full = txt_seq + target_seq + ref_seq;
+            for dtype in [Dtype::Float32, Dtype::Bfloat16] {
+                let q = bhsd_values(h, full, d, 0.2).as_dtype(dtype).unwrap();
+                let k = bhsd_values(h, full, d, -0.4).as_dtype(dtype).unwrap();
+                let v = bhsd_values(h, full, d, 1.1).as_dtype(dtype).unwrap();
+                let q = if cached {
+                    slice_axis(&q, 2, 0, txt_seq + target_seq).unwrap()
+                } else {
+                    q
+                };
+                for plan in [
+                    AttentionPlan::UNBOUNDED,
+                    AttentionPlan::budgeted(
+                        mlx_gen::attention::AttentionBudget::from_score_elements(11, false),
+                    ),
+                ] {
+                    let retired = retired_pag_prefix_composition(
+                        &q,
+                        &k,
+                        &v,
+                        d,
+                        plan,
+                        txt_seq,
+                        declared_target,
+                    )
+                    .unwrap();
+                    let shared = joint_attention(
+                        &q,
+                        &k,
+                        &v,
+                        d,
+                        plan,
+                        JointGuidance::Pag {
+                            text_rows: txt_seq,
+                            target_rows: declared_target,
+                        },
+                    )
+                    .unwrap();
+                    let case = format!(
+                        "txt {txt_seq} target {target_seq} refs {ref_seq} cached {cached} {dtype:?}"
+                    );
+                    assert_eq!(retired.shape(), shared.shape(), "{case}");
+                    assert_eq!(retired.dtype(), shared.dtype(), "{case}");
+                    assert!(
+                        mlx_rs::ops::array_eq(&retired, &shared, false)
+                            .unwrap()
+                            .item::<bool>(),
+                        "{case}"
+                    );
+                }
+            }
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition"
+        );
     }
 
     #[test]

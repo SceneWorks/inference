@@ -38967,6 +38967,60 @@
     }
   },
   {
+    "package": "candle-gen-flux2",
+    "target": "candle_gen_flux2",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition",
+    "source": "crates/media/candle-gen/candle-gen-flux2/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_flux2",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic FLUX.2 joint Q/K/V ([txt, target, refs] rows): one shared PagSpan call vs verbatim retired PagPrefix + family SDPA composition; crates/media/candle-gen/candle-gen-flux2/src/transformer.rs::transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition",
+    "configuration_source": "crates/media/candle-gen/candle-gen-flux2/src/transformer.rs::transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Linear/DiT/autoencoder/text/VLM output before host copying; feature-off observer preserves original expression",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_kind": "feature-only",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-flux2/src/transformer.rs::transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Complete original assertions, all original loop cases, plus unchanged prerequisite and cancellation/error controls; no early-return or missing-body acceptance"
+        ]
+      }
+    },
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-flux2/src/transformer.rs::transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition",
+      "requirements": []
+    }
+  },
+  {
     "package": "candle-gen-flux3",
     "target": "candle_gen_flux3",
     "target_kind": "lib",
@@ -104971,6 +105025,60 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-qwen-image/src/transformer.rs::transformer::tests::nag_guides_noise_rows_and_shares_references_with_both_branches",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-qwen-image",
+    "target": "candle_gen_qwen_image",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition",
+    "source": "crates/media/candle-gen/candle-gen-qwen-image/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_qwen_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic Qwen-Image joint heads ([txt, noise, refs] rows, noise queries never projected): one shared PagSpan-without-span-queries call vs verbatim retired PagPrefix + family SDPA composition; crates/media/candle-gen/candle-gen-qwen-image/src/transformer.rs::transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition",
+    "configuration_source": "crates/media/candle-gen/candle-gen-qwen-image/src/transformer.rs::transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Linear/DiT/autoencoder/text/VLM output before host copying; feature-off observer preserves original expression",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_kind": "feature-only",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-qwen-image/src/transformer.rs::transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Complete original assertions, all original loop cases, plus unchanged prerequisite and cancellation/error controls; no early-return or missing-body acceptance"
+        ]
+      }
+    },
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-qwen-image/src/transformer.rs::transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition",
       "requirements": []
     }
   },
@@ -195731,6 +195839,36 @@
     }
   },
   {
+    "package": "mlx-gen-flux2",
+    "target": "mlx_gen_flux2",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic FLUX.2 joint Q/K/V (packed edit, cached KV edit, t2i): one shared PagSpan call vs verbatim retired PagPrefix + family SDPA composition; crates/media/mlx-gen/mlx-gen-flux2/src/transformer.rs::transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_flux2",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-flux2/src/transformer.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/src/transformer.rs::transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition"
+    }
+  },
+  {
     "package": "mlx-gen-flux3",
     "target": "integration",
     "target_kind": "test",
@@ -248077,6 +248215,36 @@
     "expected_devices": [
       "mlx-metal"
     ]
+  },
+  {
+    "package": "mlx-gen-qwen-image",
+    "target": "mlx_gen_qwen_image",
+    "target_kind": "lib",
+    "fqn": "transformer::attention::sc2963::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic Qwen-Image joint heads ([txt, noise, refs] rows, noise queries never projected): one shared PagSpan-without-span-queries call vs verbatim retired PagPrefix + family SDPA composition; crates/media/mlx-gen/mlx-gen-qwen-image/src/transformer/attention.rs::transformer::attention::sc2963::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_qwen_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-qwen-image/src/transformer/attention.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-qwen-image/src/transformer/attention.rs::transformer::attention::sc2963::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition"
+    }
   },
   {
     "package": "mlx-gen-qwen-image-2-1",
