@@ -214,6 +214,7 @@ fn real_weight_pulid() {
         // byte-identical to what this row measured before the field existed.
         preview: candle_gen::gen_core::PreviewSink::default(),
         pag: None,
+        nag: None,
         cancel: CancelFlag::new(),
     };
     // The no-id ablation (id_weight 0.0 ⇒ plain FLUX, same seed/prompt).

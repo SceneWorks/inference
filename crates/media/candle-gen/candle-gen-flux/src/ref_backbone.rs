@@ -31,7 +31,7 @@ use candle_gen_pid::PidDecoder;
 
 use crate::ip_adapter::FluxIpInjector;
 use crate::pipeline::{Components, Pipeline, SeqHeavy};
-use crate::transformer::{DitImageInjector, FluxDit, PreparedConditioning};
+use crate::transformer::{DitImageInjector, FluxDit, PreparedConditioning, PreparedNag};
 use crate::Variant;
 
 /// A loaded, tier-detected FLUX.1 backbone (CLIP + T5 + DiT + VAE + tokenizers) for the reference
@@ -91,6 +91,20 @@ impl FluxRefBackbone {
             "FLUX staged conditioning preparation requires its heavy phase",
         )?
         .prepare_conditioning(img, img_ids, txt, txt_ids)
+    }
+
+    /// Bind the raw negative T5 rows of active NAG to one denoise geometry
+    /// ([`FluxDit::bind_nag`]).
+    pub fn bind_nag(
+        &self,
+        heavy: Option<&FluxRefHeavy>,
+        img_ids: &Tensor,
+        txt_ids: &Tensor,
+        negative: &Tensor,
+        config: &candle_gen::gen_core::NagConfig,
+    ) -> Result<PreparedNag> {
+        self.dit(heavy, "FLUX staged NAG binding requires its heavy phase")?
+            .bind_nag(img_ids, txt_ids, negative, config)
     }
 
     pub fn validate_native_vae_request(&self, use_pid: bool, cancel: &CancelFlag) -> Result<()> {
@@ -271,7 +285,7 @@ impl FluxRefBackbone {
         cancel: &CancelFlag,
     ) -> Result<Tensor> {
         self.forward_injected_with_memory_pag(
-            heavy, img, img_ids, txt, txt_ids, timesteps, y, guidance, injector, cancel, None,
+            heavy, img, img_ids, txt, txt_ids, timesteps, y, guidance, injector, cancel, None, None,
         )
     }
 
@@ -289,6 +303,7 @@ impl FluxRefBackbone {
         injector: Option<&dyn DitImageInjector>,
         cancel: &CancelFlag,
         pag_layers: Option<&[u32]>,
+        nag: Option<&PreparedNag>,
     ) -> Result<Tensor> {
         candle_gen::check_cancel(cancel)?;
         let budget = if self.memory.chunk_attention {
@@ -311,7 +326,7 @@ impl FluxRefBackbone {
         )?
         .forward_injected_with_memory_pag(
             img, img_ids, txt, txt_ids, timesteps, y, guidance, injector, plan, window, cancel,
-            pag_layers,
+            pag_layers, nag,
         )
     }
 

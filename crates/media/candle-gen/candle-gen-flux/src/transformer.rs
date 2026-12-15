@@ -8,17 +8,20 @@
 use std::sync::Arc;
 
 use candle_core::{DType, Device, IndexOp, Result, Tensor, D};
+use candle_gen::attention::{attend_nag, AttnInputs, AttnPolicy};
 use candle_gen::block_stack::{
     BlockHookContext, BlockPerturbationPolicy, BlockPostResult, BlockStackConfig, BlockStackHooks,
     BlockStackLayout, BranchKind, BranchSet, CandleBlockStack, CandlePostBlockHook, ExtraKvPayload,
     NoopBlockHooks,
 };
+use candle_gen::candle_layers::attention::{AttentionOp, AttnPerturbation};
 use candle_gen::conditioning::{
     attend_decoupled_bhsd, ControlNetResidualInjector, ControlResidualSchedule,
     DecoupledExtraKvInjector, DecoupledKvPayload,
 };
 use candle_gen::gen_core::attention_budget::{AttentionBudget, AttentionPlan};
-use candle_gen::gen_core::CancelFlag;
+use candle_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
+use candle_gen::gen_core::{CancelFlag, NagConfig};
 use candle_gen::quant::PackedWeightSidecars;
 use candle_gen::rope::{FreqsCisLayout, RopeLayout, RopeMath, RopeSpec};
 use candle_nn::{LayerNorm, RmsNorm, VarBuilder};
@@ -175,48 +178,145 @@ pub(crate) fn apply_rope(x: &Tensor, freq_cis: &Tensor) -> Result<Tensor> {
     candle_gen::rope::apply_rope_freqs_cis(x, freq_cis, FreqsCisLayout::Matrix, &FLUX_ROPE)
 }
 
-/// Perturbed-attention guidance over FLUX.1 `[txt, img]` joint post-RoPE BHSD tensors:
-/// `Q_txt` (`0..txt_seq`) runs normal SDPA over full `[K_txt, K_img]` / `[V_txt, V_img]`, while
-/// `Q_img` (`txt_seq..`) receives `V_img` directly.
-pub(crate) fn pag_joint_attention_post_rope(
+/// How one FLUX.1 joint attention call treats its rows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum JointGuidance<'a> {
+    /// Ordinary joint attention.
+    Ordinary,
+    /// Perturbed-attention guidance through the shared op: the leading `text_rows` keep attention,
+    /// the image rows after them take their own `V` ([`AttnPerturbation::PagPrefix`]).
+    Pag { text_rows: usize },
+    /// Normalized attention guidance over `[positive text, image, negative text]` rows, as the
+    /// layout declares them.
+    Nag(AttnNag<'a>),
+}
+
+impl<'a> JointGuidance<'a> {
+    /// The guidance of one block: NAG when bound, otherwise PAG when the stack perturbs the block.
+    pub(crate) fn for_block(nag: Option<AttnNag<'a>>, perturb: bool, text_rows: usize) -> Self {
+        match (nag, perturb) {
+            (Some(nag), _) => Self::Nag(nag),
+            (None, true) => Self::Pag { text_rows },
+            (None, false) => Self::Ordinary,
+        }
+    }
+}
+
+/// Joint attention over post-RoPE `[B, H, S, D]` rows, returning `[B, S, H*D]`.
+pub(crate) fn joint_attention_post_rope(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
-    txt_seq: usize,
     plan: AttentionPlan<'_>,
-) -> candle_gen::Result<(Tensor, Tensor)> {
-    let total_seq = v.dim(2)?;
-    let img_seq = total_seq - txt_seq;
-    let q_txt = q.narrow(2, 0, txt_seq)?.contiguous()?;
-    let out_txt = scaled_dot_product_attention_planned(&q_txt, k, v, plan)?
-        .transpose(1, 2)?
-        .flatten_from(2)?;
-    let out_img = v
-        .narrow(2, txt_seq, img_seq)?
-        .transpose(1, 2)?
-        .flatten_from(2)?
-        .to_dtype(out_txt.dtype())?;
-    Ok((out_txt, out_img))
+    guidance: JointGuidance<'_>,
+) -> candle_gen::Result<Tensor> {
+    let out = match guidance {
+        JointGuidance::Ordinary => scaled_dot_product_attention_planned(q, k, v, plan)?,
+        JointGuidance::Pag { text_rows } => AttentionOp::attend(
+            AttnInputs::new(q, k, v),
+            AttnPolicy::dense()
+                .with_plan(plan)
+                .with_perturbation(AttnPerturbation::PagPrefix {
+                    prefix_len: text_rows,
+                }),
+        )?,
+        JointGuidance::Nag(nag) => attend_nag(
+            "flux",
+            AttnInputs::new(q, k, v).with_nag(nag),
+            AttnPolicy::dense().with_plan(plan),
+        )?,
+    };
+    Ok(out.transpose(1, 2)?.flatten_from(2)?)
 }
 
-pub(crate) fn attention_planned_pag(
+/// RoPE, then [`joint_attention_post_rope`].
+pub(crate) fn attention_planned(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
     pe: &Tensor,
     plan: AttentionPlan<'_>,
-    pag_txt_seq: Option<usize>,
+    guidance: JointGuidance<'_>,
 ) -> candle_gen::Result<Tensor> {
     let q = apply_rope(q, pe)?.contiguous()?;
     let k = apply_rope(k, pe)?.contiguous()?;
-    match pag_txt_seq {
-        Some(txt_seq) => {
-            let (out_txt, out_img) = pag_joint_attention_post_rope(&q, &k, v, txt_seq, plan)?;
-            Ok(Tensor::cat(&[&out_txt, &out_img], 1)?)
+    joint_attention_post_rope(&q, &k, v, plan, guidance)
+}
+
+/// The rows of one joint FLUX.1 sequence: positive text, then the image, then the negative text NAG
+/// appends. Without NAG the negative span is empty and the order is the stock `[text, image]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct JointRows {
+    /// Positive caption rows.
+    pub(crate) positive: usize,
+    /// Generated image rows.
+    pub(crate) image: usize,
+    /// Negative caption rows (0 without NAG).
+    pub(crate) negative: usize,
+}
+
+impl JointRows {
+    /// The NAG declaration of these rows. Pooled text and timestep modulation stay positive.
+    pub(crate) fn nag_layout(self) -> candle_gen::gen_core::Result<NagLayout> {
+        NagLayout::joint([
+            NagSpan::positive(self.positive),
+            NagSpan::target(self.image),
+            NagSpan::negative(self.negative),
+        ])
+    }
+
+    /// `[text, image]` -> `[positive text, image, negative text]` along `axis`. The text stream keeps
+    /// both captions as `[positive, negative]`.
+    pub(crate) fn pack(self, text: &Tensor, image: &Tensor, axis: usize) -> Result<Tensor> {
+        if self.negative == 0 {
+            return Tensor::cat(&[text, image], axis);
         }
-        None => {
-            let x = scaled_dot_product_attention_planned(&q, &k, v, plan)?;
-            Ok(x.transpose(1, 2)?.flatten_from(2)?)
+        Tensor::cat(
+            &[
+                &text.narrow(axis, 0, self.positive)?,
+                image,
+                &text.narrow(axis, self.positive, self.negative)?,
+            ],
+            axis,
+        )
+    }
+
+    /// Inverse of [`Self::pack`]: `(text, image)`.
+    pub(crate) fn unpack(self, joint: &Tensor, axis: usize) -> Result<(Tensor, Tensor)> {
+        let image = joint.narrow(axis, self.positive, self.image)?;
+        let text = if self.negative == 0 {
+            joint.narrow(axis, 0, self.positive)?
+        } else {
+            Tensor::cat(
+                &[
+                    &joint.narrow(axis, 0, self.positive)?,
+                    &joint.narrow(axis, self.positive + self.image, self.negative)?,
+                ],
+                axis,
+            )?
+        };
+        Ok((text, image))
+    }
+}
+
+/// Negative caption NAG binds to one FLUX.1 denoise geometry. Built once per geometry by
+/// [`FluxDit::bind_nag`]; pooled CLIP stays the positive prompt's.
+#[derive(Clone)]
+pub struct PreparedNag {
+    /// Raw negative T5 rows `[B, Ln, 4096]`, projected with the positive caption.
+    negative: Tensor,
+    /// RoPE table of the packed `[positive text, image, negative text]` rows.
+    pe: Tensor,
+    rows: JointRows,
+    layout: NagLayout,
+    config: NagConfig,
+}
+
+impl PreparedNag {
+    fn attn(&self) -> AttnNag<'_> {
+        AttnNag {
+            layout: &self.layout,
+            config: &self.config,
         }
     }
 }
@@ -299,6 +399,8 @@ pub(crate) struct PreparedConditioning {
     pub(crate) txt_ids_dtype: DType,
     pub(crate) device: candle_core::DeviceLocation,
     pub(crate) pe: Tensor,
+    /// The negative caption of active NAG, bound to the same geometry.
+    nag: Option<PreparedNag>,
 }
 
 impl PreparedConditioning {
@@ -321,7 +423,15 @@ impl PreparedConditioning {
             txt_ids_dtype: text_ids.dtype(),
             device: image.device().location(),
             pe,
+            nag: None,
         }
+    }
+
+    /// Attach the NAG binding of this geometry ([`FluxDit::bind_nag`]); `None` keeps the ordinary
+    /// forward.
+    pub(crate) fn with_nag(mut self, nag: Option<PreparedNag>) -> Self {
+        self.nag = nag;
+        self
     }
 
     pub(crate) fn validate(
@@ -819,7 +929,8 @@ impl DoubleStreamBlock {
         pe: &Tensor,
         extra_kv: Option<&DecoupledKvPayload>,
         plan: AttentionPlan<'_>,
-        perturb_image: bool,
+        rows: JointRows,
+        guidance: JointGuidance<'_>,
     ) -> candle_gen::Result<(Tensor, Tensor)> {
         let [image_attn, image_mlp] = modulation(&self.image.modulation, embedding)?;
         let [text_attn, text_mlp] = modulation(&self.text.modulation, embedding)?;
@@ -847,23 +958,13 @@ impl DoubleStreamBlock {
             None => (None, None),
         };
         let (text_q, text_k, text_v) = self.text.qkv(text, &text_attn, self.dims)?;
-        let q = Tensor::cat(&[text_q, image_q], 2)?;
-        let k = Tensor::cat(&[text_k, image_k], 2)?;
-        let v = Tensor::cat(&[text_v, image_v], 2)?;
-        let text_len = text.dim(1)?;
-        let (text_attention, image_attention) = if perturb_image && self.layout == Layout::Diffusers
-        {
-            let q = apply_rope(&q, pe)?.contiguous()?;
-            let k = apply_rope(&k, pe)?.contiguous()?;
-            pag_joint_attention_post_rope(&q, &k, &v, text_len, plan)?
-        } else {
-            let out =
-                attention_planned_pag(&q, &k, &v, pe, plan, perturb_image.then_some(text_len))?;
-            (
-                out.narrow(1, 0, text_len)?,
-                out.narrow(1, text_len, image.dim(1)?)?,
-            )
-        };
+        // `[positive text, image, negative text]`; the stock `[text, image]` without NAG.
+        let q = rows.pack(&text_q, &image_q, 2)?;
+        let k = rows.pack(&text_k, &image_k, 2)?;
+        let v = rows.pack(&text_v, &image_v, 2)?;
+        drop((text_q, text_k, text_v, image_k, image_v));
+        let out = attention_planned(&q, &k, &v, pe, plan, guidance)?;
+        let (text_attention, image_attention) = rows.unpack(&out, 1)?;
 
         let image = self
             .image
@@ -995,7 +1096,7 @@ impl SingleStreamBlock {
         embedding: &Tensor,
         pe: &Tensor,
         plan: AttentionPlan<'_>,
-        pag_text_len: Option<usize>,
+        guidance: JointGuidance<'_>,
     ) -> candle_gen::Result<Tensor> {
         let [modulation] = modulation(&self.modulation, embedding)?;
         let normed = modulation.norm_scale_shift(&self.pre_norm, hidden)?;
@@ -1016,7 +1117,7 @@ impl SingleStreamBlock {
                 SingleMlp::Split(&projections.mlp, &normed),
             ),
         };
-        let attention = attention_planned_pag(&q, &k, &v, pe, plan, pag_text_len)?;
+        let attention = attention_planned(&q, &k, &v, pe, plan, guidance)?;
         let out = self
             .output
             .forward(&Tensor::cat(&[attention, mlp.activate()?], 2)?)?;
@@ -1458,6 +1559,47 @@ impl FluxDit {
         Ok(prepared)
     }
 
+    /// Bind the negative caption of active NAG to one denoise geometry: `negative` is the raw T5
+    /// output of the negative prompt. FLUX.1 caption ids are all zero, so the negative rows rotate
+    /// exactly as they would alone and the image positions stay the positive pass's.
+    pub fn bind_nag(
+        &self,
+        image_ids: &Tensor,
+        text_ids: &Tensor,
+        negative: &Tensor,
+        config: &NagConfig,
+    ) -> candle_gen::Result<PreparedNag> {
+        let (batch, positive, axes) = text_ids.dims3()?;
+        let negative = match negative.dim(0)? {
+            b if b == batch => negative.clone(),
+            1 => negative.repeat(batch)?,
+            b => {
+                return Err(candle_gen::CandleError::Msg(format!(
+                    "flux: negative caption batch {b} does not match {batch}"
+                )))
+            }
+        };
+        let negative_rows = negative.dim(1)?;
+        let negative_ids = Tensor::zeros(
+            (batch, negative_rows, axes),
+            text_ids.dtype(),
+            text_ids.device(),
+        )?;
+        let rows = JointRows {
+            positive,
+            image: image_ids.dim(1)?,
+            negative: negative_rows,
+        };
+        let pe = Tensor::cat(&[text_ids, image_ids, &negative_ids], 1)?.apply(&self.pe_embedder)?;
+        Ok(PreparedNag {
+            negative,
+            pe,
+            rows,
+            layout: rows.nag_layout()?,
+            config: config.clone(),
+        })
+    }
+
     pub fn num_double_blocks(&self) -> usize {
         self.double.len()
     }
@@ -1593,6 +1735,7 @@ impl FluxDit {
             cancel,
             None,
             None,
+            None,
         )
     }
 
@@ -1669,6 +1812,7 @@ impl FluxDit {
             cancel,
             Some(prepared),
             pag_layers,
+            None,
         )
     }
 
@@ -1715,6 +1859,7 @@ impl FluxDit {
             &CancelFlag::default(),
             None,
             None,
+            None,
         )
         .map_err(|error| match error {
             candle_gen::CandleError::Candle(error) => error,
@@ -1737,6 +1882,7 @@ impl FluxDit {
         transformer_window: usize,
         cancel: &CancelFlag,
         pag_layers: Option<&[u32]>,
+        nag: Option<&PreparedNag>,
     ) -> candle_gen::Result<Tensor> {
         self.forward_core(
             img,
@@ -1754,6 +1900,7 @@ impl FluxDit {
             cancel,
             None,
             pag_layers,
+            nag,
         )
     }
 
@@ -1804,6 +1951,7 @@ impl FluxDit {
             )),
             usize::MAX,
             &CancelFlag::default(),
+            None,
             None,
             None,
         )
@@ -1879,6 +2027,7 @@ impl FluxDit {
             cancel,
             None,
             pag_layers,
+            None,
         )
     }
 
@@ -1902,7 +2051,14 @@ impl FluxDit {
         cancel: &CancelFlag,
         prepared: Option<&PreparedConditioning>,
         pag_layers: Option<&[u32]>,
+        nag: Option<&PreparedNag>,
     ) -> candle_gen::Result<Tensor> {
+        let nag = nag.or_else(|| prepared.and_then(|prepared| prepared.nag.as_ref()));
+        if nag.is_some() && pag_layers.is_some_and(|layers| !layers.is_empty()) {
+            return Err(candle_gen::CandleError::Unsupported(
+                "flux: NAG cannot be combined with active PAG".into(),
+            ));
+        }
         if prepared.is_some_and(|prepared| prepared.layout != Some(self.layout)) {
             return Err(candle_gen::CandleError::Msg(
                 "flux: prepared conditioning belongs to another DiT variant".into(),
@@ -1918,11 +2074,27 @@ impl FluxDit {
                 }
             }
         }
-        let compute_pe = || self.prepare_pe(image, image_ids, text, text_ids, prepared);
+        let compute_pe = || -> candle_gen::Result<Tensor> {
+            match (nag, prepared) {
+                (Some(nag), Some(prepared)) => {
+                    prepared.validate(image, image_ids, text, text_ids)?;
+                    Ok(nag.pe.clone())
+                }
+                (Some(nag), None) => Ok(nag.pe.clone()),
+                (None, _) => self.prepare_pe(image, image_ids, text, text_ids, prepared),
+            }
+        };
+        // NAG projects the negative caption with the positive one: the text stream holds
+        // `[positive, negative]` rows from here on.
+        let packed_text = match nag {
+            Some(nag) => Some(Tensor::cat(&[text, &nag.negative], 1)?),
+            None => None,
+        };
+        let text_in = packed_text.as_ref().unwrap_or(text);
         let (pe, image_hidden, text_hidden, timestep_dtype, control_dtype) = match self.layout {
             Layout::Bfl => {
                 let pe = compute_pe()?;
-                let text_hidden = self.text.forward(text)?;
+                let text_hidden = self.text.forward(text_in)?;
                 let image_hidden = self.image.forward(image)?;
                 (
                     Some(pe),
@@ -1934,7 +2106,7 @@ impl FluxDit {
             }
             Layout::Diffusers => {
                 let image_hidden = self.image.forward(image)?;
-                let text_hidden = self.text.forward(text)?;
+                let text_hidden = self.text.forward(text_in)?;
                 let control_dtype = image_hidden.dtype();
                 (
                     None,
@@ -1987,6 +2159,24 @@ impl FluxDit {
 
         let text_len = text_hidden.dim(1)?;
         let image_len = image_hidden.dim(1)?;
+        let rows = match nag {
+            Some(nag) => {
+                if nag.rows.positive + nag.rows.negative != text_len || nag.rows.image != image_len
+                {
+                    return Err(candle_gen::CandleError::Msg(format!(
+                        "flux: NAG rows {:?} do not match {text_len} text and {image_len} image rows",
+                        nag.rows
+                    )));
+                }
+                nag.rows
+            }
+            None => JointRows {
+                positive: text_len,
+                image: image_len,
+                negative: 0,
+            },
+        };
+        let nag_attn = nag.map(PreparedNag::attn);
         let mut stack_config = BlockStackConfig::resident_default().with_cancel_per_block(true);
         if let Some(layers) = pag_layers.filter(|layers| !layers.is_empty()) {
             stack_config = stack_config.with_branch(BranchKind::Pag).with_perturbation(
@@ -2034,7 +2224,12 @@ impl FluxDit {
                             &pe,
                             None,
                             attention_plan,
-                            ctx.perturbation.is_active(),
+                            rows,
+                            JointGuidance::for_block(
+                                nag_attn,
+                                ctx.perturbation.is_active(),
+                                text_len,
+                            ),
                         )
                     },
                 )?
@@ -2062,14 +2257,19 @@ impl FluxDit {
                             &pe,
                             kv.map(|p| &p.payload),
                             attention_plan,
-                            ctx.perturbation.is_active(),
+                            rows,
+                            JointGuidance::for_block(
+                                nag_attn,
+                                ctx.perturbation.is_active(),
+                                text_len,
+                            ),
                         )
                     },
                 )?
             }
         };
 
-        let joint = Tensor::cat(&[&text, &image], 1)?;
+        let joint = rows.pack(&text, &image, 1)?;
         let joint = if self.single.len() == 0 {
             joint
         } else {
@@ -2108,7 +2308,11 @@ impl FluxDit {
                             &embedding,
                             &pe,
                             attention_plan,
-                            ctx.perturbation.is_active().then_some(text_len),
+                            JointGuidance::for_block(
+                                nag_attn,
+                                ctx.perturbation.is_active(),
+                                text_len,
+                            ),
                         )
                     },
                 )?
@@ -2119,11 +2323,10 @@ impl FluxDit {
                         if let Some(injector) =
                             injector.filter(|injector| injector.injects_after_single(index))
                         {
-                            let image = joint.narrow(1, text_len, image_len)?;
+                            let (text, image) = rows.unpack(&joint, 1)?;
                             if let Some(residual) = injector.after_single(index, &image)? {
                                 let image = (image + residual.to_dtype(joint.dtype())?)?;
-                                let text = joint.narrow(1, 0, text_len)?;
-                                joint = Tensor::cat(&[&text, &image], 1)?;
+                                joint = rows.pack(&text, &image, 1)?;
                             }
                         }
                         Ok(joint)
@@ -2145,15 +2348,19 @@ impl FluxDit {
                             &embedding,
                             &pe,
                             attention_plan,
-                            ctx.perturbation.is_active().then_some(text_len),
+                            JointGuidance::for_block(
+                                nag_attn,
+                                ctx.perturbation.is_active(),
+                                text_len,
+                            ),
                         )
                     },
                 )?
             }
         };
         let image = match self.layout {
-            Layout::Bfl => joint.i((.., text_len..))?,
-            Layout::Diffusers => joint.narrow(1, text_len, image_len)?,
+            Layout::Bfl if rows.negative == 0 => joint.i((.., text_len..))?,
+            _ => joint.narrow(1, rows.positive, image_len)?,
         };
         Ok(self.output.forward(&image, &embedding)?)
     }
@@ -2977,6 +3184,7 @@ mod diffusers_tests {
                 1,
                 &cancel,
                 None,
+                None,
             )
             .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
         let actual = streamed
@@ -2993,11 +3201,105 @@ mod diffusers_tests {
                 1,
                 &cancel,
                 None,
+                None,
             )
             .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
         assert_eq!(expected.to_vec3::<f32>()?, actual.to_vec3::<f32>()?);
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::diffusers_tests::streamed_injected_window_one_matches_resident_across_both_namespaces");
+        Ok(())
+    }
+
+    /// NAG through the whole FLUX.1 DiT (SW-7518): a negative caption equal to the prompt reproduces
+    /// the unguided render, a distinct one moves it, window-one streaming keeps the guided render
+    /// bit-identical, and NAG with active PAG is refused. The post-block injector (PuLID's seam) runs
+    /// in every case.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_identical_caption_reproduces_the_unguided_render_and_a_distinct_one_guides() -> Result<()>
+    {
+        let dev = Device::Cpu;
+        let (resident, streamed) = randomized_tiny_dit_pair(&dev)?;
+        let (b, img_seq, txt_seq) = (1usize, 4usize, 3usize);
+        let img = Tensor::randn(0f32, 1f32, (b, img_seq, 64), &dev)?;
+        let txt = Tensor::randn(0f32, 1f32, (b, txt_seq, 4096), &dev)?;
+        let negative = Tensor::randn(0f32, 1f32, (b, 2, 4096), &dev)?;
+        let pooled = Tensor::randn(0f32, 1f32, (b, 768), &dev)?;
+        let img_ids = Tensor::zeros((b, img_seq, 3), DType::F32, &dev)?;
+        let txt_ids = Tensor::zeros((b, txt_seq, 3), DType::F32, &dev)?;
+        let ts = Tensor::full(0.5f32, b, &dev)?;
+        let guidance = Tensor::full(3.5f32, b, &dev)?;
+        let injector = StubInjector {
+            after_double_idx: 1,
+            after_single_idx: 0,
+            value: 0.5,
+        };
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let run = |dit: &FluxDit,
+                   window: usize,
+                   pag: Option<&[u32]>,
+                   nag: Option<&PreparedNag>|
+         -> candle_gen::Result<Tensor> {
+            dit.forward_injected_with_memory_pag(
+                &img,
+                &img_ids,
+                &txt,
+                &txt_ids,
+                &ts,
+                &pooled,
+                Some(&guidance),
+                Some(&injector),
+                AttentionPlan::budgeted(AttentionBudget::from_score_elements(u64::MAX, false)),
+                window,
+                &cancel,
+                pag,
+                nag,
+            )
+        };
+        let to_candle =
+            |error: candle_gen::CandleError| candle_gen::candle_core::Error::Msg(error.to_string());
+        let config = NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let unguided = run(&resident, usize::MAX, None, None).map_err(to_candle)?;
+        let same = resident
+            .bind_nag(&img_ids, &txt_ids, &txt, &config)
+            .map_err(to_candle)?;
+        let identical = run(&resident, usize::MAX, None, Some(&same)).map_err(to_candle)?;
+        let drift = (&identical - &unguided)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(drift < 1e-4, "identical negative caption drifted {drift}");
+
+        let bound = resident
+            .bind_nag(&img_ids, &txt_ids, &negative, &config)
+            .map_err(to_candle)?;
+        let guided = run(&resident, usize::MAX, None, Some(&bound)).map_err(to_candle)?;
+        assert_eq!(guided.dims(), unguided.dims());
+        let moved = (&guided - &unguided)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        eprintln!("FLUX1_NAG drift={drift:e} moved={moved:e}");
+        assert!(
+            moved > 100.0 * drift.max(f32::EPSILON),
+            "a distinct negative caption must guide: moved {moved}, identical drift {drift}"
+        );
+
+        let streamed_guided = run(&streamed, 1, None, Some(&bound)).map_err(to_candle)?;
+        assert_eq!(guided.to_vec3::<f32>()?, streamed_guided.to_vec3::<f32>()?);
+        // Unguided output is unchanged by a binding that is never passed.
+        assert_eq!(
+            unguided.to_vec3::<f32>()?,
+            run(&resident, usize::MAX, None, None)
+                .map_err(to_candle)?
+                .to_vec3::<f32>()?
+        );
+        assert!(run(&resident, usize::MAX, Some(&[0]), Some(&bound)).is_err());
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::diffusers_tests::nag_identical_caption_reproduces_the_unguided_render_and_a_distinct_one_guides");
         Ok(())
     }
 
@@ -3208,6 +3510,7 @@ mod diffusers_tests {
                 AttentionPlan::budgeted(AttentionBudget::from_score_elements(u64::MAX, false)),
                 1,
                 &cancel,
+                None,
                 None,
             )
             .expect_err("cancel after block zero must stop the next window");
@@ -4064,5 +4367,252 @@ mod sw6129_adaln_route_tests {
         bfl.validate().expect("valid BFL FLUX.1 layout");
         assert_eq!(bfl.groups[0].weight_prefix, "double_blocks.");
         assert_eq!(bfl.groups[1].weight_prefix, "single_blocks.");
+    }
+}
+
+/// SW-7518: FLUX.1 joint attention through the shared attention op — the PAG prefix split that
+/// replaced this crate's private one, and the NAG layout this family declares.
+#[cfg(test)]
+mod nag_tests {
+    use super::*;
+
+    /// The private FLUX.1 PAG split this crate carried before SW-7518, kept as the oracle of the
+    /// shared [`AttnPerturbation::PagPrefix`] that replaced it.
+    fn retired_pag_split(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        txt_seq: usize,
+        plan: AttentionPlan<'_>,
+    ) -> candle_gen::Result<Tensor> {
+        let total_seq = v.dim(2)?;
+        let img_seq = total_seq - txt_seq;
+        let q_txt = q.narrow(2, 0, txt_seq)?.contiguous()?;
+        let out_txt = scaled_dot_product_attention_planned(&q_txt, k, v, plan)?
+            .transpose(1, 2)?
+            .flatten_from(2)?;
+        let out_img = v
+            .narrow(2, txt_seq, img_seq)?
+            .transpose(1, 2)?
+            .flatten_from(2)?
+            .to_dtype(out_txt.dtype())?;
+        Ok(Tensor::cat(&[&out_txt, &out_img], 1)?)
+    }
+
+    /// Deterministic xorshift values in [-2, 2) (no device RNG).
+    fn values(dims: &[usize], seed: u64) -> Tensor {
+        let n: usize = dims.iter().product();
+        let mut s = seed | 1;
+        let v: Vec<f32> = (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                ((s >> 11) as f64 / (1u64 << 53) as f64 * 4.0 - 2.0) as f32
+            })
+            .collect();
+        Tensor::from_vec(v, dims, &Device::Cpu).unwrap()
+    }
+
+    fn bits(t: &Tensor) -> Vec<u32> {
+        t.to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    }
+
+    fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
+        (a.to_dtype(DType::F32).unwrap() - b.to_dtype(DType::F32).unwrap())
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap()
+    }
+
+    #[test]
+    fn shared_pag_prefix_is_bit_identical_to_the_retired_private_split() {
+        // The CPU backend has no BF16 matmul; F64 covers a second precision.
+        for dtype in [DType::F32, DType::F64] {
+            for (b, h, txt, img, d) in [(1, 2, 3, 5, 8), (2, 3, 7, 16, 16)] {
+                let total = txt + img;
+                let q = values(&[b, h, total, d], 1).to_dtype(dtype).unwrap();
+                let k = values(&[b, h, total, d], 2).to_dtype(dtype).unwrap();
+                let v = values(&[b, h, total, d], 3).to_dtype(dtype).unwrap();
+                // Unbounded and a budget small enough to chunk the score rows.
+                for budget in [u64::MAX, (h * total) as u64] {
+                    let plan = || {
+                        AttentionPlan::budgeted(AttentionBudget::from_score_elements(budget, false))
+                    };
+                    let retired = retired_pag_split(&q, &k, &v, txt, plan()).unwrap();
+                    let shared = joint_attention_post_rope(
+                        &q,
+                        &k,
+                        &v,
+                        plan(),
+                        JointGuidance::Pag { text_rows: txt },
+                    )
+                    .unwrap();
+                    assert_eq!(retired.dims(), shared.dims());
+                    assert_eq!(retired.dtype(), shared.dtype());
+                    assert_eq!(
+                        bits(&retired),
+                        bits(&shared),
+                        "{dtype:?} b{b} h{h} txt{txt} img{img} budget {budget}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn joint_rows_declare_only_the_image_as_target_and_pack_both_captions() {
+        let rows = JointRows {
+            positive: 3,
+            image: 5,
+            negative: 2,
+        };
+        let layout = rows.nag_layout().unwrap();
+        assert_eq!(layout.target_rows(), 5);
+        let text = values(&[1, 5, 4], 7);
+        let image = values(&[1, 5, 4], 8);
+        let joint = rows.pack(&text, &image, 1).unwrap();
+        assert_eq!(joint.dims(), &[1, 10, 4]);
+        assert_eq!(
+            bits(&joint.narrow(1, 0, 3).unwrap()),
+            bits(&text.narrow(1, 0, 3).unwrap())
+        );
+        assert_eq!(bits(&joint.narrow(1, 3, 5).unwrap()), bits(&image));
+        assert_eq!(
+            bits(&joint.narrow(1, 8, 2).unwrap()),
+            bits(&text.narrow(1, 3, 2).unwrap())
+        );
+        let (text_back, image_back) = rows.unpack(&joint, 1).unwrap();
+        assert_eq!(bits(&text_back), bits(&text));
+        assert_eq!(bits(&image_back), bits(&image));
+
+        // Without NAG the packing is the stock `[text, image]`.
+        let plain = JointRows {
+            positive: 5,
+            image: 5,
+            negative: 0,
+        };
+        let stock = Tensor::cat(&[&text, &image], 1).unwrap();
+        assert_eq!(bits(&plain.pack(&text, &image, 1).unwrap()), bits(&stock));
+        let (text_back, image_back) = plain.unpack(&stock, 1).unwrap();
+        assert_eq!(bits(&text_back), bits(&text));
+        assert_eq!(bits(&image_back), bits(&image));
+    }
+
+    #[test]
+    fn nag_attention_guides_only_image_rows_and_each_caption_sees_its_own_branch() {
+        let (b, h, d) = (1usize, 2usize, 8usize);
+        let rows = JointRows {
+            positive: 3,
+            image: 5,
+            negative: 2,
+        };
+        let total = rows.positive + rows.image + rows.negative;
+        let q = values(&[b, h, total, d], 11);
+        let k = values(&[b, h, total, d], 12);
+        let v = values(&[b, h, total, d], 13);
+        let layout = rows.nag_layout().unwrap();
+        let config = NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let plan =
+            || AttentionPlan::budgeted(AttentionBudget::from_score_elements(u64::MAX, false));
+        let guided = joint_attention_post_rope(
+            &q,
+            &k,
+            &v,
+            plan(),
+            JointGuidance::Nag(AttnNag {
+                layout: &layout,
+                config: &config,
+            }),
+        )
+        .unwrap();
+        assert_eq!(guided.dims(), &[b, total, h * d]);
+
+        let branch = |start: usize, len: usize| {
+            let narrow = |t: &Tensor| t.narrow(2, start, len).unwrap().contiguous().unwrap();
+            joint_attention_post_rope(
+                &narrow(&q),
+                &narrow(&k),
+                &narrow(&v),
+                plan(),
+                JointGuidance::Ordinary,
+            )
+            .unwrap()
+        };
+        // Positive caption rows attend over `[positive text, image]` only.
+        let positive = branch(0, rows.positive + rows.image);
+        assert!(
+            max_diff(
+                &guided.narrow(1, 0, rows.positive).unwrap(),
+                &positive.narrow(1, 0, rows.positive).unwrap()
+            ) < 1e-5
+        );
+        // Negative caption rows attend over `[image, negative text]` only.
+        let negative = branch(rows.positive, rows.image + rows.negative);
+        assert!(
+            max_diff(
+                &guided
+                    .narrow(1, rows.positive + rows.image, rows.negative)
+                    .unwrap(),
+                &negative.narrow(1, rows.image, rows.negative).unwrap()
+            ) < 1e-5
+        );
+        // Image rows are guided away from the positive branch.
+        assert!(
+            max_diff(
+                &guided.narrow(1, rows.positive, rows.image).unwrap(),
+                &positive.narrow(1, rows.positive, rows.image).unwrap()
+            ) > 1e-3
+        );
+
+        // A negative caption identical to the prompt leaves the image rows on the positive branch.
+        let mirrored = |t: &Tensor| {
+            let positive_rows = t.narrow(2, 0, rows.positive).unwrap();
+            Tensor::cat(
+                &[
+                    t.narrow(2, 0, rows.positive + rows.image).unwrap(),
+                    positive_rows,
+                ],
+                2,
+            )
+            .unwrap()
+        };
+        let same = JointRows {
+            negative: rows.positive,
+            ..rows
+        };
+        let same_layout = same.nag_layout().unwrap();
+        let unguided = joint_attention_post_rope(
+            &mirrored(&q),
+            &mirrored(&k),
+            &mirrored(&v),
+            plan(),
+            JointGuidance::Nag(AttnNag {
+                layout: &same_layout,
+                config: &config,
+            }),
+        )
+        .unwrap();
+        assert!(
+            max_diff(
+                &unguided.narrow(1, rows.positive, rows.image).unwrap(),
+                &positive.narrow(1, rows.positive, rows.image).unwrap()
+            ) < 1e-5
+        );
     }
 }
