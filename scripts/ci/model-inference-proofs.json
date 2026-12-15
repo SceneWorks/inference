@@ -100467,7 +100467,7 @@
         ],
         "scope": "whole selected source case",
         "required_work": [
-          "Preserve the original OFF/ON/OFF renderer assertions; execute a generated external LoRA ON/OFF through the public adapter reconfiguration interface; verify changed/restored outputs and unchanged immutable base tensor allocation"
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
         ]
       }
     },

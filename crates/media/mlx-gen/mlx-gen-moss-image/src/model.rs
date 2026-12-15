@@ -1005,6 +1005,20 @@ impl MossImage {
         let mut positive = Vec::new();
         let mut negative = Vec::new();
         let mut conditioning = Vec::new();
+        // One NAG negative encode per render; every prompt row reads the same caption.
+        let nag_negative = request
+            .active_nag()
+            .map(|nag| {
+                encoder
+                    .ok_or_else(|| Error::Msg("MOSS text encoder not loaded".into()))?
+                    .encode(
+                        &nag.negative_prompt,
+                        resolved.max_sequence_length,
+                        &request.cancel,
+                    )
+                    .map(|(array, _)| array)
+            })
+            .transpose()?;
         for row in 0..batch {
             check(&request.cancel)?;
             let (pos, pos_receipt) = if let Some(e) = inputs.positive {
@@ -1019,15 +1033,8 @@ impl MossImage {
                     .ok_or_else(|| Error::Msg("MOSS text encoder not loaded".into()))?
                     .encode(text, resolved.max_sequence_length, &request.cancel)?
             };
-            let neg = if let Some(nag) = request.active_nag() {
+            let neg = if let Some(array) = &nag_negative {
                 // A NAG negative: the receipt records CFG conditioning only; `nag` reports it.
-                let (array, _) = encoder
-                    .ok_or_else(|| Error::Msg("MOSS text encoder not loaded".into()))?
-                    .encode(
-                        &nag.negative_prompt,
-                        resolved.max_sequence_length,
-                        &request.cancel,
-                    )?;
                 for _ in 0..request.count {
                     positive.push(pos.clone());
                     negative.push(array.clone());

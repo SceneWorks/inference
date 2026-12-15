@@ -539,14 +539,20 @@ impl MossImageGenerator {
                 )?
             };
             let negative = if let Some(nag) = nag {
-                Some(text_encoder::strings(
+                // One encode per render; every prompt row reads the same negative caption.
+                let once = text_encoder::strings(
                     &self.sources,
                     state.text.as_ref().expect("text loaded"),
-                    &vec![nag.negative_prompt.clone(); positive.rows.len()],
+                    std::slice::from_ref(&nag.negative_prompt),
                     r.max_sequence_length,
                     &self.device,
                     &req.cancel,
-                )?)
+                )?;
+                let rows = positive.rows.len();
+                Some(text_encoder::Conditioning {
+                    rows: vec![once.rows[0].clone(); rows],
+                    receipts: vec![once.receipts[0].clone(); rows],
+                })
             } else if !matches!(r.acceleration, MossImageAcceleration::Dmd(_)) && r.guidance != 1.0
             {
                 Some(if let Some(e) = inputs.negative {
