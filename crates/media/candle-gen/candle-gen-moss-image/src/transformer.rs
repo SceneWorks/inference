@@ -794,6 +794,11 @@ pub(crate) fn nag_edit_negative_ropes(
 /// Text-to-image self-attention on `[B, S, D]` rows `[video, text]`. PAG perturbs the leading
 /// `perturbed_video_len` video rows through the shared op ([`PagSpan::leading`]): they take their
 /// own values, while the text rows attend over every key with [`heads_attention`].
+///
+/// The PAG text rows therefore follow the same precision routing as unperturbed attention,
+/// training scopes included: under autograd or a materialized-attention / streaming-training scope
+/// they take [`heads_attention`]'s training kernels, where the private split retired in SW-F405
+/// always took the budgeted materialized kernel. Outside those scopes the two are bit-identical.
 pub(crate) fn attention_with_pag(
     q: &Tensor,
     k: &Tensor,
@@ -2977,6 +2982,39 @@ mod attention_layout_tests {
                     }
                 }
                 assert!(attention_with_pag(&q, &k, &v, &r, HEADS, Some(SEQUENCE + 1)).is_err());
+
+                // In a materialized-attention (training) scope the PAG text rows take the same
+                // kernel as unperturbed attention, `heads_attention`, and the video rows their
+                // values.
+                let video = 2;
+                let (shared, expected) =
+                    candle_gen::fused_attention::with_materialized_attention(|| {
+                        let (b, s, d) = q.dims3().unwrap();
+                        let qh = rotated_heads(&q, value_dtype, &r, HEADS).unwrap();
+                        let kh = rotated_heads(&k, value_dtype, &r, HEADS).unwrap();
+                        let vh = v
+                            .reshape((b, s, HEADS, d / HEADS))
+                            .unwrap()
+                            .transpose(1, 2)
+                            .unwrap();
+                        let text =
+                            heads_attention(&qh.narrow(2, video, s - video).unwrap(), &kh, &vh)
+                                .unwrap();
+                        let values = vh.narrow(2, 0, video).unwrap().to_dtype(text.dtype());
+                        let expected = Tensor::cat(&[&values.unwrap(), &text], 2)
+                            .unwrap()
+                            .transpose(1, 2)
+                            .unwrap()
+                            .reshape((b, s, d))
+                            .unwrap();
+                        (
+                            attention_with_pag(&q, &k, &v, &r, HEADS, Some(video)).unwrap(),
+                            expected,
+                        )
+                    });
+                let case = format!("scope {batch} {qk_dtype:?}/{value_dtype:?}");
+                assert_eq!(shared.dtype(), expected.dtype(), "{case}");
+                assert_eq!(bits(&shared), bits(&expected), "{case}");
             }
         }
 
