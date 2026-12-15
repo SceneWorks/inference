@@ -23,11 +23,17 @@
 //! what a bf16 GEMM computes (f32 accumulation, one rounding of the result) — the same rule the
 //! sibling `candle-gen-iris` applies ([`gemm_dtype`]).
 
+use candle_gen::attention::{
+    attend_nag, attention_budget_from_usize, AttentionPlan, AttnInputs, AttnPolicy,
+};
 use candle_gen::candle_core::quantized::QMatMul;
 use candle_gen::candle_core::Module as _;
 use candle_gen::candle_core::{DType, Device, Tensor, D};
+use candle_gen::candle_layers::attention::{AttentionOp, AttnPerturbation};
 use candle_gen::candle_nn::ops::softmax_last_dim;
 use candle_gen::candle_nn::VarBuilder;
+use candle_gen::gen_core::nag::{AttnNag, NagLayout};
+use candle_gen::gen_core::NagConfig;
 use candle_gen::rope::{RopeLayout, RopeSpec};
 use candle_gen::{CandleError as Error, Result};
 
@@ -1163,6 +1169,9 @@ pub fn packed_attention(
 /// for each sample `s` with `bounds[s] = (start, end)` and `image_placements[s] = (start, img_end)`,
 /// `Q_image` (`start..img_end`) receives `V_image` directly, while any `[image_cond, text]` suffix
 /// (`img_end..end`) runs normal SDPA over the full sample `(K[start..end], V[start..end])`.
+///
+/// The perturbed image rows lead each sample, so they are the shared
+/// [`AttnPerturbation::PagPrefix`] with an empty attended prefix (every row takes its own `V`).
 pub fn packed_attention_pag(
     q: &Tensor,
     k: &Tensor,
@@ -1174,8 +1183,7 @@ pub fn packed_attention_pag(
     let (_, h, l, d) = q.dims4()?;
     let kernel = DType::F32;
     let prep = |a: &Tensor| -> Result<Tensor> { Ok(to(&to(a, compute)?, kernel)?.contiguous()?) };
-    let (q, k, v_f32) = (prep(q)?, prep(k)?, prep(v)?);
-    let v_compute = to(v, compute)?;
+    let (q, k, v) = (prep(q)?, prep(k)?, prep(v)?);
     let scale = 1.0 / (d as f64).sqrt();
     let slice = |a: &Tensor, a_start: usize, a_end: usize| -> Result<Tensor> {
         if a_start == 0 && a_end == l {
@@ -1191,13 +1199,21 @@ pub fn packed_attention_pag(
         }
         debug_assert_eq!(img_start, start);
         let img_len = img_end - start;
-        let out_img = slice(&v_compute, start, img_end)?
+        let out_img = AttentionOp::attend(
+            AttnInputs::new(
+                &slice(&q, start, img_end)?,
+                &slice(&k, start, img_end)?,
+                &slice(&v, start, img_end)?,
+            ),
+            AttnPolicy::dense().with_perturbation(AttnPerturbation::PagPrefix { prefix_len: 0 }),
+        )?;
+        let out_img = to(&out_img, compute)?
             .transpose(1, 2)?
             .reshape((img_len, h * d))?;
         if end > img_end {
             let q_suffix = slice(&q, img_end, end)?;
             let k_sample = slice(&k, start, end)?;
-            let v_sample = slice(&v_f32, start, end)?;
+            let v_sample = slice(&v, start, end)?;
             let out_suffix = candle_gen::sdpa_budgeted_bhsd(
                 &q_suffix,
                 &k_sample,
@@ -1214,6 +1230,59 @@ pub fn packed_attention_pag(
         } else {
             chunks.push(out_img);
         }
+    }
+    match chunks.len() {
+        0 => Err(Error::Msg(
+            "flux3: packed attention over no tokens (every sample bound is empty)".into(),
+        )),
+        1 => Ok(chunks.pop().expect("one chunk")),
+        _ => Ok(Tensor::cat(&chunks, 0)?),
+    }
+}
+
+/// Normalized attention guidance over FLUX 3 packed `[1, H, L, D]` tokens: one shared NAG call per
+/// sample bound with that sample's declared `layouts[s]` (`[image, image_cond, text, negative
+/// text]`, see [`gen_model_flux3::single_stream_nag_layout`]). Operands and math follow
+/// [`packed_attention`]: compute-dtype operands, f32 attention, one rounding at the output.
+pub fn packed_attention_nag(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    bounds: &[(usize, usize)],
+    layouts: &[NagLayout],
+    config: &NagConfig,
+    compute: DType,
+) -> Result<Tensor> {
+    if layouts.len() != bounds.len() {
+        return Err(Error::Msg(format!(
+            "flux3: NAG needs one layout per sample bound ({} for {})",
+            layouts.len(),
+            bounds.len()
+        )));
+    }
+    let (_, h, _, d) = q.dims4()?;
+    let kernel = DType::F32;
+    let prep = |a: &Tensor| -> Result<Tensor> { Ok(to(&to(a, compute)?, kernel)?.contiguous()?) };
+    let (q, k, v) = (prep(q)?, prep(k)?, prep(v)?);
+    let plan = AttentionPlan::budgeted(attention_budget_from_usize(active_attention_budget()));
+    let mut chunks = Vec::with_capacity(bounds.len());
+    for (&(start, end), layout) in bounds.iter().zip(layouts) {
+        if end <= start {
+            continue;
+        }
+        let narrow =
+            |a: &Tensor| -> Result<Tensor> { Ok(a.narrow(2, start, end - start)?.contiguous()?) };
+        let out = attend_nag(
+            "flux3",
+            AttnInputs::new(&narrow(&q)?, &narrow(&k)?, &narrow(&v)?)
+                .with_nag(AttnNag { layout, config }),
+            AttnPolicy::dense().with_plan(plan),
+        )?;
+        chunks.push(
+            to(&out, compute)?
+                .transpose(1, 2)?
+                .reshape((end - start, h * d))?,
+        );
     }
     match chunks.len() {
         0 => Err(Error::Msg(
@@ -1637,6 +1706,205 @@ mod tests {
             packed_attention(&q, &k, &v, &[(1, 1)], DType::F32),
             Err(Error::Msg(_))
         ));
+    }
+
+    /// The private FLUX 3 PAG split this crate carried before SW-7518, kept verbatim as the oracle
+    /// of the shared [`AttnPerturbation::PagPrefix`] composition that replaced it.
+    fn retired_pag_split(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        bounds: &[(usize, usize)],
+        image_placements: &[(usize, usize)],
+        compute: DType,
+    ) -> Result<Tensor> {
+        let (_, h, l, d) = q.dims4()?;
+        let kernel = DType::F32;
+        let prep =
+            |a: &Tensor| -> Result<Tensor> { Ok(to(&to(a, compute)?, kernel)?.contiguous()?) };
+        let (q, k, v_f32) = (prep(q)?, prep(k)?, prep(v)?);
+        let v_compute = to(v, compute)?;
+        let scale = 1.0 / (d as f64).sqrt();
+        let slice = |a: &Tensor, a_start: usize, a_end: usize| -> Result<Tensor> {
+            if a_start == 0 && a_end == l {
+                Ok(a.clone())
+            } else {
+                Ok(a.narrow(2, a_start, a_end - a_start)?.contiguous()?)
+            }
+        };
+        let mut chunks = Vec::with_capacity(bounds.len());
+        for (&(start, end), &(_, img_end)) in bounds.iter().zip(image_placements) {
+            if end <= start {
+                continue;
+            }
+            let img_len = img_end - start;
+            let out_img = slice(&v_compute, start, img_end)?
+                .transpose(1, 2)?
+                .reshape((img_len, h * d))?;
+            if end > img_end {
+                let out_suffix = candle_gen::sdpa_budgeted_bhsd(
+                    &slice(&q, img_end, end)?,
+                    &slice(&k, start, end)?,
+                    &slice(&v_f32, start, end)?,
+                    scale,
+                    None,
+                    softmax_last_dim,
+                    active_attention_budget(),
+                )?;
+                let out_suffix = to(&out_suffix, compute)?
+                    .transpose(1, 2)?
+                    .reshape((end - img_end, h * d))?;
+                chunks.push(Tensor::cat(&[&out_img, &out_suffix], 0)?);
+            } else {
+                chunks.push(out_img);
+            }
+        }
+        Ok(Tensor::cat(&chunks, 0)?)
+    }
+
+    fn bits(t: &Tensor) -> Vec<u32> {
+        t.to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    }
+
+    #[test]
+    fn shared_pag_prefix_is_bit_identical_to_the_retired_private_split() {
+        let (h, l, d) = (2usize, 12usize, 16usize);
+        let q = seeded(h * l, d, 0.2).reshape((1, h, l, d)).unwrap();
+        let k = seeded(h * l, d, 0.8).reshape((1, h, l, d)).unwrap();
+        let v = seeded(h * l, d, 1.5).reshape((1, h, l, d)).unwrap();
+        // Single stream (image then [image_cond, text]), an empty sample, and the early image
+        // blocks (the whole sample perturbed).
+        type Bounds<'a> = &'a [(usize, usize)];
+        let cases: [(Bounds, Bounds); 3] = [
+            (&[(0, 7), (7, 12)], &[(0, 3), (7, 9)]),
+            (&[(0, 5), (5, 5), (5, 12)], &[(0, 2), (5, 5), (5, 12)]),
+            (&[(0, 6), (6, 12)], &[(0, 6), (6, 12)]),
+        ];
+        for compute in [DType::F32, DType::BF16] {
+            for budget in [None, Some(7)] {
+                for (bounds, placements) in cases {
+                    let (retired, shared) = with_attention_budget(budget, || {
+                        (
+                            retired_pag_split(&q, &k, &v, bounds, placements, compute).unwrap(),
+                            packed_attention_pag(&q, &k, &v, bounds, placements, compute).unwrap(),
+                        )
+                    });
+                    assert_eq!(retired.dims(), shared.dims());
+                    assert_eq!(retired.dtype(), shared.dtype());
+                    assert_eq!(
+                        bits(&retired),
+                        bits(&shared),
+                        "{compute:?} {budget:?} {bounds:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_attention_nag_guides_only_image_rows_and_references_reach_both_branches() {
+        use candle_gen::gen_core::nag::NagSpan;
+        // Two samples: [image 3, image_cond 2, text 2, negative 2] and [image 2, text 2, negative 1].
+        let (h, l, d) = (2usize, 14usize, 8usize);
+        let q = seeded(h * l, d, 0.3).reshape((1, h, l, d)).unwrap();
+        let k = seeded(h * l, d, 0.9).reshape((1, h, l, d)).unwrap();
+        let v = seeded(h * l, d, 1.7).reshape((1, h, l, d)).unwrap();
+        let bounds = [(0, 9), (9, 14)];
+        let layouts = [
+            NagLayout::joint([
+                NagSpan::target(3),
+                NagSpan::shared(2),
+                NagSpan::positive(2),
+                NagSpan::negative(2),
+            ])
+            .unwrap(),
+            NagLayout::joint([
+                NagSpan::target(2),
+                NagSpan::positive(2),
+                NagSpan::negative(1),
+            ])
+            .unwrap(),
+        ];
+        let config = NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let guided =
+            packed_attention_nag(&q, &k, &v, &bounds, &layouts, &config, DType::F32).unwrap();
+        assert_eq!(guided.dims(), &[l, h * d]);
+        // Each branch alone: a sample's rows without the other prompt.
+        let rows = |t: &Tensor, idx: &[usize]| {
+            let idx = Tensor::new(
+                idx.iter().map(|&i| i as u32).collect::<Vec<_>>(),
+                &Device::Cpu,
+            )
+            .unwrap();
+            t.index_select(&idx, 2).unwrap()
+        };
+        let branch = |idx: &[usize]| {
+            packed_attention(
+                &rows(&q, idx),
+                &rows(&k, idx),
+                &rows(&v, idx),
+                &[(0, idx.len())],
+                DType::F32,
+            )
+            .unwrap()
+        };
+        let max_diff = |a: &Tensor, b: &Tensor| {
+            (a - b)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap()
+        };
+        // Sample 0: positive branch [image, image_cond, text], negative branch [image, image_cond,
+        // negative] (the reference rows are keys of both).
+        let positive = branch(&[0, 1, 2, 3, 4, 5, 6]);
+        let negative = branch(&[0, 1, 2, 3, 4, 7, 8]);
+        // Reference and positive-text rows are the positive branch's; negative rows the negative's.
+        assert!(
+            max_diff(
+                &guided.narrow(0, 3, 4).unwrap(),
+                &positive.narrow(0, 3, 4).unwrap()
+            ) < 1e-5
+        );
+        assert!(
+            max_diff(
+                &guided.narrow(0, 7, 2).unwrap(),
+                &negative.narrow(0, 5, 2).unwrap()
+            ) < 1e-5
+        );
+        // Only the image rows are guided.
+        assert!(
+            max_diff(
+                &guided.narrow(0, 0, 3).unwrap(),
+                &positive.narrow(0, 0, 3).unwrap()
+            ) > 1e-4
+        );
+        // Sample 1 never sees sample 0.
+        let positive1 = branch(&[9, 10, 11, 12]);
+        assert!(
+            max_diff(
+                &guided.narrow(0, 11, 2).unwrap(),
+                &positive1.narrow(0, 2, 2).unwrap()
+            ) < 1e-5
+        );
+        // One layout per bound.
+        assert!(
+            packed_attention_nag(&q, &k, &v, &bounds, &layouts[..1], &config, DType::F32).is_err()
+        );
     }
 
     #[test]

@@ -34369,6 +34369,60 @@
     "package": "candle-gen-flux",
     "target": "candle_gen_flux",
     "target_kind": "lib",
+    "fqn": "transformer::diffusers_tests::nag_identical_caption_reproduces_the_unguided_render_and_a_distinct_one_guides",
+    "source": "crates/media/candle-gen/candle-gen-flux/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_flux",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny Flux/BFL/VAE/CLIP/T5/IP/control/linear fixtures and learned preview fit; crates/media/candle-gen/candle-gen-flux/src/transformer.rs::transformer::diffusers_tests::nag_identical_caption_reproduces_the_unguided_render_and_a_distinct_one_guides",
+    "configuration_source": "crates/media/candle-gen/candle-gen-flux/src/transformer.rs::transformer::diffusers_tests::nag_identical_caption_reproduces_the_unguided_render_and_a_distinct_one_guides",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-flux/src/transformer.rs::transformer::diffusers_tests::nag_identical_caption_reproduces_the_unguided_render_and_a_distinct_one_guides/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-flux/src/transformer.rs::transformer::diffusers_tests::nag_identical_caption_reproduces_the_unguided_render_and_a_distinct_one_guides",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-flux",
+    "target": "candle_gen_flux",
+    "target_kind": "lib",
     "fqn": "transformer::diffusers_tests::streamed_window_one_observes_cancel_before_next_block_materialization",
     "source": "crates/media/candle-gen/candle-gen-flux/src/transformer.rs",
     "cargo_target_metadata": {
@@ -38060,6 +38114,60 @@
     "package": "candle-gen-flux2",
     "target": "integration",
     "target_kind": "test",
+    "fqn": "control_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides",
+    "source": "crates/media/candle-gen/candle-gen-flux2/tests/control_parity.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny Flux2 projection/DiT/caption/vision/control models and fitted RGB preview tensors; crates/media/candle-gen/candle-gen-flux2/tests/control_parity.rs::control_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides",
+    "configuration_source": "crates/media/candle-gen/candle-gen-flux2/tests/control_parity.rs::control_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-flux2/tests/control_parity.rs::control_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-flux2/tests/control_parity.rs::control_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-flux2",
+    "target": "integration",
+    "target_kind": "test",
     "fqn": "control_parity::scale_zero_equals_base_forward",
     "source": "crates/media/candle-gen/candle-gen-flux2/tests/control_parity.rs",
     "cargo_target_metadata": {
@@ -40174,6 +40282,74 @@
     "input_contract": {
       "fixture_kind": "external",
       "source_identity": "crates/media/candle-gen/candle-gen-flux3/tests/dit_parity.rs::dit_parity::two_sample_pack_matches_upstream_in_fp32",
+      "requirements": [
+        {
+          "slot": "flux3-source-tensors",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::multi",
+            "candle-core::safetensors::MmapedSafetensors::new",
+            "candle-core::safetensors::load"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-gen-flux3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "dit_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides",
+    "source": "crates/media/candle-gen/candle-gen-flux3/tests/dit_parity.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed FLUX3 miniature source/golden fixtures; crates/media/candle-gen/candle-gen-flux3/tests/dit_parity.rs::dit_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides",
+    "configuration_source": "crates/media/candle-gen/candle-gen-flux3/tests/dit_parity.rs::dit_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Linear/DiT/autoencoder/text/VLM output before host copying; feature-off observer preserves original expression",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_kind": "feature-only",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-flux3/tests/dit_parity.rs::dit_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Complete original assertions, all original loop cases, plus unchanged prerequisite and cancellation/error controls; no early-return or missing-body acceptance"
+        ]
+      }
+    },
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-flux3/tests/dit_parity.rs::dit_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides",
       "requirements": [
         {
           "slot": "flux3-source-tensors",
@@ -188541,6 +188717,41 @@
     }
   },
   {
+    "package": "mlx-gen-flux",
+    "target": "mlx_gen_flux",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::nag_identical_caption_reproduces_the_unguided_render_and_a_distinct_one_guides",
+    "source": "crates/media/mlx-gen/mlx-gen-flux/src/transformer.rs",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "crates/media/mlx-gen/mlx-gen-flux/src/transformer.rs :: source-local seeded full-width FLUX.1 linears (one joint + one single block) and seeded latents/captions",
+    "configuration_source": "original body/helper construction preserved verbatim",
+    "output_contract": "original assertions preserved; actual selected-stream readback; late body completion after required work",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "no_default_features": false,
+    "cargo_target_metadata": {
+      "name": "mlx_gen_flux",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "required_environment": [],
+    "reachable_helper_trace": [
+      "crates/media/mlx-gen/mlx-gen-flux/src/transformer.rs RandomLinears::transformer -> FluxTransformer::forward_injected_memory_windowed_pag"
+    ],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux/src/transformer.rs@sha256:5847b525a0b34e855bab68f125ee35eec119d146155c59e4b8c09e1e9cff9982::transformer::tests::nag_identical_caption_reproduces_the_unguided_render_and_a_distinct_one_guides; positive source lineage from own candidate+case scan",
+      "requirements": []
+    }
+  },
+  {
     "package": "mlx-gen-flux2",
     "target": "integration",
     "target_kind": "test",
@@ -189043,6 +189254,48 @@
     "input_contract": {
       "fixture_kind": "external",
       "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/tests/control_parity.rs::control_parity::scale_nonzero_injects_and_stays_finite@f07beb8114735ad9f26caf2c2599dd680d80af4d98e7c886bcf357677cc7f53b",
+      "requirements": [
+        {
+          "slot": "committed-fixture-consumption",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "mlx-gen-flux2",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "control_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic in-code arrays",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-flux2/tests/control_parity.rs",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/tests/control_parity.rs::control_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides@f07beb8114735ad9f26caf2c2599dd680d80af4d98e7c886bcf357677cc7f53b",
       "requirements": [
         {
           "slot": "committed-fixture-consumption",

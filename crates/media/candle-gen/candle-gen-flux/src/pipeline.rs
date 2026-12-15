@@ -186,6 +186,9 @@ pub(crate) struct Pipeline {
 ///   staging), + a stock diffusers `AutoEncoderKL` fed the dequantized-to-dense VAE weights.
 ///
 /// Both layouts use the shared CLIP-L and T5 graphs with checkpoint-specific loading.
+/// Raw T5 rows and pooled CLIP vector of the prompt, then the raw T5 rows of the NAG negative caption.
+pub(crate) type EncodedPrompt = (Tensor, Tensor, Option<Tensor>);
+
 /// Cloning an enum arm shares the encoders' immutable weights.
 #[derive(Clone)]
 pub(crate) enum Components {
@@ -611,6 +614,7 @@ impl Pipeline {
         run: &RenderRun<'_, '_>,
         dit: &FluxDit,
         state: &State,
+        negative_t5: Option<&Tensor>,
         plan: &RenderPlan,
         seed: u64,
         req: &GenerationRequest,
@@ -623,10 +627,27 @@ impl Pipeline {
         let guidance_t = Tensor::full(plan.guidance(), b_sz, dev)?;
         // Guidance is embedded only on dev; schnell has no guidance projection.
         let guidance = self.variant.supports_guidance().then_some(&guidance_t);
-        let prepared =
-            dit.prepare_conditioning(&state.img, &state.img_ids, &state.txt, &state.txt_ids)?;
-        let pag = crate::descriptor_for(self.variant)
-            .capabilities
+        let capabilities = crate::descriptor_for(self.variant).capabilities;
+        let nag = capabilities.resolve_nag(req).map_err(CandleError::from)?;
+        // Active NAG binds the negative caption to each denoise geometry.
+        let bind_nag = |img_ids: &Tensor| -> Result<Option<crate::transformer::PreparedNag>> {
+            match (nag, negative_t5) {
+                (Some(config), Some(negative)) => Ok(Some(dit.bind_nag(
+                    img_ids,
+                    &state.txt_ids,
+                    negative,
+                    config,
+                )?)),
+                (Some(_), None) => Err(CandleError::Msg(
+                    "flux: active NAG requires the encoded negative caption".into(),
+                )),
+                (None, _) => Ok(None),
+            }
+        };
+        let prepared = dit
+            .prepare_conditioning(&state.img, &state.img_ids, &state.txt, &state.txt_ids)?
+            .with_nag(bind_nag(&state.img_ids)?);
+        let pag = capabilities
             .resolve_pag(self.variant.model_id(), req)
             .map_err(|e| CandleError::Msg(e.to_string()))?;
         candle_gen::execution::policy(
@@ -687,12 +708,14 @@ impl Pipeline {
                             dev,
                         )?;
                         let full_state = State::new(&state.txt, &state.vec, &dummy_full)?;
-                        let full_prepared = dit.prepare_conditioning(
-                            img,
-                            &full_state.img_ids,
-                            &state.txt,
-                            &state.txt_ids,
-                        )?;
+                        let full_prepared = dit
+                            .prepare_conditioning(
+                                img,
+                                &full_state.img_ids,
+                                &state.txt,
+                                &state.txt_ids,
+                            )?
+                            .with_nag(bind_nag(&full_state.img_ids)?);
                         phase1_context = Some((full_state.img_ids, full_prepared));
                     }
                 }
@@ -927,6 +950,21 @@ impl Pipeline {
         })
     }
 
+    /// [`Self::encode_residency`] of the prompt, plus the raw T5 rows of the negative caption when
+    /// NAG is active. The negative pooled CLIP vector is not used: global conditioning stays positive.
+    pub(crate) fn encode_residency_with_negative(
+        &self,
+        tes: &SeqTextEncoders,
+        req: &GenerationRequest,
+    ) -> Result<EncodedPrompt> {
+        let (t5, clip) = self.encode_residency(tes, &req.prompt)?;
+        let negative = req
+            .negative_conditioning_prompt(false)
+            .map(|negative| Ok::<_, CandleError>(self.encode_residency(tes, negative)?.0))
+            .transpose()?;
+        Ok((t5, clip, negative))
+    }
+
     pub(crate) fn encode_residency(
         &self,
         tes: &SeqTextEncoders,
@@ -1155,7 +1193,7 @@ impl Pipeline {
         plan: &RenderPlan,
         run: &RenderRun<'_, '_>,
         heavy: &SeqHeavy,
-        encoded: (Tensor, Tensor),
+        encoded: EncodedPrompt,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Image>> {
         self.variant.resolved_guidance(req.guidance);
@@ -1163,7 +1201,7 @@ impl Pipeline {
         let lat_h = (init_h as usize).div_ceil(16) * 2;
         let lat_w = (init_w as usize).div_ceil(16) * 2;
 
-        let (t5_emb, clip_emb) = encoded;
+        let (t5_emb, clip_emb, negative_t5) = encoded;
         // Resolve the decode seam once for the whole batch. Minting a PiD decoder runs its Gemma
         // caption encode, which is text conditioning: the caller left Conditioning open for a PiD
         // request, and it closes once the caption work has finished on the device.
@@ -1230,6 +1268,7 @@ impl Pipeline {
                     run,
                     &heavy.dit,
                     &state,
+                    negative_t5.as_ref(),
                     plan,
                     seed,
                     req,

@@ -73,6 +73,7 @@ fn real_weight_control() {
         // byte-identical to what this row measured before the field existed.
         preview: candle_gen::gen_core::PreviewSink::default(),
         pag: None,
+        nag: None,
         cancel: CancelFlag::new(),
     };
     let mut noop = |_p: Progress| {};

@@ -11,18 +11,21 @@
 //! a stream); the RoPE is interleaved (see [`crate::pos_embed`]); the timestep fed in is the **scaled
 //! sigma `σ·1000`** and the velocity is applied with a negative `dt` (no negation, in the pipeline).
 
+use candle_gen::attention::{attend_nag, AttnInputs, AttnPolicy};
 use candle_gen::block_stack::{
     BlockGroupKind, BlockGroupLayout, BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout,
     BranchKind, BranchSet, CandleBlockStack, NoopBlockHooks,
 };
 use candle_gen::candle_core::{DType, Device, Result, Tensor, D};
+use candle_gen::candle_layers::attention::{AttentionOp, AttnPerturbation};
 use candle_gen::candle_nn::{ops::softmax_last_dim, rms_norm, Module, RmsNorm, VarBuilder};
 use candle_gen::conditioning::{
     BoundaryRebuildSupport, ConditioningModuleSpec, ControlNetResidualInjector,
     ControlResidualSchedule, ReferenceConcatMode,
 };
 use candle_gen::gen_core::attention_budget::{AttentionBudget, AttentionPlan};
-use candle_gen::gen_core::Quant;
+use candle_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
+use candle_gen::gen_core::{NagConfig, Quant};
 use candle_gen::quant::ComponentFold;
 use candle_gen::rope::GeometryCache;
 use candle_gen::Result as GenResult;
@@ -98,41 +101,172 @@ fn attention(
     Ok(candle_gen::qkv::merge_heads(&o)?)
 }
 
-/// Perturbed-attention guidance over FLUX.2 `[txt, target, ref...]` post-RoPE BHSD tensors:
-/// `Q_txt` (`0..txt_seq`) and `Q_ref` (`txt_seq + target_seq .. q_seq` when present as queries)
-/// run normal SDPA over full `(k, v)`, while `Q_target` (`txt_seq .. txt_seq + target_seq`)
-/// receives `V_target` directly.
-pub(crate) fn pag_joint_attention_bhsd(
+/// How one FLUX.2 joint attention call treats its rows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum JointGuidance<'a> {
+    /// Ordinary joint attention.
+    Ordinary,
+    /// Perturbed-attention guidance over `[txt, target, ref...]` rows: text and reference queries keep
+    /// attention while the `target_rows` after the `text_rows` take their own `V`. The text and target
+    /// rows run through the shared [`AttnPerturbation::PagPrefix`]; reference queries attend as usual.
+    Pag {
+        text_rows: usize,
+        target_rows: usize,
+    },
+    /// Normalized attention guidance over the rows the layout declares.
+    Nag(AttnNag<'a>),
+}
+
+/// Joint attention over post-RoPE `[B,H,S,D]` q/k/v, returning `[B, S, H·D]`.
+pub(crate) fn joint_attention(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
-    txt_seq: usize,
-    target_seq: usize,
     head_dim: usize,
     plan: AttentionPlan<'_>,
+    guidance: JointGuidance<'_>,
 ) -> GenResult<Tensor> {
-    let (b, h, q_seq, d) = q.dims4()?;
-    let scale = (head_dim as f64).powf(-0.5);
-    let q_txt = q.narrow(2, 0, txt_seq)?.contiguous()?;
-    let o_txt = candle_gen::sdpa_planned_bhsd(&q_txt, k, v, scale, None, softmax_last_dim, plan)?
-        .transpose(1, 2)?
-        .reshape((b, txt_seq, h * d))?;
-    let o_target = v
-        .narrow(2, txt_seq, target_seq)?
-        .transpose(1, 2)?
-        .reshape((b, target_seq, h * d))?
-        .to_dtype(o_txt.dtype())?;
-    let target_end = txt_seq + target_seq;
-    if q_seq > target_end {
-        let ref_seq = q_seq - target_end;
-        let q_ref = q.narrow(2, target_end, ref_seq)?.contiguous()?;
-        let o_ref =
-            candle_gen::sdpa_planned_bhsd(&q_ref, k, v, scale, None, softmax_last_dim, plan)?
-                .transpose(1, 2)?
-                .reshape((b, ref_seq, h * d))?;
-        Ok(Tensor::cat(&[&o_txt, &o_target, &o_ref], 1)?)
-    } else {
-        Ok(Tensor::cat(&[&o_txt, &o_target], 1)?)
+    let out = match guidance {
+        JointGuidance::Ordinary => return attention(q, k, v, head_dim, plan),
+        JointGuidance::Pag {
+            text_rows,
+            target_rows,
+        } => {
+            let q_seq = q.dim(2)?;
+            let end = (text_rows + target_rows).min(q_seq);
+            let q_text = q.narrow(2, 0, text_rows)?.contiguous()?;
+            // `[attended text ; V of every later row]`, of which the target rows are kept.
+            let prefix = AttentionOp::attend(
+                AttnInputs::new(&q_text, k, v),
+                AttnPolicy::dense().with_plan(plan).with_perturbation(
+                    AttnPerturbation::PagPrefix {
+                        prefix_len: text_rows,
+                    },
+                ),
+            )?
+            .narrow(2, 0, end)?;
+            if q_seq > end {
+                let q_ref = q.narrow(2, end, q_seq - end)?.contiguous()?;
+                let scale = (head_dim as f64).powf(-0.5);
+                let refs = candle_gen::sdpa_planned_bhsd(
+                    &q_ref,
+                    k,
+                    v,
+                    scale,
+                    None,
+                    softmax_last_dim,
+                    plan,
+                )?;
+                Tensor::cat(&[&prefix, &refs], 2)?
+            } else {
+                prefix
+            }
+        }
+        JointGuidance::Nag(nag) => attend_nag(
+            "flux2",
+            AttnInputs::new(q, k, v).with_nag(nag),
+            AttnPolicy::dense().with_plan(plan),
+        )?,
+    };
+    Ok(candle_gen::qkv::merge_heads(&out)?)
+}
+
+/// The rows of one joint FLUX.2 sequence: positive text, the image stream (the target, then any
+/// reference tokens), then the negative text NAG appends. Without NAG the negative span is empty and
+/// the order is the stock `[txt, img]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct JointRows {
+    /// Positive caption rows.
+    pub(crate) positive: usize,
+    /// Image-stream rows, target then references.
+    pub(crate) image: usize,
+    /// Negative caption rows (0 without NAG).
+    pub(crate) negative: usize,
+}
+
+impl JointRows {
+    /// The stock `[txt, img]` rows.
+    pub(crate) const fn plain(text: usize, image: usize) -> Self {
+        Self {
+            positive: text,
+            image,
+            negative: 0,
+        }
+    }
+
+    /// The NAG declaration of these rows: only the leading `target` image rows are guided; the
+    /// references after them are context of both branches.
+    pub(crate) fn nag_layout(self, target: usize) -> GenResult<NagLayout> {
+        let target = target.min(self.image);
+        Ok(NagLayout::joint([
+            NagSpan::positive(self.positive),
+            NagSpan::target(target),
+            NagSpan::shared(self.image - target),
+            NagSpan::negative(self.negative),
+        ])?)
+    }
+
+    /// `[txt, img]` -> `[positive txt, img, negative txt]` along `axis`; the text stream carries both
+    /// captions as `[positive, negative]`.
+    pub(crate) fn pack(self, text: &Tensor, image: &Tensor, axis: usize) -> Result<Tensor> {
+        if self.negative == 0 {
+            return Tensor::cat(&[text, image], axis);
+        }
+        let positive = text.narrow(axis, 0, self.positive)?;
+        let negative = text.narrow(axis, self.positive, self.negative)?;
+        Tensor::cat(&[&positive, image, &negative], axis)
+    }
+
+    /// Inverse of [`Self::pack`]: `(text, image)`.
+    pub(crate) fn unpack(self, joint: &Tensor, axis: usize) -> Result<(Tensor, Tensor)> {
+        let image = joint.narrow(axis, self.positive, self.image)?;
+        let text = if self.negative == 0 {
+            joint.narrow(axis, 0, self.positive)?
+        } else {
+            Tensor::cat(
+                &[
+                    &joint.narrow(axis, 0, self.positive)?,
+                    &joint.narrow(axis, self.positive + self.image, self.negative)?,
+                ],
+                axis,
+            )?
+        };
+        Ok((text, image))
+    }
+}
+
+/// The negative caption of active NAG for one FLUX.2 forward.
+#[derive(Clone, Copy, Debug)]
+pub struct Flux2Nag<'a> {
+    /// Raw negative caption embeds `[1 | B, Ln, joint]`, embedded with the positive caption.
+    pub negative: &'a Tensor,
+    /// Position ids of the negative caption.
+    pub negative_ids: &'a [[i64; 4]],
+    /// Leading image-stream rows that are generated (the rest are references).
+    pub target_rows: usize,
+    /// The request's NAG settings.
+    pub config: &'a NagConfig,
+}
+
+/// The guided rows of one FLUX.2 forward: the rows, and the NAG declaration when NAG is bound.
+struct BoundRows<'a> {
+    rows: JointRows,
+    nag: Option<(NagLayout, &'a NagConfig)>,
+    text_rows_for_pag: usize,
+}
+
+impl<'a> BoundRows<'a> {
+    /// The attention of one block: NAG when bound, otherwise PAG over `target_rows` when the stack
+    /// perturbs the block.
+    fn guidance(&self, perturb: Option<usize>) -> JointGuidance<'_> {
+        match (&self.nag, perturb) {
+            (Some((layout, config)), _) => JointGuidance::Nag(AttnNag { layout, config }),
+            (None, Some(target_rows)) => JointGuidance::Pag {
+                text_rows: self.text_rows_for_pag,
+                target_rows,
+            },
+            (None, None) => JointGuidance::Ordinary,
+        }
     }
 }
 
@@ -403,10 +537,10 @@ impl DoubleAttention {
         cos: &Tensor,
         sin: &Tensor,
         attention_plan: AttentionPlan<'_>,
-        pag_target_seq: Option<usize>,
+        rows: JointRows,
+        guidance: JointGuidance<'_>,
     ) -> GenResult<(Tensor, Tensor)> {
         let (h, hd) = (self.heads, self.head_dim);
-        let txt_seq = norm_txt.dim(1)?;
 
         // img stream q/k/v
         let iq = to_heads(&self.to_q.forward(norm_img)?, h, hd, Some(&self.norm_q))?;
@@ -427,10 +561,11 @@ impl DoubleAttention {
             Some(&self.norm_added_k),
         )?;
         let tv = to_heads(&self.add_v.forward(norm_txt)?, h, hd, None)?;
-        // Concat [txt, img] along the sequence axis, apply RoPE to the full q/k.
-        let q = Tensor::cat(&[&tq, &iq], 2)?;
-        let k = Tensor::cat(&[&tk, &ik], 2)?;
-        let v = Tensor::cat(&[&tv, &iv], 2)?;
+        // Concat [txt, img] (`[positive, img, negative]` under NAG) along the sequence axis, apply
+        // RoPE to the full q/k.
+        let q = rows.pack(&tq, &iq, 2)?;
+        let k = rows.pack(&tk, &ik, 2)?;
+        let v = rows.pack(&tv, &iv, 2)?;
         let q = Flux2PosEmbed::apply(&q, cos, sin)?;
         let k = Flux2PosEmbed::apply(&k, cos, sin)?;
 
@@ -438,15 +573,9 @@ impl DoubleAttention {
         // This is a fused joint attention over text, target-image, and reference-image tokens.
         // The observer retains its duration only as non-attributable execution context; it must
         // never be presented as isolated reference-K/V runtime.
-        let o = match pag_target_seq {
-            Some(target_seq) => {
-                pag_joint_attention_bhsd(&q, &k, &v, txt_seq, target_seq, hd, attention_plan)?
-            }
-            None => attention(&q, &k, &v, hd, attention_plan)?, // [B, txt_seq+img_seq, inner]
-        };
+        let o = joint_attention(&q, &k, &v, hd, attention_plan, guidance)?; // [B, S, inner]
         crate::sc20686_observer::record_flux_kv_read(campaign_read);
-        let txt_out = o.narrow(1, 0, txt_seq)?;
-        let img_out = o.narrow(1, txt_seq, o.dim(1)? - txt_seq)?;
+        let (txt_out, img_out) = rows.unpack(&o, 1)?;
         let txt_out = self.to_add_out.forward(&txt_out.contiguous()?)?;
         let img_out = self.to_out.forward(&img_out.contiguous()?)?;
         Ok((img_out, txt_out))
@@ -514,7 +643,8 @@ impl DoubleBlock {
         cos: &Tensor,
         sin: &Tensor,
         attention_plan: AttentionPlan<'_>,
-        pag_target_seq: Option<usize>,
+        rows: JointRows,
+        guidance: JointGuidance<'_>,
     ) -> GenResult<(Tensor, Tensor)> {
         let (shift_msa, scale_msa, gate_msa) = &img_mod[0];
         let (shift_mlp, scale_mlp, gate_mlp) = &img_mod[1];
@@ -529,7 +659,8 @@ impl DoubleBlock {
             cos,
             sin,
             attention_plan,
-            pag_target_seq,
+            rows,
+            guidance,
         )?;
         let mut img = gated(img, gate_msa, &img_attn)?;
         let mut txt = gated(txt, c_gate_msa, &txt_attn)?;
@@ -592,7 +723,7 @@ impl SingleBlock {
         cos: &Tensor,
         sin: &Tensor,
         attention_plan: AttentionPlan<'_>,
-        pag: Option<(usize, usize)>,
+        guidance: JointGuidance<'_>,
     ) -> GenResult<Tensor> {
         let (shift, scale, gate) = m;
         let norm = ln_modulate(hidden, scale, shift)?;
@@ -620,18 +751,14 @@ impl SingleBlock {
                 dtype: candle_gen::qkv::RopeDtype::RestoreInput,
             });
         let heads = candle_gen::qkv::prepare(candle_gen::qkv::QkvSource::Packed(&qkv), &spec)?;
-        let attn = match pag {
-            Some((txt_seq, target_seq)) => pag_joint_attention_bhsd(
-                &heads.q,
-                &heads.k,
-                &heads.v,
-                txt_seq,
-                target_seq,
-                self.head_dim,
-                attention_plan,
-            )?,
-            None => attention(&heads.q, &heads.k, &heads.v, self.head_dim, attention_plan)?, // [B,S,inner]
-        };
+        let attn = joint_attention(
+            &heads.q,
+            &heads.k,
+            &heads.v,
+            self.head_dim,
+            attention_plan,
+            guidance,
+        )?; // [B,S,inner]
 
         let mlp = swiglu(&mlp)?; // [B,S,mlp_hidden]
         let cat = Tensor::cat(&[&attn, &mlp], D::Minus1)?;
@@ -1058,9 +1185,12 @@ impl Flux2Transformer {
             transformer_window,
             cancel,
             None,
+            None,
         )
     }
 
+    /// [`Self::forward_with_memory`] with PAG `(layers, target rows)`, or active NAG (which refuses
+    /// active PAG).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_with_memory_pag(
         &self,
@@ -1074,6 +1204,7 @@ impl Flux2Transformer {
         transformer_window: usize,
         cancel: &candle_gen::gen_core::CancelFlag,
         pag: Option<(&[u32], usize)>,
+        nag: Option<Flux2Nag<'_>>,
     ) -> GenResult<Tensor> {
         self.forward_inner(
             hidden_states,
@@ -1087,6 +1218,7 @@ impl Flux2Transformer {
             transformer_window,
             cancel,
             pag,
+            nag,
         )
     }
 
@@ -1150,9 +1282,12 @@ impl Flux2Transformer {
             transformer_window,
             cancel,
             None,
+            None,
         )
     }
 
+    /// [`Self::forward_with_control_memory`] with PAG layers, or active NAG (which refuses active
+    /// PAG). The control branch reads the positive caption only.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_with_control_memory_pag(
         &self,
@@ -1167,6 +1302,7 @@ impl Flux2Transformer {
         transformer_window: usize,
         cancel: &candle_gen::gen_core::CancelFlag,
         pag_layers: Option<&[u32]>,
+        nag: Option<Flux2Nag<'_>>,
     ) -> GenResult<Tensor> {
         let target_seq = hidden_states.dim(1)?;
         self.forward_inner(
@@ -1181,7 +1317,99 @@ impl Flux2Transformer {
             transformer_window,
             cancel,
             pag_layers.map(|layers| (layers, target_seq)),
+            nag,
         )
+    }
+
+    /// Embed the caption stream and build the RoPE tables of one forward, binding active NAG: the
+    /// negative caption joins the text stream as `[positive, negative]` and its RoPE rows follow the
+    /// image's. Returns `(txt, cos, sin, rows)`.
+    #[allow(clippy::type_complexity)]
+    fn bind_rows<'a>(
+        &self,
+        img: &Tensor,
+        encoder_hidden_states: &Tensor,
+        img_ids: &[[i64; 4]],
+        txt_ids: &[[i64; 4]],
+        nag: Option<Flux2Nag<'a>>,
+        pag_active: bool,
+    ) -> GenResult<(Tensor, Tensor, Tensor, BoundRows<'a>)> {
+        let txt = self
+            .context_embedder
+            .forward(&encoder_hidden_states.to_dtype(DType::F32)?)?;
+        // RoPE table over the [txt, img] sequence. Step-invariant (fixed ids), so cached per render
+        // and reused across every step / CFG pass (sc-8992).
+        let (cos, sin) = self.rope_tables(img_ids, txt_ids)?;
+        let rows = JointRows::plain(txt.dim(1)?, img.dim(1)?);
+        let Some(nag) = nag else {
+            return Ok((
+                txt,
+                cos,
+                sin,
+                BoundRows {
+                    rows,
+                    nag: None,
+                    text_rows_for_pag: rows.positive,
+                },
+            ));
+        };
+        if pag_active {
+            return Err(candle_gen::CandleError::Unsupported(
+                "flux2: NAG cannot be combined with active PAG".into(),
+            ));
+        }
+        let (batch, negative_rows, width) = nag.negative.dims3()?;
+        if negative_rows != nag.negative_ids.len() {
+            return Err(candle_gen::CandleError::Msg(format!(
+                "flux2: NAG negative caption has {negative_rows} rows but {} position ids",
+                nag.negative_ids.len()
+            )));
+        }
+        let negative = nag.negative.to_dtype(DType::F32)?;
+        let negative = if batch == txt.dim(0)? {
+            negative
+        } else {
+            negative
+                .broadcast_as((txt.dim(0)?, negative_rows, width))?
+                .contiguous()?
+        };
+        let negative = self.context_embedder.forward(&negative)?;
+        let (negative_cos, negative_sin) =
+            self.pos_embed.cos_sin(nag.negative_ids, &self.device)?;
+        let rows = JointRows {
+            negative: negative_rows,
+            ..rows
+        };
+        let layout = rows.nag_layout(nag.target_rows)?;
+        Ok((
+            Tensor::cat(&[&txt, &negative], 1)?,
+            Tensor::cat(&[&cos, &negative_cos], 0)?,
+            Tensor::cat(&[&sin, &negative_sin], 0)?,
+            BoundRows {
+                rows,
+                nag: Some((layout, nag.config)),
+                text_rows_for_pag: rows.positive,
+            },
+        ))
+    }
+
+    /// The control branch's view of a bound forward: the positive caption and its stock RoPE rows.
+    fn control_view(
+        bound: &BoundRows<'_>,
+        txt: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        if bound.nag.is_none() {
+            return Ok((txt.clone(), cos.clone(), sin.clone()));
+        }
+        let rows = bound.rows;
+        let stock = rows.positive + rows.image;
+        Ok((
+            txt.narrow(1, 0, rows.positive)?,
+            cos.narrow(0, 0, stock)?,
+            sin.narrow(0, 0, stock)?,
+        ))
     }
 
     /// Shared body behind [`forward`](Self::forward) and [`forward_with_control`](Self::forward_with_control).
@@ -1202,6 +1430,7 @@ impl Flux2Transformer {
         transformer_window: usize,
         cancel: &candle_gen::gen_core::CancelFlag,
         pag: Option<(&[u32], usize)>,
+        nag: Option<Flux2Nag<'_>>,
     ) -> GenResult<Tensor> {
         if matches!(self.blocks, Flux2Blocks::Streamed { .. }) {
             return self.forward_streamed_inner(
@@ -1216,19 +1445,22 @@ impl Flux2Transformer {
                 transformer_window,
                 cancel,
                 pag,
+                nag,
             );
         }
         let temb = self.time_embed.forward(timestep, guidance, &self.device)?;
         let img = self
             .x_embedder
             .forward(&hidden_states.to_dtype(DType::F32)?)?;
-        let txt = self
-            .context_embedder
-            .forward(&encoder_hidden_states.to_dtype(DType::F32)?)?;
-
-        // RoPE table over the [txt, img] sequence. Step-invariant (fixed ids), so cached per render
-        // and reused across every step / CFG pass (sc-8992).
-        let (cos, sin) = self.rope_tables(img_ids, txt_ids)?;
+        let pag_active = pag.is_some_and(|(layers, _)| !layers.is_empty());
+        let (txt, cos, sin, bound) = self.bind_rows(
+            &img,
+            encoder_hidden_states,
+            img_ids,
+            txt_ids,
+            nag,
+            pag_active,
+        )?;
 
         let img_mod = self.mod_img.forward(&temb)?;
         let txt_mod = self.mod_txt.forward(&temb)?;
@@ -1237,14 +1469,15 @@ impl Flux2Transformer {
         // before the base double-block loop (the fork's `forward_control`), then injected per block.
         let ctrl_injector = match control {
             Some((branch, cc, scale)) => {
+                let (ctrl_txt, ctrl_cos, ctrl_sin) = Self::control_view(&bound, &txt, &cos, &sin)?;
                 let hints = branch.forward_control(
                     &img,
-                    &txt,
+                    &ctrl_txt,
                     cc,
                     &img_mod,
                     &txt_mod,
-                    &cos,
-                    &sin,
+                    &ctrl_cos,
+                    &ctrl_sin,
                     attention_plan,
                 )?;
                 ControlNetResidualInjector::new(
@@ -1293,7 +1526,8 @@ impl Flux2Transformer {
                 &cos,
                 &sin,
                 attention_plan,
-                ctx.perturbation.is_active().then_some(target_seq),
+                bound.rows,
+                bound.guidance(ctx.perturbation.is_active().then_some(target_seq)),
             )
         };
         let mut step_cache_hooks =
@@ -1317,8 +1551,7 @@ impl Flux2Transformer {
         let img_out = if step_cache_hooks.was_skipped() {
             img
         } else {
-            let txt_seq = txt.dim(1)?;
-            let hidden = Tensor::cat(&[&txt, &img], 1)?;
+            let hidden = bound.rows.pack(&txt, &img, 1)?;
             let single_mod = self.mod_single.forward(&temb)?;
             let hidden = match (&stack, single_group) {
                 (Some(stack), Some(single_group)) => {
@@ -1336,9 +1569,7 @@ impl Flux2Transformer {
                                 &cos,
                                 &sin,
                                 attention_plan,
-                                ctx.perturbation
-                                    .is_active()
-                                    .then_some((txt_seq, target_seq)),
+                                bound.guidance(ctx.perturbation.is_active().then_some(target_seq)),
                             )
                         },
                     )?;
@@ -1347,8 +1578,7 @@ impl Flux2Transformer {
                 _ => hidden,
             };
 
-            let img_seq = hidden.dim(1)? - txt_seq;
-            let img_out = hidden.narrow(1, txt_seq, img_seq)?;
+            let img_out = hidden.narrow(1, bound.rows.positive, bound.rows.image)?;
             step_cache_hooks.capture_final(&img_out)?;
             img_out
         };
@@ -1370,6 +1600,7 @@ impl Flux2Transformer {
         transformer_window: usize,
         cancel: &candle_gen::gen_core::CancelFlag,
         pag: Option<(&[u32], usize)>,
+        nag: Option<Flux2Nag<'_>>,
     ) -> GenResult<Tensor> {
         let Flux2Blocks::Streamed {
             weights,
@@ -1384,22 +1615,28 @@ impl Flux2Transformer {
         let img = self
             .x_embedder
             .forward(&hidden_states.to_dtype(DType::F32)?)?;
-        let txt = self
-            .context_embedder
-            .forward(&encoder_hidden_states.to_dtype(DType::F32)?)?;
-        let (cos, sin) = self.rope_tables(img_ids, txt_ids)?;
+        let pag_active = pag.is_some_and(|(layers, _)| !layers.is_empty());
+        let (txt, cos, sin, bound) = self.bind_rows(
+            &img,
+            encoder_hidden_states,
+            img_ids,
+            txt_ids,
+            nag,
+            pag_active,
+        )?;
         let img_mod = self.mod_img.forward(&temb)?;
         let txt_mod = self.mod_txt.forward(&temb)?;
         let ctrl_injector = match control {
             Some((branch, cc, scale)) => {
+                let (ctrl_txt, ctrl_cos, ctrl_sin) = Self::control_view(&bound, &txt, &cos, &sin)?;
                 let hints = branch.forward_control(
                     &img,
-                    &txt,
+                    &ctrl_txt,
                     cc,
                     &img_mod,
                     &txt_mod,
-                    &cos,
-                    &sin,
+                    &ctrl_cos,
+                    &ctrl_sin,
                     attention_plan,
                 )?;
                 ControlNetResidualInjector::new(
@@ -1464,7 +1701,8 @@ impl Flux2Transformer {
                             &cos,
                             &sin,
                             attention_plan,
-                            ctx.perturbation.is_active().then_some(target_seq),
+                            bound.rows,
+                            bound.guidance(ctx.perturbation.is_active().then_some(target_seq)),
                         )
                     },
                 )?;
@@ -1476,8 +1714,7 @@ impl Flux2Transformer {
         let img_out = if step_cache_hooks.was_skipped() {
             img
         } else {
-            let txt_seq = txt.dim(1)?;
-            let hidden = Tensor::cat(&[&txt, &img], 1)?;
+            let hidden = bound.rows.pack(&txt, &img, 1)?;
             let single_mod = self.mod_single.forward(&temb)?;
             let hidden = match (&stack, single_group) {
                 (Some(stack), Some(single_group)) => {
@@ -1507,9 +1744,7 @@ impl Flux2Transformer {
                                 &cos,
                                 &sin,
                                 attention_plan,
-                                ctx.perturbation
-                                    .is_active()
-                                    .then_some((txt_seq, target_seq)),
+                                bound.guidance(ctx.perturbation.is_active().then_some(target_seq)),
                             )
                         },
                     )?;
@@ -1517,8 +1752,7 @@ impl Flux2Transformer {
                 }
                 _ => hidden,
             };
-            let img_seq = hidden.dim(1)? - txt_seq;
-            let img_out = hidden.narrow(1, txt_seq, img_seq)?;
+            let img_out = hidden.narrow(1, bound.rows.positive, bound.rows.image)?;
             step_cache_hooks.capture_final(&img_out)?;
             img_out
         };
@@ -1699,10 +1933,18 @@ impl Flux2ControlBranch {
                 c = (&bp.forward(&c)? + img_embed)?;
             }
             // The base double block returns `(txt, img)`; the control image stream is `img` (`new_c`).
-            let (new_txt, new_c) =
-                block
-                    .base
-                    .forward(&c, &txt, img_mod, txt_mod, cos, sin, attention_plan, None)?;
+            let rows = JointRows::plain(txt.dim(1)?, c.dim(1)?);
+            let (new_txt, new_c) = block.base.forward(
+                &c,
+                &txt,
+                img_mod,
+                txt_mod,
+                cos,
+                sin,
+                attention_plan,
+                rows,
+                JointGuidance::Ordinary,
+            )?;
             hints.push(block.after_proj.forward(&new_c)?);
             c = new_c;
             txt = new_txt;
@@ -1787,9 +2029,11 @@ impl Flux2ControlTransformer {
             transformer_window,
             cancel,
             None,
+            None,
         )
     }
 
+    /// [`Self::forward_with_memory`] with PAG layers, or active NAG (which refuses active PAG).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_with_memory_pag(
         &self,
@@ -1805,6 +2049,7 @@ impl Flux2ControlTransformer {
         transformer_window: usize,
         cancel: &candle_gen::gen_core::CancelFlag,
         pag_layers: Option<&[u32]>,
+        nag: Option<Flux2Nag<'_>>,
     ) -> GenResult<Tensor> {
         self.base.forward_with_control_memory_pag(
             hidden_states,
@@ -1818,6 +2063,7 @@ impl Flux2ControlTransformer {
             transformer_window,
             cancel,
             pag_layers,
+            nag,
         )
     }
 }
@@ -1896,52 +2142,247 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pag_joint_attention_perturbs_middle_target_and_preserves_txt_and_ref() {
-        let dev = Device::Cpu;
-        let (b, h, txt_seq, target_seq, ref_seq, d) =
-            (1usize, 2usize, 3usize, 2usize, 3usize, 4usize);
-        let full_seq = txt_seq + target_seq + ref_seq;
-        let q = Tensor::randn(0f32, 1f32, (b, h, full_seq, d), &dev).unwrap();
-        let k = Tensor::randn(0f32, 1f32, (b, h, full_seq, d), &dev).unwrap();
-        let v = Tensor::randn(0f32, 1f32, (b, h, full_seq, d), &dev).unwrap();
-        let plan = AttentionPlan::budgeted(AttentionBudget::from_score_elements(u64::MAX, false));
-
-        let full = attention(&q, &k, &v, d, plan).unwrap();
-        let pag = pag_joint_attention_bhsd(&q, &k, &v, txt_seq, target_seq, d, plan).unwrap();
-        assert_eq!(pag.dims(), &[b, full_seq, h * d]);
-
-        for (start, len) in [(0usize, txt_seq), (txt_seq + target_seq, ref_seq)] {
-            let diff = (&pag.narrow(1, start, len).unwrap() - &full.narrow(1, start, len).unwrap())
-                .unwrap()
-                .abs()
-                .unwrap()
-                .max_all()
-                .unwrap()
-                .to_scalar::<f32>()
-                .unwrap();
-            assert!(
-                diff < 1e-6,
-                "non-target slice {start}..{} diverged: {diff}",
-                start + len
-            );
+    /// The private FLUX.2 PAG split this crate carried before SW-7518, kept verbatim as the oracle of
+    /// the shared [`AttnPerturbation::PagPrefix`] composition that replaced it.
+    #[allow(clippy::too_many_arguments)]
+    fn retired_pag_split(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        txt_seq: usize,
+        target_seq: usize,
+        head_dim: usize,
+        plan: AttentionPlan<'_>,
+    ) -> GenResult<Tensor> {
+        let (b, h, q_seq, d) = q.dims4()?;
+        let scale = (head_dim as f64).powf(-0.5);
+        let q_txt = q.narrow(2, 0, txt_seq)?.contiguous()?;
+        let o_txt =
+            candle_gen::sdpa_planned_bhsd(&q_txt, k, v, scale, None, softmax_last_dim, plan)?
+                .transpose(1, 2)?
+                .reshape((b, txt_seq, h * d))?;
+        let o_target = v
+            .narrow(2, txt_seq, target_seq)?
+            .transpose(1, 2)?
+            .reshape((b, target_seq, h * d))?
+            .to_dtype(o_txt.dtype())?;
+        let target_end = txt_seq + target_seq;
+        if q_seq > target_end {
+            let ref_seq = q_seq - target_end;
+            let q_ref = q.narrow(2, target_end, ref_seq)?.contiguous()?;
+            let o_ref =
+                candle_gen::sdpa_planned_bhsd(&q_ref, k, v, scale, None, softmax_last_dim, plan)?
+                    .transpose(1, 2)?
+                    .reshape((b, ref_seq, h * d))?;
+            Ok(Tensor::cat(&[&o_txt, &o_target, &o_ref], 1)?)
+        } else {
+            Ok(Tensor::cat(&[&o_txt, &o_target], 1)?)
         }
+    }
 
-        let want_target = v
-            .narrow(2, txt_seq, target_seq)
-            .unwrap()
-            .transpose(1, 2)
-            .unwrap()
-            .reshape((b, target_seq, h * d))
-            .unwrap();
-        assert_eq!(
-            pag.narrow(1, txt_seq, target_seq)
+    fn bits(t: &Tensor) -> Vec<u64> {
+        match t.dtype() {
+            DType::F64 => t
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f64>()
+                .unwrap()
+                .into_iter()
+                .map(f64::to_bits)
+                .collect(),
+            _ => t
+                .to_dtype(DType::F32)
                 .unwrap()
                 .flatten_all()
                 .unwrap()
                 .to_vec1::<f32>()
-                .unwrap(),
-            want_target.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+                .unwrap()
+                .into_iter()
+                .map(|x| u64::from(x.to_bits()))
+                .collect(),
+        }
+    }
+
+    fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
+        (a - b)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap()
+    }
+
+    #[test]
+    fn shared_pag_prefix_is_bit_identical_to_the_retired_private_split() {
+        let dev = Device::Cpu;
+        // Text + target alone, and text + target + references (the edit order); FLUX.2's head width.
+        // The DiT attends in f32 (every stream is cast to f32 before the blocks), where the shared
+        // op's `1/sqrt(d)` and the retired `d^-0.5` round to the same scale.
+        for (txt_seq, target_seq, ref_seq) in [(3usize, 4usize, 0usize), (5, 6, 7), (0, 3, 2)] {
+            let (b, h, d) = (1usize, 2usize, 128usize);
+            let s = txt_seq + target_seq + ref_seq;
+            {
+                let dtype = DType::F32;
+                let q = Tensor::randn(0f32, 1f32, (b, h, s, d), &dev)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap();
+                let k = Tensor::randn(0f32, 1f32, (b, h, s, d), &dev)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap();
+                let v = Tensor::randn(0f32, 1f32, (b, h, s, d), &dev)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap();
+                for budget in [u64::MAX, 11] {
+                    let plan = AttentionPlan::budgeted(AttentionBudget::from_score_elements(
+                        budget, false,
+                    ));
+                    let retired =
+                        retired_pag_split(&q, &k, &v, txt_seq, target_seq, d, plan).unwrap();
+                    let shared = joint_attention(
+                        &q,
+                        &k,
+                        &v,
+                        d,
+                        plan,
+                        JointGuidance::Pag {
+                            text_rows: txt_seq,
+                            target_rows: target_seq,
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(retired.dims(), shared.dims());
+                    assert_eq!(retired.dtype(), shared.dtype());
+                    assert_eq!(
+                        bits(&retired),
+                        bits(&shared),
+                        "txt {txt_seq} target {target_seq} refs {ref_seq} {dtype:?} budget {budget}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn joint_rows_declare_target_guided_and_references_shared() {
+        let rows = JointRows {
+            positive: 3,
+            image: 7,
+            negative: 2,
+        };
+        let layout = rows.nag_layout(4).unwrap();
+        assert_eq!(layout.target_rows(), 4);
+        // Both branches see the 3 reference rows as keys: positive `[pos, img]`, negative
+        // `[img, neg]`; reference queries attend in the positive branch only.
+        assert_eq!(layout.branch_shapes(), [(10, 10), (6, 9)]);
+        let dev = Device::Cpu;
+        let text = Tensor::arange(0f32, 5.0, &dev)
+            .unwrap()
+            .reshape((1, 5, 1))
+            .unwrap();
+        let image = Tensor::arange(10f32, 17.0, &dev)
+            .unwrap()
+            .reshape((1, 7, 1))
+            .unwrap();
+        let joint = rows.pack(&text, &image, 1).unwrap();
+        assert_eq!(
+            joint.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            [0., 1., 2., 10., 11., 12., 13., 14., 15., 16., 3., 4.]
+        );
+        let (text_back, image_back) = rows.unpack(&joint, 1).unwrap();
+        assert_eq!(bits(&text_back), bits(&text));
+        assert_eq!(bits(&image_back), bits(&image));
+        let plain = JointRows::plain(5, 7);
+        assert_eq!(
+            bits(&plain.pack(&text, &image, 1).unwrap()),
+            bits(&Tensor::cat(&[&text, &image], 1).unwrap())
+        );
+    }
+
+    #[test]
+    fn nag_attention_guides_only_target_rows_and_references_reach_both_branches() {
+        let dev = Device::Cpu;
+        let rows = JointRows {
+            positive: 3,
+            image: 6,
+            negative: 2,
+        };
+        let target = 4;
+        let (h, d) = (2usize, 8usize);
+        let s = rows.positive + rows.image + rows.negative;
+        let q = Tensor::randn(0f32, 1f32, (1, h, s, d), &dev).unwrap();
+        let k = Tensor::randn(0f32, 1f32, (1, h, s, d), &dev).unwrap();
+        let v = Tensor::randn(0f32, 1f32, (1, h, s, d), &dev).unwrap();
+        let plan = AttentionPlan::budgeted(AttentionBudget::from_score_elements(u64::MAX, false));
+        let layout = rows.nag_layout(target).unwrap();
+        let config = NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let guided = joint_attention(
+            &q,
+            &k,
+            &v,
+            d,
+            plan,
+            JointGuidance::Nag(AttnNag {
+                layout: &layout,
+                config: &config,
+            }),
+        )
+        .unwrap();
+        assert_eq!(guided.dims(), &[1, s, h * d]);
+        // The positive branch: `[positive, image]`; the negative branch: `[image, negative]`.
+        let branch = |start: usize, len: usize| {
+            let narrow = |t: &Tensor| t.narrow(2, start, len).unwrap().contiguous().unwrap();
+            joint_attention(
+                &narrow(&q),
+                &narrow(&k),
+                &narrow(&v),
+                d,
+                plan,
+                JointGuidance::Ordinary,
+            )
+            .unwrap()
+        };
+        let positive = branch(0, rows.positive + rows.image);
+        let negative = branch(rows.positive, rows.image + rows.negative);
+        let rows_of = |t: &Tensor, start: usize, len: usize| t.narrow(1, start, len).unwrap();
+        // Positive caption and reference rows are the positive branch's result.
+        assert!(
+            max_diff(
+                &rows_of(&guided, 0, rows.positive),
+                &rows_of(&positive, 0, rows.positive)
+            ) < 1e-5
+        );
+        let refs = rows.image - target;
+        assert!(
+            max_diff(
+                &rows_of(&guided, rows.positive + target, refs),
+                &rows_of(&positive, rows.positive + target, refs)
+            ) < 1e-5
+        );
+        // The negative caption rows are the negative branch's result.
+        assert!(
+            max_diff(
+                &rows_of(&guided, rows.positive + rows.image, rows.negative),
+                &rows_of(&negative, rows.image, rows.negative)
+            ) < 1e-5
+        );
+        // The target rows are guided away from the positive branch.
+        assert!(
+            max_diff(
+                &rows_of(&guided, rows.positive, target),
+                &rows_of(&positive, rows.positive, target)
+            ) > 1e-4
         );
     }
 }

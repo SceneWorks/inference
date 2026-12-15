@@ -95,7 +95,8 @@ pub(crate) fn route_pulid_flux() -> gen_core::RouteRecord {
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new("flux1_mmdit_pulid")
                     .with_low_res_start()
-                    .with_pag(FluxVariant::Dev.pag_capability()),
+                    .with_pag(FluxVariant::Dev.pag_capability())
+                    .with_nag(FluxVariant::nag_capability()),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("flux1_ae"),
@@ -605,6 +606,11 @@ impl PulidFlux {
             on_progress,
         )?);
         report.pag = pag.map(|p| p.execution_report(total_steps));
+        report.nag = self
+            .descriptor
+            .capabilities
+            .resolve_nag(req)?
+            .map(|nag| nag.execution_report(total_steps));
         let slot_config = if self.loaded_spec.adapters.is_empty() {
             "base_dit".to_owned()
         } else {

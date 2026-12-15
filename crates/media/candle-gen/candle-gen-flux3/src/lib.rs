@@ -58,7 +58,7 @@ pub mod weight_plan;
 
 pub use autoencoder::Flux3AutoEncoder;
 pub use candle_gen::gen_core::flux3::DISTILLED_MODEL_ID;
-pub use dit::{Flux3Dit, SampleTokens};
+pub use dit::{Flux3Dit, Flux3Nag, SampleTokens, TextTokens};
 pub use gen_core_flux3::{
     AUTOENCODER_COMPONENT, DISTILLED_WEIGHTS_REPO, DISTILLED_WEIGHTS_REVISION, FAMILY,
     TEXT_ENCODER_COMPONENT, TEXT_ENCODER_UPSTREAM_REPO, TEXT_ENCODER_UPSTREAM_REVISION,

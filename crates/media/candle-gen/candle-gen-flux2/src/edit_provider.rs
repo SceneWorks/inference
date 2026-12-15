@@ -90,6 +90,10 @@ pub struct Flux2EditRequest {
     pub preview: PreviewSink,
     /// Optional Perturbed-Attention Guidance configuration for reference-conditioned edit.
     pub pag: Option<candle_gen::gen_core::PagConfig>,
+    /// Optional Normalized Attention Guidance: the negative caption guides the target tokens while
+    /// the references stay context of both branches. Requires CFG off (klein guidance 1.0) and no
+    /// active PAG.
+    pub nag: Option<candle_gen::gen_core::NagConfig>,
     /// Cooperative cancellation, checked before each denoise step (the engine contract).
     pub cancel: CancelFlag,
 }
@@ -114,6 +118,7 @@ impl Default for Flux2EditRequest {
             use_pid: false,
             preview: PreviewSink::default(),
             pag: None,
+            nag: None,
             cancel: CancelFlag::default(),
         }
     }
@@ -166,7 +171,8 @@ pub(crate) fn route_edit(variant: Flux2Variant) -> candle_gen::gen_core::RouteRe
         vec![crate::transformer::flux2_ref_concat_module_spec()];
     route.structure.denoiser = candle_gen::gen_core::ModelBinding::family_model(
         candle_gen::gen_core::FamilyModelSpec::new("flux2_mmdit")
-            .with_pag(variant.pag_capability()),
+            .with_pag(variant.pag_capability())
+            .with_nag(variant.nag_capability()),
     );
     route.structure.memory_contract = None;
     route.bindings = match variant {
@@ -380,6 +386,7 @@ impl Flux2EditGenerator {
                 use_pid: request.use_pid(),
                 preview: request.preview.clone(),
                 pag: request.features.pag.clone(),
+                nag: request.features.nag.clone(),
                 cancel: request.cancel.clone(),
             };
             images.push(
@@ -846,15 +853,15 @@ impl Flux2Edit {
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
         let mut report_progress =
             |event| candle_gen::execution::outside_attempt(|| on_progress(event));
-        crate::complete_bespoke_image_with_pag(
+        crate::complete_bespoke_image_with_guidance(
             &self.variant_descriptor(),
             &req.cancel,
             "flux2/edit_provider/generate",
             "candle-gen-flux2/src/edit_provider.rs: loaded reference/adapter and decoder choices have no complete execution receipt",
             || {
-                let pag = resolve_edit_pag_report(req, self.variant)?;
+                let (pag, nag) = resolve_edit_reports(req, self.variant)?;
                 let image = self.generate(req, references, &mut report_progress)?;
-                Ok((image, pag))
+                Ok((image, pag, nag))
             },
         )
     }
@@ -865,12 +872,13 @@ impl Flux2Edit {
         references: &[Image],
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<candle_gen::gen_core::GenerationReport> {
-        let pag = resolve_edit_pag_report(req, self.variant)?;
+        let (pag, nag) = resolve_edit_reports(req, self.variant)?;
         let image = self.generate(req, references, on_progress)?;
         let mut report = candle_gen::gen_core::GenerationReport::from_output(
             candle_gen::gen_core::GenerationOutput::Images(vec![image]),
         );
         report.pag = pag;
+        report.nag = nag;
         Ok(report)
     }
 
@@ -920,20 +928,20 @@ impl Flux2Edit {
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
         let mut report_progress =
             |event| candle_gen::execution::outside_attempt(|| on_progress(event));
-        crate::complete_bespoke_image_with_pag(
+        crate::complete_bespoke_image_with_guidance(
             &self.variant_descriptor(),
             &req.cancel,
             "flux2/edit_provider/generate_with_memory_context",
             "candle-gen-flux2/src/edit_provider.rs: loaded reference/adapter and decoder choices have no complete execution receipt",
             || {
-                let pag = resolve_edit_pag_report(req, self.variant)?;
+                let (pag, nag) = resolve_edit_reports(req, self.variant)?;
                 let image = self.generate_with_memory_context(
                     context,
                     req,
                     references,
                     &mut report_progress,
                 )?;
-                Ok((image, pag))
+                Ok((image, pag, nag))
             },
         )
     }
@@ -1015,6 +1023,8 @@ impl Flux2Edit {
         // (a classifier-free negative pass only when guidance > 1).
         let embedded_guidance = self.variant.uses_embedded_guidance();
         let cfg_on = !embedded_guidance && guidance > 1.0;
+        // Active NAG (CFG off, no PAG) encodes its negative caption in the CFG negative's place.
+        let nag = resolve_edit_nag(req, self.variant)?;
 
         // Prompt embeds are seed-independent: encode once. Negative only under klein CFG.
         let mut encode_prompt = |te: &Flux2PromptEncoder,
@@ -1042,7 +1052,12 @@ impl Flux2Edit {
                 on_progress,
                 || -> std::result::Result<_, candle_gen::CandleError> {
                     let prompt = self.pipe.encode(te, &self.tokenizer, &effective)?;
-                    let negative = if cfg_on {
+                    let negative = if let Some(nag) = &nag {
+                        Some(
+                            self.pipe
+                                .encode(te, &self.tokenizer, &nag.negative_prompt)?,
+                        )
+                    } else if cfg_on {
                         let neg = if req.negative.trim().is_empty() {
                             " "
                         } else {
@@ -1193,6 +1208,22 @@ impl Flux2Edit {
             "flux2.pag",
             serde_json::to_value(&pag).unwrap_or(serde_json::Value::Null),
         );
+        let (negative, nag_negative) = match (&nag, negative) {
+            (Some(config), Some(negative)) => {
+                let ids = pipeline::prepare_text_ids(negative.dim(1)?);
+                (None, Some((negative, ids, config)))
+            }
+            // Never run an advertised NAG request unguided.
+            (Some(_), None) => {
+                return Err(CandleError::Msg(
+                    "flux2 edit: active NAG requires the encoded negative caption".into(),
+                ))
+            }
+            (None, negative) => (negative, None),
+        };
+        let nag_caption = nag_negative
+            .as_ref()
+            .map(|(negative, ids, config)| (negative, ids.as_slice(), *config));
         let canonical_solver =
             candle_gen::gen_core::sampling::canonical_solver_or_euler(req.sampler.as_deref());
         let total_steps = sigmas.len().saturating_sub(1);
@@ -1258,6 +1289,7 @@ impl Flux2Edit {
                         transformer_window,
                         &req.cancel,
                         None,
+                        nag_caption,
                     )?;
                     if step_pag > 0.0 {
                         let pert = self.velocity(
@@ -1273,6 +1305,7 @@ impl Flux2Edit {
                             transformer_window,
                             &req.cancel,
                             Some(pag_layers),
+                            None,
                         )?;
                         return Ok((&pos + ((&pos - &pert)? * step_pag as f64)?)?);
                     }
@@ -1292,6 +1325,7 @@ impl Flux2Edit {
                     transformer_window,
                     &req.cancel,
                     None,
+                    nag_caption,
                 )?;
                 let base = match &negative {
                     Some(neg) => {
@@ -1307,6 +1341,7 @@ impl Flux2Edit {
                             attention_plan,
                             transformer_window,
                             &req.cancel,
+                            None,
                             None,
                         )?;
                         // vn + guidance·(v − vn)
@@ -1328,6 +1363,7 @@ impl Flux2Edit {
                         transformer_window,
                         &req.cancel,
                         Some(pag_layers),
+                        None,
                     )?;
                     Ok((&base + ((&v - &v_pert)? * step_pag as f64)?)?)
                 } else {
@@ -1402,6 +1438,7 @@ impl Flux2Edit {
         transformer_window: usize,
         cancel: &CancelFlag,
         pag_layers: Option<&[u32]>,
+        nag: Option<(&Tensor, &[[i64; 4]], &candle_gen::gen_core::NagConfig)>,
     ) -> Result<Tensor> {
         let target_seq = ref_plan.target_len();
         let out = transformer
@@ -1416,6 +1453,14 @@ impl Flux2Edit {
                 transformer_window,
                 cancel,
                 pag_layers.map(|layers| (layers, target_seq)),
+                nag.map(
+                    |(negative, negative_ids, config)| crate::transformer::Flux2Nag {
+                        negative,
+                        negative_ids,
+                        target_rows: target_seq,
+                        config,
+                    },
+                ),
             )
             .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
         ReferenceTokenConcatenator::slice_target_tokens(&out, ref_plan)
@@ -1617,13 +1662,43 @@ fn resolve_edit_pag(
         .map_err(CandleError::from)
 }
 
+/// The active NAG of an edit request, refused unless CFG is off and PAG inactive.
+fn resolve_edit_nag(
+    req: &Flux2EditRequest,
+    variant: Flux2Variant,
+) -> Result<Option<candle_gen::gen_core::NagConfig>> {
+    let desc = edit_report_descriptor(variant);
+    let mut nag_req = candle_gen::gen_core::GenerationRequest {
+        guidance: Some(req.guidance),
+        ..Default::default()
+    };
+    nag_req.features.pag = req.pag.clone();
+    nag_req.features.nag = req.nag.clone();
+    Ok(desc
+        .capabilities
+        .resolve_nag(&nag_req)
+        .map_err(CandleError::from)?
+        .cloned())
+}
+
+#[cfg(test)]
 fn resolve_edit_pag_report(
     req: &Flux2EditRequest,
     variant: Flux2Variant,
 ) -> Result<Option<candle_gen::gen_core::PagExecutionReport>> {
+    Ok(resolve_edit_reports(req, variant)?.0)
+}
+
+fn resolve_edit_reports(
+    req: &Flux2EditRequest,
+    variant: Flux2Variant,
+) -> Result<crate::GuidanceReports> {
     let total_steps = u32::try_from(req.steps)
         .map_err(|_| CandleError::Msg("flux2 edit: step count overflow".into()))?;
-    Ok(resolve_edit_pag(req, variant)?.map(|p| p.execution_report(total_steps)))
+    Ok((
+        resolve_edit_pag(req, variant)?.map(|p| p.execution_report(total_steps)),
+        resolve_edit_nag(req, variant)?.map(|nag| nag.execution_report(total_steps)),
+    ))
 }
 
 /// Validate the seed-independent request knobs before any tensor work. The empty-prompt guard
@@ -1636,6 +1711,7 @@ fn validate_request(req: &Flux2EditRequest, variant: Flux2Variant) -> Result<()>
         return Err(CandleError::Msg("flux2 edit: prompt is required".into()));
     }
     resolve_edit_pag(req, variant)?;
+    resolve_edit_nag(req, variant)?;
     if !req.width.is_multiple_of(SIZE_MULTIPLE) || !req.height.is_multiple_of(SIZE_MULTIPLE) {
         return Err(CandleError::Msg(format!(
             "flux2 edit: width/height must be multiples of {SIZE_MULTIPLE} (got {}x{})",
@@ -2079,6 +2155,85 @@ mod tests {
             .to_vec1::<f32>()
             .unwrap();
         assert_eq!(r, vec![1.0, -1.0, -1.0, -1.0]);
+    }
+
+    #[test]
+    fn nag_capability_follows_each_variants_guidance_and_refuses_cfg_and_pag() {
+        use candle_gen::gen_core::{NagConfig, NagGuidance, PagConfig};
+        let nag = NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        // Declared capability: klein's guidance is CFG, dev's (edit and control) is the embedding.
+        for (desc, guidance) in [
+            (
+                edit_report_descriptor(Flux2Variant::Klein9b),
+                NagGuidance::Cfg,
+            ),
+            (
+                edit_report_descriptor(Flux2Variant::Dev),
+                NagGuidance::Embedded,
+            ),
+            (
+                crate::control_provider::control_report_descriptor(),
+                NagGuidance::Embedded,
+            ),
+            (crate::descriptor_klein(), NagGuidance::Cfg),
+            (crate::descriptor_dev(), NagGuidance::Embedded),
+        ] {
+            let capability = desc.capabilities.nag.expect("nag capability");
+            assert_eq!(capability.guidance, guidance, "{}", desc.id);
+            assert!(capability.workspace.is_some(), "{}", desc.id);
+        }
+        let request = |guidance: f32| Flux2EditRequest {
+            prompt: "a cat".into(),
+            steps: 4,
+            guidance,
+            nag: Some(nag.clone()),
+            ..Default::default()
+        };
+        // klein at guidance 1.0 (CFG off) and dev at its embedded 4.0 both run NAG.
+        let klein = request(1.0);
+        assert!(validate_request(&klein, Flux2Variant::Klein9b).is_ok());
+        let (pag, report) = resolve_edit_reports(&klein, Flux2Variant::Klein9b).unwrap();
+        assert!(pag.is_none());
+        assert_eq!(report.expect("nag report").active_steps, 4);
+        let dev = request(4.0);
+        assert!(validate_request(&dev, Flux2Variant::Dev).is_ok());
+        assert!(resolve_edit_nag(&dev, Flux2Variant::Dev).unwrap().is_some());
+        // klein CFG (guidance 2.0) and active PAG are refused with NAG.
+        assert!(validate_request(&request(2.0), Flux2Variant::Klein9b).is_err());
+        let with_pag = Flux2EditRequest {
+            pag: Some(PagConfig {
+                scale: 1.5,
+                ..Default::default()
+            }),
+            ..request(4.0)
+        };
+        assert!(validate_request(&with_pag, Flux2Variant::Dev).is_err());
+        // phi 0 / alpha 0 is the exact bypass: no NAG, no report.
+        for inactive in [
+            NagConfig {
+                phi: 0.0,
+                ..nag.clone()
+            },
+            NagConfig {
+                alpha: 0.0,
+                ..nag.clone()
+            },
+        ] {
+            let bypass = Flux2EditRequest {
+                nag: Some(inactive),
+                ..request(2.0)
+            };
+            assert!(resolve_edit_nag(&bypass, Flux2Variant::Klein9b)
+                .unwrap()
+                .is_none());
+            assert!(resolve_edit_reports(&bypass, Flux2Variant::Klein9b)
+                .unwrap()
+                .1
+                .is_none());
+        }
     }
 
     #[test]

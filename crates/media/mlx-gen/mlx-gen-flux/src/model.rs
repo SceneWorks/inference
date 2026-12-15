@@ -680,6 +680,12 @@ impl Flux1 {
             })?;
             let scale = strength.unwrap_or(DEFAULT_IP_SCALE).clamp(0.0, 1.0);
             mlx_gen::image_execution::scalar("flux.ip_scale", scale);
+            if req.true_cfg.is_some() && req.active_nag().is_some() {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{}: NAG cannot be combined with true CFG",
+                    self.descriptor.id
+                )));
+            }
             match req.true_cfg {
                 Some(cfg) if self.variant.supports_guidance() => {
                     // The negative IP branch uses a black image, not a missing injector.
@@ -731,9 +737,14 @@ impl Flux1 {
         } else {
             format!("base_dit+adapters:{}", self.loaded_spec.adapters.len())
         };
+        let nag_report =
+            self.descriptor.capabilities.resolve_nag(req)?.map(|nag| {
+                nag.execution_report(plan.denoise_sigmas().len().saturating_sub(1) as u32)
+            });
         let low_res_report = plan.low_res_start_execution_report("f32", 4, &slot_config)?;
         let mut report = gen_core::GenerationReport::from_output(output);
         report.pag = pag_report;
+        report.nag = nag_report;
         report.low_res_start = low_res_report;
         Ok(report)
     }
@@ -897,6 +908,19 @@ impl Flux1 {
         // decoder (and its caption) is prepared; an ordinary single-source img2img request also
         // keeps Conditioning open until its init image is VAE-encoded at phase-0 geometry.
         let hold_conditioning = conditioning_started || req.use_pid() || req.source_image.is_some();
+        // Active NAG encodes the negative caption with the prompt; only its T5 rows are used, so
+        // pooled CLIP stays the positive prompt's.
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
+        let encode_text = |text: &FluxTextOwned| -> Result<(Array, Array, Option<Array>)> {
+            let (prompt_embeds, pooled_prompt_embeds) = text.encode_materialized(&req.prompt)?;
+            let negative = nag
+                .map(|nag| {
+                    text.encode_materialized(&nag.negative_prompt)
+                        .map(|(embeds, _)| embeds)
+                })
+                .transpose()?;
+            Ok((prompt_embeds, pooled_prompt_embeds, negative))
+        };
         let result = driver.run_two_phase(
             &req.cancel,
             req.use_pid(),
@@ -906,21 +930,24 @@ impl Flux1 {
                     if !conditioning_started {
                         run.begin_conditioning()?;
                     }
-                    text.encode_materialized(&req.prompt)
+                    encode_text(text)
                 } else {
-                    run.encode(|| text.encode_materialized(&req.prompt))
+                    run.encode(|| encode_text(text))
                 }
             },
             // Materialize the embeds while the encoders are still alive (Sequential only) — MLX is lazy,
             // so an un-evaluated embed keeps the encoders referenced and the drop would free nothing.
             |encoded| {
-                let Some((prompt_embeds, pooled_prompt_embeds)) = encoded else {
+                let Some((prompt_embeds, pooled_prompt_embeds, negative)) = encoded else {
                     return Ok(());
                 };
                 mlx_gen::exec_policy::materialize_all([prompt_embeds, pooled_prompt_embeds])?;
+                if let Some(negative) = negative {
+                    mlx_gen::exec_policy::materialize(negative)?;
+                }
                 Ok(())
             },
-            |heavy, (prompt_embeds, pooled_prompt_embeds), on_progress| {
+            |heavy, (prompt_embeds, pooled_prompt_embeds, negative_embeds), on_progress| {
                 let prepared = prepare()?;
                 let pid_decoder = self.conditioned_pid_decoder(run, req, heavy.pid.as_ref())?;
                 let clean_init = match &req.source_image {
@@ -961,6 +988,9 @@ impl Flux1 {
                     .capabilities
                     .resolve_pag(self.descriptor.id, req)?;
                 mlx_gen::image_execution::policy_debug("flux.pag", &pag);
+                let negative_caption = nag
+                    .zip(negative_embeds.as_ref())
+                    .map(|(config, embeds)| crate::transformer::NegativeCaption { embeds, config });
                 let total_steps = run.plan().denoise_sigmas().len().saturating_sub(1);
                 self.run_denoise_with(
                     run,
@@ -982,6 +1012,7 @@ impl Flux1 {
                             attention,
                             block_window,
                             None,
+                            negative_caption,
                         )?;
                         let step_pag = pag
                             .as_ref()
@@ -1003,6 +1034,7 @@ impl Flux1 {
                                 attention,
                                 block_window,
                                 Some(layers),
+                                None,
                             )?;
                             Ok(add(
                                 &pos,
@@ -1271,6 +1303,7 @@ impl Flux1 {
                             attention,
                             block_window,
                             None,
+                            None,
                         )?;
                         let step_pag = pag.as_ref().map_or(0.0, |p| p.step_scale(t, total_steps));
                         let base = if t >= timestep_to_start_cfg {
@@ -1286,6 +1319,7 @@ impl Flux1 {
                                 Some(neg_injector),
                                 attention,
                                 block_window,
+                                None,
                                 None,
                             )?;
                             // neg + true_cfg · (pos − neg)
@@ -1310,6 +1344,7 @@ impl Flux1 {
                                 attention,
                                 block_window,
                                 Some(layers),
+                                None,
                             )?;
                             Ok(add(
                                 &base,
@@ -1775,7 +1810,8 @@ pub(crate) fn route_schnell_ip_adapter() -> gen_core::RouteRecord {
         .low_res_start_forbids_reference_conditioning = false;
     route.structure.denoiser = gen_core::ModelBinding::family_model(
         gen_core::FamilyModelSpec::new("flux1_mmdit")
-            .with_pag(FluxVariant::Schnell.pag_capability()),
+            .with_pag(FluxVariant::Schnell.pag_capability())
+            .with_nag(FluxVariant::nag_capability()),
     );
     route.structure.weight_plan.requires_ip_adapter_overlay = true;
     route.defaults.strength = Some(DEFAULT_IP_SCALE);
@@ -1801,7 +1837,9 @@ pub(crate) fn route_dev_ip_adapter() -> gen_core::RouteRecord {
         .conditioning
         .low_res_start_forbids_reference_conditioning = false;
     route.structure.denoiser = gen_core::ModelBinding::family_model(
-        gen_core::FamilyModelSpec::new("flux1_mmdit").with_pag(FluxVariant::Dev.pag_capability()),
+        gen_core::FamilyModelSpec::new("flux1_mmdit")
+            .with_pag(FluxVariant::Dev.pag_capability())
+            .with_nag(FluxVariant::nag_capability()),
     );
     route.structure.weight_plan.requires_ip_adapter_overlay = true;
     route.defaults.strength = Some(DEFAULT_IP_SCALE);

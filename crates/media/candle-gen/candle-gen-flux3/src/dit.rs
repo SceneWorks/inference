@@ -17,12 +17,16 @@ use gen_model_flux3::{
 };
 
 use crate::nn::{
-    expect_shape, layernorm_modulation, packed_attention, packed_attention_pag, rmsnorm_rope, to,
-    Linear, Loader, PackedSource, PublisherSource, Rope,
+    expect_shape, layernorm_modulation, packed_attention, packed_attention_nag,
+    packed_attention_pag, rmsnorm_rope, to, Linear, Loader, PackedSource, PublisherSource, Rope,
 };
 
 /// One sample of a packed forward: text/image/reference tokens, positional ids, and timesteps.
 pub type SampleTokens<'a> = gen_model_flux3::SampleTokens<'a, Tensor>;
+/// The negative captions of active NAG for one [`Flux3Dit::forward_guided`] call.
+pub type Flux3Nag<'a> = gen_model_flux3::Flux3Nag<'a, Tensor>;
+/// One caption's raw tokens and ids.
+pub type TextTokens<'a> = gen_model_flux3::TextTokens<'a, Tensor>;
 
 /// The two `ref_time_in` projections whose presence is the checkpoint's flow-map evidence.
 pub use gen_model_flux3::REF_TIME_KEYS;
@@ -215,11 +219,21 @@ impl Flux3Backend for CandleFlux3Backend {
         bounds: &[(usize, usize)],
         compute: gen_backend::DType,
         pag_image_placements: Option<&[(usize, usize)]>,
+        nag: Option<(
+            &[candle_gen::gen_core::nag::NagLayout],
+            &candle_gen::gen_core::NagConfig,
+        )>,
     ) -> Result<Tensor> {
         let compute = to_candle_dtype(compute)?;
-        match pag_image_placements {
-            Some(placements) => packed_attention_pag(q, k, v, bounds, placements, compute),
-            None => packed_attention(q, k, v, bounds, compute),
+        match (pag_image_placements, nag) {
+            (Some(_), Some(_)) => Err(candle_gen::CandleError::Unsupported(
+                "flux3: NAG cannot be combined with active PAG".into(),
+            )),
+            (Some(placements), None) => packed_attention_pag(q, k, v, bounds, placements, compute),
+            (None, Some((layouts, config))) => {
+                packed_attention_nag(q, k, v, bounds, layouts, config, compute)
+            }
+            (None, None) => packed_attention(q, k, v, bounds, compute),
         }
     }
 
@@ -915,6 +929,17 @@ impl Flux3Dit {
         pag_layers: Option<&[u32]>,
     ) -> Result<Tensor> {
         __model_proof_output!(self.0.forward_pag(samples, pag_layers))
+    }
+
+    /// As [`Self::forward_pag`] with optional Normalized Attention Guidance (one negative caption
+    /// per sample; only the image rows are guided).
+    pub fn forward_guided(
+        &self,
+        samples: &[SampleTokens<'_>],
+        pag_layers: Option<&[u32]>,
+        nag: Option<Flux3Nag<'_>>,
+    ) -> Result<Tensor> {
+        __model_proof_output!(self.0.forward_guided(samples, pag_layers, nag))
     }
 
     /// Training-only autograd path under [`OpMode::Composable`] (`WGT-4`: single shared graph).
