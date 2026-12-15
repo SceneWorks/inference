@@ -1188,14 +1188,38 @@ fn nag_execution_report(
     };
     let steps = match plan {
         Some(plan) => plan.executed_steps(),
-        None => req.steps.map_or(
-            if req.sampler.as_deref() == Some(pipeline::LIGHTNING_SAMPLER) {
-                pipeline::LIGHTNING_DEFAULT_STEPS
+        None => {
+            let steps = req.steps.map_or(
+                if req.sampler.as_deref() == Some(pipeline::LIGHTNING_SAMPLER) {
+                    pipeline::LIGHTNING_DEFAULT_STEPS
+                } else {
+                    pipeline::DEFAULT_STEPS
+                },
+                |steps| steps as usize,
+            );
+            // The unplanned img2img denoise runs only the strength-selected tail of the resolved
+            // schedule (`pipeline`'s `init_clean` start step), so the receipt counts that tail alone.
+            if req.source_image.is_some() && steps > 0 {
+                let sched = pipeline::sdxl_alpha_schedule().map_err(gen_core::Error::from)?;
+                let ms = gen_core::sampling::DiscreteModelSampling::sdxl(&sched);
+                let native = gen_core::sampling::schedule_sigmas(
+                    gen_core::sampling::Scheduler::Normal,
+                    &ms,
+                    steps,
+                );
+                let scheduled =
+                    candle_gen::resolve_schedule(req.scheduler.as_deref(), &ms, steps, &native)
+                        .len()
+                        .saturating_sub(1);
+                let start = gen_core::resolve_img2img_init_time_step(
+                    scheduled,
+                    Some(req.strength.unwrap_or(DEFAULT_EDIT_STRENGTH)),
+                )?;
+                scheduled.saturating_sub(start)
             } else {
-                pipeline::DEFAULT_STEPS
-            },
-            |steps| steps as usize,
-        ),
+                steps
+            }
+        }
     };
     Ok((steps > 0).then(|| config.execution_report(steps as u32)))
 }
@@ -1832,6 +1856,44 @@ mod endpoint_lifecycle_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The unplanned NAG receipt counts the denoise steps that actually run: the whole schedule
+    /// for text-to-image, only the strength-selected tail for img2img.
+    #[test]
+    fn unplanned_nag_receipt_counts_only_the_img2img_tail() {
+        let desc = super::descriptor();
+        let txt2img = gen_core::GenerationRequest {
+            prompt: "a lighthouse".into(),
+            guidance: Some(1.0),
+            steps: Some(30),
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blurry".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let receipt = |req: &gen_core::GenerationRequest| {
+            super::nag_execution_report(&desc, req, None)
+                .unwrap()
+                .map(|report| report.active_steps)
+        };
+        assert_eq!(receipt(&txt2img), Some(30));
+        let img2img = gen_core::GenerationRequest {
+            source_image: Some(gen_core::Image {
+                width: 64,
+                height: 64,
+                pixels: vec![128; 64 * 64 * 3],
+            }),
+            strength: Some(0.5),
+            ..txt2img.clone()
+        };
+        let start = gen_core::resolve_img2img_init_time_step(30, Some(0.5)).unwrap();
+        assert_eq!(receipt(&img2img), Some(30 - start as u32));
+        assert!(start > 0);
+    }
+
     /// An in-bound `attention_chunk_size` is honored verbatim; one above the kernel-safe bound
     /// is clamped to [`candle_gen::ATTN_SCORES_BUDGET`] (sc-24114); an unset or disabled knob is
     /// the default. The request-scoped guard sees the same value and restores on drop.

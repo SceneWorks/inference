@@ -118,10 +118,18 @@ impl KolorsGenerator {
         let Some(config) = self.descriptor.capabilities.resolve_nag(req)? else {
             return Ok(None);
         };
-        let steps = plan.map_or_else(
-            || req.steps.unwrap_or(config::DEFAULT_STEPS) as usize,
-            gen_core::RenderPlan::executed_steps,
-        );
+        let steps = match plan {
+            Some(plan) => plan.executed_steps(),
+            None => {
+                let steps = req.steps.unwrap_or(config::DEFAULT_STEPS) as usize;
+                // The unplanned img2img denoise (native leading Euler and curated alike) runs the
+                // `floor(steps · strength)` schedule tail, so the receipt counts that tail alone.
+                match pipeline::resolve_reference(req).map_err(gen_core::Error::from)? {
+                    Some((_, strength)) => ((steps as f32 * strength) as usize).min(steps),
+                    None => steps,
+                }
+            }
+        };
         Ok((steps > 0).then(|| config.execution_report(steps as u32)))
     }
 
