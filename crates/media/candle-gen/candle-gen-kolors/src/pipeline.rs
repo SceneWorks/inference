@@ -40,8 +40,8 @@ use candle_gen::{CandleError, Result};
 // Kolors IP-Adapter provider already does (sc-10819).
 use candle_gen_pid::PidEngine;
 use candle_gen_sdxl::{
-    load_vendored_unet_with_adapters, SdxlVaeDecoder, UNet2DConditionModel as VendoredUNet,
-    VaeMomentsEncoder,
+    load_vendored_unet_with_adapters, NagText, SdxlVaeDecoder,
+    UNet2DConditionModel as VendoredUNet, VaeMomentsEncoder,
 };
 use candle_transformers::models::stable_diffusion::vae::AutoEncoderKLConfig;
 
@@ -144,6 +144,9 @@ pub(crate) enum KolorsUnet {
         /// tier packs it inside `unet/`, so a bare `candle_nn::Linear` can't read it). The vendored UNet
         /// has no internal `encoder_hid_proj`, so it is applied here (like [`crate::ip_provider`]).
         encoder_hid_proj: Arc<QLinear>,
+        /// The NAG negative text bound for one request ([`KolorsUnet::bind_nag`]); `None` on every
+        /// loaded UNet, so the cached build never carries a request's guidance.
+        nag: Option<Arc<NagText>>,
     },
 }
 
@@ -206,7 +209,7 @@ impl KolorsUnet {
             Self::Dense(u) => {
                 Ok(u.forward_projected(xs, timestep, encoder_hidden_states, pooled, time_ids)?)
             }
-            Self::Packed { unet, .. } => Ok(unet.forward_instantid(
+            Self::Packed { unet, nag, .. } => Ok(unet.forward_instantid_nag(
                 xs,
                 timestep,
                 encoder_hidden_states,
@@ -214,9 +217,63 @@ impl KolorsUnet {
                 time_ids,
                 None, // txt2img — no ControlNet down residuals
                 None, // … and no mid residual
+                nag.as_deref(),
             )?),
         }
     }
+
+    /// This UNet with a request's NAG negative text bound on its text cross-attention. The negative
+    /// is the raw ChatGLM3 context of the NAG negative prompt, projected here exactly like the
+    /// positive. `None` returns the UNet unchanged. Only the vendored build routes its attention
+    /// through the shared NAG op, so a NAG request always loads it ([`nag_unet_build`]).
+    pub(crate) fn bind_nag(&self, nag: Option<(&Tensor, &gen_core::NagConfig)>) -> Result<Self> {
+        let Some((negative_context, config)) = nag else {
+            return Ok(self.clone());
+        };
+        match self {
+            Self::Dense(_) => Err(CandleError::Msg(
+                "kolors: NAG requires the vendored UNet build".into(),
+            )),
+            Self::Packed {
+                unet,
+                encoder_hid_proj,
+                ..
+            } => Ok(Self::Packed {
+                unet: unet.clone(),
+                encoder_hid_proj: encoder_hid_proj.clone(),
+                nag: Some(Arc::new(NagText::new(
+                    "kolors",
+                    encoder_hid_proj.forward(negative_context)?,
+                    config.clone(),
+                ))),
+            }),
+        }
+    }
+}
+
+/// Whether a request's UNet must be the vendored build: NAG guides the text cross-attention through
+/// the shared attention op, which only the vendored SDXL UNet calls.
+pub(crate) fn nag_unet_build(req: &GenerationRequest) -> bool {
+    req.active_nag().is_some()
+}
+
+/// The raw ChatGLM3 context of the NAG negative prompt, when the request carries active NAG. NAG
+/// replaces classifier-free guidance, so it is refused alongside it (validation already does; this
+/// keeps a direct pipeline caller honest).
+fn encode_nag_negative(
+    req: &GenerationRequest,
+    use_guide: bool,
+    mut encode: impl FnMut(&str) -> Result<(Tensor, Tensor)>,
+) -> Result<Option<Tensor>> {
+    let Some(config) = req.active_nag() else {
+        return Ok(None);
+    };
+    if use_guide {
+        return Err(CandleError::Unsupported(
+            "kolors: NAG requires CFG off (guidance 1.0)".into(),
+        ));
+    }
+    Ok(Some(encode(&config.negative_prompt)?.0))
 }
 
 /// The loaded Kolors components, `Arc`-shared so the generator can cache them across `generate` calls.
@@ -424,6 +481,7 @@ impl Pipeline {
                 Ok(KolorsUnet::Packed {
                     unet: Arc::new(vendored),
                     encoder_hid_proj: Arc::new(encoder_hid_proj),
+                    nag: None,
                 })
             }
             (None, UnetBuild::StockDense) => Ok(KolorsUnet::Dense(Arc::new(KolorsUNet::new(
@@ -467,6 +525,7 @@ impl Pipeline {
                 Ok(KolorsUnet::Packed {
                     unet: Arc::new(vendored),
                     encoder_hid_proj: Arc::new(encoder_hid_proj),
+                    nag: None,
                 })
             }
         }
@@ -590,21 +649,26 @@ impl Pipeline {
                         common::resolve_cfg_batching(req),
                         |p| self.encode(components, p),
                     )?;
-                    Ok((context, pooled, batch))
+                    let nag_negative =
+                        encode_nag_negative(req, use_guide, |p| self.encode(components, p))?;
+                    Ok((context, pooled, batch, nag_negative))
                 },
             )
         };
-        let (context, pooled, batch) = match run {
+        let (context, pooled, batch, nag_negative) = match run {
             Some(ref mut run) => run.encode(&mut encode_prompt)?,
             None => encode_prompt()?,
         };
         let time_ids = common::build_time_ids(&self.device, batch, h, w)?;
+        let unet = components
+            .unet
+            .bind_nag(nag_negative.as_ref().zip(req.active_nag()))?;
 
         // The Kolors `encoder_hid_proj` (ChatGLM3 4096 → cross-attention 2048) is step-invariant, so
         // project the CFG-batched context ONCE here rather than every denoise step (sc-9040 / F-056),
         // matching the pose-control / IP-Adapter providers. The projected result feeds
         // `KolorsUNet::forward_projected`.
-        let encoder_hidden_states = components.unet.project_context(&context)?;
+        let encoder_hidden_states = unet.project_context(&context)?;
 
         let run = run.as_deref();
         if let Some(run) = run {
@@ -621,13 +685,13 @@ impl Pipeline {
             let noise = common::initial_noise(&self.device, seed, lat_h, lat_w)?;
 
             let latents = if let Some(name) = curated {
-                self.denoise_curated(
+                self.denoise_curated_with_unet(
                     req,
                     name,
                     &noise,
                     init_latents.as_ref(),
                     img2img.map_or(1.0, |(_, strength)| strength),
-                    components,
+                    &unet,
                     &encoder_hidden_states,
                     &pooled,
                     &time_ids,
@@ -646,7 +710,7 @@ impl Pipeline {
                 denoise_native_with_unet(
                     &sampler,
                     latents,
-                    &components.unet,
+                    &unet,
                     &encoder_hidden_states,
                     &pooled,
                     &time_ids,
@@ -749,11 +813,14 @@ impl Pipeline {
                         common::resolve_cfg_batching(req),
                         |prompt| self.encode_with(&conditioner.0, &conditioner.1, prompt),
                     )?;
-                    Ok((context, pooled, batch))
+                    let nag_negative = encode_nag_negative(req, use_guide, |prompt| {
+                        self.encode_with(&conditioner.0, &conditioner.1, prompt)
+                    })?;
+                    Ok((context, pooled, batch, nag_negative))
                 },
             )
         };
-        let (context, pooled, batch) = match run {
+        let (context, pooled, batch, nag_negative) = match run {
             Some(ref mut run) => run.encode(&mut encode_prompt)?,
             None => encode_prompt()?,
         };
@@ -766,7 +833,8 @@ impl Pipeline {
         }
         ensure_not_cancelled(req)?;
         let unet = SynchronizedPhase::new(
-            self.load_unet_with_memory(chunk_attention, stream_window_size)?,
+            self.load_unet_with_memory(chunk_attention || nag_unet_build(req), stream_window_size)?
+                .bind_nag(nag_negative.as_ref().zip(req.active_nag()))?,
             self.device.clone(),
         );
         let encoder_hidden_states = unet.project_context(&context)?;
@@ -890,44 +958,6 @@ impl Pipeline {
     /// The native leading-Euler default is untouched, so this never affects the N1 default-parity gate —
     /// Kolors' `steps_offset=1` leading timesteps aren't bit-reproducible by `DiscreteModelSampling`, so a
     /// curated request is its own (ComfyUI-style trailing/normal) path, not a re-derivation of the default.
-    #[allow(clippy::too_many_arguments)]
-    fn denoise_curated(
-        &self,
-        req: &GenerationRequest,
-        sampler: &str,
-        noise: &Tensor,
-        init_latents: Option<&Tensor>,
-        strength: f32,
-        components: &Components,
-        encoder_hidden_states: &Tensor,
-        pooled: &Tensor,
-        time_ids: &Tensor,
-        steps: usize,
-        use_guide: bool,
-        guidance: f32,
-        seed: u64,
-        run: Option<&gen_core::RenderRun<'_, '_>>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<Tensor> {
-        self.denoise_curated_with_unet(
-            req,
-            sampler,
-            noise,
-            init_latents,
-            strength,
-            &components.unet,
-            encoder_hidden_states,
-            pooled,
-            time_ids,
-            steps,
-            use_guide,
-            guidance,
-            seed,
-            run,
-            on_progress,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn denoise_curated_with_unet(
         &self,

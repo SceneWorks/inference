@@ -109,8 +109,9 @@ pub use loader::{
 pub use long_prompt::ChunkedTokens;
 pub use model::{
     conditioning_window_count, conditioning_window_count_with_source_capacity, descriptor, load,
-    load_concrete, load_from_ldm_file, snapshot_component_footprint, DecodeQualitySample, Sdxl,
-    LDM_TOKENIZER_COMPONENT, MODEL_ID, PID_BACKBONE, SIZE_MULTIPLE,
+    load_concrete, load_from_ldm_file, sdxl_nag_capability, snapshot_component_footprint,
+    DecodeQualitySample, Sdxl, LDM_TOKENIZER_COMPONENT, MODEL_ID, PID_BACKBONE, SDXL_NAG_WORKSPACE,
+    SIZE_MULTIPLE,
 };
 pub use pipeline::{
     decode_image, decode_image_tiled, decoded_to_image, denoise, denoise_cfgpp,
@@ -124,7 +125,7 @@ pub use pipeline::{
     preprocess_control_image, preprocess_init_image, seeded_prior, text_time_ids, ControlContext,
     Denoiser, SdxlDiscreteDriver, SdxlEpsPredictor,
 };
-pub use plan::{SdxlBlockWindow, SdxlForwardPlan};
+pub use plan::{SdxlBlockWindow, SdxlForwardPlan, SdxlNag};
 pub use sampler::EulerSampler;
 pub use text_encoder::{ClipOutput, ClipTextEncoder};
 pub use tokenizer::{ClipBpeTokenizer, PAD_ID};

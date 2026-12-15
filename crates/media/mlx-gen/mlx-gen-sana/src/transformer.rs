@@ -403,30 +403,7 @@ impl CrossAttn {
         let (b, n) = (xsh[0], xsh[1]);
         let m = kv.shape()[1];
         let inner = self.to_q.base_shape()[0];
-        let hd = inner / self.heads;
-        let scale = 1.0 / (hd as f32).sqrt();
-
-        // qk_norm = "rms_norm_across_heads": RMSNorm over the full cross `inner_dim`, BEFORE the head
-        // split (diffusers `attn.norm_q(query)` / `attn.norm_k(key)` on the `[B,*,inner]` projection).
-        let q_proj = self.to_q.forward(x)?;
-        let q_proj = match &self.norm_q {
-            Some(g) => rms_norm(&q_proj, g, self.qk_norm_eps)?,
-            None => q_proj,
-        };
-        let k_proj = self.to_k.forward(kv)?;
-        let k_proj = match &self.norm_k {
-            Some(g) => rms_norm(&k_proj, g, self.qk_norm_eps)?,
-            None => k_proj,
-        };
-
-        let split_heads = |a: Array, len: i32| -> Result<Array> {
-            // [B,len,inner] → [B,heads,len,hd]
-            Ok(a.reshape(&[b, len, self.heads, hd])?
-                .transpose_axes(&[0, 2, 1, 3])?)
-        };
-        let q = split_heads(q_proj, n)?; // [B,H,N,hd]
-        let k = split_heads(k_proj, m)?; // [B,H,M,hd]
-        let v = split_heads(self.to_v.forward(kv)?, m)?; // [B,H,M,hd]
+        let (q, k, v, scale) = self.project(x, kv)?;
 
         // Softmax SDPA in f32 (caption seq is short; full attention).
         let qf = q.as_dtype(F32)?;
@@ -436,12 +413,7 @@ impl CrossAttn {
                                    // softmax. Broadcast [B,M] → [B,1,1,M] over heads and query positions. Without this, a short
                                    // prompt (300 slots dominated by PAD) lets padding embeddings swamp the real conditioning.
                                    // It is broadcast over the query axis, so every chunk shares it unmodified.
-        let bias = kv_mask
-            .map(|mask| -> Result<Array> {
-                let mask = mask.as_dtype(F32)?.reshape(&[b, 1, 1, m])?; // 1.0 real / 0.0 pad
-                Ok(multiply(&subtract(scalar(1.0), &mask)?, scalar(-1e9))?) // 0 / -1e9
-            })
-            .transpose()?;
+        let bias = kv_mask.map(|mask| caption_bias(mask, b, m)).transpose()?;
         let attn_mask = bias.as_ref().map_or(AttnMask::None, AttnMask::Additive);
         let attend = |q_rows: &Array| -> Result<Array> {
             AttentionOp::attend_llm_eager(q_rows, &kf, &vf, scale, None, attn_mask)
@@ -473,6 +445,167 @@ impl CrossAttn {
             .reshape(&[b, n, inner])?
             .as_dtype(x.dtype())?;
         self.to_out.forward(&ctx)
+    }
+
+    /// [`forward`](Self::forward) with the NAG negative caption bound. The latent queries attend the
+    /// positive caption rows followed by the negative caption rows, each with its own padding mask,
+    /// through the shared [`mlx_gen::nag::attend`] op, which guides the latent rows. Without NAG this
+    /// is exactly [`forward`](Self::forward). Mirrors `candle-gen-sana`.
+    fn forward_nag(
+        &self,
+        x: &Array,
+        kv: &Array,
+        kv_mask: Option<&Array>,
+        nag: Option<&ProjectedNag<'_>>,
+        budget: AttentionBudget,
+    ) -> Result<Array> {
+        let Some(nag) = nag else {
+            return self.forward(x, kv, kv_mask, budget);
+        };
+        let xsh = x.shape();
+        let (b, n) = (xsh[0], xsh[1]);
+        let (m, negative_rows) = (kv.shape()[1], nag.caption.shape()[1]);
+        let inner = self.to_q.base_shape()[0];
+        let text = concatenate_axis(&[kv, &nag.caption.as_dtype(kv.dtype())?], 1)?;
+        let (q, k, v, scale) = self.project(x, &text)?;
+        let mask = match (kv_mask, nag.mask.as_ref()) {
+            (None, None) => None,
+            (positive, negative) => {
+                let rows = |mask: Option<&Array>, len: i32| -> Result<Array> {
+                    match mask {
+                        Some(mask) => Ok(mask.as_dtype(F32)?),
+                        None => Ok(mlx_rs::ops::ones::<f32>(&[b, len])?),
+                    }
+                };
+                Some(concatenate_axis(
+                    &[&rows(positive, m)?, &rows(negative, negative_rows)?],
+                    1,
+                )?)
+            }
+        };
+        let bias = mask
+            .map(|mask| caption_bias(&mask, b, m + negative_rows))
+            .transpose()?;
+        let layout = mlx_gen::gen_core::nag::NagLayout::cross(
+            n as usize,
+            m as usize,
+            negative_rows as usize,
+        )?;
+        let (qf, kf, vf) = (q.as_dtype(F32)?, k.as_dtype(F32)?, v.as_dtype(F32)?);
+        let mut inputs = mlx_gen::attention::AttnInputs::new(&qf, &kf, &vf).with_nag(
+            mlx_gen::gen_core::nag::AttnNag {
+                layout: &layout,
+                config: nag.config,
+            },
+        );
+        if let Some(bias) = bias.as_ref() {
+            inputs = inputs.with_mask(AttnMask::Additive(bias));
+        }
+        let ctx = mlx_gen::nag::attend(
+            inputs,
+            mlx_gen::attention::AttnPolicy::dense()
+                .with_plan(mlx_gen::attention::AttentionPlan::budgeted(budget))
+                .with_scale(mlx_gen::gen_core::attention::AttnScale::Explicit(scale)),
+        )?;
+        let ctx = ctx
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[b, n, inner])?
+            .as_dtype(x.dtype())?;
+        self.to_out.forward(&ctx)
+    }
+
+    /// The query from `x` and the keys/values from the caption rows `kv`, as `[B, heads, len, hd]`,
+    /// with the softmax scale.
+    fn project(&self, x: &Array, kv: &Array) -> Result<(Array, Array, Array, f32)> {
+        let xsh = x.shape();
+        let (b, n) = (xsh[0], xsh[1]);
+        let m = kv.shape()[1];
+        let inner = self.to_q.base_shape()[0];
+        let hd = inner / self.heads;
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        // qk_norm = "rms_norm_across_heads": RMSNorm over the full cross `inner_dim`, BEFORE the head
+        // split (diffusers `attn.norm_q(query)` / `attn.norm_k(key)` on the `[B,*,inner]` projection).
+        let q_proj = self.to_q.forward(x)?;
+        let q_proj = match &self.norm_q {
+            Some(g) => rms_norm(&q_proj, g, self.qk_norm_eps)?,
+            None => q_proj,
+        };
+        let k_proj = self.to_k.forward(kv)?;
+        let k_proj = match &self.norm_k {
+            Some(g) => rms_norm(&k_proj, g, self.qk_norm_eps)?,
+            None => k_proj,
+        };
+
+        let split_heads = |a: Array, len: i32| -> Result<Array> {
+            // [B,len,inner] → [B,heads,len,hd]
+            Ok(a.reshape(&[b, len, self.heads, hd])?
+                .transpose_axes(&[0, 2, 1, 3])?)
+        };
+        let q = split_heads(q_proj, n)?; // [B,H,N,hd]
+        let k = split_heads(k_proj, m)?; // [B,H,M,hd]
+        let v = split_heads(self.to_v.forward(kv)?, m)?; // [B,H,M,hd]
+        Ok((q, k, v, scale))
+    }
+}
+
+/// `[B, M]` caption mask (`1.0` real / `0.0` padding) → additive `[B, 1, 1, M]` f32 score bias:
+/// 0 on real tokens, -1e9 on padding.
+fn caption_bias(mask: &Array, b: i32, m: i32) -> Result<Array> {
+    let mask = mask.as_dtype(F32)?.reshape(&[b, 1, 1, m])?; // 1.0 real / 0.0 pad
+    Ok(multiply(&subtract(scalar(1.0), &mask)?, scalar(-1e9))?) // 0 / -1e9
+}
+
+/// The NAG negative caption of a SANA render: its Gemma CHI embedding `[1 or B, M, 2304]`, its
+/// padding mask, and the resolved controls. Projected by the trunk's own caption projection and read
+/// by every block's caption cross-attention only. Mirrors `candle-gen-sana`.
+#[derive(Clone, Debug)]
+pub struct SanaNagCaption {
+    caption: Array,
+    mask: Option<Array>,
+    config: mlx_gen::gen_core::NagConfig,
+}
+
+impl SanaNagCaption {
+    pub fn new(caption: Array, mask: Option<Array>, config: mlx_gen::gen_core::NagConfig) -> Self {
+        Self {
+            caption,
+            mask,
+            config,
+        }
+    }
+
+    /// The resolved guidance controls.
+    pub fn config(&self) -> &mlx_gen::gen_core::NagConfig {
+        &self.config
+    }
+
+    /// The raw caption and its mask, for materialization.
+    pub(crate) fn arrays(&self) -> Vec<&Array> {
+        std::iter::once(&self.caption).chain(&self.mask).collect()
+    }
+}
+
+/// A [`SanaNagCaption`] projected to the cross-attention width, one row per sample.
+pub(crate) struct ProjectedNag<'a> {
+    caption: Array,
+    mask: Option<Array>,
+    config: &'a mlx_gen::gen_core::NagConfig,
+}
+
+/// `rows` of a per-request array for a `batch`: a single row is shared by every sample.
+fn batch_rows(rows: &Array, batch: i32) -> Result<Array> {
+    let shape = rows.shape();
+    match shape[0] {
+        n if n == batch => Ok(rows.clone()),
+        1 => {
+            let mut target = shape.to_vec();
+            target[0] = batch;
+            Ok(mlx_rs::ops::broadcast_to(rows, &target)?)
+        }
+        n => Err(Error::Msg(format!(
+            "sana NAG: {n} negative caption rows for a batch of {batch}"
+        ))),
     }
 }
 
@@ -683,12 +816,16 @@ impl SanaBlock {
     ///
     /// `budget` is rung 3: [`AttentionBudget::UNBOUNDED`] (the default everywhere) keeps the
     /// historical single-call cross-attention.
+    ///
+    /// `nag` is the projected NAG negative caption, bound on the caption cross-attention (`attn2`)
+    /// only; the linear self-attention and the Mix-FFN never read it. `None` is the ordinary block.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward(
+    pub(crate) fn forward_nag(
         &self,
         hidden: &Array,
         caption: &Array,
         caption_mask: Option<&Array>,
+        nag: Option<&ProjectedNag<'_>>,
         temb: &Array,
         h: i32,
         w: i32,
@@ -696,11 +833,13 @@ impl SanaBlock {
     ) -> Result<Array> {
         let dim = self.scale_shift_table.shape()[1];
         let b = hidden.shape()[0];
+        // A NAG cross-attention attends the positive and the negative caption rows.
+        let caption_rows = caption.shape()[1] + nag.map_or(0, |nag| nag.caption.shape()[1]);
         let scratch = crate::quantum::block_bytes(self.quantum(
             b,
             h,
             w,
-            caption.shape()[1],
+            caption_rows,
             budget,
             hidden.dtype(),
         ));
@@ -720,7 +859,9 @@ impl SanaBlock {
             let hidden = mlx_gen::nn::gated(hidden, &gate_msa, &attn_out)?;
 
             // 3. Cross-attention (no pre-norm in SANA — attn2 reads `hidden` directly).
-            let cross = self.attn2.forward(&hidden, caption, caption_mask, budget)?;
+            let cross = self
+                .attn2
+                .forward_nag(&hidden, caption, caption_mask, nag, budget)?;
             let hidden = add(&cross, &hidden)?;
 
             // 4. Mix-FFN. norm2 → modulate → un-flatten to [B,H,W,dim] → GLUMBConv → flatten → gate.
@@ -953,6 +1094,16 @@ impl SanaTransformer {
         Ok((hidden, caption, temb, emb))
     }
 
+    /// The [`Self::entry`] caption projection (Linear → GELU-tanh → Linear, then the caption
+    /// RMSNorm) for a NAG negative caption, keeping its own row count, `[rows, M, dim]`.
+    fn project_caption(&self, caption: &Array) -> Result<Array> {
+        let cfg = &self.cfg;
+        let cap = self.caption_proj_1.forward(caption)?;
+        let cap = self.caption_proj_2.forward(&gelu_tanh(&cap)?)?;
+        let cap = cap.reshape(&[caption.shape()[0], -1, cfg.inner_dim()])?;
+        rms_norm(&cap, &self.caption_norm, cfg.caption_norm_eps)
+    }
+
     /// The output quantum's body: `SanaModulatedNorm(embedded_timestep)` → `proj_out` →
     /// unpatchify to `[B, out_channels, H, W]`.
     pub(crate) fn output(
@@ -1032,6 +1183,7 @@ impl SanaTransformer {
             caption_mask,
             SanaForwardPlan::RESIDENT,
             &CancelFlag::default(),
+            None,
         )
     }
 
@@ -1050,6 +1202,9 @@ impl SanaTransformer {
     /// per-block quantization or adapter replay that could diverge). Only *when the weights exist*
     /// differs.
     #[allow(clippy::too_many_arguments)]
+    ///
+    /// `nag` is the NAG negative caption every block's caption cross-attention is guided against;
+    /// `None` is the ordinary trunk.
     pub(crate) fn forward_with_memory(
         &self,
         latent_nchw: &Array,
@@ -1059,6 +1214,7 @@ impl SanaTransformer {
         caption_mask: Option<&Array>,
         plan: SanaForwardPlan,
         cancel: &CancelFlag,
+        nag: Option<&SanaNagCaption>,
     ) -> Result<Array> {
         let cfg = &self.cfg;
         let lsh = latent_nchw.shape();
@@ -1116,6 +1272,16 @@ impl SanaTransformer {
             crate::quantum::labels::ENTRY,
             &[&hidden, &caption, &temb, &emb],
         )?;
+        // The NAG negative caption through the same caption projection, one row per sample.
+        let nag = nag
+            .map(|nag| -> Result<ProjectedNag<'_>> {
+                Ok(ProjectedNag {
+                    caption: batch_rows(&self.project_caption(&nag.caption)?, b)?,
+                    mask: nag.mask.as_ref().map(|m| batch_rows(m, b)).transpose()?,
+                    config: &nag.config,
+                })
+            })
+            .transpose()?;
 
         // 4. Transformer blocks. The caption padding mask (if any) applies unchanged to every block's
         // attn2 — the per-token caption projection above preserves the M (=300) axis it indexes.
@@ -1126,10 +1292,11 @@ impl SanaTransformer {
                     if cancel.is_cancelled() {
                         return Err(Error::Canceled);
                     }
-                    hidden = block.forward(
+                    hidden = block.forward_nag(
                         &hidden,
                         &caption,
                         caption_mask,
+                        nag.as_ref(),
                         &temb,
                         ph,
                         pw,
@@ -1142,6 +1309,7 @@ impl SanaTransformer {
                 hidden,
                 &caption,
                 caption_mask,
+                nag.as_ref(),
                 &temb,
                 ph,
                 pw,
@@ -1179,6 +1347,7 @@ impl SanaTransformer {
         hidden: Array,
         caption: &Array,
         caption_mask: Option<&Array>,
+        nag: Option<&ProjectedNag<'_>>,
         temb: &Array,
         h: i32,
         w: i32,
@@ -1227,7 +1396,8 @@ impl SanaTransformer {
             |view, index| stream.materialize(view, index),
             |state| MlxExecPolicy::new().materialize(state),
             |block, cur, _kv, _ctx| {
-                let next = block.forward(&cur, caption, caption_mask, temb, h, w, budget)?;
+                let next =
+                    block.forward_nag(&cur, caption, caption_mask, nag, temb, h, w, budget)?;
                 Ok(next)
             },
         )?;
@@ -1792,10 +1962,11 @@ pub(crate) mod quantum_proofs {
                     assert!(q.query_rows < q.tokens, "the rung-3 case must chunk: {q:?}");
                 }
                 let measured = worst_peak(|| {
-                    Ok(vec![block.forward(
+                    Ok(vec![block.forward_nag(
                         &hidden,
                         &caption,
                         Some(&mask),
+                        None,
                         &temb,
                         h,
                         w,

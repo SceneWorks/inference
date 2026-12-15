@@ -8,7 +8,7 @@ use candle_gen::{CandleError as Error, Result};
 use gen_model_supra2::sampling as shared;
 use gen_model_supra2::Supra2DriverMeta;
 
-use crate::dit::SupraDit;
+use crate::dit::{Supra2Nag, SupraDit};
 use candle_gen::backend::CandleLayerBackend;
 
 /// A batch of text conditioning: context `[B, M, ctx_dim]` and its additive mask `[B, 1, 1, M]`.
@@ -65,6 +65,7 @@ struct CandleDitForward<'a> {
     dit: &'a SupraDit,
     cond: ContextBatch<'a>,
     uncond: Option<ContextBatch<'a>>,
+    nag: Option<&'a Supra2Nag>,
 }
 
 impl gen_model_supra2::Supra2VelocityForward<Tensor> for CandleDitForward<'_> {
@@ -92,7 +93,7 @@ impl gen_model_supra2::Supra2VelocityForward<Tensor> for CandleDitForward<'_> {
                 let tf = self.dit.timestep_features(&vec![t; n])?;
                 Ok((
                     self.dit
-                        .forward(z, &tf, self.cond.context, self.cond.mask)?,
+                        .forward_nag(z, &tf, self.cond.context, self.cond.mask, self.nag)?,
                     None,
                 ))
             }
@@ -111,7 +112,12 @@ pub fn velocity(
     uncond: Option<ContextBatch<'_>>,
     guidance: f32,
 ) -> Result<Tensor> {
-    let fwd = CandleDitForward { dit, cond, uncond };
+    let fwd = CandleDitForward {
+        dit,
+        cond,
+        uncond,
+        nag: None,
+    };
     let (vc, vu) = gen_model_supra2::Supra2VelocityForward::predict_velocity(&fwd, z, t, 0)?;
     match vu {
         Some(vu) => Ok((&vu + &((&vc - &vu)? * f64::from(guidance))?)?),
@@ -183,6 +189,30 @@ pub fn denoise(
     cancel: &CancelFlag,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Tensor> {
+    denoise_nag(
+        dit, z0, steps, guidance, cond, uncond, None, cancel, progress,
+    )
+}
+
+/// [`denoise`] with the NAG negative text bound on the DiT text cross-attention. NAG replaces
+/// classifier-free guidance, so it refuses an unconditional branch.
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_nag(
+    dit: &SupraDit,
+    z0: Tensor,
+    steps: u32,
+    guidance: f32,
+    cond: ContextBatch<'_>,
+    uncond: Option<ContextBatch<'_>>,
+    nag: Option<&Supra2Nag>,
+    cancel: &CancelFlag,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Tensor> {
+    if nag.is_some() && uncond.is_some() {
+        return Err(Error::Unsupported(
+            "supra2: NAG requires CFG off (guidance 1.0)".into(),
+        ));
+    }
     let dt = gen_core_checkpoint::supra2::euler_dt(steps) as f64;
     let timesteps = gen_core_checkpoint::supra2::euler_timesteps(steps);
     candle_gen::execution::runtime(z0.device(), z0.dtype());
@@ -198,7 +228,12 @@ pub fn denoise(
         z0,
         steps,
         guidance,
-        CandleDitForward { dit, cond, uncond },
+        CandleDitForward {
+            dit,
+            cond,
+            uncond,
+            nag,
+        },
         cancel,
         progress,
     )

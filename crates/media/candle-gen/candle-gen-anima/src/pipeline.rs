@@ -125,6 +125,7 @@ impl AnimaPipeline {
         run: &candle_gen::gen_core::RenderRun<'_, '_>,
         cond: &Tensor,
         uncond: Option<&Tensor>,
+        nag: Option<&crate::AnimaNag>,
         decode_tiling: Option<&candle_gen::gen_core::tiling::TilingConfig>,
         attn_scores_budget: Option<usize>,
         preview_sink: &PreviewSink,
@@ -137,6 +138,7 @@ impl AnimaPipeline {
             run,
             cond,
             uncond,
+            nag,
             decode_tiling,
             attn_scores_budget,
             preview_sink,
@@ -367,6 +369,7 @@ fn denoise_image(
     dtype: DType,
     cond: &Tensor,
     uncond: Option<&Tensor>,
+    nag: Option<&crate::AnimaNag>,
     guidance: f64,
     sampler: Option<&str>,
     sigmas: &[f32],
@@ -409,8 +412,16 @@ fn denoise_image(
         } else {
             phase1_rope.as_ref().unwrap_or(&phase0_rope)
         };
-        let v_cond =
-            dit.forward_prepared_with_memory(x, &s, cond, dtype, rope, attn_scores_budget, cancel)?;
+        let v_cond = dit.forward_prepared_with_memory_nag(
+            x,
+            &s,
+            cond,
+            dtype,
+            rope,
+            attn_scores_budget,
+            cancel,
+            nag,
+        )?;
         let v = match uncond {
             Some(u) => {
                 let v_u = dit.forward_prepared_with_memory(
@@ -452,6 +463,7 @@ fn render_encoded_components_planned(
     run: &candle_gen::gen_core::RenderRun<'_, '_>,
     cond: &Tensor,
     uncond: Option<&Tensor>,
+    nag: Option<&crate::AnimaNag>,
     decode_tiling: Option<&candle_gen::gen_core::tiling::TilingConfig>,
     attn_scores_budget: Option<usize>,
     preview_sink: &PreviewSink,
@@ -478,6 +490,7 @@ fn render_encoded_components_planned(
                 dtype,
                 cond,
                 uncond,
+                nag,
                 guidance,
                 sampler,
                 sigmas,
@@ -541,6 +554,7 @@ fn render_encoded_components(
         dtype,
         &cond,
         uncond.as_ref(),
+        None,
         guidance,
         sampler,
         &sigmas,

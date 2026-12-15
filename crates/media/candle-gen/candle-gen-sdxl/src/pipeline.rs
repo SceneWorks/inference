@@ -103,7 +103,7 @@ use tokenizers::Tokenizer;
 pub(crate) const VAE_SCALE: f64 = 0.13025;
 /// Production SDXL defaults (the SceneWorks `sdxl` row): 30 steps, CFG 7.0 — used when the request
 /// omits them.
-const DEFAULT_STEPS: usize = 30;
+pub(crate) const DEFAULT_STEPS: usize = 30;
 const DEFAULT_GUIDANCE: f64 = 7.0;
 /// The sampler an **omitted** `req.sampler` resolves to (sc-10826): the curated `ddim` solver — a
 /// k-diffusion DDIM (eta=0, non-ancestral) over the SDXL ε-schedule, driven by the unified
@@ -707,6 +707,8 @@ pub(crate) struct TextConditioning {
     hidden: Tensor,
     pooled: Tensor,
     time_ids: Vec<((usize, usize), Tensor)>,
+    /// The NAG negative text, bound to every row the denoise selects.
+    nag: Option<crate::NagText>,
 }
 
 impl TextConditioning {
@@ -715,7 +717,23 @@ impl TextConditioning {
             hidden,
             pooled,
             time_ids: Vec::new(),
+            nag: None,
         }
+    }
+
+    /// Bind NAG. The uncond row (index 0) was encoded from the NAG negative prompt
+    /// ([`GenerationRequest::negative_conditioning_prompt`]); it becomes the negative text of the
+    /// cross-attention. NAG runs with CFG off, so the denoise reads only the cond row (index 1), and
+    /// its pooled text and `time_ids` stay positive.
+    pub(crate) fn with_nag(mut self, config: &gen_core::NagConfig) -> Result<Self> {
+        let negative = self.hidden.narrow(0, 0, 1)?.contiguous()?;
+        self.nag = Some(crate::NagText::new("sdxl", negative, config.clone()));
+        Ok(self)
+    }
+
+    /// Whether NAG is bound.
+    pub(crate) fn has_nag(&self) -> bool {
+        self.nag.is_some()
     }
 
     fn with_sizes(&self, initial: (u32, u32), output: (u32, u32)) -> Result<Self> {
@@ -750,6 +768,7 @@ impl TextConditioning {
             hidden: row(&self.hidden)?,
             pooled: row(&self.pooled)?,
             time_ids,
+            nag: self.nag.clone(),
         })
     }
 
@@ -774,7 +793,7 @@ impl SdxlUnet {
         let (_, _, h, w) = xs.dims4()?;
         let ids = conditioning.time_ids((h, w))?;
         match self {
-            Self::Vendored(unet) | Self::Packed(unet) => Ok(unet.forward_instantid(
+            Self::Vendored(unet) | Self::Packed(unet) => Ok(unet.forward_instantid_nag(
                 xs,
                 timestep,
                 &conditioning.hidden,
@@ -782,6 +801,7 @@ impl SdxlUnet {
                 ids,
                 None,
                 None,
+                conditioning.nag.as_ref(),
             )?),
         }
     }
@@ -1445,6 +1465,11 @@ impl Pipeline {
         // The DDIM path honors the request guidance exactly as before.
         let use_guide = !lightning && guidance > 1.0;
         candle_gen::execution::policy("sdxl/pipeline/use_guide", format!("{use_guide:?}").into());
+        if use_guide && text_embeddings.has_nag() {
+            return Err(CandleError::Unsupported(
+                "sdxl: NAG requires CFG off (guidance 1.0)".into(),
+            ));
+        }
         let base_seed = run.map_or_else(
             || req.seed.unwrap_or_else(gen_core::default_seed),
             |r| r.plan().base_seed(),

@@ -637,6 +637,7 @@ pub(crate) fn denoise_loop_planned(
     init: &Array,
     cond: &Array,
     uncond: Option<&Array>,
+    nag: Option<&crate::transformer::AnimaNag>,
     seed: u64,
     dit_dtype: Dtype,
     preview: &PreviewSink,
@@ -676,7 +677,7 @@ pub(crate) fn denoise_loop_planned(
                 ),
             ],
         );
-        let v_cond = dit.forward_bounded(x, &s, cond, dit_dtype, attention, window)?;
+        let v_cond = dit.forward_bounded_nag(x, &s, cond, dit_dtype, attention, window, nag)?;
         let v = match uncond {
             Some(u) => {
                 forwards += 1;
@@ -1034,6 +1035,7 @@ impl AnimaHeavy {
         run: &mlx_gen::gen_core::RenderRun<'_, '_>,
         cond: &Array,
         uncond: Option<&Array>,
+        nag: Option<&crate::transformer::AnimaNag>,
         seed: u64,
         preview: &PreviewSink,
         cancel: &CancelFlag,
@@ -1049,6 +1051,7 @@ impl AnimaHeavy {
             &noise,
             cond,
             uncond,
+            nag,
             seed,
             DIT_DTYPE,
             preview,

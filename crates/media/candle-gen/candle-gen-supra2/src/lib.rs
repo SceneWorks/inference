@@ -40,7 +40,7 @@ pub mod model;
 pub mod sampling;
 pub mod weight_plan;
 
-pub use dit::SupraDit;
+pub use dit::{Supra2Nag, SupraDit};
 pub use model::{
     descriptor, encode_tokens, load, CompletedSupra2Output, Supra2Image, Supra2Output,
     TextConditioning,

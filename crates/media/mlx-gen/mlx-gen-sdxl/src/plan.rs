@@ -39,6 +39,37 @@ pub struct SdxlBlockWindow<'a> {
     pub cancel: &'a CancelFlag,
 }
 
+/// The negative text of Normalized Attention Guidance (NAG, [`mlx_gen::gen_core::nag`]) for the
+/// U-Net's text cross-attention: the encoded negative prompt, `[1 or B, rows, 2048]`, and its
+/// resolved controls.
+///
+/// Encoded once per render through the same dual-CLIP encoders as the positive memory. Only the
+/// text cross-attention (`attn2`) of the U-Net reads it: self-attention, the IP-Adapter image branch
+/// and a ControlNet never do (the ControlNet rebuilds its own plan without it), and pooled text and
+/// `time_ids` stay positive-only. Mirrors `candle-gen-sdxl`'s `NagText`.
+#[derive(Clone, Copy)]
+pub struct SdxlNag<'a> {
+    pub negative: &'a Array,
+    pub config: &'a mlx_gen::gen_core::NagConfig,
+}
+
+impl SdxlNag<'_> {
+    /// The negative rows for a call of `batch` samples. One encoded prompt serves every sample.
+    pub(crate) fn negative_rows(&self, batch: i32) -> mlx_gen::Result<Array> {
+        let shape = self.negative.shape();
+        match shape[0] {
+            rows if rows == batch => Ok(self.negative.clone()),
+            1 => Ok(mlx_rs::ops::broadcast_to(
+                self.negative,
+                &[batch, shape[1], shape[2]],
+            )?),
+            rows => Err(mlx_gen::Error::Msg(format!(
+                "sdxl NAG: {rows} negative caption rows for a batch of {batch}"
+            ))),
+        }
+    }
+}
+
 /// The bounded-execution levers for one denoise forward.
 ///
 /// `Copy` and cheap (a budget, two `Option`s, a mode and a borrow), so the per-step closures in
@@ -73,6 +104,9 @@ pub struct SdxlForwardPlan<'a> {
     /// is those small projections running at two rows; no latent-sized activation is doubled.
     /// `None` everywhere else (batched CFG, CFG off, training) — the historical forward.
     pub cfg_row: Option<i32>,
+    /// The NAG negative text every U-Net text cross-attention is guided against. `None` (the
+    /// default) is the ordinary forward. NAG runs with CFG off, so it never meets `cfg_row`.
+    pub nag: Option<SdxlNag<'a>>,
 }
 
 impl Default for SdxlForwardPlan<'_> {
@@ -88,6 +122,7 @@ impl<'a> SdxlForwardPlan<'a> {
         window: None,
         cfg_batching: CfgBatching::Batched,
         cfg_row: None,
+        nag: None,
     };
 
     /// Rung 3 only, leaving the transformer stack resident.
@@ -129,6 +164,12 @@ impl<'a> SdxlForwardPlan<'a> {
             Some(_) => CfgBatching::Batched.guided_batch() as i32,
             None => latent_batch,
         }
+    }
+
+    /// Bind (or clear) the NAG negative text of the text cross-attention.
+    pub fn with_nag(mut self, nag: Option<SdxlNag<'a>>) -> Self {
+        self.nag = nag;
+        self
     }
 
     /// Add (or clear) rung 4's cadence.
