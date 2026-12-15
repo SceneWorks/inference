@@ -68,6 +68,38 @@ pub struct KreaKvResidencyPlan {
     pub context_commits: usize,
 }
 
+/// Pre-load Normalized Attention Guidance plan (SW-7522), derived from the route's declared
+/// [`NagCapability`](mlx_gen::gen_core::NagCapability) and the resolved request.
+///
+/// Only the text cross-attention of the generated chunks is guided, one chunk per forward, so the
+/// guided rows of a forward are one chunk's video tokens. Reference/first-frame warm commits, the
+/// self-attention KV cache and v2v source latents are not guided.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KreaNagPlan {
+    /// The resolved, active controls.
+    pub config: mlx_gen::gen_core::NagConfig,
+    /// Guided rows of one forward: `frames_per_block · frame_seq_length`.
+    pub guided_rows_per_forward: usize,
+    /// Cached text rows of each prompt (the UMT5 context is padded to `text_len`).
+    pub text_rows: usize,
+    /// The negative prompt's cached cross-attention K and V in every layer (bf16), resident for
+    /// the whole clip.
+    pub retained_negative_text_kv_bytes: u64,
+    /// Extra bytes to reserve: the declared [`NagWorkspace`](mlx_gen::gen_core::NagWorkspace) for one
+    /// chunk forward (its batch axis carries the chunk's frames, which also over-counts the text
+    /// rows) plus [`retained_negative_text_kv_bytes`](Self::retained_negative_text_kv_bytes).
+    pub workspace_bytes: u64,
+    /// Denoise steps that run guided: every step of every generated chunk.
+    pub active_steps: u32,
+}
+
+impl KreaNagPlan {
+    /// The NAG receipt of a finished render of this plan.
+    pub fn execution_report(&self) -> mlx_gen::gen_core::NagExecutionReport {
+        self.config.execution_report(self.active_steps)
+    }
+}
+
 /// Complete pre-load execution plan for Krea Realtime 14B (`PIPE-16`, `§6.9`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct KreaRealtimeRenderPlan {
@@ -96,6 +128,9 @@ pub struct KreaRealtimeRenderPlan {
     pub chunk_residency: ChunkResidencyPolicy,
     pub causal_codec_state: CausalCodecStatePolicy,
     pub resolved_config: KreaRealtimeConfig,
+    /// Normalized Attention Guidance of this request, or `None` for the ordinary path (no NAG
+    /// request, or phi/alpha 0).
+    pub nag: Option<KreaNagPlan>,
 }
 
 /// Resolve the output cadence/count and its z16 latent count exactly once for provider validation and
@@ -399,6 +434,13 @@ impl KreaRealtimeRenderPlan {
         };
 
         let causal_codec_state = causal_codec_policy_for_config(&resolved_config);
+        let nag = nag_plan(
+            req,
+            &resolved_config,
+            frames_per_block,
+            frame_seq_length,
+            total_outer_steps,
+        )?;
         Ok(Self {
             route,
             width: req.width,
@@ -425,8 +467,52 @@ impl KreaRealtimeRenderPlan {
             chunk_residency: ChunkResidencyPolicy::TerminalWholeClip,
             causal_codec_state,
             resolved_config,
+            nag,
         })
     }
+}
+
+/// The request's NAG plan, resolved against the route's declared capability (never a model-id
+/// rule). An absent or inactive config is the ordinary path.
+fn nag_plan(
+    req: &GenerationRequest,
+    cfg: &KreaRealtimeConfig,
+    frames_per_block: usize,
+    frame_seq_length: usize,
+    total_outer_steps: usize,
+) -> Result<Option<KreaNagPlan>> {
+    let capabilities = crate::pipeline::descriptor().capabilities;
+    let Some(config) = capabilities.resolve_nag(req)? else {
+        return Ok(None);
+    };
+    let workspace = capabilities
+        .nag
+        .and_then(|nag| nag.workspace)
+        .ok_or_else(|| Error::Msg(format!("{MODEL_ID}: NAG capability declares no workspace")))?;
+    let text_rows = cfg.wan.text_len;
+    let retained_negative_text_kv_bytes = (cfg.wan.num_layers as u64)
+        .saturating_mul(2)
+        .saturating_mul(text_rows as u64)
+        .saturating_mul(cfg.wan.dim as u64)
+        .saturating_mul(2);
+    let workspace_bytes = workspace
+        .incremental_workspace_bytes(
+            req.width,
+            req.height,
+            u32::try_from(frames_per_block).unwrap_or(u32::MAX),
+            text_rows as u64,
+            text_rows as u64,
+            0,
+        )
+        .saturating_add(retained_negative_text_kv_bytes);
+    Ok(Some(KreaNagPlan {
+        config: config.clone(),
+        guided_rows_per_forward: frames_per_block * frame_seq_length,
+        text_rows,
+        retained_negative_text_kv_bytes,
+        workspace_bytes,
+        active_steps: u32::try_from(total_outer_steps).unwrap_or(u32::MAX),
+    }))
 }
 
 #[cfg(test)]

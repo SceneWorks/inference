@@ -225,6 +225,7 @@ fn params(seed: u64, frames: usize, steps: Option<usize>) -> ArGenParams {
         latent_width: 4,
         fps: 16,
         memory: Default::default(),
+        nag: None,
     }
 }
 
@@ -402,6 +403,7 @@ fn generate_latents_rejects_geometry_mismatch() {
         latent_width: 4,
         fps: 16,
         memory: Default::default(),
+        nag: None,
     };
     let err = generate_latents(&causal, &cfg, &ctx, &bad, &no_cancel(), &mut sink())
         .expect_err("mismatched per-frame token count must be rejected");
@@ -864,6 +866,7 @@ fn resident_and_sdat_deferred_chunked_video_forward_match() {
         latent_width: 4,
         fps: 16,
         memory: Default::default(),
+        nag: None,
     };
     let res_latents =
         generate_latents(&resident, &cfg, &ctx, &p, &no_cancel(), &mut sink()).unwrap();

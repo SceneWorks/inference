@@ -36,7 +36,7 @@ use mlx_gen::{CancelFlag, Error, Progress, Result};
 use mlx_rs::ops::concatenate_axis;
 use mlx_rs::{random, Array};
 
-use crate::causal::{CausalKreaTransformer, CausalKvCache};
+use crate::causal::{CausalKreaTransformer, CausalKvCache, KreaCrossText, KreaNagCrossKv};
 use crate::config::KreaRealtimeConfig;
 use crate::scheduler::{euler_x0, renoise_step, FewStepSchedule};
 
@@ -63,6 +63,56 @@ pub struct ArGenParams {
     /// Request-scoped shared-ladder levers. Carried here so the denoise and decode boundaries can
     /// honour an authorized calibration fault (sc-22738); the default arms nothing.
     pub memory: mlx_gen::gen_core::GenerationMemory,
+    /// Normalized Attention Guidance of this render, if the route resolved it. `None`, or a config
+    /// that is not active (phi 0 or alpha 0), runs the ordinary forward with no negative text pass.
+    pub nag: Option<KreaRealtimeNag>,
+}
+
+/// Normalized Attention Guidance of one Krea Realtime render (SW-7522): the negative prompt's UMT5
+/// embedding and the controls the route resolved. Only the text cross-attention of the generated
+/// chunks reads it. Krea Realtime is CFG-off, so NAG is its only negative-prompt mechanism.
+#[derive(Clone, Debug)]
+pub struct KreaRealtimeNag {
+    /// UMT5 embedding of the NAG negative prompt, `[text_len, text_dim]` (f32) — the same form as
+    /// the positive `context`.
+    pub negative_context: Array,
+    /// The resolved controls.
+    pub config: mlx_gen::gen_core::NagConfig,
+}
+
+/// The per-render text cache every generated chunk's forwards read.
+enum RenderText {
+    Positive(Vec<(Array, Array)>),
+    Nag(KreaNagCrossKv),
+}
+
+impl RenderText {
+    /// The positive cache, or the NAG cache when `nag` is active. An inactive config is an exact
+    /// bypass: no negative text pass, no packed cache, the unguided forward.
+    fn build(
+        transformer: &CausalKreaTransformer,
+        positive: Vec<(Array, Array)>,
+        nag: Option<&KreaRealtimeNag>,
+    ) -> Result<Self> {
+        match nag.filter(|nag| nag.config.is_active()) {
+            None => Ok(Self::Positive(positive)),
+            Some(nag) => {
+                let negative = transformer.inner().embed_text(&nag.negative_context)?;
+                Ok(Self::Nag(transformer.prepare_nag_cross_kv(
+                    positive,
+                    &negative,
+                    nag.config.clone(),
+                )?))
+            }
+        }
+    }
+
+    fn text(&self) -> KreaCrossText<'_> {
+        match self {
+            Self::Positive(kv) => KreaCrossText::Positive(kv),
+            Self::Nag(nag) => KreaCrossText::Nag(nag),
+        }
+    }
 }
 
 fn t2v_schedule(
@@ -166,19 +216,22 @@ pub fn generate_latents_into(
     // float timesteps from the shifted table.
     let schedule = t2v_schedule(cfg, params.steps)?;
 
-    // DiT text embedding + per-prompt cross-attention K/V (position-independent; built once).
+    // DiT text embedding + per-prompt cross-attention K/V (position-independent; built once). Under
+    // NAG the negative prompt's K/V join them once here, for every chunk.
     let ctx = transformer.inner().embed_text(context)?;
     let cross_kv = transformer.prepare_cross_kv(&ctx)?;
+    let render_text = RenderText::build(transformer, cross_kv, params.nag.as_ref())?;
+    let text = render_text.text();
 
     // The per-chunk forward: `commit = true` appends this forward's self-attention K/V to the
     // persistent cache; `commit = false` reads the committed history and appends nothing. The AR loop
     // decides which forward commits (the S4 final denoise step, or the S5 clean-context recompute).
-    // Exactly one forward per call (CFG off — no uncond branch).
+    // Exactly one forward per call (CFG off — no uncond branch; NAG guides inside the forward).
     let denoise = |chunk: &Array, t: f32, start: usize, commit: bool| -> Result<Array> {
         if commit {
-            transformer.forward_chunk(chunk, t, &cross_kv, start, cache)
+            transformer.forward_chunk_text(chunk, t, text, start, cache)
         } else {
-            transformer.forward_chunk_readonly(chunk, t, &cross_kv, start, cache)
+            transformer.forward_chunk_text_readonly(chunk, t, text, start, cache)
         }
     };
 
@@ -381,6 +434,12 @@ pub fn generate_latents_conditioned_into(
         prefix = Some(ctx_lat.clone());
     }
 
+    // The generated chunks' text cache. Built after the warm so the reference/first-frame context
+    // commits above read the positive prompt only: under NAG they stay unguided, and both branches
+    // read their K/V identically through the self-attention cache.
+    let render_text = RenderText::build(transformer, cross_kv, params.nag.as_ref())?;
+    let text = render_text.text();
+
     // v2v init noise level = the strength schedule's max-timestep sigma (source·(1−σ) + ε·σ).
     let init_source: Option<(&Array, f64)> = cond.source.as_ref().map(|(src, _)| {
         let sigma_init = schedule
@@ -395,9 +454,9 @@ pub fn generate_latents_conditioned_into(
     // forward per call (CFG off).
     let denoise = |chunk: &Array, t: f32, start: usize, commit: bool| -> Result<Array> {
         if commit {
-            transformer.forward_chunk(chunk, t, &cross_kv, start, cache)
+            transformer.forward_chunk_text(chunk, t, text, start, cache)
         } else {
-            transformer.forward_chunk_readonly(chunk, t, &cross_kv, start, cache)
+            transformer.forward_chunk_text_readonly(chunk, t, text, start, cache)
         }
     };
 
@@ -963,6 +1022,7 @@ mod tests {
             latent_width: 4,
             fps: 16,
             memory: Default::default(),
+            nag: None,
         }
     }
 
@@ -1632,6 +1692,7 @@ mod tests {
             latent_width: latent_w,
             fps: 24,
             memory: Default::default(),
+            nag: None,
         };
 
         let mut optimized = transformer.new_cache();
