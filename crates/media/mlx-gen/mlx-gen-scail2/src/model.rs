@@ -363,16 +363,20 @@ impl CrossAttnI2V {
                 let nc = nag.negative.as_dtype(cdt)?;
                 let k_neg = heads(&rms_norm(&self.k.forward(&nc)?, &self.norm_k, self.eps)?)?;
                 let v_neg = heads(&self.v.forward(&nc)?)?;
+                let layout = gen_core_family::wan_nag::cross_layout(
+                    &nag.queries,
+                    k.shape()[2] as usize,
+                    k_neg.shape()[2] as usize,
+                )?;
                 Some((
                     nag,
                     concatenate_axis(&[&k, &k_neg], 2)?,
                     concatenate_axis(&[&v, &v_neg], 2)?,
-                    k_neg.shape()[2] as usize,
+                    layout,
                 ))
             }
             None => None,
         };
-        let positive_rows = k.shape()[2] as usize;
         let attn = map_seq_chunks(&x.as_dtype(cdt)?, q_chunk, |xq, start| {
             let len = xq.shape()[1];
             let q = heads(&rms_norm(&self.q.forward(xq)?, &self.norm_q, self.eps)?)?;
@@ -380,21 +384,13 @@ impl CrossAttnI2V {
                 Ok(o.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, len, n * d])?)
             };
             let policy = AttnPolicy::dense().with_plan(AttentionPlan::budgeted(self.attn_budget));
-            let layout = match &nag_kv {
-                Some((nag, _, _, negative_rows)) => gen_core_family::wan_nag::cross_layout_window(
-                    &nag.queries,
-                    start as usize,
-                    len as usize,
-                    positive_rows,
-                    *negative_rows,
-                )?,
-                None => None,
-            };
-            let x_txt = match (&nag_kv, &layout) {
-                (Some((nag, k_nag, v_nag, _)), Some(layout)) => flat(mlx_gen::nag::attend(
+            let x_txt = match &nag_kv {
+                // Each query block is one window of the declared layout; the shared op gives a
+                // block without a generated video row the positive result.
+                Some((nag, k_nag, v_nag, layout)) => flat(mlx_gen::nag::attend(
                     mlx_gen::attention::AttnInputs::new(&q, k_nag, v_nag).with_nag(
                         mlx_gen::gen_core::nag::AttnNag {
-                            layout,
+                            layout: &layout.query_window(start as usize, len as usize)?,
                             config: nag.config,
                         },
                     ),
@@ -402,8 +398,7 @@ impl CrossAttnI2V {
                         self.scale,
                     )),
                 )?)?,
-                // No NAG, or a query block without a generated video row: the positive result.
-                _ => flat(AttentionOp::attend_bhsd(
+                None => flat(AttentionOp::attend_bhsd(
                     &q,
                     &k,
                     &v,

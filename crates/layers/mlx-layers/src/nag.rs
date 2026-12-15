@@ -31,6 +31,11 @@ pub(crate) fn attend(
         inputs.v.shape()[3],
     );
     let positive = Domain::new(&inputs, &nag.layout.key_ranges(NagBranch::Positive))?;
+    if nag.layout.query_ranges(NagBranch::Negative).is_empty() {
+        // A query window without a guided row ([`NagLayout::query_window`]): every row is the
+        // positive result, and the negative branch has nothing to attend.
+        return positive.attend(&inputs, 0..nag.layout.query_rows(), policy);
+    }
     let negative = Domain::new(&inputs, &nag.layout.key_ranges(NagBranch::Negative))?;
 
     let mut parts = Vec::new();
@@ -790,6 +795,45 @@ mod tests {
         let runs = [(NagOutput::Guided, 0..7)];
         let expected = by_hand(inputs, AttnPolicy::dense(), &runs, &[0, 1, 2], &[3, 4]);
         assert!(bits(&new) == bits(&expected));
+    }
+
+    /// SW-7522: a query block of a chunked cross-attention is one window of the declared layout.
+    /// A window without a guided row is the positive branch alone, bit for bit, and a window with
+    /// guided rows is the two calls and the reducer over that window.
+    #[test]
+    fn query_windows_of_a_cross_layout_match_two_calls_and_reducer() {
+        let layout = NagLayout::new(
+            [NagSpan::shared(6), NagSpan::target(5), NagSpan::shared(3)],
+            [NagSpan::positive(4), NagSpan::negative(3)],
+        )
+        .unwrap();
+        let [q, k, v] = qkv(14, 7);
+        let window = |start: i32, len: i32| {
+            let q = slice_axis(&q, 2, start, len).unwrap();
+            let window = layout.query_window(start as usize, len as usize).unwrap();
+            (
+                guided(AttnInputs::new(&q, &k, &v), &window, AttnPolicy::dense()),
+                q,
+            )
+        };
+        let (reference, reference_q) = window(0, 6);
+        let plain = by_hand(
+            AttnInputs::new(&reference_q, &k, &v),
+            AttnPolicy::dense(),
+            &[(NagOutput::Positive, 0..6)],
+            &[0, 1, 2, 3],
+            &[4, 5, 6],
+        );
+        assert!(bits(&reference) == bits(&plain));
+        let (mixed, mixed_q) = window(4, 5);
+        let expected = by_hand(
+            AttnInputs::new(&mixed_q, &k, &v),
+            AttnPolicy::dense(),
+            &[(NagOutput::Positive, 0..2), (NagOutput::Guided, 2..5)],
+            &[0, 1, 2, 3],
+            &[4, 5, 6],
+        );
+        assert!(bits(&mixed) == bits(&expected));
     }
 
     #[test]

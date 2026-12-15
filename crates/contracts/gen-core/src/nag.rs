@@ -231,6 +231,38 @@ impl NagLayout {
         )
     }
 
+    /// The query rows `start..start + len` of this call over the same keys, for an op that runs the
+    /// query path in row blocks (each block is one call of the shared op). A window may hold no
+    /// target row; the shared op then gives every row in it the positive result and runs no
+    /// negative-branch attention. Refuses an empty window or one past the query rows.
+    pub fn query_window(&self, start: usize, len: usize) -> Result<Self> {
+        let total = self.query_rows();
+        let end = start
+            .checked_add(len)
+            .filter(|&end| len > 0 && end <= total)
+            .ok_or_else(|| {
+                Error::Msg(format!(
+                    "NAG layout: query window {start}..{start}+{len} is outside {total} rows"
+                ))
+            })?;
+        let mut queries = Vec::new();
+        let mut offset = 0usize;
+        for span in &self.queries {
+            let (lo, hi) = (offset.max(start), (offset + span.rows).min(end));
+            if lo < hi {
+                queries.push(NagSpan {
+                    role: span.role,
+                    rows: hi - lo,
+                });
+            }
+            offset += span.rows;
+        }
+        Ok(Self {
+            queries,
+            keys: self.keys.clone(),
+        })
+    }
+
     /// Rows the packed q must have.
     pub fn query_rows(&self) -> usize {
         self.queries.iter().map(|span| span.rows).sum()
@@ -569,6 +601,38 @@ mod tests {
             assert_eq!(layout.query_ranges(Negative), vec![0..7]);
             assert_eq!(layout.outputs(), vec![(NagOutput::Guided, 0..7)]);
         }
+    }
+
+    /// SW-7522: an op that runs the query path in row blocks takes each block's window of the
+    /// declared layout. Every row keeps its role, the keys are unchanged, and a window without a
+    /// target row asks for no negative-branch query.
+    #[test]
+    fn query_windows_keep_their_rows_roles() {
+        // [8 reference | 4 history | 8 generated | 6 pose] over [5 positive, 3 negative] keys.
+        let layout = NagLayout::new(
+            [NagSpan::shared(12), NagSpan::target(8), NagSpan::shared(6)],
+            [NagSpan::positive(5), NagSpan::negative(3)],
+        )
+        .unwrap();
+        let first = layout.query_window(0, 10).unwrap();
+        assert_eq!(first.query_rows(), 10);
+        assert_eq!(first.target_rows(), 0);
+        assert!(first.query_ranges(Negative).is_empty());
+        assert_eq!(first.outputs(), vec![(NagOutput::Positive, 0..10)]);
+        assert_eq!(first.key_ranges(Positive), vec![0..5]);
+        let second = layout.query_window(10, 10).unwrap();
+        assert_eq!(second.query_ranges(Negative), vec![2..10]);
+        assert_eq!(second.key_ranges(Negative), vec![5..8]);
+        assert_eq!(
+            second.outputs(),
+            vec![(NagOutput::Positive, 0..2), (NagOutput::Guided, 2..10)]
+        );
+        let tail = layout.query_window(20, 6).unwrap();
+        assert_eq!(tail.target_rows(), 0, "the pose tail has no guided row");
+        assert_eq!(layout.query_window(0, 26).unwrap(), layout);
+        assert!(layout.query_window(20, 7).is_err());
+        assert!(layout.query_window(3, 0).is_err());
+        assert!(layout.query_window(usize::MAX, 2).is_err());
     }
 
     #[test]
