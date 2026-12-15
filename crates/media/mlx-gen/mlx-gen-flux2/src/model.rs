@@ -3761,7 +3761,7 @@ mod tests {
         };
         assert!(matches!(
             edit.validate(&nag_req),
-            Err(Error::Unsupported(message)) if message.contains("image_guidance")
+            Err(mlx_gen::gen_core::Error::Unsupported(message)) if message.contains("image_guidance")
         ));
         let nag_without_image_guidance = GenerationRequest {
             image_guidance: None,
