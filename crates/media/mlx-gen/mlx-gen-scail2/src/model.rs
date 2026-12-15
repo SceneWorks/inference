@@ -1422,7 +1422,13 @@ mod tests {
         use mlx_rs::ops::indexing::IndexOp;
         use mlx_rs::ops::subtract;
 
-        let cfg = tiny_cfg();
+        // Captions pad to `text_len` rows before the text embedding. At the 14B default (512) the
+        // 2-row positive and 3-row negative captions below would share 509 identical padding rows,
+        // and the near-uniform attention of the synthetic weights would average their difference
+        // away, so the DiT-level move would measure the padding, not NAG. Four rows, as the Candle
+        // twin's tiny config, keeps the captions dominant.
+        let mut cfg = tiny_cfg();
+        cfg.wan.text_len = 4;
         let d = Det(std::cell::Cell::new(7_u64));
         let det = |shape: &[i32], scale: f32| d.draw(shape, scale);
         let (_dir, path) = synthetic_dit(&cfg, &d);
