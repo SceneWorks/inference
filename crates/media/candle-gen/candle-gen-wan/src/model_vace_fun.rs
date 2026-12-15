@@ -989,7 +989,7 @@ pub(crate) fn route() -> gen_core::RouteRecord {
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new("wan2_2_vace_fun_14b_moe")
                     .with_expert_switching()
-                    .with_nag(crate::wan14b::a14b_nag_capability(T2V_14B_GUIDANCE_HIGH)),
+                    .with_nag(gen_core_family::wan_nag::wan_vace_fun_nag_capability()),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("wan_z16_video_vae"),

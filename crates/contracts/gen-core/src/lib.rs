@@ -564,7 +564,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use gen_core_nag_policy::{
     resolve_nag, resolve_nag_guided, NagCapability, NagConfig, NagExecutionReport, NagGuidance,
-    NagPolicyError, NagWorkspace, NAG_COMBINE_ROWS,
+    NagPolicyError, NagVideoRows, NagWorkspace, NAG_COMBINE_ROWS,
 };
 
 pub mod pag;

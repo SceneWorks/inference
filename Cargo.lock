@@ -2884,6 +2884,7 @@ dependencies = [
  "mlx-gen",
  "mlx-gen-wan",
  "pmetal-mlx-rs",
+ "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
  "serde_json",
  "sha2",

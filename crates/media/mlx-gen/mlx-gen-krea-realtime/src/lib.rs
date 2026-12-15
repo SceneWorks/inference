@@ -200,7 +200,7 @@ pub use memory_strategy::{
 };
 pub use pipeline::{
     descriptor, krea_realtime_nag_capability, load as load_generator, KreaRealtime,
-    KREA_REALTIME_NAG_WORKSPACE, SELF_FORCING_SAMPLER,
+    KREA_REALTIME_NAG_FRAMES_PER_BLOCK, SELF_FORCING_SAMPLER,
 };
 pub use plan::{KreaKvResidencyPlan, KreaNagPlan, KreaRealtimeRenderPlan, KreaRealtimeRoute};
 pub use scheduler::{euler_x0, renoise_step, FewStepSchedule, NUM_TRAIN_TIMESTEPS};

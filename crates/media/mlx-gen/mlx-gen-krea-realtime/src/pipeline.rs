@@ -43,27 +43,18 @@ use crate::t2v::{
 /// knows this model runs the AR few-step regime.
 pub const SELF_FORCING_SAMPLER: &str = "self_forcing";
 
-/// Extra activation geometry of NAG on the causal Wan 2.1 14B DiT text cross-attention (SW-7522): the
-/// 5120-wide trunk with its 13824-wide FFN, the 512-row, 4096-wide UMT5 context, and one token per 16
-/// pixels (z16 VAE ×8, patch 2). Krea Realtime is a T2V backbone with no reference-image branch, so
-/// the edit row bound equals the text bound.
-pub const KREA_REALTIME_NAG_WORKSPACE: mlx_gen::gen_core::NagWorkspace =
-    mlx_gen::gen_core::NagWorkspace {
-        hidden_size: 5120,
-        intermediate_size: 13824,
-        text_embedding_width: 4096,
-        max_text_tokens: 512,
-        max_edit_text_tokens: 512,
-        activation_element_bytes: 4,
-        image_patch_edge: 16,
-    };
+/// Latent frames per Self-Forcing causal chunk that the NAG capability is declared for: the
+/// shipped checkpoint's `num_frames_per_block`. One guided forward carries one chunk.
+pub const KREA_REALTIME_NAG_FRAMES_PER_BLOCK: u32 = 3;
 
-/// NAG on Krea Realtime (SW-7522): the Self-Forcing sampler is CFG-off (guidance 1.0) by
-/// construction and the route accepts no guidance, so every request satisfies the CFG-off
-/// requirement; NAG carries its own negative prompt. Declared on the denoiser of every route
-/// (t2v, i2v and v2v share one generator).
+/// NAG on Krea Realtime (SW-7522), the shared Wan 14B declaration
+/// ([`gen_core_family::wan_nag::krea_realtime_nag_capability`]): the Self-Forcing sampler is CFG-off
+/// (guidance 1.0) by construction and the route accepts no guidance, so every request satisfies
+/// the CFG-off requirement; NAG carries its own negative prompt. The 14B workspace prices the
+/// negative prompt's K/V retained in every block, and the video row law one causal chunk per
+/// forward. Declared on the denoiser of every route (t2v, i2v and v2v share one generator).
 pub fn krea_realtime_nag_capability() -> mlx_gen::gen_core::NagCapability {
-    mlx_gen::gen_core::NagCapability::new(1.0, 1.0).with_workspace(KREA_REALTIME_NAG_WORKSPACE)
+    gen_core_family::wan_nag::krea_realtime_nag_capability(KREA_REALTIME_NAG_FRAMES_PER_BLOCK)
 }
 
 /// Primary typed route declaration for Krea Realtime 14B (`REG-1`, `AP5`).
@@ -1331,17 +1322,34 @@ mod tests {
             descriptor.capabilities.nag,
             Some(krea_realtime_nag_capability())
         );
-        let workspace = KREA_REALTIME_NAG_WORKSPACE;
+        let capability = krea_realtime_nag_capability();
+        let workspace = capability.workspace.expect("a declared workspace");
         assert!(workspace.is_valid());
+        assert_eq!(
+            workspace,
+            gen_core_family::wan_nag::WAN_14B_NAG_WORKSPACE,
+            "the Wan 14B DiT's declaration, which prices the retained negative K/V"
+        );
         let cfg = KreaRealtimeConfig::krea_realtime_14b();
         assert_eq!(workspace.hidden_size as usize, cfg.wan.dim);
         assert_eq!(workspace.intermediate_size as usize, cfg.wan.ffn_dim);
-        assert_eq!(workspace.text_embedding_width as usize, cfg.wan.text_dim);
+        assert_eq!(
+            workspace.text_embedding_width as usize,
+            cfg.wan.text_dim + cfg.wan.dim + 2 * cfg.wan.num_layers * cfg.wan.dim,
+            "a negative caption row: its context row and its K and V in every block"
+        );
         assert_eq!(workspace.max_text_tokens as usize, cfg.wan.text_len);
         assert_eq!(
             workspace.image_patch_edge as usize,
             cfg.wan.patch_size.1 * crate::t2v::SPATIAL_STRIDE
         );
+        let video = capability.video.expect("a video row law");
+        assert_eq!(
+            video.max_guided_frames as usize, cfg.ar.num_frames_per_block,
+            "one causal chunk per guided forward"
+        );
+        assert_eq!(video.frame_stride, 4);
+        assert_eq!(video.temporal_patch as usize, cfg.wan.patch_size.0);
         let request = route();
         let ModelBinding::FamilyDriver(driver) = &request.structure.denoiser else {
             panic!("Krea Realtime is a family driver");
@@ -1408,8 +1416,9 @@ mod tests {
 
     /// SW-7522: the pre-load NAG plan derives from the declared capability: one chunk's video tokens
     /// are the guided rows of a forward, every generated chunk's steps are guided, and the
-    /// reservation covers the declared workspace plus the negative prompt's resident cross-attention
-    /// K/V in every layer.
+    /// reservation is the exported capability's own law, which counts one chunk's guided rows and
+    /// the negative prompt's resident cross-attention K/V in every layer. A checkpoint whose chunk
+    /// is longer than the declared one is refused, never under-priced.
     #[test]
     fn nag_plan_prices_one_guided_chunk_and_the_retained_negative_text_kv() {
         let provider = unloaded();
@@ -1429,11 +1438,54 @@ mod tests {
         assert_eq!(nag.guided_rows_per_forward, 3 * 1560);
         assert_eq!(nag.text_rows, 512);
         assert_eq!(nag.active_steps as usize, plan.total_outer_steps);
+        let capability = krea_realtime_nag_capability();
+        assert_eq!(
+            Some(nag.workspace_bytes),
+            capability.incremental_workspace_bytes(
+                832,
+                480,
+                Some(plan.output_frames),
+                1,
+                512,
+                512,
+                0
+            ),
+            "the plan prices with the exported capability"
+        );
+        let workspace = capability.workspace.unwrap();
+        assert_eq!(
+            nag.workspace_bytes,
+            workspace.incremental_target_workspace_bytes(
+                nag.guided_rows_per_forward as u64,
+                1,
+                512,
+                512,
+                0
+            ),
+            "one chunk's guided rows"
+        );
         let retained = (cfg.wan.num_layers * 2 * 512 * cfg.wan.dim * 2) as u64;
-        assert_eq!(nag.retained_negative_text_kv_bytes, retained);
-        let workspace =
-            KREA_REALTIME_NAG_WORKSPACE.incremental_workspace_bytes(832, 480, 3, 512, 512, 0);
-        assert_eq!(nag.workspace_bytes, workspace + retained);
+        let without_negative = workspace.incremental_target_workspace_bytes(
+            nag.guided_rows_per_forward as u64,
+            1,
+            512,
+            0,
+            0,
+        );
+        assert!(
+            nag.workspace_bytes - without_negative >= retained,
+            "the negative prompt's K/V in every layer is reserved"
+        );
+        let mut longer_chunks = unloaded();
+        longer_chunks.config.ar.num_frames_per_block =
+            KREA_REALTIME_NAG_FRAMES_PER_BLOCK as usize + 1;
+        assert!(
+            matches!(
+                longer_chunks.render_plan(&req),
+                Err(mlx_gen::Error::Unsupported(ref message)) if message.contains("causal chunks")
+            ),
+            "a chunk longer than the declared one is refused with a typed reason"
+        );
         let report = nag.execution_report();
         assert_eq!(report.active_steps as usize, plan.total_outer_steps);
         assert_eq!(

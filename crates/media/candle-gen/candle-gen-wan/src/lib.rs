@@ -368,6 +368,7 @@ struct Components {
     tok: Arc<gen_core_tokenizer::TextTokenizer>,
 }
 
+#[derive(Clone)]
 struct Ti2vConditioning {
     clean: Tensor,
     mask: Tensor,
@@ -379,10 +380,7 @@ struct Ti2vConditioning {
 
 /// NAG on the TI2V-5B route (SW-7522), declared by the route and read back by every request check.
 pub fn ti2v_nag_capability() -> gen_core::NagCapability {
-    gen_core_family::wan_nag::wan_nag_capability(
-        DEFAULT_GUIDANCE,
-        gen_core_family::wan_nag::WAN_TI2V_5B_NAG_WORKSPACE,
-    )
+    gen_core_family::wan_nag::wan_ti2v_5b_nag_capability()
 }
 
 /// The NAG query rows of a token grid `(frames, h, w)` whose `pinned` latent frames carry clean
@@ -2383,40 +2381,48 @@ mod tests {
         }
     }
 
-    /// SW-7522: every Candle Wan route declares NAG on its denoiser, with CFG off at guidance 1.0.
+    /// SW-7522: every Candle Wan route declares NAG on its denoiser through the shared route
+    /// declaration (the same one the MLX provider of the route declares), with CFG off at guidance
+    /// 1.0, the route's own default guidance, and a workspace that counts every token frame.
     /// The request check reads that declaration: CFG on (explicitly or by the route default) and
     /// PAG refuse with a typed error, and phi 0, alpha 0 or no NAG resolve to no guidance at all.
     #[test]
     fn wan_routes_declare_nag_and_refuse_cfg_and_pag() {
-        use crate::config::{DEFAULT_GUIDANCE_VACE, I2V_14B_GUIDANCE_HIGH, T2V_14B_GUIDANCE_HIGH};
-        for (descriptor, capability) in [
-            (descriptor(), ti2v_nag_capability()),
+        use gen_core_family::wan_nag;
+        for (route, capability) in [
+            (route_ti2v(), wan_nag::wan_ti2v_5b_nag_capability()),
             (
-                wan14b::descriptor_t2v_14b(),
-                wan14b::a14b_nag_capability(T2V_14B_GUIDANCE_HIGH),
+                wan14b::route_t2v_14b(),
+                wan_nag::wan_a14b_t2v_nag_capability(),
             ),
             (
-                wan14b::descriptor_i2v_14b(),
-                wan14b::a14b_nag_capability(I2V_14B_GUIDANCE_HIGH),
+                wan14b::route_i2v_14b(),
+                wan_nag::wan_a14b_i2v_nag_capability(),
             ),
+            (model_vace::route(), wan_nag::wan_vace_nag_capability()),
             (
-                model_vace::descriptor(),
-                gen_core_family::wan_nag::wan_nag_capability(
-                    DEFAULT_GUIDANCE_VACE,
-                    gen_core_family::wan_nag::WAN_14B_NAG_WORKSPACE,
-                ),
-            ),
-            (
-                model_vace_fun::descriptor(),
-                wan14b::a14b_nag_capability(T2V_14B_GUIDANCE_HIGH),
+                model_vace_fun::route(),
+                wan_nag::wan_vace_fun_nag_capability(),
             ),
         ] {
+            let route_default = route.defaults.guidance;
+            let descriptor = route.compute_descriptor();
             let id = descriptor.id;
             let capabilities = &descriptor.capabilities;
             assert_eq!(capabilities.nag, Some(capability), "{id}");
+            assert_eq!(
+                Some(capability.default_guidance),
+                route_default,
+                "{id}: the declared default is the route default"
+            );
             assert!(
                 capabilities.nag.unwrap().workspace.is_some(),
                 "{id} prices the NAG workspace"
+            );
+            assert_eq!(
+                capability.video,
+                Some(wan_nag::WAN_VIDEO_ROWS),
+                "{id} counts every token frame"
             );
             let on = nag_request(Some(1.0));
             assert!(capabilities.resolve_nag(&on).unwrap().is_some(), "{id}");
@@ -2484,8 +2490,9 @@ mod tests {
 
     /// SW-7522 TI2V-5B provider denoise with NAG, weight-free: the request resolves NAG through the
     /// route capability, guided denoising moves the generated frame while the pinned first frame
-    /// stays the clean conditioning bit for bit, and a request with phi 0 or alpha 0 denoises
-    /// bit-identically to one without NAG.
+    /// stays the clean conditioning bit for bit, the production denoise leaves the pinned frame's
+    /// rows unguided (guiding them too moves the generated frame), and a request with phi 0 or
+    /// alpha 0 denoises bit-identically to one without NAG.
     #[test]
     #[ignore = "model inference; explicit model-proof workflow"]
     fn ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical() {
@@ -2536,7 +2543,9 @@ mod tests {
             sampler: Sampler::parse(Some("euler")),
             shift: 5.0,
         };
-        let run = |nag: Option<&(Tensor, gen_core::NagConfig)>, req: &GenerationRequest| {
+        let run_with = |nag: Option<&(Tensor, gen_core::NagConfig)>,
+                        req: &GenerationRequest,
+                        conditioning: &Ti2vConditioning| {
             pipe.denoise(
                 &dit,
                 &ctx_pos,
@@ -2546,13 +2555,16 @@ mod tests {
                 &cos,
                 &sin,
                 latents0.clone(),
-                Some(&conditioning),
+                Some(conditioning),
                 &knobs,
                 req,
                 None,
                 &mut |_| {},
             )
             .unwrap()
+        };
+        let run = |nag: Option<&(Tensor, gen_core::NagConfig)>, req: &GenerationRequest| {
+            run_with(nag, req, &conditioning)
         };
         let plain_request = GenerationRequest {
             features: gen_core::FeatureParams::default(),
@@ -2571,6 +2583,25 @@ mod tests {
         assert!(
             diff(&frame(&guided, 1), &frame(&plain, 1)) > 1e-4,
             "NAG guides the generated frame"
+        );
+        // The post-step blend resets the pinned frame whatever the DiT predicts there, so its
+        // latent proves nothing about the span. The span shows on the generated frame instead:
+        // through the second block's self-attention, the pinned rows' cross-attention output
+        // reaches frame 1. The same denoise with every row a target (the pinned span dropped)
+        // must therefore move frame 1 away from the production run.
+        let all_target = Ti2vConditioning {
+            pinned: Vec::new(),
+            ..conditioning.clone()
+        };
+        let all_target_run = run_with(nag.as_ref(), &request, &all_target);
+        assert!(
+            diff(&frame(&all_target_run, 1), &frame(&guided, 1)) > 1e-5,
+            "the production denoise leaves the pinned frame's rows unguided"
+        );
+        assert_eq!(
+            diff(&frame(&all_target_run, 0), &frame(&clean, 0)),
+            0.0,
+            "the blend still pins frame 0 when it is guided"
         );
         for off in [
             |config: &mut gen_core::NagConfig| config.phi = 0.0,

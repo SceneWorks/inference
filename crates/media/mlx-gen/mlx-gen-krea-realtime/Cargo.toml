@@ -15,6 +15,8 @@ mlx-gen = { path = ".." }
 # UMT5, scheduler, and patchify all come from mlx-gen-wan. The Krea deltas (causal/block-sparse
 # attention, KV cache, the AR self-forcing scheduler) layer on top in S3–S5; S2 reuses the base DiT.
 mlx-gen-wan = { path = "../mlx-gen-wan" }
+# The NAG declaration Krea Realtime shares with the Wan 14B routes (SW-7522).
+sceneworks-gen-core-family = { workspace = true }
 # Must match the core crate's MLX binding exactly (shared `Array` type). See root Cargo.toml.
 mlx-rs = { workspace = true }
 # config.json / AR-sidecar reading.

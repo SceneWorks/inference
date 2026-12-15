@@ -22,8 +22,8 @@
 //!
 //! NAG replaces classifier-free guidance: every route declares CFG off at `guidance == 1.0`.
 
-use gen_core::nag::{NagLayout, NagRole, NagSpan};
-use gen_core::{NagCapability, NagWorkspace, Result};
+use gen_core::nag::{NagLayout, NagSpan};
+use gen_core::{NagCapability, NagVideoRows, NagWorkspace, Result};
 
 /// UMT5-XXL caption rows per prompt; Wan pads every caption to this length.
 pub const WAN_TEXT_TOKENS: u32 = 512;
@@ -52,10 +52,73 @@ pub const WAN_TI2V_5B_NAG_WORKSPACE: NagWorkspace = workspace(3072, 14336, 30, 3
 /// with a 2x2 patch. The A14B experts never hold their negative K/V at the same time.
 pub const WAN_14B_NAG_WORKSPACE: NagWorkspace = workspace(5120, 13824, 40, 16);
 
+/// The temporal row law of every Wan DiT: both Wan VAEs (z16 and the TI2V z48) encode the first
+/// frame alone and then four frames per latent frame, and the DiT patch is one latent frame deep.
+pub const WAN_VIDEO_ROWS: NagVideoRows = NagVideoRows::new(4, 1);
+
 /// NAG on a Wan route whose request `guidance` is classifier-free guidance, off at `1.0`.
-/// `default_guidance` is the route default the provider resolves when the request sets none.
+/// `default_guidance` is the route default the provider resolves when the request sets none. Every
+/// forward carries the whole clip, so the workspace counts all of its token frames.
 pub const fn wan_nag_capability(default_guidance: f32, workspace: NagWorkspace) -> NagCapability {
-    NagCapability::new(default_guidance, 1.0).with_workspace(workspace)
+    NagCapability::new(default_guidance, 1.0)
+        .with_workspace(workspace)
+        .with_video_rows(WAN_VIDEO_ROWS)
+}
+
+/// Route default classifier-free guidance of Wan 2.2 TI2V-5B.
+pub const WAN_TI2V_5B_DEFAULT_GUIDANCE: f32 = 5.0;
+/// Route default classifier-free guidance of Wan 2.2 T2V-A14B (the high-noise expert's).
+pub const WAN_A14B_T2V_DEFAULT_GUIDANCE: f32 = 4.0;
+/// Route default classifier-free guidance of Wan 2.2 I2V-A14B (the high-noise expert's).
+pub const WAN_A14B_I2V_DEFAULT_GUIDANCE: f32 = 3.5;
+/// Route default classifier-free guidance of Wan-VACE 14B.
+pub const WAN_VACE_DEFAULT_GUIDANCE: f32 = 5.0;
+/// Route default classifier-free guidance of Wan 2.2 VACE-Fun A14B: it is VACE-trained on the
+/// T2V-A14B base and inherits that route's high-noise default.
+pub const WAN_VACE_FUN_DEFAULT_GUIDANCE: f32 = WAN_A14B_T2V_DEFAULT_GUIDANCE;
+/// Route default classifier-free guidance of SCAIL-2.
+pub const SCAIL2_DEFAULT_GUIDANCE: f32 = 5.0;
+
+/// NAG on Wan 2.2 TI2V-5B, declared by its route on both backends.
+pub const fn wan_ti2v_5b_nag_capability() -> NagCapability {
+    wan_nag_capability(WAN_TI2V_5B_DEFAULT_GUIDANCE, WAN_TI2V_5B_NAG_WORKSPACE)
+}
+
+/// NAG on Wan 2.2 T2V-A14B, declared by its route on both backends. Each expert projects the
+/// negative prompt itself and holds its own negative K/V only while it runs.
+pub const fn wan_a14b_t2v_nag_capability() -> NagCapability {
+    wan_nag_capability(WAN_A14B_T2V_DEFAULT_GUIDANCE, WAN_14B_NAG_WORKSPACE)
+}
+
+/// NAG on Wan 2.2 I2V-A14B, declared by its route on both backends.
+pub const fn wan_a14b_i2v_nag_capability() -> NagCapability {
+    wan_nag_capability(WAN_A14B_I2V_DEFAULT_GUIDANCE, WAN_14B_NAG_WORKSPACE)
+}
+
+/// NAG on Wan-VACE 14B, declared by its route on both backends: the base stack is a 14B Wan DiT.
+pub const fn wan_vace_nag_capability() -> NagCapability {
+    wan_nag_capability(WAN_VACE_DEFAULT_GUIDANCE, WAN_14B_NAG_WORKSPACE)
+}
+
+/// NAG on Wan 2.2 VACE-Fun A14B, declared by its route on both backends. The experts never hold
+/// their negative K/V at the same time.
+pub const fn wan_vace_fun_nag_capability() -> NagCapability {
+    wan_nag_capability(WAN_VACE_FUN_DEFAULT_GUIDANCE, WAN_14B_NAG_WORKSPACE)
+}
+
+/// NAG on SCAIL-2, declared by its route on both backends.
+pub const fn scail2_nag_capability() -> NagCapability {
+    wan_nag_capability(SCAIL2_DEFAULT_GUIDANCE, WAN_14B_NAG_WORKSPACE)
+}
+
+/// NAG on Krea Realtime 14B, the causal Wan 2.1 T2V-14B DiT. The Self-Forcing sampler runs with
+/// classifier-free guidance off (`1.0`) by construction and accepts no guidance. It generates the
+/// clip in causal chunks of `frames_per_block` latent frames, one chunk per guided forward, and
+/// holds the negative prompt's K/V in every block for the whole clip, which the 14B workspace
+/// prices.
+pub const fn krea_realtime_nag_capability(frames_per_block: u32) -> NagCapability {
+    wan_nag_capability(1.0, WAN_14B_NAG_WORKSPACE)
+        .with_video_rows(WAN_VIDEO_ROWS.with_max_guided_frames(frames_per_block))
 }
 
 /// Query spans of a Wan video token stream: `frames` latent token frames of `frame_rows` tokens
@@ -106,36 +169,6 @@ pub fn scail2_query_spans(
     }));
     spans.push(NagSpan::shared(pose_rows));
     spans
-}
-
-/// The declared query rows of the row window `start..start + len` of a stream whose rows are
-/// `queries`, for a backend that runs the query path in row blocks. A window without a guided row
-/// returns `None`: every row in it keeps the positive result.
-pub fn cross_layout_window(
-    queries: &[NagSpan],
-    start: usize,
-    len: usize,
-    positive: usize,
-    negative: usize,
-) -> Result<Option<NagLayout>> {
-    let end = start.saturating_add(len);
-    let mut window: Vec<NagSpan> = Vec::new();
-    let mut offset = 0usize;
-    for span in queries {
-        let lo = offset.max(start);
-        let hi = offset.saturating_add(span.rows).min(end);
-        if lo < hi {
-            window.push(NagSpan {
-                role: span.role,
-                rows: hi - lo,
-            });
-        }
-        offset = offset.saturating_add(span.rows);
-    }
-    if !window.iter().any(|span| span.role == NagRole::Target) {
-        return Ok(None);
-    }
-    cross_layout(&window, positive, negative).map(Some)
 }
 
 #[cfg(test)]
@@ -220,6 +253,51 @@ mod tests {
         assert!(cross_layout(&video_query_spans(2, 4, |_| true), 7, 5).is_err());
     }
 
+    /// SW-7522: every Wan route declares one capability that both backends share: its own default,
+    /// CFG off at 1.0, its DiT's workspace and a row law that counts every token frame of the clip.
+    /// Krea Realtime guides one causal chunk per forward.
+    #[test]
+    fn route_capabilities_price_every_guided_token_frame() {
+        for (capability, default, workspace) in [
+            (wan_ti2v_5b_nag_capability(), 5.0, WAN_TI2V_5B_NAG_WORKSPACE),
+            (wan_a14b_t2v_nag_capability(), 4.0, WAN_14B_NAG_WORKSPACE),
+            (wan_a14b_i2v_nag_capability(), 3.5, WAN_14B_NAG_WORKSPACE),
+            (wan_vace_nag_capability(), 5.0, WAN_14B_NAG_WORKSPACE),
+            (wan_vace_fun_nag_capability(), 4.0, WAN_14B_NAG_WORKSPACE),
+            (scail2_nag_capability(), 5.0, WAN_14B_NAG_WORKSPACE),
+            (krea_realtime_nag_capability(3), 1.0, WAN_14B_NAG_WORKSPACE),
+        ] {
+            assert_eq!(capability.default_guidance, default);
+            assert_eq!(capability.cfg_off_guidance, 1.0);
+            assert_eq!(capability.workspace, Some(workspace));
+            assert!(capability.video.is_some_and(|video| video.is_valid()));
+        }
+        // An 832x480, 81-frame A14B render guides 21 token frames of 52 x 30 rows each.
+        let a14b = wan_a14b_t2v_nag_capability();
+        let clip = a14b
+            .incremental_workspace_bytes(832, 480, Some(81), 1, 512, 512, 0)
+            .unwrap();
+        assert_eq!(
+            clip,
+            WAN_14B_NAG_WORKSPACE.incremental_target_workspace_bytes(21 * 52 * 30, 1, 512, 512, 0)
+        );
+        let one_frame = WAN_14B_NAG_WORKSPACE.incremental_workspace_bytes(832, 480, 1, 512, 512, 0);
+        assert!(clip - one_frame >= 20 * 52 * 30 * 6 * 5120 * 4);
+        // Krea Realtime: one causal chunk of three latent frames per forward, whatever the clip.
+        let krea = krea_realtime_nag_capability(3);
+        assert_eq!(krea.video.unwrap().guided_token_frames(81), 3);
+        assert_eq!(
+            krea.incremental_workspace_bytes(832, 480, Some(81), 1, 512, 512, 0),
+            Some(WAN_14B_NAG_WORKSPACE.incremental_target_workspace_bytes(
+                3 * 52 * 30,
+                1,
+                512,
+                512,
+                0
+            ))
+        );
+    }
+
     #[test]
     fn scail2_guides_only_generated_video_tokens() {
         // Reference rows, one clean history frame, two generated frames, pose rows.
@@ -235,28 +313,11 @@ mod tests {
         );
         assert!(spans
             .iter()
-            .all(|span| span.role != NagRole::Positive && span.role != NagRole::Negative));
+            .all(|span| span.role != gen_core::nag::NagRole::Positive
+                && span.role != gen_core::nag::NagRole::Negative));
         let layout = cross_layout(&spans, 512, 512).unwrap();
         assert_eq!(layout.query_rows(), 8 + 12 + 6);
         assert_eq!(layout.target_rows(), 8);
         assert_eq!(layout.query_ranges(NagBranch::Negative), vec![12..20]);
-    }
-
-    #[test]
-    fn query_windows_keep_their_rows_roles() {
-        // [8 reference | 4 history | 8 generated | 6 pose] in row blocks of 10.
-        let spans = scail2_query_spans(8, 3, 4, 1, 6);
-        assert_eq!(cross_layout_window(&spans, 0, 10, 5, 3).unwrap(), None);
-        let second = cross_layout_window(&spans, 10, 10, 5, 3).unwrap().unwrap();
-        assert_eq!(second.query_rows(), 10);
-        assert_eq!(second.query_ranges(NagBranch::Negative), vec![2..10]);
-        assert_eq!(second.key_ranges(NagBranch::Negative), vec![5..8]);
-        let tail = cross_layout_window(&spans, 20, 10, 5, 3).unwrap();
-        assert_eq!(tail, None, "the ragged pose tail has no guided row");
-        // One window over everything is the whole layout.
-        assert_eq!(
-            cross_layout_window(&spans, 0, 26, 5, 3).unwrap().unwrap(),
-            cross_layout(&spans, 5, 3).unwrap()
-        );
     }
 }

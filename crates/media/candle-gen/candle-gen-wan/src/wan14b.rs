@@ -1651,15 +1651,6 @@ impl Wan14bGenerator {
     }
 }
 
-/// NAG on an A14B route (SW-7522): CFG off on both experts. Each expert projects the negative
-/// prompt itself and holds its own negative K/V only while it runs.
-pub fn a14b_nag_capability(default_guidance: f32) -> gen_core::NagCapability {
-    gen_core_family::wan_nag::wan_nag_capability(
-        default_guidance,
-        gen_core_family::wan_nag::WAN_14B_NAG_WORKSPACE,
-    )
-}
-
 /// The NAG binding of one A14B expert's text cross-attention over `latents [1, C, T, H, W]`: every
 /// video token is generated (the I2V image is channel-concatenated), so every query row is guided.
 pub(crate) fn a14b_cross_nag(
@@ -1682,13 +1673,16 @@ pub(crate) fn a14b_cross_nag(
 
 /// Primary typed route declaration for Candle Wan2.2 A14B (`REG-1`, `AP5`).
 fn route_for(variant: Variant) -> gen_core::RouteRecord {
-    let (dit_id, default_guidance, default_shift, bindings, memory_contract) = match variant {
+    // NAG (SW-7522): the shared route declaration, CFG off on both experts. Each expert projects
+    // the negative prompt itself and holds its own negative K/V only while it runs.
+    let (dit_id, default_guidance, default_shift, bindings, memory_contract, nag) = match variant {
         Variant::T2v => (
             "wan2_2_t2v_14b_moe",
             T2V_14B_GUIDANCE_HIGH,
             T2V_14B_FLOW_SHIFT as f32,
             gen_core::RouteBindings::generator(descriptor_t2v_14b, load_t2v_14b),
             crate::i2v_memory_strategy::t2v_14b_memory_contract_spec(),
+            gen_core_family::wan_nag::wan_a14b_t2v_nag_capability(),
         ),
         Variant::I2v => (
             "wan2_2_i2v_14b_moe",
@@ -1696,6 +1690,7 @@ fn route_for(variant: Variant) -> gen_core::RouteRecord {
             I2V_14B_FLOW_SHIFT as f32,
             gen_core::RouteBindings::generator(descriptor_i2v_14b, load_i2v_14b),
             crate::i2v_memory_strategy::i2v_14b_memory_contract_spec(),
+            gen_core_family::wan_nag::wan_a14b_i2v_nag_capability(),
         ),
     };
     let bindings = bindings
@@ -1734,7 +1729,7 @@ fn route_for(variant: Variant) -> gen_core::RouteRecord {
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new(dit_id)
                     .with_expert_switching()
-                    .with_nag(a14b_nag_capability(default_guidance)),
+                    .with_nag(nag),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("wan_z16_video_vae"),

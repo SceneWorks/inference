@@ -835,12 +835,8 @@ pub(crate) fn route() -> gen_core::RouteRecord {
                 ..Default::default()
             },
             denoiser: gen_core::ModelBinding::family_model(
-                gen_core::FamilyModelSpec::new("wan_vace_14b_dit").with_nag(
-                    gen_core_family::wan_nag::wan_nag_capability(
-                        DEFAULT_GUIDANCE_VACE,
-                        gen_core_family::wan_nag::WAN_14B_NAG_WORKSPACE,
-                    ),
-                ),
+                gen_core::FamilyModelSpec::new("wan_vace_14b_dit")
+                    .with_nag(gen_core_family::wan_nag::wan_vace_nag_capability()),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("wan_z16_video_vae"),
@@ -952,6 +948,21 @@ mod tests {
     use super::*;
     use crate::vace::weighted_control_scale;
     use candle_gen::gen_core::ReplacementMode;
+
+    /// SW-7522: the VACE NAG binding carries the render's reference-frame count to the denoise
+    /// (the span the denoise leaves unguided), and is absent without a projected negative or an
+    /// active config.
+    #[test]
+    fn vace_nag_binding_carries_the_reference_frame_count() {
+        let negative = Tensor::zeros((1, 2, 4), DType::F32, &Device::Cpu).unwrap();
+        let config = gen_core::NagConfig::default();
+        for reference_frames in [0, 1, 3] {
+            let nag = vace_nag(Some(&negative), Some(&config), reference_frames).unwrap();
+            assert_eq!(nag.reference_frames, reference_frames);
+        }
+        assert!(vace_nag(None, Some(&config), 1).is_none());
+        assert!(vace_nag(Some(&negative), None, 1).is_none());
+    }
 
     #[test]
     fn descriptor_does_not_claim_staged_residency() {

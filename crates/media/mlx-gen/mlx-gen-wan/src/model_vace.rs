@@ -1012,13 +1012,16 @@ pub(crate) fn route_vace_fun() -> mlx_gen::gen_core::RouteRecord {
     route.structure.denoiser = mlx_gen::gen_core::ModelBinding::family_model(
         mlx_gen::gen_core::FamilyModelSpec::new("wan_vace_fun_dit_moe")
             .with_expert_switching()
-            .with_nag(crate::nag::vace_nag_capability()),
+            .with_nag(crate::nag::vace_fun_nag_capability()),
     );
     route.structure.residency.supports_sequential_offload = true;
     route.structure.weight_plan.plan = Some(crate::weight_plan::wan_vace_weight_plan(
         "wan2_2_vace_fun_14b_mlx",
     ));
     route.defaults.shift = Some(12.0);
+    // VACE-Fun runs the T2V-A14B dual-expert guidance (3 low, 4 high; `into_vace_fun`), so its
+    // advertised default is the high-noise expert's, the same on both backends (SW-7522).
+    route.defaults.guidance = Some(gen_core_family::wan_nag::WAN_VACE_FUN_DEFAULT_GUIDANCE);
     route.bindings = mlx_gen::gen_core::RouteBindings::generator(descriptor_vace_fun, |spec| {
         load_vace_fun(spec).map_err(Into::into)
     });

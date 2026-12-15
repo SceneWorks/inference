@@ -21,15 +21,13 @@
 //! shared policy refuses NAG with a typed `Unsupported`.
 
 use gen_core::nag::{NagLayout, NagSpan};
-use gen_core::{NagCapability, NagWorkspace};
+use gen_core::{NagCapability, NagVideoRows, NagWorkspace};
 
 /// Extra activation geometry of NAG on the LTX-2.x video text cross-attention: the 4096-wide video
 /// trunk with its 16384-wide feed-forward, the 4096-wide connector output the negative context is
 /// held at, the longest prompt either backend encodes (MLX: 1024 Gemma tokens; Candle: 256), f32
-/// attention, and one latent token per 32 output pixels.
-///
-/// The shared workspace is image-shaped: it counts one frame of target rows. A video request's
-/// target rows are that times the latent frame count.
+/// attention, and one latent token per 32 output pixels. It prices one frame of target rows;
+/// [`LTX_NAG_VIDEO_ROWS`] multiplies them by the clip's latent frames.
 pub const LTX_NAG_WORKSPACE: NagWorkspace = NagWorkspace {
     hidden_size: 4096,
     intermediate_size: 16384,
@@ -40,10 +38,18 @@ pub const LTX_NAG_WORKSPACE: NagWorkspace = NagWorkspace {
     image_patch_edge: 32,
 };
 
+/// The temporal row law of the LTX-2.x video stream: the causal VAE encodes the first frame alone
+/// and then [`LTX_TEMPORAL_SCALE`](crate::ltx_plan::LTX_TEMPORAL_SCALE) frames per latent frame, the
+/// DiT patch is one latent frame deep, and every forward carries the whole clip.
+pub const LTX_NAG_VIDEO_ROWS: NagVideoRows =
+    NagVideoRows::new(crate::ltx_plan::LTX_TEMPORAL_SCALE, 1);
+
 /// NAG on a distilled LTX-2.x route: the route reads no classifier-free guidance (`guidance` is
 /// refused by the shared floor), so the default is CFG off and NAG is always admissible.
 pub const fn ltx_distilled_nag_capability() -> NagCapability {
-    NagCapability::new(1.0, 1.0).with_workspace(LTX_NAG_WORKSPACE)
+    NagCapability::new(1.0, 1.0)
+        .with_workspace(LTX_NAG_WORKSPACE)
+        .with_video_rows(LTX_NAG_VIDEO_ROWS)
 }
 
 /// The typed refusal of NAG on the LTX-2.5 dev checkpoint, shared by both providers: its stage one
@@ -206,5 +212,19 @@ mod tests {
         assert!(!capability.cfg_is_off(Some(3.0), None));
         assert!(LTX_NAG_WORKSPACE.is_valid());
         assert_eq!(capability.workspace, Some(LTX_NAG_WORKSPACE));
+        // The workspace counts every latent frame of the clip: 121 frames are 16 latent frames.
+        assert_eq!(capability.video, Some(LTX_NAG_VIDEO_ROWS));
+        assert_eq!(LTX_NAG_VIDEO_ROWS.guided_token_frames(121), 16);
+        let one_frame = LTX_NAG_WORKSPACE.frame_target_rows(768, 512);
+        assert_eq!(
+            capability.incremental_workspace_bytes(768, 512, Some(121), 1, 256, 256, 0),
+            Some(LTX_NAG_WORKSPACE.incremental_target_workspace_bytes(
+                16 * one_frame,
+                1,
+                256,
+                256,
+                0
+            ))
+        );
     }
 }

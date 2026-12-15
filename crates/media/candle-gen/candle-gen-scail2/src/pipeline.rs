@@ -876,13 +876,10 @@ fn capture_scail2_execution(
     })
 }
 
-/// SCAIL-2's NAG on its DiT text cross-attention (SW-7522): CFG off at guidance 1.0, one 14B Wan
-/// DiT workspace.
+/// SCAIL-2's NAG on its DiT text cross-attention (SW-7522): the shared route declaration, CFG off
+/// at guidance 1.0, one 14B Wan DiT workspace.
 pub fn scail2_nag_capability() -> gen_core::NagCapability {
-    gen_core_family::wan_nag::wan_nag_capability(
-        DEFAULT_GUIDANCE,
-        gen_core_family::wan_nag::WAN_14B_NAG_WORKSPACE,
-    )
+    gen_core_family::wan_nag::scail2_nag_capability()
 }
 
 /// The NAG receipt of a finished render: every denoise step of every window ran NAG.
@@ -2555,6 +2552,11 @@ mod tests {
     fn scail2_declares_nag_and_refuses_cfg_and_pag() {
         let d = descriptor();
         assert_eq!(d.capabilities.nag, Some(scail2_nag_capability()));
+        assert_eq!(
+            DEFAULT_GUIDANCE,
+            gen_core_family::wan_nag::SCAIL2_DEFAULT_GUIDANCE,
+            "the shared declaration carries this route's default"
+        );
         let request = |guidance: Option<f32>| GenerationRequest {
             prompt: "a dancer".into(),
             guidance,

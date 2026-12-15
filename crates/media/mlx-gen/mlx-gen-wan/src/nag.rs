@@ -9,39 +9,30 @@
 use mlx_gen::gen_core::{self, ModelDescriptor};
 use mlx_gen::GenerationRequest;
 
-/// Route default guidance of the TI2V-5B (`RouteDefaults::guidance`).
-pub const TI2V_DEFAULT_GUIDANCE: f32 = 5.0;
-/// Route default guidance of the T2V-A14B.
-pub const T2V_14B_DEFAULT_GUIDANCE: f32 = 4.0;
-/// Route default guidance of the I2V-A14B.
-pub const I2V_14B_DEFAULT_GUIDANCE: f32 = 3.5;
-/// Route default guidance of Wan-VACE and VACE-Fun A14B.
-pub const VACE_DEFAULT_GUIDANCE: f32 = 5.0;
-
-/// NAG on the TI2V-5B route.
+/// NAG on the TI2V-5B route: the shared route declaration both backends make.
 pub fn ti2v_nag_capability() -> gen_core::NagCapability {
-    gen_core_family::wan_nag::wan_nag_capability(
-        TI2V_DEFAULT_GUIDANCE,
-        gen_core_family::wan_nag::WAN_TI2V_5B_NAG_WORKSPACE,
-    )
+    gen_core_family::wan_nag::wan_ti2v_5b_nag_capability()
 }
 
-/// NAG on an A14B (dual-expert) route: each expert projects the negative prompt itself and holds
-/// its own negative K/V only while it runs.
-pub fn a14b_nag_capability(default_guidance: f32) -> gen_core::NagCapability {
-    gen_core_family::wan_nag::wan_nag_capability(
-        default_guidance,
-        gen_core_family::wan_nag::WAN_14B_NAG_WORKSPACE,
-    )
+/// NAG on the T2V-A14B route: each expert projects the negative prompt itself and holds its own
+/// negative K/V only while it runs.
+pub fn a14b_t2v_nag_capability() -> gen_core::NagCapability {
+    gen_core_family::wan_nag::wan_a14b_t2v_nag_capability()
 }
 
-/// NAG on a VACE route: the base stack is a 14B Wan DiT; the A14B VACE-Fun experts never hold
-/// their negative context at the same time.
+/// NAG on the I2V-A14B route.
+pub fn a14b_i2v_nag_capability() -> gen_core::NagCapability {
+    gen_core_family::wan_nag::wan_a14b_i2v_nag_capability()
+}
+
+/// NAG on the Wan-VACE route: the base stack is a 14B Wan DiT.
 pub fn vace_nag_capability() -> gen_core::NagCapability {
-    gen_core_family::wan_nag::wan_nag_capability(
-        VACE_DEFAULT_GUIDANCE,
-        gen_core_family::wan_nag::WAN_14B_NAG_WORKSPACE,
-    )
+    gen_core_family::wan_nag::wan_vace_nag_capability()
+}
+
+/// NAG on the VACE-Fun A14B route: the experts never hold their negative context at the same time.
+pub fn vace_fun_nag_capability() -> gen_core::NagCapability {
+    gen_core_family::wan_nag::wan_vace_fun_nag_capability()
 }
 
 /// The NAG receipt of a finished Wan render: the resolved controls and the executed steps.
@@ -91,33 +82,53 @@ mod tests {
         }
     }
 
-    /// SW-7522: every MLX Wan route declares NAG through its denoiser binding, with a priced
-    /// workspace; requests resolve it only with CFG off, PAG is refused, phi 0 or alpha 0 is a
+    /// SW-7522: every MLX Wan route declares NAG through its denoiser binding with the shared route
+    /// declaration (the same one the Candle provider of the route declares): the route's own
+    /// default guidance and a workspace that counts every token frame; requests resolve it only with CFG off, PAG is refused, phi 0 or alpha 0 is a
     /// bypass, and the receipt reports the executed steps.
     #[test]
     fn wan_routes_declare_nag_and_refuse_cfg_and_pag() {
-        for (descriptor, capability) in [
-            (crate::model::descriptor(), ti2v_nag_capability()),
+        use gen_core_family::wan_nag;
+        for (route, capability) in [
             (
-                crate::model::descriptor_t2v_14b(),
-                a14b_nag_capability(T2V_14B_DEFAULT_GUIDANCE),
+                crate::model::route_ti2v(),
+                wan_nag::wan_ti2v_5b_nag_capability(),
             ),
             (
-                crate::model::descriptor_i2v_14b(),
-                a14b_nag_capability(I2V_14B_DEFAULT_GUIDANCE),
+                crate::model::route_t2v_14b(),
+                wan_nag::wan_a14b_t2v_nag_capability(),
             ),
-            (crate::model_vace::descriptor_vace(), vace_nag_capability()),
             (
-                crate::model_vace::descriptor_vace_fun(),
-                vace_nag_capability(),
+                crate::model::route_i2v_14b(),
+                wan_nag::wan_a14b_i2v_nag_capability(),
+            ),
+            (
+                crate::model_vace::route_vace(),
+                wan_nag::wan_vace_nag_capability(),
+            ),
+            (
+                crate::model_vace::route_vace_fun(),
+                wan_nag::wan_vace_fun_nag_capability(),
             ),
         ] {
+            let route_default = route.defaults.guidance;
+            let descriptor = route.compute_descriptor();
             let id = descriptor.id;
             let capabilities = &descriptor.capabilities;
             assert_eq!(capabilities.nag, Some(capability), "{id}");
+            assert_eq!(
+                Some(capability.default_guidance),
+                route_default,
+                "{id}: the declared default is the route default"
+            );
             assert!(
                 capabilities.nag.unwrap().workspace.is_some(),
                 "{id} prices the NAG workspace"
+            );
+            assert_eq!(
+                capability.video,
+                Some(wan_nag::WAN_VIDEO_ROWS),
+                "{id} counts every token frame"
             );
             let on = nag_request(Some(1.0));
             assert!(capabilities.resolve_nag(&on).unwrap().is_some(), "{id}");

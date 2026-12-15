@@ -82,12 +82,10 @@ pub struct KreaNagPlan {
     pub guided_rows_per_forward: usize,
     /// Cached text rows of each prompt (the UMT5 context is padded to `text_len`).
     pub text_rows: usize,
-    /// The negative prompt's cached cross-attention K and V in every layer (bf16), resident for
-    /// the whole clip.
-    pub retained_negative_text_kv_bytes: u64,
-    /// Extra bytes to reserve: the declared [`NagWorkspace`](mlx_gen::gen_core::NagWorkspace) for one
-    /// chunk forward (its batch axis carries the chunk's frames, which also over-counts the text
-    /// rows) plus [`retained_negative_text_kv_bytes`](Self::retained_negative_text_kv_bytes).
+    /// Extra bytes to reserve, from the exported capability's law
+    /// ([`NagCapability::incremental_workspace_bytes`](mlx_gen::gen_core::NagCapability::incremental_workspace_bytes)):
+    /// the guided rows of one causal chunk, and the negative prompt's text path, whose per-row
+    /// width includes its K and V in every block, held for the whole clip.
     pub workspace_bytes: u64,
     /// Denoise steps that run guided: every step of every generated chunk.
     pub active_steps: u32,
@@ -437,6 +435,7 @@ impl KreaRealtimeRenderPlan {
         let nag = nag_plan(
             req,
             &resolved_config,
+            frames.output,
             frames_per_block,
             frame_seq_length,
             total_outer_steps,
@@ -473,10 +472,13 @@ impl KreaRealtimeRenderPlan {
 }
 
 /// The request's NAG plan, resolved against the route's declared capability (never a model-id
-/// rule). An absent or inactive config is the ordinary path.
+/// rule). An absent or inactive config is the ordinary path. The reservation is the exported
+/// capability's own workspace law, so the plan and every consumer price the same bytes; a loaded
+/// config whose causal chunk is longer than the declared one is refused rather than under-priced.
 fn nag_plan(
     req: &GenerationRequest,
     cfg: &KreaRealtimeConfig,
+    output_frames: u32,
     frames_per_block: usize,
     frame_seq_length: usize,
     total_outer_steps: usize,
@@ -485,31 +487,32 @@ fn nag_plan(
     let Some(config) = capabilities.resolve_nag(req)? else {
         return Ok(None);
     };
-    let workspace = capabilities
+    let capability = capabilities
         .nag
-        .and_then(|nag| nag.workspace)
-        .ok_or_else(|| Error::Msg(format!("{MODEL_ID}: NAG capability declares no workspace")))?;
+        .ok_or_else(|| Error::Msg(format!("{MODEL_ID}: NAG resolved without a capability")))?;
+    let declared_chunk = capability.video.map_or(0, |video| video.max_guided_frames);
+    if declared_chunk == 0 || frames_per_block > declared_chunk as usize {
+        return Err(Error::Unsupported(format!(
+            "{MODEL_ID}: NAG is declared for causal chunks of {declared_chunk} latent frames; this \
+             checkpoint generates {frames_per_block} per chunk"
+        )));
+    }
     let text_rows = cfg.wan.text_len;
-    let retained_negative_text_kv_bytes = (cfg.wan.num_layers as u64)
-        .saturating_mul(2)
-        .saturating_mul(text_rows as u64)
-        .saturating_mul(cfg.wan.dim as u64)
-        .saturating_mul(2);
-    let workspace_bytes = workspace
+    let workspace_bytes = capability
         .incremental_workspace_bytes(
             req.width,
             req.height,
-            u32::try_from(frames_per_block).unwrap_or(u32::MAX),
+            Some(output_frames),
+            req.count.max(1),
             text_rows as u64,
             text_rows as u64,
             0,
         )
-        .saturating_add(retained_negative_text_kv_bytes);
+        .ok_or_else(|| Error::Msg(format!("{MODEL_ID}: NAG capability declares no workspace")))?;
     Ok(Some(KreaNagPlan {
         config: config.clone(),
         guided_rows_per_forward: frames_per_block * frame_seq_length,
         text_rows,
-        retained_negative_text_kv_bytes,
         workspace_bytes,
         active_steps: u32::try_from(total_outer_steps).unwrap_or(u32::MAX),
     }))

@@ -52,15 +52,9 @@ pub fn video_nag_workspace_rows(seq_rows: u64, target_rows: u64, negative_rows: 
     let Some(workspace) = minimax_h3_video_nag_capability().workspace else {
         return u64::MAX;
     };
-    let edge = workspace.image_patch_edge;
-    // The law counts the target as a patch grid; one row of `target_rows` patches is that count.
-    let width = u32::try_from(target_rows)
-        .ok()
-        .and_then(|rows| rows.checked_mul(edge))
-        .unwrap_or(u32::MAX);
-    let bytes = workspace.incremental_workspace_bytes(
-        width,
-        edge,
+    // H3 counts its own packed rows, so it prices the law over them directly.
+    let bytes = workspace.incremental_target_workspace_bytes(
+        target_rows,
         1,
         seq_rows.saturating_sub(target_rows.saturating_add(negative_rows)),
         negative_rows,
