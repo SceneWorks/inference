@@ -970,3 +970,102 @@ fn nag_guides_video_rows_and_shares_references_with_both_branches() {
         "\nMODEL_INFERENCE_BODY_COMPLETED transformer::edit::tests::nag_guides_video_rows_and_shares_references_with_both_branches"
     );
 }
+
+/// The private MOSS edit-body PAG split this crate carried before SW-F405, kept verbatim as the
+/// oracle of the shared [`AttnPerturbation::PagSpan`] route that replaced it.
+fn retired_edit_body_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    reference: &(Tensor, Tensor),
+    text: usize,
+    perturb_video: bool,
+    nag: Option<AttnNag<'_>>,
+) -> Result<Tensor> {
+    let seq_len = v.dim(2)?;
+    if text > seq_len {
+        return Err(CandleError::Msg(
+            "MOSS edit body text length exceeds sequence length".into(),
+        ));
+    }
+    let video_len = seq_len - text;
+    let insert = |body: &Tensor, ref_part: &Tensor| -> Result<Tensor> {
+        Ok(Tensor::cat(
+            &[
+                &body.narrow(2, 0, text)?,
+                ref_part,
+                &body.narrow(2, text, body.dim(2)? - text)?,
+            ],
+            2,
+        )?)
+    };
+    let k_all = insert(k, &reference.0)?;
+    let v_all = insert(v, &reference.1)?;
+    if let Some(nag) = nag {
+        return nag_heads_attention(q, &k_all, &v_all, nag);
+    }
+    if !perturb_video {
+        return attention(q, &k_all, &v_all);
+    }
+    let v_video = v.narrow(2, text, video_len)?;
+    if text == 0 {
+        return Ok(v_video.contiguous()?);
+    }
+    let q_text = q.narrow(2, 0, text)?;
+    let attn_text = attention(&q_text, &k_all, &v_all)?;
+    Ok(Tensor::cat(&[&attn_text, &v_video], 2)?)
+}
+
+/// Edit body queries `[text, video]` over `[text, reference, video]` keys: the shared span (value
+/// rows past the key-only reference rows) is bit-identical to the retired private split, perturbed
+/// or not, for every text length including none and all, in BF16 and F32.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn shared_pag_span_is_bit_identical_to_the_retired_private_edit_split() {
+    const HEADS: usize = 3;
+    const WIDTH: usize = 8;
+    const SEQ: usize = 7;
+    let bits = |x: &Tensor| -> Vec<u32> {
+        x.to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    };
+    for dtype in [DType::BF16, DType::F32] {
+        let make = |seq: usize, offset: usize| {
+            let values: Vec<f32> = (0..2 * HEADS * seq * WIDTH)
+                .map(|i| (((i * 11 + offset) % 31) as f32 - 15.) / 16.)
+                .collect();
+            Tensor::from_vec(values, (2, HEADS, seq, WIDTH), &Device::Cpu)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap()
+        };
+        let (q, k, v) = (make(SEQ, 1), make(SEQ, 5), make(SEQ, 9));
+        let reference = (make(5, 13), make(5, 17));
+        for text in [0, 3, SEQ] {
+            for perturb in [false, true] {
+                let retired =
+                    retired_edit_body_attention(&q, &k, &v, &reference, text, perturb, None)
+                        .unwrap();
+                let shared =
+                    edit_body_attention(&q, &k, &v, &reference, text, perturb, None).unwrap();
+                let case = format!("{dtype:?} text {text} perturb {perturb}");
+                assert_eq!(retired.dims(), shared.dims(), "{case}");
+                assert_eq!(retired.dtype(), shared.dtype(), "{case}");
+                assert_eq!(bits(&retired), bits(&shared), "{case}");
+            }
+        }
+        assert!(edit_body_attention(&q, &k, &v, &reference, SEQ + 1, true, None).is_err());
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED transformer::edit::tests::shared_pag_span_is_bit_identical_to_the_retired_private_edit_split"
+    );
+}

@@ -1,5 +1,8 @@
 //! The frozen MOSS graph. The small geometry constructor is private to numerical tests.
 use candle_gen::candle_core::{DType, Device, IndexOp, Tensor};
+use candle_gen::candle_layers::attention::{
+    AttentionOp, AttnInputs, AttnPerturbation, AttnPolicy, PagSpan,
+};
 use candle_gen::candle_nn::{self, Module};
 use candle_gen::elementwise::{add_scaled, AddScale};
 use candle_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan, NagTextShift};
@@ -631,13 +634,10 @@ fn pack_qk_operands(q: &Tensor, k: &Tensor) -> Result<(Tensor, Tensor)> {
         k.to_dtype(DType::F32)?.contiguous()?.transpose(2, 3)?,
     ))
 }
-fn attention_value_operand(v: &Tensor, heads: usize) -> Result<Tensor> {
-    let (b, s, d) = v.dims3()?;
-    // The value GEMM has the same FP32 no-op-cast layout hazard as Q/K.
-    Ok(v.reshape((b, s, heads, d / heads))?
-        .transpose(1, 2)?
-        .to_dtype(DType::F32)?
-        .contiguous()?)
+/// `[B, H, S, W]` value heads as the packed FP32 operand of the value GEMM, which has the same
+/// FP32 no-op-cast layout hazard as Q/K.
+fn pack_value_operand(vh: &Tensor) -> Result<Tensor> {
+    Ok(vh.to_dtype(DType::F32)?.contiguous()?)
 }
 /// FlashAttention for an inference call on `[B, H, S, W]` heads, or `None` when the caller must run
 /// its own materialized FP32 path (CPU, training, a build or GPU without the kernel).
@@ -791,6 +791,9 @@ pub(crate) fn nag_edit_negative_ropes(
         caption_rope(shift, negative, head_dim, dtype, device)?,
     ))
 }
+/// Text-to-image self-attention on `[B, S, D]` rows `[video, text]`. PAG perturbs the leading
+/// `perturbed_video_len` video rows through the shared op ([`PagSpan::leading`]): they take their
+/// own values, while the text rows attend over every key with [`heads_attention`].
 pub(crate) fn attention_with_pag(
     q: &Tensor,
     k: &Tensor,
@@ -801,71 +804,34 @@ pub(crate) fn attention_with_pag(
 ) -> Result<Tensor> {
     let (b, s, d) = q.dims3()?;
     let output_dtype = v.dtype();
-    if let Some(video_len) = perturbed_video_len {
-        if video_len > s {
-            return Err(CandleError::Msg(
-                "MOSS PAG video token length out of bounds".into(),
-            ));
-        }
-        let v_video = v.narrow(1, 0, video_len)?;
-        let text_len = s - video_len;
-        if text_len == 0 {
-            return Ok(v_video.contiguous()?);
-        }
-        let (qh, kh) = (
-            rotated_heads(q, output_dtype, r, heads)?,
-            rotated_heads(k, output_dtype, r, heads)?,
-        );
-        if let Some(attn_text) = fused_inference_attention(
-            &qh.narrow(2, video_len, text_len)?,
-            &kh,
-            &v.reshape((b, s, heads, d / heads))?.transpose(1, 2)?,
-        )? {
-            let attn_text = attn_text.transpose(1, 2)?.reshape((b, text_len, d))?;
-            return Ok(Tensor::cat(&[&v_video, &attn_text], 1)?);
-        }
-        let (qh, kt) = pack_qk_operands(&qh, &kh)?;
-        let vh = attention_value_operand(v, heads)?;
-        let qh_text = qh.narrow(2, video_len, text_len)?.contiguous()?;
-        let kh = kt.transpose(2, 3)?;
-        let scale = 1.0 / ((d / heads) as f64).sqrt();
-        let attn_text =
-            candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted_materialized(
-                &qh_text,
-                &kh,
-                &vh,
-                scale,
-                None,
-                |scores| {
-                    if scores.track_op() {
-                        candle_nn::ops::softmax(scores, candle_gen::candle_core::D::Minus1)
-                    } else {
-                        candle_nn::ops::softmax_last_dim(scores)
-                    }
-                },
-                active_attn_scores_budget(),
-            )?
-            .to_dtype(output_dtype)?
-            .transpose(1, 2)?
-            .reshape((b, text_len, d))?;
-        return Ok(Tensor::cat(&[&v_video, &attn_text], 1)?);
+    let qh = rotated_heads(q, output_dtype, r, heads)?;
+    let kh = rotated_heads(k, output_dtype, r, heads)?;
+    let vh = v.reshape((b, s, heads, d / heads))?.transpose(1, 2)?;
+    let out = AttentionOp::attend_with_kernel(
+        AttnInputs::new(&qh, &kh, &vh),
+        AttnPolicy::dense()
+            .with_plan(active_attention_plan())
+            .with_perturbation(
+                perturbed_video_len.map_or(AttnPerturbation::None, |video_len| {
+                    AttnPerturbation::PagSpan(PagSpan::leading(video_len))
+                }),
+            ),
+        |rows| heads_attention(rows.q, rows.k, rows.v),
+    )?;
+    Ok(out.transpose(1, 2)?.reshape((b, s, d))?)
+}
+/// MOSS's attention precision over `[B, H, Sq, W]` heads, returned in the value dtype: the fused
+/// BF16 kernel for inference where it runs ([`fused_inference_attention`]), else explicit FP32
+/// score and value accumulation rounded to the value dtype.
+fn heads_attention(qh: &Tensor, kh: &Tensor, vh: &Tensor) -> Result<Tensor> {
+    let output_dtype = vh.dtype();
+    if let Some(out) = fused_inference_attention(qh, kh, vh)? {
+        return Ok(out);
     }
-    let (qh, kh) = (
-        rotated_heads(q, output_dtype, r, heads)?,
-        rotated_heads(k, output_dtype, r, heads)?,
-    );
-    if let Some(out) = fused_inference_attention(
-        &qh,
-        &kh,
-        &v.reshape((b, s, heads, d / heads))?.transpose(1, 2)?,
-    )? {
-        return Ok(out.transpose(1, 2)?.reshape((b, s, d))?);
-    }
-    // Explicit FP32 score and value accumulation, then round to the activation dtype.
-    let (qh, kt) = pack_qk_operands(&qh, &kh)?;
-    let vh = attention_value_operand(v, heads)?;
+    let (qh, kt) = pack_qk_operands(qh, kh)?;
+    let vh = pack_value_operand(vh)?;
     let kh = kt.transpose(2, 3)?;
-    let scale = 1.0 / ((d / heads) as f64).sqrt();
+    let scale = 1.0 / (qh.dim(3)? as f64).sqrt();
     if qh.track_op()
         || kh.track_op()
         || vh.track_op()
@@ -881,18 +847,12 @@ pub(crate) fn attention_with_pag(
                 candle_gen::attention::attention_budget_from_usize(active_attn_scores_budget()),
             ),
         )?;
-        return Ok(out
-            .to_dtype(output_dtype)?
-            .transpose(1, 2)?
-            .reshape((b, s, d))?);
+        return Ok(out.to_dtype(output_dtype)?);
     }
     if let Some(out) =
         candle_gen::fused_attention::try_training_sdpa_bhsd(&qh, &kh, &vh, scale, None)?
     {
-        return Ok(out
-            .to_dtype(output_dtype)?
-            .transpose(1, 2)?
-            .reshape((b, s, d))?);
+        return Ok(out.to_dtype(output_dtype)?);
     }
     if candle_gen::train::comparison::active_stage().is_some() {
         candle_gen::train::profile::cohort_reuse("moss:preexisting-composable-reference-attention");
@@ -914,10 +874,7 @@ pub(crate) fn attention_with_pag(
         },
         active_attn_scores_budget(),
     )?;
-    Ok(out
-        .to_dtype(output_dtype)?
-        .transpose(1, 2)?
-        .reshape((b, s, d))?)
+    Ok(out.to_dtype(output_dtype)?)
 }
 #[derive(Clone)]
 struct TextBlock {
@@ -2453,6 +2410,11 @@ mod attention_layout_tests {
         )
     }
 
+    fn attention_value_operand(v: &Tensor, heads: usize) -> Result<Tensor> {
+        let (b, s, d) = v.dims3()?;
+        pack_value_operand(&v.reshape((b, s, heads, d / heads))?.transpose(1, 2)?)
+    }
+
     fn attention_qk_operands(
         q: &Tensor,
         k: &Tensor,
@@ -2833,6 +2795,195 @@ mod attention_layout_tests {
             );
             assert!(edit::edit_body_attention(&q, &k, &v, &ref_kv_a, 8, true, None).is_err());
         }
+    }
+
+    /// The private MOSS text-to-image PAG split this crate carried before SW-F405, kept verbatim
+    /// as the oracle of the shared [`AttnPerturbation::PagSpan`] route that replaced it.
+    fn retired_attention_with_pag(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        r: &Tensor,
+        heads: usize,
+        perturbed_video_len: Option<usize>,
+    ) -> Result<Tensor> {
+        // The retired private value packer, verbatim.
+        fn attention_value_operand(v: &Tensor, heads: usize) -> Result<Tensor> {
+            let (b, s, d) = v.dims3()?;
+            // The value GEMM has the same FP32 no-op-cast layout hazard as Q/K.
+            Ok(v.reshape((b, s, heads, d / heads))?
+                .transpose(1, 2)?
+                .to_dtype(DType::F32)?
+                .contiguous()?)
+        }
+        let (b, s, d) = q.dims3()?;
+        let output_dtype = v.dtype();
+        if let Some(video_len) = perturbed_video_len {
+            if video_len > s {
+                return Err(CandleError::Msg(
+                    "MOSS PAG video token length out of bounds".into(),
+                ));
+            }
+            let v_video = v.narrow(1, 0, video_len)?;
+            let text_len = s - video_len;
+            if text_len == 0 {
+                return Ok(v_video.contiguous()?);
+            }
+            let (qh, kh) = (
+                rotated_heads(q, output_dtype, r, heads)?,
+                rotated_heads(k, output_dtype, r, heads)?,
+            );
+            if let Some(attn_text) = fused_inference_attention(
+                &qh.narrow(2, video_len, text_len)?,
+                &kh,
+                &v.reshape((b, s, heads, d / heads))?.transpose(1, 2)?,
+            )? {
+                let attn_text = attn_text.transpose(1, 2)?.reshape((b, text_len, d))?;
+                return Ok(Tensor::cat(&[&v_video, &attn_text], 1)?);
+            }
+            let (qh, kt) = pack_qk_operands(&qh, &kh)?;
+            let vh = attention_value_operand(v, heads)?;
+            let qh_text = qh.narrow(2, video_len, text_len)?.contiguous()?;
+            let kh = kt.transpose(2, 3)?;
+            let scale = 1.0 / ((d / heads) as f64).sqrt();
+            let attn_text =
+                candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted_materialized(
+                    &qh_text,
+                    &kh,
+                    &vh,
+                    scale,
+                    None,
+                    |scores| {
+                        if scores.track_op() {
+                            candle_nn::ops::softmax(scores, candle_gen::candle_core::D::Minus1)
+                        } else {
+                            candle_nn::ops::softmax_last_dim(scores)
+                        }
+                    },
+                    active_attn_scores_budget(),
+                )?
+                .to_dtype(output_dtype)?
+                .transpose(1, 2)?
+                .reshape((b, text_len, d))?;
+            return Ok(Tensor::cat(&[&v_video, &attn_text], 1)?);
+        }
+        let (qh, kh) = (
+            rotated_heads(q, output_dtype, r, heads)?,
+            rotated_heads(k, output_dtype, r, heads)?,
+        );
+        if let Some(out) = fused_inference_attention(
+            &qh,
+            &kh,
+            &v.reshape((b, s, heads, d / heads))?.transpose(1, 2)?,
+        )? {
+            return Ok(out.transpose(1, 2)?.reshape((b, s, d))?);
+        }
+        // Explicit FP32 score and value accumulation, then round to the activation dtype.
+        let (qh, kt) = pack_qk_operands(&qh, &kh)?;
+        let vh = attention_value_operand(v, heads)?;
+        let kh = kt.transpose(2, 3)?;
+        let scale = 1.0 / ((d / heads) as f64).sqrt();
+        if qh.track_op()
+            || kh.track_op()
+            || vh.track_op()
+            || candle_gen::fused_attention::in_materialized_attention_scope()
+        {
+            let out = candle_gen::fused_attention::training_sdpa_standard_bhsd(
+                &qh,
+                &kh,
+                &vh,
+                scale,
+                None,
+                candle_gen::attention::AttentionPlan::budgeted(
+                    candle_gen::attention::attention_budget_from_usize(active_attn_scores_budget()),
+                ),
+            )?;
+            return Ok(out
+                .to_dtype(output_dtype)?
+                .transpose(1, 2)?
+                .reshape((b, s, d))?);
+        }
+        if let Some(out) =
+            candle_gen::fused_attention::try_training_sdpa_bhsd(&qh, &kh, &vh, scale, None)?
+        {
+            return Ok(out
+                .to_dtype(output_dtype)?
+                .transpose(1, 2)?
+                .reshape((b, s, d))?);
+        }
+        if candle_gen::train::comparison::active_stage().is_some() {
+            candle_gen::train::profile::cohort_reuse(
+                "moss:preexisting-composable-reference-attention",
+            );
+        }
+        // The optimized inference kernel uses apply_op1_no_bwd and severs every Q/K adapter
+        // gradient. Recorded training/recomputation graphs must use differentiable FP32 softmax.
+        let out =
+            candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted_materialized(
+                &qh,
+                &kh,
+                &vh,
+                scale,
+                None,
+                |scores| {
+                    if scores.track_op() {
+                        candle_nn::ops::softmax(scores, candle_gen::candle_core::D::Minus1)
+                    } else {
+                        candle_nn::ops::softmax_last_dim(scores)
+                    }
+                },
+                active_attn_scores_budget(),
+            )?;
+        Ok(out
+            .to_dtype(output_dtype)?
+            .transpose(1, 2)?
+            .reshape((b, s, d))?)
+    }
+
+    fn bits(x: &Tensor) -> Vec<u32> {
+        x.to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    }
+
+    /// Video-first rows `[video, text]`: the shared leading span is bit-identical to the retired
+    /// private split for every operand dtype policy, batch, span length (none, empty, partial,
+    /// whole) and a query-chunking budget.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn shared_pag_span_is_bit_identical_to_the_retired_private_t2i_split() {
+        for batch in [1, 2] {
+            for (qk_dtype, value_dtype, rope_dtype) in policies() {
+                let (q, k, v, r) = inputs(&Device::Cpu, batch, qk_dtype, value_dtype, rope_dtype);
+                for budget in [None, Some(HEADS * SEQUENCE * 2)] {
+                    for video in [None, Some(0), Some(2), Some(SEQUENCE)] {
+                        let (retired, shared) = with_attention_budget(budget, || {
+                            (
+                                retired_attention_with_pag(&q, &k, &v, &r, HEADS, video).unwrap(),
+                                attention_with_pag(&q, &k, &v, &r, HEADS, video).unwrap(),
+                            )
+                        });
+                        let case =
+                            format!("{batch} {qk_dtype:?}/{value_dtype:?} {budget:?} {video:?}");
+                        assert_eq!(retired.dims(), shared.dims(), "{case}");
+                        assert_eq!(retired.dtype(), shared.dtype(), "{case}");
+                        assert_eq!(bits(&retired), bits(&shared), "{case}");
+                    }
+                }
+                assert!(attention_with_pag(&q, &k, &v, &r, HEADS, Some(SEQUENCE + 1)).is_err());
+            }
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::attention_layout_tests::shared_pag_span_is_bit_identical_to_the_retired_private_t2i_split"
+        );
     }
 
     /// Every inference route (joint, PAG text queries, edit body) takes the fused kernel for every
