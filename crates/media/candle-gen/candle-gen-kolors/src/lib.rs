@@ -701,13 +701,13 @@ pub fn load(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
 }
 
 /// Extra activation geometry of NAG on the Kolors UNet's text cross-attention: the SDXL UNet's
-/// widest cross-attention level (1280 channels, 5120-wide GEGLU), the 256-token ChatGLM3 context
-/// projected to 2048 wide, and one token per 16 pixels at the finest attention level. Mirrors
+/// widest cross-attention level (1280 channels, 5120-wide GEGLU), the 256-token, 4096-wide ChatGLM3
+/// context, and one token per 16 pixels at the finest attention level. Mirrors
 /// `mlx-gen-kolors`.
 pub const KOLORS_NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
     hidden_size: 1280,
     intermediate_size: 5120,
-    text_embedding_width: 2048,
+    text_embedding_width: 4096,
     max_text_tokens: 256,
     max_edit_text_tokens: 256,
     activation_element_bytes: 4,

@@ -175,12 +175,12 @@ impl SanaGenerator {
 }
 
 /// Extra activation geometry of NAG on the SANA-1.6B Linear-DiT caption cross-attention: the
-/// 2240-wide trunk with its 5600-wide Mix-FFN, the 300-token Gemma caption projected to the trunk
-/// width, and one token per 32 pixels. Mirrors `mlx-gen-sana`.
+/// 2240-wide trunk with its 5600-wide Mix-FFN, the 300-token, 2304-wide Gemma caption, and one
+/// token per 32 pixels. Mirrors `mlx-gen-sana`.
 pub const SANA_NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
     hidden_size: 2240,
     intermediate_size: 5600,
-    text_embedding_width: 2240,
+    text_embedding_width: 2304,
     max_text_tokens: 300,
     max_edit_text_tokens: 300,
     activation_element_bytes: 4,
