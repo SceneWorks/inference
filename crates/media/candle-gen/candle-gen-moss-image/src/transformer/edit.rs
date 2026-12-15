@@ -410,15 +410,15 @@ impl Transformer {
                 .to_dtype(self.video.dtype())?
                 .contiguous()?,
         )?;
-        let original = self.rope_table(h, w, text_len.max(negative_len), video.dtype())?;
-        // Caption refiners see only their own rows; their rope rows do not depend on the caption
-        // length.
-        let refine = |caption: &Tensor| -> Result<Tensor> {
-            let rope = original.narrow(1, h * w, caption.dim(1)?)?;
+        // The positive caption keeps the ordinary table: the reference rows carry absolute
+        // positions, so moving the video would change the positive branch's video-to-reference
+        // offsets.
+        let original = self.rope_table(h, w, text_len, video.dtype())?;
+        let refine = |caption: &Tensor, rope: &Tensor| -> Result<Tensor> {
             let mut text = self.project_context(caption)?;
             for block in &self.text_blocks {
                 check_cancel(cancel)?;
-                text = block.forward_with_edit_precision(&text, &rope, true)?;
+                text = block.forward_with_edit_precision(&text, rope, true)?;
                 candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
                     &candle_gen::exec_policy::CandleExecPolicy::new(self.device().clone()),
                 )?;
@@ -426,18 +426,24 @@ impl Transformer {
             }
             Ok(text)
         };
-        let text = refine(context)?;
+        let text_rope = original.narrow(1, h * w, text_len)?;
+        let text = refine(context, &text_rope)?;
         let video_rope = original.narrow(1, 0, h * w)?;
         let (mut body, body_rope, layout) = match nag {
             None => (
                 Tensor::cat(&[text, video], 1)?,
-                Tensor::cat(&[&original.narrow(1, h * w, text_len)?, &video_rope], 1)?,
+                Tensor::cat(&[&text_rope, &video_rope], 1)?,
                 None,
             ),
             Some(nag) => {
-                let negative = refine(nag.negative)?;
-                let (positive_rope, negative_rope) =
-                    nag_caption_ropes(&original, h * w, text_len, negative_len)?;
+                let (refine_rope, negative_rope) = nag_edit_negative_ropes(
+                    text_len,
+                    negative_len,
+                    self.g.dim / self.g.heads,
+                    video.dtype(),
+                    self.device(),
+                )?;
+                let negative = refine(nag.negative, &refine_rope)?;
                 let references = match cache {
                     Some(cache) => cache.keys_values[0].0.dim(2)?,
                     None => references
@@ -460,7 +466,7 @@ impl Transformer {
                 )?;
                 (
                     Tensor::cat(&[text, video, negative], 1)?,
-                    Tensor::cat(&[&positive_rope, &video_rope, &negative_rope], 1)?,
+                    Tensor::cat(&[&text_rope, &video_rope, &negative_rope], 1)?,
                     Some(layout),
                 )
             }

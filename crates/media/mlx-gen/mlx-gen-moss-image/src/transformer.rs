@@ -484,10 +484,10 @@ pub(crate) struct NagTexts<'a> {
     /// Active, resolved NAG settings.
     pub config: &'a NagConfig,
 }
-/// Caption rope rows for a NAG pair whose media origin follows the caption length: both captions
-/// move to the later origin ([`NagTextShift::later_origin`]), so the rotated video rows are one
-/// set shared by both branches and every text-to-video offset is kept. `table` is the [`rope`]
-/// table at the longer caption length.
+/// Caption rope rows for a text-to-image NAG pair, whose media origin follows the caption length:
+/// both captions move to the later origin ([`NagTextShift::later_origin`]), so the rotated video
+/// rows are one set shared by both branches and every text-to-video offset is kept. `table` is the
+/// [`rope`] table at the longer caption length. Edits use [`nag_edit_negative_ropes`].
 pub(crate) fn nag_caption_ropes(
     table: &Array,
     video_len: i32,
@@ -498,6 +498,44 @@ pub(crate) fn nag_caption_ropes(
     Ok((
         slice_axis(table, 1, video_len + shift.positive as i32, positive)?,
         slice_axis(table, 1, video_len + shift.negative as i32, negative)?,
+    ))
+}
+/// Caption rows of the [`rope`] table at temporal positions `start..start + rows`, built the same
+/// way: the text rows of `rope(h, w, text, head)` are `caption_rope(0, text, head)`. `start` may
+/// be negative.
+pub(crate) fn caption_rope(start: i64, rows: i32, head: i32) -> Result<Array> {
+    if rows < 1 || head % 8 != 0 {
+        return Err(Error::Msg("invalid MOSS caption RoPE geometry".into()));
+    }
+    let bands = head / 8;
+    let mut data = Vec::with_capacity((rows * head) as usize);
+    for row in 0..rows {
+        let coordinates = [0.0, (start + i64::from(row)) as f32, 0.0, 0.0];
+        for sine in [true, false] {
+            for coordinate in coordinates {
+                for band in 0..bands {
+                    let frequency = 1.0 / 10000_f32.powf(band as f32 / bands as f32);
+                    let phase = coordinate * frequency;
+                    data.push(if sine { phase.sin() } else { phase.cos() });
+                }
+            }
+        }
+    }
+    Ok(Array::from_slice(&data, &[1, rows, head]))
+}
+/// Rope rows of an edit's NAG negative caption: `(refiner, joint)`, in float32. The edit
+/// references carry absolute positions, so the video and the positive caption keep their ordinary
+/// table ([`NagTextShift::keep_positive`]) and only the negative caption moves, keeping its own
+/// text-to-video offsets. Its refiner rows are those of the negative caption alone.
+pub(crate) fn nag_edit_negative_ropes(
+    positive: i32,
+    negative: i32,
+    head: i32,
+) -> Result<(Array, Array)> {
+    let shift = NagTextShift::keep_positive(positive as usize, negative as usize);
+    Ok((
+        caption_rope(0, negative, head)?,
+        caption_rope(shift, negative, head)?,
     ))
 }
 #[derive(Clone)]
@@ -2314,35 +2352,33 @@ impl Transformer {
                     .reshape(&[1, h * w, g.channels])?,
             )?;
 
-        let original =
-            rope(h, w, text_len.max(negative_len), g.dim / g.heads)?.as_dtype(video.dtype())?;
-        // Caption refiners see only their own rows; their rope rows do not depend on the caption
-        // length.
-        let refine = |caption: &Array| -> Result<Array> {
-            let text_rope = slice_axis(&original, 1, h * w, caption.shape()[1])?;
+        // The positive caption keeps the ordinary table: the reference rows carry absolute
+        // positions, so moving the video would change the positive branch's video-to-reference
+        // offsets.
+        let original = rope(h, w, text_len, g.dim / g.heads)?.as_dtype(video.dtype())?;
+        let refine = |caption: &Array, text_rope: &Array| -> Result<Array> {
             let mut text = self.text.forward(caption)?;
             for block in &self.text_blocks {
                 check(cancel)?;
-                text = block.forward(&text, &text_rope, g, cancel, false)?;
+                text = block.forward(&text, text_rope, g, cancel, false)?;
                 mlx_gen::exec_policy::materialize(&text)?;
             }
             Ok(text)
         };
-        let text = refine(context)?;
+        let text_rope = slice_axis(&original, 1, h * w, text_len)?;
+        let text = refine(context, &text_rope)?;
         let video_rope = slice_axis(&original, 1, 0, h * w)?;
         let (mut body, body_rope, layout) = match nag {
             None => (
                 concatenate_axis(&[&text, &video], 1)?,
-                concatenate_axis(
-                    &[&slice_axis(&original, 1, h * w, text_len)?, &video_rope],
-                    1,
-                )?,
+                concatenate_axis(&[&text_rope, &video_rope], 1)?,
                 None,
             ),
             Some((negative, _)) => {
-                let negative_text = refine(negative)?;
-                let (positive_rope, negative_rope) =
-                    nag_caption_ropes(&original, h * w, text_len, negative_len)?;
+                let (refine_rope, negative_rope) =
+                    nag_edit_negative_ropes(text_len, negative_len, g.dim / g.heads)?;
+                let negative_text = refine(negative, &refine_rope.as_dtype(video.dtype())?)?;
+                let negative_rope = negative_rope.as_dtype(video.dtype())?;
                 let references = match cache {
                     Some(cache) => cache.keys_values[0].0.shape()[2],
                     None => references.iter().map(|r| r.shape()[2] * r.shape()[3]).sum(),
@@ -2363,7 +2399,7 @@ impl Transformer {
                 )?;
                 (
                     concatenate_axis(&[&text, &video, &negative_text], 1)?,
-                    concatenate_axis(&[&positive_rope, &video_rope, &negative_rope], 1)?,
+                    concatenate_axis(&[&text_rope, &video_rope, &negative_rope], 1)?,
                     Some(layout),
                 )
             }
@@ -2472,3 +2508,71 @@ mod training_bf16_cpu_tests;
 mod training_graph_tests;
 #[cfg(test)]
 mod training_projection_tests;
+
+#[cfg(test)]
+mod nag_rope_tests {
+    use super::*;
+
+    fn values(a: &Array) -> Vec<f32> {
+        crate::pipeline::logical_f32_readback(a).unwrap()
+    }
+
+    fn normal(shape: &[i32], seed: u64) -> Array {
+        mlx_rs::random::normal::<f32>(shape, None, None, Some(&mlx_rs::random::key(seed).unwrap()))
+            .unwrap()
+    }
+
+    /// `[1, S, 1, D]` rows rotated by `rope`, read back one row per position.
+    fn rotated_rows(x: &Array, rope: &Array) -> Vec<Vec<f32>> {
+        let head = x.shape()[3] as usize;
+        values(&rotate(x, rope).unwrap())
+            .chunks_exact(head)
+            .map(<[f32]>::to_vec)
+            .collect()
+    }
+
+    fn dot(a: &[f32], b: &[f32]) -> f32 {
+        a.iter().zip(b).map(|(a, b)| a * b).sum()
+    }
+
+    #[test]
+    fn nag_edit_negative_ropes_keep_the_positive_frame_and_the_negative_offsets() {
+        let (h, w, head) = (2, 3, 16);
+        let video = h * w;
+        // `caption_rope(0, n)` is exactly the text part of the ordinary table.
+        for rows in [1, 4, 9] {
+            let table = rope(h, w, rows, head).unwrap();
+            assert_eq!(
+                values(&caption_rope(0, rows, head).unwrap()),
+                values(&slice_axis(&table, 1, video, rows).unwrap())
+            );
+        }
+        let q = normal(&[1, video, 1, head], 1);
+        for (positive, negative) in [(3, 5), (5, 3), (4, 4)] {
+            // The video keeps the positive caption's ordinary rows, so the reference offsets of the
+            // positive branch are those of an edit without NAG.
+            let positive_table = rope(h, w, positive, head).unwrap();
+            let shared_video = rotated_rows(&q, &slice_axis(&positive_table, 1, 0, video).unwrap());
+            let (refiner, joint) = nag_edit_negative_ropes(positive, negative, head).unwrap();
+            let own = rope(h, w, negative, head).unwrap();
+            assert_eq!(
+                values(&refiner),
+                values(&slice_axis(&own, 1, video, negative).unwrap())
+            );
+            let own_video = rotated_rows(&q, &slice_axis(&own, 1, 0, video).unwrap());
+            let k = normal(&[1, negative, 1, head], 2);
+            let shifted = rotated_rows(&k, &joint);
+            let original = rotated_rows(&k, &slice_axis(&own, 1, video, negative).unwrap());
+            for v in 0..video as usize {
+                for t in 0..negative as usize {
+                    let a = dot(&shared_video[v], &shifted[t]);
+                    let b = dot(&own_video[v], &original[t]);
+                    assert!(
+                        (a - b).abs() < 1e-4,
+                        "{positive}/{negative} v{v} t{t}: {a} vs {b}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -730,10 +730,10 @@ pub(crate) struct NagText<'a> {
     /// Active, resolved NAG settings.
     pub config: &'a NagConfig,
 }
-/// Caption rope rows for a NAG pair whose media origin follows the caption length: both captions
-/// move to the later origin ([`NagTextShift::later_origin`]), so the rotated video rows are one
-/// set shared by both branches and every text-to-video offset is kept. `table` is the
-/// [`rope`] table at the longer caption length.
+/// Caption rope rows for a text-to-image NAG pair, whose media origin follows the caption length:
+/// both captions move to the later origin ([`NagTextShift::later_origin`]), so the rotated video
+/// rows are one set shared by both branches and every text-to-video offset is kept. `table` is the
+/// [`rope`] table at the longer caption length. Edits use [`nag_edit_negative_ropes`].
 pub(crate) fn nag_caption_ropes(
     table: &Tensor,
     video_len: usize,
@@ -744,6 +744,51 @@ pub(crate) fn nag_caption_ropes(
     Ok((
         table.narrow(1, video_len + shift.positive, positive)?,
         table.narrow(1, video_len + shift.negative, negative)?,
+    ))
+}
+/// Caption rows of the [`rope`] table at temporal positions `start..start + rows`, built the same
+/// way: the text rows of `rope(h, w, text, ..)` are `caption_rope(0, text, ..)`. `start` may be
+/// negative.
+pub(crate) fn caption_rope(
+    start: i64,
+    rows: usize,
+    head_dim: usize,
+    dtype: DType,
+    device: &Device,
+) -> Result<Tensor> {
+    let bands = head_dim / 8;
+    let frequencies: Vec<f32> = (0..bands)
+        .map(|i| 1.0 / 10000_f32.powf(i as f32 / bands as f32))
+        .collect();
+    let mut values = Vec::with_capacity(rows * head_dim);
+    for row in 0..rows {
+        let coordinate = [0.0, (start + row as i64) as f32, 0.0, 0.0];
+        for trig in 0..2 {
+            for c in coordinate {
+                for f in &frequencies {
+                    let p = c * f;
+                    values.push(if trig == 0 { p.sin() } else { p.cos() });
+                }
+            }
+        }
+    }
+    Ok(Tensor::from_vec(values, (1, rows, head_dim), device)?.to_dtype(dtype)?)
+}
+/// Rope rows of an edit's NAG negative caption: `(refiner, joint)`. The edit references carry
+/// absolute positions, so the video and the positive caption keep their ordinary table
+/// ([`NagTextShift::keep_positive`]) and only the negative caption moves, keeping its own
+/// text-to-video offsets. Its refiner rows are those of the negative caption alone.
+pub(crate) fn nag_edit_negative_ropes(
+    positive: usize,
+    negative: usize,
+    head_dim: usize,
+    dtype: DType,
+    device: &Device,
+) -> Result<(Tensor, Tensor)> {
+    let shift = NagTextShift::keep_positive(positive, negative);
+    Ok((
+        caption_rope(0, negative, head_dim, dtype, device)?,
+        caption_rope(shift, negative, head_dim, dtype, device)?,
     ))
 }
 pub(crate) fn attention_with_pag(
@@ -2582,6 +2627,72 @@ mod attention_layout_tests {
                     assert!(
                         relative <= relative_tolerance,
                         "{label}: relative L2 {relative} > {relative_tolerance}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nag_edit_negative_ropes_keep_the_positive_frame_and_the_negative_offsets() {
+        let (h, w, head, heads) = (2, 3, 16, 1);
+        let video = h * w;
+        let cpu = &Device::Cpu;
+        let bits = |t: &Tensor| -> Vec<u32> {
+            t.flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        };
+        let dot = |a: &Tensor, b: &Tensor| -> f32 {
+            (a * b)
+                .unwrap()
+                .sum_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap()
+        };
+        // `caption_rope(0, n)` is exactly the text part of the ordinary table.
+        for rows in [1, 4, 9] {
+            let table = rope(h, w, rows, head, DType::F32, cpu).unwrap();
+            assert_eq!(
+                bits(&caption_rope(0, rows, head, DType::F32, cpu).unwrap()),
+                bits(&table.narrow(1, video, rows).unwrap())
+            );
+        }
+        let q = Tensor::randn(0f32, 1., (1, video, heads, head), cpu).unwrap();
+        for (positive, negative) in [(3, 5), (5, 3), (4, 4)] {
+            // The video keeps the positive caption's ordinary rows, so the reference offsets of the
+            // positive branch are those of an edit without NAG.
+            let positive_table = rope(h, w, positive, head, DType::F32, cpu).unwrap();
+            let shared_video = rotate(&q, &positive_table.narrow(1, 0, video).unwrap()).unwrap();
+            let (refiner, joint) =
+                nag_edit_negative_ropes(positive, negative, head, DType::F32, cpu).unwrap();
+            let own = rope(h, w, negative, head, DType::F32, cpu).unwrap();
+            assert_eq!(
+                bits(&refiner),
+                bits(&own.narrow(1, video, negative).unwrap())
+            );
+            let own_video = rotate(&q, &own.narrow(1, 0, video).unwrap()).unwrap();
+            let k = Tensor::randn(0f32, 1., (1, negative, heads, head), cpu).unwrap();
+            let shifted = rotate(&k, &joint).unwrap();
+            let original = rotate(&k, &own.narrow(1, video, negative).unwrap()).unwrap();
+            for v in 0..video {
+                for t in 0..negative {
+                    let a = dot(
+                        &shared_video.narrow(1, v, 1).unwrap(),
+                        &shifted.narrow(1, t, 1).unwrap(),
+                    );
+                    let b = dot(
+                        &own_video.narrow(1, v, 1).unwrap(),
+                        &original.narrow(1, t, 1).unwrap(),
+                    );
+                    assert!(
+                        (a - b).abs() < 1e-4,
+                        "{positive}/{negative} v{v} t{t}: {a} vs {b}"
                     );
                 }
             }
