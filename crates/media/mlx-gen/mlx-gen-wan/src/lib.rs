@@ -61,6 +61,7 @@ pub mod i2v_memory_strategy;
 pub mod memory_strategy;
 pub mod model;
 pub mod model_vace;
+pub mod nag;
 pub mod patchify;
 pub mod pipeline;
 pub mod product_load;

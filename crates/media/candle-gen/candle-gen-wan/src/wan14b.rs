@@ -636,6 +636,7 @@ impl Pipeline {
         expert: &WanTransformer,
         ctx_pos: &Tensor,
         ctx_neg: Option<&Tensor>,
+        nag: Option<&(Tensor, gen_core::NagConfig)>,
         guidance: f64,
         y: Option<&Tensor>,
         cos: &Tensor,
@@ -695,6 +696,16 @@ impl Pipeline {
                 "applied",
             );
         }
+        // NAG (SW-7522) on this expert's text cross-attention, with this expert's own projection of
+        // the negative prompt. The I2V image enters by channel concatenation, so every video token
+        // is generated and guided.
+        let pos_kv = match nag {
+            Some((negative, config)) => {
+                let binding = a14b_cross_nag(&self.dit_cfg, latents, ctx_pos, negative, config)?;
+                expert.bind_cross_nag(pos_kv, &binding)?
+            }
+            None => pos_kv,
+        };
 
         let driver = WanNativeDriver::new(
             "wan_candle_14b_moe",
@@ -781,6 +792,7 @@ impl Pipeline {
     fn render(
         &self,
         req: &GenerationRequest,
+        nag: Option<&gen_core::NagConfig>,
         comps: &Components,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<(Vec<Image>, u32)> {
@@ -791,7 +803,7 @@ impl Pipeline {
         // guidance — so UMT5-encode + project the negative for an expert only when its own guidance
         // enables CFG. At guidance <= 1.0 the denoise loop never touches `*_neg`, so the 24-layer UMT5
         // forward over the negative and its projection are pure waste (sc-8993).
-        let (_pos, _neg, high_pos, low_pos, high_neg, low_neg) =
+        let (_pos, _neg, high_pos, low_pos, high_neg, low_neg, high_nag, low_nag) =
             candle_gen::gen_core::with_prompt_encoding(
                 on_progress,
                 || -> std::result::Result<_, candle_gen::CandleError> {
@@ -811,7 +823,15 @@ impl Pipeline {
                         Some(neg) if cfg_active(knobs.g_low) => Some(comps.low.embed_text(neg)?),
                         _ => None,
                     };
-                    Ok((pos, neg, high_pos, low_pos, high_neg, low_neg))
+                    // NAG: one UMT5 encode, projected by each expert's own text embedder.
+                    let raw_nag = nag
+                        .map(|config| self.encode(comps, &config.negative_prompt))
+                        .transpose()?;
+                    let high_nag = crate::embed_nag(&comps.high, raw_nag.as_ref(), nag)?;
+                    let low_nag = crate::embed_nag(&comps.low, raw_nag.as_ref(), nag)?;
+                    Ok((
+                        pos, neg, high_pos, low_pos, high_neg, low_neg, high_nag, low_nag,
+                    ))
                 },
             )?;
         let (t_lat, h_lat, w_lat, cos, sin) = self.geometry(req, knobs.frames)?;
@@ -842,6 +862,7 @@ impl Pipeline {
                 &comps.high,
                 &high_pos,
                 high_neg.as_ref(),
+                high_nag.as_ref(),
                 knobs.g_high,
                 y.as_ref(),
                 &cos,
@@ -858,6 +879,7 @@ impl Pipeline {
                 &comps.low,
                 &low_pos,
                 low_neg.as_ref(),
+                low_nag.as_ref(),
                 knobs.g_low,
                 y.as_ref(),
                 &cos,
@@ -910,6 +932,7 @@ impl Pipeline {
     fn render_sequential(
         &self,
         req: &GenerationRequest,
+        nag: Option<&gen_core::NagConfig>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<(Vec<Image>, u32)> {
         let knobs = self.resolve_knobs(req);
@@ -921,10 +944,10 @@ impl Pipeline {
         let tok = crate::text_encode::build_umt5_tokenizer(&self.root, &self.te_cfg, "wan-14b")?;
 
         // ── Stage 1: UMT5 text encode → raw pos/neg context → DROP the encoder (~11 GB bf16, sc-12778). ──
-        let (pos, neg) = {
+        let (pos, neg, raw_nag) = {
             on_progress(Progress::Loading(LoadPhase::TextEncoder));
             let te = self.load_te()?;
-            let (pos, neg) = candle_gen::gen_core::with_prompt_encoding(
+            let (pos, neg, raw_nag) = candle_gen::gen_core::with_prompt_encoding(
                 on_progress,
                 || -> std::result::Result<_, candle_gen::CandleError> {
                     let pos = self.encode_raw(&tok, &te, &req.prompt)?;
@@ -932,7 +955,10 @@ impl Pipeline {
                         Some(neg_prompt) => Some(self.encode_raw(&tok, &te, neg_prompt)?),
                         None => None,
                     };
-                    Ok((pos, neg))
+                    let raw_nag = nag
+                        .map(|config| self.encode_raw(&tok, &te, &config.negative_prompt))
+                        .transpose()?;
+                    Ok((pos, neg, raw_nag))
                 },
             )?;
             // sc-12195: the encode kernels are async — drain before `te` frees at the brace below, or
@@ -940,7 +966,7 @@ impl Pipeline {
             candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
                 &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
             )?;
-            (pos, neg)
+            (pos, neg, raw_nag)
         };
         check_cancel(cancel)?;
 
@@ -1011,10 +1037,12 @@ impl Pipeline {
                         Some(neg) if cfg_active(knobs.g_high) => Some(high.embed_text(neg)?),
                         _ => None,
                     };
+                    let high_nag = crate::embed_nag(high, raw_nag.as_ref(), nag)?;
                     self.denoise_expert_slice(
                         high,
                         &high_pos,
                         high_neg.as_ref(),
+                        high_nag.as_ref(),
                         knobs.g_high,
                         y.as_ref(),
                         &cos,
@@ -1049,10 +1077,12 @@ impl Pipeline {
                         Some(neg) if cfg_active(knobs.g_low) => Some(low.embed_text(neg)?),
                         _ => None,
                     };
+                    let low_nag = crate::embed_nag(low, raw_nag.as_ref(), nag)?;
                     self.denoise_expert_slice(
                         low,
                         &low_pos,
                         low_neg.as_ref(),
+                        low_nag.as_ref(),
                         knobs.g_low,
                         y.as_ref(),
                         &cos,
@@ -1410,6 +1440,7 @@ impl Generator for Wan14bGenerator {
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
         let id = self.variant.id();
         self.descriptor.capabilities.validate_request(id, req)?;
+        self.descriptor.capabilities.resolve_nag(req)?;
         if req.prompt.trim().is_empty() {
             return Err(gen_core::Error::Msg(format!(
                 "{id}: prompt must not be empty"
@@ -1467,6 +1498,11 @@ impl Generator for Wan14bGenerator {
         });
         let mut report = gen_core::GenerationReport::from_output(out?);
         report.step_cache = step_cache;
+        report.nag = crate::nag_execution_report(
+            &self.descriptor,
+            req,
+            req.steps.unwrap_or(DEFAULT_STEPS_14B),
+        )?;
         Ok(report)
     }
 
@@ -1538,6 +1574,7 @@ impl Wan14bGenerator {
         if let Some(prepared) = &self.i2v_memory {
             crate::i2v_memory_strategy::validate_active_request(prepared, req)?;
         }
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
         let frames = req.frames.unwrap_or(DEFAULT_FRAMES_14B);
         let (latent_frames, latent_height, latent_width) =
             latent_dims(frames, req.width, req.height);
@@ -1598,10 +1635,10 @@ impl Wan14bGenerator {
                         drop(components.take());
                     }
                     drop(components);
-                    pipe.render_sequential(req, on_progress)?
+                    pipe.render_sequential(req, nag, on_progress)?
                 } else {
                     let components = self.components(&pipe, &req.cancel)?;
-                    pipe.render(req, &components, on_progress)?
+                    pipe.render(req, nag, &components, on_progress)?
                 })
             },
         )?;
@@ -1612,6 +1649,35 @@ impl Wan14bGenerator {
             audio: None,
         })
     }
+}
+
+/// NAG on an A14B route (SW-7522): CFG off on both experts. Each expert projects the negative
+/// prompt itself and holds its own negative K/V only while it runs.
+pub fn a14b_nag_capability(default_guidance: f32) -> gen_core::NagCapability {
+    gen_core_family::wan_nag::wan_nag_capability(
+        default_guidance,
+        gen_core_family::wan_nag::WAN_14B_NAG_WORKSPACE,
+    )
+}
+
+/// The NAG binding of one A14B expert's text cross-attention over `latents [1, C, T, H, W]`: every
+/// video token is generated (the I2V image is channel-concatenated), so every query row is guided.
+pub(crate) fn a14b_cross_nag(
+    dit_cfg: &TransformerConfig,
+    latents: &Tensor,
+    ctx_pos: &Tensor,
+    negative: &Tensor,
+    config: &gen_core::NagConfig,
+) -> CResult<crate::transformer::WanCrossNag> {
+    let (_, _, frames, h, w) = latents.dims5()?;
+    let (pt, ph, pw) = dit_cfg.patch;
+    let queries = crate::video_nag_queries((frames / pt, h / ph, w / pw), pt, &[]);
+    Ok(crate::transformer::WanCrossNag::new(
+        ctx_pos.dim(1)?,
+        negative.clone(),
+        &queries,
+        config.clone(),
+    )?)
 }
 
 /// Primary typed route declaration for Candle Wan2.2 A14B (`REG-1`, `AP5`).
@@ -1666,7 +1732,9 @@ fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 ..Default::default()
             },
             denoiser: gen_core::ModelBinding::family_model(
-                gen_core::FamilyModelSpec::new(dit_id).with_expert_switching(),
+                gen_core::FamilyModelSpec::new(dit_id)
+                    .with_expert_switching()
+                    .with_nag(a14b_nag_capability(default_guidance)),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("wan_z16_video_vae"),
@@ -2020,6 +2088,153 @@ candle_gen::register_generators! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SW-7522 A14B dual-expert NAG, weight-free: two tiny experts with their own weights run the
+    /// high-noise range then the low-noise range of one schedule, the provider way (one slice per
+    /// expert, solver history carried across the switch). The request resolves NAG through the route
+    /// capability; each expert projects the negative prompt through its own text embedder and binds
+    /// it for its own range. Guiding only one expert differs from guiding both, so NAG stays on
+    /// across the switch for both experts, and phi 0 or alpha 0 is bit-identical to no NAG.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn a14b_nag_follows_the_expert_switch_and_off_is_bit_identical() {
+        let dev = Device::Cpu;
+        let cfg = crate::transformer::tests::tiny_cfg();
+        let expert = || {
+            WanTransformer::new(
+                &cfg,
+                VarBuilder::from_tensors(
+                    crate::transformer::tests::tiny_dit_tensors(&cfg, &dev),
+                    DType::F32,
+                    &dev,
+                ),
+            )
+            .unwrap()
+        };
+        let (high, low) = (expert(), expert());
+        let pipe = Pipeline {
+            te_cfg: TextEncoderConfig::umt5_xxl(),
+            dit_cfg: cfg,
+            vae_cfg: Vae16Config::wan21(),
+            variant: Variant::T2v,
+            root: PathBuf::from("."),
+            device: dev.clone(),
+            adapters: Vec::new(),
+            comfyui: None,
+        };
+        let descriptor = descriptor_t2v_14b();
+        let request = GenerationRequest {
+            prompt: "a cat walking across a sunny garden".into(),
+            guidance: Some(1.0),
+            steps: Some(4),
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blurry, distorted".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let config = descriptor.capabilities.resolve_nag(&request).unwrap();
+        assert!(config.is_some());
+        let raw_positive = Tensor::randn(0f32, 1f32, (1, 3, cfg.text_dim), &dev).unwrap();
+        let raw_negative = Tensor::randn(0f32, 1f32, (1, 5, cfg.text_dim), &dev).unwrap();
+        let (high_pos, low_pos) = (
+            high.embed_text(&raw_positive).unwrap(),
+            low.embed_text(&raw_positive).unwrap(),
+        );
+        let high_nag = crate::embed_nag(&high, Some(&raw_negative), config).unwrap();
+        let low_nag = crate::embed_nag(&low, Some(&raw_negative), config).unwrap();
+        assert!(
+            candle_gen::testkit::tensor_max_abs_diff(
+                &high_nag.as_ref().unwrap().0,
+                &low_nag.as_ref().unwrap().0
+            ) > 1e-4,
+            "each expert projects the negative prompt itself"
+        );
+
+        let mut knobs = RenderKnobs {
+            steps: 4,
+            frames: 5,
+            fps: 16,
+            seed: 7,
+            sampler: Sampler::parse(Some("euler")),
+            shift: T2V_14B_FLOW_SHIFT,
+            boundary_ts: 0.0,
+            g_low: 1.0,
+            g_high: 1.0,
+        };
+        let sched = FlowScheduler::new(knobs.sampler, knobs.steps, knobs.shift);
+        knobs.boundary_ts = 0.5 * (sched.timestep(1) + sched.timestep(2));
+        let k = crossing_index(&sched, knobs.steps, knobs.boundary_ts);
+        assert_eq!(k, 2, "both experts own steps");
+        let latents0 = Tensor::randn(0f32, 1f32, (1, 16, 2, 4, 4), &dev).unwrap();
+        let (cos, sin) = WanRope::new(&cfg).cos_sin(2, 2, 2, &dev).unwrap();
+        let cancel = CancelFlag::new();
+        let run = |high_nag: Option<&(Tensor, gen_core::NagConfig)>,
+                   low_nag: Option<&(Tensor, gen_core::NagConfig)>| {
+            let mut latents = latents0.clone();
+            let mut driver_state = candle_gen::driver::DriverRunState::new();
+            for (expert, ctx_pos, nag, range, phase) in [
+                (&high, &high_pos, high_nag, 0..k, 0),
+                (&low, &low_pos, low_nag, k..knobs.steps, 1),
+            ] {
+                pipe.denoise_expert_slice(
+                    expert,
+                    ctx_pos,
+                    None,
+                    nag,
+                    1.0,
+                    None,
+                    &cos,
+                    &sin,
+                    &knobs,
+                    &mut latents,
+                    range,
+                    phase,
+                    &mut driver_state,
+                    &cancel,
+                    &mut |_| {},
+                )
+                .unwrap();
+            }
+            latents
+        };
+        let diff = candle_gen::testkit::tensor_max_abs_diff;
+        let plain = run(None, None);
+        let proved = |latents: Tensor| -> std::result::Result<Tensor, CandleError> { Ok(latents) };
+        let both = __model_proof_output!(proved(run(high_nag.as_ref(), low_nag.as_ref()))).unwrap();
+        let high_only = run(high_nag.as_ref(), None);
+        let low_only = run(None, low_nag.as_ref());
+        assert!(diff(&both, &plain) > 1e-4, "NAG guides the render");
+        assert!(diff(&high_only, &plain) > 1e-4, "the high expert is guided");
+        assert!(diff(&low_only, &plain) > 1e-4, "the low expert is guided");
+        assert!(
+            diff(&both, &high_only) > 1e-5,
+            "NAG stays on after the switch to the low expert"
+        );
+        assert!(diff(&both, &low_only) > 1e-5, "NAG is on before the switch");
+        for off in [
+            |config: &mut gen_core::NagConfig| config.phi = 0.0,
+            |config: &mut gen_core::NagConfig| config.alpha = 0.0,
+        ] {
+            let mut off_request = request.clone();
+            off(off_request.features.nag.as_mut().unwrap());
+            let resolved = descriptor.capabilities.resolve_nag(&off_request).unwrap();
+            assert!(resolved.is_none());
+            let high_off = crate::embed_nag(&high, None, resolved).unwrap();
+            let low_off = crate::embed_nag(&low, None, resolved).unwrap();
+            assert_eq!(
+                diff(&run(high_off.as_ref(), low_off.as_ref()), &plain),
+                0.0,
+                "NAG off is bit-identical across the switch"
+            );
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED wan14b::tests::a14b_nag_follows_the_expert_switch_and_off_is_bit_identical");
+    }
 
     /// SW-6137: the `sol_attention` option is off by default, carried by the options loaders, and
     /// refused with a typed error when this engine cannot honour it (invalid ratio / sinks, or a DiT

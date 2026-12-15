@@ -1494,6 +1494,7 @@ fn curated_video_phase_first_low_still_validates_high_adapters() {
         None,
         &CancelFlag::new(),
         &mut |_| panic!("no solver evaluation"),
+        None,
         |high| {
             assert!(
                 high,

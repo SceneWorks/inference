@@ -258,6 +258,49 @@ impl Attn {
         self.o.forward(&out)
     }
 
+    /// [`Self::cross_attn`] under NAG (SW-7522): the keys and values are the positive context's rows
+    /// followed by the negative prompt's, and the shared [`mlx_gen::nag::attend`] op guides the
+    /// declared target rows.
+    fn cross_attn_nag(
+        &self,
+        x: &Array,
+        context: &Array,
+        nag: &VaceCrossNag,
+        dt: Dtype,
+    ) -> Result<Array> {
+        let (n, d) = (self.num_heads as i32, self.head_dim as i32);
+        let b = x.shape()[0];
+        let s = x.shape()[1];
+        let q = rms_norm(&self.q.forward(&cast(x, dt)?)?, &self.norm_q, self.eps)?
+            .reshape(&[b, s, n, d])?
+            .transpose_axes(&[0, 2, 1, 3])?;
+        let rows_axis = context.ndim() as i32 - 2;
+        let ctx = cast(&concatenate_axis(&[context, &nag.negative], rows_axis)?, dt)?;
+        let k = rms_norm(&self.k.forward(&ctx)?, &self.norm_k, self.eps)?
+            .reshape(&[b, -1, n, d])?
+            .transpose_axes(&[0, 2, 1, 3])?;
+        let v = self
+            .v
+            .forward(&ctx)?
+            .reshape(&[b, -1, n, d])?
+            .transpose_axes(&[0, 2, 1, 3])?;
+        let out = mlx_gen::nag::attend(
+            mlx_gen::attention::AttnInputs::new(&q, &k, &v).with_nag(
+                mlx_gen::gen_core::nag::AttnNag {
+                    layout: &nag.layout,
+                    config: &nag.config,
+                },
+            ),
+            AttnPolicy::dense()
+                .with_plan(AttentionPlan::budgeted(self.attn_budget))
+                .with_scale(mlx_gen::gen_core::attention::AttnScale::Explicit(
+                    self.scale,
+                )),
+        )?;
+        let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
+        self.o.forward(&out)
+    }
+
     /// Quantize the four projections (`to_q/to_k/to_v/to_out.0`) to Q4/Q8 in place — the
     /// `_quantize_predicate` attn surface (sc-3440). qk-RMSNorm weights stay dense.
     fn quantize(&mut self, bits: i32, group: Option<i32>) -> Result<()> {
@@ -353,6 +396,20 @@ impl CoreBlock {
         rope: (&Array, &Array),
         dt: Dtype,
     ) -> Result<Array> {
+        self.forward_nag(x, e0, context, None, rope, dt)
+    }
+
+    /// [`Self::forward`] with the request's NAG on the text cross-attention (SW-7522). `None` is
+    /// exactly [`Self::forward`].
+    fn forward_nag(
+        &self,
+        x: &Array,
+        e0: &Array,
+        context: &Array,
+        nag: Option<&VaceCrossNag>,
+        rope: (&Array, &Array),
+        dt: Dtype,
+    ) -> Result<Array> {
         let dim = self.self_attn.num_heads as i32 * self.self_attn.head_dim as i32;
         // adaLN-6vec: (scale_shift_table + e0) → split into shift/scale/gate (self) + c_* (FFN).
         let m = add(&self.mod_table, e0)?; // [1,1,6,dim]
@@ -370,7 +427,11 @@ impl CoreBlock {
 
         // Cross-attention (affine FP32LayerNorm, no modulation).
         let x_cross = layer_norm(&x, Some(&self.norm2_w), Some(&self.norm2_b), self.eps)?;
-        let x = add(&x, &self.cross_attn.cross_attn(&x_cross, context, dt)?)?;
+        let cross = match nag {
+            None => self.cross_attn.cross_attn(&x_cross, context, dt)?,
+            Some(nag) => self.cross_attn.cross_attn_nag(&x_cross, context, nag, dt)?,
+        };
+        let x = add(&x, &cross)?;
 
         // Gated-GELU FFN.
         let x_mod = mlx_gen::nn::modulate_eager(&ln(&x, self.eps)?, &c_scale, &c_shift, false)?;
@@ -834,7 +895,7 @@ impl WanVaceTransformer {
         // (F-023); this wrapper keeps the public API (and the parity gates) bit-identical.
         let cache = self.build_vace_cache(latent, control)?;
         let context_emb = self.text_embed(context)?;
-        self.forward_vace_cached(latent, t, &cache, &context_emb, scales)
+        self.forward_vace_cached(latent, t, &cache, &context_emb, scales, None)
     }
 
     /// SC-20686 Metal lane: bind the live recomputed-text-K/V geometry (every main + VACE block
@@ -918,6 +979,9 @@ impl WanVaceTransformer {
     /// the VACE hint stack + main blocks against the cached RoPE / control embed / projected
     /// `context_emb`, and unpatchify. Identical math to the old single-shot `forward_vace` — only the
     /// step-invariant work (RoPE, control patchify, `text_embed`) is hoisted into `cache`/`context_emb`.
+    ///
+    /// `nag` (SW-7522) guides the main blocks' text cross-attention only; the VACE hint blocks read
+    /// the positive prompt unguided.
     fn forward_vace_cached(
         &self,
         latent: &Array,
@@ -925,6 +989,7 @@ impl WanVaceTransformer {
         cache: &VaceStepCache,
         context_emb: &Array,
         scales: &[f32],
+        nag: Option<&VaceCrossNag>,
     ) -> Result<Array> {
         check_vace_scales_len(scales.len(), self.cfg.vace_layers.len())?;
         let dt = self.compute_dtype;
@@ -977,7 +1042,9 @@ impl WanVaceTransformer {
                     MlxExecPolicy::new().materialize(state)?;
                     Ok(())
                 },
-                |block, state, _kv, _ctx| block.forward(&state, &e0, context_emb, rope, dt),
+                |block, state, _kv, _ctx| {
+                    block.forward_nag(&state, &e0, context_emb, nag, rope, dt)
+                },
             )?;
             x
         } else {
@@ -989,7 +1056,9 @@ impl WanVaceTransformer {
                 &cancel,
                 x_tokens,
                 &mut step_cache_hook,
-                |block, state, _kv, _ctx| block.forward(&state, &e0, context_emb, rope, dt),
+                |block, state, _kv, _ctx| {
+                    block.forward_nag(&state, &e0, context_emb, nag, rope, dt)
+                },
             )?;
             x
         };
@@ -1346,6 +1415,84 @@ pub fn denoise_vace(
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
 ) -> Result<Array> {
+    denoise_vace_nag(
+        transformer,
+        control,
+        scales,
+        kind,
+        num_train_timesteps,
+        steps,
+        shift,
+        guidance,
+        ctx_cond,
+        ctx_uncond,
+        init_noise,
+        cancel,
+        on_step,
+        None,
+    )
+}
+
+/// The request's NAG for a VACE denoise (SW-7522), resolved from the route capability. `negative`
+/// is the raw (zero-padded) UMT5 context of the NAG negative prompt; each VACE transformer projects
+/// it through its own text embedder. The first `reference_frames` latent frames carry the reference
+/// images and stay unguided; the VACE hint blocks run unguided. NAG runs with CFG off.
+#[derive(Clone, Copy)]
+pub struct VaceNag<'a> {
+    pub negative: &'a Array,
+    pub config: &'a mlx_gen::gen_core::NagConfig,
+    pub reference_frames: usize,
+}
+
+/// One VACE transformer's NAG binding: its projection of the negative prompt plus the declared rows.
+struct VaceCrossNag {
+    negative: Array,
+    layout: mlx_gen::gen_core::nag::NagLayout,
+    config: mlx_gen::gen_core::NagConfig,
+}
+
+impl VaceCrossNag {
+    fn new(
+        transformer: &WanVaceTransformer,
+        nag: VaceNag<'_>,
+        context_emb: &Array,
+        grid: (usize, usize, usize),
+    ) -> Result<Self> {
+        let negative = transformer.text_embed(nag.negative)?;
+        let rows = |a: &Array| a.shape()[a.ndim() - 2] as usize;
+        let temporal_patch = transformer.cfg.base.patch_size.0.max(1);
+        let queries =
+            gen_core_family::wan_nag::video_query_spans(grid.0, grid.1 * grid.2, |frame| {
+                frame * temporal_patch < nag.reference_frames
+            });
+        let layout =
+            gen_core_family::wan_nag::cross_layout(&queries, rows(context_emb), rows(&negative))?;
+        Ok(Self {
+            negative,
+            layout,
+            config: nag.config.clone(),
+        })
+    }
+}
+
+/// [`denoise_vace`] with the request's NAG (SW-7522); `nag: None` is exactly [`denoise_vace`].
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_vace_nag(
+    transformer: &WanVaceTransformer,
+    control: &Array,
+    scales: &[f32],
+    kind: SolverKind,
+    num_train_timesteps: usize,
+    steps: usize,
+    shift: f32,
+    guidance: f32,
+    ctx_cond: &Array,
+    ctx_uncond: Option<&Array>,
+    init_noise: &Array,
+    cancel: &CancelFlag,
+    on_step: &mut dyn FnMut(usize),
+    nag: Option<VaceNag<'_>>,
+) -> Result<Array> {
     let sigmas = compute_sigmas(steps, shift, num_train_timesteps);
     mlx_gen::video_execution::sampling(
         "wan_vace",
@@ -1374,6 +1521,7 @@ pub fn denoise_vace(
         cancel,
         &mut driver_state,
         on_step,
+        nag,
     )?;
     Ok(latents)
 }
@@ -1405,6 +1553,49 @@ pub fn denoise_vace_moe(
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
 ) -> Result<Array> {
+    denoise_vace_moe_nag(
+        low,
+        high,
+        control,
+        scales,
+        kind,
+        num_train_timesteps,
+        steps,
+        shift,
+        boundary_timestep,
+        guidance_low,
+        guidance_high,
+        ctx_cond,
+        ctx_uncond,
+        init_noise,
+        cancel,
+        on_step,
+        None,
+    )
+}
+
+/// [`denoise_vace_moe`] with the request's NAG (SW-7522): each expert binds its own projection of
+/// the negative prompt for the steps it runs. `nag: None` is exactly [`denoise_vace_moe`].
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_vace_moe_nag(
+    low: &WanVaceTransformer,
+    high: &WanVaceTransformer,
+    control: &Array,
+    scales: &[f32],
+    kind: SolverKind,
+    num_train_timesteps: usize,
+    steps: usize,
+    shift: f32,
+    boundary_timestep: f32,
+    guidance_low: f32,
+    guidance_high: f32,
+    ctx_cond: &Array,
+    ctx_uncond: Option<&Array>,
+    init_noise: &Array,
+    cancel: &CancelFlag,
+    on_step: &mut dyn FnMut(usize),
+    nag: Option<VaceNag<'_>>,
+) -> Result<Array> {
     let sigmas = compute_sigmas(steps, shift, num_train_timesteps);
     let timesteps = integer_timesteps(&sigmas, num_train_timesteps);
     mlx_gen::video_execution::sampling(
@@ -1435,6 +1626,7 @@ pub fn denoise_vace_moe(
         cancel,
         &mut driver_state,
         on_step,
+        nag,
     )?;
     denoise_vace_slice(
         kind,
@@ -1453,6 +1645,7 @@ pub fn denoise_vace_moe(
         cancel,
         &mut driver_state,
         on_step,
+        nag,
     )?;
     Ok(latents)
 }
@@ -1479,9 +1672,15 @@ pub(crate) fn denoise_vace_slice(
     cancel: &CancelFlag,
     driver_state: &mut mlx_gen::driver::DriverRunState,
     on_step: &mut dyn FnMut(usize),
+    nag: Option<VaceNag<'_>>,
 ) -> Result<()> {
     if range.is_empty() {
         return Ok(());
+    }
+    if nag.is_some() && ctx_uncond.is_some() {
+        return Err(Error::Unsupported(
+            "wan vace: NAG runs with CFG off; it carries its own negative prompt".into(),
+        ));
     }
     // Hoist the step-invariant work out of the loop (F-023): the RoPE table + patch-embedded control
     // latent (shared by every step AND both CFG branches) and the projected text contexts (constant
@@ -1490,12 +1689,21 @@ pub(crate) fn denoise_vace_slice(
     let cache = transformer.build_vace_cache(latents, control)?;
     let ctx_cond_emb = transformer.text_embed(ctx_cond)?;
     let ctx_uncond_emb = ctx_uncond.map(|u| transformer.text_embed(u)).transpose()?;
-    MlxExecPolicy::new().materialize_all([
-        &cache.cos_t,
-        &cache.sin_t,
-        &cache.control_emb,
-        &ctx_cond_emb,
-    ])?;
+    // NAG (SW-7522): this transformer's own projection of the negative prompt, bound to the main
+    // blocks for this slice.
+    let cross_nag = nag
+        .map(|nag| VaceCrossNag::new(transformer, nag, &ctx_cond_emb, cache.grid))
+        .transpose()?;
+    MlxExecPolicy::new().materialize_all(
+        [
+            &cache.cos_t,
+            &cache.sin_t,
+            &cache.control_emb,
+            &ctx_cond_emb,
+        ]
+        .into_iter()
+        .chain(cross_nag.as_ref().map(|nag| &nag.negative)),
+    )?;
     transformer.sc20686_bind(
         &cache,
         &[
@@ -1515,11 +1723,18 @@ pub(crate) fn denoise_vace_slice(
         shift,
         |x: &Array, step: usize, t: f32| {
             mlx_gen::step_cache::begin_step(step, total_steps);
-            let cond = transformer.forward_vace_cached(x, t, &cache, &ctx_cond_emb, scales)?;
+            let cond = transformer.forward_vace_cached(
+                x,
+                t,
+                &cache,
+                &ctx_cond_emb,
+                scales,
+                cross_nag.as_ref(),
+            )?;
             match &ctx_uncond_emb {
                 Some(uncond_emb) => {
                     let uncond =
-                        transformer.forward_vace_cached(x, t, &cache, uncond_emb, scales)?;
+                        transformer.forward_vace_cached(x, t, &cache, uncond_emb, scales, None)?;
                     Ok(mlx_gen::gen_core::guidance::cfg(
                         &mlx_gen::MlxLatentOps,
                         &cond,
@@ -1841,7 +2056,7 @@ mod tests {
                 (&low, &low_cache, &low_context, 2.0)
             };
             let prediction = transformer
-                .forward_vace_cached(&resident, t, cache, embedded, &scales)
+                .forward_vace_cached(&resident, t, cache, embedded, &scales, None)
                 .unwrap();
             // CFG is disabled in both paths, so guidance is deliberately unused by the resident
             // oracle; assert the routing value to keep both per-expert choices visible in the test.
@@ -1857,6 +2072,207 @@ mod tests {
         );
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED vace::tests::vace_range_split_matches_per_step_resident_selection");
+    }
+
+    /// SW-7522 VACE NAG, weight-free on the committed tiny VACE fixture (f32 compute). One main-block
+    /// text cross-attention follows the two-branch oracle on the generated rows while the rows of
+    /// the reference-image frame keep the positive result. Through the whole forward only the main
+    /// blocks read the negative prompt: an unbound forward is the ordinary one bit for bit, and a
+    /// negative equal to the positive caption reproduces the unguided forward (the VACE hint blocks
+    /// take no NAG binding, so the control stream stays unguided). The denoise resolves NAG through
+    /// the route capability and moves the render, the VACE-Fun range split keeps NAG on across the
+    /// expert switch, NAG alongside a CFG uncond is refused, and phi 0 or alpha 0 is bit-identical
+    /// to no NAG.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn vace_nag_guides_the_base_stack_and_leaves_control_and_references_unguided() {
+        use mlx_gen::gen_core::nag::NagBranch;
+        use mlx_gen::gen_core::NagConfig;
+        use mlx_rs::ops::indexing::IndexOp;
+        let (weights, config) = tiny_vace_fixture();
+        let dit = WanVaceTransformer::from_weights(&weights, &config, Dtype::Float32).unwrap();
+        let (latent, control, raw) = tiny_inputs(&weights);
+        let normal = |shape: &[i32], seed: u64| {
+            let key = mlx_rs::random::key(seed).unwrap();
+            mlx_rs::random::normal::<f32>(shape, None, None, Some(&key)).unwrap()
+        };
+        let raw_negative = normal(&[5, 32], 31);
+        let request = |phi: f32, alpha: f32| GenerationRequest {
+            prompt: "a fox crossing a snowy field".into(),
+            guidance: Some(1.0),
+            features: mlx_gen::gen_core::FeatureParams {
+                nag: Some(NagConfig {
+                    negative_prompt: "blurry, distorted".into(),
+                    phi,
+                    tau: 20.0,
+                    alpha,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let descriptor = crate::model_vace::descriptor_vace();
+        let nag_config = descriptor
+            .capabilities
+            .resolve_nag(&request(0.5, 1.0))
+            .unwrap()
+            .cloned()
+            .expect("NAG resolves with CFG off");
+        let cache = dit.build_vace_cache(&latent, &control).unwrap();
+        assert_eq!(cache.grid, (4, 4, 4));
+        let context = dit.text_embed(&raw).unwrap();
+        // The first latent frame carries a reference image.
+        let nag = VaceNag {
+            negative: &raw_negative,
+            config: &nag_config,
+            reference_frames: 1,
+        };
+        let cross = VaceCrossNag::new(&dit, nag, &context, cache.grid).unwrap();
+        assert_eq!(cross.layout.query_ranges(NagBranch::Negative), vec![16..64]);
+
+        // One main-block text cross-attention.
+        let attn = &dit.blocks[0].cross_attn;
+        let hidden = normal(&[1, 64, 64], 32);
+        let dt = Dtype::Float32;
+        let positive_only = attn.cross_attn(&hidden, &context, dt).unwrap();
+        let negative_only = attn.cross_attn(&hidden, &cross.negative, dt).unwrap();
+        let guided = attn.cross_attn_nag(&hidden, &context, &cross, dt).unwrap();
+        let oracle = subtract(
+            multiply(&positive_only, scalar(1.5)).unwrap(),
+            multiply(&negative_only, scalar(0.5)).unwrap(),
+        )
+        .unwrap();
+        let rows = |x: &Array, start: i32, len: i32| x.index((.., start..start + len, ..));
+        let gap = max_abs_diff_f32(&rows(&positive_only, 16, 48), &rows(&negative_only, 16, 48));
+        assert!(gap > 0.0, "the two captions differ");
+        assert!(
+            max_abs_diff_f32(&rows(&guided, 16, 48), &rows(&oracle, 16, 48)) < 1e-3 * gap,
+            "generated rows follow the two-branch oracle"
+        );
+        assert!(
+            max_abs_diff_f32(&rows(&guided, 16, 48), &rows(&positive_only, 16, 48)) > 0.25 * gap,
+            "NAG moves the generated rows"
+        );
+        assert!(
+            max_abs_diff_f32(&rows(&guided, 0, 16), &rows(&positive_only, 0, 16)) < 1e-4 * gap,
+            "the reference-image rows keep the positive result"
+        );
+
+        // The whole forward.
+        let scales = [1.0, 0.5];
+        let t = 700.0;
+        let unguided = dit
+            .forward_vace_cached(&latent, t, &cache, &context, &scales, None)
+            .unwrap();
+        let ordinary = dit
+            .forward_vace(&latent, &control, t, &raw, &scales)
+            .unwrap();
+        assert_eq!(max_abs_diff_f32(&unguided, &ordinary), 0.0);
+        let forward = dit
+            .forward_vace_cached(&latent, t, &cache, &context, &scales, Some(&cross))
+            .unwrap();
+        let effect = max_abs_diff_f32(&forward, &unguided);
+        assert!(effect > 0.0, "NAG moves the VACE forward");
+        let echo = VaceCrossNag::new(
+            &dit,
+            VaceNag {
+                negative: &raw,
+                ..nag
+            },
+            &context,
+            cache.grid,
+        )
+        .unwrap();
+        let echoed = dit
+            .forward_vace_cached(&latent, t, &cache, &context, &scales, Some(&echo))
+            .unwrap();
+        assert!(
+            max_abs_diff_f32(&echoed, &unguided) < 0.01 * effect,
+            "only the main-block text cross-attention reads the negative prompt"
+        );
+
+        // The denoise loops.
+        let cancel = CancelFlag::new();
+        let run = |nag: Option<VaceNag<'_>>, uncond: Option<&Array>| {
+            denoise_vace_nag(
+                &dit,
+                &control,
+                &scales,
+                SolverKind::Euler,
+                1000,
+                3,
+                5.0,
+                1.0,
+                &raw,
+                uncond,
+                &latent,
+                &cancel,
+                &mut |_| {},
+                nag,
+            )
+        };
+        let plain = denoise_vace(
+            &dit,
+            &control,
+            &scales,
+            SolverKind::Euler,
+            1000,
+            3,
+            5.0,
+            1.0,
+            &raw,
+            None,
+            &latent,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        let guided_render = run(Some(nag), None).unwrap();
+        assert!(max_abs_diff_f32(&guided_render, &plain) > 0.0);
+        assert!(
+            run(Some(nag), Some(&raw)).is_err(),
+            "NAG alongside a CFG uncond is refused"
+        );
+        let fun = denoise_vace_moe_nag(
+            &dit,
+            &dit,
+            &control,
+            &scales,
+            SolverKind::Euler,
+            1000,
+            3,
+            5.0,
+            800.0,
+            1.0,
+            1.0,
+            &raw,
+            None,
+            &latent,
+            &cancel,
+            &mut |_| {},
+            Some(nag),
+        )
+        .unwrap();
+        assert_eq!(
+            max_abs_diff_f32(&fun, &guided_render),
+            0.0,
+            "the VACE-Fun range split keeps NAG on across the expert switch"
+        );
+        for (phi, alpha) in [(0.0, 1.0), (0.5, 0.0)] {
+            assert!(descriptor
+                .capabilities
+                .resolve_nag(&request(phi, alpha))
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                max_abs_diff_f32(&run(None, None).unwrap(), &plain),
+                0.0,
+                "NAG off is bit-identical"
+            );
+        }
+
+        crate::model_inference_device::record_model_inference_device();
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED vace::tests::vace_nag_guides_the_base_stack_and_leaves_control_and_references_unguided");
     }
 
     #[test]

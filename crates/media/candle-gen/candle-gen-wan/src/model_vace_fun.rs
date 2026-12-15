@@ -318,6 +318,7 @@ impl Pipeline {
     fn prepare(
         &self,
         req: &GenerationRequest,
+        nag: Option<&gen_core::NagConfig>,
         shared: &SharedComponents,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<Prepared> {
@@ -369,27 +370,36 @@ impl Pipeline {
         let (pt, ph, pw) = self.vace_cfg.base.patch;
         let (cos, sin) =
             WanRope::new(&self.vace_cfg.base).cos_sin(t / pt, h / ph, w / pw, &self.device)?;
-        let (pos, neg, guidance_low, guidance_high) = candle_gen::gen_core::with_prompt_encoding(
-            on_progress,
-            || -> std::result::Result<_, candle_gen::CandleError> {
-                let pos = self.encode_text(shared, &req.prompt)?;
-                // VACE-Fun inherits the Wan2.2 T2V-A14B MoE defaults: low/high CFG 3/4. A scalar request
-                // override applies to both experts, matching mlx-gen-wan.
-                let (guidance_low, guidance_high) = match req.guidance {
-                    Some(guidance) => (guidance as f64, guidance as f64),
-                    None => (T2V_14B_GUIDANCE_LOW as f64, T2V_14B_GUIDANCE_HIGH as f64),
-                };
-                let neg = if guidance_low > 1.0 || guidance_high > 1.0 {
-                    Some(self.encode_text(
-                        shared,
-                        req.negative_prompt.as_deref().unwrap_or(NEGATIVE_FALLBACK),
-                    )?)
-                } else {
-                    None
-                };
-                Ok((pos, neg, guidance_low, guidance_high))
-            },
-        )?;
+        let (pos, neg, raw_nag, guidance_low, guidance_high) =
+            candle_gen::gen_core::with_prompt_encoding(
+                on_progress,
+                || -> std::result::Result<_, candle_gen::CandleError> {
+                    let pos = self.encode_text(shared, &req.prompt)?;
+                    // VACE-Fun inherits the Wan2.2 T2V-A14B MoE defaults: low/high CFG 3/4. A scalar request
+                    // override applies to both experts, matching mlx-gen-wan.
+                    let (guidance_low, guidance_high) = match req.guidance {
+                        Some(guidance) => (guidance as f64, guidance as f64),
+                        None => (T2V_14B_GUIDANCE_LOW as f64, T2V_14B_GUIDANCE_HIGH as f64),
+                    };
+                    let neg = if guidance_low > 1.0 || guidance_high > 1.0 {
+                        Some(self.encode_text(
+                            shared,
+                            req.negative_prompt.as_deref().unwrap_or(NEGATIVE_FALLBACK),
+                        )?)
+                    } else {
+                        None
+                    };
+                    let raw_nag = nag
+                        .map(|config| {
+                            Ok::<_, CandleError>((
+                                self.encode_text(shared, &config.negative_prompt)?,
+                                config.clone(),
+                            ))
+                        })
+                        .transpose()?;
+                    Ok((pos, neg, raw_nag, guidance_low, guidance_high))
+                },
+            )?;
         let steps = req.steps.unwrap_or(DEFAULT_STEPS_14B) as usize;
         let shift = req
             .scheduler_shift
@@ -408,6 +418,7 @@ impl Pipeline {
             scales: vace_control_scales(req, self.vace_cfg.vace_layers.len()),
             pos,
             neg,
+            nag: raw_nag,
             cos,
             sin,
             latents,
@@ -439,6 +450,13 @@ impl Pipeline {
             .as_ref()
             .map(|negative| expert.embed_text(negative))
             .transpose()?;
+        // NAG: this expert's own projection of the negative prompt, so the expert that runs a step
+        // always reads its own negative keys (SW-7522).
+        let nag = prepared
+            .nag
+            .as_ref()
+            .map(|(raw, config)| Ok::<_, CandleError>((expert.embed_text(raw)?, config.clone())))
+            .transpose()?;
         let total = prepared.steps as u32;
         let mut on_step = |step: usize| {
             on_progress(Progress::Step {
@@ -456,6 +474,11 @@ impl Pipeline {
             guidance,
             &pos,
             neg.as_ref(),
+            crate::model_vace::vace_nag(
+                nag.as_ref().map(|(negative, _)| negative),
+                nag.as_ref().map(|(_, config)| config),
+                prepared.num_ref,
+            ),
             &mut prepared.latents,
             range,
             phase,
@@ -492,6 +515,9 @@ struct Prepared {
     scales: Vec<f32>,
     pos: Tensor,
     neg: Option<Tensor>,
+    /// Raw UMT5 context of the NAG negative prompt and its controls (SW-7522); each expert projects
+    /// it through its own text embedder.
+    nag: Option<(Tensor, gen_core::NagConfig)>,
     cos: Tensor,
     sin: Tensor,
     latents: Tensor,
@@ -541,6 +567,7 @@ impl WanVaceFunGenerator {
         self.descriptor
             .capabilities
             .validate_request(MODEL_ID_VACE_FUN, req)?;
+        self.descriptor.capabilities.resolve_nag(req)?;
         if req.prompt.trim().is_empty() || req.steps == Some(0) {
             return Err(gen_core::Error::Msg(
                 "wan VACE-Fun requires a prompt and at least one step".into(),
@@ -647,6 +674,7 @@ impl WanVaceFunGenerator {
         if let Some(prepared) = &self.i2v_memory {
             crate::i2v_memory_strategy::validate_active_request(prepared, req)?;
         }
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
         let frames = req
             .control_clip()
             .map(|clip| clip.frames.len() as u32)
@@ -712,12 +740,12 @@ impl WanVaceFunGenerator {
         let (mut prepared, resident_shared) = match effective_offload {
             OffloadPolicy::Resident => {
                 let shared = self.shared(&pipeline, &req.cancel)?;
-                let prepared = pipeline.prepare(req, &shared, on_progress)?;
+                let prepared = pipeline.prepare(req, nag, &shared, on_progress)?;
                 (prepared, Some(shared))
             }
             OffloadPolicy::Sequential => {
                 let shared = pipeline.load_shared(&req.cancel)?;
-                let prepared = pipeline.prepare(req, &shared, on_progress)?;
+                let prepared = pipeline.prepare(req, nag, &shared, on_progress)?;
                 candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
                     &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
                 )?;
@@ -879,6 +907,11 @@ impl Generator for WanVaceFunGenerator {
         });
         let mut report = gen_core::GenerationReport::from_output(out?);
         report.step_cache = step_cache;
+        report.nag = crate::nag_execution_report(
+            &self.descriptor,
+            req,
+            req.steps.unwrap_or(DEFAULT_STEPS_14B),
+        )?;
         Ok(report)
     }
 
@@ -954,7 +987,9 @@ pub(crate) fn route() -> gen_core::RouteRecord {
                 ..Default::default()
             },
             denoiser: gen_core::ModelBinding::family_model(
-                gen_core::FamilyModelSpec::new("wan2_2_vace_fun_14b_moe").with_expert_switching(),
+                gen_core::FamilyModelSpec::new("wan2_2_vace_fun_14b_moe")
+                    .with_expert_switching()
+                    .with_nag(crate::wan14b::a14b_nag_capability(T2V_14B_GUIDANCE_HIGH)),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("wan_z16_video_vae"),

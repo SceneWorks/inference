@@ -32,7 +32,7 @@ use crate::config::WanVaceConfig;
 use crate::model_vace::ProviderVae;
 use crate::quant::QLinear;
 use crate::scheduler::{Sampler, WanNativeDriver};
-use crate::transformer::{timestep_sinusoid, Block, PreparedBlockCrossKv};
+use crate::transformer::{timestep_sinusoid, Block, PreparedBlockCrossKv, WanCrossNag};
 
 /// The z16 VAE temporal/spatial strides (Wan2.1; VACE is Wan2.1-based).
 const VAE_T: usize = ProviderVae::VAE_TILING.temporal_scale as usize;
@@ -74,6 +74,19 @@ struct PreparedVaceCrossKv {
     vace_blocks: Vec<PreparedBlockCrossKv>,
     main_blocks: Vec<PreparedBlockCrossKv>,
     deferred_context: Option<Tensor>,
+    /// NAG on the base Wan blocks only (SW-7522): the control stack's queries are control tokens,
+    /// which stay unguided.
+    nag: Option<WanCrossNag>,
+}
+
+/// NAG on one VACE denoise range (SW-7522): the negative prompt projected by the running expert's
+/// text embedder, the resolved controls, and the number of leading reference-image latent frames,
+/// whose tokens stay unguided.
+#[derive(Clone, Copy)]
+pub struct VaceNag<'a> {
+    pub negative: &'a Tensor,
+    pub config: &'a candle_gen::gen_core::NagConfig,
+    pub reference_frames: usize,
 }
 
 impl VaceBlock {
@@ -319,6 +332,7 @@ impl WanVaceTransformer {
                 vace_blocks,
                 main_blocks: Vec::new(),
                 deferred_context: Some(context.clone()),
+                nag: None,
             });
         }
         Ok(PreparedVaceCrossKv {
@@ -329,7 +343,22 @@ impl WanVaceTransformer {
                 .map(|block| block.prepare_cross_kv(context))
                 .collect::<Result<Vec<_>>>()?,
             deferred_context: None,
+            nag: None,
         })
+    }
+
+    /// Bind NAG onto the base Wan blocks of a prepared text cache (SW-7522). The VACE control blocks
+    /// keep the positive prompt only.
+    fn bind_cross_nag(
+        &self,
+        mut cross_kv: PreparedVaceCrossKv,
+        nag: &WanCrossNag,
+    ) -> Result<PreparedVaceCrossKv> {
+        for (block, kv) in self.blocks.iter().zip(cross_kv.main_blocks.iter_mut()) {
+            block.bind_cross_nag(kv, nag)?;
+        }
+        cross_kv.nag = Some(nag.clone());
+        Ok(cross_kv)
     }
 
     /// Per-frame strided conv2d patchify of a `[B,C,F,Hl,Wl]` latent → tokens `[B, L, dim]` (bf16).
@@ -515,7 +544,7 @@ impl WanVaceTransformer {
                 || Ok(stream.blocks_vb.clone()),
                 |vb, idx| Ok(Block::new(&self.cfg.base, vb.pp(idx))?),
                 |blk, state, _kv, _ctx| {
-                    let kv = blk.prepare_cross_kv(context)?;
+                    let kv = blk.prepare_cross_kv_nag(context, cross_kv.nag.as_ref())?;
                     Ok(blk.forward_prepared(&state, &temb6, &kv, cos, sin)?)
                 },
             )
@@ -793,6 +822,7 @@ pub fn denoise_vace(
     guidance: f64,
     ctx_pos: &Tensor,
     ctx_neg: Option<&Tensor>,
+    nag: Option<VaceNag<'_>>,
     init_noise: &Tensor,
     cos: &Tensor,
     sin: &Tensor,
@@ -811,6 +841,7 @@ pub fn denoise_vace(
         guidance,
         ctx_pos,
         ctx_neg,
+        nag,
         &mut latents,
         0..steps,
         0,
@@ -846,6 +877,7 @@ pub fn denoise_vace_slice(
     guidance: f64,
     ctx_pos: &Tensor,
     ctx_neg: Option<&Tensor>,
+    nag: Option<VaceNag<'_>>,
     latents: &mut Tensor,
     range: std::ops::Range<usize>,
     phase: usize,
@@ -875,6 +907,23 @@ pub fn denoise_vace_slice(
     let neg_kv = ctx_neg
         .map(|context| transformer.prepare_cross_kv(context))
         .transpose()?;
+    // NAG (SW-7522): the generated video tokens of the base stack are guided; the leading
+    // reference-image frames and the control stream are not.
+    let pos_kv = match nag {
+        Some(nag) => {
+            let reference_frames: Vec<usize> = (0..nag.reference_frames).collect();
+            let queries =
+                crate::video_nag_queries((f / pt, hl / ph, wl / pw), pt, &reference_frames);
+            let binding = WanCrossNag::new(
+                ctx_pos.dim(1)?,
+                nag.negative.clone(),
+                &queries,
+                nag.config.clone(),
+            )?;
+            transformer.bind_cross_nag(pos_kv, &binding)?
+        }
+        None => pos_kv,
+    };
 
     candle_gen::step_cache::reset_cache();
     let driver = WanNativeDriver::new(
@@ -964,6 +1013,149 @@ pub fn denoise_vace_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SW-7522 Wan-VACE NAG, weight-free: NAG binds on the base Wan blocks only (the VACE control
+    /// stack keeps the positive prompt), the leading reference-image latent frame is a shared,
+    /// unguided query frame, the resident and streamed stacks agree under NAG, a neutral negative
+    /// prompt reproduces the unguided forward, and an unbound cache is the ordinary forward.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn vace_nag_guides_the_base_stack_and_leaves_control_and_references_unguided() {
+        use crate::transformer::tests::{tiny_cfg, tiny_vace_tensors};
+        use candle_gen::candle_nn::VarBuilder;
+        let dev = Device::Cpu;
+        let (vace_cfg, tensors) = tiny_vace_tensors(&tiny_cfg(), &dev);
+        let resident = WanVaceTransformer::new(
+            &vace_cfg,
+            VarBuilder::from_tensors(tensors.clone(), DType::F32, &dev),
+        )
+        .unwrap();
+        let streamed = WanVaceTransformer::new_deferred(
+            &vace_cfg,
+            VarBuilder::from_tensors(tensors, DType::F32, &dev),
+            1,
+            CancelFlag::new(),
+        )
+        .unwrap();
+        let config = candle_gen::gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            phi: 0.5,
+            tau: 20.0,
+            alpha: 1.0,
+        };
+        let dim = vace_cfg.base.dim;
+        // Frame 0 is the prepended reference image, frame 1 the generated frame.
+        let latents = Tensor::randn(0f32, 1f32, (1, 16, 2, 4, 4), &dev).unwrap();
+        let control = Tensor::randn(0f32, 1f32, (1, 96, 2, 4, 4), &dev).unwrap();
+        let control_emb = resident.embed_control(&control, 8).unwrap();
+        let positive = Tensor::randn(0f32, 1f32, (1, 3, dim), &dev).unwrap();
+        let negative = Tensor::randn(0f32, 1f32, (1, 5, dim), &dev).unwrap();
+        let (cos, sin) = WanRope::new(&vace_cfg.base).cos_sin(2, 2, 2, &dev).unwrap();
+        let scales = [1.0, 1.0];
+        let queries = crate::video_nag_queries((2, 2, 2), vace_cfg.base.patch.0, &[0]);
+        assert_eq!(
+            queries,
+            vec![
+                candle_gen::gen_core::nag::NagSpan::shared(4),
+                candle_gen::gen_core::nag::NagSpan::target(4)
+            ],
+            "the reference frame stays unguided"
+        );
+        let nag = WanCrossNag::new(3, negative, &queries, config.clone()).unwrap();
+        let timestep = 600.0;
+
+        let unguided_kv = resident.prepare_cross_kv(&positive).unwrap();
+        let unguided = resident
+            .forward_cached_prepared(
+                &latents,
+                timestep,
+                &control_emb,
+                &unguided_kv,
+                &scales,
+                &cos,
+                &sin,
+            )
+            .unwrap();
+        let reference = resident
+            .forward_cached(
+                &latents,
+                timestep,
+                &control_emb,
+                &positive,
+                &scales,
+                &cos,
+                &sin,
+            )
+            .unwrap();
+        assert_eq!(
+            candle_gen::testkit::tensor_max_abs_diff(&unguided, &reference),
+            0.0,
+            "an unbound cache is the ordinary forward"
+        );
+        let guided_kv = resident
+            .bind_cross_nag(resident.prepare_cross_kv(&positive).unwrap(), &nag)
+            .unwrap();
+        assert!(guided_kv.main_blocks.iter().all(|kv| kv.is_nag_bound()));
+        assert!(
+            guided_kv.vace_blocks.iter().all(|kv| !kv.is_nag_bound()),
+            "the control stack keeps the positive prompt"
+        );
+        let guided = __model_proof_output!(resident.forward_cached_prepared(
+            &latents,
+            timestep,
+            &control_emb,
+            &guided_kv,
+            &scales,
+            &cos,
+            &sin,
+        ))
+        .unwrap();
+        assert!(
+            candle_gen::testkit::tensor_max_abs_diff(&guided, &unguided) > 1e-4,
+            "NAG moves the base stack"
+        );
+        let streamed_kv = streamed
+            .bind_cross_nag(streamed.prepare_cross_kv(&positive).unwrap(), &nag)
+            .unwrap();
+        let streamed_out = crate::transformer::with_dit_attn_scores_budget(Some(16), || {
+            streamed.forward_cached_prepared(
+                &latents,
+                timestep,
+                &control_emb,
+                &streamed_kv,
+                &scales,
+                &cos,
+                &sin,
+            )
+        })
+        .unwrap();
+        assert!(
+            candle_gen::testkit::tensor_max_abs_diff(&guided, &streamed_out) < 1e-4,
+            "the streamed base stack binds NAG on every block it loads"
+        );
+        let neutral = WanCrossNag::new(3, positive.clone(), &queries, config).unwrap();
+        let neutral_kv = resident
+            .bind_cross_nag(resident.prepare_cross_kv(&positive).unwrap(), &neutral)
+            .unwrap();
+        let neutral_out = resident
+            .forward_cached_prepared(
+                &latents,
+                timestep,
+                &control_emb,
+                &neutral_kv,
+                &scales,
+                &cos,
+                &sin,
+            )
+            .unwrap();
+        assert!(
+            candle_gen::testkit::tensor_max_abs_diff(&neutral_out, &unguided) < 1e-4,
+            "only the base text cross-attention reads the negative prompt"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED vace::tests::vace_nag_guides_the_base_stack_and_leaves_control_and_references_unguided");
+    }
     use crate::config::TransformerConfig;
     use crate::rope::WanRope;
     use candle_gen::candle_core::safetensors::MmapedSafetensors;

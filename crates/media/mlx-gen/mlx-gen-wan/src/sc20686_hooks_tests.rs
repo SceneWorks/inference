@@ -392,6 +392,7 @@ fn a_sequential_expert_swap_is_its_own_load_window_and_windows_stay_unique() {
         None,
         &CancelFlag::new(),
         &mut |progress| obs::observe_progress(&progress),
+        None,
         load,
     )
     .unwrap();

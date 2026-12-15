@@ -165,7 +165,8 @@ pub(crate) fn route() -> candle_gen::gen_core::RouteRecord {
                 ..Default::default()
             },
             denoiser: candle_gen::gen_core::ModelBinding::family_model(
-                candle_gen::gen_core::FamilyModelSpec::new("scail2_14b_dit"),
+                candle_gen::gen_core::FamilyModelSpec::new("scail2_14b_dit")
+                    .with_nag(scail2_nag_capability()),
             ),
             latent_codec: candle_gen::gen_core::LatentCodecDeclaration {
                 codec_id: Some("wan_z16_video_vae"),
@@ -868,7 +869,65 @@ fn capture_scail2_execution(
             loaded_adapter_count,
             "candle-gen-scail2/src/pipeline.rs",
         );
-        run(progress).map(gen_core::GenerationReport::from_output)
+        let output = run(progress)?;
+        let mut report = gen_core::GenerationReport::from_output(output);
+        report.nag = scail2_nag_report(descriptor, req)?;
+        Ok(report)
+    })
+}
+
+/// SCAIL-2's NAG on its DiT text cross-attention (SW-7522): CFG off at guidance 1.0, one 14B Wan
+/// DiT workspace.
+pub fn scail2_nag_capability() -> gen_core::NagCapability {
+    gen_core_family::wan_nag::wan_nag_capability(
+        DEFAULT_GUIDANCE,
+        gen_core_family::wan_nag::WAN_14B_NAG_WORKSPACE,
+    )
+}
+
+/// The NAG receipt of a finished render: every denoise step of every window ran NAG.
+fn scail2_nag_report(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<gen_core::NagExecutionReport>> {
+    let Some(config) = descriptor.capabilities.resolve_nag(req)? else {
+        return Ok(None);
+    };
+    let negative = String::new();
+    let job = scail2_job(descriptor, req, &negative).map_err(gen_core::Error::from)?;
+    let windows = crate::generate::job_segments(&job)?.len();
+    let steps = job.steps.saturating_mul(windows);
+    Ok(Some(config.execution_report(
+        u32::try_from(steps).unwrap_or(u32::MAX),
+    )))
+}
+
+/// Map the request conditioning onto a [`Scail2Job`].
+fn scail2_job<'a>(
+    descriptor: &ModelDescriptor,
+    req: &'a GenerationRequest,
+    negative_prompt: &'a str,
+) -> CResult<Scail2Job<'a>> {
+    let (characters, driving, (width, height)) = registered_inputs(descriptor, req)?;
+    Ok(Scail2Job {
+        prompt: &req.prompt,
+        negative_prompt,
+        width,
+        height,
+        reference: characters.primary,
+        additional: characters.additional,
+        driving_frames: driving.frames,
+        driving_masks: driving.mask,
+        replace_flag: replace_flag_for_request(req),
+        seed: req.seed.unwrap_or_else(gen_core::default_seed),
+        steps: req.steps.unwrap_or(DEFAULT_STEPS) as usize,
+        shift: req.scheduler_shift.unwrap_or(DEFAULT_SHIFT) as f64,
+        guidance: req.guidance.unwrap_or(DEFAULT_GUIDANCE) as f64,
+        sampler: Sampler::parse(req.sampler.as_deref()),
+        fps: req.fps.unwrap_or(DEFAULT_FPS),
+        segment_len: SEGMENT_LEN,
+        segment_overlap: SEGMENT_OVERLAP,
+        nag: descriptor.capabilities.resolve_nag(req)?,
     })
 }
 
@@ -1035,6 +1094,7 @@ impl Generator for Scail2 {
         self.descriptor
             .capabilities
             .validate_request(self.descriptor.id, req)?;
+        self.descriptor.capabilities.resolve_nag(req)?;
         // The shared floor can validate an explicit size but cannot see what the `0×0` sentinel
         // resolves to. Bound that driving-frame geometry here so preflight and render agree.
         resolve_pre_flight_size(req).map_or(Ok(()), |(width, height)| {
@@ -1365,27 +1425,8 @@ impl Scail2 {
         observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<GenerationOutput> {
-        let (characters, driving, (width, height)) = registered_inputs(&self.descriptor, req)?;
         let neg = req.negative_prompt.clone().unwrap_or_default();
-        let job = Scail2Job {
-            prompt: &req.prompt,
-            negative_prompt: &neg,
-            width,
-            height,
-            reference: characters.primary,
-            additional: characters.additional,
-            driving_frames: driving.frames,
-            driving_masks: driving.mask,
-            replace_flag: replace_flag_for_request(req),
-            seed: req.seed.unwrap_or_else(gen_core::default_seed),
-            steps: req.steps.unwrap_or(DEFAULT_STEPS) as usize,
-            shift: req.scheduler_shift.unwrap_or(DEFAULT_SHIFT) as f64,
-            guidance: req.guidance.unwrap_or(DEFAULT_GUIDANCE) as f64,
-            sampler: Sampler::parse(req.sampler.as_deref()),
-            fps: req.fps.unwrap_or(DEFAULT_FPS),
-            segment_len: SEGMENT_LEN,
-            segment_overlap: SEGMENT_OVERLAP,
-        };
+        let job = scail2_job(&self.descriptor, req, &neg)?;
         let te_cfg = TextEncoderConfig::umt5_xxl();
         let staged = crate::memory_strategy::staged_from_memory(req.memory);
         let block_window = crate::memory_strategy::transformer_window_from_memory(req.memory)?;
@@ -2505,6 +2546,46 @@ mod tests {
             err.to_string().contains("does not exist"),
             "expected a missing-dir error from the scail2 loader, got: {err}"
         );
+    }
+
+    /// SW-7522: SCAIL-2 declares NAG on its DiT with CFG off at guidance 1.0. CFG on (explicitly
+    /// or by the route default) and PAG refuse with a typed error, phi 0 / alpha 0 resolve to no
+    /// guidance, and a job carrying NAG with CFG on is refused before any work.
+    #[test]
+    fn scail2_declares_nag_and_refuses_cfg_and_pag() {
+        let d = descriptor();
+        assert_eq!(d.capabilities.nag, Some(scail2_nag_capability()));
+        let request = |guidance: Option<f32>| GenerationRequest {
+            prompt: "a dancer".into(),
+            guidance,
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blurry".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(d
+            .capabilities
+            .resolve_nag(&request(Some(1.0)))
+            .unwrap()
+            .is_some());
+        assert!(d.capabilities.resolve_nag(&request(Some(5.0))).is_err());
+        assert!(d.capabilities.resolve_nag(&request(None)).is_err());
+        let mut pag = request(Some(1.0));
+        pag.features.pag = Some(gen_core::PagConfig {
+            scale: 1.5,
+            ..Default::default()
+        });
+        assert!(d.capabilities.resolve_nag(&pag).is_err());
+        let mut off = request(Some(1.0));
+        off.features.nag.as_mut().unwrap().phi = 0.0;
+        assert!(d.capabilities.resolve_nag(&off).unwrap().is_none());
+        let mut off = request(Some(1.0));
+        off.features.nag.as_mut().unwrap().alpha = 0.0;
+        assert!(d.capabilities.resolve_nag(&off).unwrap().is_none());
     }
 
     #[test]
