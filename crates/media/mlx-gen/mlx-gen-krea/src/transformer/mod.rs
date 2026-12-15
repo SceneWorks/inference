@@ -45,9 +45,9 @@ use mlx_gen::block_stack::{
     BlockStackHooks, BlockStackLayout, BranchKind, BranchSet, MlxBlockStack, MlxPreBlockHook,
     NoopBlockHooks,
 };
-use mlx_gen::gen_core::attention::AttnPerturbation;
 use mlx_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
 use mlx_gen::gen_core::phase::{PhaseAdapterScale, PhaseArguments};
+use mlx_gen::gen_core::AttnPerturbationSerde;
 use mlx_gen::train::lora::LoraParams;
 use rope::RopeTables;
 
@@ -68,20 +68,21 @@ fn nag_layout(
 
 /// Extract the Krea `perturb_after_prefix` token offset from a resolved [`BlockPerturbationAction`].
 ///
-/// Honors [`AttnPerturbation::PagPrefix`] (returning `Some(prefix_len)`) and
-/// [`AttnPerturbation::StgBypass`] (returning `Some(0)`, identity bypass for all tokens), while
-/// leaving unperturbed or non-attention actions as `None`.
+/// Honors [`AttnPerturbationSerde::PagPrefix`] (returning `Some(prefix_len)`) and
+/// [`AttnPerturbationSerde::StgBypass`] (returning `Some(0)`, identity bypass for all tokens),
+/// while leaving unperturbed or non-attention actions as `None`.
 fn krea_perturb_after_prefix(action: BlockPerturbationAction) -> Result<Option<i32>> {
-    match action.attn_perturbation() {
-        AttnPerturbation::PagPrefix { prefix_len } => {
+    // Block actions carry only the serializable perturbations (`PagPrefix`, `StgBypass`).
+    match action {
+        BlockPerturbationAction::Attention(AttnPerturbationSerde::PagPrefix { prefix_len }) => {
             i32::try_from(prefix_len).map(Some).map_err(|_| {
                 mlx_gen::Error::Msg(format!(
                     "krea: PAG prefix_len {prefix_len} exceeds i32::MAX"
                 ))
             })
         }
-        AttnPerturbation::StgBypass => Ok(Some(0)),
-        AttnPerturbation::None => Ok(None),
+        BlockPerturbationAction::Attention(AttnPerturbationSerde::StgBypass) => Ok(Some(0)),
+        _ => Ok(None),
     }
 }
 

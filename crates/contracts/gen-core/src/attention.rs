@@ -8,7 +8,8 @@
 //! - [`AttnMaskMode`] — mask semantics (`None`, `Causal`, `Additive`, `PerQueryAdditive`,
 //!   `SlidingCausal`, `BlockDiagonal`).
 //! - [`AttnSparseMode`] — dense vs structured sparse dispatch (`Dense`, `Veda`, `SolAttn`).
-//! - [`AttnPerturbation`] — guidance perturbations (`None`, `PagPrefix`, `StgBypass`).
+//! - [`AttnPerturbation`] — guidance perturbations (`None`, `PagPrefix`, `PagSpan`,
+//!   `StgBypass`).
 //! - [`AttnScale`] — default `head_dim^(-0.5)`, explicit scalar, or unscaled (`1.0`).
 //! - [`AttnKernelPreference`] — backend kernel selection policy (`Auto`, `FusedOnly`,
 //!   `Materialized`, `MaterializedF32Scores`, `Bf16RoundedEager`, `EagerPreciseF32`,
@@ -16,7 +17,8 @@
 //! - [`AttnPolicy`] — `Copy` policy descriptor combining [`AttentionPlan`], chunking, masking,
 //!   perturbation, sparsity, kernel preference, scale, softcap, and the i32 overflow guard.
 //! - Pure host-side planning helpers: [`effective_scale`], [`effective_scale_f64`],
-//!   [`validate_pag_prefix`], [`i32_safe_query_chunk_rows`], and [`key_prefix_plan`].
+//!   [`validate_pag_prefix`], [`plan_pag_rows`], [`i32_safe_query_chunk_rows`], and
+//!   [`key_prefix_plan`].
 
 pub use crate::attention_budget::{
     AttentionBudget, AttentionPlan, HeadChunkPlan, CONSTRAINED_ATTN_SCORES_BUDGET,
@@ -100,8 +102,52 @@ pub enum AttnPerturbation {
         /// Number of leading conditioning rows that keep normal attention.
         prefix_len: usize,
     },
+    /// Perturbed-Attention Guidance over one contiguous span of query rows anywhere in the call
+    /// (`SW-F405`): see [`PagSpan`]. [`PagPrefix`](Self::PagPrefix) is the trailing special case.
+    PagSpan(PagSpan),
     /// Spatio-Temporal Guidance (STG) identity bypass: output directly returns `V`.
     StgBypass,
+}
+
+/// One contiguous span of perturbed (PAG) query rows in an attention call (`SW-F405`).
+///
+/// Query row `query_start + i` (`i < len`) bypasses attention and takes value row
+/// `value_start + i`. Every other query row attends normally over the full `K/V`, including key
+/// rows no query is issued for (an edit's reference rows, say), which is why the value rows of the
+/// span may sit at a different offset than its query rows. The span may lead, sit inside, or
+/// trail the query rows; [`AttnPerturbation::PagPrefix`] is
+/// [`PagSpan::trailing`] over a call whose query and key rows coincide.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PagSpan {
+    /// First perturbed query row.
+    pub query_start: usize,
+    /// Number of perturbed query rows.
+    pub len: usize,
+    /// Value row taken by query row `query_start`.
+    pub value_start: usize,
+}
+
+impl PagSpan {
+    /// Perturb query rows `query_start..query_start + len`, which take value rows
+    /// `value_start..value_start + len`.
+    pub const fn new(query_start: usize, len: usize, value_start: usize) -> Self {
+        Self {
+            query_start,
+            len,
+            value_start,
+        }
+    }
+
+    /// Perturb the leading `len` rows, each taking its own value row.
+    pub const fn leading(len: usize) -> Self {
+        Self::new(0, len, 0)
+    }
+
+    /// Perturb rows `prefix_len..seq_len`, each taking its own value row (the
+    /// [`AttnPerturbation::PagPrefix`] geometry).
+    pub const fn trailing(prefix_len: usize, seq_len: usize) -> Self {
+        Self::new(prefix_len, seq_len.saturating_sub(prefix_len), prefix_len)
+    }
 }
 
 /// Softmax score scaling specification.
@@ -462,6 +508,113 @@ pub fn validate_pag_prefix(seq_len: usize, prefix_len: usize) -> Result<PagPrefi
             prefix_len,
             suffix_len: seq_len - prefix_len,
         })
+    }
+}
+
+/// Row partition of one PAG attention call (`SW-F405`), resolved by [`plan_pag_rows`].
+///
+/// The output is `[attend(q[attended_before]), v[values], attend(q[attended_after])]` along the
+/// sequence axis, empty parts omitted. Attended rows attend over the full `K/V` with the caller's
+/// mask rows for those queries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PagRows {
+    /// Leading query rows that attend normally.
+    pub attended_before: std::ops::Range<usize>,
+    /// Value rows spliced in place of the perturbed query rows.
+    pub values: std::ops::Range<usize>,
+    /// Trailing query rows that attend normally.
+    pub attended_after: std::ops::Range<usize>,
+}
+
+impl PagRows {
+    /// Every output row is a value row: no query attends.
+    pub fn bypasses_all(&self) -> bool {
+        self.attended_before.is_empty() && self.attended_after.is_empty()
+    }
+
+    /// No value row is spliced and every query row attends in one call (`query_rows` total).
+    pub fn attends_all(&self, query_rows: usize) -> bool {
+        self.values.is_empty()
+            && self.attended_after.is_empty()
+            && self.attended_before == (0..query_rows)
+    }
+
+    /// Number of output rows.
+    pub fn output_rows(&self) -> usize {
+        self.attended_before.len() + self.values.len() + self.attended_after.len()
+    }
+}
+
+/// Resolve a PAG perturbation against a call's `query_rows` and `key_rows` (`SW-F405`).
+///
+/// Returns `Ok(None)` for perturbations that are not PAG ([`AttnPerturbation::None`],
+/// [`AttnPerturbation::StgBypass`]). [`AttnPerturbation::PagPrefix`] keeps its contract: the key
+/// rows are the sequence, and `q` holds either every row or only the `prefix_len` attended rows
+/// (callers that skip projecting `Q` on the bypassed rows). [`AttnPerturbation::PagSpan`] requires
+/// its query rows inside `q` and its value rows inside `K/V`.
+pub fn plan_pag_rows(
+    perturbation: AttnPerturbation,
+    query_rows: usize,
+    key_rows: usize,
+) -> Result<Option<PagRows>> {
+    match perturbation {
+        AttnPerturbation::None | AttnPerturbation::StgBypass => Ok(None),
+        AttnPerturbation::PagPrefix { prefix_len } => {
+            let rows = match validate_pag_prefix(key_rows, prefix_len)? {
+                PagPrefixPlan::BypassAll => PagRows {
+                    attended_before: 0..0,
+                    values: 0..key_rows,
+                    attended_after: 0..0,
+                },
+                PagPrefixPlan::AttendAll => PagRows {
+                    attended_before: 0..query_rows,
+                    values: 0..0,
+                    attended_after: 0..0,
+                },
+                PagPrefixPlan::Split { prefix_len, .. } => {
+                    if query_rows != key_rows && query_rows != prefix_len {
+                        return Err(Error::Msg(format!(
+                            "PAG prefix: q query len {query_rows} must equal seq {key_rows} or prefix_len {prefix_len}"
+                        )));
+                    }
+                    PagRows {
+                        attended_before: 0..prefix_len,
+                        values: prefix_len..key_rows,
+                        attended_after: 0..0,
+                    }
+                }
+            };
+            Ok(Some(rows))
+        }
+        AttnPerturbation::PagSpan(span) => {
+            let query_end = span.query_start.checked_add(span.len);
+            let value_end = span.value_start.checked_add(span.len);
+            match (query_end, value_end) {
+                (Some(query_end), Some(value_end))
+                    if query_end <= query_rows && value_end <= key_rows =>
+                {
+                    // Empty parts are `0..0`, and an empty span attends every row in one call.
+                    let part =
+                        |rows: std::ops::Range<usize>| if rows.is_empty() { 0..0 } else { rows };
+                    Ok(Some(if span.len == 0 {
+                        PagRows {
+                            attended_before: 0..query_rows,
+                            values: 0..0,
+                            attended_after: 0..0,
+                        }
+                    } else {
+                        PagRows {
+                            attended_before: part(0..span.query_start),
+                            values: span.value_start..value_end,
+                            attended_after: part(query_end..query_rows),
+                        }
+                    }))
+                }
+                _ => Err(Error::Msg(format!(
+                    "PAG span {span:?} out of range for {query_rows} query and {key_rows} key rows"
+                ))),
+            }
+        }
     }
 }
 
@@ -867,6 +1020,68 @@ mod tests {
         );
         let err = validate_pag_prefix(100, 101).unwrap_err();
         assert!(err.to_string().contains("pag_prefix_len 101"));
+    }
+
+    #[test]
+    fn plan_pag_rows_resolves_prefix_and_span_geometry() {
+        let rows = |before: std::ops::Range<usize>, values, after| PagRows {
+            attended_before: before,
+            values,
+            attended_after: after,
+        };
+        let plan = |p, q, k| plan_pag_rows(p, q, k).unwrap().unwrap();
+        assert_eq!(plan_pag_rows(AttnPerturbation::None, 4, 4).unwrap(), None);
+        assert_eq!(
+            plan_pag_rows(AttnPerturbation::StgBypass, 4, 4).unwrap(),
+            None
+        );
+
+        // PagPrefix: full or pre-sliced q, bypass-all and attend-all ends.
+        let prefix = |prefix_len| AttnPerturbation::PagPrefix { prefix_len };
+        assert_eq!(plan(prefix(3), 10, 10), rows(0..3, 3..10, 0..0));
+        assert_eq!(plan(prefix(3), 3, 10), rows(0..3, 3..10, 0..0));
+        assert_eq!(plan(prefix(0), 10, 10), rows(0..0, 0..10, 0..0));
+        assert_eq!(plan(prefix(10), 10, 10), rows(0..10, 0..0, 0..0));
+        assert!(plan(prefix(0), 10, 10).bypasses_all());
+        assert!(plan(prefix(10), 10, 10).attends_all(10));
+        assert!(plan_pag_rows(prefix(3), 5, 10).is_err());
+        assert!(plan_pag_rows(prefix(11), 10, 10).is_err());
+
+        // PagPrefix is the trailing span over coinciding query and key rows.
+        for (p, seq) in [(0, 6), (2, 6), (6, 6)] {
+            assert_eq!(
+                plan(prefix(p), seq, seq),
+                plan(
+                    AttnPerturbation::PagSpan(PagSpan::trailing(p, seq)),
+                    seq,
+                    seq
+                ),
+            );
+        }
+
+        // Leading span (video-first rows, FLUX 3 image rows).
+        let leading = plan(AttnPerturbation::PagSpan(PagSpan::leading(4)), 7, 7);
+        assert_eq!(leading, rows(0..0, 0..4, 4..7));
+        assert_eq!(leading.output_rows(), 7);
+        // Trailing span whose value rows sit after key-only rows (an edit's reference K/V).
+        let edit = plan(AttnPerturbation::PagSpan(PagSpan::new(3, 4, 8)), 7, 12);
+        assert_eq!(edit, rows(0..3, 8..12, 0..0));
+        // Inner span with attended rows on both sides.
+        let inner = plan(AttnPerturbation::PagSpan(PagSpan::new(2, 3, 2)), 7, 7);
+        assert_eq!(inner, rows(0..2, 2..5, 5..7));
+        // Empty span attends every row; full span bypasses every row.
+        assert!(plan(AttnPerturbation::PagSpan(PagSpan::leading(0)), 5, 5).attends_all(5));
+        assert!(plan(AttnPerturbation::PagSpan(PagSpan::new(2, 0, 9)), 5, 12).attends_all(5));
+        assert!(plan(AttnPerturbation::PagSpan(PagSpan::leading(5)), 5, 5).bypasses_all());
+
+        for bad in [
+            PagSpan::new(5, 3, 0),
+            PagSpan::new(0, 3, 10),
+            PagSpan::new(usize::MAX, 2, 0),
+        ] {
+            let err = plan_pag_rows(AttnPerturbation::PagSpan(bad), 7, 12).unwrap_err();
+            assert!(err.to_string().contains("PAG span"), "{err}");
+        }
     }
 
     #[test]
