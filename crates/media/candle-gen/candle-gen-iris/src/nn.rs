@@ -1253,7 +1253,7 @@ pub fn attention_nag(
     Ok(out.transpose(1, 2)?.reshape((b, n, h * d))?)
 }
 
-/// Which shared attention entry point [`attention_kernel`] calls (SW-6130)./// Which shared attention entry point [`attention_kernel`] calls (SW-6130).
+/// Which shared attention entry point [`attention_kernel`] calls (SW-6130).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Materialize {
     /// The flash-eligible helpers: the fused kernel when the shared router allows it. Only with a

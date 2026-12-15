@@ -678,7 +678,7 @@ pub fn attention_nag(
     Ok(out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, n, h * d])?)
 }
 
-/// Whether the current default device runs MLX's fused kernels/// Whether the current default device runs MLX's fused kernels (`rms_norm`, SDPA) — any device but
+/// Whether the current default device runs MLX's fused kernels (`rms_norm`, SDPA) — any device but
 /// the CPU, whose backend runs their unfused fallbacks. On the GPU, MLX 0.32 runs every Iris
 /// attention as a fused kernel that streams its scores (`sdpa_full` above 8 query rows at head
 /// widths 64/80/128, `sdpa_vector` at most 8 at 64/96/128/256; Iris's are 128 — trunk, refiner,
