@@ -636,6 +636,10 @@ pub(crate) fn route_full() -> gen_core::RouteRecord {
                 requires_sigma_shift: false,
                 supports_h3_image_sampler: false,
             },
+            // No `with_nag`: the text cross-attention runs inside the shared Wan DiT
+            // (`WanTransformer::forward_packed`), which has no NAG-guided cross-attention seam yet.
+            // Request validation therefore refuses an active NAG request (typed `Unsupported`) before
+            // any weight access; see `nag_refusal_tests` in `lib.rs`.
             denoiser: gen_core::ModelBinding::family_driver(
                 gen_core::FamilyDriverSpec::new(crate::pipeline::stage2_driver_support(
                     "candle_bernini_full",
