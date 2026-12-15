@@ -192145,6 +192145,90 @@
     "package": "mlx-gen-flux2",
     "target": "integration",
     "target_kind": "test",
+    "fqn": "kv_cache_parity::nag_kv_edit_matches_the_uncached_nag_edit_on_every_cached_step",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic in-code arrays",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-flux2/tests/kv_cache_parity.rs",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/tests/kv_cache_parity.rs::kv_cache_parity::nag_kv_edit_matches_the_uncached_nag_edit_on_every_cached_step@8517bddae7e6cffefecfddcec4f4f499e104d019cf57ea570bd06e5bf1ebfb45",
+      "requirements": [
+        {
+          "slot": "committed-fixture-consumption",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "mlx-gen-flux2",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "kv_cache_parity::nag_off_runs_the_unchanged_kv_cache_path",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic in-code arrays",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-flux2/tests/kv_cache_parity.rs",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/tests/kv_cache_parity.rs::kv_cache_parity::nag_off_runs_the_unchanged_kv_cache_path@8517bddae7e6cffefecfddcec4f4f499e104d019cf57ea570bd06e5bf1ebfb45",
+      "requirements": [
+        {
+          "slot": "committed-fixture-consumption",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "mlx-gen-flux2",
+    "target": "integration",
+    "target_kind": "test",
     "fqn": "kv_cache_parity::extract_pass_equals_plain_forward",
     "execution_role": "direct",
     "backend": "mlx",

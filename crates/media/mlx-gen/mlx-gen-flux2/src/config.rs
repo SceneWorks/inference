@@ -413,14 +413,13 @@ impl Flux2Variant {
 
     /// NAG on this variant's routes, as the shared FLUX declaration: klein's `guidance` is
     /// classifier-free guidance (off at 1.0), dev's is the distilled embedding. The KV-cache edit
-    /// declares none: its cached reference K/V belong to the stock `[txt, target, ref]` layout, so
-    /// NAG is refused there with the typed unsupported-route reason.
+    /// declares klein's: its reference K/V cache extracts and splices around the negative caption
+    /// rows, so the cached reference keys are context of both branches.
     pub const fn nag_capability(self) -> Option<mlx_gen::gen_core::NagCapability> {
         match self {
-            Self::Klein9b | Self::Klein9bEdit => {
+            Self::Klein9b | Self::Klein9bEdit | Self::Klein9bKvEdit => {
                 Some(gen_core_family::flux2_klein_nag_capability())
             }
-            Self::Klein9bKvEdit => None,
             Self::Dev | Self::DevEdit => Some(gen_core_family::flux_embedded_nag_capability(
                 gen_core_family::FLUX2_DEV_NAG_WORKSPACE,
             )),
@@ -1030,7 +1029,7 @@ mod tests {
     }
 
     #[test]
-    fn nag_capability_follows_each_variants_guidance_and_refuses_cfg_pag_and_the_kv_cache() {
+    fn nag_capability_follows_each_variants_guidance_and_refuses_cfg_and_pag() {
         use mlx_gen::gen_core::{
             FeatureParams, GenerationRequest, NagConfig, NagGuidance, PagConfig,
         };
@@ -1056,6 +1055,11 @@ mod tests {
             (Flux2Variant::Klein9b.descriptor(), NagGuidance::Cfg, 1.0),
             (
                 Flux2Variant::Klein9bEdit.descriptor(),
+                NagGuidance::Cfg,
+                1.0,
+            ),
+            (
+                Flux2Variant::Klein9bKvEdit.descriptor(),
                 NagGuidance::Cfg,
                 1.0,
             ),
@@ -1102,18 +1106,24 @@ mod tests {
                     .is_none());
             }
         }
-        // klein CFG (guidance 2.0) is refused with NAG.
-        let klein = Flux2Variant::Klein9b.descriptor();
-        assert!(klein
-            .capabilities
-            .resolve_nag(&request(2.0, nag.clone(), None))
-            .is_err());
-        // The KV-cache edit declares no NAG: a typed unsupported-route refusal.
-        let kv = Flux2Variant::Klein9bKvEdit.descriptor();
-        assert!(kv.capabilities.nag.is_none());
-        assert!(matches!(
-            kv.capabilities.resolve_nag(&request(1.0, nag, None)),
-            Err(mlx_gen::gen_core::Error::Unsupported(_))
-        ));
+        // klein CFG (guidance 2.0) is refused with NAG, on the KV-cache edit too.
+        for klein in [
+            Flux2Variant::Klein9b.descriptor(),
+            Flux2Variant::Klein9bKvEdit.descriptor(),
+        ] {
+            assert!(
+                klein
+                    .capabilities
+                    .resolve_nag(&request(2.0, nag.clone(), None))
+                    .is_err(),
+                "{}",
+                klein.id
+            );
+        }
+        // The KV-cache edit declares exactly its sibling edit route's capability.
+        assert_eq!(
+            Flux2Variant::Klein9bKvEdit.descriptor().capabilities.nag,
+            Flux2Variant::Klein9bEdit.descriptor().capabilities.nag
+        );
     }
 }

@@ -1834,7 +1834,8 @@ struct Flux2Render<'a> {
     transformer_window: Option<usize>,
     pag: Option<&'a mlx_gen::gen_core::PagResolved>,
     /// Active NAG: the negative caption's embeds + ids and settings, read by every forward (NAG
-    /// runs without CFG, PAG or the KV cache).
+    /// runs without CFG or PAG; on the KV-cache edit the cached reference keys are context of both
+    /// branches).
     nag: Option<(&'a Array, &'a Array, &'a mlx_gen::gen_core::NagConfig)>,
 }
 
