@@ -1444,9 +1444,16 @@ impl Flux2 {
         mlx_gen::image_execution::policy_debug("flux2.pag", &pag);
         // Active NAG reads the encoded negative caption inside the positive forward; CFG is off.
         let nag = self.descriptor.capabilities.resolve_nag(req)?;
-        let (negative, nag_negative) = match nag {
-            Some(config) => (None, negative.map(|negative| (negative, config))),
-            None => (negative, None),
+        let (negative, nag_negative) = match (nag, negative) {
+            (Some(config), Some(negative)) => (None, Some((negative, config))),
+            // Never run an advertised NAG request unguided.
+            (Some(_), None) => {
+                return Err(Error::Msg(format!(
+                    "{}: active NAG requires the encoded negative caption",
+                    self.descriptor.id
+                )))
+            }
+            (None, negative) => (negative, None),
         };
         let cond = self.prepare_conditioning(vae, req, run, request.steps)?;
         let mem = self.memory_config(&prompt_embeds, &cond, req);
@@ -2213,6 +2220,14 @@ pub(crate) fn validate_request(
         };
         return Err(Error::Msg(format!(
             "{}: image_guidance is not supported here — {why}; it would be silently ignored",
+            desc.id
+        )));
+    }
+    // The reference true-CFG is a classifier-free pass and NAG runs with CFG off: refuse the pair
+    // before any encode (the render re-checks the debug override).
+    if req.image_guidance.is_some_and(|scale| scale > 1.0) && req.active_nag().is_some() {
+        return Err(Error::Unsupported(format!(
+            "{}: NAG cannot be combined with image_guidance (reference true-CFG)",
             desc.id
         )));
     }
@@ -3733,6 +3748,26 @@ mod tests {
             edit.validate(&edit_req).is_ok(),
             "non-kv edit should honor image_guidance"
         );
+        // The reference true-CFG with active NAG is refused before any encode.
+        let nag_req = GenerationRequest {
+            features: mlx_gen::gen_core::FeatureParams {
+                nag: Some(mlx_gen::gen_core::NagConfig {
+                    negative_prompt: "blurry".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..edit_req.clone()
+        };
+        assert!(matches!(
+            edit.validate(&nag_req),
+            Err(Error::Unsupported(message)) if message.contains("image_guidance")
+        ));
+        let nag_without_image_guidance = GenerationRequest {
+            image_guidance: None,
+            ..nag_req
+        };
+        assert!(edit.validate(&nag_without_image_guidance).is_ok());
 
         let kv_edit = Flux2::new_for_tests(Flux2Variant::Klein9bKvEdit);
         let err = kv_edit.validate(&edit_req).unwrap_err().to_string();

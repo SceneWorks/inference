@@ -1213,7 +1213,12 @@ impl Flux2Edit {
                 let ids = pipeline::prepare_text_ids(negative.dim(1)?);
                 (None, Some((negative, ids, config)))
             }
-            (Some(_), None) => (None, None),
+            // Never run an advertised NAG request unguided.
+            (Some(_), None) => {
+                return Err(CandleError::Msg(
+                    "flux2 edit: active NAG requires the encoded negative caption".into(),
+                ))
+            }
             (None, negative) => (negative, None),
         };
         let nag_caption = nag_negative

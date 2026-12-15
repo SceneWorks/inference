@@ -1214,9 +1214,15 @@ impl Pipeline {
         );
         // Active NAG reads the encoded negative caption inside the positive forward; CFG is off.
         let nag = descriptor(self.variant).capabilities.resolve_nag(req)?;
-        let (negative, nag_negative) = match nag {
-            Some(config) => (None, negative.map(|negative| (negative, config))),
-            None => (negative, None),
+        let (negative, nag_negative) = match (nag, negative) {
+            (Some(config), Some(negative)) => (None, Some((negative, config))),
+            // Never run an advertised NAG request unguided.
+            (Some(_), None) => {
+                return Err(CandleError::Msg(
+                    "flux2: active NAG requires the encoded negative caption".into(),
+                ))
+            }
+            (None, negative) => (negative, None),
         };
         let nag_negative_ids = nag_negative
             .map(|(negative, _)| negative.dim(1).map(pipeline::prepare_text_ids))
