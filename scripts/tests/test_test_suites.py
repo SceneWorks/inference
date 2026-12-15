@@ -166,7 +166,8 @@ class TestSuites(unittest.TestCase):
         # SW-7232/7234 add eleven source-file/owner planning and packed-view controls.
         # The breadth follow-up adds eleven native report, receipt, window and adapter controls.
         # SW-6979 (REG-2) removes the 6 deleted preview_advertising.rs source-scan controls.
-        self.assertEqual(len(controls), 122)
+        # SW-7516 adds two darwin/metal raw NAG attention controls.
+        self.assertEqual(len(controls), 124)
         flux_plan_sources = {
             "crates/contracts/gen-core/src/render/tests.rs": 9,
             "crates/media/mlx-gen/mlx-gen-flux/src/model.rs": 4,
