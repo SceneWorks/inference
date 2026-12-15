@@ -29,7 +29,7 @@ use candle_gen::attention::{
 use candle_gen::candle_core::quantized::QMatMul;
 use candle_gen::candle_core::Module as _;
 use candle_gen::candle_core::{DType, Device, Tensor, D};
-use candle_gen::candle_layers::attention::{AttentionOp, AttnPerturbation};
+use candle_gen::candle_layers::attention::{AttentionOp, AttnPerturbation, PagSpan};
 use candle_gen::candle_nn::ops::softmax_last_dim;
 use candle_gen::candle_nn::VarBuilder;
 use candle_gen::gen_core::nag::{AttnNag, NagLayout};
@@ -1170,8 +1170,8 @@ pub fn packed_attention(
 /// `Q_image` (`start..img_end`) receives `V_image` directly, while any `[image_cond, text]` suffix
 /// (`img_end..end`) runs normal SDPA over the full sample `(K[start..end], V[start..end])`.
 ///
-/// The perturbed image rows lead each sample, so they are the shared
-/// [`AttnPerturbation::PagPrefix`] with an empty attended prefix (every row takes its own `V`).
+/// The perturbed image rows lead each sample, so each sample is one shared call with the leading
+/// [`AttnPerturbation::PagSpan`] ([`PagSpan::leading`]) over its own rows.
 pub fn packed_attention_pag(
     q: &Tensor,
     k: &Tensor,
@@ -1184,7 +1184,6 @@ pub fn packed_attention_pag(
     let kernel = DType::F32;
     let prep = |a: &Tensor| -> Result<Tensor> { Ok(to(&to(a, compute)?, kernel)?.contiguous()?) };
     let (q, k, v) = (prep(q)?, prep(k)?, prep(v)?);
-    let scale = 1.0 / (d as f64).sqrt();
     let slice = |a: &Tensor, a_start: usize, a_end: usize| -> Result<Tensor> {
         if a_start == 0 && a_end == l {
             Ok(a.clone())
@@ -1192,44 +1191,28 @@ pub fn packed_attention_pag(
             Ok(a.narrow(2, a_start, a_end - a_start)?.contiguous()?)
         }
     };
+    let plan = AttentionPlan::budgeted(attention_budget_from_usize(active_attention_budget()));
     let mut chunks = Vec::with_capacity(bounds.len());
     for (&(start, end), &(img_start, img_end)) in bounds.iter().zip(image_placements) {
         if end <= start {
             continue;
         }
         debug_assert_eq!(img_start, start);
-        let img_len = img_end - start;
-        let out_img = AttentionOp::attend(
+        let out = AttentionOp::attend(
             AttnInputs::new(
-                &slice(&q, start, img_end)?,
-                &slice(&k, start, img_end)?,
-                &slice(&v, start, img_end)?,
+                &slice(&q, start, end)?,
+                &slice(&k, start, end)?,
+                &slice(&v, start, end)?,
             ),
-            AttnPolicy::dense().with_perturbation(AttnPerturbation::PagPrefix { prefix_len: 0 }),
+            AttnPolicy::dense()
+                .with_plan(plan)
+                .with_perturbation(AttnPerturbation::PagSpan(PagSpan::leading(img_end - start))),
         )?;
-        let out_img = to(&out_img, compute)?
-            .transpose(1, 2)?
-            .reshape((img_len, h * d))?;
-        if end > img_end {
-            let q_suffix = slice(&q, img_end, end)?;
-            let k_sample = slice(&k, start, end)?;
-            let v_sample = slice(&v, start, end)?;
-            let out_suffix = candle_gen::sdpa_budgeted_bhsd(
-                &q_suffix,
-                &k_sample,
-                &v_sample,
-                scale,
-                None,
-                softmax_last_dim,
-                active_attention_budget(),
-            )?;
-            let out_suffix = to(&out_suffix, compute)?
+        chunks.push(
+            to(&out, compute)?
                 .transpose(1, 2)?
-                .reshape((end - img_end, h * d))?;
-            chunks.push(Tensor::cat(&[&out_img, &out_suffix], 0)?);
-        } else {
-            chunks.push(out_img);
-        }
+                .reshape((end - start, h * d))?,
+        );
     }
     match chunks.len() {
         0 => Err(Error::Msg(
@@ -1807,6 +1790,121 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The SW-7518 composition this crate carried until SW-F405 (the image rows through
+    /// [`AttnPerturbation::PagPrefix`] with an empty prefix, the `[image_cond, text]` rows through
+    /// a family SDPA call), kept verbatim as the oracle of the single shared leading-span call.
+    fn retired_pag_prefix_composition(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        bounds: &[(usize, usize)],
+        image_placements: &[(usize, usize)],
+        compute: DType,
+    ) -> Result<Tensor> {
+        let (_, h, l, d) = q.dims4()?;
+        let kernel = DType::F32;
+        let prep =
+            |a: &Tensor| -> Result<Tensor> { Ok(to(&to(a, compute)?, kernel)?.contiguous()?) };
+        let (q, k, v) = (prep(q)?, prep(k)?, prep(v)?);
+        let scale = 1.0 / (d as f64).sqrt();
+        let slice = |a: &Tensor, a_start: usize, a_end: usize| -> Result<Tensor> {
+            if a_start == 0 && a_end == l {
+                Ok(a.clone())
+            } else {
+                Ok(a.narrow(2, a_start, a_end - a_start)?.contiguous()?)
+            }
+        };
+        let mut chunks = Vec::with_capacity(bounds.len());
+        for (&(start, end), &(img_start, img_end)) in bounds.iter().zip(image_placements) {
+            if end <= start {
+                continue;
+            }
+            debug_assert_eq!(img_start, start);
+            let img_len = img_end - start;
+            let out_img = AttentionOp::attend(
+                AttnInputs::new(
+                    &slice(&q, start, img_end)?,
+                    &slice(&k, start, img_end)?,
+                    &slice(&v, start, img_end)?,
+                ),
+                AttnPolicy::dense()
+                    .with_perturbation(AttnPerturbation::PagPrefix { prefix_len: 0 }),
+            )?;
+            let out_img = to(&out_img, compute)?
+                .transpose(1, 2)?
+                .reshape((img_len, h * d))?;
+            if end > img_end {
+                let q_suffix = slice(&q, img_end, end)?;
+                let k_sample = slice(&k, start, end)?;
+                let v_sample = slice(&v, start, end)?;
+                let out_suffix = candle_gen::sdpa_budgeted_bhsd(
+                    &q_suffix,
+                    &k_sample,
+                    &v_sample,
+                    scale,
+                    None,
+                    softmax_last_dim,
+                    active_attention_budget(),
+                )?;
+                let out_suffix = to(&out_suffix, compute)?
+                    .transpose(1, 2)?
+                    .reshape((end - img_end, h * d))?;
+                chunks.push(Tensor::cat(&[&out_img, &out_suffix], 0)?);
+            } else {
+                chunks.push(out_img);
+            }
+        }
+        match chunks.len() {
+            0 => Err(Error::Msg(
+                "flux3: packed attention over no tokens (every sample bound is empty)".into(),
+            )),
+            1 => Ok(chunks.pop().expect("one chunk")),
+            _ => Ok(Tensor::cat(&chunks, 0)?),
+        }
+    }
+
+    /// One shared [`PagSpan::leading`] call per sample is bit-identical to the retired two-call
+    /// composition: single stream, an empty sample, a sample with no image rows, and the early
+    /// image blocks (the whole sample perturbed), in F32 and BF16 compute, unbounded and
+    /// query-chunked.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition() {
+        let (h, l, d) = (2usize, 12usize, 16usize);
+        let q = seeded(h * l, d, 0.3).reshape((1, h, l, d)).unwrap();
+        let k = seeded(h * l, d, 0.7).reshape((1, h, l, d)).unwrap();
+        let v = seeded(h * l, d, 1.1).reshape((1, h, l, d)).unwrap();
+        type Bounds<'a> = &'a [(usize, usize)];
+        let cases: [(Bounds, Bounds); 4] = [
+            (&[(0, 7), (7, 12)], &[(0, 3), (7, 9)]),
+            (&[(0, 5), (5, 5), (5, 12)], &[(0, 2), (5, 5), (5, 12)]),
+            (&[(0, 4), (4, 12)], &[(0, 0), (4, 10)]),
+            (&[(0, 6), (6, 12)], &[(0, 6), (6, 12)]),
+        ];
+        for compute in [DType::F32, DType::BF16] {
+            for budget in [None, Some(7)] {
+                for (bounds, placements) in cases {
+                    let (retired, shared) = with_attention_budget(budget, || {
+                        (
+                            retired_pag_prefix_composition(&q, &k, &v, bounds, placements, compute)
+                                .unwrap(),
+                            packed_attention_pag(&q, &k, &v, bounds, placements, compute).unwrap(),
+                        )
+                    });
+                    let case = format!("{compute:?} {budget:?} {bounds:?} {placements:?}");
+                    assert_eq!(retired.dims(), shared.dims(), "{case}");
+                    assert_eq!(retired.dtype(), shared.dtype(), "{case}");
+                    assert_eq!(bits(&retired), bits(&shared), "{case}");
+                }
+            }
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED nn::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition"
+        );
     }
 
     #[test]
