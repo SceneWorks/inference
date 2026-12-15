@@ -388,6 +388,12 @@ impl Generator for MiniMaxH3 {
         report.family_report = Some(mlx_gen::gen_core::FamilyExecutionReport::Veda(Box::new(
             self.veda_report.borrow().clone(),
         )));
+        // SW-7522: every evaluation of the one-forward-per-step schedule ran guided.
+        report.nag = self
+            .descriptor
+            .capabilities
+            .resolve_nag(req)?
+            .map(|nag| nag.execution_report(req.steps.unwrap_or(DEFAULT_STEPS)));
         Ok(report)
     }
 
