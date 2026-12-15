@@ -2203,11 +2203,8 @@ mod tests {
         };
         let diff = candle_gen::testkit::tensor_max_abs_diff;
         let plain = run(None, None);
-        let both = __model_proof_output!(Ok::<_, CandleError>(run(
-            high_nag.as_ref(),
-            low_nag.as_ref()
-        )))
-        .unwrap();
+        let proved = |latents: Tensor| -> std::result::Result<Tensor, CandleError> { Ok(latents) };
+        let both = __model_proof_output!(proved(run(high_nag.as_ref(), low_nag.as_ref()))).unwrap();
         let high_only = run(high_nag.as_ref(), None);
         let low_only = run(None, low_nag.as_ref());
         assert!(diff(&both, &plain) > 1e-4, "NAG guides the render");

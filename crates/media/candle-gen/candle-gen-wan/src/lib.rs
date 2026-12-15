@@ -2559,8 +2559,8 @@ mod tests {
             ..request.clone()
         };
         let plain = run(None, &plain_request);
-        let guided =
-            __model_proof_output!(Ok::<_, CandleError>(run(nag.as_ref(), &request))).unwrap();
+        let proved = |latents: Tensor| -> std::result::Result<Tensor, CandleError> { Ok(latents) };
+        let guided = __model_proof_output!(proved(run(nag.as_ref(), &request))).unwrap();
         let frame = |t: &Tensor, index: usize| t.narrow(2, index, 1).unwrap();
         let diff = candle_gen::testkit::tensor_max_abs_diff;
         assert_eq!(
