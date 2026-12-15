@@ -511,9 +511,12 @@ fn block_causal_attention(
     }
     // A prefix-only pass (the NAG negative prefix) has no target rows.
     if s > prefix_len {
-        let qt = q.narrow(2, prefix_len, s - prefix_len)?.contiguous()?;
+        let qt = q.narrow(2, prefix_len, s - prefix_len)?;
         outputs.push(match target {
-            TargetGuidance::Ordinary => attention(&qt, &k.contiguous()?, &v.contiguous()?, None)?,
+            TargetGuidance::Ordinary => {
+                attention(&qt.contiguous()?, &k.contiguous()?, &v.contiguous()?, None)?
+            }
+            // The bypass reads no query, so the target rows are not copied out for it.
             TargetGuidance::Perturbed => pag_target_bypass(&qt, k, v, attention_plan)?,
             TargetGuidance::Nag {
                 k: negative_k,
@@ -526,7 +529,15 @@ fn block_causal_attention(
                             .into(),
                     ));
                 }
-                nag_target_attention(&qt, k, v, negative_k, negative_v, config, attention_plan)?
+                nag_target_attention(
+                    &qt.contiguous()?,
+                    k,
+                    v,
+                    negative_k,
+                    negative_v,
+                    config,
+                    attention_plan,
+                )?
             }
         });
     }
@@ -810,9 +821,9 @@ impl Attention {
                 .to_v
                 .forward(x)?
                 .reshape((b, t, self.heads, self.head_dim))?
-                .transpose(1, 2)?
-                .contiguous()?;
-            // The bypass reads no query; the values stand in for its shape.
+                .transpose(1, 2)?;
+            // The bypass reads no query; the values stand in for its shape. Nothing is copied:
+            // the head merge transposes the view back to `to_v(x)`'s own layout.
             return self.attend(&v, &v, &v, &[], 0, ops, attention_plan, target);
         }
         let (q, k, v) = self.project(x, cos, sin, ops)?;
