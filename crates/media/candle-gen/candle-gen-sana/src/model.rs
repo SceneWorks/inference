@@ -174,6 +174,59 @@ impl SanaGenerator {
     }
 }
 
+/// Extra activation geometry of NAG on the SANA-1.6B Linear-DiT caption cross-attention: the
+/// 2240-wide trunk with its 5600-wide Mix-FFN, the 300-token Gemma caption projected to the trunk
+/// width, and one token per 32 pixels. Mirrors `mlx-gen-sana`.
+pub const SANA_NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
+    hidden_size: 2240,
+    intermediate_size: 5600,
+    text_embedding_width: 2240,
+    max_text_tokens: 300,
+    max_edit_text_tokens: 300,
+    activation_element_bytes: 4,
+    image_patch_edge: 32,
+};
+
+/// NAG on SANA base: classifier-free guidance (default 4.5, plain or `true_cfg`) must be off (1.0).
+pub fn sana_nag_capability() -> gen_core::NagCapability {
+    gen_core::NagCapability::new(crate::pipeline::DEFAULT_GUIDANCE, 1.0)
+        .with_workspace(SANA_NAG_WORKSPACE)
+}
+
+/// NAG on SANA-Sprint: its guidance is a distilled embedding, never a CFG branch, so NAG composes
+/// with any guidance value.
+pub fn sana_sprint_nag_capability() -> gen_core::NagCapability {
+    gen_core::NagCapability::new(1.0, 1.0)
+        .with_embedded_guidance()
+        .with_workspace(SANA_NAG_WORKSPACE)
+}
+
+/// The NAG receipt of a finished SANA render over `steps` denoise steps.
+fn nag_execution_report(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+    steps: usize,
+) -> gen_core::Result<Option<gen_core::NagExecutionReport>> {
+    Ok(descriptor
+        .capabilities
+        .resolve_nag(req)?
+        .filter(|_| steps > 0)
+        .map(|config| config.execution_report(steps as u32)))
+}
+
+/// The SCM steps a Sprint render executes: its few-step schedule, minus an img2img start.
+fn sprint_executed_steps(req: &GenerationRequest) -> gen_core::Result<usize> {
+    let steps = req
+        .steps
+        .map_or(crate::pipeline::SPRINT_DEFAULT_STEPS, |steps| {
+            steps as usize
+        });
+    let start = resolve_reference(req, SPRINT_MODEL_ID)?.map_or(0, |(_, strength)| {
+        crate::pipeline::init_time_step(steps, Some(strength))
+    });
+    Ok(steps.saturating_sub(start))
+}
+
 /// Primary typed route declaration for Candle SANA-1.6B base (`REG-1`, `AP5`).
 pub(crate) fn route_base() -> gen_core::RouteRecord {
     gen_core::RouteRecord {
@@ -205,7 +258,9 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
                 ..Default::default()
             },
             denoiser: gen_core::ModelBinding::family_model(
-                gen_core::FamilyModelSpec::new("sana_1600m_dit").with_low_res_start(),
+                gen_core::FamilyModelSpec::new("sana_1600m_dit")
+                    .with_low_res_start()
+                    .with_nag(sana_nag_capability()),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("sana_dcae"),
@@ -312,9 +367,10 @@ pub(crate) fn route_sprint() -> gen_core::RouteRecord {
                 supports_true_cfg: false,
                 ..Default::default()
             },
-            denoiser: gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new(
-                "sana_sprint_1600m_dit",
-            )),
+            denoiser: gen_core::ModelBinding::family_model(
+                gen_core::FamilyModelSpec::new("sana_sprint_1600m_dit")
+                    .with_nag(sana_sprint_nag_capability()),
+            ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("sana_dcae"),
                 output_latent_space: Some(&candle_gen::gen_core::SANA_LATENT_SPACE),
@@ -682,6 +738,7 @@ fn generate_base_images(
                         scheduler_shift: req.scheduler_shift,
                         init_image,
                         strength,
+                        nag: req.active_nag(),
                     },
                     guidance,
                 )
@@ -707,6 +764,7 @@ fn generate_base_images(
                 scheduler_shift: req.scheduler_shift,
                 init_image,
                 strength,
+                nag: req.active_nag(),
             },
             device,
             &req.cancel,
@@ -733,6 +791,7 @@ fn generate_base_images(
                     scheduler_shift: req.scheduler_shift,
                     init_image,
                     strength,
+                    nag: req.active_nag(),
                 },
                 &conditioning,
                 prepared_reference.as_ref(),
@@ -916,6 +975,7 @@ impl SanaGenerator {
                 scheduler_shift: req.scheduler_shift,
                 init_image,
                 strength,
+                nag: req.active_nag(),
             };
             crate::pipeline::generate_base_staged(
                 &self.root,
@@ -943,6 +1003,7 @@ impl SanaGenerator {
         };
         let mut report = gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
         report.low_res_start = plan.low_res_start_execution_report("f32", 4, "base_dit")?;
+        report.nag = nag_execution_report(&self.descriptor, req, plan.executed_steps())?;
         Ok(report)
     }
 }
@@ -980,7 +1041,11 @@ trait SprintBatchPipeline {
     type Conditioning;
     type PreparedReference;
 
-    fn encode_batch(&self, prompt: &str) -> candle_gen::Result<Self::Conditioning>;
+    fn encode_batch(
+        &self,
+        prompt: &str,
+        nag: Option<&gen_core::NagConfig>,
+    ) -> candle_gen::Result<Self::Conditioning>;
     fn prepare_reference(
         &self,
         req: &SanaGenerateRequest<'_>,
@@ -1005,8 +1070,12 @@ impl SprintBatchPipeline for SanaSprintPipeline {
     type Conditioning = crate::pipeline::SanaSprintConditioning;
     type PreparedReference = candle_gen::candle_core::Tensor;
 
-    fn encode_batch(&self, prompt: &str) -> candle_gen::Result<Self::Conditioning> {
-        self.encode_conditioning(prompt)
+    fn encode_batch(
+        &self,
+        prompt: &str,
+        nag: Option<&gen_core::NagConfig>,
+    ) -> candle_gen::Result<Self::Conditioning> {
+        self.encode_conditioning(prompt, nag)
     }
 
     fn prepare_reference(
@@ -1062,7 +1131,7 @@ fn generate_sprint_images(
     let steps = req.steps.map(|s| s as usize);
     let conditioning = candle_gen::gen_core::with_prompt_encoding(on_progress, || {
         pipeline
-            .encode_batch(&req.prompt)
+            .encode_batch(&req.prompt, req.active_nag())
             .map_err(gen_core::Error::from)
     })?;
     let prepared_reference = pipeline
@@ -1080,6 +1149,7 @@ fn generate_sprint_images(
                 scheduler_shift: None,
                 init_image,
                 strength,
+                nag: req.active_nag(),
             },
             device,
             &req.cancel,
@@ -1102,6 +1172,7 @@ fn generate_sprint_images(
                     scheduler_shift: None,
                     init_image,
                     strength,
+                    nag: req.active_nag(),
                 },
                 &conditioning,
                 prepared_reference.as_ref(),
@@ -1174,6 +1245,18 @@ impl Generator for SanaSprintGenerator {
         on_progress: &mut dyn FnMut(candle_gen::gen_core::Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
         candle_gen::execution::capture(self, req, on_progress)
+    }
+
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let output = self.generate(req, on_progress)?;
+        let mut report = gen_core::GenerationReport::from_output(output);
+        let steps = sprint_executed_steps(req)?;
+        report.nag = nag_execution_report(&self.descriptor, req, steps)?;
+        Ok(report)
     }
 
     fn descriptor(&self) -> &ModelDescriptor {
@@ -1250,6 +1333,7 @@ impl Generator for SanaSprintGenerator {
                 scheduler_shift: None,
                 init_image,
                 strength,
+                nag: req.active_nag(),
             };
             crate::pipeline::generate_sprint_staged(
                 &self.root,
@@ -1538,7 +1622,11 @@ mod tests {
         type Conditioning = Vec<u8>;
         type PreparedReference = Vec<u8>;
 
-        fn encode_batch(&self, prompt: &str) -> candle_gen::Result<Self::Conditioning> {
+        fn encode_batch(
+            &self,
+            prompt: &str,
+            _nag: Option<&gen_core::NagConfig>,
+        ) -> candle_gen::Result<Self::Conditioning> {
             self.encoder_calls.set(self.encoder_calls.get() + 1);
             Ok(prompt.as_bytes().to_vec())
         }
@@ -2233,5 +2321,56 @@ mod tests {
             .iter()
             .any(|r| r.code == FeatureInapplicabilityCode::MissingRenderPlan));
         assert!(validate_request(&sprint_descriptor(), &t2i).is_err());
+    }
+
+    /// SANA base guides its caption cross-attention with NAG when CFG (plain or `true_cfg`) is off;
+    /// Sprint's embedded guidance never conflicts. An inactive setting is the ordinary path, PAG
+    /// refuses it, and the receipt counts the executed steps.
+    #[test]
+    fn sana_routes_declare_nag_and_report_it_only_when_active() {
+        let guided = |guidance: Option<f32>| {
+            let mut r = req(256, 256);
+            r.prompt = "a lighthouse".into();
+            r.guidance = guidance;
+            r.features.nag = Some(gen_core::NagConfig {
+                negative_prompt: "blurry".into(),
+                ..Default::default()
+            });
+            r
+        };
+        let base = descriptor();
+        assert_eq!(base.capabilities.nag, Some(sana_nag_capability()));
+        let on = guided(Some(1.0));
+        validate_request(&base, &on).unwrap();
+        assert!(base.capabilities.resolve_nag(&on).unwrap().is_some());
+        assert_eq!(
+            nag_execution_report(&base, &on, 20)
+                .unwrap()
+                .unwrap()
+                .active_steps,
+            20
+        );
+        assert!(validate_request(&base, &guided(None)).is_err());
+        let mut true_cfg = guided(Some(1.0));
+        true_cfg.true_cfg = Some(4.5);
+        assert!(validate_request(&base, &true_cfg).is_err());
+        let mut pag = guided(Some(1.0));
+        pag.features.pag = Some(gen_core::PagConfig {
+            scale: 1.5,
+            ..Default::default()
+        });
+        assert!(base.capabilities.resolve_nag(&pag).is_err());
+        let mut off = guided(Some(1.0));
+        off.features.nag.as_mut().unwrap().phi = 0.0;
+        assert!(nag_execution_report(&base, &off, 20).unwrap().is_none());
+
+        let sprint = sprint_descriptor();
+        assert_eq!(sprint.capabilities.nag, Some(sana_sprint_nag_capability()));
+        for guidance in [None, Some(4.5), Some(1.0)] {
+            let request = guided(guidance);
+            assert!(sprint.capabilities.resolve_nag(&request).unwrap().is_some());
+        }
+        let request = guided(None);
+        assert_eq!(sprint_executed_steps(&request).unwrap(), 2);
     }
 }

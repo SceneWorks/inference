@@ -119126,6 +119126,60 @@
     }
   },
   {
+    "package": "candle-gen-sana",
+    "target": "candle_gen_sana",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::caption_nag_guides_only_cross_attention_with_both_masks",
+    "source": "crates/media/candle-gen/candle-gen-sana/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_sana",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny synthetic SANA Linear-DiT trunk (2 blocks, 16-wide) with masked positive and negative captions and a linear two-branch NAG oracle; crates/media/candle-gen/candle-gen-sana/src/transformer.rs::transformer::tests::caption_nag_guides_only_cross_attention_with_both_masks",
+    "configuration_source": "crates/media/candle-gen/candle-gen-sana/src/transformer.rs::transformer::tests::caption_nag_guides_only_cross_attention_with_both_masks",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-sana/src/transformer.rs::transformer::tests::caption_nag_guides_only_cross_attention_with_both_masks/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-sana/src/transformer.rs::transformer::tests::caption_nag_guides_only_cross_attention_with_both_masks",
+      "requirements": []
+    }
+  },
+  {
     "package": "candle-gen-scail2",
     "target": "candle_gen_scail2",
     "target_kind": "lib",
