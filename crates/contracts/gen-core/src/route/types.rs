@@ -52,6 +52,9 @@ pub struct FamilyModelSpec {
     /// Shared-image negative attention branch available on this route.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nag: Option<crate::NagCapability>,
+    /// Per-request default guidance of a sampler or variant that differs from `nag`'s route default.
+    #[serde(skip)]
+    pub nag_selected_default: Option<crate::nag::NagSelectedDefault>,
 }
 
 impl FamilyModelSpec {
@@ -66,6 +69,7 @@ impl FamilyModelSpec {
             supports_expert_switching: false,
             pag: None,
             nag: None,
+            nag_selected_default: None,
         }
     }
 
@@ -95,6 +99,16 @@ impl FamilyModelSpec {
         self
     }
 
+    /// Declare the provider's per-request default guidance for a sampler or variant whose default
+    /// differs from the NAG capability's route default (see [`crate::nag::NagSelectedDefault`]).
+    pub const fn with_nag_selected_default(
+        mut self,
+        selected_default: crate::nag::NagSelectedDefault,
+    ) -> Self {
+        self.nag_selected_default = Some(selected_default);
+        self
+    }
+
     /// Attach a [`PagCapability`] declaration for this denoiser's attention blocks.
     pub fn with_pag(mut self, pag: PagCapability) -> Self {
         self.pag = Some(pag);
@@ -117,6 +131,9 @@ pub struct FamilyDriverSpec {
     /// Shared-image negative attention branch available on this route.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nag: Option<crate::NagCapability>,
+    /// Per-request default guidance of a sampler or variant that differs from `nag`'s route default.
+    #[serde(skip)]
+    pub nag_selected_default: Option<crate::nag::NagSelectedDefault>,
 }
 
 impl FamilyDriverSpec {
@@ -128,6 +145,7 @@ impl FamilyDriverSpec {
             supports_expert_switching: false,
             pag: None,
             nag: None,
+            nag_selected_default: None,
         }
     }
 
@@ -145,6 +163,16 @@ impl FamilyDriverSpec {
 
     pub const fn with_nag(mut self, capability: crate::NagCapability) -> Self {
         self.nag = Some(capability);
+        self
+    }
+
+    /// Declare the provider's per-request default guidance for a sampler or variant whose default
+    /// differs from the NAG capability's route default (see [`crate::nag::NagSelectedDefault`]).
+    pub const fn with_nag_selected_default(
+        mut self,
+        selected_default: crate::nag::NagSelectedDefault,
+    ) -> Self {
+        self.nag_selected_default = Some(selected_default);
         self
     }
 
@@ -251,6 +279,14 @@ impl ModelBinding {
         match self {
             Self::FamilyModel(spec) => spec.nag.as_ref(),
             Self::FamilyDriver(spec) => spec.nag.as_ref(),
+            Self::NonDiffusion { .. } => None,
+        }
+    }
+
+    pub fn nag_selected_default(&self) -> Option<crate::nag::NagSelectedDefault> {
+        match self {
+            Self::FamilyModel(spec) => spec.nag_selected_default,
+            Self::FamilyDriver(spec) => spec.nag_selected_default,
             Self::NonDiffusion { .. } => None,
         }
     }

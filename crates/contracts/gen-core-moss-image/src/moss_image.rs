@@ -381,7 +381,8 @@ pub fn moss_dmd_update(noise: &[f32], velocity: &[f32]) -> Result<Vec<f32>> {
 }
 
 /// MOSS-Image's published CFG scale, which NAG requires switched off (`1.0`).
-pub const MOSS_IMAGE_DEFAULT_GUIDANCE: f32 = 3.0;
+pub const MOSS_IMAGE_DEFAULT_GUIDANCE: f32 =
+    gen_core_moss_image_policy::MossImageAcceleration::Off.default_guidance();
 
 /// Extra activation geometry of one NAG denoise: the 3072-wide single-stream DiT (8192-wide SwiGLU)
 /// over 4096-wide Qwen3.5 caption rows of at most `max_sequence_length` (4096) tokens, activations
@@ -402,6 +403,23 @@ pub fn moss_image_nag_capability() -> gen_core::NagCapability {
     gen_core::NagCapability::new(MOSS_IMAGE_DEFAULT_GUIDANCE, 1.0)
         .with_workspace(MOSS_IMAGE_NAG_WORKSPACE)
 }
+
+/// The request's CFG default under its selected acceleration, from the same resolution MOSS
+/// sampling uses: the turbo flows default to CFG off (`1.0`), so NAG on them needs no `guidance`.
+pub fn moss_image_nag_selected_default(request: &gen_core::GenerationRequest) -> Option<f32> {
+    let acceleration = request
+        .extensions
+        .moss_image
+        .as_ref()
+        .and_then(|moss| moss.options.as_ref())
+        .map(|options| options.acceleration)
+        .unwrap_or_default();
+    Some(gen_core_moss_image_policy::MossImageAcceleration::from(acceleration).default_guidance())
+}
+
+/// Declare beside [`moss_image_nag_capability`] on every MOSS route, on both backends.
+pub const MOSS_IMAGE_NAG_SELECTED_DEFAULT: gen_core::nag::NagSelectedDefault =
+    gen_core::nag::NagSelectedDefault::new(moss_image_nag_selected_default);
 
 pub const MOSS_VAE_DECODER_CHANNELS: [usize; 4] = [96, 192, 384, 384];
 pub const MOSS_TEXT_ENCODER_PREFIX: &str = "language_model";
@@ -507,6 +525,46 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+    #[test]
+    fn nag_selected_default_is_the_resolved_sampling_default() {
+        for acceleration in [
+            MossImageAcceleration::Off,
+            MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16),
+            MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32),
+            MossImageAcceleration::Turbo4Fp32,
+            MossImageAcceleration::Turbo4Bf16,
+            MossImageAcceleration::Turbo8Bf16,
+            MossImageAcceleration::Turbo8Fp32,
+        ] {
+            let request = GenerationRequest {
+                extensions: gen_core::FamilyExtensions {
+                    moss_image: Some(gen_core::MossImageExtension::from_options(
+                        MossImageOptions {
+                            acceleration,
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let resolved = MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap();
+            assert_eq!(
+                MOSS_IMAGE_NAG_SELECTED_DEFAULT.resolve(&request),
+                Some(resolved.guidance),
+                "{acceleration:?}"
+            );
+        }
+        // No MOSS options is ordinary sampling at the route default.
+        assert_eq!(
+            moss_image_nag_selected_default(&GenerationRequest::default()),
+            Some(MOSS_IMAGE_DEFAULT_GUIDANCE)
+        );
+        assert_eq!(
+            moss_image_nag_capability().default_guidance,
+            MOSS_IMAGE_DEFAULT_GUIDANCE
+        );
     }
     #[test]
     fn defaults_are_ordinary_for_both_models_and_mode_transitions() {

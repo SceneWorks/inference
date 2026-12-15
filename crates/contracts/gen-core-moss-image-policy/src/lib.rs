@@ -88,6 +88,17 @@ pub enum MossImageAcceleration {
 }
 
 impl MossImageAcceleration {
+    /// CFG scale (`guidance`) of this mode when the request sets none: the published scale for
+    /// ordinary sampling, CFG off (`1.0`) for the distilled turbo flows, and no guidance (`0.0`) for
+    /// DMD's fixed step codes.
+    pub const fn default_guidance(self) -> f32 {
+        match self {
+            Self::Off => 3.0,
+            Self::Dmd(_) => 0.0,
+            Self::Turbo4Fp32 | Self::Turbo4Bf16 | Self::Turbo8Bf16 | Self::Turbo8Fp32 => 1.0,
+        }
+    }
+
     /// Whether this mode replaces the transformer or promotes its weights to FP32. An imported
     /// transformer cannot run one: its weights would be discarded or expanded. The other modes run
     /// whatever base projections are loaded, adding any low-rank residual unmerged.
@@ -557,13 +568,9 @@ impl MossImageResolved {
         } else {
             50
         });
-        let guidance = request.guidance.unwrap_or(if turbo4 || turbo8 {
-            1.0
-        } else if accelerated {
-            0.0
-        } else {
-            3.0
-        });
+        let guidance = request
+            .guidance
+            .unwrap_or(options.acceleration.default_guidance());
         let shift = request.scheduler_shift.unwrap_or(5.0);
         let training_shift = options.training_shift.unwrap_or(1.0);
         require(

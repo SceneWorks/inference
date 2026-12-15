@@ -28,7 +28,9 @@
 //! 6. **Advertise.** Set [`NagCapability`](crate::NagCapability) on the route, on both backends
 //!    together, with a workspace for the memory reservation. A route whose `guidance` is a distilled
 //!    embedding adds `with_embedded_guidance`. A route that advertises `supports_true_cfg` must read
-//!    `true_cfg`.
+//!    `true_cfg`. A route whose sampler or variant has its own default guidance (a few-step
+//!    distilled sampler, a turbo variant) also declares a [`NagSelectedDefault`] built from the
+//!    provider's own default resolution; never a model-id rule.
 //!
 //! Do **not** write a branch split, a second attention call, a mask that separates the branches, or
 //! a reducer in a family crate, and do not read `NagConfig::phi` there. If a model does not fit a
@@ -329,6 +331,43 @@ pub struct AttnNag<'a> {
     pub layout: &'a NagLayout,
     /// Active, resolved NAG settings.
     pub config: &'a NagConfig,
+}
+
+/// A provider's default classifier-free guidance for one request, where the request's sampler or
+/// variant selects a default other than the route's
+/// [`NagCapability::default_guidance`](crate::NagCapability::default_guidance).
+///
+/// A route declares it beside its [`NagCapability`](crate::NagCapability) with
+/// `with_nag_selected_default`, and [`Capabilities::resolve_nag`](crate::Capabilities::resolve_nag)
+/// applies it through [`NagCapability::with_selected_default`](crate::NagCapability::with_selected_default).
+/// The function must be the provider's own default resolution, the one its sampler uses, so NAG
+/// cannot disagree with the executed trajectory. It returns `None` when the request selects
+/// nothing with its own default. It is per request and engine-side only: the exported capability
+/// carries the route default.
+#[derive(Clone, Copy)]
+pub struct NagSelectedDefault(fn(&crate::GenerationRequest) -> Option<f32>);
+
+impl NagSelectedDefault {
+    pub const fn new(resolve: fn(&crate::GenerationRequest) -> Option<f32>) -> Self {
+        Self(resolve)
+    }
+
+    /// The default the request selects, if it differs from the route default.
+    pub fn resolve(&self, request: &crate::GenerationRequest) -> Option<f32> {
+        (self.0)(request)
+    }
+}
+
+impl PartialEq for NagSelectedDefault {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
+}
+
+impl std::fmt::Debug for NagSelectedDefault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NagSelectedDefault(..)")
+    }
 }
 
 /// Temporal position shifts that give two captions of different padded length one media origin.

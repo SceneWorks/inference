@@ -74,6 +74,16 @@ pub fn nag_capability(default_guidance: f32) -> gen_core::NagCapability {
     gen_core::NagCapability::new(default_guidance, 1.0).with_workspace(QWEN_IMAGE_NAG_WORKSPACE)
 }
 
+fn nag_selected_default(req: &GenerationRequest) -> Option<f32> {
+    Some(crate::pipeline::default_guidance(req))
+}
+
+/// The request's CFG default under its selected sampler, from the resolution the sampler uses: the
+/// `lightning` sampler defaults to CFG off, so NAG on it needs no `guidance`. Declared beside
+/// [`nag_capability`] on the text-to-image and edit routes, which share the sampler menu.
+pub const NAG_SELECTED_DEFAULT: gen_core::nag::NagSelectedDefault =
+    gen_core::nag::NagSelectedDefault::new(nag_selected_default);
+
 /// Primary typed route declaration for Qwen-Image T2I (`REG-1`, `AP5`).
 pub(crate) fn route_qwen_image() -> gen_core::RouteRecord {
     gen_core::RouteRecord {
@@ -116,7 +126,8 @@ pub(crate) fn route_qwen_image() -> gen_core::RouteRecord {
                 gen_core::FamilyModelSpec::new("qwen_image_mmdit")
                     .with_low_res_start()
                     .with_pag(pag_capability())
-                    .with_nag(nag_capability(crate::pipeline::DEFAULT_GUIDANCE)),
+                    .with_nag(nag_capability(crate::pipeline::DEFAULT_GUIDANCE))
+                    .with_nag_selected_default(NAG_SELECTED_DEFAULT),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("qwen_vae"),
@@ -1126,6 +1137,50 @@ mod tests {
                 ..Default::default()
             });
             assert!(caps.resolve_nag(&with_pag).is_err());
+
+            // The `lightning` sampler's own default is CFG off, so NAG on it needs no guidance,
+            // and the sampler resolves that same default.
+            assert_eq!(
+                caps.nag_selected_default,
+                Some(NAG_SELECTED_DEFAULT),
+                "{}",
+                desc.id
+            );
+            let lightning = |guidance: Option<f32>, true_cfg: Option<f32>| GenerationRequest {
+                sampler: Some(LIGHTNING_SAMPLER.into()),
+                true_cfg,
+                ..request(guidance, 4.0)
+            };
+            let omitted = lightning(None, None);
+            assert_eq!(
+                resolve_run_params(&omitted, 1024, 1024).unwrap().guidance,
+                1.0
+            );
+            assert!(caps.resolve_nag(&omitted).unwrap().is_some(), "{}", desc.id);
+            assert!(caps
+                .resolve_nag(&lightning(Some(1.0), None))
+                .unwrap()
+                .is_some());
+            // An explicit CFG scale is still refused, through either knob.
+            for (guidance, true_cfg) in [(Some(4.0), None), (None, Some(4.0))] {
+                assert!(
+                    matches!(
+                        caps.resolve_nag(&lightning(guidance, true_cfg)),
+                        Err(gen_core::Error::Msg(_))
+                    ),
+                    "{}: {guidance:?} {true_cfg:?}",
+                    desc.id
+                );
+            }
+            // A curated solver keeps the production default of CFG on.
+            let euler = GenerationRequest {
+                sampler: Some("euler".into()),
+                ..request(None, 4.0)
+            };
+            assert!(matches!(
+                caps.resolve_nag(&euler),
+                Err(gen_core::Error::Msg(_))
+            ));
         }
         let control = crate::model_control::descriptor();
         assert!(control.capabilities.nag.is_none());
