@@ -152,6 +152,7 @@ impl Pipeline {
     fn render(
         &self,
         req: &GenerationRequest,
+        nag: Option<&gen_core::NagConfig>,
         comps: &Components,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<(Vec<Image>, u32)> {
@@ -216,7 +217,7 @@ impl Pipeline {
         let num_ref = references.len();
 
         // Stage 1: UMT5 text encode + project to the DiT context.
-        let (ctx_pos, ctx_neg) = candle_gen::gen_core::with_prompt_encoding(
+        let (ctx_pos, ctx_neg, ctx_nag) = candle_gen::gen_core::with_prompt_encoding(
             on_progress,
             || -> std::result::Result<_, candle_gen::CandleError> {
                 let pos = self.encode(comps, &req.prompt)?;
@@ -227,7 +228,13 @@ impl Pipeline {
                     let neg = req.negative_prompt.as_deref().unwrap_or(NEGATIVE_FALLBACK);
                     Some(comps.dit.embed_text(&self.encode(comps, neg)?)?)
                 };
-                Ok((ctx_pos, ctx_neg))
+                let ctx_nag = nag
+                    .map(|config| -> CResult<Tensor> {
+                        let raw = self.encode(comps, &config.negative_prompt)?;
+                        Ok(comps.dit.embed_text(&raw)?)
+                    })
+                    .transpose()?;
+                Ok((ctx_pos, ctx_neg, ctx_nag))
             },
         )?;
         // Stage 2: z16 VAE-encode the control + mask → the 96-ch control latent.
@@ -278,6 +285,7 @@ impl Pipeline {
                 guidance,
                 &ctx_pos,
                 ctx_neg.as_ref(),
+                vace_nag(ctx_nag.as_ref(), nag, num_ref),
                 &init_noise,
                 &cos,
                 &sin,
@@ -316,6 +324,7 @@ impl Pipeline {
     fn render_staged(
         &self,
         req: &GenerationRequest,
+        nag: Option<&gen_core::NagConfig>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<(Vec<Image>, u32)> {
         crate::sc20686_observer::observe("process-start", 0, 0, 0);
@@ -359,7 +368,7 @@ impl Pipeline {
 
         // Stage 1: UMT5 raw text encode, then drop TE.
         req.cancel.check_or(|| CandleError::Canceled)?;
-        let (pos_raw, neg_raw) = candle_gen::gen_core::with_prompt_encoding(
+        let (pos_raw, neg_raw, nag_raw) = candle_gen::gen_core::with_prompt_encoding(
             on_progress,
             || -> std::result::Result<_, candle_gen::CandleError> {
                 let tok =
@@ -389,7 +398,20 @@ impl Pipeline {
                         "wan-vace",
                     )?)
                 };
-                Ok((pos, neg))
+                let nag_raw = nag
+                    .map(|config| {
+                        crate::text_encode::umt5_encode_padded(
+                            &tok,
+                            &self.te_cfg,
+                            &te,
+                            &config.negative_prompt,
+                            &self.device,
+                            ENC_DTYPE,
+                            "wan-vace",
+                        )
+                    })
+                    .transpose()?;
+                Ok((pos, neg, nag_raw))
             },
         )?;
         sync()?;
@@ -434,6 +456,10 @@ impl Pipeline {
                 .as_ref()
                 .map(|neg| dit.embed_text(neg))
                 .transpose()?;
+            let ctx_nag = nag_raw
+                .as_ref()
+                .map(|negative| dit.embed_text(negative))
+                .transpose()?;
             let total = steps as u32;
             let mut on_step = |i: usize| {
                 on_progress(Progress::Step {
@@ -452,6 +478,7 @@ impl Pipeline {
                     guidance,
                     &ctx_pos,
                     ctx_neg.as_ref(),
+                    vace_nag(ctx_nag.as_ref(), nag, num_ref),
                     &init_noise,
                     &cos,
                     &sin,
@@ -510,6 +537,7 @@ impl WanVaceGenerator {
         if let Some(prepared) = &self.i2v_memory {
             crate::i2v_memory_strategy::validate_active_request(prepared, req)?;
         }
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
         let frames = req
             .control_clip()
             .map(|clip| clip.frames.len() as u32)
@@ -551,10 +579,10 @@ impl WanVaceGenerator {
                     drop(cached.take());
                 }
             }
-            pipe.render_staged(req, on_progress)
+            pipe.render_staged(req, nag, on_progress)
         } else {
             let components = self.components(&pipe)?;
-            pipe.render(req, &components, on_progress)
+            pipe.render(req, nag, &components, on_progress)
         };
         let (frames, fps) = match render_result {
             Ok(result) => result,
@@ -581,6 +609,7 @@ impl Generator for WanVaceGenerator {
         self.descriptor
             .capabilities
             .validate_request(MODEL_ID_VACE, req)?;
+        self.descriptor.capabilities.resolve_nag(req)?;
         if req.prompt.trim().is_empty() {
             return Err(gen_core::Error::Msg(
                 "wan-vace: prompt must not be empty".into(),
@@ -704,6 +733,11 @@ impl Generator for WanVaceGenerator {
         });
         let mut report = gen_core::GenerationReport::from_output(out?);
         report.step_cache = step_cache;
+        report.nag = crate::nag_execution_report(
+            &self.descriptor,
+            req,
+            req.steps.unwrap_or(DEFAULT_STEPS_VACE),
+        )?;
         Ok(report)
     }
 
@@ -759,6 +793,21 @@ impl Generator for WanVaceGenerator {
     }
 }
 
+/// The NAG binding of a VACE render (SW-7522), from the projected negative prompt.
+pub(crate) fn vace_nag<'a>(
+    negative: Option<&'a Tensor>,
+    config: Option<&'a gen_core::NagConfig>,
+    reference_frames: usize,
+) -> Option<crate::vace::VaceNag<'a>> {
+    negative
+        .zip(config)
+        .map(|(negative, config)| crate::vace::VaceNag {
+            negative,
+            config,
+            reference_frames,
+        })
+}
+
 /// Primary typed route declaration for Candle Wan-VACE (`REG-1`, `AP5`).
 pub(crate) fn route() -> gen_core::RouteRecord {
     gen_core::RouteRecord {
@@ -785,9 +834,14 @@ pub(crate) fn route() -> gen_core::RouteRecord {
                 supports_guidance: true,
                 ..Default::default()
             },
-            denoiser: gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new(
-                "wan_vace_14b_dit",
-            )),
+            denoiser: gen_core::ModelBinding::family_model(
+                gen_core::FamilyModelSpec::new("wan_vace_14b_dit").with_nag(
+                    gen_core_family::wan_nag::wan_nag_capability(
+                        DEFAULT_GUIDANCE_VACE,
+                        gen_core_family::wan_nag::WAN_14B_NAG_WORKSPACE,
+                    ),
+                ),
+            ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("wan_z16_video_vae"),
                 output_latent_space: Some(&candle_gen::gen_core::WAN_Z16_VIDEO_LATENT_SPACE),

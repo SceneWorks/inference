@@ -144539,6 +144539,222 @@
     }
   },
   {
+    "package": "candle-gen-wan",
+    "target": "candle_gen_wan",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::nag_guides_only_target_video_rows_of_the_text_cross_attention",
+    "source": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny synthetic two-block Wan DiT (16-wide, z16) with random positive and negative captions, a pinned conditioning frame, resident and one-block streamed stacks and a linear two-branch NAG oracle; crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::nag_guides_only_target_video_rows_of_the_text_cross_attention",
+    "configuration_source": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::nag_guides_only_target_video_rows_of_the_text_cross_attention",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::nag_guides_only_target_video_rows_of_the_text_cross_attention/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::nag_guides_only_target_video_rows_of_the_text_cross_attention",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-wan",
+    "target": "candle_gen_wan",
+    "target_kind": "lib",
+    "fqn": "tests::ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical",
+    "source": "crates/media/candle-gen/candle-gen-wan/src/lib.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny synthetic two-block Wan DiT through the TI2V-5B provider denoise (two euler steps) with a pinned reference frame and NAG resolved from the route capability; crates/media/candle-gen/candle-gen-wan/src/lib.rs::tests::ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical",
+    "configuration_source": "crates/media/candle-gen/candle-gen-wan/src/lib.rs::tests::ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/src/lib.rs::tests::ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-wan/src/lib.rs::tests::ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-wan",
+    "target": "candle_gen_wan",
+    "target_kind": "lib",
+    "fqn": "wan14b::tests::a14b_nag_follows_the_expert_switch_and_off_is_bit_identical",
+    "source": "crates/media/candle-gen/candle-gen-wan/src/wan14b.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU two tiny synthetic Wan DiT experts (independent random weights) through the A14B provider expert slices (four euler steps, switch at step 2) with per-expert NAG projections; crates/media/candle-gen/candle-gen-wan/src/wan14b.rs::wan14b::tests::a14b_nag_follows_the_expert_switch_and_off_is_bit_identical",
+    "configuration_source": "crates/media/candle-gen/candle-gen-wan/src/wan14b.rs::wan14b::tests::a14b_nag_follows_the_expert_switch_and_off_is_bit_identical",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/src/wan14b.rs::wan14b::tests::a14b_nag_follows_the_expert_switch_and_off_is_bit_identical/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-wan/src/wan14b.rs::wan14b::tests::a14b_nag_follows_the_expert_switch_and_off_is_bit_identical",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-wan",
+    "target": "candle_gen_wan",
+    "target_kind": "lib",
+    "fqn": "vace::tests::vace_nag_guides_the_base_stack_and_leaves_control_and_references_unguided",
+    "source": "crates/media/candle-gen/candle-gen-wan/src/vace.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny synthetic two-block Wan-VACE DiT with a two-block control stack, a prepended reference frame, resident and one-block streamed stacks and random captions; crates/media/candle-gen/candle-gen-wan/src/vace.rs::vace::tests::vace_nag_guides_the_base_stack_and_leaves_control_and_references_unguided",
+    "configuration_source": "crates/media/candle-gen/candle-gen-wan/src/vace.rs::vace::tests::vace_nag_guides_the_base_stack_and_leaves_control_and_references_unguided",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/src/vace.rs::vace::tests::vace_nag_guides_the_base_stack_and_leaves_control_and_references_unguided/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-wan/src/vace.rs::vace::tests::vace_nag_guides_the_base_stack_and_leaves_control_and_references_unguided",
+      "requirements": []
+    }
+  },
+  {
     "package": "candle-gen-z-image",
     "target": "candle_gen_z_image",
     "target_kind": "lib",
