@@ -22,6 +22,7 @@ fn render(generator: &dyn Generator, case: &Case) {
     mlx_rs::memory::reset_peak_memory();
     nag_render::run(case, generator, &output, &|request, progress| {
         let completed = generator.generate_with_execution_report(request, progress)?;
+        mlx_gen::testing::nag::assert_nag_attention_recorded(request, &completed.execution);
         Ok(Measured {
             report: completed.generation,
             peak_memory_bytes: Some(mlx_rs::memory::get_peak_memory() as u64),

@@ -3,6 +3,7 @@
 use mlx_rs::Array;
 
 use crate::attention::{AttentionOp, AttnInputs, AttnPolicy};
+use crate::gen_core::NagConfig;
 use crate::{Error, Result};
 
 /// [`AttentionOp::attend`] for inputs that carry a NAG declaration. Also records the applied controls
@@ -14,8 +15,17 @@ pub fn attend(inputs: AttnInputs<'_>, policy: AttnPolicy<'_>) -> Result<Array> {
         ));
     };
     let guided = AttentionOp::attend(inputs, policy)?;
-    crate::image_execution::scalar("nag.attention.phi", nag.config.phi);
-    crate::image_execution::scalar("nag.attention.tau", nag.config.tau);
-    crate::image_execution::scalar("nag.attention.alpha", nag.config.alpha);
+    for (name, value) in applied_controls(nag.config) {
+        crate::image_execution::scalar(name, value);
+    }
     Ok(guided)
+}
+
+/// The execution-identity scalars [`attend`] records for `config`.
+pub fn applied_controls(config: &NagConfig) -> [(&'static str, f32); 3] {
+    [
+        ("nag.attention.phi", config.phi),
+        ("nag.attention.tau", config.tau),
+        ("nag.attention.alpha", config.alpha),
+    ]
 }
