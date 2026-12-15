@@ -24,6 +24,8 @@ use crate::common::{
 };
 use crate::config::Scail2Config;
 use crate::rope::ScailRope;
+use candle_gen::gen_core::nag::NagLayout;
+use candle_gen::gen_core::NagConfig;
 
 /// `nn.LayerNorm` default eps (the `img_emb` MLPProj LayerNorms). The DiT's own `WanLayerNorm` uses
 /// `cfg.eps` (1e-6) instead.
@@ -131,7 +133,15 @@ impl CrossAttnI2V {
     }
 
     /// `x`: `[1, L, dim]` (f32). `text_ctx`: `[1, L_text, dim]`. `img_ctx`: `[1, L_img, dim]`.
-    fn forward(&self, x: &Tensor, text_ctx: &Tensor, img_ctx: &Tensor) -> Result<Tensor> {
+    /// With `nag` the text term is guided by the shared NAG op over the positive then negative
+    /// caption keys on the generated video rows (SW-7522); the image term stays unguided.
+    fn forward(
+        &self,
+        x: &Tensor,
+        text_ctx: &Tensor,
+        img_ctx: &Tensor,
+        nag: Option<&CrossNag<'_>>,
+    ) -> Result<Tensor> {
         let (b, s, _) = x.dims3()?;
         let (n, d) = (self.n, self.d);
         let to_heads = |t: &Tensor, len: usize| -> Result<Tensor> {
@@ -151,10 +161,60 @@ impl CrossAttnI2V {
         )?;
         let v_img = to_heads(&self.v_img.forward(img_ctx)?, li)?;
         let flat = |o: Tensor| -> Result<Tensor> { o.transpose(1, 2)?.reshape((b, s, n * d)) };
-        let x_txt = flat(sdpa(&q, &k, &v, self.scale)?)?;
+        let x_txt = match nag {
+            Some(nag) => {
+                use candle_gen::attention::{
+                    attend_nag, attention_budget_from_usize, AttnInputs, AttnPolicy,
+                };
+                let ln = nag.negative.dim(1)?;
+                let k_neg = to_heads(
+                    &rms(&self.k.forward(&nag.negative)?, &self.norm_k, self.eps)?,
+                    ln,
+                )?;
+                let v_neg = to_heads(&self.v.forward(&nag.negative)?, ln)?;
+                let k = Tensor::cat(&[&k, &k_neg], 2)?;
+                let v = Tensor::cat(&[&v, &v_neg], 2)?;
+                let mut policy = AttnPolicy::dense().with_budget(attention_budget_from_usize(
+                    crate::common::attn_scores_budget(),
+                ));
+                policy.scale =
+                    candle_gen::gen_core::attention::AttnScale::Explicit(self.scale as f32);
+                let inputs =
+                    AttnInputs::new(&q, &k, &v).with_nag(candle_gen::gen_core::nag::AttnNag {
+                        layout: &nag.layout,
+                        config: nag.config,
+                    });
+                flat(
+                    attend_nag("scail2", inputs, policy)
+                        .map_err(|err| candle_gen::candle_core::Error::Msg(err.to_string()))?,
+                )?
+            }
+            None => flat(sdpa(&q, &k, &v, self.scale)?)?,
+        };
         let x_img = flat(sdpa(&q, &k_img, &v_img, self.scale)?)?;
         self.o.forward(&(x_txt + x_img)?)
     }
+}
+
+/// The NAG operands of one SCAIL-2 forward (SW-7522): the projected negative caption, the declared
+/// rows over the packed `[extra references | reference | video | pose]` tokens, and the controls.
+struct CrossNag<'a> {
+    negative: Tensor,
+    layout: NagLayout,
+    config: &'a NagConfig,
+}
+
+/// NAG on one SCAIL-2 denoise forward (SW-7522). Only the generated video tokens are guided: the
+/// reference-character, extra-character and driving-pose tokens and the `history_frames` clean
+/// history frames of a continuation window keep the positive result.
+#[derive(Clone, Copy)]
+pub struct Scail2Nag<'a> {
+    /// Raw UMT5 embeddings of the NAG negative prompt `[L_text, 4096]`.
+    pub negative_context: &'a Tensor,
+    /// The resolved controls.
+    pub config: &'a NagConfig,
+    /// Leading clean-history latent frames of this window.
+    pub history_frames: usize,
 }
 
 /// One Wan attention block: adaLN-6vec modulation → self-attn (gated residual) → affine-LN +
@@ -191,6 +251,7 @@ impl Block {
         e0: &Tensor,
         text_ctx: &Tensor,
         img_ctx: &Tensor,
+        nag: Option<&CrossNag<'_>>,
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Tensor> {
@@ -203,7 +264,7 @@ impl Block {
         let x = gated(x, &y, &p(2)?)?;
         // cross-attention (affine LN, ungated)
         let x_cross = ln_affine(&x, &self.norm3_w, &self.norm3_b, self.eps)?;
-        let cx = self.cross.forward(&x_cross, text_ctx, img_ctx)?;
+        let cx = self.cross.forward(&x_cross, text_ctx, img_ctx, nag)?;
         let x = (x + cx)?;
         // feed-forward
         let x_mod = scail_adaln(&x, self.eps, &p(4)?, &p(3)?)?;
@@ -239,6 +300,8 @@ pub struct Scail2Inputs<'a> {
     pub t: f64,
     /// `true` = cross-identity replacement (ref H-shift 120), `false` = animation (H-shift 0).
     pub replace_flag: bool,
+    /// NAG on the text cross-attention (SW-7522); `None` is the ordinary forward.
+    pub nag: Option<Scail2Nag<'a>>,
 }
 
 struct Scail2DeferredBlockStream {
@@ -689,37 +752,71 @@ impl Scail2Dit {
         let (e, e0) = self.time_embed(inp.t, dev)?;
         let text_ctx = self.embed_text(inp.context)?;
         let img_ctx = self.embed_img(inp.clip_fea)?;
+        let nag = match inp.nag {
+            Some(nag) => {
+                let negative = self.embed_text(nag.negative_context)?;
+                let reference_rows = addref_count * ref_length + ref_length;
+                let queries = gen_core_family::wan_nag::scail2_query_spans(
+                    reference_rows,
+                    rope_t,
+                    rope_h * rope_w,
+                    nag.history_frames.min(rope_t),
+                    l_total - reference_rows - seq_length,
+                );
+                let layout = gen_core_family::wan_nag::cross_layout(
+                    &queries,
+                    text_ctx.dim(1)?,
+                    negative.dim(1)?,
+                )
+                .map_err(|err| candle_gen::candle_core::Error::Msg(err.to_string()))?;
+                Some(CrossNag {
+                    negative,
+                    layout,
+                    config: nag.config,
+                })
+            }
+            None => None,
+        };
 
         // --- transformer blocks (f32 activations) ---
         let x = if let Some(stream) = &self.block_stream {
             let stack = candle_gen::block_stack::CandleBlockStack::new(self.block_stack_layout())
                 .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
-            let (out, _) = candle_gen::block_stack::run_streamed(
-                &stack,
-                &self.device,
-                0,
-                &candle_gen::block_stack::BlockStackConfig::windowed(stream.window),
-                &stream.cancel,
-                tokens,
-                &mut candle_gen::block_stack::NoopBlockHooks,
-                || Ok(stream.blocks_vb.clone()),
-                |vb, idx| Ok(Block::new(&vb.pp(idx), &self.cfg)?),
-                |block, state, _kv, _ctx| {
-                    Ok(block.forward(&state, &e0, &text_ctx, &img_ctx, &cos, &sin)?)
-                },
-            )
-            .map_err(|err| match err {
-                candle_gen::CandleError::Candle(ce) => ce,
-                candle_gen::CandleError::Canceled => {
-                    candle_gen::candle_core::Error::wrap(candle_gen::CandleError::Canceled)
-                }
-                other => candle_gen::candle_core::Error::Msg(other.to_string()),
-            })?;
+            let (out, _) =
+                candle_gen::block_stack::run_streamed(
+                    &stack,
+                    &self.device,
+                    0,
+                    &candle_gen::block_stack::BlockStackConfig::windowed(stream.window),
+                    &stream.cancel,
+                    tokens,
+                    &mut candle_gen::block_stack::NoopBlockHooks,
+                    || Ok(stream.blocks_vb.clone()),
+                    |vb, idx| Ok(Block::new(&vb.pp(idx), &self.cfg)?),
+                    |block, state, _kv, _ctx| {
+                        Ok(block.forward(
+                            &state,
+                            &e0,
+                            &text_ctx,
+                            &img_ctx,
+                            nag.as_ref(),
+                            &cos,
+                            &sin,
+                        )?)
+                    },
+                )
+                .map_err(|err| match err {
+                    candle_gen::CandleError::Candle(ce) => ce,
+                    candle_gen::CandleError::Canceled => {
+                        candle_gen::candle_core::Error::wrap(candle_gen::CandleError::Canceled)
+                    }
+                    other => candle_gen::candle_core::Error::Msg(other.to_string()),
+                })?;
             out
         } else {
             let mut x = tokens;
             for block in &self.blocks {
-                x = block.forward(&x, &e0, &text_ctx, &img_ctx, &cos, &sin)?;
+                x = block.forward(&x, &e0, &text_ctx, &img_ctx, nag.as_ref(), &cos, &sin)?;
             }
             x
         };
@@ -978,6 +1075,7 @@ mod tests {
                     context: &context,
                     t: 500.0,
                     replace_flag: false,
+                    nag: None,
                 })
                 .expect("single-reference packed forward");
             let multi = dit
@@ -994,6 +1092,7 @@ mod tests {
                     context: &context,
                     t: 500.0,
                     replace_flag: false,
+                    nag: None,
                 })
                 .expect("multi-reference packed forward");
             assert_eq!(single.dims(), &[16, 1, 4, 4]);
@@ -1060,6 +1159,7 @@ mod tests {
             context: &context,
             t: 500.0,
             replace_flag: false,
+            nag: None,
         };
         let res_out = resident.forward(&inputs).expect("resident forward");
         let opt_out =
@@ -1082,6 +1182,159 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::resident_and_sdat_deferred_chunked_video_forward_match");
+    }
+
+    /// SW-7522: NAG on the SCAIL-2 DiT. At one block's I2V cross-attention the guided text term
+    /// follows the two-branch oracle `(1 + phi) * positive - phi * negative` (alpha 1, a tau that
+    /// never clips) on the generated video rows, with the unguided CLIP image term added after it;
+    /// the reference-character, driving-pose and clean-history rows keep the positive result.
+    /// Through the whole DiT the resident and streamed stacks agree under NAG, a negative prompt
+    /// equal to the positive one reproduces the unguided forward, and no NAG is the ordinary
+    /// forward bit for bit.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_guides_only_the_generated_video_tokens_of_the_text_cross_attention() {
+        let dev = Device::Cpu;
+        let mut cfg = tiny_config(Quant::Q8);
+        cfg.num_layers = 2;
+        let tensors = tiny_weights(&cfg, 8, &dev);
+        let resident = Scail2Dit::new(
+            VarBuilder::from_tensors(tensors.clone(), DType::F32, &dev),
+            &cfg,
+        )
+        .unwrap();
+        let streamed = Scail2Dit::new_deferred(
+            VarBuilder::from_tensors(tensors, DType::F32, &dev),
+            &cfg,
+            1,
+            candle_gen::gen_core::CancelFlag::new(),
+        )
+        .unwrap();
+        let config = NagConfig {
+            negative_prompt: "blurry".into(),
+            phi: 0.5,
+            tau: 20.0,
+            alpha: 1.0,
+        };
+        let diff = |a: &Tensor, b: &Tensor| -> f32 {
+            (a - b)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap()
+        };
+
+        // One I2V cross-attention over [reference (4) | video 2 frames (8) | pose (2)] rows, the
+        // first video frame being clean history.
+        let queries = gen_core_family::wan_nag::scail2_query_spans(4, 2, 4, 1, 2);
+        let block = &resident.blocks[0];
+        let hidden = Tensor::randn(0f32, 1f32, (1, 14, cfg.dim), &dev).unwrap();
+        let text = Tensor::randn(0f32, 1f32, (1, 4, cfg.dim), &dev).unwrap();
+        let negative = Tensor::randn(0f32, 1f32, (1, 4, cfg.dim), &dev).unwrap();
+        let image = Tensor::randn(0f32, 1f32, (1, 3, cfg.dim), &dev).unwrap();
+        let nag = CrossNag {
+            negative: negative.clone(),
+            layout: gen_core_family::wan_nag::cross_layout(&queries, 4, 4).unwrap(),
+            config: &config,
+        };
+        let positive_only =
+            __model_proof_output!(block.cross.forward(&hidden, &text, &image, None)).unwrap();
+        let negative_only = block
+            .cross
+            .forward(&hidden, &negative, &image, None)
+            .unwrap();
+        let guided =
+            __model_proof_output!(block.cross.forward(&hidden, &text, &image, Some(&nag))).unwrap();
+        let oracle = ((&positive_only * 1.5).unwrap() - (&negative_only * 0.5).unwrap()).unwrap();
+        let rows = |t: &Tensor, start: usize, len: usize| t.narrow(1, start, len).unwrap();
+        assert!(
+            diff(&rows(&guided, 8, 4), &rows(&oracle, 8, 4)) < 1e-4,
+            "the generated video rows follow the two-branch oracle"
+        );
+        assert!(diff(&rows(&guided, 8, 4), &rows(&positive_only, 8, 4)) > 1e-3);
+        for (start, len, what) in [
+            (0, 4, "reference"),
+            (4, 4, "clean history"),
+            (12, 2, "driving pose"),
+        ] {
+            assert!(
+                diff(
+                    &rows(&guided, start, len),
+                    &rows(&positive_only, start, len)
+                ) < 1e-5,
+                "the {what} rows keep the positive result"
+            );
+        }
+
+        // The whole DiT.
+        let x = Tensor::randn(0f32, 1f32, (16, 2, 4, 4), &dev).unwrap();
+        let reference = Tensor::randn(0f32, 1f32, (16, 1, 4, 4), &dev).unwrap();
+        let reference_masks = Tensor::randn(0f32, 1f32, (28, 3, 4, 4), &dev).unwrap();
+        let pose = Tensor::randn(0f32, 1f32, (16, 2, 2, 2), &dev).unwrap();
+        let driving_masks = Tensor::randn(0f32, 1f32, (28, 2, 2, 2), &dev).unwrap();
+        let history_mask = Tensor::cat(
+            &[
+                &Tensor::ones((4, 1, 4, 4), DType::F32, &dev).unwrap(),
+                &Tensor::zeros((4, 1, 4, 4), DType::F32, &dev).unwrap(),
+            ],
+            1,
+        )
+        .unwrap();
+        let clip = Tensor::randn(0f32, 1f32, (1, 1, 1280), &dev).unwrap();
+        let context = Tensor::randn(0f32, 1f32, (2, cfg.text_dim), &dev).unwrap();
+        let negative_context = Tensor::randn(0f32, 1f32, (3, cfg.text_dim), &dev).unwrap();
+        let inputs = |nag| Scail2Inputs {
+            x: &x,
+            ref_latent: &reference,
+            ref_masks: &reference_masks,
+            pose_latent: &pose,
+            driving_masks: &driving_masks,
+            history_mask: Some(&history_mask),
+            additional_ref_latent: None,
+            additional_ref_masks: None,
+            clip_fea: &clip,
+            context: &context,
+            t: 500.0,
+            replace_flag: false,
+            nag,
+        };
+        let nag_on = Scail2Nag {
+            negative_context: &negative_context,
+            config: &config,
+            history_frames: 1,
+        };
+        let nag_neutral = Scail2Nag {
+            negative_context: &context,
+            ..nag_on
+        };
+        let unguided = resident.forward(&inputs(None)).unwrap();
+        let again = resident.forward(&inputs(None)).unwrap();
+        assert_eq!(
+            diff(&unguided, &again),
+            0.0,
+            "no NAG is the ordinary forward"
+        );
+        let guided = __model_proof_output!(resident.forward(&inputs(Some(nag_on)))).unwrap();
+        assert!(diff(&guided, &unguided) > 1e-4, "NAG moves the DiT");
+        let streamed_out = crate::common::with_scail2_attn_scores_budget(Some(16), || {
+            streamed.forward(&inputs(Some(nag_on)))
+        })
+        .unwrap();
+        assert!(
+            diff(&guided, &streamed_out) < 1e-4,
+            "the streamed stack guides every block it loads"
+        );
+        let neutral = resident.forward(&inputs(Some(nag_neutral))).unwrap();
+        assert!(
+            diff(&neutral, &unguided) < 1e-4,
+            "only the text cross-attention reads the negative prompt"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::nag_guides_only_the_generated_video_tokens_of_the_text_cross_attention");
     }
 }
 
