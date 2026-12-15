@@ -42,15 +42,18 @@
 //! dense path is a plain `candle_nn::Linear`.
 
 use candle_core::{DType, Device, IndexOp, Tensor, TensorId, D};
-use candle_gen::attention::{AttentionBudget, AttentionPlan};
+use candle_gen::attention::{attend_nag, AttentionBudget, AttentionPlan, AttnInputs, AttnPolicy};
 use candle_gen::block_stack::{
     BlockGroupKind, BlockGroupLayout, BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout,
     BranchKind, BranchSet, CandleBlockStack, NoopBlockHooks,
 };
+use candle_gen::candle_layers::attention::AttentionOp;
 use candle_gen::candle_nn::ops::{rms_norm, softmax, softmax_last_dim};
 use candle_gen::candle_nn::rotary_emb::rope_i_slow;
 use candle_gen::candle_nn::VarBuilder;
-use candle_gen::gen_core::CancelFlag;
+use candle_gen::gen_core::attention::AttnPerturbation;
+use candle_gen::gen_core::nag::{AttnNag, NagLayout};
+use candle_gen::gen_core::{CancelFlag, NagConfig};
 use candle_gen::quant::AdaptLinear;
 use candle_gen::train::block_swap::{tensor_bytes, HostBlockWindow, SwappableBlock};
 use candle_gen::train::{norm::rms_normalize_f32, profile, projection::FrozenProjectionPack};
@@ -246,6 +249,39 @@ impl JointLayout {
         ids
     }
 
+    /// The frame position of the target block: where the prefix leaves the shared position.
+    pub fn target_frame(&self) -> i64 {
+        self.segments[..self.segments.len().saturating_sub(1)]
+            .iter()
+            .map(|segment| match *segment {
+                Segment::Text { len } => len as i64,
+                Segment::Image { height, width } => height.max(width) as i64,
+            })
+            .sum()
+    }
+
+    /// [`Self::position_ids`] of the prefix rows with `frame_shift` added to the frame axis.
+    ///
+    /// The NAG negative prefix is laid out against the positive branch's target: shifting by
+    /// `NagTextShift::keep_positive(positive.target_frame(), negative.target_frame())` puts the
+    /// negative target frame on the positive one. Only the frame axis moves, because only it
+    /// depends on the prefix length — the height and width axes of a text row are its own index
+    /// and of an image row its grid — so every prefix-to-target offset on every axis, and every
+    /// offset inside the prefix, is the one a separate negative run has.
+    pub fn prefix_position_ids(&self, frame_shift: i64) -> Result<Vec<[i32; 3]>> {
+        let shift = i32::try_from(frame_shift).map_err(|_| {
+            Error::Msg(format!(
+                "qwen_image_2_1: frame shift {frame_shift} does not fit a RoPE position"
+            ))
+        })?;
+        let mut ids = self.position_ids();
+        ids.truncate(self.prefix_len());
+        for id in &mut ids {
+            id[0] += shift;
+        }
+        Ok(ids)
+    }
+
     /// `true` at the target image's tokens.
     pub fn target_mask(&self) -> Vec<bool> {
         let total = self.total_len();
@@ -405,8 +441,25 @@ pub(crate) fn default_attention_plan() -> AttentionPlan<'static> {
     ))
 }
 
+/// How the target rows of one block attend.
+#[derive(Clone, Copy)]
+enum TargetGuidance<'a> {
+    /// Over every key they can see.
+    Ordinary,
+    /// The block stack perturbs this block (PAG): the shared op bypasses the target rows' attention
+    /// to their own values.
+    Perturbed,
+    /// Normalized Attention Guidance: the target rows also read this block's negative prefix K/V,
+    /// `[1, heads, negative_prefix, head_dim]`, through the shared op.
+    Nag {
+        k: &'a Tensor,
+        v: &'a Tensor,
+        config: &'a NagConfig,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
-fn block_causal_attention_pag(
+fn block_causal_attention(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
@@ -416,7 +469,7 @@ fn block_causal_attention_pag(
     softmax: &dyn Fn(&Tensor) -> candle_core::Result<Tensor>,
     attention_plan: AttentionPlan<'_>,
     training: bool,
-    perturb_target: bool,
+    target: TargetGuidance<'_>,
 ) -> Result<Tensor> {
     let (_b, _h, s, _d) = q.dims4()?;
     let attention = |q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>| -> Result<Tensor> {
@@ -456,13 +509,104 @@ fn block_causal_attention_pag(
         };
         outputs.push(attention(&qs, &ks, &vs, mask.as_ref())?);
     }
-    if perturb_target {
-        outputs.push(v.narrow(2, prefix_len, s - prefix_len)?.contiguous()?);
-    } else {
-        let qt = q.narrow(2, prefix_len, s - prefix_len)?.contiguous()?;
-        outputs.push(attention(&qt, &k.contiguous()?, &v.contiguous()?, None)?);
+    // A prefix-only pass (the NAG negative prefix) has no target rows.
+    if s > prefix_len {
+        let qt = q.narrow(2, prefix_len, s - prefix_len)?;
+        outputs.push(match target {
+            TargetGuidance::Ordinary => {
+                attention(&qt.contiguous()?, &k.contiguous()?, &v.contiguous()?, None)?
+            }
+            // The bypass reads no query, so the target rows are not copied out for it.
+            TargetGuidance::Perturbed => pag_target_bypass(&qt, k, v, attention_plan)?,
+            TargetGuidance::Nag {
+                k: negative_k,
+                v: negative_v,
+                config,
+            } => {
+                if training {
+                    return Err(Error::Unsupported(
+                        "qwen_image_2_1: NAG is an inference guidance; training never binds it"
+                            .into(),
+                    ));
+                }
+                nag_target_attention(
+                    &qt.contiguous()?,
+                    k,
+                    v,
+                    negative_k,
+                    negative_v,
+                    config,
+                    attention_plan,
+                )?
+            }
+        });
     }
     Ok(Tensor::cat(&outputs, 2)?)
+}
+
+/// PAG on the target rows `qt` `[B, H, T, D]` through the shared op. Every query of this call is a
+/// target row, so within it the attended prefix is empty: `PagPrefix { prefix_len: 0 }` over the
+/// target's own keys and values, the trailing `T` rows of `k` and `v`.
+fn pag_target_bypass(
+    qt: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    attention_plan: AttentionPlan<'_>,
+) -> Result<Tensor> {
+    let (rows, keys) = (qt.dim(2)?, k.dim(2)?);
+    let own_k = k.narrow(2, keys - rows, rows)?;
+    let own_v = v.narrow(2, keys - rows, rows)?;
+    AttentionOp::attend(
+        AttnInputs::new(qt, &own_k, &own_v),
+        AttnPolicy::dense()
+            .with_plan(attention_plan)
+            .with_perturbation(AttnPerturbation::PagPrefix { prefix_len: 0 }),
+    )
+}
+
+/// The NAG rows of the target's attention call: `qt` `[B, H, T, D]` over
+/// `[positive prefix, target]` keys `k` and the negative prefix keys, packed in that order
+/// ([`nag_cached_prefix_layout`]).
+fn nag_target_attention(
+    qt: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    negative_k: &Tensor,
+    negative_v: &Tensor,
+    config: &NagConfig,
+    attention_plan: AttentionPlan<'_>,
+) -> Result<Tensor> {
+    let layout = nag_cached_prefix_layout(k.dim(2)?, qt.dim(2)?, negative_k.dim(2)?)?;
+    let packed_k = Tensor::cat(&[k, negative_k], 2)?;
+    let packed_v = Tensor::cat(&[v, negative_v], 2)?;
+    attend_nag(
+        "qwen_image_2_1",
+        AttnInputs::new(qt, &packed_k, &packed_v).with_nag(AttnNag {
+            layout: &layout,
+            config,
+        }),
+        AttnPolicy::dense().with_plan(attention_plan),
+    )
+}
+
+/// The rows of the target's NAG call. `keys` are what the target sees without NAG — the positive
+/// prefix followed by the `target` rows themselves — and the negative prefix comes last:
+/// `k = [positive prefix, target, negative prefix]`.
+pub fn nag_cached_prefix_layout(
+    keys: usize,
+    target: usize,
+    negative_prefix: usize,
+) -> Result<NagLayout> {
+    let positive_prefix = keys.checked_sub(target).ok_or_else(|| {
+        Error::Msg(format!(
+            "qwen_image_2_1 NAG: {target} target rows cannot be among {keys} keys"
+        ))
+    })?;
+    Ok(NagLayout::cached_prefix(
+        positive_prefix,
+        target,
+        negative_prefix,
+    )?)
 }
 
 struct Attention {
@@ -579,7 +723,7 @@ impl Attention {
     }
 
     /// The attention core both paths share: `q` `[B, heads, Sq, head_dim]` over `k`/`v`
-    /// `[B, heads, Sk, head_dim]` through [`block_causal_attention_pag`], then the head merge and
+    /// `[B, heads, Sk, head_dim]` through [`block_causal_attention`], then the head merge and
     /// `to_out`. This is the crate's **only** route to an SDPA call and the only place the scores
     /// budget is supplied, so the cached decode cannot leave the budgeted path the prefill is on.
     #[allow(clippy::too_many_arguments)]
@@ -592,7 +736,7 @@ impl Attention {
         prefix_len: usize,
         ops: Ops,
         attention_plan: AttentionPlan<'_>,
-        perturb_target: bool,
+        target: TargetGuidance<'_>,
     ) -> Result<Tensor> {
         let (b, _h, s, _d) = q.dims4()?;
         let (h, hd) = (self.heads, self.head_dim);
@@ -601,7 +745,7 @@ impl Attention {
             Ops::Fused => &softmax_last_dim,
             Ops::Composable => &softmax_f32,
         };
-        let o = block_causal_attention_pag(
+        let o = block_causal_attention(
             q,
             k,
             v,
@@ -611,7 +755,7 @@ impl Attention {
             softmax,
             attention_plan,
             ops == Ops::Composable,
-            perturb_target,
+            target,
         )?;
         let o = o.transpose(1, 2)?.reshape((b, s, h * hd))?;
         Ok(self.to_out.forward(&o)?)
@@ -622,7 +766,7 @@ impl Attention {
     /// consumes for those keys) are written to it as **owned, prefix-sized copies**
     /// ([`owned_prefix_rows`]): upstream's `kv_cache_mode == "extract"`.
     #[allow(clippy::too_many_arguments)]
-    fn forward_with_pag(
+    fn forward_prefill(
         &self,
         x: &Tensor,
         cos: &Tensor,
@@ -632,7 +776,7 @@ impl Attention {
         ops: Ops,
         attention_plan: AttentionPlan<'_>,
         capture: Option<&mut Option<(Tensor, Tensor)>>,
-        perturb_target: bool,
+        target: TargetGuidance<'_>,
     ) -> Result<Tensor> {
         let (q, k, v) = self.project(x, cos, sin, ops)?;
         if let Some(capture) = capture {
@@ -649,16 +793,18 @@ impl Attention {
             prefix_len,
             ops,
             attention_plan,
-            perturb_target,
+            target,
         )
     }
 
     /// The cached decode (`kv_cache_mode == "cached"`): `x` is the **target tokens only**
     /// `[B, T, inner]`, `cos`/`sin` their RoPE rows, and the target attends — unmasked, as the
     /// block-causal mask degenerates to for target rows — over `[cached prefix, target]` keys and
-    /// values (or skips attention and passes through `to_out(to_v(x))` when `perturb_target`).
+    /// values. A perturbed block reads only `to_v(x)`: the shared op bypasses the target rows'
+    /// attention to their own values, so neither the query and key projections nor the cached
+    /// prefix are needed.
     #[allow(clippy::too_many_arguments)]
-    fn forward_cached_with_pag(
+    fn forward_cached(
         &self,
         x: &Tensor,
         cos: &Tensor,
@@ -667,17 +813,25 @@ impl Attention {
         cached_v: &Tensor,
         ops: Ops,
         attention_plan: AttentionPlan<'_>,
-        perturb_target: bool,
+        target: TargetGuidance<'_>,
     ) -> Result<Tensor> {
-        if perturb_target {
-            return Ok(self.to_out.forward(&self.to_v.forward(x)?)?);
+        if let TargetGuidance::Perturbed = target {
+            let (b, t, _) = x.dims3()?;
+            let v = self
+                .to_v
+                .forward(x)?
+                .reshape((b, t, self.heads, self.head_dim))?
+                .transpose(1, 2)?;
+            // The bypass reads no query; the values stand in for its shape. Nothing is copied:
+            // the head merge transposes the view back to `to_v(x)`'s own layout.
+            return self.attend(&v, &v, &v, &[], 0, ops, attention_plan, target);
         }
         let (q, k, v) = self.project(x, cos, sin, ops)?;
         // The prefix is never empty: a layout without text does not get through the prefill
         // (`prelude`), so no cache can be extracted for one.
         let k = Tensor::cat(&[cached_k, &k], 2)?;
         let v = Tensor::cat(&[cached_v, &v], 2)?;
-        self.attend(&q, &k, &v, &[], 0, ops, attention_plan, false)
+        self.attend(&q, &k, &v, &[], 0, ops, attention_plan, target)
     }
 }
 
@@ -847,7 +1001,7 @@ impl Block {
         attention_plan: AttentionPlan<'_>,
         trace: &mut Trace<'_>,
     ) -> Result<Tensor> {
-        self.forward_with_pag(
+        self.forward_guided(
             index,
             x,
             m,
@@ -855,13 +1009,14 @@ impl Block {
             attention,
             ops,
             attention_plan,
-            false,
+            TargetGuidance::Ordinary,
             trace,
         )
     }
 
+    /// [`Self::forward_with`] with the target rows' [`TargetGuidance`].
     #[allow(clippy::too_many_arguments)]
-    fn forward_with_pag(
+    fn forward_guided(
         &self,
         index: usize,
         x: &Tensor,
@@ -870,12 +1025,12 @@ impl Block {
         attention: BlockAttention<'_>,
         ops: Ops,
         attention_plan: AttentionPlan<'_>,
-        perturb_target: bool,
+        target: TargetGuidance<'_>,
         trace: &mut Trace<'_>,
     ) -> Result<Tensor> {
         let h = ln_scale_residual(x, self.eps, &m.scale1)?;
         let a = match attention {
-            BlockAttention::Prefill { capture } => self.attn.forward_with_pag(
+            BlockAttention::Prefill { capture } => self.attn.forward_prefill(
                 &h,
                 &geometry.cos,
                 &geometry.sin,
@@ -884,9 +1039,9 @@ impl Block {
                 ops,
                 attention_plan,
                 capture,
-                perturb_target,
+                target,
             )?,
-            BlockAttention::Cached { k, v } => self.attn.forward_cached_with_pag(
+            BlockAttention::Cached { k, v } => self.attn.forward_cached(
                 &h,
                 &geometry.cos,
                 &geometry.sin,
@@ -894,7 +1049,7 @@ impl Block {
                 v,
                 ops,
                 attention_plan,
-                perturb_target,
+                target,
             )?,
         };
         trace.push(format!("block_{index}_attn"), &a)?;
@@ -983,6 +1138,90 @@ impl PrefixKvCache {
                     + v.elem_count() * v.dtype().size_in_bytes()
             })
             .sum()
+    }
+}
+
+/// The negative prefix of Normalized Attention Guidance: every block's `(k, v)` of the negative
+/// prompt and the request's references, `[1, heads, prefix_len, head_dim]`, from a text pass of
+/// its own ([`QwenImage21Transformer::extract_negative_prefix`]) that never sees a target row.
+///
+/// Built once per render and read by every step: the prefix modulates from `t = 0`, does not read
+/// the target, and is laid out against the positive branch's target frame, so neither the step,
+/// the seed nor the target grid changes it.
+pub struct NegativePrefix {
+    layers: Vec<(Tensor, Tensor)>,
+    prefix_len: usize,
+}
+
+impl NegativePrefix {
+    /// Tokens of the negative prefix (negative text + condition-image blocks).
+    pub fn prefix_len(&self) -> usize {
+        self.prefix_len
+    }
+
+    /// Number of blocks held — always the transformer's block count.
+    pub fn num_blocks(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Block `index`'s `(k, v)`, each `[1, heads, prefix_len, head_dim]`.
+    pub fn layer(&self, index: usize) -> Option<(&Tensor, &Tensor)> {
+        self.layers.get(index).map(|(k, v)| (k, v))
+    }
+
+    /// Bytes the held K/V take: `2 · blocks · prefix_len · inner_dim · itemsize`.
+    pub fn nbytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|(k, v)| {
+                k.elem_count() * k.dtype().size_in_bytes()
+                    + v.elem_count() * v.dtype().size_in_bytes()
+            })
+            .sum()
+    }
+}
+
+/// Resolved Normalized Attention Guidance of one forward: the render's negative prefix and the
+/// controls. Target rows only; the prefix rows attend exactly as they do without it.
+#[derive(Clone, Copy)]
+pub struct NagGuide<'a> {
+    pub prefix: &'a NegativePrefix,
+    pub config: &'a NagConfig,
+}
+
+impl<'a> NagGuide<'a> {
+    /// How block `index`'s target rows attend, with `perturb` the block stack's PAG flag.
+    fn target(guide: Option<Self>, index: usize, perturb: bool) -> Result<TargetGuidance<'a>> {
+        match (guide, perturb) {
+            (None, false) => Ok(TargetGuidance::Ordinary),
+            (None, true) => Ok(TargetGuidance::Perturbed),
+            (Some(_), true) => Err(Error::Unsupported(
+                "qwen_image_2_1: NAG and PAG cannot guide the same forward".into(),
+            )),
+            (Some(guide), false) => {
+                let (k, v) = guide.prefix.layer(index).ok_or_else(|| {
+                    Error::Msg(format!(
+                        "qwen_image_2_1 NAG: the negative prefix has no block {index}"
+                    ))
+                })?;
+                Ok(TargetGuidance::Nag {
+                    k,
+                    v,
+                    config: guide.config,
+                })
+            }
+        }
+    }
+
+    /// Refuses a negative prefix built by a DiT with another block count.
+    fn check(guide: Option<Self>, num_blocks: usize) -> Result<()> {
+        match guide {
+            Some(guide) if guide.prefix.num_blocks() != num_blocks => Err(Error::Msg(format!(
+                "qwen_image_2_1 NAG: a {}-block negative prefix was given to a {num_blocks}-block DiT",
+                guide.prefix.num_blocks()
+            ))),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -1462,6 +1701,7 @@ impl QwenImage21Transformer {
             layout,
             ops,
             pag_perturb,
+            None,
             default_attention_plan(),
             None,
             &CancelFlag::default(),
@@ -1478,11 +1718,13 @@ impl QwenImage21Transformer {
         layout: &JointLayout,
         ops: Ops,
         pag_perturb: Option<&[bool]>,
+        nag: Option<NagGuide<'_>>,
         attention_plan: AttentionPlan<'_>,
         transformer_window: Option<usize>,
         cancel: &CancelFlag,
         mut trace: Trace<'_>,
     ) -> Result<Tensor> {
+        NagGuide::check(nag, self.num_blocks())?;
         let prelude = self.prelude(text, images, timestep, layout, &mut trace)?;
         let geometry = &prelude.geometry;
         let m = geometry.modulation(&prelude.modulation)?;
@@ -1494,7 +1736,7 @@ impl QwenImage21Transformer {
             transformer_window,
             cancel,
             |block, index, x, perturb| {
-                block.forward_with_pag(
+                block.forward_guided(
                     index,
                     &x,
                     &m,
@@ -1502,7 +1744,7 @@ impl QwenImage21Transformer {
                     BlockAttention::Prefill { capture: None },
                     ops,
                     attention_plan,
-                    perturb,
+                    NagGuide::target(nag, index, perturb)?,
                     &mut trace,
                 )
             },
@@ -1521,13 +1763,29 @@ impl QwenImage21Transformer {
         layout: &JointLayout,
         trace: &mut Trace<'_>,
     ) -> Result<JointPrelude> {
+        self.prelude_rows(text, images, timestep, layout, None, trace)
+    }
+
+    /// [`Self::prelude`], or with `prefix_only = Some(frame_shift)` the prefix of `layout` alone:
+    /// no target latents are given and no target row is built, and the frame axis of every prefix
+    /// position moves by `frame_shift`.
+    fn prelude_rows(
+        &self,
+        text: &Tensor,
+        images: &[&Tensor],
+        timestep: f32,
+        layout: &JointLayout,
+        prefix_only: Option<i64>,
+        trace: &mut Trace<'_>,
+    ) -> Result<JointPrelude> {
         layout.validate()?;
         let dtype = self.compute_dtype();
         let image_segments = layout
             .segments
             .iter()
             .filter(|s| matches!(s, Segment::Image { .. }))
-            .count();
+            .count()
+            - usize::from(prefix_only.is_some());
         if images.len() != image_segments {
             return Err(Error::Msg(format!(
                 "qwen_image_2_1: layout has {image_segments} image blocks but {} latent tensors were given",
@@ -1573,7 +1831,11 @@ impl QwenImage21Transformer {
         trace.push("txt_in", &txt)?;
         let mut pieces: Vec<Tensor> = Vec::with_capacity(layout.segments.len());
         let (mut text_cursor, mut image_cursor) = (0usize, 0usize);
-        for segment in &layout.segments {
+        let segments = match prefix_only {
+            Some(_) => &layout.segments[..layout.segments.len() - 1],
+            None => &layout.segments[..],
+        };
+        for segment in segments {
             match *segment {
                 Segment::Text { len } => {
                     pieces.push(txt.narrow(1, text_cursor, len)?);
@@ -1613,12 +1875,15 @@ impl QwenImage21Transformer {
         let x = Tensor::cat(&pieces, 1)?.contiguous()?;
         let s = x.dim(1)?;
 
-        let (cos, sin) = match prepared.geometry.iter().find(|(key, _, _)| key == layout) {
-            Some((_, cos, sin)) => {
-                profile::cohort_reuse("qwen21_joint_geometry");
-                (cos.clone(), sin.clone())
-            }
-            None => self.rope(layout)?,
+        let (cos, sin) = match prefix_only {
+            Some(frame_shift) => self.rope_for_ids(&layout.prefix_position_ids(frame_shift)?)?,
+            None => match prepared.geometry.iter().find(|(key, _, _)| key == layout) {
+                Some((_, cos, sin)) => {
+                    profile::cohort_reuse("qwen21_joint_geometry");
+                    (cos.clone(), sin.clone())
+                }
+                None => self.rope(layout)?,
+            },
         };
 
         let (modulation, out_rows) = self.modulation_rows(timestep, trace)?;
@@ -1640,7 +1905,11 @@ impl QwenImage21Transformer {
                 prefix_segments: layout.prefix_segments(),
                 prefix_len: layout.prefix_len(),
                 seq_len: s,
-                target_tokens: layout.target_tokens(),
+                target_tokens: if prefix_only.is_some() {
+                    0
+                } else {
+                    layout.target_tokens()
+                },
                 t0_tokens,
                 inner: self.cfg.inner_dim(),
             },
@@ -1740,6 +2009,7 @@ impl QwenImage21Transformer {
         images: &[&Tensor],
         timestep: f32,
         layout: &JointLayout,
+        nag: Option<NagGuide<'_>>,
         attention_plan: AttentionPlan<'_>,
         transformer_window: Option<usize>,
         cancel: &CancelFlag,
@@ -1749,6 +2019,7 @@ impl QwenImage21Transformer {
             images,
             timestep,
             layout,
+            nag,
             attention_plan,
             transformer_window,
             cancel,
@@ -1765,6 +2036,7 @@ impl QwenImage21Transformer {
         timestep: f32,
         cache: &PrefixKvCache,
         pag_perturb: Option<&[bool]>,
+        nag: Option<NagGuide<'_>>,
         attention_plan: AttentionPlan<'_>,
         transformer_window: Option<usize>,
         cancel: &CancelFlag,
@@ -1774,6 +2046,7 @@ impl QwenImage21Transformer {
             timestep,
             cache,
             pag_perturb,
+            nag,
             attention_plan,
             transformer_window,
             cancel,
@@ -1807,6 +2080,7 @@ impl QwenImage21Transformer {
             images,
             timestep,
             layout,
+            None,
             default_attention_plan(),
             None,
             &CancelFlag::default(),
@@ -1821,12 +2095,14 @@ impl QwenImage21Transformer {
         images: &[&Tensor],
         timestep: f32,
         layout: &JointLayout,
+        nag: Option<NagGuide<'_>>,
         attention_plan: AttentionPlan<'_>,
         transformer_window: Option<usize>,
         cancel: &CancelFlag,
         mut trace: Trace<'_>,
     ) -> Result<(Tensor, PrefixKvCache, usize)> {
         self.require_causal_condition()?;
+        NagGuide::check(nag, self.num_blocks())?;
         let prelude = self.prelude(text, images, timestep, layout, &mut trace)?;
         let geometry = &prelude.geometry;
         let m = geometry.modulation(&prelude.modulation)?;
@@ -1842,7 +2118,7 @@ impl QwenImage21Transformer {
                 // The slot is filled inside the block's attention with owned, prefix-sized copies;
                 // the block's full `[1, heads, prefix + target, head_dim]` K/V never leave it.
                 let mut captured: Option<(Tensor, Tensor)> = None;
-                let next_x = block.forward_with(
+                let next_x = block.forward_guided(
                     index,
                     &x,
                     &m,
@@ -1852,6 +2128,7 @@ impl QwenImage21Transformer {
                     },
                     Ops::Fused,
                     attention_plan,
+                    NagGuide::target(nag, index, false)?,
                     &mut trace,
                 )?;
                 layers.push(captured.ok_or_else(|| {
@@ -1891,6 +2168,7 @@ impl QwenImage21Transformer {
             timestep,
             cache,
             None,
+            None,
             default_attention_plan(),
             None,
             &CancelFlag::default(),
@@ -1905,12 +2183,14 @@ impl QwenImage21Transformer {
         timestep: f32,
         cache: &PrefixKvCache,
         pag_perturb: Option<&[bool]>,
+        nag: Option<NagGuide<'_>>,
         attention_plan: AttentionPlan<'_>,
         transformer_window: Option<usize>,
         cancel: &CancelFlag,
         mut trace: Trace<'_>,
     ) -> Result<(Tensor, usize)> {
         self.require_causal_condition()?;
+        NagGuide::check(nag, self.num_blocks())?;
         if let Some(mask) = pag_perturb {
             if mask.len() != self.blocks.len() {
                 return Err(Error::Msg(format!(
@@ -1950,7 +2230,7 @@ impl QwenImage21Transformer {
             cancel,
             |block, index, x, perturb| {
                 let (k, v) = &cache.layers[index];
-                block.forward_with_pag(
+                block.forward_guided(
                     index,
                     &x,
                     &m,
@@ -1958,7 +2238,7 @@ impl QwenImage21Transformer {
                     BlockAttention::Cached { k, v },
                     Ops::Fused,
                     attention_plan,
-                    perturb,
+                    NagGuide::target(nag, index, perturb)?,
                     &mut trace,
                 )
             },
@@ -1968,6 +2248,74 @@ impl QwenImage21Transformer {
             self.head(&x, &out_scale, &geometry, &mut trace)?,
             block_tokens,
         ))
+    }
+
+    /// The NAG negative prefix of one render: the negative prompt's text rows `text` and the
+    /// request's condition latents `references` through every block, prefix rows only — no target
+    /// row is built or attended. `layout` is the negative branch's joint layout (target block last,
+    /// the same grid as the positive one), and `frame_shift` moves its frame axis onto the positive
+    /// branch's target ([`JointLayout::prefix_position_ids`]).
+    ///
+    /// Each prefix row attends exactly as it does in a joint prefill of the negative branch, so
+    /// every block's `(k, v)` is the one a separate negative run caches. Refused without
+    /// `causal_condition`: only the `t = 0` modulation makes the prefix step-independent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_negative_prefix(
+        &self,
+        text: &Tensor,
+        references: &[&Tensor],
+        layout: &JointLayout,
+        frame_shift: i64,
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: Option<usize>,
+        cancel: &CancelFlag,
+    ) -> Result<NegativePrefix> {
+        if !self.cfg.causal_condition {
+            return Err(Error::Unsupported(
+                "qwen_image_2_1: NAG needs `causal_condition = true` — the negative prefix is built \
+                 once per render, which is only exact when the prefix modulates from t = 0"
+                    .into(),
+            ));
+        }
+        let mut trace = Trace(None);
+        let prelude =
+            self.prelude_rows(text, references, 0.0, layout, Some(frame_shift), &mut trace)?;
+        let geometry = &prelude.geometry;
+        let m = geometry.modulation(&prelude.modulation)?;
+        let mut layers: Vec<(Tensor, Tensor)> = Vec::with_capacity(self.blocks.len());
+        self.run_block_stack(
+            prelude.x.clone(),
+            None,
+            geometry.prefix_len,
+            transformer_window,
+            cancel,
+            |block, index, x, _perturb| {
+                let mut captured: Option<(Tensor, Tensor)> = None;
+                let next_x = block.forward_guided(
+                    index,
+                    &x,
+                    &m,
+                    geometry,
+                    BlockAttention::Prefill {
+                        capture: Some(&mut captured),
+                    },
+                    Ops::Fused,
+                    attention_plan,
+                    TargetGuidance::Ordinary,
+                    &mut trace,
+                )?;
+                layers.push(captured.ok_or_else(|| {
+                    Error::Msg(format!(
+                        "qwen_image_2_1 NAG: block {index} captured no negative prefix K/V"
+                    ))
+                })?);
+                Ok(next_x)
+            },
+        )?;
+        Ok(NegativePrefix {
+            layers,
+            prefix_len: geometry.prefix_len,
+        })
     }
 
     /// After the last block: the `norm_out` modulation, `proj_out`, and the target block's slice
@@ -2366,6 +2714,9 @@ impl JointGeometry {
             )));
         }
         let zero = row(1)?;
+        if self.target_tokens == 0 {
+            return Ok(zero.broadcast_as((1, s, width))?.contiguous()?);
+        }
         Ok(Tensor::cat(
             &[
                 zero.broadcast_as((1, self.t0_tokens, width))?,
@@ -2404,6 +2755,7 @@ pub struct JointPrelude {
 mod tests {
     use super::*;
     use crate::config::ConfigFile;
+    use candle_gen::gen_core::nag::NagTextShift;
 
     /// The joint sequence is long enough at the SHIPPED sizes that the F-003 i32-overflow guard is
     /// load-bearing, so every SDPA call here must carry the budget rather than the un-chunked
@@ -2522,7 +2874,7 @@ mod tests {
             "the sentinel must leave the query axis whole"
         );
 
-        let chunked = block_causal_attention(
+        let chunked = block_causal_attention_budgeted(
             &q,
             &k,
             &v,
@@ -2534,7 +2886,7 @@ mod tests {
             true,
         )
         .unwrap();
-        let single = block_causal_attention(
+        let single = block_causal_attention_budgeted(
             &q,
             &k,
             &v,
@@ -2600,7 +2952,7 @@ mod tests {
         };
         let (q, k, v) = (fill(0), fill(1), fill(2));
         let scale = (head_dim as f64).powf(-0.5);
-        let want = block_causal_attention(
+        let want = block_causal_attention_budgeted(
             &q,
             &k,
             &v,
@@ -2629,7 +2981,7 @@ mod tests {
             "the forced budget must actually chunk the cached call's query axis"
         );
         for (label, budget) in [("single pass", usize::MAX), ("chunked", forced)] {
-            let got = block_causal_attention(
+            let got = block_causal_attention_budgeted(
                 &rows(&q),
                 &k_cat,
                 &v_cat,
@@ -3245,8 +3597,9 @@ mod tests {
         assert_eq!(ids[7], [5, -1, -1]);
     }
 
-    #[test]
-    fn block_causal_attention_pag_preserves_prefix_and_uses_v_for_target() {
+    /// The joint layout and deterministic `q`, `k`, `v` `[1, 2, S, 4]` the attention-core tests
+    /// share: text, a reference block, then a 2x3 target.
+    fn core_fixture(seeds: [usize; 3]) -> (JointLayout, Tensor, Tensor, Tensor) {
         let layout = JointLayout {
             segments: vec![
                 Segment::Text { len: 3 },
@@ -3261,72 +3614,200 @@ mod tests {
             ],
         };
         let (s, heads, hd) = (layout.total_len(), 2usize, 4usize);
-        let (prefix, target) = (layout.prefix_len(), layout.target_tokens());
-        let dev = Device::Cpu;
         let mk = |seed: usize| {
             let n = heads * s * hd;
             let vals: Vec<f32> = (0..n)
                 .map(|i| (((i * 29 + seed * 13) % 83) as f32 / 83.0) - 0.5)
                 .collect();
-            Tensor::from_vec(vals, (1, heads, s, hd), &dev).unwrap()
+            Tensor::from_vec(vals, (1, heads, s, hd), &Device::Cpu).unwrap()
         };
-        let (q, k, v) = (mk(0), mk(1), mk(2));
-        let scale = (hd as f64).powf(-0.5);
-        let unperturbed = block_causal_attention_pag(
-            &q,
-            &k,
-            &v,
-            scale,
+        let (q, k, v) = (mk(seeds[0]), mk(seeds[1]), mk(seeds[2]));
+        (layout, q, k, v)
+    }
+
+    fn core(
+        layout: &JointLayout,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        target: TargetGuidance<'_>,
+    ) -> Tensor {
+        block_causal_attention(
+            q,
+            k,
+            v,
+            0.5,
             &layout.prefix_segments(),
-            prefix,
+            layout.prefix_len(),
             &candle_nn::ops::softmax_last_dim,
             AttentionPlan::UNBOUNDED,
             false,
-            false,
+            target,
+        )
+        .unwrap()
+    }
+
+    fn bits(t: &Tensor) -> Vec<u32> {
+        t.flatten_all()
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    }
+
+    /// AC3: the shared op's `PagPrefix` reproduces the private split it replaced bit for bit —
+    /// the old perturbed target was `v[.., .., prefix..]` and the old prefix rows were the
+    /// unperturbed ones — on the joint prefill and on the cached decode (target rows only).
+    #[test]
+    fn pag_through_the_shared_op_is_bit_identical_to_the_private_split() {
+        let (layout, q, k, v) = core_fixture([0, 1, 2]);
+        let (prefix, target) = (layout.prefix_len(), layout.target_tokens());
+        let unperturbed = core(&layout, &q, &k, &v, TargetGuidance::Ordinary);
+        let perturbed = core(&layout, &q, &k, &v, TargetGuidance::Perturbed);
+        // The removed private split, verbatim: prefix calls unchanged, then `v.narrow` for the
+        // target.
+        let old = Tensor::cat(
+            &[
+                unperturbed.narrow(2, 0, prefix).unwrap(),
+                v.narrow(2, prefix, target).unwrap().contiguous().unwrap(),
+            ],
+            2,
         )
         .unwrap();
-        let perturbed = block_causal_attention_pag(
-            &q,
-            &k,
-            &v,
-            scale,
-            &layout.prefix_segments(),
-            prefix,
-            &candle_nn::ops::softmax_last_dim,
-            AttentionPlan::UNBOUNDED,
-            false,
-            true,
-        )
-        .unwrap();
-        assert_eq!(perturbed.dims(), unperturbed.dims());
+        assert_eq!(bits(&perturbed), bits(&old));
 
-        // Prefix [0..prefix] (Text + RefImage) must stay identical.
-        let p_diff = (&perturbed.narrow(2, 0, prefix).unwrap()
-            - &unperturbed.narrow(2, 0, prefix).unwrap())
-            .unwrap()
-            .abs()
-            .unwrap()
-            .max_all()
-            .unwrap()
-            .to_scalar::<f32>()
-            .unwrap();
-        assert_eq!(p_diff, 0.0, "prefix rows must be preserved under PAG");
+        // Cached decode: q, k and v are the target rows alone.
+        let (qt, kt, vt) = (
+            q.narrow(2, prefix, target).unwrap(),
+            k.narrow(2, prefix, target).unwrap(),
+            v.narrow(2, prefix, target).unwrap(),
+        );
+        let cached_layout = JointLayout {
+            segments: vec![Segment::Image {
+                height: 2,
+                width: 3,
+            }],
+        };
+        let cached = core(&cached_layout, &qt, &kt, &vt, TargetGuidance::Perturbed);
+        assert_eq!(bits(&cached), bits(&vt.contiguous().unwrap()));
+    }
 
-        // Target [prefix..] must equal raw V_target.
-        let t_diff = (&perturbed.narrow(2, prefix, target).unwrap()
-            - &v.narrow(2, prefix, target).unwrap())
-            .unwrap()
-            .abs()
-            .unwrap()
-            .max_all()
-            .unwrap()
-            .to_scalar::<f32>()
-            .unwrap();
-        assert_eq!(t_diff, 0.0, "target rows must equal V_target under PAG");
+    /// NAG on the attention core: prefix rows are untouched and an active NAG changes only the
+    /// target rows. The target reads the negative prefix
+    /// only through the shared op's `cached_prefix` layout.
+    #[test]
+    fn nag_changes_only_target_rows_and_phi_zero_is_exact() {
+        let (layout, q, k, v) = core_fixture([0, 1, 2]);
+        let (prefix, target) = (layout.prefix_len(), layout.target_tokens());
+        let (_, _, nk, nv) = core_fixture([3, 5, 7]);
+        let (nk, nv) = (nk.narrow(2, 0, 5).unwrap(), nv.narrow(2, 0, 5).unwrap());
+        let ordinary = core(&layout, &q, &k, &v, TargetGuidance::Ordinary);
+        let config = NagConfig {
+            negative_prompt: "x".into(),
+            phi: 4.0,
+            tau: 2.5,
+            alpha: 0.25,
+        };
+        fn nag<'a>(k: &'a Tensor, v: &'a Tensor, config: &'a NagConfig) -> TargetGuidance<'a> {
+            TargetGuidance::Nag { k, v, config }
+        }
+        let guided = core(&layout, &q, &k, &v, nag(&nk, &nv, &config));
+        assert_eq!(
+            bits(&guided.narrow(2, 0, prefix).unwrap()),
+            bits(&ordinary.narrow(2, 0, prefix).unwrap())
+        );
+        assert_ne!(
+            bits(&guided.narrow(2, prefix, target).unwrap()),
+            bits(&ordinary.narrow(2, prefix, target).unwrap())
+        );
+        // phi 0 / alpha 0 resolve to no NAG at all (`Capabilities::resolve_nag` -> `None`), so the
+        // forward is the ordinary one; an inactive config that reached attention is refused.
+        for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
+            let off = NagConfig {
+                phi,
+                alpha,
+                ..config.clone()
+            };
+            assert!(block_causal_attention(
+                &q,
+                &k,
+                &v,
+                0.5,
+                &layout.prefix_segments(),
+                prefix,
+                &candle_nn::ops::softmax_last_dim,
+                AttentionPlan::UNBOUNDED,
+                false,
+                nag(&nk, &nv, &off),
+            )
+            .is_err());
+        }
+        assert!(matches!(
+            NagGuide::target(None, 0, false).unwrap(),
+            TargetGuidance::Ordinary
+        ));
+    }
+
+    #[test]
+    fn nag_layout_is_positive_prefix_target_then_negative_prefix() {
+        let layout = nag_cached_prefix_layout(17, 6, 9).unwrap();
+        assert_eq!(layout.query_rows(), 6);
+        assert_eq!(layout.key_rows(), 17 + 9);
+        assert_eq!(layout, NagLayout::cached_prefix(11, 6, 9).unwrap());
+        assert!(nag_cached_prefix_layout(5, 6, 9).is_err());
+    }
+
+    /// The negative prefix is laid out against the positive target: a frame-only shift by
+    /// `keep_positive` puts every prefix-to-target offset where a separate negative run has it.
+    #[test]
+    fn negative_prefix_positions_keep_separate_run_offsets_to_the_positive_target() {
+        let edit = |text: usize, tail: usize| JointLayout {
+            segments: vec![
+                Segment::Text { len: text },
+                Segment::Image {
+                    height: 2,
+                    width: 4,
+                },
+                Segment::Text { len: tail },
+                Segment::Image {
+                    height: 3,
+                    width: 2,
+                },
+            ],
+        };
+        let (positive, negative) = (edit(7, 2), edit(3, 4));
+        assert_eq!(positive.target_frame(), 7 + 4 + 2);
+        assert_eq!(negative.target_frame(), 3 + 4 + 4);
+        let shift = NagTextShift::keep_positive(
+            positive.target_frame() as usize,
+            negative.target_frame() as usize,
+        );
+        let shifted = negative.prefix_position_ids(shift).unwrap();
+        let separate = negative.position_ids();
+        let positive_target = &positive.position_ids()[positive.prefix_len()..];
+        let negative_target = &separate[negative.prefix_len()..];
+        assert_eq!(shifted.len(), negative.prefix_len());
+        for (row, (moved, own)) in shifted.iter().zip(&separate).enumerate() {
+            // Height and width never move; every offset to the target is the separate run's.
+            assert_eq!(moved[1..], own[1..], "row {row}");
+            for (pt, nt) in positive_target.iter().zip(negative_target) {
+                for axis in 0..3 {
+                    assert_eq!(pt[axis] - moved[axis], nt[axis] - own[axis], "row {row}");
+                }
+            }
+        }
+        assert_eq!(
+            negative.prefix_position_ids(0).unwrap(),
+            separate[..negative.prefix_len()]
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn block_causal_attention(
+    fn block_causal_attention_budgeted(
         q: &Tensor,
         k: &Tensor,
         v: &Tensor,
@@ -3339,7 +3820,7 @@ mod tests {
     ) -> Result<Tensor> {
         let plan =
             AttentionPlan::budgeted(candle_gen::attention::attention_budget_from_usize(budget));
-        block_causal_attention_pag(
+        block_causal_attention(
             q,
             k,
             v,
@@ -3349,7 +3830,7 @@ mod tests {
             softmax,
             plan,
             training,
-            false,
+            TargetGuidance::Ordinary,
         )
     }
 
@@ -3423,6 +3904,7 @@ mod tests {
                     &layout,
                     Ops::Fused,
                     None,
+                    None,
                     tight_plan,
                     Some(window),
                     &cancel,
@@ -3458,7 +3940,16 @@ mod tests {
 
         candle_gen::attention::chunk_probe::reset();
         let (got_ext, got_cache, _) = streamed
-            .extract_counted_planned(&text, &images, 0.75, &layout, tight_plan, Some(1), &cancel)
+            .extract_counted_planned(
+                &text,
+                &images,
+                0.75,
+                &layout,
+                None,
+                tight_plan,
+                Some(1),
+                &cancel,
+            )
             .unwrap();
         let ext_diff = (&want_ext - &got_ext)
             .unwrap()
@@ -3476,6 +3967,7 @@ mod tests {
                 &target_step2,
                 0.25,
                 &got_cache,
+                None,
                 None,
                 tight_plan,
                 Some(1),
@@ -3507,6 +3999,7 @@ mod tests {
                 &layout,
                 Ops::Fused,
                 None,
+                None,
                 AttentionPlan::budgeted(AttentionBudget::from_score_elements(32, false))
                     .with_cancel(&canceled),
                 Some(1),
@@ -3521,6 +4014,408 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::resident_vs_optimized_block_stream_and_chunked_attention_parity");
+    }
+
+    /// SW-7520 AC2 on the tiny DiT, for text-to-image and for an edit layout with a reference
+    /// block between two text runs:
+    ///
+    /// - the negative prefix is the separate negative run's prefix: with no shift every block's
+    ///   `(k, v)` matches the prefix cache a full negative extract holds, and the shifted one
+    ///   keeps `v` (which carries no RoPE) — no target row ever reaches that pass;
+    /// - with NAG on, the prefill, the extract and the cached decode agree at every step;
+    /// - NAG changes the velocity, a different negative reference changes it too (the references
+    ///   reach the negative branch), and without NAG the forward is `forward_joint` bit for bit;
+    /// - the denoise loop with NAG agrees cached vs prefill, and runs the positive branch only.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_negative_prefix_cached_and_prefill_agree() {
+        use crate::pipeline::{
+            denoise_reported_with_nag, DenoiseInputs, DenoiseReport, KvCacheMode, KvCachePath,
+            PromptBranch, ReferenceConditioning,
+        };
+
+        let model = tiny_dit();
+        let cfg = model.config().clone();
+        let cancel = CancelFlag::default();
+        let plan = default_attention_plan();
+        let mk = |dims: &[usize], seed: usize| -> Tensor {
+            let n: usize = dims.iter().product();
+            let vals: Vec<f32> = (0..n)
+                .map(|i| (((i * 19 + seed * 37) % 101) as f32 / 101.0) - 0.5)
+                .collect();
+            Tensor::from_vec(vals, dims, &Device::Cpu).unwrap()
+        };
+        let max_diff = |a: &Tensor, b: &Tensor| -> f32 {
+            (a - b)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap()
+        };
+        let config = NagConfig {
+            negative_prompt: "n".into(),
+            phi: 3.0,
+            tau: 2.5,
+            alpha: 0.25,
+        };
+        // 2x4 is the latent grid of a 64x32 request, the size the denoise loop below runs at.
+        let target_image = Segment::Image {
+            height: 2,
+            width: 4,
+        };
+        let reference = Segment::Image {
+            height: 2,
+            width: 2,
+        };
+        // (positive layout, negative layout, positive text rows, negative text rows)
+        let cases = [
+            (
+                JointLayout::text_to_image(6, 2, 4),
+                JointLayout::text_to_image(4, 2, 4),
+                6,
+                4,
+            ),
+            (
+                JointLayout {
+                    segments: vec![
+                        Segment::Text { len: 5 },
+                        reference,
+                        Segment::Text { len: 3 },
+                        target_image,
+                    ],
+                },
+                JointLayout {
+                    segments: vec![
+                        Segment::Text { len: 2 },
+                        reference,
+                        Segment::Text { len: 4 },
+                        target_image,
+                    ],
+                },
+                8,
+                6,
+            ),
+        ];
+        for (case, (positive, negative, pos_rows, neg_rows)) in cases.iter().enumerate() {
+            let text = mk(&[1, *pos_rows, cfg.context_in_dim], 1 + case);
+            let negative_text = mk(&[1, *neg_rows, cfg.context_in_dim], 11 + case);
+            let edit = positive.segments.len() > 2;
+            let ref_a = mk(&[1, 4, cfg.in_channels], 2);
+            let ref_b = mk(&[1, 4, cfg.in_channels], 5);
+            let references: Vec<&Tensor> = if edit { vec![&ref_a] } else { Vec::new() };
+            let targets = [
+                mk(&[1, 8, cfg.in_channels], 3),
+                mk(&[1, 8, cfg.in_channels], 4),
+                mk(&[1, 8, cfg.in_channels], 6),
+            ];
+            let sigmas = [0.875f32, 0.5, 0.125];
+            let images = |target: &Tensor| -> Vec<Tensor> {
+                references
+                    .iter()
+                    .map(|r| (*r).clone())
+                    .chain(std::iter::once(target.clone()))
+                    .collect()
+            };
+            let shift = NagTextShift::keep_positive(
+                positive.target_frame() as usize,
+                negative.target_frame() as usize,
+            );
+            assert_ne!(
+                shift, 0,
+                "case {case}: the fixture must exercise a real shift"
+            );
+            let prefix = |references: &[&Tensor], shift| {
+                model
+                    .extract_negative_prefix(
+                        &negative_text,
+                        references,
+                        negative,
+                        shift,
+                        plan,
+                        None,
+                        &cancel,
+                    )
+                    .unwrap()
+            };
+
+            // The prefix-only pass is the separate negative run's prefix.
+            let unshifted = prefix(&references, 0);
+            let separate_images = images(&targets[0]);
+            let separate_refs: Vec<&Tensor> = separate_images.iter().collect();
+            let (_, separate) = model
+                .forward_joint_extract(&negative_text, &separate_refs, 0.5, negative)
+                .unwrap();
+            let shifted = prefix(&references, shift);
+            assert_eq!(unshifted.prefix_len(), negative.prefix_len());
+            assert_eq!(unshifted.num_blocks(), model.num_blocks());
+            for block in 0..model.num_blocks() {
+                let (k, v) = unshifted.layer(block).unwrap();
+                let (sk, sv) = separate.layer(block).unwrap();
+                // Equal up to the GEMM's row-count-dependent blocking: the separate run
+                // projects prefix and target rows in one matmul.
+                for (name, got, want) in [
+                    ("k", k, sk),
+                    ("v", v, sv),
+                    ("shifted v", shifted.layer(block).unwrap().1, sv),
+                ] {
+                    let diff = max_diff(got, want);
+                    assert!(diff < 1e-5, "case {case} block {block}: {name} {diff}");
+                }
+            }
+
+            let guide = NagGuide {
+                prefix: &shifted,
+                config: &config,
+            };
+            let joint = |target: &Tensor, sigma, nag| {
+                let images = images(target);
+                let refs: Vec<&Tensor> = images.iter().collect();
+                model
+                    .run_joint_pag_planned(
+                        &text,
+                        &refs,
+                        sigma,
+                        positive,
+                        Ops::Fused,
+                        None,
+                        nag,
+                        plan,
+                        None,
+                        &cancel,
+                        Trace(None),
+                    )
+                    .unwrap()
+            };
+
+            // NAG off is the ordinary forward, bit for bit.
+            let ordinary = joint(&targets[0], sigmas[0], None);
+            let want = {
+                let images = images(&targets[0]);
+                let refs: Vec<&Tensor> = images.iter().collect();
+                model
+                    .forward_joint(&text, &refs, sigmas[0], positive)
+                    .unwrap()
+            };
+            assert_eq!(bits(&ordinary), bits(&want), "case {case}: NAG off");
+
+            // Prefill, extract and cached decode agree with NAG on.
+            let guided = joint(&targets[0], sigmas[0], Some(guide));
+            assert!(
+                max_diff(&guided, &ordinary) > 1e-4,
+                "case {case}: NAG must change the velocity"
+            );
+            let first_images = images(&targets[0]);
+            let first_refs: Vec<&Tensor> = first_images.iter().collect();
+            let (extracted, cache, _) = model
+                .extract_counted_planned(
+                    &text,
+                    &first_refs,
+                    sigmas[0],
+                    positive,
+                    Some(guide),
+                    plan,
+                    None,
+                    &cancel,
+                )
+                .unwrap();
+            assert_eq!(bits(&extracted), bits(&guided), "case {case}: extract");
+            for (target, sigma) in targets.iter().zip(sigmas).skip(1) {
+                let prefill = joint(target, sigma, Some(guide));
+                let (cached, tokens) = model
+                    .cached_counted_pag_planned(
+                        target,
+                        sigma,
+                        &cache,
+                        None,
+                        Some(guide),
+                        plan,
+                        None,
+                        &cancel,
+                    )
+                    .unwrap();
+                assert_eq!(tokens, 8);
+                let diff = max_diff(&cached, &prefill);
+                assert!(
+                    diff < 1e-5,
+                    "case {case} sigma {sigma}: cached vs prefill {diff}"
+                );
+            }
+            // PAG and NAG never guide one forward.
+            assert!(model
+                .cached_counted_pag_planned(
+                    &targets[1],
+                    sigmas[1],
+                    &cache,
+                    Some(&vec![true; model.num_blocks()]),
+                    Some(guide),
+                    plan,
+                    None,
+                    &cancel,
+                )
+                .is_err());
+
+            if edit {
+                // The negative prefix reads the references: another one changes the guidance.
+                let other = prefix(&[&ref_b], shift);
+                let other_guided = joint(
+                    &targets[0],
+                    sigmas[0],
+                    Some(NagGuide {
+                        prefix: &other,
+                        config: &config,
+                    }),
+                );
+                assert!(
+                    max_diff(&other_guided, &guided) > 1e-6,
+                    "the negative branch must see the references"
+                );
+            }
+
+            // The denoise loop: cached and prefill agree with NAG on; only the positive branch
+            // is evaluated.
+            let denoise = |kv_cache| {
+                let reference_latents: Vec<Tensor> =
+                    references.iter().map(|r| (*r).clone()).collect();
+                let mut report = DenoiseReport::default();
+                let out = denoise_reported_with_nag(
+                    DenoiseInputs {
+                        transformer: &model,
+                        sigmas: &[1.0, 0.6, 0.3, 0.0],
+                        latents: targets[0].clone(),
+                        prompt_embeds: &text,
+                        negative_embeds: None,
+                        true_cfg_scale: 1.0,
+                        width: 64,
+                        height: 32,
+                        sampler: None,
+                        seed: 7,
+                        cancel: &cancel,
+                        references: edit.then(|| ReferenceConditioning {
+                            latents: &reference_latents,
+                            layout: positive,
+                            negative_layout: None,
+                        }),
+                        kv_cache,
+                    },
+                    guide,
+                    &mut report,
+                    &mut |_| {},
+                )
+                .unwrap();
+                (out, report)
+            };
+            let (on, on_report) = denoise(KvCacheMode::On);
+            let (off, off_report) = denoise(KvCacheMode::Off);
+            assert_eq!(on_report.kv_cache, KvCachePath::Cached);
+            assert_eq!(off_report.kv_cache, KvCachePath::Prefill);
+            for report in [&on_report, &off_report] {
+                assert_eq!(report.evaluations.len(), 3);
+                assert!(report
+                    .evaluations
+                    .iter()
+                    .all(|e| e.branch == PromptBranch::Positive));
+            }
+            let diff = max_diff(&on, &off);
+            assert!(diff < 1e-5, "case {case}: denoise cached vs prefill {diff}");
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::nag_negative_prefix_cached_and_prefill_agree");
+    }
+
+    /// SW-7520 AC3 on the cached decode of a real block: a perturbed block's attention through the
+    /// shared op is `to_out(to_v(x))` — the removed private early return — bit for bit, and the
+    /// prefill's perturbed target rows are `to_out` of the bypassed values.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn pag_cached_bypass_is_the_removed_private_projection() {
+        let model = tiny_dit();
+        let cfg = model.config().clone();
+        let attn = &model.train_blocks().unwrap()[0].attn;
+        let mk = |dims: &[usize], seed: usize| -> Tensor {
+            let n: usize = dims.iter().product();
+            let vals: Vec<f32> = (0..n)
+                .map(|i| (((i * 23 + seed * 41) % 97) as f32 / 97.0) - 0.5)
+                .collect();
+            Tensor::from_vec(vals, dims, &Device::Cpu).unwrap()
+        };
+        let layout = JointLayout::text_to_image(5, 2, 2);
+        let (cos, sin) = model.rope(&layout).unwrap();
+        let x = mk(&[1, 4, cfg.inner_dim()], 1);
+        let heads = cfg.num_attention_heads;
+        let hd = cfg.attention_head_dim;
+        let (ck, cv) = (mk(&[1, heads, 5, hd], 2), mk(&[1, heads, 5, hd], 3));
+        let target_cos = cos.narrow(0, 5, 4).unwrap();
+        let target_sin = sin.narrow(0, 5, 4).unwrap();
+        let got = attn
+            .forward_cached(
+                &x,
+                &target_cos,
+                &target_sin,
+                &ck,
+                &cv,
+                Ops::Fused,
+                default_attention_plan(),
+                TargetGuidance::Perturbed,
+            )
+            .unwrap();
+        let old = attn
+            .to_out
+            .forward(&attn.to_v.forward(&x).unwrap())
+            .unwrap();
+        assert_eq!(bits(&got), bits(&old));
+
+        // The joint prefill: the target rows of a perturbed block read `to_v` of themselves.
+        let joint = mk(&[1, 9, cfg.inner_dim()], 4);
+        let perturbed = attn
+            .forward_prefill(
+                &joint,
+                &cos,
+                &sin,
+                &layout.prefix_segments(),
+                5,
+                Ops::Fused,
+                default_attention_plan(),
+                None,
+                TargetGuidance::Perturbed,
+            )
+            .unwrap();
+        let ordinary = attn
+            .forward_prefill(
+                &joint,
+                &cos,
+                &sin,
+                &layout.prefix_segments(),
+                5,
+                Ops::Fused,
+                default_attention_plan(),
+                None,
+                TargetGuidance::Ordinary,
+            )
+            .unwrap();
+        assert_eq!(
+            bits(&perturbed.narrow(1, 0, 5).unwrap()),
+            bits(&ordinary.narrow(1, 0, 5).unwrap())
+        );
+        let target_v = attn
+            .to_out
+            .forward(&attn.to_v.forward(&joint.narrow(1, 5, 4).unwrap()).unwrap())
+            .unwrap();
+        let diff = (perturbed.narrow(1, 5, 4).unwrap() - target_v)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(diff < 1e-5, "perturbed target rows {diff}");
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::pag_cached_bypass_is_the_removed_private_projection");
     }
 }
 

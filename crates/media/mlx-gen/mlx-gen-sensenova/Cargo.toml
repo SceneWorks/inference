@@ -15,6 +15,8 @@ mlx-gen = { path = ".." }
 mlx-rs = { workspace = true }
 # config.json parsing (matches the sdxl/wan/ltx/flux2 provider convention: serde_json::Value, no derive).
 serde_json = { workspace = true }
+# The NAG capability both SenseNova providers declare (`gen_core_family::sensenova_u1`).
+sceneworks-gen-core-family = { workspace = true }
 sha2 = { workspace = true }
 # Link-time self-registration of the `Generator` into the core registry (sc-3194).
 # The shared on-device decode primitives (KV cache + sampler + RoPE). The dual-path AR runtime
@@ -46,4 +48,4 @@ name = "integration"
 path = "tests/main.rs"
 
 [features]
-model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-llm/model-inference-proof"]
+model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-llm/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof"]

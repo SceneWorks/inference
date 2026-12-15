@@ -95,6 +95,7 @@ pub mod sd3_encoder_artifacts;
 pub mod sd3_request;
 pub mod sdxl_ldm;
 pub mod seedvr2_video;
+pub mod sensenova_u1;
 pub mod svd;
 
 pub use sd3_encoder_artifacts::{

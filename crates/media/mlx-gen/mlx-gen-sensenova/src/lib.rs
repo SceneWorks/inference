@@ -66,7 +66,10 @@ pub use model::{
     descriptor, descriptor_fast, load, load_fast, load_runtime, load_runtime_fast, SenseNova, CELL,
     MODEL_ID, MODEL_ID_FAST,
 };
-pub use qwen3::{KvCache, Path, Qwen3Backbone};
+pub use qwen3::{
+    nag_cached_prefix_layout, shifted_temporal, KvCache, NagGuide, NegativePrefix, Path,
+    Qwen3Backbone,
+};
 pub use runtime::{Sampler, ThinkRollout};
 pub use t2i::{
     compile_interleave_conditional_plan, compile_interleave_conditional_plan_from_shape,
