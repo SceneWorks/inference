@@ -22,7 +22,7 @@
 //!
 //! NAG replaces classifier-free guidance: every route declares CFG off at `guidance == 1.0`.
 
-use gen_core::nag::{NagLayout, NagSpan};
+use gen_core::nag::{NagLayout, NagRole, NagSpan};
 use gen_core::{NagCapability, NagWorkspace, Result};
 
 /// UMT5-XXL caption rows per prompt; Wan pads every caption to this length.
@@ -108,10 +108,40 @@ pub fn scail2_query_spans(
     spans
 }
 
+/// The declared query rows of the row window `start..start + len` of a stream whose rows are
+/// `queries`, for a backend that runs the query path in row blocks. A window without a guided row
+/// returns `None`: every row in it keeps the positive result.
+pub fn cross_layout_window(
+    queries: &[NagSpan],
+    start: usize,
+    len: usize,
+    positive: usize,
+    negative: usize,
+) -> Result<Option<NagLayout>> {
+    let end = start.saturating_add(len);
+    let mut window: Vec<NagSpan> = Vec::new();
+    let mut offset = 0usize;
+    for span in queries {
+        let lo = offset.max(start);
+        let hi = offset.saturating_add(span.rows).min(end);
+        if lo < hi {
+            window.push(NagSpan {
+                role: span.role,
+                rows: hi - lo,
+            });
+        }
+        offset = offset.saturating_add(span.rows);
+    }
+    if !window.iter().any(|span| span.role == NagRole::Target) {
+        return Ok(None);
+    }
+    cross_layout(&window, positive, negative).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gen_core::nag::{NagBranch, NagOutput, NagRole};
+    use gen_core::nag::{NagBranch, NagOutput};
     use gen_core::{resolve_nag, NagConfig};
 
     #[test]
@@ -210,5 +240,23 @@ mod tests {
         assert_eq!(layout.query_rows(), 8 + 12 + 6);
         assert_eq!(layout.target_rows(), 8);
         assert_eq!(layout.query_ranges(NagBranch::Negative), vec![12..20]);
+    }
+
+    #[test]
+    fn query_windows_keep_their_rows_roles() {
+        // [8 reference | 4 history | 8 generated | 6 pose] in row blocks of 10.
+        let spans = scail2_query_spans(8, 3, 4, 1, 6);
+        assert_eq!(cross_layout_window(&spans, 0, 10, 5, 3).unwrap(), None);
+        let second = cross_layout_window(&spans, 10, 10, 5, 3).unwrap().unwrap();
+        assert_eq!(second.query_rows(), 10);
+        assert_eq!(second.query_ranges(NagBranch::Negative), vec![2..10]);
+        assert_eq!(second.key_ranges(NagBranch::Negative), vec![5..8]);
+        let tail = cross_layout_window(&spans, 20, 10, 5, 3).unwrap();
+        assert_eq!(tail, None, "the ragged pose tail has no guided row");
+        // One window over everything is the whole layout.
+        assert_eq!(
+            cross_layout_window(&spans, 0, 26, 5, 3).unwrap().unwrap(),
+            cross_layout(&spans, 5, 3).unwrap()
+        );
     }
 }
