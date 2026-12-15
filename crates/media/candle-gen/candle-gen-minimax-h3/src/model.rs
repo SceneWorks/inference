@@ -829,7 +829,9 @@ pub(crate) fn conditioner_forward(
             )),
         }?;
         // The prompt encoding's progress events bound the encoder's work, not its launch.
-        context.device().synchronize()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(context.device().clone()),
+        )?;
         Ok(context)
     })
 }
