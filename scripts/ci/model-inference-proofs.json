@@ -67781,10 +67781,21 @@
       "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/nag_render_real_weights.rs::nag_render_real_weights::h3_image_text_to_image_render",
       "requirements": [
         {
-          "slot": "h3-image-dit-weights",
+          "slot": "h3-image-q4-dit-shards",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::new"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "h3-q4-text-encoder-weights",
           "role": "model-weights",
           "readers": [
-            "candle-gen::Weights::from_files"
+            "candle-gen::Weights::from_files_filtered_host_packed"
           ],
           "minimum_collections": 1,
           "minimum_items": 1,
@@ -67867,10 +67878,21 @@
       "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/nag_render_real_weights.rs::nag_render_real_weights::h3_image_nag_text_to_image_render",
       "requirements": [
         {
-          "slot": "h3-image-dit-weights",
+          "slot": "h3-image-q4-dit-shards",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::new"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "h3-q4-text-encoder-weights",
           "role": "model-weights",
           "readers": [
-            "candle-gen::Weights::from_files"
+            "candle-gen::Weights::from_files_filtered_host_packed"
           ],
           "minimum_collections": 1,
           "minimum_items": 1,
@@ -67953,10 +67975,10 @@
       "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/nag_render_real_weights.rs::nag_render_real_weights::h3_image_edit_render",
       "requirements": [
         {
-          "slot": "h3-image-dit-weights",
-          "role": "model-weights",
+          "slot": "h3-image-q4-dit-shards",
+          "role": "tensor-input",
           "readers": [
-            "candle-gen::Weights::from_files"
+            "candle-core::safetensors::MmapedSafetensors::new"
           ],
           "minimum_collections": 1,
           "minimum_items": 1,
@@ -67964,7 +67986,18 @@
           "scope": "case"
         },
         {
-          "slot": "h3-image-vae-decode-weights",
+          "slot": "h3-q4-text-encoder-weights",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::Weights::from_files_filtered_host_packed"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "h3-image-vae-encode-decode-weights",
           "role": "model-weights",
           "readers": [
             "candle-gen::Weights::from_files_filtered"
@@ -67975,10 +68008,10 @@
           "scope": "case"
         },
         {
-          "slot": "h3-image-vae-encode-weights",
+          "slot": "h3-q4-vision-tower-weights",
           "role": "model-weights",
           "readers": [
-            "candle-gen::Weights::from_files_filtered"
+            "candle-llm::models::qwen35_vision::Qwen35VisionWeights::open"
           ],
           "minimum_collections": 1,
           "minimum_items": 1,
@@ -68050,10 +68083,10 @@
       "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/nag_render_real_weights.rs::nag_render_real_weights::h3_image_nag_edit_render",
       "requirements": [
         {
-          "slot": "h3-image-dit-weights",
-          "role": "model-weights",
+          "slot": "h3-image-q4-dit-shards",
+          "role": "tensor-input",
           "readers": [
-            "candle-gen::Weights::from_files"
+            "candle-core::safetensors::MmapedSafetensors::new"
           ],
           "minimum_collections": 1,
           "minimum_items": 1,
@@ -68061,7 +68094,18 @@
           "scope": "case"
         },
         {
-          "slot": "h3-image-vae-decode-weights",
+          "slot": "h3-q4-text-encoder-weights",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::Weights::from_files_filtered_host_packed"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "h3-image-vae-encode-decode-weights",
           "role": "model-weights",
           "readers": [
             "candle-gen::Weights::from_files_filtered"
@@ -68072,10 +68116,10 @@
           "scope": "case"
         },
         {
-          "slot": "h3-image-vae-encode-weights",
+          "slot": "h3-q4-vision-tower-weights",
           "role": "model-weights",
           "readers": [
-            "candle-gen::Weights::from_files_filtered"
+            "candle-llm::models::qwen35_vision::Qwen35VisionWeights::open"
           ],
           "minimum_collections": 1,
           "minimum_items": 1,
