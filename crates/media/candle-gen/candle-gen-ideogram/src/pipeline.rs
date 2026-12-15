@@ -1741,7 +1741,9 @@ impl Packing {
 
     /// `[text, references, image]` followed by `negative_text` rows of a NAG negative caption
     /// (SW-7519). Its positions restart at the origin, as they would alone, and it shares the
-    /// sample's segment, so the packed segment mask covers both prompt branches.
+    /// sample's segment, so the packed segment mask covers both prompt branches. The output image
+    /// sits at a fixed offset, so the guided rows read each caption at the offset of a separate run.
+    /// Shared references keep the positions the positive caption gives them (they appear once).
     fn with_negative_text(
         num_text: usize,
         references: &[[i32; 3]],

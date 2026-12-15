@@ -566,6 +566,8 @@ pub(crate) fn render(
     let num_text = text.shape()[1] as usize;
     let mut positions = packed_position_ids(plan, num_text, grid_h, grid_w);
     if let Some((_, negative)) = nag {
+        // The negative caption restarts at the origin, as it would alone: the output image sits at a
+        // fixed offset. Shared references keep the positive caption's positions. Mirrors Candle.
         positions.extend((0..negative.shape()[1]).map(|i| [i; 3]));
     }
     let attention_plan = dit_attention_plan(options.attention_plan, positions.len(), &req.cancel);
