@@ -1501,18 +1501,41 @@ pub fn encode_conditioning(
     negative_prompt: Option<&str>,
     guidance: f32,
 ) -> Result<SanaConditioning> {
+    encode_conditioning_with_nag(
+        text_encoder,
+        sprint,
+        prompt,
+        negative_prompt,
+        guidance,
+        None,
+    )
+}
+
+/// [`encode_conditioning`] plus the NAG negative caption ([`encode_nag_caption`]), encoded BEFORE
+/// the single selected-output boundary so every caption of the request — positive, CFG uncond and
+/// NAG negative — is materialized by one text quantum.
+pub(crate) fn encode_conditioning_with_nag(
+    text_encoder: &SanaTextEncoder,
+    sprint: bool,
+    prompt: &str,
+    negative_prompt: Option<&str>,
+    guidance: f32,
+    nag: Option<&mlx_gen::gen_core::NagConfig>,
+) -> Result<SanaConditioning> {
+    let cfg_on = !sprint && guidance > 1.0;
     let (cond, cond_mask) = text_encoder.encode_with_mask(prompt)?;
-    let uncond = if !sprint && guidance > 1.0 {
+    let uncond = if cfg_on {
         let (u, um) = text_encoder.encode_with_mask(negative_prompt.unwrap_or(""))?;
         Some((u, um))
     } else {
         None
     };
+    let nag = encode_nag_caption(text_encoder, nag, cfg_on)?;
     let conditioning = SanaConditioning {
         cond,
         cond_mask,
         uncond,
-        nag: None,
+        nag,
     };
     materialize_conditioning_if_retired(&conditioning)?;
     Ok(conditioning)
@@ -2396,7 +2419,7 @@ mod tests {
     }
 
     fn check_registered_mask_routes(source: &str) -> Result<()> {
-        let encode = braced_item(source, "pub fn encode_conditioning(");
+        let encode = braced_item(source, "pub(crate) fn encode_conditioning_with_nag(");
         if encode
             .matches("text_encoder.encode_with_mask(prompt)?")
             .count()

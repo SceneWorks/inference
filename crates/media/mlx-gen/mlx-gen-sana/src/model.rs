@@ -43,9 +43,7 @@ use mlx_gen::{
 
 use crate::config::{DcAeConfig, SanaTransformerConfig};
 use crate::dc_ae::{DcAeDecoder, DcAeEncoder};
-use crate::pipeline::{
-    encode_conditioning, SanaConditioning, SanaGenerateRequest, SanaHeavy, DEFAULT_GUIDANCE,
-};
+use crate::pipeline::{SanaConditioning, SanaGenerateRequest, SanaHeavy, DEFAULT_GUIDANCE};
 use crate::text_encoder::SanaTextEncoder;
 use crate::transformer::SanaTransformer;
 use mlx_gen::StagedHeavy;
@@ -1111,21 +1109,16 @@ impl Sana {
         // `encode_with_mask`).
         // NAG: the negative prompt guides the caption cross-attention instead of an uncond forward.
         let nag = self.descriptor.capabilities.resolve_nag(req)?;
-        let cfg_on = !self.sprint && guidance > 1.0;
         let encode = |text_encoder: &SanaTextEncoder| {
             let encode_fn = || {
-                let mut conditioning = encode_conditioning(
+                crate::pipeline::encode_conditioning_with_nag(
                     text_encoder,
                     self.sprint,
                     &req.prompt,
                     req.negative_prompt.as_deref(),
                     guidance,
-                )?;
-                conditioning.nag = crate::pipeline::encode_nag_caption(text_encoder, nag, cfg_on)?;
-                if conditioning.nag.is_some() {
-                    crate::pipeline::materialize_conditioning_if_retired(&conditioning)?;
-                }
-                Ok(conditioning)
+                    nag,
+                )
             };
             match run {
                 Some(run) => run.encode(encode_fn),

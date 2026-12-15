@@ -86,7 +86,6 @@ const RES_MIN: u32 = 512;
 /// max_size), so the guard is unreachable via the normal path. See [`crate::rope`].
 pub(crate) const RES_MAX: u32 = 1536;
 
-/// Primary typed route declaration for a Candle Anima variant (`SW-6979`, `REG-1`).
 /// Extra activation geometry of NAG on the Cosmos-Predict2 DiT text cross-attention: the 2048-wide
 /// trunk with its 8192-wide MLP, the 512-token, 1024-wide conditioner output, and one token per 16
 /// pixels (VAE ×8, patch 2). Mirrors `mlx-gen-anima`.
@@ -106,6 +105,7 @@ pub fn anima_nag_capability(variant: Variant) -> gen_core::NagCapability {
         .with_workspace(ANIMA_NAG_WORKSPACE)
 }
 
+/// Primary typed route declaration for a Candle Anima variant (`SW-6979`, `REG-1`).
 pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
     let (route_label, bindings) = match variant {
         Variant::Base => (

@@ -717,10 +717,13 @@ impl Block {
         read_bytes: u64,
         nag: Option<&AnimaNag>,
     ) -> Result<Array> {
+        // NAG widens the text cross-attention's key axis by the negative caption's tokens
+        // (`[positive ‖ negative]`), so the quantum prices both.
+        let context_tokens = encoder.shape()[1] + nag.map_or(0, |n| n.negative.shape()[1]);
         let scratch = self.quantum_scratch(
             hidden.shape()[0],
             tokens,
-            encoder.shape()[1],
+            context_tokens,
             plan,
             block_element_bytes(hidden, rope.0),
             read_bytes,
