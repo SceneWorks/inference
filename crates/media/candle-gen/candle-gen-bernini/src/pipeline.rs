@@ -50,7 +50,8 @@ use gen_core_family::bernini_plan::{
 use crate::components::RendererComponents;
 use crate::config::{BerniniKnobs, Defaults, Mode};
 use crate::forward::{
-    guided_velocity, num_momentum_buffers, GuidanceParams, PackedForward, VitGuidanceParams,
+    guided_velocity, nag_conditional_velocity, num_momentum_buffers, GuidanceParams, PackedForward,
+    PackedNag, VitGuidanceParams,
 };
 use crate::guidance::MomentumBuffer;
 use crate::latent_dims;
@@ -117,13 +118,12 @@ pub(crate) fn route_renderer() -> gen_core::RouteRecord {
                 requires_sigma_shift: false,
                 supports_h3_image_sampler: false,
             },
-            // No `with_nag`: the text cross-attention runs inside the shared Wan DiT
-            // (`WanTransformer::forward_packed`), which has no NAG-guided cross-attention seam yet.
-            // Request validation therefore refuses an active NAG request (typed `Unsupported`) before
-            // any weight access; see `nag_refusal_tests` in `lib.rs`.
+            // NAG (SW-7522) through the shared Bernini declaration: the packed target rows of the
+            // text cross-attention are guided, every guidance mode collapses to its conditioned pass.
             denoiser: gen_core::ModelBinding::family_driver(
                 gen_core::FamilyDriverSpec::new(stage2_driver_support("candle_bernini_renderer"))
-                    .with_expert_switching(),
+                    .with_expert_switching()
+                    .with_nag(gen_core_family::wan_nag::bernini_nag_capability()),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("wan_z16_vae"),
@@ -798,12 +798,21 @@ impl BerniniRenderer {
             }
         }
 
+        // NAG (SW-7522): resolved through the declared capability, so an active request already ran
+        // CFG off at validation. `None` (absent, `phi` 0 or `alpha` 0) is the unchanged path.
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
+
         // --- Text encode (pos + neg) once; project to each expert's context (per-expert embedder) ---
+        // The negative context is the CFG negative caption, or under NAG the NAG negative caption (the
+        // collapsed single pass never reads a CFG negative, so none is encoded).
         let (pos, neg) = candle_gen::gen_core::with_prompt_encoding(
             on_progress,
             || -> std::result::Result<_, candle_gen::CandleError> {
                 let pos = self.encode(comps, &req.prompt)?;
-                let neg_prompt = req.negative_prompt.as_deref().unwrap_or(NEGATIVE_FALLBACK);
+                let neg_prompt = match &nag {
+                    Some(config) => config.negative_prompt.as_str(),
+                    None => req.negative_prompt.as_deref().unwrap_or(NEGATIVE_FALLBACK),
+                };
                 let neg = self.encode(comps, neg_prompt)?;
                 Ok((pos, neg))
             },
@@ -851,6 +860,7 @@ impl BerniniRenderer {
             videos: &'a [Tensor],
             images: &'a [Tensor],
             base_guidance: &'a GuidanceParams,
+            nag: Option<&'a gen_core::NagConfig>,
         }
 
         impl BerniniStage2Forward for RendererStage2Forward<'_> {
@@ -869,6 +879,29 @@ impl BerniniRenderer {
                     BerniniExpert::High => (&self.comps.high, self.high_pos, self.high_neg),
                     BerniniExpert::Low => (&self.comps.low, self.low_pos, self.low_neg),
                 };
+                if let Some(config) = self.nag {
+                    // The NAG parameters themselves are the request's, receipted as `report.nag`.
+                    candle_gen::execution::policy(
+                        "bernini_renderer_nag",
+                        serde_json::json!({
+                            "mode": format!("{:?}", self.mode), "low_expert": switched_to_low
+                        }),
+                    );
+                    return nag_conditional_velocity(
+                        self.pf,
+                        self.mode,
+                        dit,
+                        latent,
+                        self.videos,
+                        self.images,
+                        timestep,
+                        ctx_pos,
+                        PackedNag {
+                            negative: ctx_neg,
+                            config,
+                        },
+                    );
+                }
                 let g = omegas.to_guidance(self.base_guidance);
                 candle_gen::execution::policy(
                     "bernini_renderer_guidance",
@@ -905,7 +938,12 @@ impl BerniniRenderer {
             &init_noise,
             base_omegas,
             render_plan.omega_scale,
-            num_momentum_buffers(mode),
+            // The collapsed NAG pass runs no APG, so it carries no momentum.
+            if nag.is_some() {
+                0
+            } else {
+                num_momentum_buffers(mode)
+            },
             Defaults::MOMENTUM,
             seed,
             &req.cancel,
@@ -921,6 +959,7 @@ impl BerniniRenderer {
                 videos: &videos,
                 images: &images,
                 base_guidance: &base_guidance,
+                nag,
             },
         )?;
 
@@ -1042,6 +1081,20 @@ impl Generator for BerniniRenderer {
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
         crate::components::capture_renderer_execution(self, req, on_progress, self.adapters.len())
+    }
+
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let mut report = gen_core::GenerationReport::from_output(self.generate(req, on_progress)?);
+        report.nag = gen_core_family::wan_nag::bernini_nag_report(
+            &self.descriptor,
+            req,
+            self.render_plan(req)?.steps,
+        )?;
+        Ok(report)
     }
 
     fn generate(

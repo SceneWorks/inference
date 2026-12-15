@@ -1,6 +1,6 @@
 //! Normalized Attention Guidance (NAG) on the Wan video DiTs, shared by the MLX and Candle providers
-//! of Wan 2.2 TI2V-5B, the Wan 2.2 A14B T2V/I2V pair, Wan-VACE, Wan 2.2 VACE-Fun A14B and SCAIL-2
-//! (SW-7522).
+//! of Wan 2.2 TI2V-5B, the Wan 2.2 A14B T2V/I2V pair, Wan-VACE, Wan 2.2 VACE-Fun A14B, SCAIL-2 and
+//! the two Bernini routes (SW-7522, SW-7521).
 //!
 //! Every Wan block reads the prompt only through its text cross-attention, so NAG is the
 //! cross-attention form ([`gen_core::nag::NagLayout::cross`] generalised by [`cross_layout`]): the
@@ -14,6 +14,7 @@
 //! | A14B I2V | none: the image enters by channel concatenation, every token is generated |
 //! | VACE, VACE-Fun | the leading reference-image latent frames; the VACE control blocks run unguided |
 //! | SCAIL-2 | the reference-character, extra-character and driving-pose tokens, and the clean history frames of a continuation window |
+//! | Bernini renderer, full Bernini and Bernini Image | every packed source segment (reference images, video clips, the source video of an edit) ahead of the target |
 //!
 //! Image cross-attention (SCAIL-2's CLIP `k_img`/`v_img`) is a separate unguided call added after the
 //! guided text term, as the [`gen_core::nag`] table prescribes. The A14B experts each project the
@@ -23,7 +24,10 @@
 //! NAG replaces classifier-free guidance: every route declares CFG off at `guidance == 1.0`.
 
 use gen_core::nag::{NagLayout, NagSpan};
-use gen_core::{NagCapability, NagVideoRows, NagWorkspace, Result};
+use gen_core::{
+    GenerationRequest, ModelDescriptor, NagCapability, NagExecutionReport, NagVideoRows,
+    NagWorkspace, Result,
+};
 
 /// UMT5-XXL caption rows per prompt; Wan pads every caption to this length.
 pub const WAN_TEXT_TOKENS: u32 = 512;
@@ -119,6 +123,47 @@ pub const fn scail2_nag_capability() -> NagCapability {
 pub const fn krea_realtime_nag_capability(frames_per_block: u32) -> NagCapability {
     wan_nag_capability(1.0, WAN_14B_NAG_WORKSPACE)
         .with_video_rows(WAN_VIDEO_ROWS.with_max_guided_frames(frames_per_block))
+}
+
+/// Route default text guidance (`omega_txt`) of both Bernini routes.
+pub const BERNINI_DEFAULT_GUIDANCE: f32 = 4.0;
+
+/// NAG on the Bernini renderer and the full Bernini pipeline (which also serves Bernini Image as a
+/// one-frame request), declared by both routes on both backends. The DiT is a Wan2.2-A14B expert
+/// pair that reads the caption only through the text cross-attention; the experts never hold their
+/// negative context at the same time.
+///
+/// A Bernini request turns its multi-pass guidance off with `guidance == 1.0`, the same law as every
+/// Wan route. While NAG is active every renderer mode (`t2v`, `t2v_apg`, `v2v`, `v2v_chain`,
+/// `v2v_apg`, `r2v_apg`, `rv2v`) and every full-Bernini ViT mode (`vae_txt_vit[_wapg]`,
+/// `rv2v_wapg`, `r2v_wapg`, `v2v_apg`) runs only its fully conditioned pass, with NAG guiding the
+/// packed target rows; the image, video and target omegas and the APG momentum are not used.
+pub const fn bernini_nag_capability() -> NagCapability {
+    wan_nag_capability(BERNINI_DEFAULT_GUIDANCE, WAN_14B_NAG_WORKSPACE)
+}
+
+/// Query spans of one Bernini packed forward: the conditioning sources (reference image latents,
+/// video clips, the source video of an edit) are packed ahead of the target on the token axis and
+/// stay unguided; the target rows, last, are guided. A forward without sources is all target.
+pub fn bernini_packed_query_spans(source_rows: usize, target_rows: usize) -> Vec<NagSpan> {
+    [NagSpan::shared(source_rows), NagSpan::target(target_rows)]
+        .into_iter()
+        .filter(|span| span.rows > 0)
+        .collect()
+}
+
+/// The NAG receipt of a finished Bernini render on either route: the resolved controls and the
+/// executed denoise steps. `None` when the request runs without NAG (absent, `phi` 0 or `alpha` 0).
+pub fn bernini_nag_report(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+    steps: usize,
+) -> Result<Option<NagExecutionReport>> {
+    Ok(descriptor
+        .capabilities
+        .resolve_nag(req)?
+        .filter(|_| steps > 0)
+        .map(|config| config.execution_report(u32::try_from(steps).unwrap_or(u32::MAX))))
 }
 
 /// Query spans of a Wan video token stream: `frames` latent token frames of `frame_rows` tokens
@@ -296,6 +341,41 @@ mod tests {
                 0
             ))
         );
+    }
+
+    /// SW-7522 / SW-7521: both Bernini routes share one declaration: the route default `omega_txt`,
+    /// CFG off at 1.0, the 14B workspace and the Wan row law (a one-frame Bernini Image request is one
+    /// token frame). A packed forward guides only its trailing target rows.
+    #[test]
+    fn bernini_guides_only_the_packed_target_rows() {
+        let capability = bernini_nag_capability();
+        assert_eq!(capability.default_guidance, BERNINI_DEFAULT_GUIDANCE);
+        assert_eq!(capability.cfg_off_guidance, 1.0);
+        assert_eq!(capability.workspace, Some(WAN_14B_NAG_WORKSPACE));
+        assert_eq!(capability.video, Some(WAN_VIDEO_ROWS));
+        assert_eq!(WAN_VIDEO_ROWS.guided_token_frames(1), 1, "Bernini Image");
+        assert_eq!(WAN_VIDEO_ROWS.guided_token_frames(81), 21);
+
+        // Two reference-image segments of 16 rows, then a 32-row target.
+        let spans = bernini_packed_query_spans(32, 32);
+        assert_eq!(spans, vec![NagSpan::shared(32), NagSpan::target(32)]);
+        let layout = cross_layout(&spans, 512, 512).unwrap();
+        assert_eq!(layout.query_rows(), 64);
+        assert_eq!(layout.target_rows(), 32);
+        assert_eq!(layout.query_ranges(NagBranch::Positive), vec![0..64]);
+        assert_eq!(layout.query_ranges(NagBranch::Negative), vec![32..64]);
+        assert_eq!(
+            layout.outputs(),
+            vec![(NagOutput::Positive, 0..32), (NagOutput::Guided, 32..64)]
+        );
+        // No source: the plain cross layout over the target alone.
+        assert_eq!(bernini_packed_query_spans(0, 12), vec![NagSpan::target(12)]);
+        assert_eq!(
+            cross_layout(&bernini_packed_query_spans(0, 12), 512, 512).unwrap(),
+            NagLayout::cross(12, 512, 512).unwrap()
+        );
+        // Nothing to guide: no layout.
+        assert!(cross_layout(&bernini_packed_query_spans(8, 0), 512, 512).is_err());
     }
 
     #[test]

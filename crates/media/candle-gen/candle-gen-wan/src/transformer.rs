@@ -360,17 +360,19 @@ struct WanCrossNagRows {
 /// Normalized Attention Guidance on the Wan text cross-attention of one request (SW-7522): the
 /// negative prompt's projected context ([`WanTransformer::embed_text`] of the expert that runs) and
 /// the query rows. Only the [`NagSpan::target`] video rows are guided; [`NagSpan::shared`] rows
-/// (pinned conditioning frames, VACE reference frames) keep the positive result. Self-attention,
-/// the FFN and the time modulation never read the negative prompt.
+/// (pinned conditioning frames, VACE reference frames, Bernini's packed source segments) keep the
+/// positive result. Self-attention, the FFN and the time modulation never read the negative prompt.
 #[derive(Clone)]
-pub(crate) struct WanCrossNag {
+pub struct WanCrossNag {
     negative: Tensor,
     rows: Arc<WanCrossNagRows>,
 }
 
 impl WanCrossNag {
-    /// Declare NAG for a positive context of `positive_rows` rows (the padded UMT5 caption).
-    pub(crate) fn new(
+    /// Declare NAG for a positive context of `positive_rows` rows (the padded UMT5 caption, or the
+    /// padded prompt-embed stream of a Bernini planner): `negative` is the negative context projected
+    /// by the same expert ([`WanTransformer::embed_text`]) and `queries` the DiT token rows.
+    pub fn new(
         positive_rows: usize,
         negative: Tensor,
         queries: &[NagSpan],
@@ -1654,6 +1656,23 @@ impl WanTransformer {
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Tensor> {
+        self.forward_packed_nag(tokens, t, context, None, cos, sin)
+    }
+
+    /// [`forward_packed`](Self::forward_packed) with the request's NAG on every block's text
+    /// cross-attention (SW-7522): `nag` declares which packed rows are guided (the target segment)
+    /// and which stay unguided (the packed conditioning sources). The resident stack binds it on
+    /// every block's prepared text K/V, a block-streamed stack on each block as its window loads it.
+    /// `nag: None` is exactly [`forward_packed`](Self::forward_packed).
+    pub fn forward_packed_nag(
+        &self,
+        tokens: &Tensor,
+        t: f64,
+        context: &Tensor,
+        nag: Option<&WanCrossNag>,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Tensor> {
         if let Some(streamed) = &self.streamed_blocks {
             candle_gen::execution::runtime(tokens.device(), self.dtype);
             let (b, _l, _dim) = tokens.dims3()?;
@@ -1686,7 +1705,7 @@ impl WanTransformer {
                     Ok(Block::build(&self.cfg, src.pp("blocks").pp(idx))?)
                 },
                 |blk, cur_hidden, _kv, _ctx| {
-                    let kv = blk.prepare_cross_kv(context)?;
+                    let kv = blk.prepare_cross_kv_nag(context, nag)?;
                     Ok(blk.forward_prepared(&cur_hidden, &temb6, &kv, cos, sin)?)
                 },
             )
@@ -1701,6 +1720,10 @@ impl WanTransformer {
             return self.proj_out.forward(&normed);
         }
         let cross_kv = self.prepare_cross_kv(context)?;
+        let cross_kv = match nag {
+            Some(nag) => self.bind_cross_nag(cross_kv, nag)?,
+            None => cross_kv,
+        };
         self.forward_packed_prepared(tokens, t, &cross_kv, cos, sin)
     }
 
@@ -2373,6 +2396,159 @@ pub(crate) mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::nag_guides_only_target_video_rows_of_the_text_cross_attention");
+    }
+
+    /// SW-7522 / SW-7521: NAG on the packed forward the Bernini routes run, `[source | target]` on
+    /// the token axis with the target last (a one-frame reference image and a one-frame target: the
+    /// Bernini Image i2i shape). At one text cross-attention the source rows keep the positive-only
+    /// result and the target rows follow the two-branch oracle `(1 + phi) * positive - phi *
+    /// negative` (alpha 1, a tau that never clips). Through a one-block DiT, where no later
+    /// self-attention mixes the rows again, the source rows of the whole packed forward equal the
+    /// positive-only forward while the target rows move. An unbound packed forward is the plain
+    /// `forward_packed` bit for bit, the deferred (one-block window) stack binds NAG on every block it
+    /// loads, and a negative equal to the positive context reproduces the unguided forward.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_guides_only_the_packed_target_rows_of_forward_packed() {
+        let dev = Device::Cpu;
+        let cfg = tiny_cfg();
+        let config = NagConfig {
+            negative_prompt: "blurry".into(),
+            phi: 0.5,
+            tau: 20.0,
+            alpha: 1.0,
+        };
+        let positive = Tensor::randn(0f32, 1f32, (1, 3, cfg.dim), &dev).unwrap();
+        let negative = Tensor::randn(0f32, 1f32, (1, 5, cfg.dim), &dev).unwrap();
+        // One latent frame of 2x2 tokens each: four source rows, then four target rows.
+        let queries = gen_core_family::wan_nag::bernini_packed_query_spans(4, 4);
+        let nag = WanCrossNag::new(3, negative.clone(), &queries, config.clone()).unwrap();
+        let rows = |t: &Tensor, start: usize| t.narrow(1, start, 4).unwrap();
+        let dense = |cfg: &TransformerConfig, tensors: HashMap<String, Tensor>| {
+            WanTransformer::new(cfg, VarBuilder::from_tensors(tensors, DType::F32, &dev)).unwrap()
+        };
+
+        // One text cross-attention.
+        let tensors = tiny_dit_tensors(&cfg, &dev);
+        let dit = dense(&cfg, tensors.clone());
+        let block = &dit.blocks[0];
+        let hidden = Tensor::randn(0f32, 1f32, (1, 8, cfg.dim), &dev).unwrap();
+        let pos_kv = block.prepare_cross_kv(&positive).unwrap();
+        let neg_kv = block.prepare_cross_kv(&negative).unwrap();
+        let positive_only =
+            __model_proof_output!(block.attn2.forward_prepared(&hidden, &pos_kv, None)).unwrap();
+        let negative_only = block
+            .attn2
+            .forward_prepared(&hidden, &neg_kv, None)
+            .unwrap();
+        let mut guided_kv = block.prepare_cross_kv(&positive).unwrap();
+        block.bind_cross_nag(&mut guided_kv, &nag).unwrap();
+        let guided = block
+            .attn2
+            .forward_prepared(&hidden, &guided_kv, None)
+            .unwrap();
+        let oracle = ((&positive_only * 1.5).unwrap() - (&negative_only * 0.5).unwrap()).unwrap();
+        assert!(
+            tensor_max_abs_diff(&rows(&guided, 4), &rows(&oracle, 4)) < 1e-4,
+            "the target rows follow the two-branch oracle"
+        );
+        assert!(
+            tensor_max_abs_diff(&rows(&guided, 4), &rows(&positive_only, 4)) > 1e-3,
+            "NAG moves the target rows"
+        );
+        assert!(
+            tensor_max_abs_diff(&rows(&guided, 0), &rows(&positive_only, 0)) < 1e-5,
+            "the packed source rows keep the positive result"
+        );
+
+        // The packed sequence: the source with its source-id RoPE, then the target (id 0).
+        let source = Tensor::randn(0f32, 1f32, (1, 16, 1, 4, 4), &dev).unwrap();
+        let target = Tensor::randn(0f32, 1f32, (1, 16, 1, 4, 4), &dev).unwrap();
+        let (cos_t, sin_t) = WanRope::new(&cfg).cos_sin(1, 2, 2, &dev).unwrap();
+        let (cos_s, sin_s) = apply_source_id(&cos_t, &sin_t, 1.0, cfg.head_dim).unwrap();
+        let cos = Tensor::cat(&[&cos_s, &cos_t], 0).unwrap();
+        let sin = Tensor::cat(&[&sin_s, &sin_t], 0).unwrap();
+        let pack = |dit: &WanTransformer| {
+            let (s, _) = dit.patch_embed_tokens(&source).unwrap();
+            let (t, _) = dit.patch_embed_tokens(&target).unwrap();
+            Tensor::cat(&[&s, &t], 1).unwrap()
+        };
+        let timestep = 833.0;
+
+        // The whole packed DiT, resident and deferred.
+        let tokens = pack(&dit);
+        let plain = dit
+            .forward_packed(&tokens, timestep, &positive, &cos, &sin)
+            .unwrap();
+        let unbound = dit
+            .forward_packed_nag(&tokens, timestep, &positive, None, &cos, &sin)
+            .unwrap();
+        assert_eq!(
+            tensor_max_abs_diff(&unbound, &plain),
+            0.0,
+            "an unbound packed forward is the plain packed forward"
+        );
+        let resident = __model_proof_output!(dit.forward_packed_nag(
+            &tokens,
+            timestep,
+            &positive,
+            Some(&nag),
+            &cos,
+            &sin
+        ))
+        .unwrap();
+        assert!(
+            tensor_max_abs_diff(&rows(&resident, 4), &rows(&plain, 4)) > 1e-4,
+            "NAG moves the packed target rows"
+        );
+        let deferred = WanTransformer::new_deferred(
+            &cfg,
+            VarBuilder::from_tensors(tensors, DType::F32, &dev),
+            1,
+            candle_gen::gen_core::CancelFlag::new(),
+        )
+        .unwrap();
+        let streamed = with_dit_attn_scores_budget(Some(16), || {
+            deferred.forward_packed_nag(&tokens, timestep, &positive, Some(&nag), &cos, &sin)
+        })
+        .unwrap();
+        assert!(
+            tensor_max_abs_diff(&resident, &streamed) < 1e-4,
+            "the deferred stack binds NAG on every block it loads"
+        );
+        let neutral = WanCrossNag::new(3, positive.clone(), &queries, config).unwrap();
+        let neutral_out = dit
+            .forward_packed_nag(&tokens, timestep, &positive, Some(&neutral), &cos, &sin)
+            .unwrap();
+        assert!(
+            tensor_max_abs_diff(&neutral_out, &plain) < 1e-4,
+            "only the text cross-attention reads the negative context"
+        );
+
+        // One block: no later self-attention carries the guided target rows into the source rows.
+        let one_cfg = TransformerConfig {
+            num_layers: 1,
+            ..cfg
+        };
+        let one = dense(&one_cfg, tiny_dit_tensors(&one_cfg, &dev));
+        let one_tokens = pack(&one);
+        let one_plain = one
+            .forward_packed(&one_tokens, timestep, &positive, &cos, &sin)
+            .unwrap();
+        let one_guided = one
+            .forward_packed_nag(&one_tokens, timestep, &positive, Some(&nag), &cos, &sin)
+            .unwrap();
+        assert!(
+            tensor_max_abs_diff(&rows(&one_guided, 0), &rows(&one_plain, 0)) < 1e-5,
+            "the source rows of the packed forward are the positive-only forward"
+        );
+        assert!(
+            tensor_max_abs_diff(&rows(&one_guided, 4), &rows(&one_plain, 4)) > 1e-4,
+            "the target rows of the packed forward are guided"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::nag_guides_only_the_packed_target_rows_of_forward_packed");
     }
 
     /// SW-7440 (OPT-13 AC2): resident vs S+D+A+T optimized (`new_deferred` window=1 via

@@ -28,6 +28,13 @@ pub(crate) fn tiny_cfg() -> TransformerConfig {
 
 /// A randomly initialized tiny DiT that exercises packed geometry without real weights.
 pub(crate) fn tiny_dit(cfg: &TransformerConfig, dev: &Device) -> WanTransformer {
+    let vb = VarBuilder::from_tensors(tiny_dit_tensors(cfg, dev), DType::F32, dev);
+    WanTransformer::new(cfg, vb).unwrap()
+}
+
+/// The random tensors of [`tiny_dit`], keyed by their Wan checkpoint names (so a test can also save
+/// them and stream the same DiT block by block).
+pub(crate) fn tiny_dit_tensors(cfg: &TransformerConfig, dev: &Device) -> HashMap<String, Tensor> {
     let mut tensors: HashMap<String, Tensor> = HashMap::new();
     let mut put = |key: &str, shape: &[usize]| {
         tensors.insert(
@@ -76,6 +83,5 @@ pub(crate) fn tiny_dit(cfg: &TransformerConfig, dev: &Device) -> WanTransformer 
     put("proj_out.weight", &[cfg.out_channels * pt * ph * pw, d]);
     put("proj_out.bias", &[cfg.out_channels * pt * ph * pw]);
     put("scale_shift_table", &[1, 2, d]);
-    let vb = VarBuilder::from_tensors(tensors, DType::F32, dev);
-    WanTransformer::new(cfg, vb).unwrap()
+    tensors
 }
