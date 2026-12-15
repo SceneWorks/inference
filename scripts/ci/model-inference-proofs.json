@@ -67992,7 +67992,7 @@
     "package": "candle-gen-minimax-h3",
     "target": "integration",
     "target_kind": "test",
-    "fqn": "nag_render_real_weights::h3_image_nag_edit_full_render",
+    "fqn": "nag_render_real_weights::h3_image_nag_edit_render",
     "source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/nag_render_real_weights.rs",
     "execution_role": "direct",
     "backend": "candle-cuda",
@@ -68014,7 +68014,7 @@
       ]
     },
     "fixture_identity": "MiniMaxAI/MiniMax-H3-Image@492fd8c4 vae_diffusers/ and tokenizer/, SceneWorks/minimax-h3-image-mlx@6f62669b q4/transformer_diffusers/ and SceneWorks/minimax-h3-mlx@137ce668 q4/text_encoder/ and tests/fixtures/iris/dog.jpg cropped to 1024x1024, fixed seed 1234",
-    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/nag_render_real_weights.rs::nag_render_real_weights::h3_image_nag_edit_full_render plus crates/contracts/gen-core-testkit/src/nag_render.rs",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/nag_render_real_weights.rs::nag_render_real_weights::h3_image_nag_edit_render plus crates/contracts/gen-core-testkit/src/nag_render.rs",
     "required_environment": [
       "MINIMAX_H3_IMAGE_VAE",
       "MINIMAX_H3_IMAGE_TOKENIZER",
@@ -68040,111 +68040,14 @@
       }
     ],
     "device_witness": "Actual learned CUDA tensor boundaries of the completed render.",
-    "output_contract": "Exactly one 1024x1024 six-step q4 MiniMax-H3-Image one-reference edit render with default NAG, the negative prompt encoded with the reference (NegativeEdit::Full) (SW-7517). Retain the PNG, the raw RGB SHA-256, the NAG receipt, total and mean per-step denoise seconds, negative-encode seconds and peak memory; exact BODY and DEVICE.",
+    "output_contract": "Exactly one 1024x1024 six-step q4 MiniMax-H3-Image one-reference edit render with default NAG, the negative prompt encoded alone behind the positive caption's vision rows (SW-7517). Retain the PNG, the raw RGB SHA-256, the NAG receipt, total and mean per-step denoise seconds, negative-encode seconds and peak memory; exact BODY and DEVICE.",
     "output_artifacts": [
       "image.png",
       "metrics.json"
     ],
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/nag_render_real_weights.rs::nag_render_real_weights::h3_image_nag_edit_full_render",
-      "requirements": [
-        {
-          "slot": "h3-image-dit-weights",
-          "role": "model-weights",
-          "readers": [
-            "candle-gen::Weights::from_files"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        },
-        {
-          "slot": "h3-image-vae-decode-weights",
-          "role": "model-weights",
-          "readers": [
-            "candle-gen::Weights::from_files_filtered"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        },
-        {
-          "slot": "h3-image-vae-encode-weights",
-          "role": "model-weights",
-          "readers": [
-            "candle-gen::Weights::from_files_filtered"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        }
-      ]
-    }
-  },
-  {
-    "package": "candle-gen-minimax-h3",
-    "target": "integration",
-    "target_kind": "test",
-    "fqn": "nag_render_real_weights::h3_image_nag_edit_reuse_render",
-    "source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/nag_render_real_weights.rs",
-    "execution_role": "direct",
-    "backend": "candle-cuda",
-    "expected_devices": [
-      "candle-cuda"
-    ],
-    "cargo_features": [
-      "cuda",
-      "flash-attn",
-      "model-inference-proof"
-    ],
-    "cargo_target_metadata": {
-      "name": "integration",
-      "kind": [
-        "test"
-      ],
-      "crate_types": [
-        "bin"
-      ]
-    },
-    "fixture_identity": "MiniMaxAI/MiniMax-H3-Image@492fd8c4 vae_diffusers/ and tokenizer/, SceneWorks/minimax-h3-image-mlx@6f62669b q4/transformer_diffusers/ and SceneWorks/minimax-h3-mlx@137ce668 q4/text_encoder/ and tests/fixtures/iris/dog.jpg cropped to 1024x1024, fixed seed 1234",
-    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/nag_render_real_weights.rs::nag_render_real_weights::h3_image_nag_edit_reuse_render plus crates/contracts/gen-core-testkit/src/nag_render.rs",
-    "required_environment": [
-      "MINIMAX_H3_IMAGE_VAE",
-      "MINIMAX_H3_IMAGE_TOKENIZER",
-      "MINIMAX_H3_IMAGE_Q4_DIT",
-      "MINIMAX_H3_Q4_TEXT_ENCODER"
-    ],
-    "hub_snapshots": [
-      {
-        "environment": "MINIMAX_H3_IMAGE_VAE",
-        "pin": "MiniMaxAI/MiniMax-H3-Image@492fd8c4eca666f1085f57e30738c1e0d86b3439/vae_diffusers"
-      },
-      {
-        "environment": "MINIMAX_H3_IMAGE_TOKENIZER",
-        "pin": "MiniMaxAI/MiniMax-H3-Image@492fd8c4eca666f1085f57e30738c1e0d86b3439/tokenizer"
-      },
-      {
-        "environment": "MINIMAX_H3_IMAGE_Q4_DIT",
-        "pin": "SceneWorks/minimax-h3-image-mlx@6f62669b919bccdbf51b08c696fbb84542000a87/q4/transformer_diffusers"
-      },
-      {
-        "environment": "MINIMAX_H3_Q4_TEXT_ENCODER",
-        "pin": "SceneWorks/minimax-h3-mlx@137ce668c55a20bc0935fd1cf2a3de8448abb7f4/q4/text_encoder"
-      }
-    ],
-    "device_witness": "Actual learned CUDA tensor boundaries of the completed render.",
-    "output_contract": "Exactly one 1024x1024 six-step q4 MiniMax-H3-Image one-reference edit render with default NAG, the negative prompt encoded alone after the positive caption's vision rows (NegativeEdit::ReuseVision) (SW-7517). Retain the PNG, the raw RGB SHA-256, the NAG receipt, total and mean per-step denoise seconds, negative-encode seconds and peak memory; exact BODY and DEVICE.",
-    "output_artifacts": [
-      "image.png",
-      "metrics.json"
-    ],
-    "input_contract": {
-      "fixture_kind": "external",
-      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/nag_render_real_weights.rs::nag_render_real_weights::h3_image_nag_edit_reuse_render",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/nag_render_real_weights.rs::nag_render_real_weights::h3_image_nag_edit_render",
       "requirements": [
         {
           "slot": "h3-image-dit-weights",
@@ -213577,7 +213480,7 @@
     "package": "mlx-gen-minimax-h3",
     "target": "integration",
     "target_kind": "test",
-    "fqn": "nag_render_real_weights::h3_image_nag_edit_full_render",
+    "fqn": "nag_render_real_weights::h3_image_nag_edit_render",
     "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/nag_render_real_weights.rs",
     "execution_role": "direct",
     "backend": "mlx",
@@ -213597,7 +213500,7 @@
       ]
     },
     "fixture_identity": "MiniMaxAI/MiniMax-H3-Image@492fd8c4 vae_diffusers/ and tokenizer/, SceneWorks/minimax-h3-image-mlx@6f62669b q4/transformer_diffusers/ and SceneWorks/minimax-h3-mlx@137ce668 q4/text_encoder/ and tests/fixtures/iris/dog.jpg cropped to 1024x1024, fixed seed 1234",
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/nag_render_real_weights.rs::nag_render_real_weights::h3_image_nag_edit_full_render plus crates/contracts/gen-core-testkit/src/nag_render.rs",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/nag_render_real_weights.rs::nag_render_real_weights::h3_image_nag_edit_render plus crates/contracts/gen-core-testkit/src/nag_render.rs",
     "required_environment": [
       "MINIMAX_H3_IMAGE_VAE",
       "MINIMAX_H3_IMAGE_TOKENIZER",
@@ -213623,87 +213526,14 @@
       }
     ],
     "device_witness": "Actual selected MLX execution stream readback after the completed render.",
-    "output_contract": "Exactly one 1024x1024 six-step q4 MiniMax-H3-Image one-reference edit render with default NAG, the negative prompt encoded with the reference (NegativeEdit::Full) (SW-7517). Retain the PNG, the raw RGB SHA-256, the NAG receipt, total and mean per-step denoise seconds, negative-encode seconds and peak memory; exact BODY and DEVICE.",
+    "output_contract": "Exactly one 1024x1024 six-step q4 MiniMax-H3-Image one-reference edit render with default NAG, the negative prompt encoded alone behind the positive caption's vision rows (SW-7517). Retain the PNG, the raw RGB SHA-256, the NAG receipt, total and mean per-step denoise seconds, negative-encode seconds and peak memory; exact BODY and DEVICE.",
     "output_artifacts": [
       "image.png",
       "metrics.json"
     ],
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/nag_render_real_weights.rs::nag_render_real_weights::h3_image_nag_edit_full_render",
-      "requirements": [
-        {
-          "slot": "h3-image-model-weights",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_paths"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        }
-      ]
-    }
-  },
-  {
-    "package": "mlx-gen-minimax-h3",
-    "target": "integration",
-    "target_kind": "test",
-    "fqn": "nag_render_real_weights::h3_image_nag_edit_reuse_render",
-    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/nag_render_real_weights.rs",
-    "execution_role": "direct",
-    "backend": "mlx",
-    "expected_devices": [
-      "mlx-metal"
-    ],
-    "cargo_features": [
-      "model-inference-proof"
-    ],
-    "cargo_target_metadata": {
-      "name": "integration",
-      "kind": [
-        "test"
-      ],
-      "crate_types": [
-        "bin"
-      ]
-    },
-    "fixture_identity": "MiniMaxAI/MiniMax-H3-Image@492fd8c4 vae_diffusers/ and tokenizer/, SceneWorks/minimax-h3-image-mlx@6f62669b q4/transformer_diffusers/ and SceneWorks/minimax-h3-mlx@137ce668 q4/text_encoder/ and tests/fixtures/iris/dog.jpg cropped to 1024x1024, fixed seed 1234",
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/nag_render_real_weights.rs::nag_render_real_weights::h3_image_nag_edit_reuse_render plus crates/contracts/gen-core-testkit/src/nag_render.rs",
-    "required_environment": [
-      "MINIMAX_H3_IMAGE_VAE",
-      "MINIMAX_H3_IMAGE_TOKENIZER",
-      "MINIMAX_H3_IMAGE_Q4_DIT",
-      "MINIMAX_H3_Q4_TEXT_ENCODER"
-    ],
-    "hub_snapshots": [
-      {
-        "environment": "MINIMAX_H3_IMAGE_VAE",
-        "pin": "MiniMaxAI/MiniMax-H3-Image@492fd8c4eca666f1085f57e30738c1e0d86b3439/vae_diffusers"
-      },
-      {
-        "environment": "MINIMAX_H3_IMAGE_TOKENIZER",
-        "pin": "MiniMaxAI/MiniMax-H3-Image@492fd8c4eca666f1085f57e30738c1e0d86b3439/tokenizer"
-      },
-      {
-        "environment": "MINIMAX_H3_IMAGE_Q4_DIT",
-        "pin": "SceneWorks/minimax-h3-image-mlx@6f62669b919bccdbf51b08c696fbb84542000a87/q4/transformer_diffusers"
-      },
-      {
-        "environment": "MINIMAX_H3_Q4_TEXT_ENCODER",
-        "pin": "SceneWorks/minimax-h3-mlx@137ce668c55a20bc0935fd1cf2a3de8448abb7f4/q4/text_encoder"
-      }
-    ],
-    "device_witness": "Actual selected MLX execution stream readback after the completed render.",
-    "output_contract": "Exactly one 1024x1024 six-step q4 MiniMax-H3-Image one-reference edit render with default NAG, the negative prompt encoded alone after the positive caption's vision rows (NegativeEdit::ReuseVision) (SW-7517). Retain the PNG, the raw RGB SHA-256, the NAG receipt, total and mean per-step denoise seconds, negative-encode seconds and peak memory; exact BODY and DEVICE.",
-    "output_artifacts": [
-      "image.png",
-      "metrics.json"
-    ],
-    "input_contract": {
-      "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/nag_render_real_weights.rs::nag_render_real_weights::h3_image_nag_edit_reuse_render",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/nag_render_real_weights.rs::nag_render_real_weights::h3_image_nag_edit_render",
       "requirements": [
         {
           "slot": "h3-image-model-weights",
@@ -236344,7 +236174,7 @@
     "execution_role": "direct",
     "backend": "mlx",
     "device_binding": "runtime-stream",
-    "fixture_identity": "synthetic 2-block 6-PDD-head H3-Image DiT, text-to-image and both NAG edit variants, across dense/Q8/Q4, LoRA/LoKr, head chunks, and DitBlockStream",
+    "fixture_identity": "synthetic 2-block 6-PDD-head H3-Image DiT, text-to-image and a NAG edit sharing the positive vision rows, across dense/Q8/Q4, LoRA/LoKr, head chunks, and DitBlockStream",
     "configuration_source": "body-local construction",
     "output_contract": "end-only body marker; explicit model-proof workflow",
     "cargo_features": [

@@ -579,8 +579,12 @@ fn encoder_weight_bytes() -> u64 {
 struct Rows {
     /// Text-encoder sequence (prompt + an edit's vision tokens and labels).
     text: u64,
-    /// The negative caption of active NAG: its prompt and an edit's vision tokens and labels again.
+    /// The negative caption of active NAG: an edit's vision tokens and labels, which it shares with
+    /// the positive caption, then its own prompt.
     negative: u64,
+    /// The rows the negative caption adds to the DiT sequence and runs through the text encoder:
+    /// its prompt alone.
+    negative_prompt: u64,
     /// Native reference rows in the DiT sequence.
     reference: u64,
     /// RefMod slot rows in the DiT sequence.
@@ -625,6 +629,7 @@ impl Rows {
             negative: shape
                 .nag_prompt_tokens
                 .map_or(0, |tokens| u64::from(tokens) + vision_tokens + labels),
+            negative_prompt: shape.nag_prompt_tokens.map_or(0, u64::from),
             reference,
             refmod: shape
                 .refmods
@@ -812,8 +817,9 @@ pub fn estimate(
         + 3 * te.intermediate_size as u64;
     let context = rows.text * te.hidden_size as u64 * 4;
     let negative_context = rows.negative * te.hidden_size as u64 * 4;
-    // The captions run one after the other; the negative one's context is held beside the other.
-    let te_work = rows.text.max(rows.negative) * te_dims * 2 + context + negative_context;
+    // The captions run one after the other, the negative prompt alone; the negative caption's
+    // context is held beside the other.
+    let te_work = rows.text.max(rows.negative_prompt) * te_dims * 2 + context + negative_context;
     let vision = crate::text_encoder::minimax_h3_vision_config();
     let vision_work = if edit {
         rows.vision_patches_max
@@ -871,7 +877,7 @@ pub fn estimate(
         .iter()
         .map(|&(per_row, fixed)| {
             per_row
-                .saturating_mul(s + rows.negative)
+                .saturating_mul(s + rows.negative_prompt)
                 .saturating_add(fixed)
         })
         .max()
@@ -883,7 +889,7 @@ pub fn estimate(
                 rows.canvas.1,
                 1,
                 rows.text,
-                rows.negative,
+                rows.negative_prompt,
                 rows.slots(),
             ),
         _ => 0,
@@ -1698,9 +1704,13 @@ mod tests {
             assert_eq!(shape(references, Some(("red", 0.0))), plain);
             let nag = shape(references, Some(("red", 4.0)));
             let rows = Rows::of(&nag).unwrap();
-            // An edit's negative caption repeats the vision tokens and labels.
+            // An edit's negative caption shares the vision tokens and labels; only its prompt is
+            // packed.
             let vision = references as u64 * (1024 + 8);
-            assert_eq!((rows.text, rows.negative), (4096 + vision, 67 + vision));
+            assert_eq!(
+                (rows.text, rows.negative, rows.negative_prompt),
+                (4096 + vision, 67 + vision, 67)
+            );
             assert_eq!(rows.sequence(), Rows::of(&plain).unwrap().sequence());
 
             // Streamed, the denoise step binds, so its difference is exact.
@@ -1721,7 +1731,7 @@ mod tests {
                         4096,
                         1,
                         rows.text,
-                        rows.negative,
+                        rows.negative_prompt,
                         rows.slots()
                     ),
                 "denoise"
