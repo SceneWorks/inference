@@ -19,12 +19,13 @@
 
 use std::collections::HashMap;
 
+use mlx_gen::gen_core::NagConfig;
 use mlx_gen::testing::max_abs_diff;
 use mlx_gen::{CancelFlag, Progress};
 use mlx_gen_krea_realtime::{
     generate_i2v_latents, generate_latents, generate_latents_conditioned_into,
     generate_latents_into, generate_v2v_latents, load_krea_realtime_transformer, ArGenParams,
-    CausalKreaTransformer, KreaRealtimeConfig, RefConditioning,
+    CausalKreaTransformer, CausalKvCache, KreaRealtimeConfig, KreaRealtimeNag, RefConditioning,
 };
 use mlx_rs::{Array, Dtype};
 
@@ -880,5 +881,191 @@ fn resident_and_sdat_deferred_chunked_video_forward_match() {
     crate::model_inference_device::record_model_inference_device();
     println!(
         "MODEL_INFERENCE_BODY_COMPLETED ar_generate::resident_and_sdat_deferred_chunked_video_forward_match"
+    );
+}
+
+// ── SW-7522 Normalized Attention Guidance ────────────────────────────────────────────────────────
+
+/// A NAG request with `phi`/`alpha` over a negative UMT5-shaped context distinct from the positive.
+fn nag(phi: f32, alpha: f32) -> KreaRealtimeNag {
+    let cfg = tiny_cfg();
+    KreaRealtimeNag {
+        negative_context: det_fill(
+            &[cfg.wan.text_len as i32, cfg.wan.text_dim as i32],
+            404,
+            1.0,
+            0.0,
+        )
+        .as_dtype(Dtype::Float32)
+        .unwrap(),
+        config: NagConfig {
+            negative_prompt: "blurry, distorted".into(),
+            phi,
+            tau: 2.5,
+            alpha,
+        },
+    }
+}
+
+/// Exact bit pattern of an array (cast through f32, which every cached dtype widens into exactly).
+fn bits(a: &Array) -> Vec<u32> {
+    a.as_dtype(Dtype::Float32)
+        .unwrap()
+        .as_slice::<f32>()
+        .iter()
+        .map(|x| x.to_bits())
+        .collect()
+}
+
+/// Every layer's committed `(k, v)` bit patterns.
+fn cache_bits(cache: &CausalKvCache, layers: usize) -> Vec<(Vec<u32>, Vec<u32>)> {
+    (0..layers)
+        .map(|layer| {
+            let (k, v) = cache.layer_kv(layer).unwrap().expect("committed layer");
+            (bits(&k), bits(&v))
+        })
+        .collect()
+}
+
+/// Rows `[start, start + len)` of every layer's committed `(k, v)` on the token axis.
+fn cache_token_bits(
+    cache: &CausalKvCache,
+    layers: usize,
+    start: i32,
+    len: i32,
+) -> Vec<(Vec<u32>, Vec<u32>)> {
+    let idx = Array::from_slice(&(start..start + len).collect::<Vec<i32>>(), &[len]);
+    (0..layers)
+        .map(|layer| {
+            let (k, v) = cache.layer_kv(layer).unwrap().expect("committed layer");
+            (
+                bits(&k.take_axis(&idx, 2).unwrap()),
+                bits(&v.take_axis(&idx, 2).unwrap()),
+            )
+        })
+        .collect()
+}
+
+/// SW-7522 (B): NAG off is an exact bypass on the cached AR path. `phi = 0` and `alpha = 0` leave
+/// the latents AND every committed self-attention K/V bit-identical to a render without NAG (no
+/// negative text pass, no packed cache, the unguided forward), while an active NAG changes both —
+/// the guidance reaches the generated chunks and the KV cache the next chunk reads.
+#[ignore = "model inference; explicit model-proof workflow"]
+#[test]
+fn nag_off_is_bit_identical_on_the_cached_ar_path() {
+    let (causal, cfg, ctx) = setup();
+    let layers = cfg.wan.num_layers;
+    let run = |nag_request: Option<KreaRealtimeNag>| {
+        let mut p = params(42, 4, Some(2)); // 2 chunks, 2 steps each
+        p.nag = nag_request;
+        let mut cache = causal.new_cache();
+        let out = generate_latents_into(
+            &causal,
+            &cfg,
+            &ctx,
+            &p,
+            &mut cache,
+            &no_cancel(),
+            &mut sink(),
+        )
+        .unwrap();
+        assert_eq!(cache.stored_tokens(), 4 * cfg.ar.frame_seq_length);
+        (out, cache)
+    };
+
+    let (plain, plain_cache) = run(None);
+    let plain_bits = bits(&plain);
+    let plain_cache_bits = cache_bits(&plain_cache, layers);
+    for (label, request) in [("phi 0", nag(0.0, 0.25)), ("alpha 0", nag(4.0, 0.0))] {
+        let (out, cache) = run(Some(request));
+        assert_eq!(
+            bits(&out),
+            plain_bits,
+            "{label}: latents must be bit-identical"
+        );
+        assert_eq!(
+            cache_bits(&cache, layers),
+            plain_cache_bits,
+            "{label}: committed KV cache must be bit-identical"
+        );
+    }
+
+    let (guided, guided_cache) = run(Some(nag(4.0, 0.25)));
+    assert!(
+        max_abs_diff(&guided, &plain) > 1e-4,
+        "active NAG must change the generated latents"
+    );
+    assert_ne!(
+        cache_bits(&guided_cache, layers),
+        plain_cache_bits,
+        "active NAG must reach the committed KV cache"
+    );
+    crate::model_inference_device::record_model_inference_device();
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED ar_generate::nag_off_is_bit_identical_on_the_cached_ar_path"
+    );
+}
+
+/// SW-7522 (C): only the generated video tokens are guided. In i2v the reference/first-frame
+/// latents warm the KV cache from clean context; under NAG that warm still reads the positive prompt
+/// only, so the reference tokens' committed K/V are bit-identical with and without NAG and the
+/// reference frame is prepended verbatim, while the generated chunks' K/V and latents change. Both
+/// NAG branches therefore read the same reference context through the self-attention cache.
+#[ignore = "model inference; explicit model-proof workflow"]
+#[test]
+fn nag_guides_generated_tokens_but_not_the_warmed_reference() {
+    let (causal, cfg, ctx) = setup();
+    let layers = cfg.wan.num_layers;
+    let fsl = cfg.ar.frame_seq_length as i32;
+    let reference = ref_latents(314, 1);
+    let cond = RefConditioning {
+        context_latents: Some(reference.clone()),
+        source: None,
+    };
+    let run = |nag_request: Option<KreaRealtimeNag>| {
+        let mut p = params(42, 2, Some(2));
+        p.nag = nag_request;
+        let mut cache = causal.new_cache();
+        let out = generate_latents_conditioned_into(
+            &causal,
+            &cfg,
+            &ctx,
+            &p,
+            &cond,
+            &mut cache,
+            &no_cancel(),
+            &mut sink(),
+        )
+        .unwrap();
+        assert_eq!(cache.stored_tokens(), 3 * cfg.ar.frame_seq_length);
+        (out, cache)
+    };
+    let (plain, plain_cache) = run(None);
+    let (guided, guided_cache) = run(Some(nag(4.0, 0.25)));
+
+    // The reference frame's tokens [0, fsl): unguided, identical in both renders.
+    assert_eq!(
+        cache_token_bits(&guided_cache, layers, 0, fsl),
+        cache_token_bits(&plain_cache, layers, 0, fsl),
+        "the warmed reference K/V must not be guided"
+    );
+    assert_eq!(
+        bits(&frame_slice(&guided, 0, 1)),
+        bits(&reference),
+        "the reference frame is prepended verbatim"
+    );
+    // The generated tokens [fsl, 3·fsl): guided.
+    assert_ne!(
+        cache_token_bits(&guided_cache, layers, fsl, 2 * fsl),
+        cache_token_bits(&plain_cache, layers, fsl, 2 * fsl),
+        "the generated chunks' K/V must be guided"
+    );
+    assert!(
+        max_abs_diff(&frame_slice(&guided, 1, 2), &frame_slice(&plain, 1, 2)) > 1e-4,
+        "the generated frames must be guided"
+    );
+    crate::model_inference_device::record_model_inference_device();
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED ar_generate::nag_guides_generated_tokens_but_not_the_warmed_reference"
     );
 }

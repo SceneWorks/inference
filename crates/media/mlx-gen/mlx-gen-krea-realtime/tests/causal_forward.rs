@@ -23,10 +23,12 @@
 
 use std::collections::HashMap;
 
+use mlx_gen::gen_core::nag::AttnNag;
+use mlx_gen::gen_core::NagConfig;
 use mlx_gen::testing::{max_abs, max_abs_diff};
 use mlx_gen_krea_realtime::{
-    build_block_causal_mask, load_krea_realtime_transformer, CausalKreaTransformer,
-    KreaRealtimeConfig,
+    build_block_causal_mask, krea_cross_nag_layout, load_krea_realtime_transformer,
+    CausalKreaTransformer, KreaCrossText, KreaRealtimeConfig,
 };
 use mlx_rs::ops::concatenate_axis;
 use mlx_rs::{Array, Dtype};
@@ -413,4 +415,138 @@ fn forward_chunk_rejects_bad_start() {
     assert!(err.to_string().contains("stored"), "err: {err}");
     crate::model_inference_device::record_model_inference_device();
     println!("\nMODEL_INFERENCE_BODY_COMPLETED causal_forward::forward_chunk_rejects_bad_start");
+}
+
+/// SW-7522 (A): NAG through the **cached, chunked** causal path equals the **uncached** NAG
+/// computation. Chunk 0 and chunk 1 run guided through `forward_chunk_text` over the persistent KV
+/// cache; the reference runs one guided forward over `[chunk0 ‖ chunk1]` under the block-causal mask
+/// with no cache, declaring the same cross-attention layout over all of the clip's video tokens. The
+/// velocities and the committed self-attention K/V must match, so the guided cache stays
+/// consistent across chunks. A guided run must also differ from the unguided one (NAG is live), and
+/// only the chunk's video tokens are queries of the guided layout (the text rows are keys only).
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn nag_cached_chunked_matches_uncached_full_forward() {
+    let (causal, cross_kv, cfg) = setup();
+    let c = cfg.wan.in_dim as i32;
+    let t = 500.0f32;
+    let fpb = cfg.ar.num_frames_per_block as i32;
+    let s_chunk = cfg.ar.num_frames_per_block * cfg.ar.frame_seq_length;
+    let chunk0 = det_latent(c, fpb, 4, 4, 11);
+    let chunk1 = det_latent(c, fpb, 4, 4, 22);
+    let full = concatenate_axis(&[&chunk0, &chunk1], 1).unwrap();
+
+    // The negative prompt's own text pass, packed after the positive cache once per prompt pair.
+    let negative_t5 = det_latent(cfg.wan.text_len as i32, cfg.wan.text_dim as i32, 1, 1, 77)
+        .reshape(&[cfg.wan.text_len as i32, cfg.wan.text_dim as i32])
+        .unwrap()
+        .as_dtype(Dtype::Float32)
+        .unwrap();
+    let negative_ctx = causal
+        .inner()
+        .embed_text(&negative_t5)
+        .expect("embed negative");
+    let config = NagConfig {
+        negative_prompt: "blurry, distorted".into(),
+        phi: 4.0,
+        tau: 2.5,
+        alpha: 0.25,
+    };
+    let nag_kv = causal
+        .prepare_nag_cross_kv(cross_kv.clone(), &negative_ctx, config.clone())
+        .expect("nag cross kv");
+    assert_eq!(nag_kv.positive_rows(), cfg.wan.text_len);
+    assert_eq!(nag_kv.negative_rows(), cfg.wan.text_len);
+    let text_rows = nag_kv.positive_rows() + nag_kv.negative_rows();
+    for (k, v) in nag_kv.layer_kv() {
+        assert_eq!(k.shape()[2] as usize, text_rows);
+        assert_eq!(v.shape()[2] as usize, text_rows);
+    }
+
+    // --- Uncached reference: one guided pass over the whole clip under the block-causal mask. ---
+    let dit = causal.inner();
+    let (tok_full, grid_full) = dit.patch_embed_tokens(&full).unwrap();
+    let l = (grid_full.0 * grid_full.1 * grid_full.2) as i64;
+    let (cos_f, sin_f) = dit.prepare_rope(grid_full).unwrap();
+    let q_full: Vec<i64> = (0..l).collect();
+    let mask_full = build_block_causal_mask(&q_full, &q_full, causal.block_size()).unwrap();
+    let layout_full =
+        krea_cross_nag_layout(l as usize, nag_kv.positive_rows(), nag_kv.negative_rows()).unwrap();
+    assert_eq!(layout_full.query_rows(), l as usize);
+    assert_eq!(layout_full.target_rows(), l as usize);
+    assert_eq!(layout_full.key_rows(), text_rows);
+    let (vel_full, kv_full) = dit
+        .forward_causal_chunk_nag(
+            &tok_full,
+            t,
+            nag_kv.layer_kv(),
+            &cos_f,
+            &sin_f,
+            &[],
+            Some(&mask_full),
+            Some(AttnNag {
+                layout: &layout_full,
+                config: nag_kv.config(),
+            }),
+        )
+        .unwrap();
+    let op = vel_full.shape()[2];
+    let vel_full_latent = mlx_gen_wan::patchify::unpatchify(
+        &vel_full.reshape(&[l as i32, op]).unwrap(),
+        grid_full,
+        cfg.wan.out_dim,
+        cfg.wan.patch_size,
+    )
+    .unwrap();
+
+    // --- Cached: chunk 0 commits guided K/V, chunk 1 reads them + itself, guided. ---
+    let text = KreaCrossText::Nag(&nag_kv);
+    let mut cache = causal.new_cache();
+    let out0 = causal
+        .forward_chunk_text(&chunk0, t, text, 0, &mut cache)
+        .unwrap();
+    let out1 = causal
+        .forward_chunk_text(&chunk1, t, text, s_chunk, &mut cache)
+        .unwrap();
+    assert_eq!(cache.stored_tokens(), 2 * s_chunk);
+    let vel_inc_latent = concatenate_axis(&[&out0, &out1], 1).unwrap();
+    assert_eq!(vel_inc_latent.shape(), vel_full_latent.shape());
+    let scale = max_abs(&vel_full_latent).max(1e-6);
+    let d = max_abs_diff(&vel_full_latent, &vel_inc_latent);
+    assert!(
+        d < 5e-2 * scale.max(1.0) || d < 5e-2,
+        "cached chunked NAG must match the uncached NAG forward: max|Δ|={d} (signal ~{scale})"
+    );
+
+    // The committed self-attention K/V of the guided chunks equal the uncached guided pass's K/V.
+    for (layer, (k_full, v_full)) in kv_full.iter().enumerate() {
+        let (k_cached, v_cached) = cache.layer_kv(layer).unwrap().expect("committed layer");
+        assert_eq!(k_cached.shape(), k_full.shape());
+        let dk = max_abs_diff(&k_cached, k_full);
+        let dv = max_abs_diff(&v_cached, v_full);
+        let kv_scale = max_abs(k_full).max(max_abs(v_full)).max(1.0);
+        assert!(
+            dk < 5e-2 * kv_scale && dv < 5e-2 * kv_scale,
+            "layer {layer}: cached guided K/V must match the uncached guided pass (dk={dk}, dv={dv})"
+        );
+    }
+
+    // NAG is live: the same chunks through the unguided positive cache differ well past tolerance.
+    let mut plain = causal.new_cache();
+    let plain0 = causal
+        .forward_chunk(&chunk0, t, &cross_kv, 0, &mut plain)
+        .unwrap();
+    let plain1 = causal
+        .forward_chunk(&chunk1, t, &cross_kv, s_chunk, &mut plain)
+        .unwrap();
+    let plain_latent = concatenate_axis(&[&plain0, &plain1], 1).unwrap();
+    let d_guided = max_abs_diff(&plain_latent, &vel_inc_latent);
+    assert!(
+        d_guided > 10.0 * d.max(1e-6),
+        "guided output must differ from the unguided output (d_guided={d_guided} vs d={d})"
+    );
+    crate::model_inference_device::record_model_inference_device();
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED causal_forward::nag_cached_chunked_matches_uncached_full_forward"
+    );
 }
