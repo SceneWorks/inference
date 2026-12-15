@@ -45,6 +45,10 @@ pub(super) fn text_attention(
     let v = v.reshape((b, s, heads, d / heads))?.transpose(1, 2)?;
     Ok(attention(&q, &k, &v)?.transpose(1, 2)?.reshape((b, s, d))?)
 }
+/// Edit body self-attention: queries `[text, video]` over keys and values
+/// `[text, reference, video]`, the request's cached reference rows having no queries. PAG perturbs
+/// the video rows through the shared op ([`PagSpan`]): they take their own values, past the
+/// reference rows, while the text rows attend over every key with the edit kernel.
 pub(crate) fn edit_body_attention(
     q: &Tensor,
     k: &Tensor,
@@ -76,16 +80,17 @@ pub(crate) fn edit_body_attention(
     if let Some(nag) = nag {
         return nag_heads_attention(q, &k_all, &v_all, nag);
     }
-    if !perturb_video {
-        return attention(q, &k_all, &v_all);
-    }
-    let v_video = v.narrow(2, text, video_len)?;
-    if text == 0 {
-        return Ok(v_video.contiguous()?);
-    }
-    let q_text = q.narrow(2, 0, text)?;
-    let attn_text = attention(&q_text, &k_all, &v_all)?;
-    Ok(Tensor::cat(&[&attn_text, &v_video], 2)?)
+    let perturbation = if perturb_video {
+        let video_values = text + reference.1.dim(2)?;
+        AttnPerturbation::PagSpan(PagSpan::new(text, video_len, video_values))
+    } else {
+        AttnPerturbation::None
+    };
+    AttentionOp::attend_with_kernel(
+        AttnInputs::new(q, &k_all, &v_all),
+        AttnPolicy::dense().with_perturbation(perturbation),
+        |rows| attention(rows.q, rows.k, rows.v),
+    )
 }
 impl Block {
     fn edit_qkv(&self, x: &Tensor, rope: &Tensor, m: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {

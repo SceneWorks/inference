@@ -3,7 +3,10 @@ use crate::adapters::Lokr;
 use crate::precision::{attention_edit_bf16, attention_fp32, linear_fp32};
 use gen_core_moss_image::moss_image::{moss_time_features, MossImageConfig};
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, Adapter};
-use mlx_gen::attention::{slice_axis, AttentionOp, AttnInputs, AttnMask, AttnPolicy, AttnScale};
+use mlx_gen::attention::{
+    slice_axis, AttentionOp, AttnInputs, AttnMask, AttnPerturbation, AttnPolicy, AttnScale,
+};
+use mlx_gen::gen_core::attention::PagSpan;
 use mlx_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan, NagTextShift};
 use mlx_gen::gen_core::NagConfig;
 use mlx_gen::weights::Weights;
@@ -392,37 +395,32 @@ pub(crate) fn attention(
     // inference fast path below is deliberately unchanged.
     let cpu_bf16 =
         value_dtype == Dtype::Bfloat16 && mlx_rs::Device::try_default()? == mlx_rs::Device::cpu();
-    let sdpa = |query: &Array| -> Result<Array> {
+    let sdpa = |query: &Array, k: &Array, v: &Array| -> Result<Array> {
         if edit {
-            edit_attention(query, &k, &v, g, cancel)
+            edit_attention(query, k, v, g, cancel)
         } else if training || cpu_bf16 {
             // Explicit differentiable SDPA: no evaluation of traced adapter activations.
-            AttentionOp::attend_gemv_fp32_bhsd(query, &k, &v, scale)
+            AttentionOp::attend_gemv_fp32_bhsd(query, k, v, scale)
         } else if v.dtype() == Dtype::Float32 {
-            attention_fp32(query, &k, &v, scale, cancel)
+            attention_fp32(query, k, v, scale, cancel)
         } else {
-            AttentionOp::attend_bhsd(query, &k, &v, scale, AttnMask::None, active_attn_policy())
+            AttentionOp::attend_bhsd(query, k, v, scale, AttnMask::None, active_attn_policy())
         }
     };
-    let out = if let Some(video_len) = perturbed_video_len {
-        let seq_len = shape[1];
-        if video_len < 0 || video_len > seq_len {
-            return Err(Error::Msg(
-                "MOSS PAG video token length out of bounds".into(),
-            ));
-        }
-        let v_video = slice_axis(&v, 2, 0, video_len)?;
-        let text_len = seq_len - video_len;
-        if text_len == 0 {
-            v_video
-        } else {
-            let q_text = slice_axis(&q, 2, video_len, text_len)?;
-            let attn_text = sdpa(&q_text)?;
-            concatenate_axis(&[&v_video, &attn_text], 2)?
-        }
-    } else {
-        sdpa(&q)?
+    // PAG perturbs the leading video rows of `[video, text]` through the shared op: they take
+    // their own values, while the text rows attend over every key with this crate's kernel.
+    let perturbation = match perturbed_video_len {
+        None => AttnPerturbation::None,
+        Some(video_len) => AttnPerturbation::PagSpan(PagSpan::leading(
+            usize::try_from(video_len)
+                .map_err(|_| Error::Msg("MOSS PAG video token length out of bounds".into()))?,
+        )),
     };
+    let out = AttentionOp::attend_with_kernel(
+        AttnInputs::new(&q, &k, &v),
+        active_attn_policy().with_perturbation(perturbation),
+        |rows| sdpa(rows.q, rows.k, rows.v),
+    )?;
     Ok(out
         .transpose_axes(&[0, 2, 1, 3])?
         .reshape(&[shape[0], shape[1], g.dim])?)
@@ -1902,6 +1900,8 @@ struct EditBodyInput<'a> {
     perturb_video: bool,
     nag: Option<AttnNag<'a>>,
 }
+/// Edit body self-attention: queries `[text, video]` over keys and values
+/// `[text, reference, video]`, the request's cached reference rows having no queries.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn edit_body_attention(
     q: &Array,
@@ -1936,16 +1936,20 @@ pub(crate) fn edit_body_attention(
         let scale = 1.0 / (g.dim as f32 / g.heads as f32).sqrt();
         return Ok(nag_heads_attention(q, &k_all, &v_all, scale, nag)?.as_dtype(v.dtype())?);
     }
-    if !perturb_video {
-        return edit_attention(q, &k_all, &v_all, g, cancel);
-    }
-    let v_video = slice_axis(v, 2, text, video_len)?;
-    if text == 0 {
-        return Ok(v_video);
-    }
-    let q_text = slice_axis(q, 2, 0, text)?;
-    let attn_text = edit_attention(&q_text, &k_all, &v_all, g, cancel)?;
-    Ok(concatenate_axis(&[&attn_text, &v_video], 2)?)
+    // PAG perturbs the video rows through the shared op: they take their own values, past the
+    // key-only reference rows, while the text rows attend over every key with the edit kernel.
+    let perturbation = if perturb_video {
+        let (text, video_len) = (text as usize, video_len as usize);
+        let references = reference.1.shape()[2].max(0) as usize;
+        AttnPerturbation::PagSpan(PagSpan::new(text, video_len, text + references))
+    } else {
+        AttnPerturbation::None
+    };
+    AttentionOp::attend_with_kernel(
+        AttnInputs::new(q, &k_all, &v_all),
+        AttnPolicy::dense().with_perturbation(perturbation),
+        |rows| edit_attention(rows.q, rows.k, rows.v, g, cancel),
+    )
 }
 impl Block {
     fn edit_qkv(
@@ -2496,6 +2500,8 @@ mod author_fixture_tests;
 mod edit_fixture_tests;
 #[cfg(test)]
 mod oracle_cpu_tests;
+#[cfg(test)]
+mod pag_oracle_tests;
 #[cfg(test)]
 mod review_fix_tests;
 #[cfg(test)]

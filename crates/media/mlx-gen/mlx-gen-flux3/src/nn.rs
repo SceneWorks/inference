@@ -17,6 +17,7 @@ use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::attention::{
     AttentionOp, AttnInputs, AttnMask, AttnPerturbation, AttnPolicy, AttnScale,
 };
+use mlx_gen::gen_core::attention::PagSpan;
 use mlx_gen::gen_core::nag::{AttnNag, NagLayout};
 use mlx_gen::gen_core::NagConfig;
 use mlx_gen::weights::Weights;
@@ -375,8 +376,8 @@ pub fn packed_attention(
 /// `Q_image` (`start..img_end`) receives `V_image` directly, while any `[image_cond, text]` suffix
 /// (`img_end..end`) runs normal SDPA over the full sample `(K[start..end], V[start..end])`.
 ///
-/// The perturbed image rows lead each sample, so they are the shared
-/// [`AttnPerturbation::PagPrefix`] with an empty attended prefix (every row takes its own `V`).
+/// The perturbed image rows lead each sample, so each sample is one shared call with the leading
+/// [`AttnPerturbation::PagSpan`] ([`PagSpan::leading`]) over its own rows.
 pub fn packed_attention_pag(
     q: &Array,
     k: &Array,
@@ -406,37 +407,22 @@ pub fn packed_attention_pag(
             continue;
         }
         debug_assert_eq!(img_start, start);
-        let img_len = img_end - start;
-        let out_img = AttentionOp::attend(
+        let image_rows = usize::try_from(img_end - start)
+            .map_err(|_| Error::Msg(format!("flux3: image placement {img_end} before {start}")))?;
+        let out = AttentionOp::attend(
             AttnInputs::new(
-                &slice(&q, start, img_end)?,
-                &slice(&k, start, img_end)?,
-                &slice(&v, start, img_end)?,
+                &slice(&q, start, end)?,
+                &slice(&k, start, end)?,
+                &slice(&v, start, end)?,
             ),
             active_attn_policy()
                 .with_scale(AttnScale::Explicit(scale))
-                .with_perturbation(AttnPerturbation::PagPrefix { prefix_len: 0 }),
-        )?
-        .transpose_axes(&[0, 2, 1, 3])?
-        .reshape(&[img_len, h * d])?;
-        if end > img_end {
-            let q_suffix = slice(&q, img_end, end)?;
-            let k_sample = slice(&k, start, end)?;
-            let v_sample = slice(&v, start, end)?;
-            let out_suffix = AttentionOp::attend_bhsd(
-                &q_suffix,
-                &k_sample,
-                &v_sample,
-                scale,
-                AttnMask::None,
-                active_attn_policy(),
-            )?
-            .transpose_axes(&[0, 2, 1, 3])?
-            .reshape(&[end - img_end, h * d])?;
-            chunks.push(concatenate_axis(&[&out_img, &out_suffix], 0)?);
-        } else {
-            chunks.push(out_img);
-        }
+                .with_perturbation(AttnPerturbation::PagSpan(PagSpan::leading(image_rows))),
+        )?;
+        chunks.push(
+            out.transpose_axes(&[0, 2, 1, 3])?
+                .reshape(&[end - start, h * d])?,
+        );
     }
     match chunks.len() {
         0 => Err(Error::Msg(
@@ -800,6 +786,130 @@ mod affine_tests {
                 }
             }
         }
+    }
+
+    /// The SW-7518 composition this crate carried until SW-F405 (the image rows through
+    /// [`AttnPerturbation::PagPrefix`] with an empty prefix, the `[image_cond, text]` rows through
+    /// a family SDPA call), kept verbatim as the oracle of the single shared leading-span call.
+    fn retired_pag_prefix_composition(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        bounds: &[(i32, i32)],
+        image_placements: &[(i32, i32)],
+        compute: Dtype,
+    ) -> Result<Array> {
+        let sh = q.shape();
+        let (h, l, d) = (sh[1], sh[2], sh[3]);
+        let scale = 1.0 / (d as f32).sqrt();
+        let (q, k, v) = (
+            q.as_dtype(compute)?,
+            k.as_dtype(compute)?,
+            v.as_dtype(compute)?,
+        );
+        let slice = |a: &Array, a_start: i32, a_end: i32| -> Result<Array> {
+            if a_start == 0 && a_end == l {
+                Ok(a.clone())
+            } else {
+                Ok(a.split_axis(&[a_start, a_end], 2)?.swap_remove(1))
+            }
+        };
+        let mut chunks = Vec::with_capacity(bounds.len());
+        for (&(start, end), &(img_start, img_end)) in bounds.iter().zip(image_placements) {
+            if end <= start {
+                continue;
+            }
+            debug_assert_eq!(img_start, start);
+            let img_len = img_end - start;
+            let out_img = AttentionOp::attend(
+                AttnInputs::new(
+                    &slice(&q, start, img_end)?,
+                    &slice(&k, start, img_end)?,
+                    &slice(&v, start, img_end)?,
+                ),
+                active_attn_policy()
+                    .with_scale(AttnScale::Explicit(scale))
+                    .with_perturbation(AttnPerturbation::PagPrefix { prefix_len: 0 }),
+            )?
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[img_len, h * d])?;
+            if end > img_end {
+                let q_suffix = slice(&q, img_end, end)?;
+                let k_sample = slice(&k, start, end)?;
+                let v_sample = slice(&v, start, end)?;
+                let out_suffix = AttentionOp::attend_bhsd(
+                    &q_suffix,
+                    &k_sample,
+                    &v_sample,
+                    scale,
+                    AttnMask::None,
+                    active_attn_policy(),
+                )?
+                .transpose_axes(&[0, 2, 1, 3])?
+                .reshape(&[end - img_end, h * d])?;
+                chunks.push(concatenate_axis(&[&out_img, &out_suffix], 0)?);
+            } else {
+                chunks.push(out_img);
+            }
+        }
+        match chunks.len() {
+            0 => Err(Error::Msg(
+                "flux3: packed attention over no tokens (every sample bound is empty)".into(),
+            )),
+            1 => Ok(chunks.pop().unwrap()),
+            _ => {
+                let refs: Vec<&Array> = chunks.iter().collect();
+                Ok(concatenate_axis(&refs, 0)?)
+            }
+        }
+    }
+
+    /// One shared [`PagSpan::leading`] call per sample is bit-identical to the retired two-call
+    /// composition: single stream, an empty sample, a sample with no image rows, and the early
+    /// image blocks (the whole sample perturbed), in F32 and BF16 compute, unbounded and
+    /// query-chunked. MLX twin of the Candle proof of the same name.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition() {
+        let (h, l, d) = (2i32, 12i32, 16i32);
+        let elems = (h * l * d) as usize;
+        let q = Array::from_slice(&seeded(elems, 0.3), &[1, h, l, d]);
+        let k = Array::from_slice(&seeded(elems, 0.7), &[1, h, l, d]);
+        let v = Array::from_slice(&seeded(elems, 1.1), &[1, h, l, d]);
+        type Bounds<'a> = &'a [(i32, i32)];
+        let cases: [(Bounds, Bounds); 4] = [
+            (&[(0, 7), (7, 12)], &[(0, 3), (7, 9)]),
+            (&[(0, 5), (5, 5), (5, 12)], &[(0, 2), (5, 5), (5, 12)]),
+            (&[(0, 4), (4, 12)], &[(0, 0), (4, 10)]),
+            (&[(0, 6), (6, 12)], &[(0, 6), (6, 12)]),
+        ];
+        for compute in [Dtype::Float32, Dtype::Bfloat16] {
+            for budget in [None, Some(7)] {
+                for (bounds, placements) in cases {
+                    let (retired, shared) = with_attention_budget(budget, || {
+                        (
+                            retired_pag_prefix_composition(&q, &k, &v, bounds, placements, compute)
+                                .unwrap(),
+                            packed_attention_pag(&q, &k, &v, bounds, placements, compute).unwrap(),
+                        )
+                    });
+                    let case = format!("{compute:?} {budget:?} {bounds:?} {placements:?}");
+                    assert_eq!(retired.shape(), shared.shape(), "{case}");
+                    assert_eq!(retired.dtype(), shared.dtype(), "{case}");
+                    assert!(
+                        mlx_rs::ops::array_eq(&retired, &shared, false)
+                            .unwrap()
+                            .item::<bool>(),
+                        "{case}"
+                    );
+                }
+            }
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED nn::affine_tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition"
+        );
     }
 
     #[test]
