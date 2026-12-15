@@ -265800,6 +265800,36 @@
     }
   },
   {
+    "package": "mlx-gen-scail2",
+    "target": "mlx_gen_scail2",
+    "target_kind": "lib",
+    "fqn": "model::tests::nag_guides_only_the_generated_video_tokens_of_the_text_cross_attention",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Seeded synthetic two-block SCAIL-2 DiT (64-wide) written to a temp safetensors file, with random captions, CLIP features, reference/pose latents, a clean-history window, row-blocked queries, resident and one-block streamed stacks and a linear two-branch NAG oracle; crates/media/mlx-gen/mlx-gen-scail2/src/model.rs::model::tests::nag_guides_only_the_generated_video_tokens_of_the_text_cross_attention",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_scail2",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-scail2/src/model.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-scail2/src/model.rs::model::tests::nag_guides_only_the_generated_video_tokens_of_the_text_cross_attention"
+    }
+  },
+  {
     "package": "mlx-gen-sd3",
     "target": "integration",
     "target_kind": "test",
