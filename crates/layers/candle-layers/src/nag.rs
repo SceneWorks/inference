@@ -1466,6 +1466,27 @@ mod tests {
         }
     }
 
+    /// Candle's Metal SDPA over one branch's rows, its `[1, K]` 1/0 key mask built afresh.
+    #[cfg(feature = "metal")]
+    fn metal_branch(q: &Tensor, k: &Tensor, v: &Tensor, key_mask: &Tensor) -> Tensor {
+        let (batch, heads, rows, width) = q.dims4().unwrap();
+        let mask = additive(key_mask)
+            .to_device(q.device())
+            .unwrap()
+            .broadcast_as((batch, heads, rows, k.dim(2).unwrap()))
+            .unwrap();
+        AttentionOp::attend_bhsd_metal_sdpa(
+            q,
+            k,
+            v,
+            Some(&mask),
+            false,
+            (1.0 / (width as f64).sqrt()) as f32,
+            1.0,
+        )
+        .unwrap()
+    }
+
     /// Z-Image on Metal with acceleration on: each NAG branch runs Candle's Metal SDPA with its mask
     /// broadcast over every axis, as Z-Image's own `attention_metal` prepared it before SW-7516.
     #[cfg(feature = "metal")]
@@ -1500,27 +1521,9 @@ mod tests {
         // Metal SDPA is not one of the router's counted kernels.
         assert_eq!(attention_path_counts().since(&before).total(), 0);
 
-        let sdpa = |[q, k, v]: [Tensor; 3], mask: &Tensor| {
-            let (batch, heads, rows, _) = q.dims4().unwrap();
-            let mask = metal(&additive(mask))
-                .broadcast_as((batch, heads, rows, k.dim(2).unwrap()))
-                .unwrap();
-            AttentionOp::attend_bhsd_metal_sdpa(
-                &q,
-                &k,
-                &v,
-                Some(&mask),
-                false,
-                (1.0 / (WIDTH as f64).sqrt()) as f32,
-                1.0,
-            )
-            .unwrap()
-        };
         let pos_end = image + positive.len();
-        let positive_branch = sdpa(
-            [&q, &k, &v].map(|x| x.narrow(2, 0, pos_end).unwrap()),
-            &key_mask(image, &positive),
-        );
+        let [pq, pk, pv] = [&q, &k, &v].map(|x| x.narrow(2, 0, pos_end).unwrap());
+        let positive_branch = metal_branch(&pq, &pk, &pv, &key_mask(image, &positive));
         let negative_rows = |x: &Tensor| {
             Tensor::cat(
                 &[
@@ -1531,8 +1534,69 @@ mod tests {
             )
             .unwrap()
         };
-        let negative_branch = sdpa([&q, &k, &v].map(negative_rows), &key_mask(image, &negative));
+        let [nq, nk, nv] = [&q, &k, &v].map(negative_rows);
+        let negative_branch = metal_branch(&nq, &nk, &nv, &key_mask(image, &negative));
         let expected = combine(nag, &positive_branch, &negative_branch, policy).unwrap();
         assert_bits(&guided, &expected, "metal sdpa branches");
+    }
+
+    /// With the caption first, the negative branch's keys are one range that starts after the
+    /// positive caption, so its mask is a view that starts past the buffer's first element. Candle's
+    /// Metal kernel reads a mask from that first element, so the branch must hand it a fresh copy.
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_sdpa_masks_a_text_first_negative_branch_at_its_own_keys() {
+        const WIDTH: usize = 64;
+        let device = Device::new_metal(0).unwrap();
+        let metal = |x: &Tensor| x.to_device(&device).unwrap();
+        let config = config();
+        let (positive, image, negative) = ([1.0, 1.0, 0.0, 0.0, 0.0], 130, [1.0, 0.0, 0.0]);
+        let layout = NagLayout::joint([
+            NagSpan::positive(positive.len()),
+            NagSpan::target(image),
+            NagSpan::negative(negative.len()),
+        ])
+        .unwrap();
+        let (queries, keys) = (layout.query_rows(), layout.key_rows());
+        let q = metal(&noise(1, [1, HEADS, queries, WIDTH], DType::F32));
+        let k = metal(&noise(2, [1, HEADS, keys, WIDTH], DType::F32));
+        let v = metal(&noise(3, [1, HEADS, keys, WIDTH], DType::F32));
+        let ones = vec![1f32; image];
+        let values = [&positive[..], &ones, &negative[..]].concat();
+        let key_values = |values: &[f32]| {
+            Tensor::from_vec(values.to_vec(), (1, values.len()), &Device::Cpu).unwrap()
+        };
+        let packed = metal(&additive(&key_values(&values)));
+        let nag = AttnNag {
+            layout: &layout,
+            config: &config,
+        };
+        let policy = AttnPolicy::dense().with_metal_sdpa(true);
+        let inputs = AttnInputs::new(&q, &k, &v)
+            .with_mask(AttnMask::Additive(&packed))
+            .with_nag(nag);
+        let negative_view = Branch::gather(&layout, NagBranch::Negative, inputs)
+            .unwrap()
+            .mask
+            .unwrap();
+        assert_eq!(negative_view.layout().start_offset(), positive.len());
+        let guided = AttentionOp::attend(inputs, policy).unwrap();
+
+        let pos_end = positive.len() + image;
+        let [pq, pk, pv] = [&q, &k, &v].map(|x| x.narrow(2, 0, pos_end).unwrap());
+        let positive_branch = metal_branch(&pq, &pk, &pv, &key_values(&values[..pos_end]));
+        let [nq, nk, nv] = [&q, &k, &v].map(|x| {
+            x.narrow(2, positive.len(), queries - positive.len())
+                .unwrap()
+        });
+        let negative_branch = metal_branch(&nq, &nk, &nv, &key_values(&values[positive.len()..]));
+        let expected = combine(nag, &positive_branch, &negative_branch, policy).unwrap();
+        assert_bits(&guided, &expected, "text-first metal sdpa branches");
+
+        // Candle's vector kernel, for eight query rows or fewer, takes no mask.
+        let few = q.narrow(2, 0, 8).unwrap();
+        let masked = AttnInputs::new(&few, &k, &v).with_mask(AttnMask::Additive(&packed));
+        assert!(!takes_metal_sdpa(masked, policy));
+        assert!(takes_metal_sdpa(AttnInputs::new(&few, &k, &v), policy));
     }
 }

@@ -171,8 +171,9 @@ pub struct AttnPolicy<'a> {
     /// Whether materialized/eager paths enforce signed 32-bit element indexing bounds.
     pub i32_guard: bool,
     /// Ask Candle for its fused Metal SDPA kernel. Honoured on a Metal device for calls the router
-    /// chooses a kernel for (`Auto`, `FusedOnly`, `AutoF32Scores`, no softcap) with no mask or an
-    /// additive one; every other call, and MLX, ignores it.
+    /// chooses a kernel for (`Auto`, `FusedOnly`, `AutoF32Scores`, no softcap) with no mask, or with
+    /// an additive one when there are more than eight query rows and no more query rows than keys;
+    /// every other call, and MLX, ignores it.
     pub metal_sdpa: bool,
 }
 

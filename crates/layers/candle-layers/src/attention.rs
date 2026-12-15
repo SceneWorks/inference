@@ -2307,11 +2307,10 @@ impl AttentionOp {
             {
                 let (b, h, sq, _d) = inputs.q.dims4()?;
                 let sk = inputs.k.dim(2)?;
-                // Candle's Metal kernel wants the mask in the query dtype with every axis present.
                 let mask = inputs
                     .mask
                     .as_additive()
-                    .map(|m| m.to_dtype(inputs.q.dtype())?.broadcast_as((b, h, sq, sk)))
+                    .map(|m| metal_sdpa_mask(m, inputs.q.dtype(), (b, h, sq, sk)))
                     .transpose()?;
                 Ok(Self::attend_bhsd_metal_sdpa(
                     inputs.q,
@@ -3394,7 +3393,33 @@ pub(crate) fn takes_metal_sdpa(inputs: AttnInputs<'_>, policy: AttnPolicy<'_>) -
     policy.metal_sdpa
         && is_routed(policy)
         && inputs.q.device().is_metal()
-        && matches!(inputs.mask, AttnMask::None | AttnMask::Additive(_))
+        && match inputs.mask {
+            AttnMask::None => true,
+            // Candle applies a mask only on its full kernel, which needs more than eight query
+            // rows and no more query rows than keys. Its vector kernel drops the mask silently.
+            AttnMask::Additive(_) => matches!(
+                (inputs.q.dims(), inputs.k.dims()),
+                ([.., rows, _], [.., keys, _]) if *rows > 8 && rows <= keys
+            ),
+            _ => false,
+        }
+}
+
+/// The additive mask as Candle's Metal kernel reads it: in `dtype`, broadcast to `[B, H, Sq, Sk]`.
+/// The kernel binds the mask buffer from its first element and takes the key axis as dense, so a
+/// view that starts later or strides its keys is copied first. `contiguous()` would keep the offset.
+fn metal_sdpa_mask(
+    mask: &Tensor,
+    dtype: DType,
+    shape: (usize, usize, usize, usize),
+) -> Result<Tensor> {
+    let mask = mask.to_dtype(dtype)?;
+    let mask = if mask.layout().start_offset() != 0 || mask.stride().last() != Some(&1) {
+        mask.force_contiguous()?
+    } else {
+        mask
+    };
+    Ok(mask.broadcast_as(shape)?)
 }
 
 /// Whether `policy` lets the fused-kernel router choose the kernel.
@@ -4136,5 +4161,41 @@ mod gqa_fallback_tests {
             .to_scalar::<f32>()
             .unwrap();
         assert_eq!(diff, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod metal_sdpa_mask_tests {
+    use super::*;
+    use candle_core::Device;
+
+    /// A NAG branch or a head chunk hands the Metal arm a mask view that starts past the buffer's
+    /// first element, or one whose keys are strided; the kernel can read neither.
+    #[test]
+    fn metal_sdpa_mask_copies_views_the_kernel_cannot_read() {
+        let packed = Tensor::arange(0f32, 24., &Device::Cpu)
+            .unwrap()
+            .reshape((1, 1, 2, 12))
+            .unwrap();
+        let offset = packed.narrow(3, 5, 7).unwrap();
+        let strided = packed
+            .transpose(2, 3)
+            .unwrap()
+            .contiguous()
+            .unwrap()
+            .transpose(2, 3)
+            .unwrap();
+        for (case, view) in [("offset", offset), ("strided keys", strided)] {
+            let (rows, keys) = (view.dim(2).unwrap(), view.dim(3).unwrap());
+            let mask = metal_sdpa_mask(&view, DType::F32, (1, 3, rows, keys)).unwrap();
+            assert_eq!(mask.layout().start_offset(), 0, "{case}");
+            assert_eq!(mask.stride()[3], 1, "{case}");
+            let expected = view.broadcast_as((1, 3, rows, keys)).unwrap();
+            assert_eq!(
+                mask.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                expected.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                "{case}"
+            );
+        }
     }
 }
