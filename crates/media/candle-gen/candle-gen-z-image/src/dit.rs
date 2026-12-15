@@ -16,6 +16,7 @@ use candle_gen::block_stack::{
     BlockStackHooks, BlockStackLayout, CandleBlockStack, CandlePostBlockHook, CompositeBlockHooks,
     NoopBlockHooks,
 };
+use candle_gen::candle_layers::attention::AttentionOp;
 use candle_gen::gen_core;
 #[cfg(test)]
 use candle_gen::gen_core::attention_budget::AttentionBudget;
@@ -550,7 +551,7 @@ impl ZImageAttention {
                         Some(mask) => inputs.with_mask(AttnMask::Additive(mask)),
                         None => inputs,
                     },
-                    AttnPolicy::dense().with_plan(attention_plan),
+                    self.attention_policy(attention_plan),
                 )?
             }
         };
@@ -571,6 +572,14 @@ impl ZImageAttention {
         self.to_out
             .visit_inference(&format!("{prefix}.to_out.0"), f)?;
         Ok(())
+    }
+
+    /// The policy of every non-training attention call, ordinary and NAG. `use_accelerated_attn`
+    /// asks the shared op for Candle's fused Metal SDPA, which it ignores off Metal.
+    fn attention_policy<'a>(&self, plan: AttentionPlan<'a>) -> AttnPolicy<'a> {
+        AttnPolicy::dense()
+            .with_plan(plan)
+            .with_metal_sdpa(self.use_accelerated_attn)
     }
 
     /// Attention dispatch. The Z-Image DiT **always** passes an attention mask (from `prepare_inputs`),
@@ -603,32 +612,20 @@ impl ZImageAttention {
                 )
             });
         }
+        // Off Metal, `attention_basic` keeps its softmax for gradient-tracked operands, which
+        // `AttentionOp::attend` would change.
         if self.use_accelerated_attn && q.device().is_metal() {
-            Ok(self.attention_metal(q, k, v, mask, scale)?)
-        } else {
-            self.attention_basic(q, k, v, mask, scale, attention_plan)
+            let mask = Self::additive_mask(mask, q.dtype())?;
+            let inputs = AttnInputs::new(q, k, v);
+            return AttentionOp::attend(
+                match &mask {
+                    Some(mask) => inputs.with_mask(AttnMask::Additive(mask)),
+                    None => inputs,
+                },
+                self.attention_policy(attention_plan),
+            );
         }
-    }
-
-    #[cfg_attr(not(feature = "metal"), allow(dead_code))]
-    fn attention_metal(
-        &self,
-        q: &Tensor,
-        k: &Tensor,
-        v: &Tensor,
-        mask: Option<&Tensor>,
-        scale: f64,
-    ) -> Result<Tensor> {
-        let sdpa_mask = self.prepare_sdpa_mask(mask, q, k.dim(2)?)?;
-        candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_metal_sdpa(
-            q,
-            k,
-            v,
-            sdpa_mask.as_ref(),
-            false,
-            scale as f32,
-            1.0,
-        )
+        self.attention_basic(q, k, v, mask, scale, attention_plan)
     }
 
     fn attention_basic(
@@ -662,20 +659,6 @@ impl ZImageAttention {
             (mask - 1.0)? * 1e9
         })
         .transpose()
-    }
-
-    fn prepare_sdpa_mask(
-        &self,
-        mask: Option<&Tensor>,
-        q: &Tensor,
-        k_len: usize,
-    ) -> Result<Option<Tensor>> {
-        Self::additive_mask(mask, q.dtype())?
-            .map(|mask| {
-                let (batch, _, queries, _) = q.dims4()?;
-                mask.broadcast_as((batch, self.n_heads, queries, k_len))
-            })
-            .transpose()
     }
 
     fn base_weight_bytes(&self) -> u64 {

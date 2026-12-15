@@ -324,8 +324,9 @@ mod tests {
     use super::*;
     use crate::attention::{
         attention_budget_from_usize, attention_path_counts, chunk_probe, enter_int8_attention,
-        enter_sol_attention, launches_heads_whole, AttentionBudget, AttentionPlan, AttnChunkAxis,
-        AttnScale, FlashRefusal, Int8AttentionConfig, LossyAttentionOptIns, SolConfig,
+        enter_sol_attention, launches_heads_whole, takes_metal_sdpa, AttentionBudget,
+        AttentionPlan, AttnChunkAxis, AttnScale, FlashRefusal, Int8AttentionConfig,
+        LossyAttentionOptIns, SolConfig,
     };
     use crate::op_mode::{with_op_mode, OpMode};
     use candle_core::{Device, Var};
@@ -1405,17 +1406,133 @@ mod tests {
             AttentionKernel::Sol,
             AttentionKernel::Int8,
         ] {
-            assert!(launches_heads_whole(policy, || kernel));
+            assert!(launches_heads_whole(policy, || kernel.is_fused()));
         }
         assert!(!launches_heads_whole(policy, || {
-            AttentionKernel::Budgeted(FlashRefusal::NotCuda)
+            AttentionKernel::Budgeted(FlashRefusal::NotCuda).is_fused()
         }));
         for chunked in [
             policy.with_head_chunked_r3(2),
             policy.with_kernel(AttnKernelPreference::Materialized),
             policy.with_kernel(AttnKernelPreference::MaterializedF32Scores),
         ] {
-            assert!(!launches_heads_whole(chunked, || AttentionKernel::Flash));
+            assert!(!launches_heads_whole(chunked, || true));
         }
+    }
+
+    /// Off Metal the Metal SDPA request changes nothing: not the kernel, not the chunking, not a
+    /// bit of the result, with or without NAG.
+    #[test]
+    fn metal_sdpa_request_is_inert_off_metal() {
+        let config = config();
+        let caption = [1.0, 0.0, 1.0, 1.0, 0.0];
+        let layout = z_layout(130, 5, 5);
+        let x = Operands::new(layout.query_rows(), layout.key_rows());
+        let packed = additive(&key_mask(130, &[caption, caption].concat()));
+        let masked = x.inputs().with_mask(AttnMask::Additive(&packed));
+        let nag = AttnNag {
+            layout: &layout,
+            config: &config,
+        };
+        for budget in [usize::MAX, HEADS * 140 * 2] {
+            let plan = AttentionPlan::budgeted(attention_budget_from_usize(budget));
+            for (policy, case) in [
+                (AttnPolicy::dense().with_plan(plan), "query rows"),
+                (krea_policy(plan), "heads"),
+            ] {
+                let requested = policy.with_metal_sdpa(true);
+                for (inputs, nag_case) in [(masked, "ordinary"), (masked.with_nag(nag), "nag")] {
+                    let case = format!("{case} {nag_case} budget {budget}");
+                    assert!(!takes_metal_sdpa(inputs, requested), "{case}");
+                    chunk_probe::reset();
+                    let plain = AttentionOp::attend(inputs, policy).unwrap();
+                    let counts = (
+                        chunk_probe::max_chunk_count(),
+                        chunk_probe::last_head_chunk_count(),
+                    );
+                    chunk_probe::reset();
+                    let asked = AttentionOp::attend(inputs, requested).unwrap();
+                    assert_bits(&asked, &plain, &case);
+                    assert_eq!(
+                        (
+                            chunk_probe::max_chunk_count(),
+                            chunk_probe::last_head_chunk_count()
+                        ),
+                        counts,
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Z-Image on Metal with acceleration on: each NAG branch runs Candle's Metal SDPA with its mask
+    /// broadcast over every axis, as Z-Image's own `attention_metal` prepared it before SW-7516.
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_sdpa_request_runs_both_nag_branches_through_metal_sdpa() {
+        // Candle's Metal SDPA takes head widths from 32 up.
+        const WIDTH: usize = 64;
+        let device = Device::new_metal(0).unwrap();
+        let metal = |x: &Tensor| x.to_device(&device).unwrap();
+        let config = config();
+        let (image, positive, negative) = (130, [1.0, 0.0, 1.0, 1.0, 0.0], [0.0, 1.0, 0.0]);
+        let layout = z_layout(image, positive.len(), negative.len());
+        let (queries, keys) = (layout.query_rows(), layout.key_rows());
+        let q = metal(&noise(1, [1, HEADS, queries, WIDTH], DType::F32));
+        let k = metal(&noise(2, [1, HEADS, keys, WIDTH], DType::F32));
+        let v = metal(&noise(3, [1, HEADS, keys, WIDTH], DType::F32));
+        let packed = metal(&additive(&key_mask(
+            image,
+            &[&positive[..], &negative[..]].concat(),
+        )));
+        let nag = AttnNag {
+            layout: &layout,
+            config: &config,
+        };
+        let policy = AttnPolicy::dense().with_metal_sdpa(true);
+        let inputs = AttnInputs::new(&q, &k, &v)
+            .with_mask(AttnMask::Additive(&packed))
+            .with_nag(nag);
+        assert!(takes_metal_sdpa(inputs, policy));
+        let before = attention_path_counts();
+        let guided = AttentionOp::attend(inputs, policy).unwrap();
+        // Metal SDPA is not one of the router's counted kernels.
+        assert_eq!(attention_path_counts().since(&before).total(), 0);
+
+        let sdpa = |[q, k, v]: [Tensor; 3], mask: &Tensor| {
+            let (batch, heads, rows, _) = q.dims4().unwrap();
+            let mask = metal(&additive(mask))
+                .broadcast_as((batch, heads, rows, k.dim(2).unwrap()))
+                .unwrap();
+            AttentionOp::attend_bhsd_metal_sdpa(
+                &q,
+                &k,
+                &v,
+                Some(&mask),
+                false,
+                (1.0 / (WIDTH as f64).sqrt()) as f32,
+                1.0,
+            )
+            .unwrap()
+        };
+        let pos_end = image + positive.len();
+        let positive_branch = sdpa(
+            [&q, &k, &v].map(|x| x.narrow(2, 0, pos_end).unwrap()),
+            &key_mask(image, &positive),
+        );
+        let negative_rows = |x: &Tensor| {
+            Tensor::cat(
+                &[
+                    x.narrow(2, 0, image).unwrap(),
+                    x.narrow(2, pos_end, negative.len()).unwrap(),
+                ],
+                2,
+            )
+            .unwrap()
+        };
+        let negative_branch = sdpa([&q, &k, &v].map(negative_rows), &key_mask(image, &negative));
+        let expected = combine(nag, &positive_branch, &negative_branch, policy).unwrap();
+        assert_bits(&guided, &expected, "metal sdpa branches");
     }
 }

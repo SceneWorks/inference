@@ -18,8 +18,8 @@
 //! - Specialized exact numeric modes: GPT-OSS learnable per-head sinks (`attend_bhsd_sinks`),
 //!   Gemma-2 soft-cap (`attend_bhsd_softcap`), T5/UMT5 relative-position bias
 //!   (`attend_bhsd_rel_pos_bias`), MOSS-Image edit `bf16`-rounded eager
-//!   (`attend_bhsd_bf16_rounded`), and Z-Image Metal `candle_nn::ops::sdpa`
-//!   (`attend_bhsd_metal_sdpa`).
+//!   (`attend_bhsd_bf16_rounded`), and the Metal `candle_nn::ops::sdpa` that
+//!   [`AttnPolicy::metal_sdpa`] asks for (`attend_bhsd_metal_sdpa`).
 //! - LLM attention suite: dense/causal FlashAttention-2 (`attend_llm`), ragged varlen
 //!   FlashAttention-2 (`attend_llm_varlen`), zero-copy GQA folded matmul (`attend_llm_gqa`),
 //!   i32-safe tiled eager attention with sliding-window / additive-sliding masks, and CUDA
@@ -2221,7 +2221,14 @@ impl AttentionOp {
                 policy.effective_head_chunks(b as u64, h as u64, sq as u64, sk as u64);
             if chunks_heads
                 && !launches_heads_whole(policy, || {
-                    route_attention_kernel(inputs.q, inputs.k, inputs.v, inputs.mask.as_additive())
+                    takes_metal_sdpa(inputs, policy)
+                        || route_attention_kernel(
+                            inputs.q,
+                            inputs.k,
+                            inputs.v,
+                            inputs.mask.as_additive(),
+                        )
+                        .is_fused()
                 })
             {
                 return Self::attend_head_chunked(inputs, policy, (per_chunk as usize).max(1));
@@ -2292,6 +2299,29 @@ impl AttentionOp {
                     composable_softmax,
                     policy.plan,
                 )
+            }
+            AttnKernelPreference::Auto
+            | AttnKernelPreference::FusedOnly
+            | AttnKernelPreference::AutoF32Scores
+                if takes_metal_sdpa(inputs, policy) =>
+            {
+                let (b, h, sq, _d) = inputs.q.dims4()?;
+                let sk = inputs.k.dim(2)?;
+                // Candle's Metal kernel wants the mask in the query dtype with every axis present.
+                let mask = inputs
+                    .mask
+                    .as_additive()
+                    .map(|m| m.to_dtype(inputs.q.dtype())?.broadcast_as((b, h, sq, sk)))
+                    .transpose()?;
+                Ok(Self::attend_bhsd_metal_sdpa(
+                    inputs.q,
+                    inputs.k,
+                    inputs.v,
+                    mask.as_ref(),
+                    false,
+                    scale as f32,
+                    1.0,
+                )?)
             }
             AttnKernelPreference::Auto
             | AttnKernelPreference::FusedOnly
@@ -2979,9 +3009,9 @@ impl AttentionOp {
         Ok(output.to_dtype(v.dtype())?)
     }
 
-    /// Accelerated Metal SDPA via `candle_nn::ops::sdpa` (Z-Image Metal path), falling back to
-    /// differentiable composable attention whenever [`crate::op_mode::OpMode::Composable`] is
-    /// active or any operand is gradient-tracked.
+    /// Accelerated Metal SDPA via `candle_nn::ops::sdpa` ([`AttnPolicy::metal_sdpa`]), falling
+    /// back to differentiable composable attention whenever
+    /// [`crate::op_mode::OpMode::Composable`] is active or any operand is gradient-tracked.
     pub fn attend_bhsd_metal_sdpa(
         q: &Tensor,
         k: &Tensor,
@@ -3354,11 +3384,17 @@ impl AttentionOp {
 
 /// Whether a call whose budget asks for head chunks runs as one launch anyway. Those chunks bound a
 /// score tensor that a fused kernel never builds. An explicit `head_chunk_size` is always obeyed.
-pub(crate) fn launches_heads_whole(
-    policy: AttnPolicy<'_>,
-    route: impl FnOnce() -> AttentionKernel,
-) -> bool {
-    policy.head_chunk_size.is_none() && is_routed(policy) && route().is_fused()
+pub(crate) fn launches_heads_whole(policy: AttnPolicy<'_>, fused: impl FnOnce() -> bool) -> bool {
+    policy.head_chunk_size.is_none() && is_routed(policy) && fused()
+}
+
+/// Whether `policy` asks for Candle's Metal SDPA and this call can take it; see
+/// [`AttnPolicy::metal_sdpa`].
+pub(crate) fn takes_metal_sdpa(inputs: AttnInputs<'_>, policy: AttnPolicy<'_>) -> bool {
+    policy.metal_sdpa
+        && is_routed(policy)
+        && inputs.q.device().is_metal()
+        && matches!(inputs.mask, AttnMask::None | AttnMask::Additive(_))
 }
 
 /// Whether `policy` lets the fused-kernel router choose the kernel.
