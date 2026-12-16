@@ -5976,6 +5976,13 @@ mod tests {
         );
     }
 
+    fn write_continuity_fixture_shard(path: &Path, bytes: &[u8]) {
+        let tensor =
+            safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![bytes.len()], bytes)
+                .unwrap();
+        safetensors::serialize_to_file([("fixture.weight", tensor)], &None, path).unwrap();
+    }
+
     #[test]
     fn split_reference_continuity_binds_the_effective_dit_weights() {
         let snapshot = tempfile::tempdir().unwrap();
@@ -5984,10 +5991,10 @@ mod tests {
         let base = staged_tier_dit(&tiers, "q4", 4);
         let reference = base.with_file_name(REFERENCE_DIT_PARTITION);
         stage_component_at(&reference, Some(4));
-        let reference_shard = reference.join("model-00001-of-00001.safetensors");
-        // Fixture staging creates byte-identical empty shards. Give the reference partition its
-        // own bytes before comparing the two content identities.
-        std::fs::write(&reference_shard, b"original reference checkpoint contents").unwrap();
+        let shard = "model-00001-of-00001.safetensors";
+        let reference_shard = reference.join(shard);
+        write_continuity_fixture_shard(&base.join(shard), &[1]);
+        write_continuity_fixture_shard(&reference_shard, &[2]);
         let spec = LoadSpec::new(WeightsSource::Dir(root))
             .with_quant(Quant::Q4)
             .with_component(crate::tier::DIT_COMPONENT, WeightsSource::Dir(base));
@@ -6000,7 +6007,7 @@ mod tests {
             .unwrap();
         assert_ne!(base_id, reference_id);
 
-        std::fs::write(&reference_shard, b"changed reference checkpoint contents").unwrap();
+        write_continuity_fixture_shard(&reference_shard, &[3, 4]);
         assert_ne!(
             provider
                 .continuity_weights_identity(MiniMaxH3Task::Ref2va)
@@ -6020,17 +6027,15 @@ mod tests {
         let snapshot = tempfile::tempdir().unwrap();
         let root = staged_root(&snapshot);
         let primary = root.join("primary.safetensors");
-        std::fs::write(&primary, b"primary weight source").unwrap();
+        write_continuity_fixture_shard(&primary, &[1]);
+        let decoder = root.join("vae").join("model-00001-of-00001.safetensors");
+        write_continuity_fixture_shard(&decoder, &[2]);
         let provider = MiniMaxH3::load(&LoadSpec::new(WeightsSource::File(primary))).unwrap();
         let before = provider
             .continuity_weights_identity(MiniMaxH3Task::T2va)
             .unwrap();
 
-        std::fs::write(
-            root.join("vae").join("model-00001-of-00001.safetensors"),
-            b"changed decoder contents",
-        )
-        .unwrap();
+        write_continuity_fixture_shard(&decoder, &[3, 4]);
         assert_ne!(
             provider
                 .continuity_weights_identity(MiniMaxH3Task::T2va)
