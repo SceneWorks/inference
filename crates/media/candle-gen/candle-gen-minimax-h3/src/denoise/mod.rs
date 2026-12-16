@@ -220,7 +220,36 @@ pub fn denoise_av_with_observer(
     device: &Device,
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
+    on_observed_step: Option<&mut dyn FnMut(usize, std::time::Duration)>,
+) -> Result<(Tensor, Tensor)> {
+    denoise_av_with_holds(
+        model,
+        layout,
+        schedule,
+        adaln,
+        video,
+        audio,
+        device,
+        cancel,
+        on_step,
+        on_observed_step,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn denoise_av_with_holds(
+    model: &mut dyn JointVelocity,
+    layout: &PackedLayout,
+    schedule: &JointSchedule,
+    adaln: &TimestepSchedule,
+    video: &Tensor,
+    audio: &Tensor,
+    device: &Device,
+    cancel: &CancelFlag,
+    on_step: &mut dyn FnMut(usize),
     mut on_observed_step: Option<&mut dyn FnMut(usize, std::time::Duration)>,
+    held_rows: Option<&crate::continuity::HeldRows>,
 ) -> Result<(Tensor, Tensor)> {
     let total_steps = schedule.num_evals();
     let driver = crate::drivers::CandleH3JointDriver::borrowed(
@@ -262,6 +291,17 @@ pub fn denoise_av_with_observer(
     let mut hooks = candle_gen::driver::StepHooks::new(&mut progress);
     hooks.on_observe = Some(&mut on_observe);
     hooks.on_materialize = Some(&mut on_materialize);
+    let held_rows = held_rows.filter(|rows| !rows.is_empty());
+    let mut restore = |_: &candle_gen::driver::DriverStepInfo, state| match held_rows {
+        Some(rows) => rows.restore(state),
+        None => Ok(state),
+    };
+    let initial = if let Some(rows) = held_rows {
+        hooks.on_post_step = Some(&mut restore);
+        rows.restore(initial)?
+    } else {
+        initial
+    };
     let out = candle_gen::run_candle_driver_slices(
         &driver,
         [candle_gen::driver::SliceSpec::full(total_steps)],
