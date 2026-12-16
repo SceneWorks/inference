@@ -2979,7 +2979,10 @@ impl AttentionOp {
                 let scores = (q.matmul(&k_t)? * scale)?;
                 select_softmax(&scores, composable)?
             };
-            Ok(transform(probs)?.to_dtype(v.dtype())?.matmul(&v)?)
+            // A key-axis partition can return a transposed concatenation. An F32
+            // value stream keeps those strides through the cast, so pack before PV.
+            let probs = transform(probs)?.to_dtype(v.dtype())?.contiguous()?;
+            Ok(probs.matmul(&v)?)
         };
         let block = plan.budget.query_block_rows((b * h * sk) as u64, sq as u64) as usize;
         if block >= sq {
