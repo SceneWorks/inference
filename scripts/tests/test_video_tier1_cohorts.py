@@ -1,4 +1,4 @@
-"""Metadata-only checks for the explicitly dispatched Mochi/SVD and SCAIL-2 proofs."""
+"""Metadata-only checks for the explicitly dispatched Mochi and SCAIL-2 proofs."""
 from contextlib import ExitStack
 from copy import deepcopy
 import json
@@ -18,7 +18,7 @@ from scripts.ci import video_tier1_evidence as evidence
 
 class VideoTier1Cohorts(unittest.TestCase):
     def test_committed_recipe_shapes_and_segment_counts(self):
-        for selection, lane_counts in ((cohorts.MOCHI_SVD, (3, 4)), (cohorts.SCAIL, (2, 2))):
+        for selection, lane_counts in ((cohorts.MOCHI, (1, 1)), (cohorts.SCAIL, (2, 2))):
             for backend, count in zip(pair.LANES, lane_counts, strict=True):
                 cases = cohorts.cases(selection, backend)
                 self.assertEqual(len(cases), count)
@@ -51,14 +51,27 @@ class VideoTier1Cohorts(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "ordered trace"):
                             capture()
 
-    def test_two_packages_discovered_once_each_arm_and_bound_to_their_binary(self):
+    def test_retired_svd_selector_and_cases_cannot_be_requested(self):
+        # SW-F407 retired SVD; the former "mochi-svd-tier1" selector and its cases are gone.
+        self.assertFalse([c for c in cohorts.BY_NAME if "svd" in c])
+        self.assertNotIn("svd", cohorts.FQN)
+        for backend in pair.LANES:
+            request = {"selection": "mochi-svd-tier1", "base": cohorts.VIDEO_BASE, "policy": {}}
+            with self.assertRaisesRegex(ValueError, "fixed video Tier 1 proof selection"):
+                pair.plan(backend, request, "a" * 40, (cohorts.MOCHI, cohorts.SCAIL))
+            self.assertEqual(cohorts.models(cohorts.cases(cohorts.MOCHI, backend)), ("mochi",))
+        with self.assertRaisesRegex(ValueError, "unregistered"):
+            cohorts.fixture("svd")
+
+    def test_package_discovered_once_each_arm_and_bound_to_its_binary(self):
         windows = os.name == "nt"
         backend = "candle-cuda" if windows else "mlx"
-        selection = cohorts.MOCHI_SVD
+        selection = cohorts.MOCHI
         contract = {"backend": backend, "cases": cohorts.cases(selection, backend),
                     "request": {"selection": selection}}
         models = cohorts.models(contract["cases"])
-        self.assertEqual(models, ("mochi", "svd"))
+        # SW-F407 retired SVD, the cohort's second package.
+        self.assertEqual(models, ("mochi",))
         with TemporaryDirectory() as directory:
             work = Path(directory)
             def cargo(args, *, cwd, env, **_):
@@ -78,12 +91,11 @@ class VideoTier1Cohorts(unittest.TestCase):
                 for arm in pair.ARMS:
                     _, binaries, _, record = pair.build(work, contract, arm, SimpleNamespace(backend=pair.proof.POLICY_BACKENDS[backend], cuda_device_uuid="mock"))
                     self.assertEqual(set(binaries), set(models))
-                    self.assertNotEqual(binaries["mochi"], binaries["svd"])
                     mismatched = deepcopy(record["targets"]["mochi"])
-                    mismatched["discovery"]["executable"] = str(binaries["svd"])
+                    mismatched["discovery"]["executable"] = str(binaries["mochi"]) + ".other"
                     with self.assertRaisesRegex(ValueError, "target"):
                         pair.verify_target(mismatched, backend, "mochi", arm)
-            self.assertEqual(call.call_count, 4)
+            self.assertEqual(call.call_count, 2)
 
     def test_scail_dependency_overlay_rejects_another_file_or_changed_getter(self):
         from scripts.ci.scail_pair import overlay
@@ -113,7 +125,7 @@ class VideoTier1Cohorts(unittest.TestCase):
 
     def test_counter_preflight_fails_before_fixture_or_cargo(self):
         from scripts.tests.test_wan_tier1_comparison import request
-        selection = cohorts.MOCHI_SVD
+        selection = cohorts.MOCHI
         backend = "candle-cuda"
         contract = {"backend": backend, "cases": cohorts.cases(selection, backend),
                     "request": dict(request(backend, cohorts.VIDEO_BASE), selection=selection)}

@@ -444,9 +444,10 @@ impl Generator for Scail2 {
     }
 
     fn validate(&self, req: &GenerationRequest) -> mlx_gen::gen_core::Result<()> {
-        // Gate on `req.memory`, mirroring the Candle sibling and SVD. Running the exact Resident
-        // envelope for *every* request hard-rejected the documented `0x0` resolve-from-clip
-        // sentinel and the multi-character Reference/Mask pairs this pipeline still accepts.
+        // Gate on `req.memory`, mirroring the Candle sibling (and the since-retired SVD). Running
+        // the exact Resident envelope for *every* request hard-rejected the documented `0x0`
+        // resolve-from-clip sentinel and the multi-character Reference/Mask pairs this pipeline
+        // still accepts.
         if req.memory.is_some() {
             let memory = self.memory_strategy.as_ref().ok_or_else(|| {
                 mlx_gen::gen_core::Error::Unsupported(format!(

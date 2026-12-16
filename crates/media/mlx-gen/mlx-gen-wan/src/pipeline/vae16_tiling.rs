@@ -206,7 +206,7 @@ pub fn auto_tiling_budgeted_z16(
     plan_z16_tiling(height, width, out_frames, wan_vae_safe_budget_gib())
 }
 
-/// The z16 selector used by Krea Realtime and SCAIL-2. It shares Wan's candidate grid, peak model,
+/// The z16 selector used by SCAIL-2. It shares Wan's candidate grid, peak model,
 /// and free-aware budget, but deliberately retains sc-15325's quality-oriented half-tile overlap.
 /// Wan's own product providers use [`auto_tiling_budgeted_z16`], which restores the measured
 /// candidate overlap after sc-15445 found the half-tile policy materially slower for a marginal gain.

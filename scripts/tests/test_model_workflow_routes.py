@@ -122,11 +122,14 @@ class ModelWorkflowRoutes(unittest.TestCase):
         steps = plan["steps"]
         setup = next(s for s in steps if s.get("id") == "plan")
         python = setup["run"].split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
-        selectors = ("wan-curated-tier1", "mochi-svd-tier1", "scail2-tier1")
+        selectors = ("wan-curated-tier1", "mochi-tier1", "scail2-tier1")
         for selector in selectors:
             self.assertIn(selector, workflow["env"]["MODEL_PROOF_SCRIPT"])
             self.assertIn(selector, steps[0]["with"]["fetch-depth"])
-        for selector in (*selectors, "scail2-plural-fit", "hub-snapshots", "registered", "mochi-svd-tier1-other"):
+        # SW-F407 retired SVD: the former "mochi-svd-tier1" selector routes nowhere.
+        self.assertNotIn("mochi-svd-tier1", json.dumps(workflow))
+        for selector in (*selectors, "scail2-plural-fit", "hub-snapshots", "registered", "mochi-tier1-other",
+                         "mochi-svd-tier1"):
             with self.subTest(selector=selector), tempfile.TemporaryDirectory() as location:
                 root = Path(location)
                 data = {"runner": ["expected"], "asset_setup": selector}

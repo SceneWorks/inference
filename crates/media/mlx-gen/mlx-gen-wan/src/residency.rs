@@ -15,18 +15,18 @@
 //!
 //! ## What this buys on a **dual-expert** config, and why that is the whole point (sc-16354)
 //!
-//! Every `dual_model` Wan config is `num_layers: 40`, and the Bernini renderer holds **both** experts
-//! live across the entire denoise (`bernini.rs` refuses a single-expert snapshot outright). A naive
-//! per-expert window bounds the active expert and leaves the idle one's 40 blocks fully resident, so
-//! it would buy at most half of what the arithmetic suggests. A **deferred** transformer holds zero
-//! blocks: the idle expert costs nothing because there is nothing to be idle. That is why rung 4 on
-//! this family is declared over the whole `2 x 40 = 80`-block trunk rather than per expert, and why
-//! the request-scope block count a Bernini window is validated against is 80, not 40.
+//! Every `dual_model` Wan config is `num_layers: 40`, and a route that holds **both** experts live
+//! across the entire denoise (as the Bernini renderer did before its SW-F407 retirement) gains
+//! little from a naive per-expert window: it bounds the active expert and leaves the idle one's 40
+//! blocks fully resident, so it would buy at most half of what the arithmetic suggests. A
+//! **deferred** transformer holds zero blocks: the idle expert costs nothing because there is
+//! nothing to be idle. That is why rung 4 on this family is declared over the whole `2 x 40 =
+//! 80`-block trunk rather than per expert.
 //!
 //! ## The cost side, priced honestly
 //!
 //! A window plan is re-walked **once per forward**, and the guided-velocity modes run several full
-//! forwards per step (`VitMode::VaeTxtVitWapg`, the `bernini_image` default, runs 4). At 40 steps that
+//! forwards per step (the retired Bernini renderer's default guidance mode ran 4). At 40 steps that
 //! is `40 blocks x 40 steps x 4 passes = 6400` window materializations per render against ONE expert
 //! — an order of magnitude above the 240x that `gen_core::block_window`'s own docs use as their
 //! cautionary arithmetic. That is a latency consequence to price into the chosen window size, not a
@@ -66,16 +66,13 @@ pub struct WanBlockStream {
     cfg: WanModelConfig,
     /// The load-time quantization the resident stack received, replayed per materialized block so the
     /// streamed weights are byte-identical to the resident ones. `None` for a dense/bf16 tier. On a
-    /// **pre-quantized (packed)** snapshot — every shipped Bernini tier — the packed weights come
+    /// **pre-quantized (packed)** snapshot — every shipped packed tier — the packed weights come
     /// straight out of `Block::load` via `cfg.quantization`, and this replay is the same documented
     /// no-op the resident path performed.
     quant_bits: Option<i32>,
     /// Ladder rung 3, replayed onto each materialized block so a rung-3 + rung-4 composition executes
     /// the same attention on the streamed path as on the resident one.
     attn_budget: AttentionBudget,
-    /// Optional key normalizer applied to each opened lazy [`Weights`] view before block loading
-    /// (used by Krea Realtime when loading raw/unconverted checkpoints through `WanBlockStream`).
-    key_sanitizer: Option<fn(&mut Weights) -> Result<()>>,
 }
 
 impl WanBlockStream {
@@ -103,15 +100,7 @@ impl WanBlockStream {
             cfg,
             quant_bits: None,
             attn_budget: AttentionBudget::UNBOUNDED,
-            key_sanitizer: None,
         })
-    }
-
-    /// Attach a key-normalizing transform executed on every freshly opened lazy view before blocks
-    /// are materialized (e.g. Krea Realtime's `sanitize_transformer_weights`).
-    pub fn with_key_sanitizer(mut self, sanitizer: fn(&mut Weights) -> Result<()>) -> Self {
-        self.key_sanitizer = Some(sanitizer);
-        self
     }
 
     /// The stack depth this stream materializes — read from the model config, never a constant, so a
@@ -133,14 +122,10 @@ impl WanBlockStream {
     /// Open a fresh lazy view of the stack's weights. Called once per window by
     /// [`mlx_gen::block_residency::run_windowed`].
     pub fn open(&self) -> Result<Weights> {
-        let mut w = match &self.source {
+        Ok(match &self.source {
             WeightsSource::Dir(dir) => Weights::from_dir(dir)?,
             WeightsSource::File(file) => Weights::from_file(file)?,
-        };
-        if let Some(sanitize) = self.key_sanitizer {
-            sanitize(&mut w)?;
-        }
-        Ok(w)
+        })
     }
 
     /// Materialize block `index` out of `view`, quantized and budgeted exactly like its resident twin,

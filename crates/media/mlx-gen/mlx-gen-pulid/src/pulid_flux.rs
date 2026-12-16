@@ -654,7 +654,7 @@ impl PulidFlux {
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         self.verify_identity_inventory()?;
-        // Self-validate first, like every sibling generate_impl (chroma/svd/ideogram) — against
+        // Self-validate first, like every sibling generate_impl (chroma/ideogram) — against
         // PuLID's OWN descriptor floor (F-026), so a caller that skips `validate` still gets the
         // typed `Unsupported` (e.g. `sampler: "hyper"`, which PuLID deliberately doesn't advertise
         // because it never loads the dev Hyper-FLUX LoRA) instead of a silently degraded render
@@ -1559,7 +1559,7 @@ mod tests {
     }
 
     /// F-011 (sc-12463): `generate_impl` self-validates FIRST (`self.validate(req)?`, the sibling
-    /// convention — chroma/svd/ideogram), so a caller that invokes `generate` WITHOUT a prior
+    /// convention — chroma/ideogram), so a caller that invokes `generate` WITHOUT a prior
     /// `validate` still gets the typed `Unsupported` for a `hyper` request instead of a silently
     /// degraded render (the FLUX-dev backbone would happily render WITHOUT the Hyper-FLUX LoRA
     /// PuLID never loads). Driven end-to-end through `Generator::generate_planned_with_memory_execution` (with a plan

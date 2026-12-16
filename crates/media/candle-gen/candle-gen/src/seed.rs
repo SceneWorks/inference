@@ -96,7 +96,7 @@ pub fn seeded_noise_nchw(
 /// generation — `req.seed.unwrap_or_else(gen_core::default_seed)` — at the call site. Most renders
 /// also feed that same `base_seed` to a per-generation PiD decoder (epic 7840) resolved before the
 /// loop; re-drawing it here would seed the decoder and the image loop from two different clocks. So
-/// the caller owns the one draw and passes it in. The single-output video providers (wan / ltx / svd)
+/// the caller owns the one draw and passes it in. The single-output video providers (wan / ltx)
 /// don't loop over a count and don't use this.
 #[inline]
 pub fn for_each_image_seed<I, E>(

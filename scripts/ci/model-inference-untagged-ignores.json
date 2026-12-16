@@ -124,14 +124,6 @@
     "test": "the_rung_four_stream_replays_an_installed_ip_adapter"
   },
   {
-    "source": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/generate_smoke.rs",
-    "test": "kv_cache_residency_at_the_production_geometry"
-  },
-  {
-    "source": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/style_lora_real_weights.rs",
-    "test": "registry_t2v_i2v_v2v_routes_publish_the_real_adapter_report"
-  },
-  {
     "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/adapter_topology.rs",
     "test": "the_delta_is_independent_of_the_body_weights_it_folds_onto"
   },

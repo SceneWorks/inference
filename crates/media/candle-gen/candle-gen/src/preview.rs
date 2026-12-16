@@ -33,12 +33,13 @@
 //! apart.** `wan2_2_ti2v_5b` builds `VaeConfig::ti2v_5b()` → `vae::WanVae` (`AutoencoderKLWan`,
 //! `z_dim: 48`, `base_dim: 256`, residual, spatial patchify). `wan2_2_t2v_14b`, `wan2_2_i2v_14b` and
 //! `wan_vace` build `Vae16Config::wan21()` → `vae16::WanVae16` (`z_dim: 16`, `base_dim: 96`,
-//! non-residual, no patchify) — as do **Bernini and Scail2**, which take `candle-gen-wan` as a path
+//! non-residual, no patchify) — as does **Scail2**, which takes `candle-gen-wan` as a path
 //! dependency. sc-16637 closed on exactly this distinction: a single fit would never have covered
 //! both. Neither space was measured, so neither inherits any of the three numbers above.
 //!
-//! Nineteen registered candle routes ride these findings and stay preview-inert — Wan (both spaces),
-//! LTX, Mochi, Mage, Bernini, Scail2, SVD and SeedVR2. **SeedVR2 is a one-step super-resolution
+//! The registered candle routes that ride these findings stay preview-inert — Wan (both spaces),
+//! LTX, Mochi, Scail2 and SeedVR2 (Mage, Bernini and SVD rode them too until their SW-F384 /
+//! SW-F407 retirements). **SeedVR2 is a one-step super-resolution
 //! upscaler**, so it has no multi-step progression to preview at all; no holdout number was ever
 //! measured for it and none may be quoted.
 //!

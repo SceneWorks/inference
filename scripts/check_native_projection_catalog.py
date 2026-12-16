@@ -12,7 +12,6 @@ from pathlib import Path
 # (file that loads the source, one or more projection constructor files).
 MLX_MEDIA = {
     "anima": ("loader.rs", ("conditioner.rs", "transformer.rs")),
-    "bernini": ("pipeline.rs", ("clip_diff.rs", "connector.rs", "qwen2_5_vl.rs")),
     "chroma": ("loader.rs", ("quant.rs",)),
     "clip": ("lib.rs", ("lib.rs",)),
     "flux": ("loader.rs", ("ip_adapter.rs", "text_encoder.rs", "transformer.rs")),
@@ -24,7 +23,6 @@ MLX_MEDIA = {
     "joycaption": ("model.rs", ("model.rs",)),
     "kolors": ("model.rs", ("chatglm3.rs",)),
     "krea": ("loader.rs", ("quant.rs",)),
-    "krea_realtime": ("t2v.rs", ("load.rs",)),
     "ltx": ("residency.rs", ("gemma.rs", "transformer/linear.rs", "diff_vae.rs")),
     "minimax_h3": ("dit/heads.rs", ("quant.rs",)),
     "minimax_h3::h3_image": ("h3_image/dit.rs", ("h3_image/dit.rs", "quant.rs")),
@@ -40,7 +38,6 @@ MLX_MEDIA = {
     "seedvr2": ("pipeline.rs", ("dit.rs", "vae.rs")),
     "sensenova": ("loader.rs", ("quant.rs",)),
     "supra2": ("model.rs", ("dit.rs",)),
-    "svd": ("model.rs", ("image_encoder.rs", "transformer.rs")),
     "wan": ("residency.rs", ("transformer.rs", "vace.rs")),
     "z_image": ("loader.rs", ("quant.rs",)),
 }
@@ -48,7 +45,6 @@ MLX_MEDIA = {
 # Reviewing a new registration requires locating that variant's concrete consumer.
 MLX_REGISTRATIONS = {
     "anima": "route:model::route_aesthetic route:model::route_base route:model::route_turbo trainer:training::AESTHETIC_TRAINER_REGISTRATION trainer:training::BASE_TRAINER_REGISTRATION trainer:training::TURBO_TRAINER_REGISTRATION",
-    "bernini": "route:bernini::route_full route:pipeline::route_renderer",
     "chroma": "route:model::route_base route:model::route_flash route:model::route_hd",
     "clip": "image_embedder:IMAGE_REGISTRATION text_embedder:TEXT_REGISTRATION",
     "flux": "route:model::route_dev route:model::route_dev_ip_adapter route:model::route_schnell route:model::route_schnell_ip_adapter route:model_control::route_dev_control",
@@ -60,7 +56,6 @@ MLX_REGISTRATIONS = {
     "joycaption": "captioner:model::REGISTRATION",
     "kolors": "route:crate::registry::route trainer:training::TRAINER_REGISTRATION",
     "krea": "route:model::route_edit route:model::route_raw route:model::route_turbo route:model::route_turbo_edit route:model_control::route_control trainer:training::TRAINER_REGISTRATION",
-    "krea_realtime": "route:pipeline::route",
     "ltx": "route:model::route route:model::route_25 trainer:training::TRAINER_REGISTRATION trainer:training::TRAINER_REGISTRATION_25",
     "minimax_h3": "route:model::route",
     "minimax_h3::h3_image": "route:model::route trainer:crate::training::TRAINER_REGISTRATION",
@@ -76,7 +71,6 @@ MLX_REGISTRATIONS = {
     "seedvr2": "route:registry::route_3b route:registry::route_7b route:registry::route_base",
     "sensenova": "route:model::route_fast route:model::route_quality",
     "supra2": "route:model::route_supra2",
-    "svd": "route:model::route_svd",
     "wan": "route:model::route_i2v_14b route:model::route_t2v_14b route:model::route_ti2v route:model_vace::route_vace route:model_vace::route_vace_fun trainer:training::I2V_14B_TRAINER_REGISTRATION trainer:training::T2V_14B_TRAINER_REGISTRATION trainer:training::TI2V_5B_TRAINER_REGISTRATION",
     "z_image": "route:model::route_turbo route:model_base::route_base route:model_base_control::route_base_control route:model_control::route_turbo_control trainer:training::REGISTRATION",
 }
@@ -169,7 +163,6 @@ def check_mlx(root: Path) -> list[str]:
         (media / "mlx-gen-flux3/src/model.rs", "weights.native_tensor_keys()"),
         (media / "mlx-gen-flux3/src/model.rs", "storage.validate_source_headers("),
         (media / "mlx-gen-wan/src/memory_strategy.rs", "plan_projection_sources("),
-        (media / "mlx-gen-svd/src/memory_strategy.rs", "projected_float_component_bytes("),
         (media / "mlx-gen-minimax-h3/src/text_encoder/mod.rs", "Weights::from_selected_files("),
         (media / "mlx-gen-minimax-h3/src/dit/heads.rs", "source_projection("),
         (layers / "quant.rs", "NativeProjection::from_weights("),

@@ -530,11 +530,7 @@ mod tests {
             (include_str!("../mlx-gen-wan/src/model/ti2v.rs"), 1),
             (include_str!("../mlx-gen-wan/src/model/a14b_generate.rs"), 1),
             (include_str!("../mlx-gen-wan/src/model_vace.rs"), 2),
-            (include_str!("../mlx-gen-svd/src/model.rs"), 1),
             (include_str!("../mlx-gen-scail2/src/pipeline.rs"), 1),
-            (include_str!("../mlx-gen-krea-realtime/src/pipeline.rs"), 1),
-            (include_str!("../mlx-gen-bernini/src/pipeline.rs"), 1),
-            (include_str!("../mlx-gen-bernini/src/bernini.rs"), 1),
             (include_str!("../mlx-gen-mochi/src/model.rs"), 1),
             (include_str!("../mlx-gen-seedvr2/src/registry.rs"), 1),
         ] {

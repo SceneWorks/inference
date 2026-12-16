@@ -131,7 +131,8 @@ pub const ANIMA_OFFICIAL_LORAS: ComponentLicense = ComponentLicense {
 
 /// `ByteDance/Bernini-Diffusers` — one combined index supplying six prefixes (two DiT experts, the
 /// planner backbone, the connector, the ViT decoder head and the MAR mask tokens). One repository,
-/// one declaration, so one row.
+/// one declaration, so one row. The Bernini providers were retired in SW-F407; the row is kept as
+/// historical checkpoint attribution, as the Boogu rows were in SW-F384.
 pub const BERNINI_DIFFUSERS: ComponentLicense = ComponentLicense {
     component: "bernini_diffusers",
     source_url: "https://huggingface.co/ByteDance/Bernini-Diffusers",
@@ -654,9 +655,10 @@ pub const KREA_2_TURBO: ComponentLicense = ComponentLicense {
     retrieved: "2026-08-02",
 };
 
-/// `krea/krea-realtime-video`, loaded through the `SceneWorks/krea-realtime-14b-mlx` re-host. Its
-/// "stock Wan" trio is **Wan 2.1**, not Wan 2.2 — see [`WAN2_1_T2V_14B_DIFFUSERS`], which corrects
-/// the census.
+/// `krea/krea-realtime-video`, which the (SW-F407-retired) Krea Realtime provider loaded through
+/// the `SceneWorks/krea-realtime-14b-mlx` re-host. Its "stock Wan" trio is **Wan 2.1**, not Wan 2.2
+/// — see [`WAN2_1_T2V_14B_DIFFUSERS`], which corrects the census. Kept as historical checkpoint
+/// attribution.
 pub const KREA_REALTIME_VIDEO: ComponentLicense = ComponentLicense {
     component: "krea_realtime_video",
     source_url: "https://huggingface.co/krea/krea-realtime-video",
@@ -1121,7 +1123,8 @@ pub const STABLE_DIFFUSION_XL_BASE_1_0: ComponentLicense = ComponentLicense {
 ///
 /// This row and [`STABLE_DIFFUSION_3_5_LARGE`] are the pair that forced `gated` off the family and
 /// onto the component (sc-16898): **one licence text, two distribution settings**. SVD-XT is
-/// ungated; SD3.5 Large is not.
+/// ungated; SD3.5 Large is not. The SVD-XT providers were retired in SW-F407; the row is kept as
+/// historical checkpoint attribution and as that pair's evidence.
 pub const STABLE_VIDEO_DIFFUSION_IMG2VID_XT: ComponentLicense = ComponentLicense {
     component: "stable_video_diffusion_img2vid_xt",
     source_url: "https://huggingface.co/stabilityai/stable-video-diffusion-img2vid-xt",
@@ -1150,12 +1153,13 @@ pub const T5_V1_1_XXL: ComponentLicense = ComponentLicense {
     retrieved: "2026-08-02",
 };
 
-/// `google/umt5-xxl` and its tokenizer — the text encoder five Wan routes, Bernini and
-/// krea-realtime share.
+/// `google/umt5-xxl` and its tokenizer — the text encoder the Wan routes share (and the retired
+/// Bernini and Krea Realtime providers shared, SW-F407).
 ///
 /// **Not SCAIL-2**, though an earlier revision of this line listed it. Every route above reads a
-/// *standalone stock-Wan* `text_encoder/`: Bernini's converter copies it "verbatim from a base
-/// Wan2.2-T2V-A14B diffusers snapshot" (`candle-gen-bernini/src/convert.rs`), and
+/// *standalone stock-Wan* `text_encoder/`: the retired Bernini converter copied it "verbatim from a
+/// base Wan2.2-T2V-A14B diffusers snapshot" (`candle-gen-bernini/src/convert.rs`, removed in
+/// SW-F407), and
 /// `Wan-AI/Wan2.1-VACE-14B-diffusers` ships the transformer alone, so VACE must be given one.
 /// SCAIL-2's converted snapshot ships its **own bundled** copy whose upstream no source names, which
 /// is why [`SCAIL_2`] omits it and `scail2_umt5` is a pinned hole. Sharing `candle-gen-wan`'s
@@ -1170,7 +1174,8 @@ pub const UMT5_XXL: ComponentLicense = ComponentLicense {
     retrieved: "2026-08-02",
 };
 
-/// `Wan-AI/Wan2.1-T2V-14B-Diffusers` — the "stock Wan" trio krea-realtime reads.
+/// `Wan-AI/Wan2.1-T2V-14B-Diffusers` — the "stock Wan" trio the retired (SW-F407) krea-realtime
+/// provider read, and the Wan 2.1 VAE donor the alternate-decoder rows still reach.
 ///
 /// **This corrects the census**, which grouped krea-realtime's trio under "stock Wan2.2":
 /// `release/real-weight-models.toml` states the re-host is "Wan-2.1-T2V-14B weight-for-weight" and
@@ -1227,8 +1232,8 @@ pub const WAN2_2_I2V_A14B: ComponentLicense = ComponentLicense {
 };
 
 /// `Wan-AI/Wan2.2-T2V-A14B` (and its `-Diffusers` sibling) — two expert checkpoints, and the
-/// standalone stock-Wan2.2 directory the Bernini converter deliberately reads in preference to
-/// Bernini's own bundled UMT5 copy.
+/// standalone stock-Wan2.2 directory the (SW-F407-retired) Bernini converter deliberately read in
+/// preference to Bernini's own bundled UMT5 copy.
 ///
 /// The repository states its own position on outputs: "The models in this repository are licensed
 /// under the Apache 2.0 License. We claim no rights over the your generated contents" (typo the
@@ -1784,12 +1789,13 @@ mod tests {
             ("qwen_image_qwen2_5_vl", "UNDETERMINED"),
             // These three are SCAIL-2's own **bundled** auxiliaries, and they stay holes. Reusing
             // `candle-gen-wan`'s `Umt5Encoder` / `WanVae16` modules is not evidence of provenance:
-            // Bernini's converter states it copies the stock Wan2.2 `text_encoder/` and `vae/`
-            // "verbatim from a base Wan2.2-T2V-A14B diffusers snapshot"
-            // (`candle-gen-bernini/src/convert.rs`) and `Wan-AI/Wan2.1-VACE-14B-diffusers` ships the
-            // transformer alone, so both of those are established reads of a named upstream. The
-            // converted `SceneWorks/scail2-mlx` snapshot ships its own copies and no source names
-            // where they came from — see [`SCAIL_2`]. sc-16667 re-checked this and left the keys.
+            // the retired Bernini converter stated it copied the stock Wan2.2 `text_encoder/` and
+            // `vae/` "verbatim from a base Wan2.2-T2V-A14B diffusers snapshot"
+            // (`candle-gen-bernini/src/convert.rs`, removed in SW-F407) and
+            // `Wan-AI/Wan2.1-VACE-14B-diffusers` ships the transformer alone, so both of those are
+            // established reads of a named upstream. The converted `SceneWorks/scail2-mlx` snapshot
+            // ships its own copies and no source names where they came from — see [`SCAIL_2`].
+            // sc-16667 re-checked this and left the keys.
             ("scail2_umt5", "UNDETERMINED"),
             ("scail2_open_clip_vit_h", "UNDETERMINED"),
             ("scail2_wan2_1_vae", "UNDETERMINED"),

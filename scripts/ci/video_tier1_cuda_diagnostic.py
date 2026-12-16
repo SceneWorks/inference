@@ -15,10 +15,11 @@ ROOT_HANDLE_SOURCE = {
     "scripts/ci/wddm_process_memory.py": "d55814d1cba06bb3c999557ac92869175cecf2f112db91251d7cf9ea8739e45a",
 }
 TIMING_PAIRS = 20
-TIMING_CALLS = {"cuda-ti2v5b-t2v-heun": 256, "cuda-svd-euler-cfg": 32}
-MEMORY = {"cuda-mochi-masked-euler": (1, 2, 5), "cuda-svd-euler-cfg": (2, 4),
-          "cuda-svd-heun-cfg": (2,), "cuda-scail2-replacement-dpmpp": (4,)}
-RUNS = {cohorts.WAN: "44893811394", cohorts.MOCHI_SVD: "44893811411", cohorts.SCAIL: "44893811440"}
+# SW-F407 retired SVD: the `cuda-svd-*` rows remain in the retained manifests and histories below
+# as evidence, but no schedule here can request them.
+TIMING_CALLS = {"cuda-ti2v5b-t2v-heun": 256}
+MEMORY = {"cuda-mochi-masked-euler": (1, 2, 5), "cuda-scail2-replacement-dpmpp": (4,)}
+RUNS = {cohorts.WAN: "44893811394", cohorts.MOCHI: "44893811411", cohorts.SCAIL: "44893811440"}
 CLOCK_TIMEOUT = 2
 CLOCK_FIELDS = ("clocks.current.sm", "clocks.current.memory", "pstate", "temperature.gpu", "utilization.gpu")
 
@@ -109,6 +110,7 @@ MOCHI_GPU0_HISTORY = {
     "controller": "7f6c4cca3fc053030bd71f0bfce6886adb762eb6",
     "receipt_sha256": "823f91359bb1c22447c8dbba5c624e21ef6eed059b0c40ce2909910ffeabe011",
     "archive_sha256": "ff6853ec2c7d57b96ff835ac8bb864a254eb5fce6ad8c56909e0cc5ae7f1b745",
+    # Historical record of that run, which still measured the since-retired SVD case.
     "retained_passing_slots": {"cuda-mochi-masked-euler": [2], "cuda-svd-euler-cfg": [2]},
 }
 GPU0_CONTINUATIONS = (GPU0_TIMING, GPU0_MEMORY, MOCHI_P1, production_timing.NAME)
@@ -124,11 +126,13 @@ GPU0_HARDWARE = {
 GPU0_PROTOCOL_SOURCE = "f971a8c5eabd55c02cc20efa1413fd37ddc0a498"
 DIAGNOSTICS = (NAME, *CONTINUATIONS)
 CONTINUATION_PAIRS = 40
-CONTINUATION_MEMORY = {"cuda-mochi-masked-euler": (1, 2), "cuda-svd-euler-cfg": (2,)}
+CONTINUATION_MEMORY = {"cuda-mochi-masked-euler": (1, 2)}
 CONDITIONING_TEMPLATE = "scripts/ci/wan_pair/conditioning.rs.in"
 RETRY_REASON = "missing device counter for the live owned process during an active poll"
 
 # The last eligible targeted receipts; later first-attempt or aborted measurements are never pooled.
+# The Mochi entry was recorded under the former "mochi-svd-tier1" selector and still lists the
+# retired SVD domains; `continuation` schedules only the cases the live cohort registers.
 TARGETED_HISTORY = {
     "wan-curated-tier1": {
         "run_id": "44901236162",
@@ -158,7 +162,7 @@ TARGETED_HISTORY = {
             }
         }
     },
-    "mochi-svd-tier1": {
+    cohorts.MOCHI: {
         "run_id": "44901238050",
         "attempt": "2",
         "receipt_sha256": "5e9c0f2121210a64519578ba1758e9d608cc1e164c93225f917cb40f9305320b",
@@ -207,14 +211,17 @@ TARGETED_HISTORY = {
 
 def continuation(name, selection, extension):
     history = TARGETED_HISTORY.get(selection)
-    if name not in CONTINUATIONS or not history or (name in MEMORY_CONTINUATIONS and selection != cohorts.MOCHI_SVD):
+    if name not in CONTINUATIONS or not history or (name in MEMORY_CONTINUATIONS and selection != cohorts.MOCHI):
         raise ValueError("no authorized CUDA continuation on this selection")
     if history["base_tree"] != extension["historical_base_tree"] or history["head_tree"] != extension["historical_head_tree"]:
         raise ValueError("targeted continuation uses different historical engine trees")
     timing = name in TIMING_CONTINUATIONS
-    cases = history["unresolved_timing"] if timing else list(history["unresolved_memory"])
+    # Only cases the live cohort still registers; the retired SVD domains are never scheduled.
+    live = set(cohorts.cases(selection, "candle-cuda"))
+    unresolved_memory = {k: v for k, v in history["unresolved_memory"].items() if k in live}
+    cases = [c for c in history["unresolved_timing"] if c in live] if timing else list(unresolved_memory)
     if (timing and (len(cases) != 1 or cases[0] not in TIMING_CALLS)
-            or not timing and history["unresolved_memory"] != {k: list(v) for k, v in CONTINUATION_MEMORY.items()}):
+            or not timing and unresolved_memory != {k: list(v) for k, v in CONTINUATION_MEMORY.items()}):
         raise ValueError("continuation case set differs from the eligible targeted receipt")
     protocol = {
         "scope": "timing only" if timing else "dedicated process-memory slots only",
@@ -235,7 +242,7 @@ def continuation(name, selection, extension):
                         timing_pass="upper rank <= 1.02", timing_fail="lower rank > 1.02",
                         clock_diagnostics=extension["protocol"]["clock_diagnostics"])
     else:
-        protocol.update(original_slots=history["unresolved_memory"], warmups=1, samples_per_child=1,
+        protocol.update(original_slots=unresolved_memory, warmups=1, samples_per_child=1,
                         retry_reason=RETRY_REASON, retry="one immediate, same owned PID, creation time, LUID and poll")
     if name == MOCHI_P1:
         cases = ["cuda-mochi-masked-euler"]

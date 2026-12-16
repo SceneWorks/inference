@@ -3,7 +3,7 @@
 //!
 //! Covers all four shipped Wan causal VAE parameterizations behind [`LatentCodec`] and
 //! [`LatentDecoder`]:
-//! - **Wan 2.1 z16** (`wan2_2_t2v_14b`, `wan2_2_i2v_14b`, `wan_vace`, `bernini`, `scail2`): causal
+//! - **Wan 2.1 z16** (`wan2_2_t2v_14b`, `wan2_2_i2v_14b`, `wan_vace`, `scail2`): causal
 //!   streaming NCTHW decoder/encoder, non-residual stages, optional BF16 decode with F32 norm/softmax.
 //! - **Wan 2.2 z48** (`wan2_2_ti2v_5b`): causal streaming NCTHW residual VAE (`DupUp3D`/`AvgDown3D`),
 //!   2x2 spatial patchify/unpatchify (16x total spatial compression).

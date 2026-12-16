@@ -559,24 +559,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "candle-gen-bernini"
-version = "0.0.0"
-dependencies = [
- "candle-gen",
- "candle-gen-wan",
- "candle-llm",
- "image",
- "safetensors 0.7.0",
- "sceneworks-gen-core-family",
- "sceneworks-gen-core-testkit",
- "sceneworks-gen-core-tokenizer",
- "serde_json",
- "sha2",
- "tempfile",
- "tokenizers 0.22.2",
-]
-
-[[package]]
 name = "candle-gen-body"
 version = "0.0.0"
 dependencies = [
@@ -590,7 +572,6 @@ version = "0.0.0"
 dependencies = [
  "candle-gen",
  "candle-gen-anima",
- "candle-gen-bernini",
  "candle-gen-chroma",
  "candle-gen-clip",
  "candle-gen-depth",
@@ -620,7 +601,6 @@ dependencies = [
  "candle-gen-seedvr2",
  "candle-gen-sensenova",
  "candle-gen-supra2",
- "candle-gen-svd",
  "candle-gen-wan",
  "candle-gen-z-image",
  "sceneworks-gen-core-testkit",
@@ -1150,21 +1130,6 @@ dependencies = [
  "sceneworks-gen-core-checkpoint",
  "sceneworks-gen-model-supra2",
  "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "candle-gen-svd"
-version = "0.0.0"
-dependencies = [
- "candle-gen",
- "image",
- "rand",
- "rand_distr",
- "sceneworks-gen-core-family",
- "sceneworks-gen-core-testkit",
- "serde_json",
- "sha2",
  "tempfile",
 ]
 
@@ -2578,23 +2543,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mlx-gen-bernini"
-version = "0.0.0"
-dependencies = [
- "image",
- "mlx-gen",
- "mlx-gen-wan",
- "mlx-llm",
- "pmetal-mlx-rs",
- "sceneworks-gen-core-family",
- "sceneworks-gen-core-testkit",
- "serde_json",
- "sha2",
- "tempfile",
- "tokenizers 0.21.4",
-]
-
-[[package]]
 name = "mlx-gen-body"
 version = "0.0.0"
 dependencies = [
@@ -2610,7 +2558,6 @@ dependencies = [
  "image",
  "mlx-gen",
  "mlx-gen-anima",
- "mlx-gen-bernini",
  "mlx-gen-chroma",
  "mlx-gen-clip",
  "mlx-gen-depth",
@@ -2624,7 +2571,6 @@ dependencies = [
  "mlx-gen-joycaption",
  "mlx-gen-kolors",
  "mlx-gen-krea",
- "mlx-gen-krea-realtime",
  "mlx-gen-ltx",
  "mlx-gen-minimax-h3",
  "mlx-gen-mochi",
@@ -2642,7 +2588,6 @@ dependencies = [
  "mlx-gen-seedvr2",
  "mlx-gen-sensenova",
  "mlx-gen-supra2",
- "mlx-gen-svd",
  "mlx-gen-wan",
  "mlx-gen-z-image",
  "sceneworks-gen-core-flux3",
@@ -2867,19 +2812,6 @@ dependencies = [
  "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
  "sceneworks-gen-core-train",
- "serde_json",
- "sha2",
- "tempfile",
-]
-
-[[package]]
-name = "mlx-gen-krea-realtime"
-version = "0.0.0"
-dependencies = [
- "mlx-gen",
- "mlx-gen-wan",
- "pmetal-mlx-rs",
- "sceneworks-gen-core-testkit",
  "serde_json",
  "sha2",
  "tempfile",
@@ -3146,20 +3078,6 @@ dependencies = [
  "sceneworks-gen-core-checkpoint",
  "sceneworks-gen-model-supra2",
  "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "mlx-gen-svd"
-version = "0.0.0"
-dependencies = [
- "image",
- "mlx-gen",
- "pmetal-mlx-rs",
- "sceneworks-gen-core-family",
- "sceneworks-gen-core-testkit",
- "serde_json",
- "sha2",
  "tempfile",
 ]
 

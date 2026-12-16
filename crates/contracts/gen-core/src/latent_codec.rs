@@ -989,7 +989,8 @@ impl TilingLaw {
     }
 }
 
-/// Canonical tiling law for MLX Wan 2.1 z16 VAEs (`wan`, `bernini` — 8× spatial, non-causal 4× decode / causal 4× encode, Candidate overlap).
+/// Canonical tiling law for MLX Wan 2.1 z16 VAEs (`wan` — 8× spatial, non-causal 4× decode / causal
+/// 4× encode, Candidate overlap).
 pub const WAN_VAE16_TILING_LAW: TilingLaw = TilingLaw::wan_overlap(
     "wan_vae16",
     8,
@@ -998,7 +999,8 @@ pub const WAN_VAE16_TILING_LAW: TilingLaw = TilingLaw::wan_overlap(
     96,
 );
 
-/// Canonical tiling law for Candle Wan 2.1 z16 VAEs (`wan`, `bernini`, `scail2` — 8× spatial, causal 4× temporal).
+/// Canonical tiling law for Candle Wan 2.1 z16 VAEs (`wan`, `scail2` — 8× spatial, causal 4×
+/// temporal).
 pub const WAN_VAE16_CAUSAL_TILING_LAW: TilingLaw = TilingLaw::wan_overlap(
     "wan_vae16_causal",
     8,
@@ -1006,7 +1008,8 @@ pub const WAN_VAE16_CAUSAL_TILING_LAW: TilingLaw = TilingLaw::wan_overlap(
     96,
 );
 
-/// Canonical tiling law for MLX SCAIL-2 and Krea-Realtime Wan 2.1 z16 VAEs (8× spatial, non-causal 4× decode / causal 4× encode, HalfTile min overlap 4).
+/// Canonical tiling law for MLX SCAIL-2 Wan 2.1 z16 VAEs (8× spatial, non-causal 4× decode / causal
+/// 4× encode, HalfTile min overlap 4).
 pub const SCAIL2_TILING_LAW: TilingLaw = TilingLaw::wan_overlap(
     "scail2_wan_vae16",
     8,
@@ -1278,24 +1281,6 @@ pub const SEEDVR2_TILING_LAW: TilingLaw = TilingLaw::causal_3d(
     },
     TemporalTilingLaw::causal(4, 2, 1, TilingQualityClass::LocalTileOverlapBlend),
     128,
-);
-
-/// Stable Video Diffusion temporal VAE tiling law (`x8` spatial, spatial-only `1x` frame axis, `256` ch).
-pub const SVD_TILING_LAW: TilingLaw = TilingLaw::causal_3d(
-    "svd_temporal_vae",
-    SpatialTilingLaw {
-        supported: true,
-        spatial_scale: 8,
-        min_tile_px: 256,
-        max_tile_px: 4096,
-        tile_step_px: 8,
-        halo_px: 0,
-        overlap_px: 128,
-        requires_global_group_norm: true,
-        quality_class: TilingQualityClass::LocalTileOverlapBlend,
-    },
-    TemporalTilingLaw::none(),
-    256,
 );
 
 /// SANA DC-AE f32c32 singleton tiling law: whole global-linear-attention head + tiled attention-free Res tail.
@@ -1629,13 +1614,6 @@ mod tests {
         assert_eq!(ltx_diff_vae.temporal_scale, 8);
         assert!(ltx_diff_vae.causal_temporal);
 
-        let svd_vae = SVD_TILING_LAW.to_vae_tiling().expect("svd tiling law");
-        assert_eq!(svd_vae.spatial_scale, 8);
-        assert_eq!(svd_vae.temporal_scale, 1);
-        assert!(!svd_vae.causal_temporal);
-        assert_eq!(svd_vae.full_res_channels, 256);
-        assert_eq!(svd_vae.writable_frame_cap(576, 1024), 14);
-
         let mochi_plan = MOCHI_TILING_LAW
             .plan_decode(1, 24, 60, 106, Some(&TilingConfig::default_preset()), false)
             .unwrap();
@@ -1828,35 +1806,6 @@ mod tests {
             .unwrap();
         assert_eq!(enc_keyframe.latent_frames, 1);
         assert_eq!(enc_keyframe.tile_px, Some(256));
-    }
-
-    #[test]
-    fn svd_tiling_law_never_plans_temporal_tiling() {
-        const { assert!(!SVD_TILING_LAW.temporal.supported) };
-        assert_eq!(SVD_TILING_LAW.temporal.temporal_scale, 1);
-        assert_eq!(
-            SVD_TILING_LAW.temporal.quality_class,
-            TilingQualityClass::SinglePassOnly
-        );
-
-        let temporal_only = TilingConfig::temporal_only(8, 2);
-        let plan_t = SVD_TILING_LAW
-            .plan_decode(1, 24, 32, 32, Some(&temporal_only), false)
-            .unwrap();
-        assert!(!plan_t.tiled);
-        assert!(plan_t.tile_plan.is_none());
-        assert_eq!(plan_t.output_frames, 24);
-
-        let preset = TilingConfig::default_preset();
-        let plan_both = SVD_TILING_LAW
-            .plan_decode(1, 24, 72, 128, Some(&preset), false)
-            .unwrap();
-        assert!(plan_both.tiled);
-        assert_eq!(plan_both.output_frames, 24);
-        let tp = plan_both.tile_plan.expect("SVD spatial tiling active");
-        assert_eq!(tp.t.len(), 1);
-        assert_eq!((tp.t[0].start, tp.t[0].end), (0, 24));
-        assert!(tp.h.len() > 1 && tp.w.len() > 1);
     }
 }
 

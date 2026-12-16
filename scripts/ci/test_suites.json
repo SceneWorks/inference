@@ -3151,21 +3151,6 @@
       ]
     },
     {
-      "package": "candle-gen-bernini",
-      "kind": "lib",
-      "target": "candle_gen_bernini",
-      "test": "qwen2_5_vl::tests::cuda_bf16_rope_route_is_fused_and_bit_identical",
-      "source": "crates/media/candle-gen/candle-gen-bernini/src/qwen2_5_vl.rs",
-      "reason": "SW-6129 CUDA bf16 smoke of the crate's RoPE route through the shared fused media_rope kernel: switch on counts fused only, bit-identical to the shared reference (switch off). cfg(cuda), Device::new_cuda(0).",
-      "platforms": [
-        "linux",
-        "win32"
-      ],
-      "features": [
-        "cuda"
-      ]
-    },
-    {
       "package": "candle-llm",
       "kind": "lib",
       "target": "candle_llm",
@@ -3517,21 +3502,6 @@
       "test": "backbone::blocks::adaln_route_tests::cuda_bf16_adaln_route_is_fused_and_bit_identical",
       "source": "crates/media/candle-gen/candle-gen-pid/src/backbone/blocks.rs",
       "reason": "SW-6129 CUDA bf16 smoke of the crate's AdaLN route through the shared fused AdaLN: switch on counts 3 fused calls only, bit-identical to the switch-off reference. cfg(cuda), Device::new_cuda(0).",
-      "platforms": [
-        "linux",
-        "win32"
-      ],
-      "features": [
-        "cuda"
-      ]
-    },
-    {
-      "package": "candle-gen-bernini",
-      "kind": "lib",
-      "target": "candle_gen_bernini",
-      "test": "clip_diff::adaln_route_tests::cuda_bf16_adaln_route_is_fused_and_bit_identical",
-      "source": "crates/media/candle-gen/candle-gen-bernini/src/clip_diff.rs",
-      "reason": "SW-6129 CUDA bf16 smoke of the crate's AdaLN route through the shared fused AdaLN: switch on counts 2 fused calls only, bit-identical to the switch-off reference. cfg(cuda), Device::new_cuda(0).",
       "platforms": [
         "linux",
         "win32"

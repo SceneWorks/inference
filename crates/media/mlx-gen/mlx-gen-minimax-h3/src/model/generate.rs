@@ -105,12 +105,12 @@ impl MiniMaxH3 {
 
         // The two stage boundaries this model's residency seam actually has (sc-19120). H3 is a
         // load→use→drop seam through and through, so `Progress::Loading` is the event its phases
-        // were specified for — `mlx-gen-krea-realtime` emits the same pair. Two things depend on
-        // it: a UI that would otherwise sit silent through a multi-GB text-encoder map with no
-        // `Step` to show, and `tests/te_tier_generate_stages.rs`, which resets the MLX peak at each
-        // boundary and so can attribute a high-water to the stage that set it. That attribution is
-        // the whole reason this story exists: for three measurements the conditioning stage's peak
-        // was read as the DiT's.
+        // were specified for — the since-retired `mlx-gen-krea-realtime` emitted the same pair. Two
+        // things depend on it: a UI that would otherwise sit silent through a multi-GB text-encoder
+        // map with no `Step` to show, and `tests/te_tier_generate_stages.rs`, which resets the MLX
+        // peak at each boundary and so can attribute a high-water to the stage that set it. That
+        // attribution is the whole reason this story exists: for three measurements the
+        // conditioning stage's peak was read as the DiT's.
         on_progress(Progress::Loading(mlx_gen::gen_core::LoadPhase::TextEncoder));
         let (context, text_tags) = if anchors.is_empty() {
             let context = self.encode_prompt(&req.prompt, window, &req.cancel, on_progress)?;

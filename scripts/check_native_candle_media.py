@@ -9,7 +9,6 @@ from native_projection_llm_audio import _production
 # normal model path. Extra entries cover distinct formats or source adapters in the same family.
 ROUTES = {
     "anima": ("loader:mmap_var_builder(", "vae:remap_file_var_builder(", "nn:Linear::from_var_builder("),
-    "bernini": ("components:component_vb(", "nn:Linear::from_var_builder(", "bernini:VisionTower::from_var_builder("),
     "chroma": ("pipeline:load_sorted_mmap(", "quant:Self::linear_detect_gs("),
     "clip": ("lib:mmap_var_builder(", "lib:w.linear("),
     "depth": ("common:candle_gen::Weights::from_files(", "common:w.0.native_linear("),
@@ -39,7 +38,6 @@ ROUTES = {
     "seedvr2": ("weights:candle_gen::Weights::from_file(", "dit:w.native_projection(", "vae:w.native_projection("),
     "sensenova": ("lib:mmap_var_builder(", "quant:QLinear::from_dense("),
     "supra2": ("dit:candle_gen::Weights::from_file(", "dit:w.linear("),
-    "svd": ("lib:mmap_var_builder(", "transformer:linear_no_bias("),
     "wan": ("text_encode:mmap_var_builder(", "quant:AdaptLinear as QLinear"),
     "z_image": (
         "comfyui:remap_file_var_builder(",

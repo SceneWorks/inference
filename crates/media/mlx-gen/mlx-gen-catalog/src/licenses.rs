@@ -104,19 +104,6 @@ pub const MLX_MEDIA_PROVIDER_COMPONENTS: &[ProviderComponents] = &[
         provider_id: "anima_turbo",
         components: &["anima", "anima_official_loras"],
     },
-    // --- bernini -----------------------------------------------------------------------------
-    // `bernini` adds the planner, connector, ViT-decoder head and mask tokens — all prefixes of the
-    // one `ByteDance/Bernini-Diffusers` index, so both ids carry the same components. The converter
-    // deliberately reads the standalone stock-Wan2.2 directory in preference to Bernini's own
-    // bundled UMT5 copy (`mlx-gen-bernini/src/convert.rs:11`).
-    ProviderComponents {
-        provider_id: "bernini_renderer",
-        components: &["bernini_diffusers", "wan2_2_t2v_a14b", "umt5_xxl"],
-    },
-    ProviderComponents {
-        provider_id: "bernini",
-        components: &["bernini_diffusers", "wan2_2_t2v_a14b", "umt5_xxl"],
-    },
     // --- chroma ------------------------------------------------------------------------------
     // Chroma's Apache declaration covers the `vae/` and `text_encoder/` its own repository ships;
     // the T5-XXL inside is keyed on its own upstream per the redistributed-component rule.
@@ -339,17 +326,6 @@ pub const MLX_MEDIA_PROVIDER_COMPONENTS: &[ProviderComponents] = &[
             "wan2_1_t2v_14b_diffusers",
         ],
     },
-    // --- krea-realtime -----------------------------------------------------------------------
-    // Its "stock Wan" trio is Wan **2.1**, not 2.2 — see the `WAN2_1_T2V_14B_DIFFUSERS` row, which
-    // corrects the census on this point.
-    ProviderComponents {
-        provider_id: "krea_realtime_14b",
-        components: &[
-            "krea_realtime_video",
-            "wan2_1_t2v_14b_diffusers",
-            "umt5_xxl",
-        ],
-    },
     // --- ltx ---------------------------------------------------------------------------------
     // One bundled `Lightricks/LTX-2.3` file carries the DiT, both VAEs, the vocoder and the
     // connector; the three upsamplers come from the same repository. The Gemma-3-12B-IT text encoder
@@ -564,12 +540,6 @@ pub const MLX_MEDIA_PROVIDER_COMPONENTS: &[ProviderComponents] = &[
     ProviderComponents {
         provider_id: "supra2_img",
         components: &["supra2_img", "flan_t5_base", "sd_vae_ft_mse"],
-    },
-    // --- svd ---------------------------------------------------------------------------------
-    // UNet, temporal-decoder VAE and ViT-H image encoder, all in one ungated snapshot.
-    ProviderComponents {
-        provider_id: "svd_xt",
-        components: &["stable_video_diffusion_img2vid_xt"],
     },
     // --- wan ---------------------------------------------------------------------------------
     // Each Wan repository ships its own VAE and tokenizer, so the repository row covers them; only
@@ -929,19 +899,19 @@ mod tests {
             .map(|(id, _)| id.to_string())
             .collect();
 
-        // sc-24108: `qwen_image_2_1` registers with its own complete row (71 / 61).
-        // sc-25679: `iris_3b` registers with its own complete row (72 / 62).
-        // sc-25683: the `iris_3b_restore` transform registers with its own complete row (73 / 63).
-        // sc-25687: the `iris_3b_depth` trainer registers with its own complete row (74 / 64).
-        // sc-25900: `qwen_image_2_1_turbo` registers with its own complete row (75 / 65).
-        // sc-26234: `flux3_klein` registers with its own complete row (76 / 66).
-        // sc-26239: `flux3_klein_base` registers with its own complete row (77 / 67).
-        // sc-26323: both MOSS providers join the union (79 / 69).
-        // sc-24213: `supra2_img` registers with its own complete row (80 / 70).
-        // SW-7090: `minimax_h3_image` registers with its own complete row (81 / 71).
-        // SW-6982: `instantid` joins as a registered MLX generator (82 / 72).
-        assert_eq!(registered.len(), 71, "registered ids: {registered:?}");
-        assert_eq!(mapped.len(), 67);
+        // sc-24108: `qwen_image_2_1` registers with its own complete row (71 / 61). sc-25679:
+        // `iris_3b` registers with its own complete row (72 / 62). sc-25683: the `iris_3b_restore`
+        // transform registers with its own complete row (73 / 63). sc-25687: the `iris_3b_depth`
+        // trainer registers with its own complete row (74 / 64). sc-25900: `qwen_image_2_1_turbo`
+        // registers with its own complete row (75 / 65). sc-26234: `flux3_klein` registers with its
+        // own complete row (76 / 66). sc-26239: `flux3_klein_base` registers with its own complete
+        // row (77 / 67). sc-26323: both MOSS providers join the union (79 / 69). sc-24213:
+        // `supra2_img` registers with its own complete row (80 / 70). SW-7090: `minimax_h3_image`
+        // registers with its own complete row (81 / 71). SW-6982: `instantid` joins as a registered
+        // MLX generator (82 / 72). SW-7542: `bernini`, `bernini_renderer`, `krea_realtime_14b` and
+        // `svd_xt` retire (67 / 63).
+        assert_eq!(registered.len(), 67, "registered ids: {registered:?}");
+        assert_eq!(mapped.len(), 63);
         assert_eq!(pinned.len(), IDS_WITHOUT_A_RESOLVABLE_COMPONENT.len());
         assert_eq!(pinned.len(), 4);
 
@@ -1008,12 +978,13 @@ mod tests {
         );
         assert_eq!(
             mapped.difference(&incomplete).count(),
-            32,
+            28,
             "the complete ids are the mapped ids minus the pinned-incomplete ones \
              (qwen_image_2_1 joined the complete set in sc-24108, iris_3b in sc-25679, \
              iris_3b_restore in sc-25683, iris_3b_depth in sc-25687, qwen_image_2_1_turbo in \
              sc-25900, flux3_klein in sc-26234, flux3_klein_base in sc-26239; MOSS Base/SFT in sc-26323; \
-             supra2_img in sc-24213, minimax_h3_image in SW-7090)"
+             supra2_img in sc-24213, minimax_h3_image in SW-7090; bernini, bernini_renderer, \
+             krea_realtime_14b and svd_xt retired in SW-7542)"
         );
 
         for (id, missing) in INCOMPLETE_MAPPED_IDS {

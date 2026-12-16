@@ -24,9 +24,6 @@ mod approximation_reachability;
 #[path = "batched_forward.rs"]
 mod batched_forward;
 
-#[path = "bernini_forward_packed.rs"]
-mod bernini_forward_packed;
-
 #[path = "compile_micro.rs"]
 mod compile_micro;
 
@@ -35,9 +32,6 @@ mod compile_parity;
 
 #[path = "convert_5b_parity.rs"]
 mod convert_5b_parity;
-
-#[path = "convert_bernini_renderer.rs"]
-mod convert_bernini_renderer;
 
 #[path = "convert_i2v_14b_parity.rs"]
 mod convert_i2v_14b_parity;

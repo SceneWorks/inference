@@ -3,7 +3,7 @@
 //! Unifies:
 //! - HuggingFace `CLIPVisionModel` / `CLIPVisionModelWithProjection` (`vision_model.*`, NHWC
 //!   Conv2d patch embed, separate `q_proj`/`k_proj`/`v_proj`, `pre_layrnorm`, optional
-//!   `post_layernorm` + `visual_projection`): SDXL, SVD, FLUX, CLIP, Kolors.
+//!   `post_layernorm` + `visual_projection`): SDXL, FLUX, CLIP, Kolors.
 //! - OpenCLIP `VisionTransformer` (`patch_embedding.weight` Conv-as-Linear over NCHW pixels,
 //!   fused `to_qkv`, `pre_norm`, `n_layers_used = Some(31)` penultimate-block path): SCAIL-2.
 //! - Optional iOS quantum hooks ([`ClipVisionQuantumHooks`]) for SDXL's iOS pricing/guards.
@@ -38,7 +38,7 @@ pub enum ClipVisionHead {
     /// No `post_layernorm` / `visual_projection` head loaded (SDXL, Kolors, SCAIL-2).
     None,
     /// Load `post_layernorm` + bias-free `visual_projection` for [`ClipVisionTower::image_embeds`]
-    /// (SVD, FLUX IP-Adapter, CLIP image embedder).
+    /// (FLUX IP-Adapter, CLIP image embedder).
     ClsProjected,
 }
 
@@ -62,7 +62,7 @@ pub struct ClipVisionConfig {
 }
 
 impl ClipVisionConfig {
-    /// OpenCLIP ViT-H/14 (`h94/IP-Adapter`, SVD body): 1280-wide, 32 layers, 16 heads, patch 14,
+    /// OpenCLIP ViT-H/14 (`h94/IP-Adapter`): 1280-wide, 32 layers, 16 heads, patch 14,
     /// 224px → 257 tokens, exact GELU.
     pub fn vit_h_14() -> Self {
         Self {

@@ -174,7 +174,7 @@ ArtifactInput,
 ///
 /// A symlinked subdirectory is followed, but a directory symlink that leads back to one of the
 /// directories being copied (a cycle) is a typed error rather than unbounded recursion → stack
-/// overflow (sc-5330, the hardening bernini's private copy carried).
+/// overflow (sc-5330, the hardening the since-retired bernini crate's private copy carried).
 pub fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
     copy_dir_guarded(src, dst, &mut Vec::new())
 }

@@ -10,7 +10,7 @@
 //!
 //! ```sh
 //! KREA_TURBO_DIR=/path/to/krea-2-turbo-mlx/q4 \
-//! WAN21_VAE_FILE=/path/to/krea-realtime-14b-mlx/q4/vae.safetensors \
+//! WAN21_VAE_FILE=/path/to/wan2.1-z16-vae.safetensors \
 //! cargo run -p mlx-gen-krea --release --example alternate_decoder_characterization
 //! ```
 //!

@@ -112,7 +112,7 @@ class NoiseFloorPhaseTests(unittest.TestCase):
 
     def test_phase_script_launches_the_guarded_noise_floor_parent(self):
         phase = (KV_POC / "phase.sh").read_text(encoding="utf-8")
-        self.assertIn('a1|b|nf|c|d|d-control) values="-"', phase)
+        self.assertIn('a1|b|nf|d|d-control) values="-"', phase)
         self.assertIn('RESUME="$R/sc20669-noise-floor$ONLY-resume"; OUT="$R/evidence/sc20669-noise-floor$ONLY"', phase)
         self.assertIn('a1|a2|a3|nf) phase_policy="$F/policies/llm.json"', phase)
         launch = phase[phase.rindex("    nf)\n", 0, phase.index("\"$F/sc20671_kv_baseline\" noise-floor-parent")):]

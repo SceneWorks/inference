@@ -527,19 +527,6 @@ and the `convert_*`/`*_parity` tests run weight-gated). Dumped from the diffuser
 | `wanvace_real_io.safetensors` | `dump_wanvace_real_golden.py` | `tests/wanvace_real_parity.rs`, `tests/wanvace_lora_real_parity.rs` | real-weight e2e I/O. |
 | `wanvace_lora_real_io.safetensors`, `wanvace_real_lora.safetensors` | `dump_wanvace_lora_real_golden.py` | `tests/wanvace_lora_real_parity.rs` | real-weight LoRA e2e. |
 
-### SVD image-to-video (`mlx-gen-svd`)
-
-Stable-Video-Diffusion goldens, dumped from the diffusers `StableVideoDiffusionPipeline` reference.
-
-| golden | dump script | consumed by | notes |
-|---|---|---|---|
-| `svd_clip_preprocess_golden.safetensors` | `dump_svd_clip_preprocess_golden.py` | `tests/clip_preprocess_parity.rs` | CLIP image preprocess. |
-| `svd_image_encoder_golden.safetensors` | `dump_svd_image_encoder_golden.py` | `tests/image_encoder_parity.rs` | CLIP image encoder (conditioning). |
-| `svd_unet_golden.safetensors` | `dump_svd_unet_golden.py` | `tests/unet_parity.rs` | temporal U-Net forward. |
-| `svd_vae_golden.safetensors` | `dump_svd_vae_golden.py` | `tests/vae_parity.rs` | temporal VAE decode. |
-| `svd_scheduler_golden.safetensors` | `dump_svd_scheduler_golden.py` | `tests/scheduler_parity.rs` | EulerDiscrete (SVD) scheduler math. |
-| `svd_pipeline_golden.safetensors` | `dump_svd_pipeline_golden.py` | `tests/pipeline_parity.rs` | full pipeline integration. |
-
 ### Mochi 1 video (`mlx-gen-mochi` / `candle-gen-mochi`, sc-11984 / epic A1)
 
 Native Mochi 1 (`genmo/mochi-1-preview`, Apache-2.0) parity oracle. Dumped from the diffusers
@@ -721,7 +708,7 @@ generated are listed.
 
 > **Coverage caveat (F-153):** the committed `CHECKSUMS.txt` was last blessed against the
 > Z-Image / Qwen / FLUX.2 / SDXL families, plus the seven Mage-Flow goldens appended under
-> sc-14036. It still does **not** list the LTX, Wan-VACE, SVD, SenseNova or Chroma goldens
+> sc-14036. It still does **not** list the LTX, Wan-VACE, SenseNova or Chroma goldens
 > documented in the manifest above. It can only be regenerated on a machine that actually holds
 > the (gitignored, weights-dependent) goldens. **Re-bless from the full directory** so every
 > family is covered, rather than hand-editing a subset:

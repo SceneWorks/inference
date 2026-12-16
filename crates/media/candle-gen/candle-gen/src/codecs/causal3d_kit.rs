@@ -1,7 +1,7 @@
 //! Shared Candle Causal-3D / Temporal-Conv3D kit (`SW-6999`, `COMP-2`).
 //!
-//! Candle provides no native 3-D convolution. All five temporal-conv video families (`ltx`,
-//! `minimax-h3`, `mochi`, `seedvr2`, `svd`) decompose `[O, I, kT, kH, kW]` weights into `kT`
+//! Candle provides no native 3-D convolution. All four temporal-conv video families (`ltx`,
+//! `minimax-h3`, `mochi`, `seedvr2`) decompose `[O, I, kT, kH, kW]` weights into `kT`
 //! 2-D convolution taps summed along the temporal axis over `(B * T_out)` merged frames, bounded
 //! against Candle's CUDA `u32` im2col address ceiling.
 //!
@@ -15,7 +15,6 @@
 //!   spatial edge-replicate pad (`PadMode::Edge`).
 //! - `seedvr2`: strided causal first-frame-repeat temporal pad (`2 * pt` or `kt - 1`, or zero pad for
 //!   `kt == 1`), symmetric spatial zero pad, and row-chunked im2col fallback.
-//! - `svd`: `(kD, 1, 1)` symmetric temporal zero-pad ("same"), spatial `1x1/0`.
 
 use candle_core::{Result, Tensor};
 use candle_nn::VarBuilder;
@@ -300,7 +299,8 @@ pub enum TemporalPadMode3d {
     /// SeedVR2 rule: if `kt > 1`, replicate frame 0 `2 * pt` (`use_padding_causal`) or `kt - 1`
     /// times on front; if `kt == 1 && pt > 0`, symmetric zero-pad `(pt, pt)`.
     SeedVr2 { pt: usize, use_padding_causal: bool },
-    /// Symmetric temporal zero-pad `(kt - 1) / 2` on both sides (SVD `(kD, 1, 1)` & LTX upsampler).
+    /// Symmetric temporal zero-pad `(kt - 1) / 2` on both sides (LTX upsampler; formerly also SVD's
+    /// `(kD, 1, 1)`).
     ZeroSymmetric,
     /// Explicit front-only zero-pad of `frames` (MiniMax-H3 encoder).
     ZeroFront { frames: usize },
@@ -524,7 +524,7 @@ pub fn conv3d_ncthw_taps_ceilinged(
     }
 }
 
-/// Shared 3-D NCTHW convolution parameterized across LTX, MiniMax-H3, Mochi, SeedVR2, and SVD.
+/// Shared 3-D NCTHW convolution parameterized across LTX, MiniMax-H3, Mochi, and SeedVR2.
 #[derive(Clone, Debug)]
 pub struct CausalConv3d {
     weight: Tensor,

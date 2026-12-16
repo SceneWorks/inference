@@ -310,7 +310,7 @@ pub struct PreparedMemoryExecution {
     pub reference_resources: Option<MemoryReferenceResourceFacts>,
     /// Optional request-level reference count override verified by [`Self::validate_request`]
     /// while [`PreparedExecutionObserver`] continues validating exact hook geometry against
-    /// [`Self::geometry`] (used when routes like Bernini accept clip references distinct from the
+    /// [`Self::geometry`] (for a route that accepts clip references distinct from the
     /// request-owned conditioning reference count).
     pub request_reference_count: Option<u32>,
     pub load_shape: LoadShape,

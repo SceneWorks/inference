@@ -7,16 +7,15 @@
 //! cargo test -p mlx-gen-flux --release --test integration ip_image_encoder_real_weights:: -- --ignored --nocapture
 //! ```
 //!
-//! What this proves:
-//!   1. The ViT-L/14 `VisionConfig` + `vision_model.*` / `visual_projection` key contract loads the
-//!      real checkpoint (right dims, right names, NCHW→NHWC patch-conv transpose) and the tower runs.
-//!   2. The `.image_embeds` head produces the projected pooled CLS token `[1, 768]`, finite and
-//!      deterministic.
-//!   3. (optional) Numeric parity vs torch `CLIPVisionModelWithProjection`: set `CLIP_VIT_L_REF_EMBEDS`
-//!      to a little-endian raw-f32 file of 768 reference embeds for the same fixed gradient input
-//!      and the test asserts cosine ≥ 0.999 + max|Δ| within tolerance. The encoder math is the
-//!      torch-verified `SvdImageEncoder` path (CLS → post_layernorm → visual_projection); the only
-//!      ViT-L delta is config dims + checkpoint keys, both exercised by (1).
+//! What this proves: 1. The ViT-L/14 `VisionConfig` + `vision_model.*` / `visual_projection` key
+//! contract loads the real checkpoint (right dims, right names, NCHW→NHWC patch-conv transpose) and
+//! the tower runs. 2. The `.image_embeds` head produces the projected pooled CLS token `[1, 768]`,
+//! finite and deterministic. 3. (optional) Numeric parity vs torch `CLIPVisionModelWithProjection`:
+//! set `CLIP_VIT_L_REF_EMBEDS` to a little-endian raw-f32 file of 768 reference embeds for the same
+//! fixed gradient input and the test asserts cosine ≥ 0.999 + max|Δ| within tolerance. The encoder
+//! math is the torch-verified (since-retired SVD) `SvdImageEncoder` path (CLS → post_layernorm →
+//! visual_projection); the only ViT-L delta is config dims + checkpoint keys, both exercised by
+//! (1).
 
 use std::path::PathBuf;
 

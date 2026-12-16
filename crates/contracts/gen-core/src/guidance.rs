@@ -12,12 +12,13 @@
 //!    reductions take an explicit `(shape, axes)` and return a FULL-shape broadcast result, keeping the
 //!    guidance library itself purely elementwise. gen-core keeps its zero-tensor-dep invariant: the
 //!    reference impl is over `Vec<f32>`; real backends supply MLX/candle impls (sc-7439/7440).
-//! 3. The guidance library — [`cfg()`], [`cfg_rescale`], and the full APG surface ([`MomentumBuffer`],
-//!    [`normalized_guidance`], [`normalized_guidance_chain`], [`apg_delta`]) lifted backend-neutrally
-//!    from Lens (`mlx-gen-lens/src/schedule.rs`) and Bernini (`mlx-gen-bernini/src/guidance.rs`)
-//!    (sc-7438). CFG++ (`cfg_pp`) is realized at the sampler layer ([`crate::sampling::cfgpp`]), not
-//!    here — its "combine" is the plain guided output plus the unconditional estimate forwarded to the
-//!    solver, so it needs none of these reductions.
+//! 3. The guidance library — [`cfg()`], [`cfg_rescale`], and the full APG surface
+//!    ([`MomentumBuffer`], [`normalized_guidance`], [`normalized_guidance_chain`], [`apg_delta`])
+//!    lifted backend-neutrally from Lens and Bernini (sc-7438; both providers have since been
+//!    retired, SW-F384 / SW-F407, and the surface stays here as the shared backend-neutral
+//!    implementation). CFG++ (`cfg_pp`) is realized at the sampler layer
+//!    ([`crate::sampling::cfgpp`]), not here — its "combine" is the plain guided output plus the
+//!    unconditional estimate forwarded to the solver, so it needs none of these reductions.
 
 use serde::{Deserialize, Serialize};
 
@@ -477,7 +478,7 @@ pub fn boogu_guided_negated_velocity<L: LatentOps>(
 }
 
 // =================================================================================================
-// APG — the full Bernini surface (port of mlx-gen-bernini/src/guidance.rs).
+// APG — the full surface originally ported from the (since-retired) Bernini provider.
 // =================================================================================================
 
 /// Persistent momentum accumulator for one APG stream (mirrors upstream `MomentumBuffer`). Allocate

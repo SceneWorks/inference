@@ -2,8 +2,8 @@
 //!
 //! This exists instead of reusing `mlx-gen-catalog`, and the difference is the whole point. That
 //! catalog composes every MLX provider crate — including the video families (`wan`, `ltx`,
-//! `mochi`, `svd`) — none of which is validated on iOS or shaped for a device with a hard per-app
-//! memory cap. Depending on it to obtain one small generator would compile a graph the platform
+//! `mochi`) — none of which is validated on iOS or shaped for a device with a hard per-app memory
+//! cap. Depending on it to obtain one small generator would compile a graph the platform
 //! cannot run.
 //!
 //! So this catalog is a deliberate, reviewable subset of candidate generators. Registration is

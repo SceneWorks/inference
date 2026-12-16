@@ -218,7 +218,7 @@ pub fn check_validate_honesty(g: &dyn Generator, profile: &Profile) -> Result<()
     // Skipped entirely for the unconstrained majority, so this adds no requirement to a model that
     // never opted in.
     if !caps.supported_steps.is_unconstrained() {
-        // Probe the ENDPOINTS, not the whole interval: SVD's range is 1..=200 and Kolors' is
+        // Probe the ENDPOINTS, not the whole interval: ACE-Step's range is 1..=200 and Kolors' is
         // 1..=1100, so enumerating every admitted count would run 1100 validate() calls for no
         // extra signal. An exact menu is small, so it is probed in full.
         let admitted: Vec<u32> = match &caps.supported_steps {
@@ -450,8 +450,8 @@ pub fn check_progress(g: &dyn Generator, profile: &Profile) -> Result<(), String
 }
 
 /// **Progress (request-supplied).** The general form of [`check_progress`] for providers whose
-/// `generate` needs a request the text-only `base_request` cannot express — image→video (SVD),
-/// super-resolution (SeedVR2), and the renderer families (Bernini, scail2), the same shape as
+/// `generate` needs a request the text-only `base_request` cannot express — image→video (Wan I2V),
+/// super-resolution (SeedVR2), and the renderer families (scail2), the same shape as
 /// [`check_cancellation_with`]. Asserts `Progress::Step{current,total}` is monotone and complete
 /// (`current` runs exactly `1..=total`, `total` constant); when `expected_total` is `Some`, `total`
 /// must equal it (pass the value the model resolves the request's step count to — for a multi-stage
@@ -620,7 +620,7 @@ pub fn check_cancellation(g: &dyn Generator, profile: &Profile) -> Result<(), St
 
 /// **Cancellation (request-supplied).** The general form of [`check_cancellation`] for providers
 /// whose `generate` needs conditioning the text-only `base_request` cannot supply — image→video
-/// (SVD), super-resolution (SeedVR2), and the renderer families (Bernini, scail2). The caller builds
+/// (Wan I2V), super-resolution (SeedVR2), and the renderer families (scail2). The caller builds
 /// a model-appropriate request (its own conditioning + a step count with headroom, ≥ 3, so a
 /// honoring provider visibly stops before completion); this helper trips `req.cancel` at the first
 /// emitted `Progress::Step` and asserts `generate` returns the **typed** `Err(Error::Canceled)`
