@@ -41,11 +41,11 @@
 //! | [`RowClass::Video`] | target video **and text** | the video schedule's `t` |
 //! | [`RowClass::Audio`] | target audio | the audio schedule's `t` |
 //! | [`RowClass::ConditionVideo`] | `fl2va` keyframe anchors | `max(video_t, 0.999)` |
-//! | [`RowClass::ConditionAudio`] | `ref2va` reference soundtrack | `1.0` |
+//! | [`RowClass::ConditionAudio`] | reference soundtrack and held continuity targets | `1.0` |
 //!
 //! **Text rows take the VIDEO timestep, not `1.0`.** They are simply never overwritten by any of
 //! the three assignments, so they keep the default fill. The `1.0` class is real but belongs to
-//! `ref2va` reference-audio rows, which `t2va` and `fl2va` have none of.
+//! reference-audio rows and clean target holds for latent continuity.
 //!
 //! # Why all four classes are always declared
 //!
@@ -89,7 +89,7 @@ pub enum RowClass {
     Audio = 1,
     /// `fl2va` keyframe conditioning rows — `max(video_t, 0.999)`.
     ConditionVideo = 2,
-    /// `ref2va` reference-soundtrack rows — `1.0`.
+    /// Reference soundtracks and clean continuity target rows — `1.0`.
     ConditionAudio = 3,
 }
 
@@ -753,6 +753,30 @@ impl PackedLayout {
         &self.row_classes
     }
 
+    /// Reuse the clean timestep slot for held targets. Modality tags remain independent from
+    /// timestep classes, so each held row still addresses its own modality's AdaLN projection.
+    pub(crate) fn mark_clean_holds(
+        &mut self,
+        video: impl Iterator<Item = std::ops::Range<usize>>,
+        audio: impl Iterator<Item = std::ops::Range<usize>>,
+    ) -> Result<()> {
+        let ranges = video
+            .map(|range| (&self.video_indices, self.num_condition_video_rows, range))
+            .chain(audio.map(|range| (&self.audio_indices, self.num_condition_audio_rows, range)));
+        for (indices, condition_rows, range) in ranges {
+            let packed = indices
+                .get(range.clone())
+                .filter(|_| range.start >= condition_rows)
+                .ok_or_else(|| {
+                    CandleError::Msg("minimax-h3: clean holds must address target rows".into())
+                })?;
+            for &row in packed {
+                self.row_classes[row as usize] = RowClass::ConditionAudio as u32;
+            }
+        }
+        Ok(())
+    }
+
     /// Rows the video stream owns: conditioning anchors first, then the target rows.
     pub fn video_indices(&self) -> &[u32] {
         &self.video_indices
@@ -1229,6 +1253,39 @@ mod tests {
             &(431..653u32).collect::<Vec<_>>()[..]
         );
         assert_eq!(k.generated_audio_rows(), k.audio_indices());
+    }
+
+    #[test]
+    fn continuity_marks_only_selected_targets_clean_with_their_native_modality_tags() {
+        let mut packed = layout(&[KeyframeAnchor::First]);
+        let video_prefix = packed.num_condition_video_rows();
+        let video_hold = video_prefix..video_prefix + packed.rows_per_frame();
+        let audio_hold = 1..3;
+        let held: Vec<_> = packed.video_indices()[video_hold.clone()]
+            .iter()
+            .chain(&packed.audio_indices()[audio_hold.clone()])
+            .copied()
+            .collect();
+        let original_classes = packed.row_classes().to_vec();
+        let original_tags = packed.token_tags().to_vec();
+        let original_positions = packed.position_rows().to_vec();
+        packed
+            .mark_clean_holds(std::iter::once(video_hold), std::iter::once(audio_hold))
+            .unwrap();
+        let times = PackedLayout::row_timesteps(0.2, 0.3);
+        for (row, (&before, &actual)) in original_classes
+            .iter()
+            .zip(packed.row_classes())
+            .enumerate()
+        {
+            if held.contains(&(row as u32)) {
+                assert_eq!(times[actual as usize], 1.0);
+            } else {
+                assert_eq!(actual, before);
+            }
+        }
+        assert_eq!(packed.token_tags(), original_tags);
+        assert_eq!(packed.position_rows(), original_positions);
     }
 
     /// **Text rows carry the VIDEO timestep**, not a clean 1.0 — they are never reassigned by

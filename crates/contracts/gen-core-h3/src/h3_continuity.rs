@@ -1,0 +1,1342 @@
+//! Shared carry planning for both native H3 engines. Providers only move packed rows and
+//! apply this plan at the sampler boundary.
+
+use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
+
+use gen_core::h3_continuity::{
+    audio_head_range, audio_tail_range, clock_boundary, h3_clip_grid, video_latents_for_span,
+    window_audio_boundary, window_audio_span, H3CarryBuffers, H3CarryMetadata, H3CarrySampling,
+    H3_CONTINUITY_FPS,
+};
+pub use gen_core::h3_continuity::{
+    H3CarryCapture, H3CarryGeometry, H3CarryInput, H3CarrySink, H3CarryState, H3Continuity,
+    H3EndAnchor,
+};
+use gen_core::{
+    Conditioning, Error, GenerationRequest, H3Checkpoint, LoadSpec, Result, SourceInventory,
+    WeightsSource,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct H3CarrySpan {
+    pub source: Range<usize>,
+    pub target: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct H3CaptureLayout {
+    pub video_tail: Range<usize>,
+    pub audio_tail: Range<usize>,
+    pub video_head: Range<usize>,
+    pub audio_head: Range<usize>,
+    pub capture_origin: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct H3CarryJoin {
+    previous_start_frame: u64,
+    incoming_end_frame: u64,
+    /// Start of the incoming untrimmed window on the absolute frame timeline.
+    pub start_frame: u64,
+    pub drop_previous_frames: usize,
+    pub drop_incoming_frames: usize,
+    pub video_join_frame: u64,
+    pub audio_join_frame: u64,
+}
+
+impl H3CarryJoin {
+    /// Sample frames retained from the previous untrimmed clip. Keep this range from original
+    /// media; decoding identical latents in different VAE context can yield different PCM.
+    pub fn previous_audio_samples(&self, sample_rate: u32) -> Result<Range<u64>> {
+        Ok(0..sample_span(
+            self.previous_start_frame,
+            self.audio_join_frame,
+            sample_rate,
+        )?)
+    }
+
+    /// Sample frames retained from the incoming untrimmed clip, local to its absolute window.
+    /// The native provider fits that clip's decoded audio to the same absolute boundaries.
+    pub fn incoming_audio_samples(&self, sample_rate: u32) -> Result<Range<u64>> {
+        Ok(
+            sample_span(self.start_frame, self.audio_join_frame, sample_rate)?
+                ..sample_span(self.start_frame, self.incoming_end_frame, sample_rate)?,
+        )
+    }
+}
+
+fn sample_span(start: u64, end: u64, sample_rate: u32) -> Result<u64> {
+    if sample_rate == 0 {
+        return Err(invalid("audio sample rate must be positive"));
+    }
+    clock_boundary(end, sample_rate)?
+        .checked_sub(clock_boundary(start, sample_rate)?)
+        .ok_or_else(|| invalid("audio sample interval is reversed"))
+}
+
+/// Conservative additions to the native H3 working set for this carry window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct H3CarryMemoryAllowance {
+    pub host_bytes: u64,
+    pub device_bytes: u64,
+}
+
+impl H3CarryMemoryAllowance {
+    /// Physical cost on unified memory, including host-side state and transfers.
+    pub fn combined_bytes(self) -> u64 {
+        self.host_bytes.saturating_add(self.device_bytes)
+    }
+}
+
+/// Verified capture awaiting success at the outer generation boundary. Dropping it discards
+/// the state without notifying the caller, including when cancellation wins after decoding.
+#[derive(Debug)]
+#[must_use]
+pub struct H3CarryPublication {
+    state: H3CarryState,
+    sink: H3CarrySink,
+}
+
+impl H3CarryPublication {
+    pub fn commit(self) {
+        self.sink.emit(self.state);
+    }
+}
+
+#[derive(Debug)]
+pub struct H3CarryPlan {
+    options: H3Continuity,
+    geometry: H3CarryGeometry,
+    checkpoint: H3Checkpoint,
+    weights: [u8; 32],
+    start_frame: u64,
+    invocation: [u8; 32],
+    sampling: Option<H3CarrySampling>,
+    join: Option<H3CarryJoin>,
+    video_holds: Vec<H3CarrySpan>,
+    audio_hold: Option<H3CarrySpan>,
+    end_video: Option<H3CarrySpan>,
+    end_audio: Option<H3CarrySpan>,
+    capture_layout: Option<H3CaptureLayout>,
+}
+
+impl H3CarryPlan {
+    pub fn weights(&self) -> [u8; 32] {
+        self.weights
+    }
+
+    pub fn input(&self) -> Option<&H3CarryState> {
+        self.options.input.as_ref().map(|input| &input.state)
+    }
+
+    pub fn end_input(&self) -> Option<&H3CarryState> {
+        self.options.end.as_ref().map(|end| &end.state)
+    }
+
+    /// Motion holds reading from the preceding window's stored tail.
+    pub fn video_holds(&self) -> &[H3CarrySpan] {
+        &self.video_holds
+    }
+
+    pub fn audio_hold(&self) -> Option<&H3CarrySpan> {
+        self.audio_hold.as_ref()
+    }
+
+    /// End holds read from the selected source window's stored head.
+    pub fn end_video_hold(&self) -> Option<&H3CarrySpan> {
+        self.end_video.as_ref()
+    }
+
+    pub fn end_audio_hold(&self) -> Option<&H3CarrySpan> {
+        self.end_audio.as_ref()
+    }
+
+    pub fn join(&self) -> Option<&H3CarryJoin> {
+        self.join.as_ref()
+    }
+
+    /// PCM sample frames per channel in this untrimmed native window. Rounding each
+    /// boundary on the absolute frame timeline prevents accumulated drift along the chain.
+    pub fn output_audio_samples(&self, sample_rate: u32) -> Result<usize> {
+        let end = checked_frame(self.start_frame, self.geometry.frames)?;
+        let samples = sample_span(self.start_frame, end, sample_rate)?;
+        usize::try_from(samples).map_err(|_| invalid("PCM length exceeds platform limits"))
+    }
+
+    pub fn capture_layout(&self) -> Option<&H3CaptureLayout> {
+        self.capture_layout.as_ref()
+    }
+
+    pub fn record_sampling(&mut self, seed: u64, steps: usize, guidance: f32, shift: f32) {
+        self.sampling = Some(H3CarrySampling {
+            seed,
+            steps,
+            guidance,
+            shift,
+        });
+    }
+
+    /// Build verified state from the final, untrimmed rows. Publishers commit only after the
+    /// outermost generation boundary has accepted the render and checked cancellation.
+    pub fn build_publication(
+        &self,
+        origin: Option<Vec<f32>>,
+        video_tail: Vec<f32>,
+        audio_tail: Option<Vec<f32>>,
+        video_head: Option<Vec<f32>>,
+        audio_head: Option<Vec<f32>>,
+    ) -> Result<H3CarryPublication> {
+        let capture = self
+            .options
+            .capture
+            .as_ref()
+            .ok_or_else(|| invalid("capture was not requested"))?;
+        let origin = match (self.input(), origin) {
+            (Some(input), None) => input.shared_scene_origin(),
+            (None, Some(origin)) => Arc::new(origin),
+            _ => {
+                return Err(invalid(
+                    "expected a first-window origin or an inherited origin",
+                ))
+            }
+        };
+        let mut metadata = self.metadata(capture);
+        metadata.sampling = self
+            .sampling
+            .ok_or_else(|| invalid("missing effective sampling settings"))?;
+        let state = H3CarryState::new(
+            metadata,
+            H3CarryBuffers {
+                origin,
+                video_tail,
+                audio_tail,
+                video_head,
+                audio_head,
+            },
+        )?;
+        Ok(H3CarryPublication {
+            state,
+            sink: capture.sink.clone(),
+        })
+    }
+
+    /// Publish at a generation boundary that has already completed all fallible work.
+    pub fn publish(
+        &self,
+        origin: Option<Vec<f32>>,
+        video_tail: Vec<f32>,
+        audio_tail: Option<Vec<f32>>,
+        video_head: Option<Vec<f32>>,
+        audio_head: Option<Vec<f32>>,
+    ) -> Result<()> {
+        self.build_publication(origin, video_tail, audio_tail, video_head, audio_head)?
+            .commit();
+        Ok(())
+    }
+
+    /// Additional host and device peaks above the existing packed AV and decode plan. A
+    /// replacement allocates a new packed destination while its input and uploaded spans
+    /// are live. Capture can retain the final packed pair during native layout conversion
+    /// and gathers a single span at a time before copying it to the host.
+    pub fn memory_allowance(
+        &self,
+        condition_video_rows: usize,
+        condition_audio_rows: usize,
+    ) -> Result<H3CarryMemoryAllowance> {
+        let geometry = self.geometry;
+        let video_values = geometry.video_rows_per_latent as u64 * geometry.video_features as u64;
+        let audio_values = geometry.audio_channels as u64 * geometry.audio_features as u64;
+        let video_latents = video_latents_for_span(geometry.frames, geometry.frames)? as u64;
+        let audio_latents =
+            window_audio_boundary(self.start_frame, geometry.frames, geometry.frames)? as u64;
+        let video_held = self
+            .video_holds
+            .iter()
+            .chain(&self.end_video)
+            .map(|span| span.target.len() as u64 * video_values)
+            .sum::<u64>();
+        let audio_held = self
+            .audio_hold
+            .iter()
+            .chain(&self.end_audio)
+            .map(|span| span.target.len() as u64 * audio_values)
+            .sum::<u64>();
+        let packed_replacement = |held, target: u64, condition_rows, features| {
+            if held == 0 {
+                return Ok(0);
+            }
+            let condition_values = (condition_rows as u64)
+                .checked_mul(features as u64)
+                .ok_or_else(|| invalid("conditioning row allowance overflows"))?;
+            Ok::<u64, Error>(target.saturating_add(condition_values))
+        };
+        let video_replacement = packed_replacement(
+            video_held,
+            video_latents * video_values,
+            condition_video_rows,
+            geometry.video_features,
+        )?;
+        let audio_replacement = packed_replacement(
+            audio_held,
+            audio_latents * audio_values,
+            condition_audio_rows,
+            geometry.audio_features,
+        )?;
+        let replacement = (video_held + audio_held)
+            .saturating_add(video_replacement)
+            .saturating_add(audio_replacement);
+
+        let mut host = video_held + audio_held;
+        if let Some(input) = self.input() {
+            host += input.metadata().value_counts()?.into_iter().sum::<usize>() as u64;
+        }
+        if let Some(end) = self.end_input().filter(|end| Some(*end) != self.input()) {
+            host += end.metadata().value_counts()?.into_iter().sum::<usize>() as u64;
+        }
+        let mut capture_device = 0;
+        if let Some(capture) = &self.options.capture {
+            let counts = self.metadata(capture).value_counts()?;
+            host += counts.into_iter().sum::<usize>() as u64;
+            // MLX reads each audio channel in a separate pass before combining the host result.
+            host += counts[2].max(counts[4]) as u64;
+            capture_device = video_latents * video_values
+                + audio_latents * audio_values
+                + counts.into_iter().max().unwrap_or(0) as u64;
+        }
+        let f32_bytes = std::mem::size_of::<f32>() as u64;
+        Ok(H3CarryMemoryAllowance {
+            host_bytes: host.saturating_mul(f32_bytes),
+            device_bytes: replacement.max(capture_device).saturating_mul(f32_bytes),
+        })
+    }
+
+    fn metadata(&self, capture: &H3CarryCapture) -> H3CarryMetadata {
+        H3CarryMetadata {
+            geometry: self.geometry,
+            checkpoint: self.checkpoint,
+            weights: self.weights,
+            start_frame: self.start_frame,
+            tail_frames: capture.tail_frames,
+            head_frames: capture.head_frames,
+            parent: self.input().map(H3CarryState::digest),
+            end_anchor: self.end_input().map(H3CarryState::digest),
+            invocation: self.invocation,
+            sampling: self.sampling.unwrap_or(H3CarrySampling {
+                seed: 0,
+                steps: 1,
+                guidance: 1.,
+                shift: 1.,
+            }),
+        }
+    }
+}
+
+pub fn prepare(
+    req: &GenerationRequest,
+    geometry: &H3CarryGeometry,
+    checkpoint: H3Checkpoint,
+    weights: [u8; 32],
+) -> Result<Option<H3CarryPlan>> {
+    prepare_with_weights(req, geometry, checkpoint, || Ok(weights))
+}
+
+/// Reject malformed holds, geometry and capture bounds before resolving weight identity.
+pub fn prepare_with_weights(
+    req: &GenerationRequest,
+    geometry: &H3CarryGeometry,
+    checkpoint: H3Checkpoint,
+    resolve_weights: impl FnOnce() -> Result<[u8; 32]>,
+) -> Result<Option<H3CarryPlan>> {
+    let Some(mut plan) = plan_layout(req, geometry, checkpoint)? else {
+        return Ok(None);
+    };
+    plan.weights = resolve_weights()?;
+    if [plan.input(), plan.end_input()]
+        .into_iter()
+        .flatten()
+        .any(|state| state.metadata().weights != plan.weights)
+    {
+        return Err(invalid(
+            "state was made with different model weights or codec",
+        ));
+    }
+    if plan.options.capture.is_some() {
+        plan.invocation = request_digest(req, &plan.options)?;
+    }
+    Ok(Some(plan))
+}
+
+/// Resolve rows and capture bounds without hashing either weights or caller-provided media.
+pub(crate) fn plan_layout(
+    req: &GenerationRequest,
+    geometry: &H3CarryGeometry,
+    checkpoint: H3Checkpoint,
+) -> Result<Option<H3CarryPlan>> {
+    let h3 = req.extensions.h3.as_ref();
+    let Some(options) = h3.and_then(|h3| h3.continuity.as_ref()) else {
+        return Ok(None);
+    };
+    if options.input.is_none() && options.end.is_none() && options.capture.is_none() {
+        return Err(invalid("choose a carry input, end anchor or capture"));
+    }
+    let geometry = *geometry;
+    geometry.validate()?;
+    if req.fps.is_some_and(|fps| fps != H3_CONTINUITY_FPS) {
+        return Err(invalid("native carry requires 24 fps"));
+    }
+    crate::h3_memory::validate_request_geometry(
+        geometry.width,
+        geometry.height,
+        geometry.frames as u64,
+        req.count,
+    )?;
+    // A captured state describes the same untrimmed timeline as future joins.
+    if req.conditioning.iter().any(|entry| {
+        matches!(
+            entry,
+            Conditioning::GuideClip {
+                trim_overlap: true,
+                ..
+            }
+        )
+    }) {
+        return Err(invalid(
+            "guide trimming conflicts with the untrimmed carry timeline",
+        ));
+    }
+    let mut plan = H3CarryPlan {
+        options: options.clone(),
+        geometry,
+        checkpoint,
+        weights: [0; 32],
+        start_frame: 0,
+        invocation: [0; 32],
+        sampling: None,
+        join: None,
+        video_holds: Vec::new(),
+        audio_hold: None,
+        end_video: None,
+        end_audio: None,
+        capture_layout: None,
+    };
+    if let Some(input) = &options.input {
+        validate_source(&input.state, geometry, checkpoint)?;
+        plan_overlaps(input, &mut plan)?;
+    }
+    if let Some(end) = &options.end {
+        validate_source(&end.state, geometry, checkpoint)?;
+        plan_end(end, &mut plan)?;
+    }
+    if let Some(capture) = &options.capture {
+        plan.metadata(capture).value_counts()?;
+        plan.capture_layout = Some(capture_layout(&plan, capture)?);
+    }
+    Ok(Some(plan))
+}
+
+fn validate_source(
+    state: &H3CarryState,
+    mut geometry: H3CarryGeometry,
+    checkpoint: H3Checkpoint,
+) -> Result<()> {
+    let source = state.metadata();
+    crate::h3_memory::validate_request_geometry(
+        source.geometry.width,
+        source.geometry.height,
+        source.geometry.frames as u64,
+        1,
+    )?;
+    geometry.frames = source.geometry.frames;
+    if source.geometry != geometry {
+        return Err(invalid(
+            "state canvas or packed latent geometry is incompatible",
+        ));
+    }
+    if source.checkpoint != checkpoint {
+        return Err(invalid("state was made with a different H3 checkpoint"));
+    }
+    Ok(())
+}
+
+fn plan_overlaps(input: &H3CarryInput, plan: &mut H3CarryPlan) -> Result<()> {
+    let source = input.state.metadata();
+    let incoming = plan.geometry.frames;
+    let overlap = input.overlap_frames;
+    let regen = input.regenerate_frames;
+    let audio_hold = input.audio_hold_frames;
+    if !h3_clip_grid(overlap)
+        || overlap > source.tail_frames
+        || overlap >= source.geometry.frames
+        || overlap >= incoming
+        || !regen.is_multiple_of(17)
+        || regen >= overlap
+        || audio_hold > overlap
+    {
+        return Err(invalid("overlap must be 17n + 5, fit the saved tail and leave new frames; regeneration advances by 17 frames"));
+    }
+    let retained = overlap - regen;
+    let previous_offset = source.geometry.frames - overlap;
+    let start = checked_frame(source.start_frame, previous_offset)?;
+    let total = input.state.video_tail_latents();
+    let tail_offset = total - video_latents_for_span(overlap, source.geometry.frames)?;
+    let hold = video_latents_for_span(retained, incoming)?;
+    plan.video_holds.push(H3CarrySpan {
+        source: tail_offset..tail_offset + hold,
+        target: 0..hold,
+    });
+    plan.start_frame = start;
+    plan.join = Some(H3CarryJoin {
+        previous_start_frame: source.start_frame,
+        incoming_end_frame: checked_frame(start, incoming)?,
+        start_frame: start,
+        drop_previous_frames: regen,
+        drop_incoming_frames: retained,
+        video_join_frame: checked_frame(start, retained)?,
+        audio_join_frame: checked_frame(start, audio_hold)?,
+    });
+    if audio_hold != 0 {
+        if !plan.geometry.has_audio() {
+            return Err(invalid("audio hold requested for a silent render"));
+        }
+        let captured = audio_tail_range(
+            source.start_frame,
+            source.geometry.frames,
+            source.tail_frames,
+        )?;
+        let source_end = previous_offset + audio_hold;
+        let mut source_rows = window_audio_span(
+            source.start_frame,
+            source.geometry.frames,
+            previous_offset..source_end,
+        )?;
+        let target = window_audio_span(start, incoming, 0..audio_hold)?;
+        if source_rows.len() != target.len() {
+            // Both spans share absolute bounds. Only the fixed native end of the previous
+            // window can disagree by a tick. Use the saved edge row to match the target
+            // exactly while keeping the previous render's audio anchored at its end.
+            if source_end != source.geometry.frames || source_rows.len().abs_diff(target.len()) != 1
+            {
+                return Err(invalid(
+                    "audio overlap does not share native clock boundaries",
+                ));
+            }
+            source_rows.start = source_rows
+                .end
+                .checked_sub(target.len())
+                .ok_or_else(|| invalid("audio overlap exceeds prior native window"))?;
+        }
+        if source_rows.start < captured.start || source_rows.end > captured.end {
+            return Err(invalid(
+                "audio hold exceeds the captured tail on the shared clock",
+            ));
+        }
+        plan.audio_hold = Some(H3CarrySpan {
+            source: source_rows.start - captured.start..source_rows.end - captured.start,
+            target,
+        });
+    }
+    Ok(())
+}
+
+fn plan_end(end: &H3EndAnchor, plan: &mut H3CarryPlan) -> Result<()> {
+    let source = end.state.metadata();
+    let incoming = plan.geometry.frames;
+    if !h3_clip_grid(end.frames)
+        || end.frames > source.head_frames.unwrap_or(0)
+        || end.frames >= incoming
+        || end.audio_hold_frames > end.frames
+    {
+        return Err(invalid(
+            "end anchor must be a 17n + 5 span that fits the captured head and target",
+        ));
+    }
+    let window_latents = video_latents_for_span(incoming, incoming)?;
+    let count = video_latents_for_span(end.frames, incoming)?;
+    let target_start = window_latents - count;
+    if plan
+        .video_holds
+        .last()
+        .is_some_and(|hold| hold.target.end > target_start)
+    {
+        return Err(invalid("motion carry and end anchor overlap"));
+    }
+    plan.end_video = Some(H3CarrySpan {
+        source: 0..count,
+        target: target_start..window_latents,
+    });
+    if end.audio_hold_frames != 0 {
+        if !plan.geometry.has_audio() {
+            return Err(invalid("end audio hold requested for a silent render"));
+        }
+        let start = incoming - end.frames;
+        let target = window_audio_span(
+            plan.start_frame,
+            incoming,
+            start..start + end.audio_hold_frames,
+        )?;
+        if target.len() > end.state.audio_head_latents() {
+            return Err(invalid(
+                "end audio hold exceeds the captured head on the shared clock",
+            ));
+        }
+        if plan
+            .audio_hold
+            .as_ref()
+            .is_some_and(|hold| hold.target.end > target.start)
+        {
+            return Err(invalid("incoming and end audio holds overlap"));
+        }
+        plan.end_audio = Some(H3CarrySpan {
+            source: 0..target.len(),
+            target,
+        });
+    }
+    Ok(())
+}
+
+fn capture_layout(plan: &H3CarryPlan, capture: &H3CarryCapture) -> Result<H3CaptureLayout> {
+    let frames = plan.geometry.frames;
+    let video_total = video_latents_for_span(frames, frames)?;
+    let video_tail = video_latents_for_span(capture.tail_frames, frames)?;
+    let video_head = capture
+        .head_frames
+        .map_or(Ok(0), |n| video_latents_for_span(n, frames))?;
+    let (audio_tail, audio_head) = if plan.geometry.has_audio() {
+        (
+            audio_tail_range(plan.start_frame, frames, capture.tail_frames)?,
+            audio_head_range(frames, capture.head_frames.unwrap_or(0))?,
+        )
+    } else {
+        (0..0, 0..0)
+    };
+    Ok(H3CaptureLayout {
+        video_tail: video_total - video_tail..video_total,
+        audio_tail,
+        video_head: 0..video_head,
+        audio_head,
+        capture_origin: plan.input().is_none(),
+    })
+}
+
+fn checked_frame(start: u64, count: usize) -> Result<u64> {
+    start
+        .checked_add(count as u64)
+        .ok_or_else(|| invalid("window exceeds the frame timeline"))
+}
+
+fn invalid(reason: &str) -> Error {
+    Error::Msg(format!("minimax-h3 continuity: {reason}"))
+}
+
+/// Bind a carry to the actual loaded sources and ordered adapter composition. Existing
+/// inventory seals are reused when supplied. Otherwise acquire through the ordinary proven-digest
+/// cache, which never rehashes unchanged files. Placement and offload policy do not change this
+/// identity.
+pub fn weights_identity(spec: &LoadSpec) -> Result<[u8; 32]> {
+    weights_identity_with_sources(spec, &[])
+}
+
+/// Include provider-resolved effective paths, such as a sibling reference DiT in a split pack.
+/// An already covered path derives from the same seals. An uncovered source gets its own
+/// inventory and retains the ordinary proven-digest cache behavior.
+pub fn weights_identity_with_sources(
+    spec: &LoadSpec,
+    effective: &[(&str, &Path)],
+) -> Result<[u8; 32]> {
+    Ok(seal_weights_with_sources(spec, effective)?.digest())
+}
+
+/// Weight identity paired with the directory and file seals that established it. Verification
+/// trusts only unchanged inventory tokens and never rereads checkpoint contents.
+#[derive(Debug)]
+pub struct H3CarryWeightSeal {
+    digest: [u8; 32],
+    inventory: Arc<SourceInventory>,
+    resolved: Vec<SourceInventory>,
+}
+
+impl H3CarryWeightSeal {
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    pub fn verify_unchanged(&self) -> Result<()> {
+        self.inventory.verify_unchanged()?;
+        for inventory in &self.resolved {
+            inventory.verify_unchanged()?;
+        }
+        Ok(())
+    }
+}
+
+pub fn seal_weights_with_sources(
+    spec: &LoadSpec,
+    effective: &[(&str, &Path)],
+) -> Result<H3CarryWeightSeal> {
+    let inventory = match spec.retained_source_inventory() {
+        Some(inventory) => {
+            inventory.verify_for(spec)?;
+            inventory
+        }
+        None => Arc::new(SourceInventory::capture(spec)?),
+    };
+    let mut resolved = Vec::new();
+    let required = |inventory: &SourceInventory, path: &Path| {
+        inventory
+            .source_digest(path)?
+            .ok_or_else(|| invalid("missing weight provenance"))
+    };
+    let mut hash = Sha256::new();
+    hash.update(b"sceneworks-h3-continuity-weights-v1");
+    hash_config(
+        &mut hash,
+        format_args!("{:?}:{:?}", spec.precision, spec.quantize),
+    );
+    let mut source = |role: &str, source: &WeightsSource| -> Result<()> {
+        let path = match source {
+            WeightsSource::Dir(path) | WeightsSource::File(path) => path,
+        };
+        hash_bytes(&mut hash, role.as_bytes());
+        hash.update(required(&inventory, path)?);
+        Ok(())
+    };
+    source("primary", &spec.weights)?;
+    if let Some(text) = &spec.text_encoder {
+        source("text_encoder", text)?;
+    }
+    for (name, component) in &spec.components {
+        source(&format!("component:{name}"), component)?;
+    }
+    for adapter in &spec.adapters {
+        hash.update(required(&inventory, &adapter.path)?);
+        hash_config(
+            &mut hash,
+            format_args!(
+                "{:?}:{:?}:{:?}:{:?}",
+                adapter.kind, adapter.scale, adapter.pass_scales, adapter.moe_expert
+            ),
+        );
+    }
+    for (role, path) in effective {
+        hash_bytes(&mut hash, format!("resolved:{role}").as_bytes());
+        let digest = match inventory.source_digest(path)? {
+            Some(existing) => existing,
+            None => {
+                let selected = LoadSpec::new(WeightsSource::from_path(path));
+                let acquired = SourceInventory::capture(&selected)?;
+                let digest = required(&acquired, path)?;
+                resolved.push(acquired);
+                digest
+            }
+        };
+        hash.update(digest);
+    }
+    Ok(H3CarryWeightSeal {
+        digest: hash.finalize().into(),
+        inventory,
+        resolved,
+    })
+}
+
+fn request_digest(req: &GenerationRequest, options: &H3Continuity) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    hash.update(b"sceneworks-h3-continuity-invocation-v1");
+    hash_bytes(&mut hash, req.prompt.as_bytes());
+    hash_config(
+        &mut hash,
+        format_args!(
+            "{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+            req.negative_prompt,
+            req.video_mode,
+            req.sampler,
+            req.scheduler,
+            req.enhance_prompt,
+            req.enhance_max_tokens,
+            req.enhance_temperature
+        ),
+    );
+    if let Some(h3) = &req.extensions.h3 {
+        hash_config(
+            &mut hash,
+            format_args!(
+                "{:?}:{:?}:{:?}:{:?}",
+                h3.veda, h3.reference_image_short_edge, h3.reference_image_resize_mode, h3.refmods
+            ),
+        );
+    }
+    if let Some(input) = &options.input {
+        hash_config(
+            &mut hash,
+            format_args!(
+                "carry:{}:{}:{}",
+                input.overlap_frames, input.regenerate_frames, input.audio_hold_frames
+            ),
+        );
+    }
+    if let Some(end) = &options.end {
+        hash_config(
+            &mut hash,
+            format_args!("end:{}:{}", end.frames, end.audio_hold_frames),
+        );
+    }
+    for condition in &req.conditioning {
+        hash_config(&mut hash, format_args!("{:?}", condition.kind()));
+        match condition {
+            Conditioning::Reference { image, strength } => {
+                hash_config(&mut hash, format_args!("{strength:?}"));
+                hash_images(&mut hash, std::slice::from_ref(image));
+            }
+            Conditioning::ReferenceAudio { audio, strength } => {
+                hash_config(&mut hash, format_args!("{strength:?}"));
+                hash_audio(&mut hash, Some(audio));
+            }
+            Conditioning::ReferenceVideo { frames, fps, audio } => {
+                hash.update(fps.to_le_bytes());
+                hash_images(&mut hash, frames);
+                hash_audio(&mut hash, audio.as_ref());
+            }
+            Conditioning::Keyframe {
+                image,
+                frame_idx,
+                strength,
+            } => {
+                hash.update(frame_idx.to_le_bytes());
+                hash.update(strength.to_le_bytes());
+                hash_images(&mut hash, std::slice::from_ref(image));
+            }
+            Conditioning::GuideClip {
+                frames,
+                audio,
+                frame_idx,
+                trim_overlap,
+            } => {
+                hash.update(frame_idx.to_le_bytes());
+                hash.update([u8::from(*trim_overlap)]);
+                hash_images(&mut hash, frames);
+                hash_audio(&mut hash, audio.as_ref());
+            }
+            Conditioning::RefModLatent {
+                latent,
+                strength,
+                options,
+            } => {
+                hash_config(
+                    &mut hash,
+                    format_args!("{:?}:{strength}:{options:?}", latent.shape()),
+                );
+                hash_floats(&mut hash, latent.data());
+            }
+            _ => return Err(invalid("unsupported conditioning for native H3 continuity")),
+        }
+    }
+    Ok(hash.finalize().into())
+}
+
+fn hash_config(hash: &mut Sha256, args: std::fmt::Arguments<'_>) {
+    hash_bytes(hash, args.to_string().as_bytes());
+}
+
+fn hash_bytes(hash: &mut Sha256, bytes: &[u8]) {
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
+fn hash_images(hash: &mut Sha256, images: &[gen_core::Image]) {
+    hash.update((images.len() as u64).to_le_bytes());
+    for image in images {
+        hash.update(image.width.to_le_bytes());
+        hash.update(image.height.to_le_bytes());
+        hash_bytes(hash, &image.pixels);
+    }
+}
+
+fn hash_audio(hash: &mut Sha256, audio: Option<&gen_core::AudioTrack>) {
+    hash.update([u8::from(audio.is_some())]);
+    if let Some(audio) = audio {
+        hash.update(audio.channels.to_le_bytes());
+        hash.update(audio.sample_rate.to_le_bytes());
+        hash_floats(hash, &audio.samples);
+    }
+}
+
+fn hash_floats(hash: &mut Sha256, values: &[f32]) {
+    hash.update((values.len() as u64).to_le_bytes());
+    let mut bytes = [0; 8192];
+    for chunk in values.chunks(bytes.len() / 4) {
+        for (value, dst) in chunk.iter().zip(bytes.chunks_exact_mut(4)) {
+            dst.copy_from_slice(&value.to_le_bytes());
+        }
+        hash.update(&bytes[..chunk.len() * 4]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    const WEIGHTS: [u8; 32] = [7; 32];
+
+    fn geometry(frames: usize, audio: bool) -> H3CarryGeometry {
+        let (audio_channels, audio_features) = if audio { (2, 3) } else { (0, 0) };
+        H3CarryGeometry {
+            width: 64,
+            height: 64,
+            frames,
+            video_rows_per_latent: 2,
+            video_features: 3,
+            audio_channels,
+            audio_features,
+        }
+    }
+
+    fn request(continuity: H3Continuity) -> GenerationRequest {
+        let mut req = GenerationRequest::default();
+        req.extensions.h3_mut().continuity = Some(continuity);
+        req
+    }
+
+    fn capture(req: &mut GenerationRequest, geometry: H3CarryGeometry) -> H3CarryState {
+        capture_with_spans(req, geometry, 39, 5)
+    }
+
+    fn capture_with_spans(
+        req: &mut GenerationRequest,
+        geometry: H3CarryGeometry,
+        tail_frames: usize,
+        head_frames: usize,
+    ) -> H3CarryState {
+        let stored = Arc::new(Mutex::new(None));
+        let observed = stored.clone();
+        req.extensions.h3_mut().continuity.as_mut().unwrap().capture = Some(H3CarryCapture {
+            tail_frames,
+            head_frames: Some(head_frames),
+            sink: H3CarrySink::new(move |state| *observed.lock().unwrap() = Some(state)),
+        });
+        let mut plan = prepare(req, &geometry, H3Checkpoint::Base, WEIGHTS)
+            .unwrap()
+            .unwrap();
+        plan.record_sampling(123, 8, 1.0, 12.0);
+        let layout = plan.capture_layout().unwrap();
+        let video = |n| vec![1.0; n * geometry.video_rows_per_latent * geometry.video_features];
+        let audio = |n| {
+            geometry
+                .has_audio()
+                .then(|| vec![0.25; n * geometry.audio_channels * geometry.audio_features])
+        };
+        plan.publish(
+            layout.capture_origin.then(|| video(1)),
+            video(layout.video_tail.len()),
+            audio(layout.audio_tail.len()),
+            Some(video(layout.video_head.len())),
+            audio(layout.audio_head.len()),
+        )
+        .unwrap();
+        let state = stored.lock().unwrap().take().unwrap();
+        state
+    }
+
+    fn continue_from(state: H3CarryState, audio: usize) -> H3Continuity {
+        H3Continuity {
+            input: Some(H3CarryInput {
+                state,
+                overlap_frames: 39,
+                regenerate_frames: 17,
+                audio_hold_frames: audio,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn planned_motion_regeneration_and_independent_end_targets_use_matched_rows() {
+        let shape = geometry(192, true);
+        let state = capture(&mut request(H3Continuity::default()), shape);
+        let mut options = continue_from(state.clone(), 13);
+        options.end = Some(H3EndAnchor {
+            state: state.clone(),
+            frames: 5,
+            audio_hold_frames: 5,
+        });
+        let req = request(options);
+        let plan = prepare(&req, &shape, H3Checkpoint::Base, WEIGHTS)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            plan.video_holds(),
+            &[H3CarrySpan {
+                source: 0..7,
+                target: 0..7
+            }]
+        );
+        assert_eq!(
+            plan.audio_hold(),
+            Some(&H3CarrySpan {
+                source: 0..22,
+                target: 0..22
+            })
+        );
+        assert_eq!(
+            plan.end_video_hold(),
+            Some(&H3CarrySpan {
+                source: 0..2,
+                target: 55..57
+            })
+        );
+        let end_audio = plan.end_audio_hold().unwrap();
+        assert_eq!(end_audio.target.end, 320);
+        assert_eq!(end_audio.source.len(), end_audio.target.len());
+        assert!(state.audio_head_latents() >= end_audio.source.len());
+        let join = plan.join().unwrap();
+        assert_eq!(join.start_frame, 153);
+        assert_eq!(
+            (join.drop_previous_frames, join.drop_incoming_frames),
+            (17, 22)
+        );
+        assert_eq!((join.video_join_frame, join.audio_join_frame), (175, 166));
+    }
+
+    #[test]
+    fn absolute_sample_ranges_telescope_through_multiple_nonintegral_windows() {
+        let shape = geometry(124, true);
+        let original = capture(&mut request(H3Continuity::default()), shape);
+        let mut state = original.clone();
+        let mut total = clock_boundary(124, 32_000).unwrap();
+        let mut naive = total;
+        for i in 1..=4 {
+            let mut options = continue_from(state.clone(), 13);
+            options.end = Some(H3EndAnchor {
+                state: original.clone(),
+                frames: 5,
+                audio_hold_frames: 5,
+            });
+            let mut req = request(options);
+            let plan = prepare(&req, &shape, H3Checkpoint::Base, WEIGHTS)
+                .unwrap()
+                .unwrap();
+            let join = plan.join().unwrap();
+            let previous = join.previous_audio_samples(32_000).unwrap();
+            let incoming = join.incoming_audio_samples(32_000).unwrap();
+            assert_eq!(
+                plan.output_audio_samples(32_000).unwrap() as u64,
+                incoming.end
+            );
+            let end_audio = plan.end_audio_hold().unwrap();
+            assert_eq!(end_audio.target.end, 207);
+            assert_eq!(end_audio.source.len(), end_audio.target.len());
+            let previous_start = state.metadata().start_frame;
+            let previous_total = sample_span(previous_start, previous_start + 124, 32_000).unwrap();
+            total = total - (previous_total - previous.end) + (incoming.end - incoming.start);
+            naive += clock_boundary(85, 32_000).unwrap();
+            let absolute_end = 124 + i * 85;
+            assert_eq!(total, clock_boundary(absolute_end, 32_000).unwrap());
+            if i == 1 {
+                assert_eq!((total, naive), (278_667, 278_666));
+                assert_eq!(plan.output_audio_samples(32_000).unwrap(), 165_334);
+            }
+            let next = capture(&mut req, shape);
+            assert_eq!(next.metadata().parent, Some(state.digest()));
+            assert_eq!(next.metadata().end_anchor, Some(original.digest()));
+            assert_eq!(next.metadata().start_frame, i * 85);
+            assert!(Arc::ptr_eq(
+                &next.shared_scene_origin(),
+                &original.shared_scene_origin()
+            ));
+            state = next;
+        }
+        assert_ne!(total, naive);
+    }
+
+    #[test]
+    fn adjacent_motion_and_end_audio_share_one_native_boundary() {
+        let source = capture_with_spans(
+            &mut request(H3Continuity::default()),
+            geometry(141, true),
+            39,
+            141,
+        );
+        let options = H3Continuity {
+            input: Some(H3CarryInput {
+                state: source.clone(),
+                overlap_frames: 22,
+                regenerate_frames: 17,
+                audio_hold_frames: 17,
+            }),
+            end: Some(H3EndAnchor {
+                state: source,
+                frames: 141,
+                audio_hold_frames: 141,
+            }),
+            capture: None,
+        };
+        let plan = prepare(
+            &request(options),
+            &geometry(158, true),
+            H3Checkpoint::Base,
+            WEIGHTS,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan.join().unwrap().start_frame, 119);
+        assert_eq!(plan.audio_hold().unwrap().target, 0..29);
+        assert_eq!(plan.end_audio_hold().unwrap().target, 29..263);
+        assert_eq!(plan.end_audio_hold().unwrap().source, 0..234);
+        assert_eq!(plan.video_holds()[0].target, 0..2);
+        assert_eq!(plan.end_video_hold().unwrap().target, 5..47);
+        let allowance = plan.memory_allowance(2, 3).unwrap();
+        assert!(allowance.host_bytes > 0 && allowance.device_bytes > 0);
+        assert_eq!(
+            allowance.combined_bytes(),
+            allowance.host_bytes + allowance.device_bytes
+        );
+    }
+
+    #[test]
+    fn full_audio_overlap_reuses_the_saved_end_across_all_clock_phases() {
+        let shape = geometry(158, true);
+        let mut state = capture(&mut request(H3Continuity::default()), shape);
+        for phase in [0, 2, 1, 0] {
+            assert_eq!(state.metadata().start_frame % 3, phase);
+            let mut req = request(continue_from(state.clone(), 39));
+            let plan = prepare(&req, &shape, H3Checkpoint::Base, WEIGHTS)
+                .unwrap()
+                .unwrap();
+            let span = plan.audio_hold().unwrap();
+            assert_eq!(span.target, 0..65);
+            assert_eq!(span.source.len(), 65);
+            assert_eq!(span.source.end, state.audio_tail_latents());
+            state = capture(&mut req, shape);
+        }
+    }
+
+    #[test]
+    fn a_prepared_capture_only_publishes_when_committed() {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed_in_sink = observed.clone();
+        let req = request(H3Continuity {
+            capture: Some(H3CarryCapture {
+                tail_frames: 5,
+                head_frames: None,
+                sink: H3CarrySink::new(move |state| observed_in_sink.lock().unwrap().push(state)),
+            }),
+            ..Default::default()
+        });
+        let mut plan = prepare(&req, &geometry(124, false), H3Checkpoint::Base, WEIGHTS)
+            .unwrap()
+            .unwrap();
+        plan.record_sampling(1, 8, 1.0, 12.0);
+        let stage = || {
+            plan.build_publication(Some(vec![0.; 6]), vec![1.; 12], None, None, None)
+                .unwrap()
+        };
+        drop(stage());
+        let pending = stage();
+        assert!(observed.lock().unwrap().is_empty());
+        pending.commit();
+        assert_eq!(observed.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn silent_carry_refuses_audio_and_incompatible_requests_precede_weight_reads() {
+        let shape = geometry(124, false);
+        let state = capture(&mut request(H3Continuity::default()), shape);
+        assert!(state.audio_tail().is_none());
+        let supported = request(continue_from(state.clone(), 0));
+        assert!(prepare(&supported, &shape, H3Checkpoint::Base, WEIGHTS)
+            .unwrap()
+            .unwrap()
+            .audio_hold()
+            .is_none());
+        let audio = request(continue_from(state.clone(), 1));
+        let invalid_audio = prepare_with_weights(&audio, &shape, H3Checkpoint::Base, || {
+            panic!("weight lookup")
+        });
+        assert!(invalid_audio.err().unwrap().to_string().contains("silent"));
+        let invalid_geometry =
+            prepare_with_weights(&supported, &geometry(124, true), H3Checkpoint::Base, || {
+                panic!("weight lookup")
+            });
+        assert!(invalid_geometry
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("geometry"));
+        let invalid_checkpoint =
+            prepare_with_weights(&supported, &shape, H3Checkpoint::Reference, || {
+                panic!("weight lookup")
+            });
+        assert!(invalid_checkpoint
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("checkpoint"));
+        let invalid_weights = prepare(&supported, &shape, H3Checkpoint::Base, [0; 32]);
+        assert!(invalid_weights
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("weights"));
+        let mut overlap = continue_from(state, 0);
+        overlap.input.as_mut().unwrap().regenerate_frames = 16;
+        let invalid_overlap =
+            prepare_with_weights(&request(overlap), &shape, H3Checkpoint::Base, || {
+                panic!("weight lookup")
+            });
+        assert!(invalid_overlap
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("17 frames"));
+    }
+
+    #[test]
+    fn an_ordinary_guide_still_skips_the_native_carry_path() {
+        let shape = geometry(124, true);
+        let mut req = GenerationRequest::default();
+        req.conditioning.push(Conditioning::GuideClip {
+            frames: vec![gen_core::Image {
+                width: 1,
+                height: 1,
+                pixels: vec![0, 0, 0],
+            }],
+            audio: None,
+            frame_idx: 0,
+            trim_overlap: true,
+        });
+        assert!(
+            prepare_with_weights(&req, &shape, H3Checkpoint::Base, || panic!("weight lookup"))
+                .unwrap()
+                .is_none()
+        );
+        let state = capture(&mut request(H3Continuity::default()), shape);
+        req.extensions.h3_mut().continuity = Some(continue_from(state, 0));
+        let error =
+            prepare_with_weights(&req, &shape, H3Checkpoint::Base, || panic!("weight lookup"))
+                .unwrap_err();
+        assert!(error.to_string().contains("guide trimming"));
+    }
+
+    #[test]
+    fn capture_requires_untrimmed_media_for_head_and_tail_guides() {
+        use crate::h3_task::{output_trim, plan_guides, request_guides};
+
+        let shape = geometry(124, true);
+        for (frame_idx, ordinary_trim) in [(0, (5, 0)), (-5, (0, 5))] {
+            let guide = |trim_overlap| Conditioning::GuideClip {
+                frames: vec![
+                    gen_core::Image {
+                        width: 1,
+                        height: 1,
+                        pixels: vec![0, 0, 0],
+                    };
+                    5
+                ],
+                audio: None,
+                frame_idx,
+                trim_overlap,
+            };
+            let mut req = GenerationRequest {
+                conditioning: vec![guide(true)],
+                ..Default::default()
+            };
+            let guides = plan_guides(&request_guides(&req.conditioning), shape.frames).unwrap();
+            let trim = output_trim(&guides, shape.frames).unwrap();
+            assert_eq!((trim.head, trim.tail), ordinary_trim);
+            assert!(
+                prepare_with_weights(&req, &shape, H3Checkpoint::Base, || panic!("weight lookup"))
+                    .unwrap()
+                    .is_none()
+            );
+
+            req.extensions.h3_mut().continuity = Some(H3Continuity {
+                capture: Some(H3CarryCapture {
+                    tail_frames: 39,
+                    head_frames: Some(5),
+                    sink: H3CarrySink::new(|_| panic!("trimmed capture published")),
+                }),
+                ..Default::default()
+            });
+            let error =
+                prepare_with_weights(&req, &shape, H3Checkpoint::Base, || panic!("weight lookup"))
+                    .unwrap_err();
+            assert!(error.to_string().contains("guide trimming"));
+
+            req.conditioning[0] = guide(false);
+            let state = capture(&mut req, shape);
+            assert_eq!(state.metadata().geometry.frames, shape.frames);
+            let child = request(continue_from(state, 13));
+            let next = prepare(&child, &shape, H3Checkpoint::Base, WEIGHTS)
+                .unwrap()
+                .unwrap();
+            assert_eq!(next.join().unwrap().start_frame, 85);
+        }
+    }
+
+    #[test]
+    fn weight_identity_reuses_inventory_and_detects_changed_source_or_adapter_settings() {
+        let snapshot = tempfile::tempdir().unwrap();
+        let weight = snapshot.path().join("dit.safetensors");
+        let adapter = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(&weight, b"the original model bytes").unwrap();
+        std::fs::write(adapter.path(), b"synthetic adapter bytes").unwrap();
+        let mut spec =
+            LoadSpec::new(WeightsSource::Dir(snapshot.path().to_owned())).with_adapters(vec![
+                gen_core::AdapterSpec::new(
+                    adapter.path().to_owned(),
+                    0.5,
+                    gen_core::AdapterKind::Lora,
+                ),
+            ]);
+        let selected = tempfile::tempdir().unwrap();
+        let selected_weight = selected.path().join("ref.safetensors");
+        let effective = [("selected_dit", selected.path())];
+        std::fs::write(&selected_weight, b"selected reference model").unwrap();
+        let selected_seal = seal_weights_with_sources(&spec, &effective).unwrap();
+        let selected_digest = selected_seal.digest();
+        selected_seal.verify_unchanged().unwrap();
+        std::fs::write(&selected_weight, b"replacement reference model").unwrap();
+        assert!(selected_seal.verify_unchanged().is_err());
+        assert_ne!(
+            weights_identity_with_sources(&spec, &effective).unwrap(),
+            selected_digest
+        );
+        let digest = weights_identity(&spec).unwrap();
+        spec.bind_source_inventory(SourceInventory::capture(&spec).unwrap())
+            .unwrap();
+        assert_eq!(weights_identity(&spec).unwrap(), digest);
+        spec.adapters[0].scale = 0.75;
+        assert_ne!(weights_identity(&spec).unwrap(), digest);
+        std::fs::write(&weight, b"new weight content").unwrap();
+        assert!(weights_identity(&spec).is_err());
+    }
+
+    #[test]
+    fn state_round_trips_and_rejects_changed_data_before_carry() {
+        let state = capture(&mut request(H3Continuity::default()), geometry(124, true));
+        let mut encoded = Vec::new();
+        state.write_to(&mut encoded).unwrap();
+        let restored = H3CarryState::read_from(encoded.as_slice()).unwrap();
+        assert_eq!(restored, state);
+        assert_eq!(restored.video_tail(), state.video_tail());
+        assert_eq!(restored.audio_tail(), state.audio_tail());
+        assert_eq!(restored.scene_origin(), state.scene_origin());
+        assert_eq!(restored.metadata().sampling.seed, 123);
+        let altered = encoded.len() - 33;
+        encoded[altered] ^= 1;
+        assert!(H3CarryState::read_from(encoded.as_slice()).is_err());
+        encoded[altered] ^= 1;
+        assert!(H3CarryState::read_from(&encoded[..encoded.len() - 1]).is_err());
+        encoded.push(0);
+        assert!(H3CarryState::read_from(encoded.as_slice()).is_err());
+        encoded[7] ^= 1;
+        assert!(H3CarryState::read_from(encoded.as_slice())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("version"));
+    }
+}

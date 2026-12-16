@@ -1,10 +1,76 @@
 //! Request validation and resolution: keyframe anchors and images, Ref2VA references and the
 //! render geometry.
 
+use gen_core_h3::h3_continuity::{H3CarryPlan, H3CarryWeightSeal};
+use gen_core_h3::h3_plan::H3RenderPlan;
+
 use super::*;
 
+pub(super) fn uses_continuity(req: &GenerationRequest) -> bool {
+    req.extensions
+        .h3
+        .as_ref()
+        .is_some_and(|options| options.continuity.is_some())
+}
+
+impl MiniMaxH3 {
+    pub(super) fn prepare_continuity(
+        &self,
+        req: &GenerationRequest,
+        geometry: &RequestGeometry,
+        cfg: &crate::dit::config::MiniMaxH3DitConfig,
+        task: MiniMaxH3Task,
+        checkpoint: mlx_gen::gen_core::H3Checkpoint,
+    ) -> Result<Option<(H3CarryPlan, H3CarryWeightSeal)>> {
+        use gen_core_h3::h3_continuity::{prepare_with_weights, seal_weights_with_sources};
+        use mlx_gen::gen_core::h3_continuity::H3CarryGeometry;
+
+        if !uses_continuity(req) {
+            return Ok(None);
+        }
+        let [pt, ph, pw] = cfg.patch_size;
+        let g = &geometry.joint;
+        if pt != 1
+            || ph <= 0
+            || pw <= 0
+            || g.latent_height % ph != 0
+            || g.latent_width % pw != 0
+            || cfg.in_channels != crate::config::LATENT_CHANNELS as i32
+            || cfg.audio_in_channels != crate::audio_config::AUDIO_LATENT_CHANNELS as i32
+        {
+            return Err(Error::Unsupported(format!(
+                "{MODEL_ID}: the selected checkpoint cannot use continuity for this latent geometry"
+            )));
+        }
+        let geometry = H3CarryGeometry {
+            width: geometry.width,
+            height: geometry.height,
+            frames: g.num_frames as usize,
+            video_rows_per_latent: ((g.latent_height / ph) * (g.latent_width / pw)) as usize,
+            video_features: cfg.video_patch_dim() as usize,
+            audio_channels: AUDIO_OUTPUT_CHANNELS.into(),
+            audio_features: cfg.audio_in_channels as usize,
+        };
+        let mut seal = None;
+        let plan = prepare_with_weights(req, &geometry, checkpoint, || {
+            // A split installation's reference DiT is a sibling of the configured base
+            // component and may not be covered by the LoadSpec's declared inventory.
+            let selected = self.task_dit_dir(task);
+            let weights =
+                seal_weights_with_sources(&self.load_spec, &[("selected_dit", &selected)])?;
+            let digest = weights.digest();
+            seal = Some(weights);
+            Ok(digest)
+        })?;
+        Ok(plan.zip(seal))
+    }
+}
+
 /// Reject a request this model cannot serve, before any weight is read.
-pub(crate) fn validate_request(caps: &Capabilities, req: &GenerationRequest) -> Result<()> {
+pub(crate) fn validate_request(
+    caps: &Capabilities,
+    req: &GenerationRequest,
+) -> Result<H3RenderPlan> {
     if let Some(veda) = req.extensions.h3.as_ref().and_then(|h3| h3.veda.as_ref()) {
         veda.validate(50, req.steps.unwrap_or(DEFAULT_STEPS) as usize)
             .map_err(Error::Msg)?;
@@ -83,13 +149,12 @@ pub(crate) fn validate_request(caps: &Capabilities, req: &GenerationRequest) -> 
         geometry.joint.num_frames.max(0) as usize,
     )?;
     gen_core_h3::h3_task::output_trim(&guides, geometry.joint.num_frames.max(0) as usize)?;
-    let _plan = crate::drivers::render_video_plan_for_request_geometry(
+    crate::drivers::render_video_plan_for_request_geometry(
         req,
         geometry.width,
         geometry.height,
         geometry.joint.num_frames.max(0) as u32,
-    )?;
-    Ok(())
+    )
 }
 
 /// Map a request's keyframes onto MiniMax-H3's two anchor slots, in packed order.

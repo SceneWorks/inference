@@ -38,8 +38,9 @@ impl MiniMaxH3 {
         schedule: &JointSchedule,
         seed: u64,
         window: Option<u32>,
+        carry: Option<&gen_core_h3::h3_continuity::H3CarryPlan>,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<GenerationOutput> {
+    ) -> Result<PendingGeneration<GenerationOutput>> {
         use crate::conditioning::{
             encode_reference_condition, keyframe_condition_rows, reference_audio_rows,
             reference_clip_to_vae_pixels, KeyframeNoise,
@@ -449,7 +450,7 @@ impl MiniMaxH3 {
             Some(_) => self.load_task_dit_deferred(task)?,
         };
         debug_assert_eq!(patch, dit.config().patch_size);
-        let layout = composed_layout(
+        let mut layout = composed_layout(
             geometry,
             &text_tags,
             &anchor_geometries,
@@ -461,6 +462,8 @@ impl MiniMaxH3 {
         let video_rows = prepend_condition_rows(&layout, condition_video.as_ref(), &video_rows)?;
         let audio_rows =
             prepend_condition_audio_rows(&layout, condition_audio.as_ref(), &audio_rows)?;
+        let holds =
+            crate::continuity::CarryRows::prepare(carry, &mut layout, &video_rows, &audio_rows)?;
         let adaln = crate::denoise::adaln_schedule(schedule)?;
         let mut model = match window {
             None => JointDit::new(
@@ -530,7 +533,7 @@ impl MiniMaxH3 {
         };
         let mut curved = crate::step_curve::StepCurveVelocity::new(&mut model, curved);
         release(blurred_rows);
-        let rendered = render_latents_with_observer(
+        let (rendered, capture) = render_latents_with_carry(
             &mut curved,
             &layout,
             schedule,
@@ -541,22 +544,27 @@ impl MiniMaxH3 {
             &mut on_step,
             h3_terminal_telemetry
                 .then_some(&mut observe_step as &mut dyn FnMut(usize, std::time::Duration)),
+            carry,
+            holds.as_ref(),
         )?;
         if let Some(probe) = terminal_probe {
             self.veda_report.borrow_mut().terminal_telemetry = Some(probe.finish("mlx"));
         }
         drop(curved);
 
-        release((model, video_rows, audio_rows));
+        release((model, video_rows, audio_rows, holds));
 
         // --- 4. decode --------------------------------------------------------------------------
         on_progress(Progress::Decoding);
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
+        let captured = capture
+            .map(crate::continuity::PendingCapture::readback)
+            .transpose()?;
         let frames = self.decode_video(req, &rendered.video)?;
         let audio = self.decode_audio(&rendered.audio)?;
-        let audio = fit_audio_to_video(audio, geometry)?;
+        let audio = fit_audio_to_continuity(audio, geometry, carry)?;
         if frames.len() != geometry.joint.num_frames as usize {
             return Err(Error::Msg(format!(
                 "{MODEL_ID}: decoded {} frames for a {}-frame composed request",
@@ -571,11 +579,15 @@ impl MiniMaxH3 {
             trim,
             crate::denoise::MINIMAX_H3_FPS,
         )?;
-        Ok(GenerationOutput::Video {
-            frames,
-            fps: crate::denoise::MINIMAX_H3_FPS as u32,
-            audio: Some(audio),
-        })
+        let publication = crate::continuity::prepare_publication(carry, captured)?;
+        Ok((
+            GenerationOutput::Video {
+                frames,
+                fps: crate::denoise::MINIMAX_H3_FPS as u32,
+                audio: Some(audio),
+            },
+            publication,
+        ))
     }
 
     /// The audio VAE **encoder**, built from the same three FL2VA source documents the decoder

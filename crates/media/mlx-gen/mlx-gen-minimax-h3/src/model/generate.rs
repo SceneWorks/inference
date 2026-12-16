@@ -7,7 +7,7 @@ impl MiniMaxH3 {
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<GenerationOutput> {
+    ) -> Result<PendingGeneration<GenerationOutput>> {
         *self.veda_report.borrow_mut() = mlx_gen::gen_core::VedaExecutionReport {
             requested: req
                 .extensions
@@ -17,9 +17,12 @@ impl MiniMaxH3 {
                 .is_some_and(|v| v.enabled),
             ..Default::default()
         };
-        self.validate(req)?;
+        let render_plan = validate_request(&self.descriptor.capabilities, req)?;
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
+        }
+        if let Some(allowance) = render_plan.continuity_memory_allowance() {
+            crate::continuity::check_live_headroom(allowance.combined_bytes())?;
         }
         let geometry = request_geometry(req)?;
         let evaluations = req.steps.unwrap_or(DEFAULT_STEPS) as usize;
@@ -69,7 +72,14 @@ impl MiniMaxH3 {
         // byte-different and structurally identical, so this is the only thing standing between a
         // request and a plausible render off the wrong 66 GB. See [`MiniMaxH3Task`].
         let (task, resolution) = MiniMaxH3Task::resolve_request(req)?;
-        let patch = self.task_dit_config(task)?.patch_size;
+        let cfg = self.task_dit_config(task)?;
+        let patch = cfg.patch_size;
+        let (mut carry, weight_seal) = self
+            .prepare_continuity(req, &geometry, &cfg, task, resolution.checkpoint)?
+            .unzip();
+        if let Some(plan) = carry.as_mut() {
+            plan.record_sampling(seed, schedule.num_evals(), 1.0, video_shift);
+        }
         // The rung-4 admission (sc-18662), resolved once and carried to every heavy phase — the
         // conditioning and denoise residency must agree, or half the request streams while the
         // other half quietly holds a resident stack.
@@ -79,7 +89,7 @@ impl MiniMaxH3 {
             serde_json::json!({"transformer_window":window,"dtype":format!("{:?}",self.dtype),"task":format!("{task:?}")}),
         );
         if resolution.is_composed() {
-            return self.generate_composed(
+            let completed = self.generate_composed(
                 req,
                 &resolution,
                 references.as_ref(),
@@ -88,8 +98,13 @@ impl MiniMaxH3 {
                 &schedule,
                 seed,
                 window,
+                carry.as_ref(),
                 on_progress,
-            );
+            )?;
+            if let Some(seal) = weight_seal {
+                seal.verify_unchanged()?;
+            }
+            return Ok(completed);
         }
         let anchors = keyframe_anchors(&keyframes, geometry.joint.num_frames)?;
         // Fitted ONCE, here, and shared by both keyframe paths. The vision tower and the VAE
@@ -179,7 +194,7 @@ impl MiniMaxH3 {
             Some(_) => self.load_task_dit_deferred(task)?,
         };
         debug_assert_eq!(patch, dit.config().patch_size);
-        let layout = if anchors.is_empty() {
+        let mut layout = if anchors.is_empty() {
             t2va_layout(&geometry, context.shape()[1], patch)?
         } else {
             fl2va_layout(&geometry, &text_tags, &anchors, patch)?
@@ -187,6 +202,12 @@ impl MiniMaxH3 {
         let (video_rows, audio_rows) = initial_latents(&geometry, patch, seed)?;
         // The anchors LEAD the video row stream; the scheduler then writes only the tail.
         let video_rows = prepend_condition_rows(&layout, condition_rows.as_ref(), &video_rows)?;
+        let holds = crate::continuity::CarryRows::prepare(
+            carry.as_ref(),
+            &mut layout,
+            &video_rows,
+            &audio_rows,
+        )?;
         let adaln = crate::denoise::adaln_schedule(&schedule)?;
         // The 26.02 GB lever: project the whole schedule's modulation and release `adaln_proj`.
         // Every timestep this run evaluates at is enumerated in `adaln`, so the eviction is safe.
@@ -280,7 +301,7 @@ impl MiniMaxH3 {
             _ => None,
         };
         let mut curved = crate::step_curve::StepCurveVelocity::new(&mut model, curved);
-        let rendered = render_latents_with_observer(
+        let (rendered, capture) = render_latents_with_carry(
             &mut curved,
             &layout,
             &schedule,
@@ -291,22 +312,27 @@ impl MiniMaxH3 {
             &mut on_step,
             h3_terminal_telemetry
                 .then_some(&mut observe_step as &mut dyn FnMut(usize, std::time::Duration)),
+            carry.as_ref(),
+            holds.as_ref(),
         )?;
         if let Some(probe) = terminal_probe {
             self.veda_report.borrow_mut().terminal_telemetry = Some(probe.finish("mlx"));
         }
         drop(curved);
 
-        release((model, video_rows, audio_rows));
+        release((model, video_rows, audio_rows, holds));
 
         // --- 3. decode ----------------------------------------------------------------------
         on_progress(Progress::Decoding);
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
+        let captured = capture
+            .map(crate::continuity::PendingCapture::readback)
+            .transpose()?;
         let frames = self.decode_video(req, &rendered.video)?;
         let audio = self.decode_audio(&rendered.audio)?;
-        let audio = fit_audio_to_video(audio, &geometry)?;
+        let audio = fit_audio_to_continuity(audio, &geometry, carry.as_ref())?;
         if audio.sample_rate != AUDIO_SAMPLE_RATE || audio.channels != AUDIO_OUTPUT_CHANNELS {
             return Err(Error::Msg(format!(
                 "{MODEL_ID}: the decoded soundtrack is {} Hz / {} channels, expected \
@@ -321,11 +347,18 @@ impl MiniMaxH3 {
                 geometry.joint.num_frames
             )));
         }
-        Ok(GenerationOutput::Video {
-            frames,
-            fps: crate::denoise::MINIMAX_H3_FPS as u32,
-            audio: Some(audio),
-        })
+        if let Some(seal) = weight_seal {
+            seal.verify_unchanged()?;
+        }
+        let publication = crate::continuity::prepare_publication(carry.as_ref(), captured)?;
+        Ok((
+            GenerationOutput::Video {
+                frames,
+                fps: crate::denoise::MINIMAX_H3_FPS as u32,
+                audio: Some(audio),
+            },
+            publication,
+        ))
     }
 }
 

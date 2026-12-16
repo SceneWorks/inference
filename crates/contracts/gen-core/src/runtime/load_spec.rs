@@ -940,9 +940,9 @@ impl LoadSpec {
         Ok(())
     }
 
-    pub(crate) fn retained_source_inventory(
-        &self,
-    ) -> Option<std::sync::Arc<crate::SourceInventory>> {
+    /// Share the exact verified inventory with a request-bound reader that must recheck
+    /// its sources after executing, without cloning the individual file tokens.
+    pub fn retained_source_inventory(&self) -> Option<std::sync::Arc<crate::SourceInventory>> {
         self.source_inventory.clone()
     }
 

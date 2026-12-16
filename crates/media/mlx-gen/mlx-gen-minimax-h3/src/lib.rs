@@ -191,6 +191,7 @@ pub mod blocks;
 pub mod chunking;
 pub mod conditioning;
 pub mod config;
+mod continuity;
 pub mod convert;
 pub mod cost;
 pub mod decoder;

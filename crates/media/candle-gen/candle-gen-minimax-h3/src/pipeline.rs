@@ -391,6 +391,14 @@ pub fn decoded_frames_to_images(video: &Tensor) -> Result<Vec<Image>> {
 /// the correction it would apply exceeds [`MAX_AV_DRIFT_SECONDS`] — a correction that large means
 /// the geometry is wrong, not that the mux policy has work to do.
 pub fn fit_audio_to_video(track: AudioTrack, geometry: &RequestGeometry) -> Result<AudioTrack> {
+    fit_audio_to_sample_count(track, geometry, geometry.delivered_audio_samples())
+}
+
+pub(crate) fn fit_audio_to_sample_count(
+    track: AudioTrack,
+    geometry: &RequestGeometry,
+    want: usize,
+) -> Result<AudioTrack> {
     let channels = usize::from(track.channels);
     if channels == 0 {
         return Err(CandleError::Msg(
@@ -405,7 +413,6 @@ pub fn fit_audio_to_video(track: AudioTrack, geometry: &RequestGeometry) -> Resu
         )));
     }
     let have = track.samples.len() / channels;
-    let want = geometry.delivered_audio_samples();
     let drift = (have as f64 - want as f64) / f64::from(track.sample_rate.max(1));
     if drift.abs() > MAX_AV_DRIFT_SECONDS + 1e-6 {
         return Err(CandleError::Msg(format!(
@@ -524,6 +531,37 @@ pub fn render_latents_with_observer(
     on_step: &mut dyn FnMut(usize),
     on_observed_step: Option<&mut dyn FnMut(usize, std::time::Duration)>,
 ) -> Result<RenderedLatents> {
+    render_latents_with_continuity(
+        model,
+        layout,
+        schedule,
+        video_rows,
+        audio_rows,
+        patch,
+        device,
+        cancel,
+        on_step,
+        on_observed_step,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_latents_with_continuity(
+    model: &mut dyn JointVelocity,
+    layout: &PackedLayout,
+    schedule: &JointSchedule,
+    video_rows: &Tensor,
+    audio_rows: &Tensor,
+    patch: [usize; 3],
+    device: &Device,
+    cancel: &CancelFlag,
+    on_step: &mut dyn FnMut(usize),
+    on_observed_step: Option<&mut dyn FnMut(usize, std::time::Duration)>,
+    held: Option<crate::continuity::HeldRows>,
+    continuity: Option<&mut crate::continuity::RenderContinuity>,
+) -> Result<RenderedLatents> {
     let g = *layout.geometry();
     candle_gen::execution::schedule(
         "h3_video_euler_v1",
@@ -536,7 +574,7 @@ pub fn render_latents_with_observer(
         "flow_velocity",
     );
     let adaln = adaln_schedule(schedule)?;
-    let (video, audio) = crate::denoise::denoise_av_with_observer(
+    let (video, audio) = crate::denoise::denoise_av_with_holds(
         model,
         layout,
         schedule,
@@ -547,7 +585,9 @@ pub fn render_latents_with_observer(
         cancel,
         on_step,
         on_observed_step,
+        held.as_ref(),
     )?;
+    drop(held);
 
     if cancel.is_cancelled() {
         return Err(CandleError::Canceled);
@@ -557,6 +597,9 @@ pub fn render_latents_with_observer(
     let askip = layout.num_condition_audio_rows();
     let generated_video = video.narrow(1, vskip, video.dim(1)? - vskip)?;
     let generated_audio = audio.narrow(1, askip, audio.dim(1)? - askip)?;
+    if let Some(c) = continuity {
+        c.capture(layout, &generated_video, &generated_audio)?;
+    }
     Ok(RenderedLatents {
         video: unpatchify_video_rows(
             &generated_video.contiguous()?,

@@ -83043,6 +83043,109 @@
     "package": "candle-gen-minimax-h3",
     "target": "candle_gen_minimax_h3",
     "target_kind": "lib",
+    "fqn": "model::continuity_model_proof::h3_candle_paired_latent_continuity_real",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/continuity_model_proof.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Official MiniMax-H3 codec and tokenizer at 939557dc and content-authenticated Q8 base DiT and text encoder at 137ce668. Seeded base paired renders with a generated stereo guide, independent prefix audio hold and no trailing audio hold.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/continuity_model_proof.rs::model::continuity_model_proof::h3_candle_paired_latent_continuity_real",
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT",
+      "MINIMAX_H3_REFMOD_DIT",
+      "MINIMAX_H3_REFMOD_TE"
+    ],
+    "output_contract": "Exactly one successful libtest summary and one late static BODY after the source validates two rendered takes, saved-state reload, held rows, replacement and end anchor. Exact in-scope DEVICE kind set and declared JSON and seam media files. Include the frozen Q8 source projection and matching native inventory seals.",
+    "output_artifacts": [
+      "continuity_receipt.json",
+      "parent_tail.png",
+      "child_head.png",
+      "h3-q8-source.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/continuity_model_proof.rs::model::continuity_model_proof::h3_candle_paired_latent_continuity_real",
+      "requirements": [
+        {
+          "slot": "actual-tokenizer-pair",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::text_encoder::MiniMaxH3Tokenizer::from_snapshot/tokenizer-pair"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-text-encoder-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::text_encoder::MiniMaxH3TeConfig::from_component_dir/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-model-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "candle-gen::Weights::from_files_filtered"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-audio-codec-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::model::MiniMaxH3::audio_vae_config/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 3,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-audio-codec-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "candle-gen::Weights::from_files"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "required_cuda_physical_index": 0,
+    "device_witness": "Successful learned tensor boundaries on the registered CUDA card. The pinned affine Q8 token table selects packed bytes on the host, then dequantizes and gathers the output rows on the CUDA index device."
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "candle_gen_minimax_h3",
+    "target_kind": "lib",
     "fqn": "alias_free::tests::snakebeta_log_scale_is_load_bearing",
     "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/alias_free.rs",
     "cargo_target_metadata": {
@@ -227420,6 +227523,87 @@
       "requirements": [],
       "source_identity": "crates/media/mlx-gen/mlx-gen-ltx/src/vae.rs::vae::tests::tiled_assembly_is_exact_for_a_pixel_norm_decoder_and_wrong_for_a_spatial_one@9bc387c528f240342990f8bb82b0fbe3cd596dd804e841a19806fbb2d5b3baae"
     }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "continuity_real::h3_native_continuity_real",
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/continuity_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Official MiniMax-H3 codec and tokenizer at 939557dc and content-authenticated Q8 reference DiT and text encoder at 137ce668. Seeded paired renders with a synthetic visual reference, video carry and independent audio hold.",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/continuity_real.rs::continuity_real::h3_native_continuity_real",
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT",
+      "MINIMAX_H3_REFMOD_DIT",
+      "MINIMAX_H3_REFMOD_TE"
+    ],
+    "output_contract": "Exactly one successful libtest summary and one late static BODY after the source validates two rendered takes, saved-state reload, held rows, replacement and end anchor. Exact in-scope DEVICE kind set and declared JSON and seam media files. Include the frozen Q8 source projection and matching native inventory seals.",
+    "output_artifacts": [
+      "continuity_receipt.json",
+      "parent_tail.png",
+      "child_head.png",
+      "parent.wav",
+      "child.wav",
+      "h3-q8-source.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/continuity_real.rs::continuity_real::h3_native_continuity_real",
+      "requirements": [
+        {
+          "slot": "actual-tokenizer-json",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "mlx-gen-minimax-h3::text_encoder::MiniMaxH3Tokenizer::from_files/tokenizer"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "tokenizer-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "mlx-gen-minimax-h3::text_encoder::MiniMaxH3Tokenizer::from_snapshot/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-model-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
   },
   {
     "package": "mlx-gen-minimax-h3",

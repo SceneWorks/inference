@@ -113,6 +113,7 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
         spec,
         &[
             DIT_COMPONENT,
+            REFERENCE_DIT_PARTITION,
             TEXT_ENCODER_COMPONENT,
             crate::veda::contract::COMPONENT,
         ],
@@ -168,6 +169,14 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
     // on a split install it sits at `{tier}/transformer_ref` and there is no `root/transformer_ref`
     // to find. See [`MiniMaxH3::task_dit_dir`], which resolves the same way at denoise time.
     let reference_dit = dit_dir.with_file_name(REFERENCE_DIT_PARTITION);
+    if let Some(explicit) = spec.components.get(REFERENCE_DIT_PARTITION) {
+        if explicit != &WeightsSource::Dir(reference_dit.clone()) {
+            return Err(Error::Unsupported(format!(
+                "{MODEL_ID}: explicit '{REFERENCE_DIT_PARTITION}' source must name the selected sibling directory {}",
+                reference_dit.display()
+            )));
+        }
+    }
     let reference_config = reference_dit.join("config.json");
     if !reference_config.is_file() {
         return Err(Error::Msg(format!(
@@ -233,6 +242,7 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
         dit_dir,
         text_encoder_dir,
         dtype,
+        load_spec: spec.clone(),
         adapters: spec.adapters.clone(),
         load_shape: spec.load_shape,
         memory_strategy,

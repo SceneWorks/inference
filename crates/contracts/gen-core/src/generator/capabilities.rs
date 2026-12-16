@@ -875,6 +875,13 @@ impl Capabilities {
                     "{id}: Veda attention requires MiniMax-H3"
                 )));
             }
+            if h3.continuity.is_some()
+                && !self.supports_family_extension(FamilyExtensionKind::H3Continuity)
+            {
+                return Err(Error::Unsupported(format!(
+                    "{id}: native H3 continuity requires a MiniMax-H3 video provider"
+                )));
+            }
             // SW-6060: the explicit video checkpoint is a MiniMax-H3 video-route control.
             if let Some(checkpoint) = h3.checkpoint {
                 if !self.supports_family_extension(FamilyExtensionKind::H3Reference) {

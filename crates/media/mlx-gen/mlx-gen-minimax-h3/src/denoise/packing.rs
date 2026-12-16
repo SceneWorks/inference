@@ -41,7 +41,7 @@
 //! | [`RowClass::Video`] | target video **and text** | the video schedule's `t` |
 //! | [`RowClass::Audio`] | target audio | the audio schedule's `t` |
 //! | [`RowClass::ConditionVideo`] | `fl2va` keyframe anchors | `max(video_t, 0.999)` |
-//! | [`RowClass::ConditionAudio`] | `ref2va` reference soundtrack | `1.0` |
+//! | [`RowClass::ConditionAudio`] | reference soundtrack and held continuation rows | `1.0` |
 //!
 //! **Text rows take the VIDEO timestep, not `1.0`.** They are simply never overwritten by any of
 //! the three assignments, so they keep the default fill. [`crate::dit::adaln`]'s module docs and
@@ -98,8 +98,13 @@ pub enum RowClass {
     Audio = 1,
     /// `fl2va` keyframe conditioning rows — `max(video_t, 0.999)`.
     ConditionVideo = 2,
-    /// `ref2va` reference-soundtrack rows — `1.0`.
+    /// Clean rows, originally used by the `ref2va` reference soundtrack — `1.0`.
     ConditionAudio = 3,
+}
+
+impl RowClass {
+    /// The existing constant AdaLN coordinate for any clean conditioning or held row.
+    pub(crate) const CLEAN: Self = Self::ConditionAudio;
 }
 
 /// One assembled packed sequence's structure — everything about the rows, and nothing about their
@@ -750,6 +755,29 @@ impl PackedLayout {
         &self.row_classes
     }
 
+    /// Assign clean AdaLN time to held targets without changing modality, coordinates or ownership.
+    pub(crate) fn mark_clean_targets(
+        &mut self,
+        video: impl IntoIterator<Item = std::ops::Range<i32>>,
+        audio: impl IntoIterator<Item = std::ops::Range<i32>>,
+    ) -> Result<()> {
+        let mut classes = mlx_gen::array::host_i32(&self.row_classes)?;
+        mark_clean_rows(
+            &mut classes,
+            &self.video_indices,
+            self.num_condition_video_rows,
+            video,
+        )?;
+        mark_clean_rows(
+            &mut classes,
+            &self.audio_indices,
+            self.num_condition_audio_rows,
+            audio,
+        )?;
+        self.row_classes = Array::from_slice(&classes, &[self.seq_len]);
+        Ok(())
+    }
+
     /// Rows the video stream owns: conditioning anchors first, then the target rows.
     pub fn video_indices(&self) -> &[i32] {
         &self.video_indices
@@ -847,6 +875,25 @@ impl PackedLayout {
         }
         Ok(s[2])
     }
+}
+
+fn mark_clean_rows(
+    classes: &mut [i32],
+    owners: &[i32],
+    prefix: i32,
+    ranges: impl IntoIterator<Item = std::ops::Range<i32>>,
+) -> Result<()> {
+    for span in ranges {
+        if span.start < prefix || span.end < span.start || span.end as usize > owners.len() {
+            return Err(Error::Msg(
+                "minimax-h3 continuity: clean hold must fit the generated rows".into(),
+            ));
+        }
+        for &row in &owners[span.start as usize..span.end as usize] {
+            classes[row as usize] = RowClass::CLEAN as i32;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1235,6 +1282,42 @@ mod tests {
         assert_eq!(t[RowClass::ConditionAudio as usize], 1.0);
         // Once the video schedule passes 0.999 the anchors follow it.
         assert_eq!(PackedLayout::row_timesteps(0.9995, 0.7)[2], 0.9995);
+    }
+
+    #[test]
+    fn held_targets_use_clean_time_without_changing_other_rows() {
+        let mut layout = layout(&[KeyframeAnchor::First]);
+        let original = layout.row_classes().as_slice::<i32>().to_vec();
+        let original_tags = layout.token_tags().as_slice::<i32>().to_vec();
+        let prefix = layout.num_condition_video_rows();
+        let last = layout.video_indices().len() as i32 - 1;
+        let selected = [
+            layout.video_indices()[prefix as usize],
+            layout.video_indices()[last as usize],
+            layout.audio_indices()[1],
+            layout.audio_indices()[2],
+        ];
+        assert!(layout
+            .mark_clean_targets(std::iter::once(0..1), [])
+            .is_err());
+        layout
+            .mark_clean_targets([prefix..prefix + 1, last..last + 1], std::iter::once(1..3))
+            .unwrap();
+        let classes = layout.row_classes().as_slice::<i32>();
+        for (row, &before) in original.iter().enumerate() {
+            let expected = if selected.contains(&(row as i32)) {
+                RowClass::CLEAN as i32
+            } else {
+                before
+            };
+            assert_eq!(classes[row], expected, "packed row {row}");
+        }
+        assert_eq!(layout.token_tags().as_slice::<i32>(), original_tags);
+        assert_eq!(layout.num_condition_video_rows(), prefix);
+        assert_eq!(
+            PackedLayout::row_timesteps(0.0, 0.25)[RowClass::CLEAN as usize],
+            1.0
+        );
     }
 
     /// Tags and classes are assigned per row, and the conditioning anchors are tagged **video**
