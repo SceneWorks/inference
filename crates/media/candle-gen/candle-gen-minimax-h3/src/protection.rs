@@ -175,16 +175,20 @@ impl AttentionGroups {
         let (scene, motion) = scene.zip(motion).ok_or_else(|| {
             CandleError::Msg("minimax-h3: protection attention groups are missing".into())
         })?;
-        let combined = (&scene + &motion)?;
-        let weighted = ((&scene * f64::from(balance))? + &motion)?;
-        // A zero-mass group leaves the row unchanged, including at balance zero. Use a
-        // nonzero divisor for that case without adding an epsilon to the positive mass.
         let active = (scene.gt(0f32)? * motion.gt(0f32)?)?;
-        let ones = weighted.ones_like()?;
-        let denominator = active.where_cond(&weighted, &ones)?;
-        let ratio = (&combined / &denominator)?;
-        let motion_factor = active.where_cond(&ratio, &ones)?;
-        let scene_factor = active.where_cond(&(&ratio * f64::from(balance))?, &ones)?;
+        let ones = scene.ones_like()?;
+        let scene_denominator = active.where_cond(&scene, &ones)?;
+        let motion_denominator = active.where_cond(&motion, &ones)?;
+        // These masses have one value per query/head. Widen only those values so the weighted
+        // scene share remains representable across the full finite f32 balance range.
+        let scene = scene.to_dtype(DType::F64)?;
+        let motion = motion.to_dtype(DType::F64)?;
+        let combined = (&scene + &motion)?;
+        let weighted_scene = (&scene * f64::from(balance))?;
+        let weighted = (&weighted_scene + &motion)?;
+        let denominator = active.where_cond(&weighted, &weighted.ones_like()?)?;
+        let scene_share = ((&weighted_scene / &denominator)? * &combined)?.to_dtype(DType::F32)?;
+        let motion_share = ((&motion / &denominator)? * &combined)?.to_dtype(DType::F32)?;
         let mut output = Vec::with_capacity(self.ordered.len() * 2 + 1);
         let mut start = 0;
         for (range, is_scene) in &self.ordered {
@@ -192,11 +196,19 @@ impl AttentionGroups {
                 output.push(probabilities.narrow(3, start, range.start - start)?);
             }
             let values = probabilities.narrow(3, range.start, range.len())?;
-            output.push(values.broadcast_mul(if *is_scene {
-                &scene_factor
+            let (mass, share) = if *is_scene {
+                (&scene_denominator, &scene_share)
             } else {
-                &motion_factor
-            })?);
+                (&motion_denominator, &motion_share)
+            };
+            // Normalize each element before transferring group mass. Computing share/mass
+            // first overflows when a positive motion probability is subnormal at zero balance.
+            let adjusted = values.broadcast_div(mass)?.broadcast_mul(share)?;
+            output.push(
+                active
+                    .broadcast_as(values.shape())?
+                    .where_cond(&adjusted, &values)?,
+            );
             start = range.end;
         }
         if start < self.keys {
@@ -255,6 +267,24 @@ pub(crate) fn assert_probability_redistribution_for_proof(
             .zip(input)
             .all(|(a, b)| a.to_bits() == b.to_bits()));
     }
+
+    // Even two positive subnormal motion probabilities must receive all the scene mass at
+    // zero balance. Their conditional distribution remains uniform.
+    let groups = AttentionGroups {
+        ordered: vec![(1..2, true), (2..4, false)],
+        keys: 5,
+    };
+    let tiny = f32::from_bits(1);
+    let input = [0.125f32, 0.5, tiny, tiny, 0.375];
+    let rows = Tensor::from_slice(&input, (1, 1, 1, 5), device).unwrap();
+    let result = groups
+        .redistribute(&rows, 0.0)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    assert_eq!(result, [0.125, 0.0, 0.25, 0.25, 0.375]);
 }
 
 pub(crate) struct TrailingScene {
