@@ -6,7 +6,7 @@ The complete provider surface shipped by each platform bundle, as of release
 `load_text_embedder`).
 
 This table records the released catalog. Boogu, Lens and Mage-Flow were retired after this
-release. For the current provider IDs, use `catalog().snapshot()` or the exact-surface tests in
+release, and Bernini, Krea Realtime and Stable Video Diffusion (SVD) were retired in SW-F407. For the current provider IDs, use `catalog().snapshot()` or the exact-surface tests in
 [mlx-gen-catalog](../../crates/media/mlx-gen/mlx-gen-catalog/src/lib.rs) and
 [candle-gen-catalog](../../crates/media/candle-gen/candle-gen-catalog/src/tests.rs).
 See the [Getting Started guide](../guide/getting-started.md#4-inspect-the-surface-without-loading-weights)
