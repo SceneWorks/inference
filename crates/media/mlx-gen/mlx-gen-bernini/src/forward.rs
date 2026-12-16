@@ -1309,41 +1309,53 @@ mod tests {
         };
         let vid = normal(&[16, 2, 4, 4], 33);
         let im = normal(&[16, 1, 4, 4], 34);
+        // Every mode gets a source video and a reference image, so the four combos (target only,
+        // the video, the image, video then image) are four distinct packings: a mode mapped to the
+        // wrong combo, or one that drops a source, moves the velocity.
+        let (videos, images) = (vec![vid.clone()], vec![im.clone()]);
+        let combos = pf.build_combos(&videos, &images);
+        let named = [
+            ("none", &combos.none),
+            ("v", &combos.v),
+            ("i", &combos.i),
+            ("vi", &combos.vi),
+        ];
         for frames in [1i32, 2] {
             let noisy = normal(&[16, frames, 4, 4], 35);
-            for mode in [
-                Mode::T2v,
-                Mode::T2vApg,
-                Mode::V2v,
-                Mode::V2vChain,
-                Mode::V2vApg,
-                Mode::R2vApg,
-                Mode::Rv2v,
+            let by_combo: Vec<(&str, Array)> = named
+                .iter()
+                .map(|(name, sources)| {
+                    let v = pf
+                        .velocity_nag(trunk, &noisy, sources, 700.0, &kv, Some(nag))
+                        .unwrap();
+                    (*name, v)
+                })
+                .collect();
+            // The fully conditioned term of each mode's guidance chain (`guided_velocity`).
+            for (mode, want) in [
+                (Mode::T2v, "none"),
+                (Mode::T2vApg, "none"),
+                (Mode::V2v, "vi"),
+                (Mode::V2vChain, "vi"),
+                (Mode::V2vApg, "vi"),
+                (Mode::R2vApg, "i"),
+                (Mode::Rv2v, "vi"),
             ] {
-                let (videos, images): (Vec<Array>, Vec<Array>) = match mode {
-                    Mode::T2v | Mode::T2vApg => (vec![], vec![]),
-                    Mode::R2vApg | Mode::V2v => (vec![], vec![im.clone()]),
-                    _ => (vec![vid.clone()], vec![im.clone()]),
-                };
                 let got = nag_conditional_velocity(
                     &pf, mode, trunk, &noisy, &videos, &images, 700.0, &kv, nag,
                 )
                 .unwrap();
-                let combos = pf.build_combos(&videos, &images);
-                let full = match mode {
-                    Mode::T2v | Mode::T2vApg => &combos.none,
-                    Mode::R2vApg => &combos.i,
-                    _ => &combos.vi,
-                };
-                assert_eq!(full.len(), videos.len() + images.len(), "{mode:?}");
-                let want = pf
-                    .velocity_nag(trunk, &noisy, full, 700.0, &kv, Some(nag))
-                    .unwrap();
-                assert_eq!(
-                    max_abs_diff(&got, &want),
-                    0.0,
-                    "{mode:?}/{frames}: the fully conditioned NAG pass"
-                );
+                for (name, velocity) in &by_combo {
+                    let diff = max_abs_diff(&got, velocity);
+                    if *name == want {
+                        assert_eq!(diff, 0.0, "{mode:?}/{frames}: the {want} NAG pass");
+                    } else {
+                        assert!(
+                            diff > 1e-5,
+                            "{mode:?}/{frames}: not the {name} pass ({diff:e})"
+                        );
+                    }
+                }
             }
             #[allow(clippy::type_complexity)]
             let cases: [(Vec<(Array, f64)>, Vec<(Array, f64)>); 3] = [
@@ -1363,6 +1375,15 @@ mod tests {
                     0.0,
                     "full route {frames}: wvae over wtxt_wvit with NAG"
                 );
+                if !videos.is_empty() && !images.is_empty() {
+                    let images_only = pf
+                        .velocity_nag(trunk, &noisy, &images, 700.0, &kv, Some(nag))
+                        .unwrap();
+                    assert!(
+                        max_abs_diff(&got, &images_only) > 1e-5,
+                        "full route {frames}: the source video stays packed"
+                    );
+                }
             }
         }
         crate::model_inference_device::record_model_inference_device();
@@ -1448,6 +1469,225 @@ mod tests {
         );
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED forward::tests::nag_windowed_trunk_matches_the_resident_trunk");
+    }
+
+    /// SW-7522: the production stage-2 step of both routes (the renderer's
+    /// `pipeline::RendererForward` and the full route's `pipeline::VitNagForward`, what the
+    /// dual-expert driver calls every step) runs the expert the driver picked against that expert's
+    /// own NAG negative K/V: exactly the fully conditioned NAG pass with it, and measurably not the
+    /// pass that reads the positive K/V as the negative (NAG a no-op), the other expert's negative
+    /// or the other expert's DiT. Without NAG the renderer step is still the mode's guidance chain
+    /// over the expert's own K/V.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_stage2_steps_read_each_experts_own_negative() {
+        use crate::pipeline::{
+            BExpert, BVitNagExpert, BerniniExpert, BerniniStage2Forward, BerniniStage2Omegas,
+            RendererForward, VitNagForward,
+        };
+
+        let cfg = tiny_cfg();
+        let high_dit = WanTransformer::from_weights(&load("s5_high.safetensors"), &cfg).unwrap();
+        let low_dit = WanTransformer::from_weights(&load("s5_low.safetensors"), &cfg).unwrap();
+        let (high, low) = (Trunk::resident(&high_dit), Trunk::resident(&low_dit));
+        let pf = pf_for(&cfg);
+        let raw = |rows: i32, seed: u64| normal(&[rows, cfg.text_dim as i32], seed);
+        let (raw_high_pos, raw_high_neg) = (raw(3, 51), raw(4, 52));
+        let (raw_low_pos, raw_low_neg) = (raw(3, 53), raw(5, 54));
+        let kv = |dit: &WanTransformer, raw: &Array| {
+            dit.prepare_cross_kv(&dit.embed_text(raw).unwrap()).unwrap()
+        };
+        let high_pos = kv(&high_dit, &raw_high_pos);
+        let high_neg = kv(&high_dit, &raw_high_neg);
+        let low_pos = kv(&low_dit, &raw_low_pos);
+        let low_neg = kv(&low_dit, &raw_low_neg);
+        let config = nag_config();
+        let noisy = normal(&[16, 2, 4, 4], 55);
+        let vid = normal(&[16, 2, 4, 4], 56);
+        let im = normal(&[16, 1, 4, 4], 57);
+        let (videos, images) = (vec![vid.clone()], vec![im.clone()]);
+        let base = GuidanceParams {
+            omega_vid: 1.0,
+            omega_img: 1.0,
+            omega_txt: 4.0,
+            eta: 0.5,
+            norm_threshold: [50.0, 50.0],
+        };
+        let omegas = BerniniStage2Omegas::from_guidance(&base);
+        let (t, sigma) = (700.0f32, 0.7f32);
+        let differs = |a: &Array, b: &Array, what: &str| {
+            let diff = max_abs_diff(a, b);
+            assert!(diff > 1e-5, "{what} ({diff:e})");
+        };
+
+        // The renderer: one fully conditioned pass of the mode, guided against the expert's own
+        // projected NAG negative caption (held as `cross_kv_uncond` under NAG).
+        let mode = Mode::V2v;
+        let high_expert = BExpert::build(high, &raw_high_pos, &raw_high_neg).unwrap();
+        let low_expert = BExpert::build(low, &raw_low_pos, &raw_low_neg).unwrap();
+        let renderer_nag = RendererForward {
+            pf: &pf,
+            mode,
+            low: &low_expert,
+            high: &high_expert,
+            videos: &videos,
+            images: &images,
+            base_g: &base,
+            nag: Some(&config),
+        };
+        let renderer_off = RendererForward {
+            pf: &pf,
+            mode,
+            low: &low_expert,
+            high: &high_expert,
+            videos: &videos,
+            images: &images,
+            base_g: &base,
+            nag: None,
+        };
+        let pass = |trunk: Trunk<'_>, pos: &[(Array, Array)], neg: &[(Array, Array)]| {
+            nag_conditional_velocity(
+                &pf,
+                mode,
+                trunk,
+                &noisy,
+                &videos,
+                &images,
+                t,
+                pos,
+                PackedNag {
+                    negative_kv: neg,
+                    config: &config,
+                },
+            )
+            .unwrap()
+        };
+        for (expert, trunk, other, pos, neg, other_neg) in [
+            (
+                BerniniExpert::High,
+                high,
+                low,
+                &high_pos,
+                &high_neg,
+                &low_neg,
+            ),
+            (BerniniExpert::Low, low, high, &low_pos, &low_neg, &high_neg),
+        ] {
+            let got = renderer_nag
+                .predict_step_velocity(expert, &noisy, 0, t, sigma, omegas, &mut [])
+                .unwrap();
+            assert_eq!(
+                max_abs_diff(&got, &pass(trunk, pos, neg)),
+                0.0,
+                "renderer {expert:?}: its own NAG negative"
+            );
+            differs(
+                &got,
+                &pass(trunk, pos, pos),
+                "renderer: not the positive as negative",
+            );
+            differs(
+                &got,
+                &pass(trunk, pos, other_neg),
+                "renderer: not the other negative",
+            );
+            differs(
+                &got,
+                &pass(other, pos, neg),
+                "renderer: not the other expert",
+            );
+            let off = renderer_off
+                .predict_step_velocity(expert, &noisy, 0, t, sigma, omegas, &mut [])
+                .unwrap();
+            let chain = guided_velocity(
+                &pf,
+                mode,
+                trunk,
+                &noisy,
+                &videos,
+                &images,
+                t,
+                sigma,
+                pos,
+                neg,
+                &omegas.to_guidance(&base),
+                &mut [],
+            )
+            .unwrap();
+            assert_eq!(
+                max_abs_diff(&off, &chain),
+                0.0,
+                "renderer {expert:?}: NAG off is the guidance chain"
+            );
+        }
+
+        // The full route: `wvae · wtxt_wvit`, guided against the expert's own projected NAG
+        // negative prompt-embed stream.
+        let image_srcs = vec![(im, 2.0)];
+        let video_srcs = vec![(vid, 1.0)];
+        let high_vit = BVitNagExpert::build(high, &raw_high_pos, &raw_high_neg).unwrap();
+        let low_vit = BVitNagExpert::build(low, &raw_low_pos, &raw_low_neg).unwrap();
+        let full = VitNagForward {
+            pf: &pf,
+            low: &low_vit,
+            high: &high_vit,
+            images: &image_srcs,
+            videos: &video_srcs,
+            nag: &config,
+        };
+        let vit_pass = |trunk: Trunk<'_>, pos: &[(Array, Array)], neg: &[(Array, Array)]| {
+            vit_nag_velocity(
+                &pf,
+                trunk,
+                &noisy,
+                &image_srcs,
+                &video_srcs,
+                t,
+                pos,
+                PackedNag {
+                    negative_kv: neg,
+                    config: &config,
+                },
+            )
+            .unwrap()
+        };
+        for (expert, trunk, other, pos, neg, other_neg) in [
+            (
+                BerniniExpert::High,
+                high,
+                low,
+                &high_pos,
+                &high_neg,
+                &low_neg,
+            ),
+            (BerniniExpert::Low, low, high, &low_pos, &low_neg, &high_neg),
+        ] {
+            let got = full
+                .predict_step_velocity(expert, &noisy, 0, t, sigma, omegas, &mut [])
+                .unwrap();
+            assert_eq!(
+                max_abs_diff(&got, &vit_pass(trunk, pos, neg)),
+                0.0,
+                "full route {expert:?}: its own NAG negative"
+            );
+            differs(
+                &got,
+                &vit_pass(trunk, pos, pos),
+                "full route: not the positive as negative",
+            );
+            differs(
+                &got,
+                &vit_pass(trunk, pos, other_neg),
+                "full route: not the other negative",
+            );
+            differs(
+                &got,
+                &vit_pass(other, pos, neg),
+                "full route: not the other expert",
+            );
+        }
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED forward::tests::nag_stage2_steps_read_each_experts_own_negative");
     }
 
     #[test]

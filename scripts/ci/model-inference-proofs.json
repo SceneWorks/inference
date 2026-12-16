@@ -184265,6 +184265,36 @@
     "package": "mlx-gen-bernini",
     "target": "mlx_gen_bernini",
     "target_kind": "lib",
+    "fqn": "forward::tests::nag_stage2_steps_read_each_experts_own_negative",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "s5_low.safetensors",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_bernini",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-bernini/src/forward.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-bernini/src/forward.rs::forward::tests::nag_stage2_steps_read_each_experts_own_negative; positive source lineage from own candidate+case scan",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-bernini",
+    "target": "mlx_gen_bernini",
+    "target_kind": "lib",
     "fqn": "forward::tests::vae_txt_vit_dispatch_matches_manual",
     "execution_role": "direct",
     "backend": "mlx",
