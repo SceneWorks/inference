@@ -1126,6 +1126,19 @@ impl MiniMaxH3 {
         }
     }
 
+    fn continuity_weights_identity(&self, task: MiniMaxH3Task) -> gen_core::Result<[u8; 32]> {
+        // A staged reference DiT can be outside the LoadSpec inventory, beside its base DiT.
+        let mut effective = vec![("selected_dit", self.partition_dir(task.partition())?)];
+        if matches!(self.continuity_source.weights, WeightsSource::File(_)) {
+            // This provider resolves the codec, tokenizer and unstaged components beside the file.
+            effective.push(("snapshot", self.root.as_path()));
+        }
+        gen_core_h3::h3_continuity::weights_identity_with_sources(
+            &self.continuity_source,
+            &effective,
+        )
+    }
+
     /// Read only the selected partition's JSON header, before any conditioner/VAE weights.
     /// The resolved tier/sibling directory is the same one the eventual DiT loader uses.
     pub(crate) fn task_dit_config(
@@ -3046,7 +3059,7 @@ impl MiniMaxH3 {
             req,
             &carry_geometry,
             resolution.checkpoint,
-            || gen_core_h3::h3_continuity::weights_identity(&self.continuity_source),
+            || self.continuity_weights_identity(task),
         )
     }
 }
@@ -5960,6 +5973,69 @@ mod tests {
         assert!(
             provider.partition_dir("vae").is_err(),
             "a non-partition name is a programming error, not a silent fallback"
+        );
+    }
+
+    #[test]
+    fn split_reference_continuity_binds_the_effective_dit_weights() {
+        let snapshot = tempfile::tempdir().unwrap();
+        let tiers = tempfile::tempdir().unwrap();
+        let root = staged_root(&snapshot);
+        let base = staged_tier_dit(&tiers, "q4", 4);
+        let reference = base.with_file_name(REFERENCE_DIT_PARTITION);
+        stage_component_at(&reference, Some(4));
+        let spec = LoadSpec::new(WeightsSource::Dir(root))
+            .with_quant(Quant::Q4)
+            .with_component(crate::tier::DIT_COMPONENT, WeightsSource::Dir(base));
+        let provider = MiniMaxH3::load(&spec).unwrap();
+        let base_id = provider
+            .continuity_weights_identity(MiniMaxH3Task::T2va)
+            .unwrap();
+        let reference_id = provider
+            .continuity_weights_identity(MiniMaxH3Task::Ref2va)
+            .unwrap();
+        assert_ne!(base_id, reference_id);
+
+        std::fs::write(
+            reference.join("model-00001-of-00001.safetensors"),
+            b"changed reference checkpoint contents",
+        )
+        .unwrap();
+        assert_ne!(
+            provider
+                .continuity_weights_identity(MiniMaxH3Task::Ref2va)
+                .unwrap(),
+            reference_id
+        );
+        assert_eq!(
+            provider
+                .continuity_weights_identity(MiniMaxH3Task::T2va)
+                .unwrap(),
+            base_id
+        );
+    }
+
+    #[test]
+    fn file_source_continuity_binds_the_effective_snapshot_codecs() {
+        let snapshot = tempfile::tempdir().unwrap();
+        let root = staged_root(&snapshot);
+        let primary = root.join("primary.safetensors");
+        std::fs::write(&primary, b"primary weight source").unwrap();
+        let provider = MiniMaxH3::load(&LoadSpec::new(WeightsSource::File(primary))).unwrap();
+        let before = provider
+            .continuity_weights_identity(MiniMaxH3Task::T2va)
+            .unwrap();
+
+        std::fs::write(
+            root.join("vae").join("model-00001-of-00001.safetensors"),
+            b"changed decoder contents",
+        )
+        .unwrap();
+        assert_ne!(
+            provider
+                .continuity_weights_identity(MiniMaxH3Task::T2va)
+                .unwrap(),
+            before
         );
     }
 
