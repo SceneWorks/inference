@@ -909,6 +909,12 @@ impl MochiTransformer3DModel {
                 layout,
                 config: negative.config,
             });
+        #[cfg(test)]
+        forward_log::record(forward_log::ForwardRecord {
+            batch: b,
+            text_rows: enc_stream.dim(1)?,
+            nag: guidance.is_some(),
+        });
 
         // Patchify (channels-first, candle-native NCHW conv2d): [B,C,F,H,W] → [B·F, C, H, W] →
         // Conv2d(patch, stride p) → [B·F, inner, ph, pw] → [B, F·ph·pw, inner].
@@ -1004,6 +1010,34 @@ impl MochiTransformer3DModel {
             .contiguous()?
             .reshape((b, out_ch, f, ph * p, pw * p))?;
         Ok(hs)
+    }
+}
+
+/// Test-only record of every transformer forward: its batch, the joint text-stream rows it carried
+/// and whether NAG guided it (SW-7522: an active NAG denoise is one batch-1 guided forward per step
+/// and no CFG forward).
+#[cfg(test)]
+pub(crate) mod forward_log {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct ForwardRecord {
+        pub(crate) batch: usize,
+        pub(crate) text_rows: usize,
+        pub(crate) nag: bool,
+    }
+
+    thread_local! {
+        static LOG: RefCell<Vec<ForwardRecord>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(record: ForwardRecord) {
+        LOG.with(|log| log.borrow_mut().push(record));
+    }
+
+    /// The records of this thread since the last `take`.
+    pub(crate) fn take() -> Vec<ForwardRecord> {
+        LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
     }
 }
 
@@ -1736,9 +1770,11 @@ mod tests {
     }
 
     /// SW-7522 proof: the denoise loop of an active NAG request runs exactly one positive pass per
-    /// step (batch 1, CFG collapsed) through the guided forward, with the NAG negative caption;
-    /// `phi` 0 or `alpha` 0 resolves to no NAG, encodes what NAG off encodes and is bit-identical to
-    /// it, through the shared policy of the route's declared capability.
+    /// step (batch 1, CFG collapsed; counted) through the guided forward, with the NAG negative
+    /// caption; the model-level wiring of that forward (`[positive | negative]` text stream and key
+    /// mask, the shared layout, the positive-only timestep embedding) is the by-hand one; `phi` 0 or
+    /// `alpha` 0 resolves to no NAG, encodes what NAG off encodes and is bit-identical to it, through
+    /// the shared policy of the route's declared capability.
     #[test]
     #[ignore = "model inference; explicit model-proof workflow"]
     fn nag_denoise_is_one_guided_pass_and_zero_controls_are_nag_off() {
@@ -1766,11 +1802,18 @@ mod tests {
             ..Default::default()
         };
         let fake_t5 = |prompt: &str| -> Result<MochiTextConditioning> {
-            // Distinct fills per prompt (`rnd` seeds only shift its phase by `seed * 1e-6`).
+            // Distinct fills per prompt (`rnd` seeds only shift its phase by `seed * 1e-6`). The
+            // NAG negative is shorter and differently padded than the positive, so a text stream or
+            // key mask assembled in the wrong order, or from the wrong caption, cannot line up.
             let seed = prompt.bytes().map(u64::from).sum::<u64>() * 1_000_003_000;
+            let mask: &[f32] = if prompt == "blurry" {
+                &[1.0, 0.0]
+            } else {
+                &[1.0, 1.0, 0.0]
+            };
             Ok(MochiTextConditioning {
-                prompt_embeds: rnd(&[1, 3, 16], seed, &dev),
-                prompt_attention_mask: Tensor::from_vec(vec![1.0f32, 1.0, 0.0], (1, 3), &dev)?,
+                prompt_embeds: rnd(&[1, mask.len(), 16], seed, &dev),
+                prompt_attention_mask: Tensor::from_vec(mask.to_vec(), (1, mask.len()), &dev)?,
             })
         };
         let run = |req: &GenerationRequest| {
@@ -1820,6 +1863,7 @@ mod tests {
             );
         }
 
+        forward_log::take();
         let (guided, prompts) = run(&request(Some(nag_config())));
         assert_eq!(
             prompts,
@@ -1828,30 +1872,161 @@ mod tests {
         );
         assert!(guided.iter().all(|x| x.is_finite()));
         assert!(guided != off, "NAG changes the trajectory");
+        // Exactly one transformer forward per step: batch 1, NAG-guided, over the positive (3) and
+        // negative (2) caption rows; no CFG batch-2 forward and no extra negative forward.
+        let steps = sigmas.len() - 1;
+        let one_pass = forward_log::ForwardRecord {
+            batch: 1,
+            text_rows: 3 + 2,
+            nag: true,
+        };
+        assert_eq!(forward_log::take(), vec![one_pass; steps]);
 
-        // The same trajectory by hand: one batch-1 guided forward per step, no CFG combine.
         let config = nag_config();
         let positive = fake_t5("kitten").unwrap();
         let negative = fake_t5("blurry").unwrap();
         let cancel = CancelFlag::new();
+        fn nag_text<'a>(
+            text: &'a MochiTextConditioning,
+            config: &'a NagConfig,
+        ) -> MochiNagText<'a> {
+            MochiNagText {
+                embeds: &text.prompt_embeds,
+                mask: &text.prompt_attention_mask,
+                config,
+            }
+        }
+        // The model-level NAG wiring by hand, without `forward_guided`: the timestep embedding over
+        // the positive caption alone; the text stream `[positive | negative]` with its key mask in
+        // the same order; the shared Mochi layout over (video, positive, negative) rows; every block
+        // guided; then the final norm, projection and unpatchify.
+        let by_hand_forward = |hidden: &Tensor,
+                               timestep: &Tensor,
+                               pos: &MochiTextConditioning,
+                               neg: &MochiTextConditioning|
+         -> Result<Tensor> {
+            let (b, c, f, h, wd) = hidden.dims5()?;
+            let p = cfg.patch_size;
+            let (ph, pw, inner) = (h / p, wd / p, cfg.inner_dim());
+            let (temb, pos_stream) = model.time_embed.forward(
+                timestep,
+                &pos.prompt_embeds,
+                &pos.prompt_attention_mask,
+            )?;
+            let neg_stream = model.time_embed.caption(&neg.prompt_embeds)?;
+            let layout = gen_core_family::mochi::mochi_nag_layout(
+                f * ph * pw,
+                pos_stream.dim(1)?,
+                neg_stream.dim(1)?,
+            )?;
+            let mut text = Tensor::cat(&[&pos_stream, &neg_stream], 1)?;
+            let mask = Tensor::cat(&[&pos.prompt_attention_mask, &neg.prompt_attention_mask], 1)?;
+            let x = hidden
+                .permute((0, 2, 1, 3, 4))?
+                .reshape((b * f, c, h, wd))?
+                .contiguous()?
+                .conv2d(&model.patch_w, 0, p, 1, 1)?
+                .broadcast_add(&model.patch_b.reshape((1, inner, 1, 1))?)?;
+            let mut hs = x
+                .reshape((b * f, inner, ph * pw))?
+                .transpose(1, 2)?
+                .contiguous()?
+                .reshape((b, f * ph * pw, inner))?;
+            let rope = MochiRope::new(&model.pos_frequencies, f, ph, pw, &dev)?;
+            let joint_mask = build_joint_mask(&mask, hs.dim(1)?)?;
+            let MochiBlocks::Resident(blocks) = &model.blocks else {
+                unreachable!("the proof model is resident");
+            };
+            for block in blocks {
+                (hs, text) = block.forward_guided(
+                    &hs,
+                    &text,
+                    &temb,
+                    &rope,
+                    &joint_mask,
+                    Some(AttnNag {
+                        layout: &layout,
+                        config: &config,
+                    }),
+                )?;
+            }
+            let emb = linear_b(&silu(&temb)?, &model.norm_out_w, &model.norm_out_b)?;
+            let so = chunk_last(&emb, 2)?;
+            let hs = layer_modulate(&hs, 1e-6, &so[0], &so[1])?;
+            let hs = linear_b(&hs, &model.proj_out_w, &model.proj_out_b)?;
+            Ok(hs
+                .reshape(vec![b, f, ph, pw, p, p, c])?
+                .permute([0usize, 6, 1, 2, 4, 3, 5])?
+                .contiguous()?
+                .reshape((b, c, f, ph * p, pw * p))?)
+        };
+
+        // One forward: the model's NAG wiring is the by-hand one bit for bit; swapping the captions
+        // moves it; a negative equal to the positive is the unguided batch-1 forward.
+        let timestep = Tensor::from_vec(vec![500.0f32], 1, &dev).unwrap();
+        let wired = model
+            .forward_guided(
+                &init,
+                &positive.prompt_embeds,
+                &timestep,
+                &positive.prompt_attention_mask,
+                Some(nag_text(&negative, &config)),
+                &cancel,
+            )
+            .unwrap();
+        let by_hand = by_hand_forward(&init, &timestep, &positive, &negative).unwrap();
+        assert_eq!(
+            max_diff(&wired, &by_hand),
+            0.0,
+            "the model-level NAG wiring"
+        );
+        let swapped = model
+            .forward_guided(
+                &init,
+                &negative.prompt_embeds,
+                &timestep,
+                &negative.prompt_attention_mask,
+                Some(nag_text(&positive, &config)),
+                &cancel,
+            )
+            .unwrap();
+        assert!(
+            max_diff(&wired, &swapped) > 1e-4,
+            "swapping the captions moves the output"
+        );
+        let same = model
+            .forward_guided(
+                &init,
+                &positive.prompt_embeds,
+                &timestep,
+                &positive.prompt_attention_mask,
+                Some(nag_text(&positive, &config)),
+                &cancel,
+            )
+            .unwrap();
+        let unguided = model
+            .forward_cancellable(
+                &init,
+                &positive.prompt_embeds,
+                &timestep,
+                &positive.prompt_attention_mask,
+                &cancel,
+            )
+            .unwrap();
+        assert!(
+            max_diff(&same, &unguided) < 1e-4,
+            "a negative equal to the positive guides nothing"
+        );
+        assert!(max_diff(&wired, &unguided) > 1e-4, "NAG moves the forward");
+
+        // The same trajectory by hand: one by-hand guided forward per step, no CFG combine.
         let mut x = init.clone();
         MochiEuler::run(
             &sigmas,
             &cancel,
             |step, t| -> Result<()> {
                 let timestep = Tensor::from_vec(vec![t], 1, &dev)?;
-                let velocity = model.forward_guided(
-                    &x,
-                    &positive.prompt_embeds,
-                    &timestep,
-                    &positive.prompt_attention_mask,
-                    Some(MochiNagText {
-                        embeds: &negative.prompt_embeds,
-                        mask: &negative.prompt_attention_mask,
-                        config: &config,
-                    }),
-                    &cancel,
-                )?;
+                let velocity = by_hand_forward(&x, &timestep, &positive, &negative)?;
                 x = crate::scheduler::advance(step, &sigmas, &velocity, &x)?;
                 Ok(())
             },
