@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import re
 import struct
+import zlib
 
 
 TAKES = ("parent", "control", "anchor", "noise", "protected", "repeat")
@@ -20,11 +21,11 @@ SETTINGS = {
         "attention_balance": 10.0 if name in ("protected", "repeat") else None,
         "attention_blocks": BLOCKS if name in ("protected", "repeat") else [],
     }
-    for name in TAKES
+    for name in (*TAKES, 'reset')
 }
 GEOMETRY = {"width": 384, "height": 224, "frames": 124, "fps": 24, "steps": 4,
             "overlap_frames": 39, "regenerate_frames": 17}
-SEEDS = (7532, 7533, 7533, 7533, 7533, 7534)
+SEEDS = (7532, 7533, 7533, 7533, 7533, 7534, 7535)
 FEATURES = (
     "mean_luma", "mean_chroma", "mean_spatial_luma_delta",
     "mean_origin_histogram_distance", "final_origin_histogram_distance",
@@ -87,20 +88,26 @@ def verify_observed_protection(take: dict, name: str) -> None:
         return
     controls = SETTINGS[name]
     steps = GEOMETRY["steps"]
+    front = list(range(controls["front_start_step"], steps)) if controls["front_start_step"] is not None else []
+    trailing = list(range(controls["trailing_start_step"], steps)) if controls["trailing_start_step"] is not None else []
+    noise = list(range(steps)) if controls["context_noise"] else []
+    blocks = controls["attention_blocks"]
     expected = {
-        "front_evaluations": steps - controls["front_start_step"],
-        "trailing_evaluations": steps - controls["trailing_start_step"],
-        "noised_evaluations": steps if controls["context_noise"] else 0,
-        "balanced_blocks": len(controls["attention_blocks"]) * steps,
+        "front_evaluations": len(front), "trailing_evaluations": len(trailing),
+        "noised_evaluations": len(noise), "balanced_blocks": len(blocks) * steps,
+        "front_steps": front, "trailing_steps": trailing, "noised_steps": noise,
+        "balanced_layers_by_step": [blocks] * steps,
     }
     if (not isinstance(observed, dict)
-            or any(type(observed.get(key)) is not int or observed[key] != count for key, count in expected.items())):
+            or any(json.dumps(observed.get(key)) != json.dumps(value) for key, value in expected.items())):
         raise ValueError(f"H3 protection take {name} did not report the planned native activation counts")
 
 
 def delta(a: dict, b: dict) -> dict:
     """Changes in native media proxies, without turning them into a perceptual score."""
-    return {key: b[key] - a[key] for key in FEATURES if a[key] is not None and b[key] is not None}
+    changes = {key: b[key] - a[key] for key in FEATURES if a[key] is not None and b[key] is not None}
+    changes["audio"] = {key: b["audio"][key] - a["audio"][key] for key in ("peak_abs", "rms")}
+    return changes
 
 
 def verify_receipt(value: dict, backend: str) -> dict:
@@ -114,7 +121,7 @@ def verify_receipt(value: dict, backend: str) -> dict:
         raise ValueError("H3 protection proof needs all six matched takes")
     by_name = {}
     advance = GEOMETRY["frames"] - GEOMETRY["overlap_frames"]
-    for take, name, seed in zip(takes, TAKES, SEEDS, strict=True):
+    for take, name, seed in zip([*takes, value.get("reset")], (*TAKES, "reset"), SEEDS, strict=True):
         if (not isinstance(take, dict) or take.get("name") != name or take.get("seed") != seed
                 or not isinstance(take.get("prompt"), str) or not take["prompt"].strip()
                 or not isinstance(take.get("state_digest"), str) or not SHA256.fullmatch(take["state_digest"])
@@ -122,10 +129,11 @@ def verify_receipt(value: dict, backend: str) -> dict:
             raise ValueError(f"H3 protection take {name} lacks exact matched-run provenance")
         verify_settings(take.get("settings"), name)
         verify_observed_protection(take, name)
-        parent = None if name == "parent" else by_name["protected" if name == "repeat" else "parent"]["state_digest"]
+        predecessor = {"repeat": "protected", "reset": "repeat"}.get(name, "parent")
+        parent = None if name == "parent" else by_name[predecessor]["state_digest"]
         if "parent_digest" not in take or take["parent_digest"] != parent:
             raise ValueError(f"H3 protection take {name} is not linked to its declared native carry")
-        start = {"parent": 0, "repeat": 2 * advance}.get(name, advance)
+        start = {"parent": 0, "repeat": 2 * advance, "reset": 3 * advance}.get(name, advance)
         if type(take.get("start_frame")) is not int or take["start_frame"] != start:
             raise ValueError(f"H3 protection take {name} starts at the wrong absolute frame")
         verify_metrics(take.get("metrics"), GEOMETRY["frames"], start, joined=(name != "parent"))
@@ -135,10 +143,106 @@ def verify_receipt(value: dict, backend: str) -> dict:
         raise ValueError("H3 protection first-link comparisons must share the same prompt")
     if by_name["repeat"]["prompt"] == prompt:
         raise ValueError("H3 protection repeat must exercise a prompt change")
+    reset = by_name["reset"]
+    if (reset.get("scene_reset_verified") is not True or reset["prompt"] in (prompt, by_name["repeat"]["prompt"])
+            or reset["state_digest"] == reset["parent_digest"]):
+        raise ValueError("H3 protection proof is missing an observed new scene after reset")
     comparisons = (("anchor", "control", "anchor"), ("noise", "anchor", "noise"),
                    ("attention", "noise", "protected"), ("matched_full", "control", "protected"))
     return {key: delta(by_name[before]["metrics"], by_name[after]["metrics"])
             for key, before, after in comparisons}
+
+
+
+
+def paeth(left: int, up: int, corner: int) -> int:
+    estimate = left + up - corner
+    return min((left, up, corner), key=lambda neighbor: abs(estimate - neighbor))
+
+
+def decode_contact_sheet(data: bytes) -> bytes:
+    """Decode the bounded noninterlaced RGB8 PNG produced by the native helper."""
+    width, height = 768, 784
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("H3 protection contact sheet is missing its PNG signature")
+    offset, compressed = 8, bytearray()
+    while offset + 12 <= len(data):
+        size, kind = struct.unpack_from(">I4s", data, offset)
+        end = offset + 12 + size
+        if end > len(data):
+            raise ValueError("H3 protection contact sheet contains a truncated PNG chunk")
+        payload = data[offset + 8:end - 4]
+        if zlib.crc32(kind + payload) != struct.unpack_from(">I", data, end - 4)[0]:
+            raise ValueError("H3 protection contact sheet PNG CRC mismatch")
+        if offset == 8 and (kind != b"IHDR" or payload != struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)):
+            raise ValueError("H3 protection contact sheet is not the seven-by-four RGB preview")
+        if kind == b"IDAT":
+            compressed.extend(payload)
+        elif kind not in (b"IHDR", b"IEND") and not (kind[0] & 32):
+            raise ValueError("H3 protection contact sheet has an unsupported critical PNG chunk")
+        if kind == b"IEND":
+            if size != 0 or end != len(data):
+                raise ValueError("H3 protection contact sheet has an invalid PNG terminator")
+            break
+        offset = end
+    else:
+        raise ValueError("H3 protection contact sheet lacks a complete PNG terminator")
+
+    stride = width * 3
+    expected_size = height * (stride + 1)
+    inflater = zlib.decompressobj()
+    try:
+        raw = inflater.decompress(compressed, expected_size + 1)
+    except zlib.error as error:
+        raise ValueError("H3 protection contact sheet PNG data cannot be decompressed") from error
+    if len(raw) != expected_size or not inflater.eof or inflater.unused_data:
+        raise ValueError("H3 protection contact sheet PNG data has the wrong decoded length")
+    pixels = bytearray()
+    up = bytearray(stride)
+    for offset in range(0, len(raw), stride + 1):
+        mode = raw[offset]
+        row = bytearray(raw[offset + 1:offset + stride + 1])
+        if mode > 4:
+            raise ValueError("H3 protection contact sheet uses an invalid PNG row filter")
+        for i in range(stride) if mode else ():
+            left = row[i - 3] if i >= 3 else 0
+            corner = up[i - 3] if i >= 3 else 0
+            match mode:
+                case 1:
+                    prediction = left
+                case 2:
+                    prediction = up[i]
+                case 3:
+                    prediction = (left + up[i]) // 2
+                case 4:
+                    prediction = paeth(left, up[i], corner)
+            row[i] = (row[i] + prediction) & 255
+        pixels.extend(row)
+        up = row
+    return bytes(pixels)
+
+
+def verify_wav(path: Path, audio: dict) -> None:
+    frames = audio["samples_per_channel"]
+    data_bytes = frames * 8
+    # Accept the exact IEEE f32 stereo layout written by the shared native helper.
+    expected = struct.pack("<4sI8sIHHIIHHH4sII4sI", b"RIFF", 50 + data_bytes, b"WAVEfmt ",
+                           18, 3, 2, 32_000, 256_000, 8, 32, 0, b"fact", 4, frames, b"data", data_bytes)
+    with path.open("rb") as wave:
+        header = wave.read(len(expected))
+        data = wave.read(data_bytes + 1)
+    if header != expected or len(data) != data_bytes:
+        raise ValueError(f"H3 protection {path.name} differs from the exact native sample receipt")
+    peak, energy = 0.0, 0.0
+    for (sample,) in struct.iter_unpack("<f", data):
+        if not math.isfinite(sample):
+            raise ValueError(f"H3 protection {path.name} contains nonfinite samples")
+        peak = max(peak, abs(sample))
+        energy += sample * sample
+    rms = math.sqrt(energy / (frames * 2))
+    if (peak <= 0 or rms <= 0 or peak != audio["peak_abs"]
+            or not math.isclose(rms, audio["rms"], rel_tol=1e-9, abs_tol=1e-12)):
+        raise ValueError(f"H3 protection {path.name} differs from reported PCM peak/RMS")
 
 
 
@@ -155,23 +259,12 @@ def verify_artifacts(directory: Path, backend: str) -> dict:
     if actual != source:
         raise ValueError("H3 protection source evidence does not match the exact Q8 projection")
 
-    with (directory / "protection_contact_sheet.png").open("rb") as image:
-        header = image.read(29)
-    if (len(header) != 29 or header[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
-            or struct.unpack(">IIBB", header[16:26]) != (768, 672, 8, 2)):
-        raise ValueError("H3 protection contact sheet is not the six-by-four RGB preview")
+    decode_contact_sheet((directory / "protection_contact_sheet.png").read_bytes())
 
     for index, name in ((1, "control"), (4, "protected")):
         path = directory / f"{name}.wav"
-        frames = receipt["takes"][index]["metrics"]["audio"]["samples_per_channel"]
-        data_bytes = frames * 8
-        # The source writer preserves the learned output as IEEE f32 stereo with an exact fact count.
-        expected = struct.pack("<4sI8sIHHIIHHH4sII4sI", b"RIFF", 50 + data_bytes, b"WAVEfmt ",
-                               18, 3, 2, 32_000, 256_000, 8, 32, 0, b"fact", 4, frames, b"data", data_bytes)
-        with path.open("rb") as wave:
-            header = wave.read(len(expected))
-        if header != expected or path.stat().st_size != len(expected) + data_bytes:
-            raise ValueError(f"H3 protection {name} WAV differs from the exact native sample receipt")
+        verify_wav(path, receipt["takes"][index]["metrics"]["audio"])
+
     return comparisons
 
 
@@ -200,14 +293,29 @@ def summarize_chains(control: list[dict], protected: list[dict]) -> dict:
     if last_matched_frame(protected) != final_frame or control[0] != protected[0]:
         raise ValueError("H3 integration chains must share the exact starting take and duration")
     metadata_keys = ("start_frame", "frames", "overlap_frames", "seed", "prompt")
-    steps = []
+    steps, reset_indices = [], []
     for index, (left, right) in enumerate(zip(control, protected, strict=True)):
         if (any(key not in left or key not in right or left[key] != right[key] for key in metadata_keys)
                 or type(left["seed"]) is not int or not isinstance(left["prompt"], str) or not left["prompt"].strip()):
             raise ValueError(f"H3 integration comparison differs in matched inputs at take {index}")
+        reset = left.get("scene_reset_verified")
+        if type(reset) is not bool or right.get("scene_reset_verified") is not reset or (index == 0 and reset):
+            raise ValueError(f"H3 integration comparison lacks matched observed reset events at take {index}")
+        if index and left["state_digest"] == right["state_digest"]:
+            raise ValueError(f"H3 integration treatment paths alias the same state at take {index}")
+        if reset:
+            reset_indices.append(index)
+        control_mode = "parent" if not index else "reset" if reset else "control"
+        protected_mode = "parent" if not index else "reset" if reset else "protected"
+        for take, mode in ((left, control_mode), (right, protected_mode)):
+            verify_settings(take.get("settings"), mode)
+            verify_observed_protection(take, mode)
         steps.append(delta(left["metrics"], right["metrics"]))
+    if not reset_indices:
+        raise ValueError("H3 integration comparison contains no observed deliberate reset")
     return {"takes": len(control), "end_frame": final_frame,
-            "sample_frames_at_end": sample_boundary(final_frame), "per_take_deltas": steps}
+            "sample_frames_at_end": sample_boundary(final_frame),
+            "reset_take_indices": reset_indices, "per_take_deltas": steps}
 
 
 def main() -> int:

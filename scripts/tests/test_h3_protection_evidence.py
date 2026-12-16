@@ -2,9 +2,11 @@
 
 from copy import deepcopy
 import json
+import math
 from pathlib import Path
 import struct
 import tempfile
+import zlib
 import unittest
 
 from scripts.ci import h3_protection_evidence as evidence
@@ -28,27 +30,33 @@ def metrics(frames, start, joined):
 
 def receipt():
     takes = []
-    for index, name in enumerate(evidence.TAKES):
-        parent = None if index == 0 else takes[4 if name == "repeat" else 0]["state_digest"]
-        start = 170 if name == "repeat" else 85 if index else 0
+    for index, name in enumerate((*evidence.TAKES, 'reset')):
+        parent = None if index == 0 else takes[{"repeat": 4, "reset": 5}.get(name, 0)]["state_digest"]
+        start = {"parent": 0, "repeat": 170, "reset": 255}.get(name, 85)
         takes.append({
             "name": name,
             "seed": evidence.SEEDS[index],
-            "prompt": "moving camera" if name != "repeat" else "moving subject",
+            "prompt": {"repeat": "moving subject", "reset": "a new scene"}.get(name, "moving camera"),
             "elapsed_seconds": 1.0,
             "start_frame": start,
             "state_digest": f"{index:064x}",
             "parent_digest": parent,
             "settings": deepcopy(evidence.SETTINGS[name]),
             "observed_protection": None if index < 2 else {
-                "front_evaluations": 2,
-                "trailing_evaluations": 4,
-                "noised_evaluations": 4 if index >= 3 else 0,
-                "balanced_blocks": 52 if index >= 4 else 0,
+                "front_evaluations": 2 if index < 6 else 0,
+                "trailing_evaluations": 4 if index < 6 else 0,
+                "noised_evaluations": 4 if 3 <= index < 6 else 0,
+                "balanced_blocks": 52 if 4 <= index < 6 else 0,
+                "front_steps": [2, 3] if index < 6 else [],
+                "trailing_steps": list(range(4)) if index < 6 else [],
+                "noised_steps": list(range(4)) if 3 <= index < 6 else [],
+                "balanced_layers_by_step": ([evidence.BLOCKS] if 4 <= index < 6 else [[]]) * 4,
             },
             "metrics": metrics(124, start, index != 0),
         })
-    return {"schema_version": 1, "backend": "mlx", **evidence.GEOMETRY, "takes": takes}
+    reset = takes.pop()
+    reset["scene_reset_verified"] = True
+    return {"schema_version": 1, "backend": "mlx", **evidence.GEOMETRY, "takes": takes, "reset": reset}
 
 
 class H3ProtectionEvidence(unittest.TestCase):
@@ -98,12 +106,24 @@ class H3ProtectionEvidence(unittest.TestCase):
     def test_checks_preview_and_exact_wav_length_before_acceptance(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
-            (directory / "protection_receipt.json").write_text(json.dumps(receipt()), encoding="utf-8")
+            payload = receipt()
+            for index in (1, 4):
+                payload["takes"][index]["metrics"]["audio"]["rms"] = math.sqrt((0.25 + 0.015625) / 2)
+            (directory / "protection_receipt.json").write_text(json.dumps(payload), encoding="utf-8")
             projection = (Path(evidence.__file__).resolve().parents[2] /
                           "crates/contracts/gen-core-h3/src/h3_q8_proof_inventory.json")
             (directory / "h3-q8-source.json").write_bytes(projection.read_bytes())
-            (directory / "protection_contact_sheet.png").write_bytes(
-                b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR" + struct.pack(">IIBBBBB", 768, 672, 8, 2, 0, 0, 0))
+            def chunk(name, data):
+                return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+
+            image = directory / "protection_contact_sheet.png"
+            raw = (b"\x01" + bytes([72, 19, 111]) + bytes((768 - 1) * 3)) * 784
+            png = (b"\x89PNG\r\n\x1a\n"
+                   + chunk(b"IHDR", struct.pack(">IIBBBBB", 768, 784, 8, 2, 0, 0, 0))
+                   + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+            image.write_bytes(png)
+            self.assertEqual(evidence.decode_contact_sheet(png), bytes([72, 19, 111]) * 768 * 784)
+
             frames = 165_334
             data_size = frames * 8
             for name in ("control", "protected"):
@@ -112,12 +132,28 @@ class H3ProtectionEvidence(unittest.TestCase):
                     stream.write(struct.pack("<4sI8sIHHIIHHH4sII4sI", b"RIFF", 50 + data_size,
                                              b"WAVEfmt ", 18, 3, 2, 32_000, 256_000, 8, 32, 0,
                                              b"fact", 4, frames, b"data", data_size))
-                    stream.truncate(58 + data_size)
+                    stream.write(struct.pack("<ff", 0.5, -0.125) * frames)
             self.assertIn("attention", evidence.verify_artifacts(directory, "mlx"))
-            with (directory / "protected.wav").open("r+b") as stream:
-                stream.truncate(58 + data_size - 1)
-            with self.assertRaisesRegex(ValueError, "protected WAV differs"):
+            image.write_bytes(png[:33])
+            with self.assertRaisesRegex(ValueError, "complete PNG terminator"):
                 evidence.verify_artifacts(directory, "mlx")
+            image.write_bytes(png)
+            wav = directory / "protected.wav"
+            audio = payload["takes"][4]["metrics"]["audio"]
+            with wav.open("r+b") as stream:
+                stream.seek(58)
+                stream.write(struct.pack("<f", float("nan")))
+            with self.assertRaisesRegex(ValueError, "nonfinite"):
+                evidence.verify_wav(wav, audio)
+            with wav.open("r+b") as stream:
+                stream.seek(58)
+                stream.write(struct.pack("<f", 0.75))
+            with self.assertRaisesRegex(ValueError, "reported PCM peak/RMS"):
+                evidence.verify_wav(wav, audio)
+            with wav.open("r+b") as stream:
+                stream.truncate(58 + data_size - 1)
+            with self.assertRaisesRegex(ValueError, "protected.wav differs"):
+                evidence.verify_wav(wav, audio)
 
     def test_chain_uses_absolute_pcm_after_many_joins(self):
         control = []
@@ -130,12 +166,25 @@ class H3ProtectionEvidence(unittest.TestCase):
                 "state_digest": f"{index:064x}",
                 "parent_digest": control[-1]["state_digest"] if index else None,
                 "metrics": metrics(124, start, index != 0),
+                "scene_reset_verified": index == 10,
+                "settings": deepcopy(evidence.SETTINGS["reset" if index == 10 else "control"]),
+                "observed_protection": deepcopy(receipt()["reset"]["observed_protection"]) if index == 10 else None,
             })
+        with self.assertRaisesRegex(ValueError, "alias the same state"):
+            evidence.summarize_chains(control, control)
         protected = deepcopy(control)
+        protected_treatment = receipt()["takes"][4]
+        for index, take in enumerate(protected[1:], start=1):
+            take["state_digest"] = f"{index + 100:064x}"
+            take["parent_digest"] = protected[index - 1]["state_digest"]
+            if index != 10:
+                take["settings"] = deepcopy(protected_treatment["settings"])
+                take["observed_protection"] = deepcopy(protected_treatment["observed_protection"])
         protected[19]["metrics"]["mean_origin_histogram_distance"] = 0.125
         report = evidence.summarize_chains(control, protected)
         self.assertEqual(report["end_frame"], 1739)
         self.assertEqual(report["sample_frames_at_end"], 2_318_667)
+        self.assertEqual(report["reset_take_indices"], [10])
         self.assertEqual(report["per_take_deltas"][-1]["mean_origin_histogram_distance"], -0.125)
         protected[8]["start_frame"] += 1
         with self.assertRaisesRegex(ValueError, "discontinuous"):
