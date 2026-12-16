@@ -1743,7 +1743,7 @@ impl MiniMaxH3 {
             .transpose()?;
         let mut model = JointDit::from_prepared(prepared, layout.clone(), &context)?;
         if let Some(carry) = continuity.as_ref() {
-            model.set_protection(&carry.plan, &video_rows, schedule.video().sigmas())?;
+            model.set_protection(&carry.plan, &video_rows, schedule.num_evals())?;
         }
         // Per-layer (and, on the budgeted fallback, per-attention-chunk) cancellation: a forward
         // over a long packed sequence is minutes, far too coarse for a step-boundary check alone.
@@ -2392,7 +2392,7 @@ impl MiniMaxH3 {
             .transpose()?;
         let mut model = JointDit::from_prepared(prepared, layout.clone(), &context)?;
         if let Some(carry) = continuity.as_ref() {
-            model.set_protection(&carry.plan, &video_rows, schedule.video().sigmas())?;
+            model.set_protection(&carry.plan, &video_rows, schedule.num_evals())?;
         }
         // Per-layer (and, on the budgeted fallback, per-attention-chunk) cancellation: a forward
         // over a long packed sequence is minutes, far too coarse for a step-boundary check alone.

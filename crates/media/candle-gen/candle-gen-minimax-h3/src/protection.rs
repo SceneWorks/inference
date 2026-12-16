@@ -1,6 +1,6 @@
 //! Bounded native attention for latent scene protection.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::ops::Range;
 
 use candle_gen::attention::AttentionBudget;
@@ -301,11 +301,10 @@ pub(crate) struct JointProtection {
     motion: Range<usize>,
     front: Option<Tensor>,
     pub(crate) trailing: Option<TrailingScene>,
-    video_sigmas: Vec<f32>,
-    front_evaluations: usize,
-    trailing_evaluations: usize,
-    noised_evaluations: usize,
-    balanced_blocks: Cell<usize>,
+    front_steps: Vec<usize>,
+    trailing_steps: Vec<usize>,
+    noised_steps: Vec<usize>,
+    balanced_layers_by_step: RefCell<Vec<Vec<usize>>>,
 }
 
 pub(crate) struct ProtectedStep {
@@ -321,7 +320,7 @@ pub(crate) struct ProtectionAttention<'a> {
     pub(crate) step: usize,
     pub(crate) first_video: usize,
     pub(crate) trailing_start: Option<usize>,
-    pub(crate) balanced_blocks: &'a Cell<usize>,
+    balanced_layers_by_step: &'a RefCell<Vec<Vec<usize>>>,
 }
 
 impl JointProtection {
@@ -329,7 +328,7 @@ impl JointProtection {
         plan: &H3CarryPlan,
         layout: &PackedLayout,
         initial_video: &Tensor,
-        video_sigmas: &[f32],
+        evaluations: usize,
         build_tables: impl FnOnce(&Tensor) -> Result<MmRopeTables>,
     ) -> Result<Option<Self>> {
         let Some(protection) = plan.protection() else {
@@ -362,11 +361,10 @@ impl JointProtection {
                 .map_or(0..0, |hold| hold.target.clone()),
             front,
             trailing,
-            video_sigmas: video_sigmas.to_vec(),
-            front_evaluations: 0,
-            trailing_evaluations: 0,
-            noised_evaluations: 0,
-            balanced_blocks: Cell::new(0),
+            front_steps: Vec::new(),
+            trailing_steps: Vec::new(),
+            noised_steps: Vec::new(),
+            balanced_layers_by_step: RefCell::new(vec![Vec::new(); evaluations]),
         }))
     }
 
@@ -387,7 +385,7 @@ impl JointProtection {
             step: index,
             first_video: original.generated_video_rows()[0] as usize,
             trailing_start: trailing.map(|_| original.seq_len()),
-            balanced_blocks: &self.balanced_blocks,
+            balanced_layers_by_step: &self.balanced_layers_by_step,
         }
     }
 
@@ -419,7 +417,7 @@ impl JointProtection {
         // The replacement is evaluated from the clean carried state and the original sampled noise,
         // so no previous approximation or scene replacement leaks into the sampler's boundary.
         let start = self.motion.start.max(usize::from(front_active));
-        let sigma = self.video_sigmas[step.index];
+        let sigma = 1.0 - step.row_timesteps[RowClass::Video as usize];
         let weights: Vec<_> = (start..self.motion.end)
             .map(|time| {
                 self.plan
@@ -464,21 +462,43 @@ impl JointProtection {
         })
     }
 
-    pub(crate) fn record_evaluation(&mut self, inputs: &ProtectedStep, has_trailing: bool) {
-        self.front_evaluations += usize::from(inputs.front_active);
-        self.trailing_evaluations += usize::from(has_trailing);
-        self.noised_evaluations += usize::from(inputs.noised);
+    pub(crate) fn record_evaluation(
+        &mut self,
+        index: usize,
+        inputs: &ProtectedStep,
+        has_trailing: bool,
+    ) {
+        if inputs.front_active {
+            self.front_steps.push(index);
+        }
+        if has_trailing {
+            self.trailing_steps.push(index);
+        }
+        if inputs.noised {
+            self.noised_steps.push(index);
+        }
     }
 
     pub(crate) fn record_execution(&self) {
+        let layers = self.balanced_layers_by_step.borrow();
         candle_gen::execution::policy(
             "h3_scene_protection",
             serde_json::json!({
-                "front_evaluations": self.front_evaluations,
-                "trailing_evaluations": self.trailing_evaluations,
-                "noised_evaluations": self.noised_evaluations,
-                "balanced_blocks": self.balanced_blocks.get(),
+                "front_evaluations": self.front_steps.len(),
+                "trailing_evaluations": self.trailing_steps.len(),
+                "noised_evaluations": self.noised_steps.len(),
+                "balanced_blocks": layers.iter().map(Vec::len).sum::<usize>(),
+                "front_steps": self.front_steps,
+                "trailing_steps": self.trailing_steps,
+                "noised_steps": self.noised_steps,
+                "balanced_layers_by_step": *layers,
             }),
         );
+    }
+}
+
+impl ProtectionAttention<'_> {
+    pub(crate) fn record_balanced_layer(&self, layer: usize) {
+        self.balanced_layers_by_step.borrow_mut()[self.step].push(layer);
     }
 }

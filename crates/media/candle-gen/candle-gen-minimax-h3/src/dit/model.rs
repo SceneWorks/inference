@@ -755,7 +755,7 @@ impl MiniMaxH3Dit {
                     )?,
                 };
                 if let Some(active) = protection.filter(|_| protected.is_some()) {
-                    active.balanced_blocks.set(active.balanced_blocks.get() + 1);
+                    active.record_balanced_layer(layer);
                 }
                 if let Some(observe) = observe.as_mut() {
                     observe(layer, &x)?;
@@ -1475,13 +1475,13 @@ impl JointDit {
         &mut self,
         plan: &gen_core_h3::h3_continuity::H3CarryPlan,
         initial_video: &Tensor,
-        video_sigmas: &[f32],
+        evaluations: usize,
     ) -> Result<()> {
         self.protection = crate::protection::JointProtection::new(
             plan,
             &self.layout,
             initial_video,
-            video_sigmas,
+            evaluations,
             |positions| self.dit.rope.tables(positions),
         )?;
         Ok(())
@@ -1678,7 +1678,7 @@ impl JointVelocity for JointDit {
             video
         };
         if let Some((protection, inputs)) = self.protection.as_mut().zip(inputs.as_ref()) {
-            protection.record_evaluation(inputs, has_trailing);
+            protection.record_evaluation(step.index, inputs, has_trailing);
         }
         Ok((video, audio))
     }
