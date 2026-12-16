@@ -859,10 +859,8 @@ impl H3RenderPlan {
             audio_channels: usize::from(AUDIO_OUTPUT_CHANNELS),
             audio_features: usize::from(H3_AUDIO_LATENT_CHANNELS),
         };
-        let source_geometry = req
-            .extensions
-            .h3
-            .as_ref()
+        let h3 = req.extensions.h3.as_ref();
+        let source_geometry = h3
             .and_then(|h3| h3.continuity.as_ref())
             .and_then(|options| {
                 options
@@ -876,12 +874,22 @@ impl H3RenderPlan {
                             .map(|end| end.state.metadata().geometry)
                     })
             })
+            .or_else(|| {
+                let selected = h3.and_then(|h3| h3.protection.as_ref())?;
+                match &selected.scene {
+                    crate::h3_protection::H3SceneSource::Replace(state) => {
+                        Some(state.metadata().geometry)
+                    }
+                    _ => None,
+                }
+            })
             .unwrap_or(standard_carry_geometry);
+        // A silent source can carry video into the native stereo render. Price the output's
+        // soundtrack even when the selected source has no audio rows to copy.
         let carry_geometry = gen_core::h3_continuity::H3CarryGeometry {
-            width,
-            height,
-            frames: frames as usize,
-            ..source_geometry
+            video_rows_per_latent: source_geometry.video_rows_per_latent,
+            video_features: source_geometry.video_features,
+            ..standard_carry_geometry
         };
         let continuity_memory = if let Some(carry) =
             crate::h3_continuity::plan_layout(req, &carry_geometry, task.checkpoint)?

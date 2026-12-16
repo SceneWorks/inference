@@ -78,7 +78,10 @@ impl H3ProtectionPlan {
             .any(|anchor| anchor.frame == H3SceneFrame::Tail);
         if needs_tail
             && scene.as_ref().is_some_and(|state| {
-                state.metadata().scene.is_none() && state.metadata().parent.is_some()
+                state.metadata().scene.as_ref().map_or_else(
+                    || state.metadata().parent.is_some(),
+                    |lineage| !lineage.has_tail,
+                )
             })
         {
             return Err(invalid("this legacy continuation has no original scene tail; select the first capture of the scene"));
@@ -231,12 +234,22 @@ impl H3ProtectionPlan {
         let component_width = 56 * 128; // published attention projection width
         let scene_planes =
             u64::from(self.options.front.is_some()) + u64::from(self.options.trailing.is_some());
-        let model_view = if scene_planes != 0 || self.needs_context_noise() {
-            // One FP32 model-call copy plus the staged anchor planes and one packed noise
-            // replacement. The original trajectory is already in the native baseline.
+        let noise_values = if self.needs_context_noise() {
+            // The whole held prefix can be staged together. Include the clean and initial
+            // noise copies, two component products and their mixed result at FP32.
+            (self.new_video.start as u64)
+                .saturating_mul(plane_values)
+                .saturating_mul(5)
+        } else {
+            0
+        };
+        let model_view = if scene_planes != 0 || noise_values != 0 {
+            // One FP32 model-call copy plus staged anchor planes and the regional mix.
+            // The original trajectory is already in the native baseline.
             target_values
                 .saturating_add(condition_values)
-                .saturating_add(plane_values.saturating_mul(scene_planes + 1))
+                .saturating_add(plane_values.saturating_mul(scene_planes))
+                .saturating_add(noise_values)
                 .saturating_mul(4)
         } else {
             0
