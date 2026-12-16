@@ -42,7 +42,8 @@ fn frame_sample(frame: &Image, geometry: (u32, u32)) -> Result<[[u8; 3]; SAMPLES
 }
 
 fn luma([r, g, b]: [u8; 3]) -> f64 {
-    (0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b)) / 255.0
+    let weighted = 2126 * u32::from(r) + 7152 * u32::from(g) + 722 * u32::from(b);
+    f64::from(weighted) / 2_550_000.0
 }
 
 fn histogram(sample: &[[u8; 3]; SAMPLES]) -> [u32; BINS] {
@@ -269,5 +270,32 @@ mod tests {
         assert_eq!(metrics["moving_pairs"], 1);
         assert_eq!(metrics["mean_spatial_luma_delta"], 0.0);
         assert!(summarize_take(&[black.clone(), white], None, &black, Some((&black, 2))).is_err());
+    }
+
+    #[test]
+    fn wav_preserves_pcm_bytes_and_declares_sample_frames() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sample.wav");
+        let audio = AudioTrack {
+            channels: 2,
+            sample_rate: 32_000,
+            samples: vec![0.25, -0.125, 0.5, -0.75],
+            stems: Vec::new(),
+        };
+        write_float_wav(&path, &audio).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(&bytes[4..8], &((bytes.len() - 8) as u32).to_le_bytes());
+        assert_eq!(&bytes[38..42], b"fact");
+        assert_eq!(&bytes[46..50], &2u32.to_le_bytes());
+        assert_eq!(&bytes[50..54], b"data");
+        assert_eq!(
+            &bytes[58..],
+            audio
+                .samples
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
     }
 }
