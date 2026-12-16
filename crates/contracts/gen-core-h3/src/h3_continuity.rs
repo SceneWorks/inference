@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gen_core::h3_continuity::{
     audio_head_range, audio_tail_range, clock_boundary, h3_clip_grid, video_latents_for_span,
     window_audio_boundary, window_audio_span, H3CarryBuffers, H3CarryMetadata, H3CarrySampling,
-    H3_CONTINUITY_FPS,
+    H3SceneLineage, H3_CONTINUITY_FPS,
 };
 pub use gen_core::h3_continuity::{
     H3CarryCapture, H3CarryGeometry, H3CarryInput, H3CarrySink, H3CarryState, H3Continuity,
@@ -20,6 +20,8 @@ use gen_core::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::h3_protection::{H3ProtectionPlan, H3SceneSource};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct H3CarrySpan {
@@ -34,6 +36,8 @@ pub struct H3CaptureLayout {
     pub video_head: Range<usize>,
     pub audio_head: Range<usize>,
     pub capture_origin: bool,
+    /// Temporal plane in the restored target from which to establish a new scene.
+    pub origin_frame: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +126,7 @@ pub struct H3CarryPlan {
     end_video: Option<H3CarrySpan>,
     end_audio: Option<H3CarrySpan>,
     capture_layout: Option<H3CaptureLayout>,
+    protection: Option<H3ProtectionPlan>,
 }
 
 impl H3CarryPlan {
@@ -171,6 +176,44 @@ impl H3CarryPlan {
         self.capture_layout.as_ref()
     }
 
+    pub fn protection(&self) -> Option<&H3ProtectionPlan> {
+        self.protection.as_ref()
+    }
+
+    fn scene_source(&self) -> Option<&H3CarryState> {
+        match self.protection() {
+            Some(protection) => protection.scene(),
+            None => self.input(),
+        }
+    }
+
+    fn scene_lineage(&self) -> Option<H3SceneLineage> {
+        let source = self.scene_source();
+        if self.protection.is_none() && source.is_none_or(|state| state.metadata().scene.is_none())
+        {
+            return None;
+        }
+        match source {
+            None => Some(H3SceneLineage { source: None }),
+            Some(state) => {
+                let upstream = state.metadata();
+                if upstream.scene.is_none() && upstream.parent.is_some() {
+                    // Legacy continued captures kept the origin but never stored its first
+                    // window's tail. Keep that distinction instead of substituting recent motion.
+                    return None;
+                }
+                let source = upstream
+                    .scene
+                    .as_ref()
+                    .and_then(|scene| scene.source)
+                    .unwrap_or_else(|| state.digest());
+                Some(H3SceneLineage {
+                    source: Some(source),
+                })
+            }
+        }
+    }
+
     pub fn record_sampling(&mut self, seed: u64, steps: usize, guidance: f32, shift: f32) {
         self.sampling = Some(H3CarrySampling {
             seed,
@@ -195,7 +238,7 @@ impl H3CarryPlan {
             .capture
             .as_ref()
             .ok_or_else(|| invalid("capture was not requested"))?;
-        let origin = match (self.input(), origin) {
+        let origin = match (self.scene_source(), origin) {
             (Some(input), None) => input.shared_scene_origin(),
             (None, Some(origin)) => Arc::new(origin),
             _ => {
@@ -208,6 +251,24 @@ impl H3CarryPlan {
         metadata.sampling = self
             .sampling
             .ok_or_else(|| invalid("missing effective sampling settings"))?;
+        let scene_tail = if metadata.scene.is_some() {
+            match self.scene_source() {
+                Some(state) => Some(
+                    state
+                        .shared_scene_tail()
+                        .unwrap_or_else(|| Arc::new(state.last_video_plane().to_vec())),
+                ),
+                None => {
+                    let first = video_tail
+                        .len()
+                        .checked_sub(origin.len())
+                        .ok_or_else(|| invalid("captured video tail is missing its final plane"))?;
+                    Some(Arc::new(video_tail[first..].to_vec()))
+                }
+            }
+        } else {
+            None
+        };
         let state = H3CarryState::new(
             metadata,
             H3CarryBuffers {
@@ -216,6 +277,7 @@ impl H3CarryPlan {
                 audio_tail,
                 video_head,
                 audio_head,
+                scene_tail,
             },
         )?;
         Ok(H3CarryPublication {
@@ -331,6 +393,7 @@ impl H3CarryPlan {
                 guidance: 1.,
                 shift: 1.,
             }),
+            scene: self.scene_lineage(),
         }
     }
 }
@@ -355,7 +418,7 @@ pub fn prepare_with_weights(
         return Ok(None);
     };
     plan.weights = resolve_weights()?;
-    if [plan.input(), plan.end_input()]
+    if [plan.input(), plan.end_input(), plan.scene_source()]
         .into_iter()
         .flatten()
         .any(|state| state.metadata().weights != plan.weights)
@@ -365,7 +428,7 @@ pub fn prepare_with_weights(
         ));
     }
     if plan.options.capture.is_some() {
-        plan.invocation = request_digest(req, &plan.options)?;
+        plan.invocation = request_digest(req, &plan.options, plan.protection())?;
     }
     Ok(Some(plan))
 }
@@ -377,10 +440,20 @@ pub(crate) fn plan_layout(
     checkpoint: H3Checkpoint,
 ) -> Result<Option<H3CarryPlan>> {
     let h3 = req.extensions.h3.as_ref();
-    let Some(options) = h3.and_then(|h3| h3.continuity.as_ref()) else {
-        return Ok(None);
+    let protection = h3
+        .and_then(|h3| h3.protection.as_ref())
+        .filter(|p| !p.is_identity());
+    let no_carry = H3Continuity::default();
+    let options = match h3.and_then(|h3| h3.continuity.as_ref()) {
+        Some(options) => options,
+        None if protection.is_some() => &no_carry,
+        None => return Ok(None),
     };
-    if options.input.is_none() && options.end.is_none() && options.capture.is_none() {
+    if options.input.is_none()
+        && options.end.is_none()
+        && options.capture.is_none()
+        && protection.is_none()
+    {
         return Err(invalid("choose a carry input, end anchor or capture"));
     }
     let geometry = *geometry;
@@ -422,6 +495,7 @@ pub(crate) fn plan_layout(
         end_video: None,
         end_audio: None,
         capture_layout: None,
+        protection: None,
     };
     if let Some(input) = &options.input {
         validate_source(&input.state, geometry, checkpoint)?;
@@ -430,6 +504,30 @@ pub(crate) fn plan_layout(
     if let Some(end) = &options.end {
         validate_source(&end.state, geometry, checkpoint)?;
         plan_end(end, &mut plan)?;
+    }
+    if let Some(protection) = protection {
+        let selected = match &protection.scene {
+            H3SceneSource::Inherit => plan.input().cloned(),
+            H3SceneSource::Replace(state) => {
+                validate_source(state, geometry, checkpoint)?;
+                Some(state.clone())
+            }
+            H3SceneSource::Reset => None,
+        };
+        let held = plan.video_holds.last().map_or(0, |span| span.target.end);
+        let new_end = plan.end_video.as_ref().map_or(
+            video_latents_for_span(geometry.frames, geometry.frames)?,
+            |span| span.target.start,
+        );
+        plan.protection = Some(H3ProtectionPlan::new(
+            req,
+            protection,
+            selected,
+            geometry,
+            video_latents_for_span(geometry.frames, geometry.frames)?,
+            held..new_end,
+            options.capture.is_some(),
+        )?);
     }
     if let Some(capture) = &options.capture {
         plan.metadata(capture).value_counts()?;
@@ -618,7 +716,17 @@ fn capture_layout(plan: &H3CarryPlan, capture: &H3CarryCapture) -> Result<H3Capt
         audio_tail,
         video_head: 0..video_head,
         audio_head,
-        capture_origin: plan.input().is_none(),
+        capture_origin: plan.scene_source().is_none(),
+        origin_frame: plan.scene_source().is_none().then(|| {
+            if plan
+                .protection()
+                .is_some_and(H3ProtectionPlan::resets_scene)
+            {
+                plan.video_holds.last().map_or(0, |span| span.target.end)
+            } else {
+                0
+            }
+        }),
     })
 }
 
@@ -742,7 +850,11 @@ pub fn seal_weights_with_sources(
     })
 }
 
-fn request_digest(req: &GenerationRequest, options: &H3Continuity) -> Result<[u8; 32]> {
+fn request_digest(
+    req: &GenerationRequest,
+    options: &H3Continuity,
+    protection: Option<&H3ProtectionPlan>,
+) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
     hash.update(b"sceneworks-h3-continuity-invocation-v1");
     hash_bytes(&mut hash, req.prompt.as_bytes());
@@ -782,6 +894,28 @@ fn request_digest(req: &GenerationRequest, options: &H3Continuity) -> Result<[u8
             &mut hash,
             format_args!("end:{}:{}", end.frames, end.audio_hold_frames),
         );
+    }
+    if let Some(protection) = protection {
+        let settings = req
+            .extensions
+            .h3
+            .as_ref()
+            .and_then(|h3| h3.protection.as_ref())
+            .ok_or_else(|| invalid("missing resolved protection settings"))?;
+        hash_config(
+            &mut hash,
+            format_args!(
+                "protection:{:?}:{:?}:{:?}:{}:{:?}",
+                settings.scene,
+                settings.front,
+                settings.trailing,
+                settings.context_noise,
+                settings.attention,
+            ),
+        );
+        if let Some(scene) = protection.scene() {
+            hash.update(scene.digest());
+        }
     }
     for condition in &req.conditioning {
         hash_config(&mut hash, format_args!("{:?}", condition.kind()));

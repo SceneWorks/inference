@@ -20,6 +20,7 @@ pub mod h3_memory;
 pub mod h3_plan;
 #[cfg(feature = "model-inference-proof")]
 pub mod h3_proof_inputs;
+pub mod h3_protection;
 pub mod h3_reference;
 pub mod h3_refmod;
 pub mod h3_schedule;
