@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use candle_gen::candle_core::{DType, Device, Tensor};
-use candle_gen::gen_core::{self, CancelFlag, GenerationRequest, Image, Progress};
+use candle_gen::gen_core::{self, CancelFlag, GenerationRequest, Image, NagConfig, Progress};
 use candle_gen::{CandleError, Result as CResult};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
@@ -25,8 +25,10 @@ use tokenizers::Tokenizer;
 use crate::config::{MochiConfig, MochiVaeConfig};
 use crate::memory_strategy::MochiExecution;
 use crate::scheduler::{advance, cfg_combine};
-use crate::text_encoder::{encode_prompt, MochiT5};
-use crate::transformer::{load_transformer_var_builder, MochiDitConfig, MochiTransformer3DModel};
+use crate::text_encoder::{encode_prompt, MochiT5, MochiTextConditioning};
+use crate::transformer::{
+    load_transformer_var_builder, MochiDitConfig, MochiNagText, MochiTransformer3DModel,
+};
 use crate::vae::{MochiVaeDecoder, DEFAULT_DECODE_CHUNK_FRAMES};
 use crate::{DEFAULT_FPS, DEFAULT_GUIDANCE, DIT_DTYPE};
 use gen_core_family::mochi::{inverted_sigmas, MochiEuler};
@@ -173,23 +175,28 @@ impl Pipeline {
             .map_err(|error| CandleError::Msg(error.to_string()))
     }
 
-    /// Render: T5-XXL masked encode (positive + CFG unconditional) → seeded latents → the flow-match
-    /// true-CFG denoise loop → VAE decode → per-frame `Image`s. Returns `(frames, fps)`.
+    /// Render: T5-XXL masked encode (positive + CFG unconditional, or the NAG negative caption) →
+    /// seeded latents → the flow-match denoise loop → VAE decode → per-frame `Image`s. Returns
+    /// `(frames, fps)`.
     pub fn render(
         &self,
         req: &GenerationRequest,
         comps: &Components,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<(Vec<Image>, u32)> {
-        self.render_with_observer(
+        let nag = crate::descriptor().capabilities.resolve_nag(req)?;
+        self.render_with_observer_and_decode_cap(
             req,
+            nag,
             &comps.layout.vae_cfg,
+            None,
             || Ok(comps.clone()),
             None,
             on_progress,
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn render_with_observer(
         &self,
         req: &GenerationRequest,
@@ -200,6 +207,7 @@ impl Pipeline {
     ) -> CResult<(Vec<Image>, u32)> {
         self.render_with_observer_and_decode_cap(
             req,
+            None,
             vae_cfg,
             None,
             components,
@@ -208,9 +216,12 @@ impl Pipeline {
         )
     }
 
+    /// `nag` is the request's resolved active NAG (`Capabilities::resolve_nag`); `None` runs CFG.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_with_observer_and_decode_cap(
         &self,
         req: &GenerationRequest,
+        nag: Option<&NagConfig>,
         vae_cfg: &MochiVaeConfig,
         decode_cap: Option<(u32, u32)>,
         components: impl FnOnce() -> CResult<Components>,
@@ -226,18 +237,12 @@ impl Pipeline {
         let phase = &video.phase;
         let active = candle_gen::execution::enter_video_phase(phase, &req.cancel, observer)?;
         let comps = acquire_components(&req.cancel, components)?;
-        // T5-XXL masked encode (`_get_t5_prompt_embeds`), positive + the CFG-unconditional branch.
-        let (pos, neg, enc, enc_mask) = candle_gen::gen_core::with_prompt_encoding(
+        // T5-XXL masked encode (`_get_t5_prompt_embeds`): positive + the CFG-unconditional branch,
+        // or positive + the NAG negative caption.
+        let conditioning = candle_gen::gen_core::with_prompt_encoding(
             on_progress,
             || -> std::result::Result<_, candle_gen::CandleError> {
-                let pos = encode_prompt(&comps.tokenizer, &comps.t5, &req.prompt, &self.device)?;
-                let neg_prompt = req.negative_prompt.as_deref().unwrap_or("");
-                let neg = encode_prompt(&comps.tokenizer, &comps.t5, neg_prompt, &self.device)?;
-                // CFG batch order [neg, pos] — matches `scheduler::cfg_combine` (uncond = half 0, cond = half 1).
-                let enc = Tensor::cat(&[&neg.prompt_embeds, &pos.prompt_embeds], 0)?;
-                let enc_mask =
-                    Tensor::cat(&[&neg.prompt_attention_mask, &pos.prompt_attention_mask], 0)?;
-                Ok((pos, neg, enc, enc_mask))
+                encode_conditioning(&comps.tokenizer, &comps.t5, req, nag, &self.device)
             },
         )?;
         // Geometry: AsymmVAE 6× temporal / 8× spatial; the DiT sees the `[1, 12, F_lat, H/8, W/8]`
@@ -258,15 +263,15 @@ impl Pipeline {
         let latents = denoise_schedule(
             &comps.transformer,
             &init,
-            &enc,
-            &enc_mask,
+            &conditioning.enc,
+            &conditioning.enc_mask,
             &phase.sigmas,
-            guidance,
+            conditioning.step_guidance(guidance, nag)?,
             &req.cancel,
             on_progress,
         )?;
 
-        drop((pos, neg, enc, enc_mask, init));
+        drop((conditioning, init));
         active.finish()?;
         on_progress(Progress::Decoding);
         // Chunked decode + optional spatial tiling (`SW-7441`).
@@ -299,6 +304,7 @@ impl Pipeline {
     pub(crate) fn render_staged_with_observer(
         &self,
         req: &GenerationRequest,
+        nag: Option<&NagConfig>,
         layout: &ComponentLayout,
         execution: MochiExecution,
         observer: Option<&mut dyn gen_core::PhaseObserver>,
@@ -315,30 +321,24 @@ impl Pipeline {
         candle_gen::check_cancel(&req.cancel)?;
 
         // Phase 1: T5-XXL only -> encode -> drop T5 -> synchronize.
-        let (enc, enc_mask) = {
+        let conditioning = {
             let tokenizer = crate::tokenizer::load_tokenizer()?;
             let t5 = MochiT5::load_reference_regime(
                 &layout.shared_root.join("text_encoder"),
                 &self.device,
             )?;
             candle_gen::check_cancel(&req.cancel)?;
-            let (enc, enc_mask) = candle_gen::gen_core::with_prompt_encoding(
+            let conditioning = candle_gen::gen_core::with_prompt_encoding(
                 on_progress,
                 || -> std::result::Result<_, candle_gen::CandleError> {
-                    let pos = encode_prompt(&tokenizer, &t5, &req.prompt, &self.device)?;
-                    let neg_prompt = req.negative_prompt.as_deref().unwrap_or("");
-                    let neg = encode_prompt(&tokenizer, &t5, neg_prompt, &self.device)?;
-                    let enc = Tensor::cat(&[&neg.prompt_embeds, &pos.prompt_embeds], 0)?;
-                    let enc_mask =
-                        Tensor::cat(&[&neg.prompt_attention_mask, &pos.prompt_attention_mask], 0)?;
-                    Ok((enc, enc_mask))
+                    encode_conditioning(&tokenizer, &t5, req, nag, &self.device)
                 },
             )?;
             drop(t5);
             drop(tokenizer);
             self.sync_device()?;
             STAGED_TEXT_ENCODER_DROPS.fetch_add(1, Ordering::Relaxed);
-            (enc, enc_mask)
+            conditioning
         };
 
         // Phase 2: AsymmDiT only -> denoise -> drop DiT -> synchronize.
@@ -356,10 +356,10 @@ impl Pipeline {
             let latents = denoise_schedule(
                 &transformer,
                 &init,
-                &enc,
-                &enc_mask,
+                &conditioning.enc,
+                &conditioning.enc_mask,
                 &phase.sigmas,
-                guidance,
+                conditioning.step_guidance(guidance, nag)?,
                 &req.cancel,
                 on_progress,
             )?;
@@ -367,7 +367,7 @@ impl Pipeline {
             self.sync_device()?;
             latents
         };
-        drop((enc, enc_mask, init));
+        drop((conditioning, init));
         active.finish()?;
 
         // Phase 3: AsymmVAE only -> decode -> drop VAE -> synchronize.
@@ -451,10 +451,93 @@ pub fn denoise(
         enc,
         enc_mask,
         &sigmas,
-        guidance,
+        StepGuidance::Cfg(guidance),
         cancel,
         on_progress,
     )
+}
+
+/// The encoded text of one render: the `[neg, pos]` CFG batch, or under active NAG the positive
+/// caption alone plus the negative caption the joint attention guides with.
+pub(crate) struct Conditioning {
+    /// `[2, L, 4096]` (CFG, `[neg, pos]`) or `[1, L, 4096]` (NAG, positive) raw T5 embeddings.
+    pub(crate) enc: Tensor,
+    /// The 0/1 key masks of `enc`.
+    pub(crate) enc_mask: Tensor,
+    /// NAG only: the negative caption's `[1, Ln, 4096]` embeddings and `[1, Ln]` mask.
+    pub(crate) nag_negative: Option<(Tensor, Tensor)>,
+}
+
+impl Conditioning {
+    /// How every denoise step uses this conditioning: true CFG at `guidance`, or NAG with `nag`.
+    pub(crate) fn step_guidance<'a>(
+        &'a self,
+        guidance: f32,
+        nag: Option<&'a NagConfig>,
+    ) -> CResult<StepGuidance<'a>> {
+        match (nag, &self.nag_negative) {
+            (None, None) => Ok(StepGuidance::Cfg(guidance)),
+            (Some(config), Some((embeds, mask))) => Ok(StepGuidance::Nag(MochiNagText {
+                embeds,
+                mask,
+                config,
+            })),
+            _ => Err(CandleError::Msg(
+                "mochi: NAG conditioning does not match the resolved NAG request".into(),
+            )),
+        }
+    }
+}
+
+/// T5-encode the conditioning of `req`. Without NAG: the positive prompt and the CFG negative prompt
+/// as the `[neg, pos]` batch. With an active NAG (`nag`, from `Capabilities::resolve_nag`, which
+/// already holds CFG off): the positive prompt and the NAG negative prompt, never the CFG one.
+pub(crate) fn encode_conditioning(
+    tokenizer: &Tokenizer,
+    t5: &MochiT5,
+    req: &GenerationRequest,
+    nag: Option<&NagConfig>,
+    device: &Device,
+) -> CResult<Conditioning> {
+    conditioning_from(req, nag, |prompt| {
+        encode_prompt(tokenizer, t5, prompt, device)
+    })
+}
+
+/// [`encode_conditioning`] over any prompt encoder.
+pub(crate) fn conditioning_from(
+    req: &GenerationRequest,
+    nag: Option<&NagConfig>,
+    mut encode: impl FnMut(&str) -> CResult<MochiTextConditioning>,
+) -> CResult<Conditioning> {
+    let pos = encode(&req.prompt)?;
+    if let Some(nag) = nag {
+        let neg = encode(&nag.negative_prompt)?;
+        return Ok(Conditioning {
+            enc: pos.prompt_embeds,
+            enc_mask: pos.prompt_attention_mask,
+            nag_negative: Some((neg.prompt_embeds, neg.prompt_attention_mask)),
+        });
+    }
+    let neg_prompt = req.negative_prompt.as_deref().unwrap_or("");
+    let neg = encode(neg_prompt)?;
+    // CFG batch order [neg, pos] — matches `scheduler::cfg_combine` (uncond = half 0, cond = half 1).
+    Ok(Conditioning {
+        enc: Tensor::cat(&[&neg.prompt_embeds, &pos.prompt_embeds], 0)?,
+        enc_mask: Tensor::cat(&[&neg.prompt_attention_mask, &pos.prompt_attention_mask], 0)?,
+        nag_negative: None,
+    })
+}
+
+/// How each denoise step turns AsymmDiT predictions into a velocity.
+#[derive(Clone, Copy)]
+pub(crate) enum StepGuidance<'a> {
+    /// True classifier-free guidance at this scale over the `[neg, pos]` batch: two branches per
+    /// step, recombined by [`cfg_combine`].
+    Cfg(f32),
+    /// Normalized Attention Guidance: one positive pass per step, the negative caption guiding the
+    /// video tokens inside every joint attention. CFG is off.
+    Nag(MochiNagText<'a>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -464,36 +547,65 @@ pub(crate) fn denoise_schedule(
     enc: &Tensor,
     enc_mask: &Tensor,
     sigmas: &[f32],
-    guidance: f32,
+    guidance: StepGuidance<'_>,
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
 ) -> CResult<Tensor> {
-    candle_gen::execution::policy(
-        "mochi_guidance",
-        serde_json::json!({"f32_bits": guidance.to_bits()}),
-    );
     let device = init_latents.device();
-
     let mut latents = init_latents.clone();
     let total_steps = sigmas.len().saturating_sub(1);
-    MochiEuler::run(
-        sigmas,
-        cancel,
-        |step, t| -> CResult<()> {
-            candle_gen::step_cache::begin_step(step.index, total_steps);
-            // latent_model_input = cat([latents, latents]) → [2, C, F, H, W] (the two CFG branches).
-            let lmi = Tensor::cat(&[&latents, &latents], 0)?;
-            // Same model timestep for both branches.
-            let timestep = Tensor::from_vec(vec![t, t], 2, device)?;
-            // AsymmDiT velocity for [neg, pos]; true-CFG recombine inside the predict step.
-            let noise_pred =
-                transformer.forward_cancellable(&lmi, enc, &timestep, enc_mask, cancel)?; // [2, C, F, H, W] f32
-            let velocity = cfg_combine(&noise_pred, guidance)?; // [1, C, F, H, W]
-            latents = advance(step, sigmas, &velocity, &latents)?;
-            Ok(())
-        },
-        on_progress,
-    )?;
+    match guidance {
+        StepGuidance::Cfg(guidance) => {
+            candle_gen::execution::policy(
+                "mochi_guidance",
+                serde_json::json!({"f32_bits": guidance.to_bits()}),
+            );
+            MochiEuler::run(
+                sigmas,
+                cancel,
+                |step, t| -> CResult<()> {
+                    candle_gen::step_cache::begin_step(step.index, total_steps);
+                    // latent_model_input = cat([latents, latents]) → [2, C, F, H, W] (the two CFG branches).
+                    let lmi = Tensor::cat(&[&latents, &latents], 0)?;
+                    // Same model timestep for both branches.
+                    let timestep = Tensor::from_vec(vec![t, t], 2, device)?;
+                    // AsymmDiT velocity for [neg, pos]; true-CFG recombine inside the predict step.
+                    let noise_pred =
+                        transformer.forward_cancellable(&lmi, enc, &timestep, enc_mask, cancel)?; // [2, C, F, H, W] f32
+                    let velocity = cfg_combine(&noise_pred, guidance)?; // [1, C, F, H, W]
+                    latents = advance(step, sigmas, &velocity, &latents)?;
+                    Ok(())
+                },
+                on_progress,
+            )?;
+        }
+        StepGuidance::Nag(negative) => {
+            candle_gen::execution::policy(
+                "mochi_guidance",
+                serde_json::json!({"f32_bits": 1.0f32.to_bits(), "nag": true}),
+            );
+            MochiEuler::run(
+                sigmas,
+                cancel,
+                |step, t| -> CResult<()> {
+                    candle_gen::step_cache::begin_step(step.index, total_steps);
+                    // One positive pass: NAG guides inside the joint attention, CFG is off.
+                    let timestep = Tensor::from_vec(vec![t], 1, device)?;
+                    let velocity = transformer.forward_guided(
+                        &latents,
+                        enc,
+                        &timestep,
+                        enc_mask,
+                        Some(negative),
+                        cancel,
+                    )?; // [1, C, F, H, W] f32
+                    latents = advance(step, sigmas, &velocity, &latents)?;
+                    Ok(())
+                },
+                on_progress,
+            )?;
+        }
+    }
     Ok(latents)
 }
 
@@ -617,6 +729,75 @@ mod tests {
             matches!(result, Err(CandleError::Msg(message)) if message == "injected prepare failure")
         );
         assert_eq!(entered.get(), 1);
+    }
+
+    /// SW-7522: the negative caption is encoded only for an active NAG, and then it is the NAG
+    /// negative prompt, never the CFG one; phi or alpha 0 encodes exactly what NAG off encodes.
+    #[test]
+    fn conditioning_encodes_the_nag_negative_only_when_active() {
+        let caps = crate::descriptor().capabilities;
+        let request = |nag: Option<(f32, f32)>| GenerationRequest {
+            prompt: "kitten".into(),
+            negative_prompt: Some("cfg negative".into()),
+            guidance: Some(1.0),
+            features: gen_core::FeatureParams {
+                nag: nag.map(|(phi, alpha)| NagConfig {
+                    negative_prompt: "nag negative".into(),
+                    phi,
+                    tau: 2.5,
+                    alpha,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let encode = |req: &GenerationRequest| {
+            let nag = caps.resolve_nag(req).unwrap();
+            let mut prompts = Vec::new();
+            let conditioning = conditioning_from(req, nag, |prompt| {
+                prompts.push(prompt.to_owned());
+                Ok(MochiTextConditioning {
+                    prompt_embeds: Tensor::zeros((1, 3, 4), DType::F32, &Device::Cpu)?,
+                    prompt_attention_mask: Tensor::ones((1, 3), DType::F32, &Device::Cpu)?,
+                })
+            })
+            .unwrap();
+            let pass = match conditioning.step_guidance(1.0, nag).unwrap() {
+                StepGuidance::Cfg(_) => "cfg",
+                StepGuidance::Nag(_) => "nag",
+            };
+            (prompts, conditioning.enc.dims().to_vec(), pass)
+        };
+        let plain = encode(&request(None));
+        assert_eq!(
+            plain,
+            (
+                vec!["kitten".to_owned(), "cfg negative".to_owned()],
+                vec![2, 3, 4],
+                "cfg"
+            )
+        );
+        for bypass in [(0.0, 0.25), (4.0, 0.0)] {
+            assert_eq!(encode(&request(Some(bypass))), plain, "{bypass:?}");
+        }
+        assert_eq!(
+            encode(&request(Some((4.0, 0.25)))),
+            (
+                vec!["kitten".to_owned(), "nag negative".to_owned()],
+                vec![1, 3, 4],
+                "nag"
+            )
+        );
+        // A conditioning that disagrees with the resolved request is refused.
+        let nag = NagConfig::default();
+        let cfg_only = conditioning_from(&request(None), None, |_| {
+            Ok(MochiTextConditioning {
+                prompt_embeds: Tensor::zeros((1, 3, 4), DType::F32, &Device::Cpu)?,
+                prompt_attention_mask: Tensor::ones((1, 3), DType::F32, &Device::Cpu)?,
+            })
+        })
+        .unwrap();
+        assert!(cfg_only.step_guidance(1.0, Some(&nag)).is_err());
     }
 
     /// `to_uint8_frames` clips to [0, 255] and lays frames out row-major `(F, H, W, 3)`.

@@ -661,6 +661,48 @@ pub fn sequence_rows(shape: &ImageRequestShape) -> Result<(u64, u64, u64)> {
     Ok((rows.text, rows.slots(), rows.image))
 }
 
+/// The Generator's `request_nag_workspace_bytes` (SW-7522): the NAG bytes [`estimate`] adds to its
+/// largest phase, denoise, at the rows `req` renders (the generation canvas, each reference's own
+/// VAE copy, every RefMod slot). The caller's predicted peak is NAG-off — `MemoryGeometry` carries
+/// no negative caption — so the whole increment is reported: the negative context and the declared
+/// law ([`gen_core_h3::h3_image_nag::image_nag_workspace_bytes`]), plus the adapter residual work
+/// [`estimate`] runs over the negative prompt's rows when `facts` carries an adapter stack. `None`
+/// for NAG absent, `phi` 0 or `alpha` 0, before the request's geometry is read.
+pub fn request_nag_workspace_bytes(
+    capabilities: &mlx_gen::gen_core::Capabilities,
+    facts: Option<&ImageMemoryFacts>,
+    req: &mlx_gen::GenerationRequest,
+) -> Result<Option<u64>> {
+    let Some(config) = capabilities.resolve_nag(req)? else {
+        return Ok(None);
+    };
+    if !config.is_active() {
+        return Ok(None);
+    }
+    let rows = Rows::of(&ImageRequestShape::from_request(req)?)?;
+    let law = gen_core_h3::h3_image_nag::image_nag_workspace_bytes(
+        rows.canvas,
+        rows.text,
+        rows.negative,
+        rows.negative_prompt,
+        rows.slots(),
+    );
+    let adapter_work = |n: u64| {
+        facts.map_or(0, |facts| {
+            facts
+                .adapter_block_rows
+                .iter()
+                .map(|&(per_row, fixed)| per_row.saturating_mul(n).saturating_add(fixed))
+                .max()
+                .unwrap_or(0)
+        })
+    };
+    let s = rows.sequence();
+    Ok(Some(law.saturating_add(
+        adapter_work(s.saturating_add(rows.negative_prompt)).saturating_sub(adapter_work(s)),
+    )))
+}
+
 /// The modulation tables one request's precompute holds: every block, every distinct timestep (the
 /// six steps, plus the reference class when the request packs any reference slot), every modality,
 /// at width `a`.
@@ -1737,6 +1779,87 @@ mod tests {
                 "denoise"
             );
             assert_eq!(a.phases[2], b.phases[2], "decode");
+        }
+    }
+
+    /// SW-7522: the Generator seam reports the denoise increment [`estimate`] adds, at the canvas
+    /// and slots rendered; NAG off (absent, phi 0, alpha 0) reports nothing.
+    #[test]
+    fn the_nag_seam_reports_the_denoise_increment() {
+        use mlx_gen::gen_core::{Capabilities, Conditioning, Image, NagConfig};
+        let capabilities = Capabilities {
+            nag: Some(minimax_h3_image_nag_capability()),
+            ..Default::default()
+        };
+        // The declared text width is the conditioner's, which the estimate carries the context at.
+        assert_eq!(
+            u64::from(
+                minimax_h3_image_nag_capability()
+                    .workspace
+                    .unwrap()
+                    .text_embedding_width
+            ),
+            MiniMaxH3TeConfig::qwen3_vl_32b().hidden_size as u64
+        );
+        let request = |references: usize, nag: Option<(f32, f32)>| {
+            let mut req = mlx_gen::GenerationRequest {
+                width: 1024,
+                height: 1024,
+                ..Default::default()
+            };
+            if references > 0 {
+                let image = Image {
+                    width: 1024,
+                    height: 1024,
+                    pixels: vec![0; 1024 * 1024 * 3],
+                };
+                req.conditioning = vec![Conditioning::MultiReference {
+                    images: vec![image; references],
+                }];
+            }
+            req.features.nag = nag.map(|(phi, alpha)| NagConfig {
+                negative_prompt: "red".into(),
+                phi,
+                alpha,
+                ..Default::default()
+            });
+            req
+        };
+        let c = contract(LoadShape::DeferredMaterialization);
+        let facts = ImageMemoryFacts::derived(Some(4));
+        let selection = at(&c, MemoryStrategy::BoundedTransformerResidency);
+        for references in [0, 2] {
+            for off in [None, Some((0.0, 0.25)), Some((4.0, 0.0))] {
+                assert_eq!(
+                    request_nag_workspace_bytes(
+                        &capabilities,
+                        Some(&facts),
+                        &request(references, off)
+                    )
+                    .unwrap(),
+                    None
+                );
+            }
+            let guided = request(references, Some((4.0, 0.25)));
+            let plain = request(references, None);
+            let a = estimate(
+                &c,
+                &facts,
+                &ImageRequestShape::from_request(&plain).unwrap(),
+                &selection,
+            )
+            .unwrap();
+            let b = estimate(
+                &c,
+                &facts,
+                &ImageRequestShape::from_request(&guided).unwrap(),
+                &selection,
+            )
+            .unwrap();
+            assert_eq!(
+                request_nag_workspace_bytes(&capabilities, Some(&facts), &guided).unwrap(),
+                Some(b.phases[1].device_bytes - a.phases[1].device_bytes)
+            );
         }
     }
 }

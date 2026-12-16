@@ -561,5 +561,278 @@ mod explicit_registry_tests {
     }
 }
 
+/// SW-7522 / SW-7521: both Bernini routes (the `bernini_renderer` videos and stills, and the full
+/// `bernini` pipeline, which also serves Bernini Image as `frames == 1`) declare Normalized Attention
+/// Guidance (NAG) through the one shared declaration
+/// [`gen_core_family::wan_nag::bernini_nag_capability`], as their Candle siblings do. The caption
+/// reaches the Wan2.2-A14B DiT only through each block's text cross-attention, where NAG guides the
+/// packed target rows ([`forward::PackedForward::velocity_nag`] over
+/// `WanTransformer::forward_packed_nag` / `forward_packed_windowed_nag`); the packed reference
+/// images, video clips and edit sources stay unguided and visible to both branches.
+///
+/// While NAG is active (request `guidance == 1.0`, the shared cfg-off law) every renderer mode and
+/// every full-Bernini ViT mode collapses to its fully conditioned pass, with no unconditional pass
+/// and no APG momentum. The negative context of each route:
+///
+/// * renderer: the UMT5 encoding of the NAG negative caption (the CFG negative caption is not
+///   encoded);
+/// * full `bernini`: the collapsed pass reads only the `wtxt_wvit` stream, whose negative is
+///   `concat_with_zero_init(UMT5(nag negative), planner_context(nag stream))`: one more planner stream
+///   with the NAG negative caption, the same source images and clips and the same finished MAR plan,
+///   through the same backbone/connector derivation as `wtxt_wvit`. Its planner ViT context rows are
+///   therefore the input-ViT and planned gen-ViT rows read under the negative caption. The
+///   `wtxt_wovit`, `wotxt_wvit` and `wotxt_wovit` streams and the uncond handoff forward are not
+///   computed. The planner itself is outside the NAG/CFG law (see
+///   [`gen_core_family::wan_nag::bernini_nag_capability`]): its own MAR ViT guidance (its fixed
+///   text/image CFG over the request negative prompt) is unchanged.
+///
+/// `phi` 0 or `alpha` 0 is the exact bypass: no extra planner stream, no NAG encode, the unchanged
+/// multi-pass guidance. NAG with CFG on (any other `guidance`, including the route default) or with
+/// PAG is refused by the shared policy before any weight access.
+#[cfg(test)]
+mod nag_tests {
+    use gen_core_family::bernini_plan::{
+        build_bernini_render_plan, BerniniBackendKind, BerniniEntrypoint,
+    };
+    use gen_core_family::wan_nag;
+    use mlx_gen::gen_core::{
+        self, FeatureParams, FeatureSpec, GenerationRequest, LoadSpec, NagConfig, NagFeature,
+        PagConfig, WeightsSource,
+    };
+
+    fn with_nag(request: &GenerationRequest, phi: f32, alpha: f32) -> GenerationRequest {
+        GenerationRequest {
+            features: FeatureParams {
+                nag: Some(NagConfig {
+                    negative_prompt: "blurry, distorted, watermark".into(),
+                    phi,
+                    tau: 2.5,
+                    alpha,
+                }),
+                ..Default::default()
+            },
+            ..request.clone()
+        }
+    }
+
+    /// The exported capability decides for every consumer (API, worker, feature planner): both routes
+    /// advertise the shared Bernini declaration, its default is the route default guidance, and the
+    /// `nag` feature is applicable.
+    #[test]
+    fn routes_declare_the_shared_bernini_nag_capability() {
+        let registry = super::provider_registry().unwrap();
+        let mut ids = Vec::new();
+        for route in registry.route_records() {
+            let id = route.route_id;
+            assert_eq!(
+                route.compute_descriptor().capabilities.nag,
+                Some(wan_nag::bernini_nag_capability()),
+                "{id}"
+            );
+            assert_eq!(
+                route.defaults.guidance,
+                Some(wan_nag::BERNINI_DEFAULT_GUIDANCE),
+                "{id}: the declared default is the route default"
+            );
+            let structure = registry.feature_route_structure(id).unwrap();
+            assert!(structure.supports_nag, "{id}");
+            let applicability = NagFeature.applicability(&structure);
+            assert!(
+                applicability.applicable,
+                "{id}: {:?}",
+                applicability.reasons
+            );
+            ids.push(id);
+        }
+        assert_eq!(ids, [super::pipeline::MODEL_ID, super::bernini::MODEL_ID]);
+    }
+
+    /// Pinned through the registered `Generator::validate`, the first thing `generate` runs, on both
+    /// ids and on a still (Bernini Image on the full id) and a video request each: NAG with CFG off
+    /// validates and plans, NAG with CFG on or PAG is refused by the shared policy, `phi`/`alpha` 0
+    /// plans exactly like no NAG, and the receipt reports the planned denoise steps. A dir holding
+    /// only the dual-expert `config.json` loads both ids without weights.
+    #[test]
+    fn generator_validate_accepts_nag_with_cfg_off_and_refuses_cfg_and_pag() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            root.path().join("config.json"),
+            br#"{"model_type": "t2v", "dim": 5120, "dual_model": true}"#,
+        )
+        .expect("write config.json");
+        let spec = LoadSpec::new(WeightsSource::Dir(root.path().to_path_buf()));
+        let registry = super::provider_registry().unwrap();
+        let still = GenerationRequest {
+            prompt: "a lantern in the mist".into(),
+            width: 512,
+            height: 512,
+            frames: Some(1),
+            steps: Some(10),
+            ..Default::default()
+        };
+        let video = GenerationRequest {
+            prompt: "a lantern drifting on water".into(),
+            frames: Some(9),
+            fps: Some(16),
+            ..still.clone()
+        };
+        let cases = [
+            (
+                super::pipeline::MODEL_ID,
+                BerniniEntrypoint::Renderer,
+                still.clone(),
+            ),
+            (
+                super::pipeline::MODEL_ID,
+                BerniniEntrypoint::Renderer,
+                video.clone(),
+            ),
+            (super::bernini::MODEL_ID, BerniniEntrypoint::Full, still),
+            (super::bernini::MODEL_ID, BerniniEntrypoint::Full, video),
+        ];
+        for (id, entrypoint, request) in cases {
+            let g = registry
+                .load(id, &spec)
+                .unwrap_or_else(|error| panic!("{id}: weights-free load: {error}"));
+            g.validate(&request)
+                .unwrap_or_else(|error| panic!("{id}: the base request must validate: {error}"));
+            let plan = |request: &GenerationRequest| {
+                build_bernini_render_plan(
+                    g.descriptor(),
+                    entrypoint,
+                    BerniniBackendKind::Mlx,
+                    crate::config::BerniniKnobs::default().to_plan_knobs(),
+                    request,
+                )
+            };
+            // NAG with CFG off: validated and planned; the receipt counts the denoise steps.
+            let active = GenerationRequest {
+                guidance: Some(1.0),
+                ..with_nag(&request, 4.0, 0.25)
+            };
+            g.validate(&active)
+                .unwrap_or_else(|error| panic!("{id}: NAG with CFG off: {error}"));
+            let active_plan = plan(&active).unwrap();
+            let report = wan_nag::bernini_nag_report(g.descriptor(), &active, active_plan.steps)
+                .unwrap()
+                .expect("an active NAG request reports NAG");
+            assert_eq!(report.active_steps, 10, "{id}");
+            // NAG with CFG on (explicit or the route default) or PAG: refused by the shared policy.
+            let pag = GenerationRequest {
+                features: FeatureParams {
+                    pag: Some(PagConfig {
+                        scale: 1.5,
+                        ..Default::default()
+                    }),
+                    ..active.features.clone()
+                },
+                ..active.clone()
+            };
+            for (label, refused) in [
+                (
+                    "route default",
+                    GenerationRequest {
+                        guidance: None,
+                        ..active.clone()
+                    },
+                ),
+                (
+                    "cfg on",
+                    GenerationRequest {
+                        guidance: Some(4.0),
+                        ..active.clone()
+                    },
+                ),
+                ("pag", pag),
+            ] {
+                let error = g
+                    .validate(&refused)
+                    .expect_err("NAG with multi-pass guidance must be refused");
+                // The shared policy's own refusal, verbatim (an invalid-request error naming NAG).
+                let policy = g
+                    .descriptor()
+                    .capabilities
+                    .resolve_nag(&refused)
+                    .expect_err("the shared policy refuses it");
+                assert_eq!(error.to_string(), policy.to_string(), "{id}/{label}");
+                assert!(error.to_string().contains("NAG"), "{id}/{label}: {error}");
+                assert!(plan(&refused).is_err(), "{id}/{label}");
+            }
+            // `phi` 0 or `alpha` 0 is the exact bypass: the request plans exactly like one without
+            // NAG and reports none.
+            for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
+                let bypass = with_nag(&request, phi, alpha);
+                g.validate(&bypass)
+                    .unwrap_or_else(|error| panic!("{id}: phi {phi} alpha {alpha}: {error}"));
+                assert_eq!(plan(&bypass).unwrap(), plan(&request).unwrap(), "{id}");
+                assert!(
+                    wan_nag::bernini_nag_report(g.descriptor(), &bypass, 10)
+                        .unwrap()
+                        .is_none(),
+                    "{id}"
+                );
+            }
+        }
+    }
+
+    /// The full route refuses a planner whose context would outgrow the priced NAG workspace.
+    #[test]
+    fn full_route_refuses_nag_beyond_the_priced_text_context() {
+        crate::bernini::refuse_nag_beyond_priced_context(512).unwrap();
+        let error = crate::bernini::refuse_nag_beyond_priced_context(513).unwrap_err();
+        assert!(
+            matches!(
+                gen_core::Error::from(error),
+                gen_core::Error::Unsupported(_)
+            ),
+            "typed Unsupported"
+        );
+    }
+
+    /// The full route reads the planner's `max_sequence_length` from its sidecar at validation, so
+    /// NAG on a planner context longer than the priced one is refused typed before any weight is
+    /// read; without NAG the same snapshot validates.
+    #[test]
+    fn full_route_validate_refuses_nag_beyond_the_priced_text_context() {
+        let registry = super::provider_registry().unwrap();
+        let request = GenerationRequest {
+            prompt: "a lantern in the mist".into(),
+            width: 512,
+            height: 512,
+            frames: Some(1),
+            steps: Some(10),
+            guidance: Some(1.0),
+            ..Default::default()
+        };
+        let active = with_nag(&request, 4.0, 0.25);
+        for (max_sequence_length, refused) in [(512, false), (513, true)] {
+            let root = tempfile::tempdir().expect("tempdir");
+            std::fs::write(
+                root.path().join("config.json"),
+                br#"{"model_type": "t2v", "dim": 5120, "dual_model": true}"#,
+            )
+            .expect("write config.json");
+            std::fs::write(
+                root.path().join(crate::convert::BERNINI_PLANNER_SIDECAR),
+                format!(r#"{{"max_sequence_length": {max_sequence_length}}}"#),
+            )
+            .expect("write the planner sidecar");
+            let spec = LoadSpec::new(WeightsSource::Dir(root.path().to_path_buf()));
+            let g = registry.load(super::bernini::MODEL_ID, &spec).unwrap();
+            g.validate(&request).unwrap();
+            match g.validate(&active) {
+                Ok(()) => assert!(!refused, "{max_sequence_length}"),
+                Err(error) => {
+                    assert!(refused, "{max_sequence_length}: {error}");
+                    assert!(
+                        matches!(error, gen_core::Error::Unsupported(_)),
+                        "typed Unsupported: {error}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod model_inference_device;

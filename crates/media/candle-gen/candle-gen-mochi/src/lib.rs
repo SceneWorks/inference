@@ -81,7 +81,7 @@ pub const VAE_DTYPE: DType = DType::F32;
 pub use gen_core_family::mochi::SIZE_MULTIPLE;
 
 /// Diffusers `MochiPipeline` default `guidance_scale`.
-pub(crate) const DEFAULT_GUIDANCE: f32 = 4.5;
+pub(crate) const DEFAULT_GUIDANCE: f32 = gen_core_family::mochi::DEFAULT_GUIDANCE;
 /// Mochi renders ~30 fps.
 pub(crate) const DEFAULT_FPS: u32 = 30;
 
@@ -120,9 +120,11 @@ pub(crate) fn route() -> gen_core::RouteRecord {
                 requires_sigma_shift: false,
                 supports_h3_image_sampler: false,
             },
-            denoiser: gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new(
-                "mochi_asymm_dit",
-            )),
+            // NAG over the joint caption attention (SW-7522), declared once for both backends.
+            denoiser: gen_core::ModelBinding::family_model(
+                gen_core::FamilyModelSpec::new("mochi_asymm_dit")
+                    .with_nag(gen_core_family::mochi::mochi_nag_capability()),
+            ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("mochi_asymm_vae"),
                 output_latent_space: Some(&candle_gen::gen_core::MOCHI_VIDEO_LATENT_SPACE),
@@ -245,6 +247,8 @@ impl MochiGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
         self.validate(req)?;
+        // The shared policy: an active NAG with CFG off, refused typed otherwise, before any weight.
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
         if req.cancel.is_cancelled() {
             return Err(gen_core::Error::Canceled);
         }
@@ -259,8 +263,14 @@ impl MochiGenerator {
             if candle_gen::lock_recover(&self.components).take().is_some() {
                 self.pipe.sync_device()?;
             }
-            self.pipe
-                .render_staged_with_observer(req, &layout, execution, observer, on_progress)?
+            self.pipe.render_staged_with_observer(
+                req,
+                nag,
+                &layout,
+                execution,
+                observer,
+                on_progress,
+            )?
         } else {
             let cache_key = memory_strategy::MochiExecution {
                 stage_residency: false,
@@ -269,6 +279,7 @@ impl MochiGenerator {
             };
             self.pipe.render_with_observer_and_decode_cap(
                 req,
+                nag,
                 &layout.vae_cfg,
                 execution.decode_cap,
                 || {
@@ -328,6 +339,18 @@ impl Generator for MochiGenerator {
         &self.descriptor
     }
 
+    /// The active NAG workspace at the clip this provider renders: an omitted `frames` is the
+    /// default clip, never refused or priced as one frame. The caller adds it to the peak it admits.
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        gen_core_family::mochi::mochi_request_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            req,
+        )
+    }
+
     /// Reject a request Mochi cannot serve: the shared capability floor plus the model-specific
     /// constraints — non-empty prompt, 16-divisible width/height, and `num_frames = 1 + 6·k`.
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
@@ -350,6 +373,8 @@ impl Generator for MochiGenerator {
         });
         let mut report = gen_core::GenerationReport::from_output(out?);
         report.step_cache = step_cache;
+        report.nag =
+            gen_core_family::mochi::nag_execution_report(&self.descriptor.capabilities, req)?;
         Ok(report)
     }
 
@@ -364,6 +389,8 @@ impl Generator for MochiGenerator {
             });
             let mut report = gen_core::GenerationReport::from_output(out?);
             report.step_cache = step_cache;
+            report.nag =
+                gen_core_family::mochi::nag_execution_report(&self.descriptor.capabilities, req)?;
             Ok(report)
         })
     }
@@ -384,6 +411,8 @@ impl Generator for MochiGenerator {
             });
             let mut report = gen_core::GenerationReport::from_output(out?);
             report.step_cache = step_cache;
+            report.nag =
+                gen_core_family::mochi::nag_execution_report(&self.descriptor.capabilities, req)?;
             Ok(report)
         })
     }
@@ -769,5 +798,146 @@ mod explicit_registry_tests {
         };
         let err = g.validate(&off).unwrap_err().to_string();
         assert!(err.contains("divisible by 16"), "got: {err}");
+    }
+}
+
+/// SW-7522: Mochi declares one NAG capability for its joint caption attention, shared with MLX.
+/// The shared policy admits an active NAG only with CFG off (`guidance == 1.0`) and refuses it with
+/// CFG or PAG on, before any weight access; `phi` 0 or `alpha` 0 is the ordinary path; the receipt
+/// derives from the same capability.
+#[cfg(test)]
+mod nag_tests {
+    use candle_gen::gen_core::{
+        self, FeatureParams, GenerationRequest, LoadSpec, NagConfig, PagConfig, WeightsSource,
+    };
+
+    fn with_nag(guidance: Option<f32>, phi: f32, alpha: f32) -> GenerationRequest {
+        GenerationRequest {
+            prompt: "a calico kitten".into(),
+            width: 64,
+            height: 64,
+            frames: Some(7),
+            steps: Some(3),
+            guidance,
+            features: FeatureParams {
+                nag: Some(NagConfig {
+                    negative_prompt: "blurry, distorted, watermark".into(),
+                    phi,
+                    tau: 2.5,
+                    alpha,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn route_declares_the_shared_capability_and_the_policy_resolves_it() {
+        let registry = super::provider_registry().unwrap();
+        let mut routes = 0;
+        for route in registry.route_records() {
+            let id = route.route_id;
+            let capabilities = route.compute_descriptor().capabilities;
+            assert_eq!(
+                capabilities.nag,
+                Some(gen_core_family::mochi::mochi_nag_capability()),
+                "{id}"
+            );
+            let active = with_nag(Some(1.0), 4.0, 0.25);
+            assert!(capabilities.resolve_nag(&active).unwrap().is_some(), "{id}");
+            assert_eq!(
+                gen_core_family::mochi::nag_execution_report(&capabilities, &active)
+                    .unwrap()
+                    .map(|report| (report.phi, report.alpha, report.active_steps)),
+                Some((4.0, 0.25, 3)),
+                "{id}: the receipt reports every executed step"
+            );
+            // The route default (4.5) and any explicit CFG keep CFG on: refused.
+            for guidance in [None, Some(4.5)] {
+                assert!(
+                    capabilities
+                        .resolve_nag(&with_nag(guidance, 4.0, 0.25))
+                        .is_err(),
+                    "{id}/{guidance:?}"
+                );
+            }
+            let with_pag = GenerationRequest {
+                features: FeatureParams {
+                    pag: Some(
+                        serde_json::from_value::<PagConfig>(serde_json::json!({"scale": 2.0}))
+                            .unwrap(),
+                    ),
+                    ..active.features.clone()
+                },
+                ..active.clone()
+            };
+            assert!(capabilities.resolve_nag(&with_pag).is_err(), "{id}: PAG");
+            for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
+                let bypass = with_nag(Some(4.5), phi, alpha);
+                assert!(
+                    matches!(capabilities.resolve_nag(&bypass), Ok(None)),
+                    "{id}: phi {phi} alpha {alpha} is the ordinary CFG path"
+                );
+                assert!(
+                    gen_core_family::mochi::nag_execution_report(&capabilities, &bypass)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            // The workspace override prices an omitted clip at the default 19 frames on the
+            // route's real capabilities, never refusing it.
+            let price = |frames| {
+                gen_core_family::mochi::mochi_request_nag_workspace_bytes(
+                    &capabilities,
+                    &GenerationRequest {
+                        frames,
+                        ..active.clone()
+                    },
+                )
+            };
+            let omitted = price(None).unwrap();
+            assert!(omitted.is_some(), "{id}");
+            assert_eq!(omitted, price(Some(19)).unwrap(), "{id}");
+            let generator = registry
+                .load(
+                    id,
+                    &LoadSpec::new(WeightsSource::Dir("/nonexistent/mochi".into())),
+                )
+                .unwrap();
+            assert_eq!(
+                generator
+                    .request_nag_workspace_bytes(&GenerationRequest {
+                        frames: None,
+                        ..active.clone()
+                    })
+                    .unwrap(),
+                omitted,
+                "{id}: the generator's override prices through the route's own resolver"
+            );
+            routes += 1;
+        }
+        assert!(routes > 0);
+    }
+
+    /// A NAG request that keeps CFG on fails before any weight access or progress; an admissible one
+    /// passes validation.
+    #[test]
+    fn generator_refuses_nag_with_cfg_before_weight_access() {
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent/mochi".into()));
+        let g = super::provider_registry()
+            .unwrap()
+            .load(super::MODEL_ID, &spec)
+            .unwrap();
+        g.validate(&with_nag(Some(1.0), 4.0, 0.25)).unwrap();
+        let err = g
+            .generate(&with_nag(Some(4.5), 4.0, 0.25), &mut |_| {
+                panic!("progress before the NAG refusal")
+            })
+            .unwrap_err();
+        assert!(
+            matches!(&err, gen_core::Error::Msg(m) | gen_core::Error::Unsupported(m) if m.contains("NAG")),
+            "{err:?}"
+        );
     }
 }

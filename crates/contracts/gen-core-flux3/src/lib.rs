@@ -45,6 +45,7 @@ pub use checkpoint::{checkpoint_tensor_headers, resolve_checkpoint};
 pub use gen_core::flux3::{BASE_MODEL_ID, DISTILLED_MODEL_ID};
 pub mod image_input;
 pub mod layouts;
+pub mod nag;
 pub mod native_convert;
 pub mod packed_gemm;
 pub mod phase_resource;
@@ -141,7 +142,8 @@ pub const FLUX3_NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
 
 /// Normalized Attention Guidance capability of FLUX 3 Image Klein. The distilled flow map has no
 /// CFG, so NAG is always admissible there; the base checkpoint's CFG (default
-/// [`BASE_DEFAULT_GUIDANCE`]) must be off (`guidance == 1.0`).
+/// [`BASE_DEFAULT_GUIDANCE`]) must be off (`guidance == 1.0`). Both backends price a request
+/// against it through [`nag::request_nag_workspace_bytes`], never the request-canvas default.
 pub const fn flux3_nag_capability(flow_map: bool) -> gen_core::NagCapability {
     let cfg_default = if flow_map { 1.0 } else { BASE_DEFAULT_GUIDANCE };
     gen_core::NagCapability::new(cfg_default, 1.0).with_workspace(FLUX3_NAG_WORKSPACE)

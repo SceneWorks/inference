@@ -206,6 +206,12 @@ pub struct IpAdapterSdxl {
 }
 
 impl IpAdapterSdxl {
+    /// The request-wide CLIP window count the conditioner encodes `prompt` and `negative` at
+    /// (tokenizers only), for the NAG price (SW-7522).
+    pub(crate) fn common_window_count(&self, prompt: &str, negative: &str) -> Result<usize> {
+        self.conditioner.common_window_count(prompt, negative)
+    }
+
     /// Load the SDXL backbone + dual-CLIP conditioner + CLIP ViT-H image encoder + IP-Adapter-Plus
     /// Resampler, installing the decoupled-cross-attn K/V pairs into the UNet.
     pub fn load(paths: &IpAdapterSdxlPaths) -> Result<Self> {

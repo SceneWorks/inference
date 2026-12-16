@@ -264,6 +264,10 @@ impl Generator for BoundGenerator {
         self.spec
             .read_prepared_files_unchanged(|| self.inner.request_workspace_bound(req))
     }
+    fn request_nag_workspace_bytes(&self, req: &GenerationRequest) -> Result<Option<u64>> {
+        self.spec
+            .read_prepared_files_unchanged(|| self.inner.request_nag_workspace_bytes(req))
+    }
     fn memory_strategy_safety_check(&self, context: &MemoryRunContext) -> MemorySafetyDecision {
         let decision = self.check_context(context).and_then(|()| {
             self.spec.read_prepared_files_unchanged(|| {

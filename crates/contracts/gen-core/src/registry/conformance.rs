@@ -288,6 +288,12 @@ pub fn model_descriptor_errors(d: &ModelDescriptor) -> Vec<String> {
         if nag.workspace.is_some_and(|w| !w.is_valid()) {
             errs.push(format!("{ctx}: invalid NAG workspace architecture"));
         }
+        if nag.video.is_some_and(|video| !video.is_valid()) {
+            errs.push(format!("{ctx}: invalid NAG video row law"));
+        }
+        if nag.video.is_some() && nag.workspace.is_none() {
+            errs.push(format!("{ctx}: a NAG video row law needs a workspace"));
+        }
         if !nag.cfg_off_guidance.is_finite() || !nag.default_guidance.is_finite() {
             errs.push(format!(
                 "{ctx}: NAG requires finite default and CFG-off guidance"

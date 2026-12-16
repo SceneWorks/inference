@@ -81,12 +81,14 @@ use mlx_gen_wan::{WanBlockStream, WanTransformer};
 
 use crate::config::{BerniniKnobs, Defaults};
 use crate::forward::{
-    guided_velocity, num_momentum_buffers, vit_one_step, GuidanceParams, Mode, PackedForward,
-    Trunk, VitGuidanceParams, VitMode, VitStreams,
+    guided_velocity, nag_conditional_velocity, num_momentum_buffers, vit_nag_velocity,
+    vit_one_step, GuidanceParams, Mode, PackedForward, PackedNag, Trunk, VitGuidanceParams,
+    VitMode, VitStreams,
 };
 use crate::guidance::MomentumBuffer;
 use crate::preprocess::{encode_image, encode_videoclip};
 use crate::{decoded_output_geometry, ProviderVae, PROVIDER_VAE_STRIDE};
+use mlx_gen::gen_core::NagConfig;
 
 pub const MODEL_ID: &str = "bernini_renderer";
 
@@ -149,9 +151,12 @@ pub fn route_renderer() -> RouteRecord {
                 requires_sigma_shift: false,
                 supports_h3_image_sampler: false,
             },
+            // NAG (SW-7522) through the shared Bernini declaration: the packed target rows of the
+            // text cross-attention are guided, every guidance mode collapses to its conditioned pass.
             denoiser: ModelBinding::family_driver(
                 FamilyDriverSpec::new(bernini_stage2_driver_support("bernini_renderer"))
-                    .with_expert_switching(),
+                    .with_expert_switching()
+                    .with_nag(gen_core_family::wan_nag::bernini_nag_capability()),
             ),
             latent_codec: LatentCodecDeclaration {
                 codec_id: Some("wan_z16_vae"),
@@ -314,7 +319,7 @@ pub(crate) fn component_footprint(
 
 /// One expert (high or low) with its prepared per-expert cross-attention K/V for the cond / empty-neg
 /// text contexts (text embedding is per-expert, so K/V is built per expert).
-struct BExpert<'a> {
+pub(crate) struct BExpert<'a> {
     trunk: Trunk<'a>,
     cross_kv_cond: Vec<(Array, Array)>,
     cross_kv_uncond: Vec<(Array, Array)>,
@@ -328,7 +333,7 @@ impl<'a> BExpert<'a> {
     /// (`[B, n, text_len, d]` per block) and are reused across every step and every guidance pass, so
     /// they stay resident deliberately — re-deriving them per window per forward would multiply a
     /// once-per-generate cost by the pass count for no residency saving.
-    fn build(trunk: Trunk<'a>, context: &Array, context_null: &Array) -> Result<Self> {
+    pub(crate) fn build(trunk: Trunk<'a>, context: &Array, context_null: &Array) -> Result<Self> {
         let dit = trunk.dit;
         let cc = dit.embed_text(context)?;
         let cu = dit.embed_text(context_null)?;
@@ -446,6 +451,123 @@ impl BerniniStage2Omegas {
             self.omega_txt.to_bits(),
             self.omega_tgt.map_or(0, f32::to_bits),
         ]
+    }
+}
+
+/// The APG momentum buffers a renderer denoise carries: the collapsed NAG pass (SW-7522) runs no
+/// APG, so it carries none; without NAG each mode keeps its own.
+pub(crate) fn renderer_momentum_buffers(mode: Mode, nag_active: bool) -> usize {
+    if nag_active {
+        0
+    } else {
+        num_momentum_buffers(mode)
+    }
+}
+
+/// The renderer's stage-2 step, what the dual-expert driver calls every step: the mode's guidance
+/// chain over the picked expert's cond / CFG-negative K/V, or under NAG (SW-7522) the fully
+/// conditioned pass guided against that expert's NAG negative K/V (`cross_kv_uncond` holds the
+/// NAG negative caption's K/V then).
+pub(crate) struct RendererForward<'a> {
+    pub(crate) pf: &'a PackedForward,
+    pub(crate) mode: Mode,
+    pub(crate) low: &'a BExpert<'a>,
+    pub(crate) high: &'a BExpert<'a>,
+    pub(crate) videos: &'a [Array],
+    pub(crate) images: &'a [Array],
+    pub(crate) base_g: &'a GuidanceParams,
+    pub(crate) nag: Option<&'a NagConfig>,
+}
+
+impl BerniniStage2Forward for RendererForward<'_> {
+    fn predict_step_velocity(
+        &self,
+        expert: BerniniExpert,
+        latent: &Array,
+        _step: usize,
+        timestep: f32,
+        sigma: f32,
+        omegas: BerniniStage2Omegas,
+        mbufs: &mut [MomentumBuffer],
+    ) -> Result<Array> {
+        let ex = match expert {
+            BerniniExpert::High => self.high,
+            BerniniExpert::Low => self.low,
+        };
+        if let Some(config) = self.nag {
+            // Under NAG `cross_kv_uncond` holds the NAG negative caption's K/V.
+            return nag_conditional_velocity(
+                self.pf,
+                self.mode,
+                ex.trunk,
+                latent,
+                self.videos,
+                self.images,
+                timestep,
+                &ex.cross_kv_cond,
+                PackedNag {
+                    negative_kv: &ex.cross_kv_uncond,
+                    config,
+                },
+            );
+        }
+        let g = omegas.to_guidance(self.base_g);
+        guided_velocity(
+            self.pf,
+            self.mode,
+            ex.trunk,
+            latent,
+            self.videos,
+            self.images,
+            timestep,
+            sigma,
+            &ex.cross_kv_cond,
+            &ex.cross_kv_uncond,
+            &g,
+            mbufs,
+        )
+    }
+}
+
+/// The full route's stage-2 step while NAG is active (SW-7522): the picked expert's fully
+/// conditioned `wvae · wtxt_wvit` pass guided against that expert's own NAG negative K/V.
+pub(crate) struct VitNagForward<'a> {
+    pub(crate) pf: &'a PackedForward,
+    pub(crate) low: &'a BVitNagExpert<'a>,
+    pub(crate) high: &'a BVitNagExpert<'a>,
+    pub(crate) images: &'a [(Array, f64)],
+    pub(crate) videos: &'a [(Array, f64)],
+    pub(crate) nag: &'a NagConfig,
+}
+
+impl BerniniStage2Forward for VitNagForward<'_> {
+    fn predict_step_velocity(
+        &self,
+        expert: BerniniExpert,
+        latent: &Array,
+        _step: usize,
+        timestep: f32,
+        _sigma: f32,
+        _omegas: BerniniStage2Omegas,
+        _mbufs: &mut [MomentumBuffer],
+    ) -> Result<Array> {
+        let ex = match expert {
+            BerniniExpert::High => self.high,
+            BerniniExpert::Low => self.low,
+        };
+        vit_nag_velocity(
+            self.pf,
+            ex.trunk,
+            latent,
+            self.images,
+            self.videos,
+            timestep,
+            &ex.positive,
+            PackedNag {
+                negative_kv: &ex.negative,
+                config: self.nag,
+            },
+        )
     }
 }
 
@@ -782,61 +904,29 @@ fn denoise_bernini(
     base_g: &GuidanceParams,
     omega_scale: f32,
     momentum: f32,
+    nag: Option<&NagConfig>,
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
 ) -> Result<Array> {
     let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let sigmas = compute_sigmas(steps, shift, num_train);
-    mlx_gen::video_execution::sampling(
-        "bernini_renderer",
-        "unipc",
-        "flow_velocity_apg",
-        serde_json::json!({"omega_scale_bits":omega_scale.to_bits(),"guidance":format!("{base_g:?}"),"mode":format!("{mode:?}"),"momentum_bits":momentum.to_bits(),"boundary_bits":boundary.to_bits()}),
-    );
+    match nag {
+        // NAG (SW-7522): the collapsed conditional pass, its own receipt so a NAG-off receipt is
+        // unchanged. The NAG parameters themselves are the request's, receipted as `report.nag`.
+        Some(_) => mlx_gen::video_execution::sampling(
+            "bernini_renderer",
+            "unipc",
+            "flow_velocity_nag",
+            serde_json::json!({"mode":format!("{mode:?}"),"boundary_bits":boundary.to_bits()}),
+        ),
+        None => mlx_gen::video_execution::sampling(
+            "bernini_renderer",
+            "unipc",
+            "flow_velocity_apg",
+            serde_json::json!({"omega_scale_bits":omega_scale.to_bits(),"guidance":format!("{base_g:?}"),"mode":format!("{mode:?}"),"momentum_bits":momentum.to_bits(),"boundary_bits":boundary.to_bits()}),
+        ),
+    }
     mlx_gen::video_execution::schedule("bernini_renderer", &sigmas);
-
-    struct RendererForward<'a> {
-        pf: &'a PackedForward,
-        mode: Mode,
-        low: &'a BExpert<'a>,
-        high: &'a BExpert<'a>,
-        videos: &'a [Array],
-        images: &'a [Array],
-        base_g: &'a GuidanceParams,
-    }
-
-    impl BerniniStage2Forward for RendererForward<'_> {
-        fn predict_step_velocity(
-            &self,
-            expert: BerniniExpert,
-            latent: &Array,
-            _step: usize,
-            timestep: f32,
-            sigma: f32,
-            omegas: BerniniStage2Omegas,
-            mbufs: &mut [MomentumBuffer],
-        ) -> Result<Array> {
-            let ex = match expert {
-                BerniniExpert::High => self.high,
-                BerniniExpert::Low => self.low,
-            };
-            let g = omegas.to_guidance(self.base_g);
-            guided_velocity(
-                self.pf,
-                self.mode,
-                ex.trunk,
-                latent,
-                self.videos,
-                self.images,
-                timestep,
-                sigma,
-                &ex.cross_kv_cond,
-                &ex.cross_kv_uncond,
-                &g,
-                mbufs,
-            )
-        }
-    }
 
     run_bernini_mlx_stage2_driver(
         "bernini_mlx_renderer_stage2_driver",
@@ -847,7 +937,7 @@ fn denoise_bernini(
         init_noise,
         BerniniStage2Omegas::from_guidance(base_g),
         omega_scale,
-        num_momentum_buffers(mode),
+        renderer_momentum_buffers(mode, nag.is_some()),
         momentum,
         cancel,
         on_step,
@@ -859,6 +949,7 @@ fn denoise_bernini(
             videos,
             images,
             base_g,
+            nag,
         },
     )
 }
@@ -1009,6 +1100,96 @@ pub fn denoise_bernini_wvitcfg(
     )
 }
 
+/// One expert (high or low) of the full-Bernini denoise while NAG is active (SW-7522): the prepared
+/// cross-attention K/V of the positive `wtxt_wvit` prompt-embed stream and of its NAG negative. The
+/// other three streams are never built.
+pub struct BVitNagExpert<'a> {
+    trunk: Trunk<'a>,
+    positive: Vec<(Array, Array)>,
+    negative: Vec<(Array, Array)>,
+}
+
+impl<'a> BVitNagExpert<'a> {
+    /// `positive` = `concat_with_zero_init(UMT5(prompt), wtxt_wvit)`, `negative` =
+    /// `concat_with_zero_init(UMT5(nag negative), planner_context(nag stream))`.
+    pub fn build(trunk: Trunk<'a>, positive: &Array, negative: &Array) -> Result<Self> {
+        let dit = trunk.dit;
+        // See `BExpert::build` for why a windowed trunk builds its cross-K/V through the plan.
+        let prep = |s: &Array| -> Result<Vec<(Array, Array)>> {
+            let embedded = dit.embed_text(s)?;
+            match trunk.window {
+                None => dit.prepare_cross_kv(&embedded),
+                Some((stream, plan, cancel)) => {
+                    stream.prepare_cross_kv_windowed(&embedded, plan, cancel)
+                }
+            }
+        };
+        Ok(Self {
+            positive: prep(positive)?,
+            negative: prep(negative)?,
+            trunk,
+        })
+    }
+}
+
+/// The full-Bernini denoise while NAG is active (SW-7522): the same boundary-switched stage-2 driver
+/// as [`denoise_bernini_wvitcfg`], each step one [`vit_nag_velocity`] (the fully conditioned
+/// `wvae · wtxt_wvit` pass with NAG on the packed target rows). No guidance chain and no APG momentum
+/// run, so the omegas only ride along in the driver.
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_bernini_wvit_nag(
+    pf: &PackedForward,
+    mode: VitMode,
+    low: &BVitNagExpert,
+    high: &BVitNagExpert,
+    boundary: f32,
+    num_train: usize,
+    steps: usize,
+    shift: f32,
+    init_noise: &Array,
+    images: &[(Array, f64)],
+    videos: &[(Array, f64)],
+    base_g: &VitGuidanceParams,
+    omega_scale: f32,
+    nag: &NagConfig,
+    cancel: &CancelFlag,
+    on_step: &mut dyn FnMut(usize),
+) -> Result<Array> {
+    let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
+    let sigmas = compute_sigmas(steps, shift, num_train);
+    // The NAG parameters themselves are the request's, receipted as `report.nag`.
+    mlx_gen::video_execution::sampling(
+        "bernini_renderer",
+        "unipc",
+        "flow_velocity_nag",
+        serde_json::json!({"mode":format!("{mode:?}"),"boundary_bits":boundary.to_bits()}),
+    );
+    mlx_gen::video_execution::schedule("bernini_renderer", &sigmas);
+
+    run_bernini_mlx_stage2_driver(
+        "bernini_mlx_vit_nag_stage2_driver",
+        boundary,
+        num_train,
+        steps,
+        shift,
+        init_noise,
+        BerniniStage2Omegas::from_vit(base_g),
+        omega_scale,
+        0,
+        0.0,
+        cancel,
+        on_step,
+        VitNagForward {
+            pf,
+            low,
+            high,
+            images,
+            videos,
+            nag,
+        },
+    )
+}
+
 // Hand-written rather than `mlx_gen::impl_generator!` (sc-18609). That macro emits only
 // `descriptor`/`validate`/`generate`, so a provider using it inherits the `Generator` memory-strategy
 // defaults: contract `None`, a safety check that rejects EVERY optimized strategy, and a request
@@ -1027,6 +1208,22 @@ impl BerniniRenderer {
 }
 
 impl Generator for BerniniRenderer {
+    /// Every entry point attaches the NAG receipt the declared capability derives (as Candle does).
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
+        let output = self.generate(req, on_progress)?;
+        let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
+        report.nag = gen_core_family::wan_nag::bernini_nag_report(
+            &self.descriptor,
+            req,
+            self.render_plan(req)?.steps,
+        )?;
+        Ok(report)
+    }
+
     fn generate_with_execution_report(
         &self,
         req: &mlx_gen::GenerationRequest,
@@ -1046,15 +1243,34 @@ impl Generator for BerniniRenderer {
             exec.validate_admitted_request(req)?;
         }
         mlx_gen::video_execution::complete(self.descriptor(), &req.cancel, || {
-            self.generate_execution_attempt(req, &mut |event| {
+            let output = self.generate_execution_attempt(req, &mut |event| {
                 mlx_gen::video_execution::without_capture(|| on_progress(event));
-            })
-            .map(mlx_gen::gen_core::GenerationReport::from_output)
+            })?;
+            let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
+            report.nag = gen_core_family::wan_nag::bernini_nag_report(
+                &self.descriptor,
+                req,
+                self.render_plan(req)?.steps,
+            )?;
+            Ok(report)
         })
     }
 
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
+    }
+
+    /// SW-7522: the packed source rows ride beside the target, so the shared Bernini law prices
+    /// them; the caller adds this to the peak it admits.
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<u64>> {
+        gen_core_family::wan_nag::bernini_request_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            gen_core_family::wan_nag::BerniniSourceEncode::OutputCanvas,
+            req,
+        )
     }
 
     fn validate(&self, req: &GenerationRequest) -> mlx_gen::gen_core::Result<()> {
@@ -1144,7 +1360,13 @@ impl BerniniRenderer {
         );
         let steps = render_plan.steps;
         let seed = render_plan.seed.unwrap_or(42);
-        let neg = req.negative_prompt.clone().unwrap_or_default();
+        // NAG (SW-7522): resolved through the declared capability, so an active request already ran
+        // CFG off at validation. Under NAG the negative caption is the NAG negative (the collapsed
+        // single pass never reads a CFG negative, so none is encoded); `None` (absent, `phi` 0 or
+        // `alpha` 0) is the unchanged path.
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
+        let cfg_negative = req.negative_prompt.clone().unwrap_or_default();
+        let neg = gen_core_family::wan_nag::bernini_negative_caption(nag, &cfg_negative).to_owned();
 
         // Conditioning split: VideoClip → videos, Reference/MultiReference → images.
         let has_video = req
@@ -1398,6 +1620,7 @@ impl BerniniRenderer {
                 &base_g,
                 render_plan.omega_scale,
                 Defaults::MOMENTUM,
+                nag,
                 &req.cancel,
                 &mut on_step,
             )?
@@ -1450,6 +1673,25 @@ impl BerniniRenderer {
 
 #[cfg(test)]
 mod tests {
+    /// SW-7522: the collapsed NAG pass runs no APG, so a NAG renderer denoise carries no momentum
+    /// buffer; without NAG every mode keeps its own.
+    #[test]
+    fn nag_renderer_denoise_carries_no_momentum() {
+        use super::{renderer_momentum_buffers, Mode};
+        for (mode, buffers) in [
+            (Mode::T2v, 0),
+            (Mode::T2vApg, 1),
+            (Mode::V2v, 0),
+            (Mode::V2vChain, 0),
+            (Mode::V2vApg, 1),
+            (Mode::R2vApg, 2),
+            (Mode::Rv2v, 0),
+        ] {
+            assert_eq!(renderer_momentum_buffers(mode, false), buffers, "{mode:?}");
+            assert_eq!(renderer_momentum_buffers(mode, true), 0, "{mode:?}");
+        }
+    }
+
     #[test]
     fn execution_report_weight_tiers_distinguish_dense_and_affine_defaults() {
         let cfg = tiny_cfg();

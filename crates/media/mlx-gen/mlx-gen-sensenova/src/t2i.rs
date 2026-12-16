@@ -3835,34 +3835,9 @@ fn optimized_scale(v_cond: &Array, v_uncond: &Array) -> Result<f32> {
     Ok(dot / (nrm + 1e-8))
 }
 
-/// `smart_resize` (Qwen2.5-VL, the vendored `utils.smart_resize`): round `height`/`width` to
-/// multiples of `factor` (use `patch·merge = 32`) with total pixels held in `[min_pixels,
-/// max_pixels]`. Returns `(height, width)`.
-pub fn smart_resize(
-    height: i32,
-    width: i32,
-    factor: i32,
-    min_pixels: i64,
-    max_pixels: i64,
-) -> (i32, i32) {
-    let round_by = |n: f64| ((n / factor as f64).round() as i32) * factor;
-    let floor_by = |n: f64| ((n / factor as f64).floor() as i32) * factor;
-    let ceil_by = |n: f64| ((n / factor as f64).ceil() as i32) * factor;
-    let (hf, wf) = (height as f64, width as f64);
-    let mut h_bar = factor.max(round_by(hf));
-    let mut w_bar = factor.max(round_by(wf));
-    let area = (h_bar as i64) * (w_bar as i64);
-    if area > max_pixels {
-        let beta = ((hf * wf) / max_pixels as f64).sqrt();
-        h_bar = factor.max(floor_by(hf / beta));
-        w_bar = factor.max(floor_by(wf / beta));
-    } else if area < min_pixels {
-        let beta = (min_pixels as f64 / (hf * wf)).sqrt();
-        h_bar = ceil_by(hf * beta);
-        w_bar = ceil_by(wf * beta);
-    }
-    (h_bar, w_bar)
-}
+/// `smart_resize` (Qwen2.5-VL, the vendored `utils.smart_resize`), shared with the Candle provider
+/// and the NAG pricing in `gen_core_family::sensenova_u1`, so the encode and the price read one law.
+pub use gen_core_family::sensenova_u1::smart_resize;
 
 /// Standard-normal `[shape]` via Box–Muller over a SplitMix64 stream (deterministic per `seed`).
 fn gaussian(shape: &[i32], seed: u64) -> Result<Array> {
@@ -3895,6 +3870,18 @@ mod tests {
     fn slice(a: &Array) -> Vec<f32> {
         let n = a.shape().iter().product::<i32>();
         a.reshape(&[n]).unwrap().as_slice::<f32>().to_vec()
+    }
+
+    /// The NAG price reads the generation query's template through
+    /// [`gen_core_family::sensenova_u1::QUERY_TEMPLATE_TOKENS`], measured (on the snapshot
+    /// tokenizer, by `candle-gen-sensenova`) on a template of `QUERY_TEMPLATE_BYTES` bytes. A
+    /// template edit fails here until the tokens are re-measured.
+    #[test]
+    fn generation_query_template_is_the_priced_one() {
+        use gen_core_family::sensenova_u1::QUERY_TEMPLATE_BYTES;
+        assert_eq!(generation_query("").len(), QUERY_TEMPLATE_BYTES);
+        let query = generation_query("a cat");
+        assert!(query.contains("<|im_start|>user\na cat<|im_end|>"));
     }
 
     #[test]

@@ -285,6 +285,36 @@ mod tests {
         assert_eq!(production_vision().output_resolution(), 1024);
     }
 
+    /// The NAG price reads the fit the encode runs: on the released processor budget, every
+    /// reference's priced prefix rows are the latent grid `reference_fit` (and so
+    /// `prepare_reference`) lays out, including the 4920-row extreme.
+    #[test]
+    fn the_nag_price_reads_the_encode_fit() {
+        use gen_core_family::qwen_image_2_1::nag::reference_prefix_rows;
+        let vision = production_vision();
+        assert_eq!(vision.output_resolution(), crate::OUTPUT_RESOLUTION);
+        for size in [
+            (640, 480),
+            (1024, 1024),
+            (819, 5),
+            (5, 819),
+            (3000, 2000),
+            (48, 48),
+        ] {
+            let (rw, rh) = reference_fit(size, 0, &vision).unwrap();
+            assert_eq!(
+                u64::from(rw / 16) * u64::from(rh / 16),
+                reference_prefix_rows(size, crate::OUTPUT_RESOLUTION).unwrap(),
+                "{size:?}"
+            );
+        }
+        let prepared = prepare_reference(&opaque(640, 480), 0, &vision, &Device::Cpu).unwrap();
+        assert_eq!(
+            prepared.latent_tokens() as u64,
+            reference_prefix_rows((640, 480), crate::OUTPUT_RESOLUTION).unwrap()
+        );
+    }
+
     #[test]
     fn a_reference_binds_four_latent_tokens_per_vision_slot() {
         let vision = production_vision();

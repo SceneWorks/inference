@@ -13,6 +13,12 @@ pub(crate) fn validate_request(caps: &Capabilities, req: &GenerationRequest) -> 
         return Err(Error::Msg(format!("{MODEL_ID}: prompt must not be empty")));
     }
     caps.validate_request(MODEL_ID, req)?;
+    // SW-7522: NAG runs the dense shared attention; Veda's sparse kernels have no NAG branch.
+    gen_core_h3::h3_image_nag::refuse_video_nag_with_veda(
+        MODEL_ID,
+        req,
+        caps.resolve_nag(req)?.is_some(),
+    )?;
     if let Some(steps) = req.steps {
         if steps == 0 || steps > MAX_STEPS {
             return Err(Error::Msg(format!(

@@ -378,6 +378,31 @@ impl ImageRequestRows {
     }
 }
 
+/// The Generator's `request_nag_workspace_bytes` (SW-7522): the NAG bytes [`estimate`] adds to its
+/// largest phase, denoise, at the rows `req` renders (the generation canvas, each reference's own
+/// VAE copy, every RefMod slot). The caller's predicted peak is NAG-off — `MemoryGeometry` carries
+/// no negative caption — so the whole increment is reported. `None` for NAG absent, `phi` 0 or
+/// `alpha` 0, before the request's geometry is read.
+pub fn request_nag_workspace_bytes(
+    capabilities: &gen_core::Capabilities,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<u64>> {
+    let Some(config) = capabilities.resolve_nag(req)? else {
+        return Ok(None);
+    };
+    if !config.is_active() {
+        return Ok(None);
+    }
+    let rows = ImageRequestRows::of(&ImageRequestShape::from_request(req)?);
+    Ok(Some(gen_core_h3::h3_image_nag::image_nag_workspace_bytes(
+        rows.canvas,
+        rows.text_rows,
+        rows.negative_rows,
+        rows.negative_prompt_rows,
+        rows.slot_rows(),
+    )))
+}
+
 /// The text encoder's shape, read from its own `config.json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TeDims {
@@ -1982,7 +2007,7 @@ mod tests {
     #[test]
     fn nag_rows_are_priced_and_an_inactive_config_prices_nothing() {
         use gen_core::{Image, NagConfig};
-        let shape = |references: usize, phi: Option<f32>| {
+        let request = |references: usize, phi: Option<f32>| {
             let image = Image {
                 width: 1024,
                 height: 1024,
@@ -2002,7 +2027,17 @@ mod tests {
                 phi,
                 ..Default::default()
             });
-            ImageRequestShape::from_request(&req).unwrap()
+            req
+        };
+        let shape = |references: usize, phi: Option<f32>| {
+            ImageRequestShape::from_request(&request(references, phi)).unwrap()
+        };
+        let capabilities = gen_core::Capabilities {
+            nag: Some(candle_gen::gen_core::h3_image::minimax_h3_image_nag_capability()),
+            ..Default::default()
+        };
+        let seam = |references: usize, phi: Option<f32>| {
+            request_nag_workspace_bytes(&capabilities, &request(references, phi)).unwrap()
         };
         let c = contract(LoadShape::DeferredMaterialization);
         let facts = shipped_scale_facts(0);
@@ -2041,6 +2076,11 @@ mod tests {
                 assert_eq!(a.device_bytes, b.device_bytes + added, "{:?}", a.phase);
                 assert_eq!(a.host_bytes, b.host_bytes, "{:?}", a.phase);
             }
+            // The Generator seam reports exactly the largest phase increment (denoise), at the
+            // 2048 x 2048 canvas rendered for a 1024 x 1024 request; NAG off reports nothing.
+            assert_eq!(seam(references, Some(4.0)), Some(context + workspace));
+            assert_eq!(seam(references, Some(0.0)), None);
+            assert_eq!(seam(references, None), None);
         }
     }
 }

@@ -1596,6 +1596,18 @@ impl Generator for MiniMaxH3Image {
         validate_image_request(&self.descriptor, req)
     }
 
+    /// SW-7522: the caller's peak is NAG-off (its geometry carries no negative caption), so this is
+    /// the whole NAG increment the provider's own estimate adds, at the canvas and slots it renders.
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> candle_gen::gen_core::Result<Option<u64>> {
+        crate::image_memory_strategy::admission::request_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            req,
+        )
+    }
+
     fn memory_strategy_contract(&self) -> Option<&MemoryProviderContract> {
         Some(&self.contract)
     }

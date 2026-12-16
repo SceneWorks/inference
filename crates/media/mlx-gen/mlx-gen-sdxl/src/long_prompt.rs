@@ -217,6 +217,17 @@ impl ChunkedTokens {
 }
 
 impl ClipBpeTokenizer {
+    /// The request-wide window count [`Self::tokenize_windows`] splits `prompt` and the optional
+    /// second row into: the max over both rows of the chunk law, never fewer than one. Host-only
+    /// (no array); [`crate::conditioning_window_count`] and the NAG price (SW-7522) read it.
+    pub fn window_count(&self, prompt: &str, negative: Option<&str>) -> Result<usize> {
+        let mut rows = vec![self.tokenize(prompt)?];
+        if let Some(neg) = negative {
+            rows.push(self.tokenize(neg)?);
+        }
+        Ok(common_chunks(&ChunkPlan::from_tokenizer(self)?, &rows))
+    }
+
     /// Tokenize a CFG batch into CLIP windows (sc-20528): one row for the prompt, plus (when
     /// `negative` is `Some`) a second row, each split into `window - 2`-token pieces re-wrapped in
     /// `BOS … EOS` and padded to the full window, all rows aligned to one request-wide window count.

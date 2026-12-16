@@ -28677,6 +28677,222 @@
     "package": "candle-gen-bernini",
     "target": "candle_gen_bernini",
     "target_kind": "lib",
+    "fqn": "forward::tests::nag_streamed_blocks_match_the_resident_dit",
+    "source": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_bernini",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-fixed CPU tiny/committed learned module, retained projection, encoder, model, training or explicitly CPU real-weight parity; crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_streamed_blocks_match_the_resident_dit",
+    "configuration_source": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_streamed_blocks_match_the_resident_dit",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_streamed_blocks_match_the_resident_dit/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_streamed_blocks_match_the_resident_dit",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-bernini",
+    "target": "candle_gen_bernini",
+    "target_kind": "lib",
+    "fqn": "forward::tests::nag_stage2_steps_read_each_experts_own_negative",
+    "source": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_bernini",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-fixed CPU tiny/committed learned module, retained projection, encoder, model, training or explicitly CPU real-weight parity; crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_stage2_steps_read_each_experts_own_negative",
+    "configuration_source": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_stage2_steps_read_each_experts_own_negative",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_stage2_steps_read_each_experts_own_negative/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_stage2_steps_read_each_experts_own_negative",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-bernini",
+    "target": "candle_gen_bernini",
+    "target_kind": "lib",
+    "fqn": "forward::tests::nag_collapses_every_bernini_mode_to_the_guided_conditional_pass",
+    "source": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_bernini",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-fixed CPU tiny/committed learned module, retained projection, encoder, model, training or explicitly CPU real-weight parity; crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_collapses_every_bernini_mode_to_the_guided_conditional_pass",
+    "configuration_source": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_collapses_every_bernini_mode_to_the_guided_conditional_pass",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_collapses_every_bernini_mode_to_the_guided_conditional_pass/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_collapses_every_bernini_mode_to_the_guided_conditional_pass",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-bernini",
+    "target": "candle_gen_bernini",
+    "target_kind": "lib",
+    "fqn": "forward::tests::nag_guides_only_the_target_rows_of_a_bernini_image_packed_forward",
+    "source": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_bernini",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-fixed CPU tiny/committed learned module, retained projection, encoder, model, training or explicitly CPU real-weight parity; crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_guides_only_the_target_rows_of_a_bernini_image_packed_forward",
+    "configuration_source": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_guides_only_the_target_rows_of_a_bernini_image_packed_forward",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_guides_only_the_target_rows_of_a_bernini_image_packed_forward/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs::forward::tests::nag_guides_only_the_target_rows_of_a_bernini_image_packed_forward",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-bernini",
+    "target": "candle_gen_bernini",
+    "target_kind": "lib",
     "fqn": "forward::tests::v2v_apg_momentum_persists_across_steps",
     "source": "crates/media/candle-gen/candle-gen-bernini/src/forward.rs",
     "cargo_target_metadata": {
@@ -84502,6 +84718,114 @@
     }
   },
   {
+    "package": "candle-gen-ltx",
+    "target": "candle_gen_ltx",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::video_text_nag_guides_only_generated_video_rows_not_audio_or_conditioning",
+    "source": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_ltx",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny synthetic LTX-2.5 AudioVideo DiT (1 block, 12-wide) with a conditioned video token state (first frame, generated rows, appended control clip, generated-keyframe slot), random positive/negative video contexts and a linear two-branch NAG oracle; crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::video_text_nag_guides_only_generated_video_rows_not_audio_or_conditioning",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::video_text_nag_guides_only_generated_video_rows_not_audio_or_conditioning",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::video_text_nag_guides_only_generated_video_rows_not_audio_or_conditioning/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::video_text_nag_guides_only_generated_video_rows_not_audio_or_conditioning",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-ltx",
+    "target": "candle_gen_ltx",
+    "target_kind": "lib",
+    "fqn": "pipeline::tests::nag_samplers_guide_generated_rows_and_bypass_exactly",
+    "source": "crates/media/candle-gen/candle-gen-ltx/src/pipeline.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_ltx",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny synthetic LTX-2.3 AudioVideo DiT (1 block, 12-wide, production 128-wide audio latent) driven by the conditioned Euler and rectified-flow ancestral samplers with and without NAG; crates/media/candle-gen/candle-gen-ltx/src/pipeline.rs::pipeline::tests::nag_samplers_guide_generated_rows_and_bypass_exactly",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/src/pipeline.rs::pipeline::tests::nag_samplers_guide_generated_rows_and_bypass_exactly",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/pipeline.rs::pipeline::tests::nag_samplers_guide_generated_rows_and_bypass_exactly/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/pipeline.rs::pipeline::tests::nag_samplers_guide_generated_rows_and_bypass_exactly",
+      "requirements": []
+    }
+  },
+  {
     "package": "candle-gen-minimax-h3",
     "target": "candle_gen_minimax_h3",
     "target_kind": "lib",
@@ -85847,6 +86171,60 @@
     "package": "candle-gen-minimax-h3",
     "target": "candle_gen_minimax_h3",
     "target_kind": "lib",
+    "fqn": "dit::model::video_nag_tests::joint_dit_nag_guides_only_the_generated_video_against_a_two_branch_oracle",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/dit/video_nag_tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny audio+video DiT (feed-forward output zeroed in memory) + synthetic in-code captions and media rows; t2va, first/last-keyframe and native-reference packings, precomputed and resident AdaLN; crates/media/candle-gen/candle-gen-minimax-h3/src/dit/video_nag_tests.rs::dit::model::video_nag_tests::joint_dit_nag_guides_only_the_generated_video_against_a_two_branch_oracle",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/dit/video_nag_tests.rs::dit::model::video_nag_tests::joint_dit_nag_guides_only_the_generated_video_against_a_two_branch_oracle",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/dit/video_nag_tests.rs::dit::model::video_nag_tests::joint_dit_nag_guides_only_the_generated_video_against_a_two_branch_oracle/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/dit/video_nag_tests.rs::dit::model::video_nag_tests::joint_dit_nag_guides_only_the_generated_video_against_a_two_branch_oracle",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "candle_gen_minimax_h3",
+    "target_kind": "lib",
     "fqn": "dit::model::warm_tests::one_prepared_image_dit_serves_every_adapter_stack_and_mode",
     "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/dit/warm_tests.rs",
     "cargo_target_metadata": {
@@ -86570,6 +86948,60 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::refmods_compose_with_first_last_keyframes_through_the_provider",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "candle_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::video_nag_through_the_provider_is_bit_identical_off_and_guides_every_route",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT + fixture conditioner (positive and NAG negative contexts)/VAE/audio encoders/decoders + synthetic in-code keyframe images, reference image, reference clip with soundtrack and reference audio; crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::video_nag_through_the_provider_is_bit_identical_off_and_guides_every_route",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::video_nag_through_the_provider_is_bit_identical_off_and_guides_every_route",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::video_nag_through_the_provider_is_bit_identical_off_and_guides_every_route/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::video_nag_through_the_provider_is_bit_identical_off_and_guides_every_route",
       "requirements": []
     }
   },
@@ -98654,6 +99086,114 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-mochi/src/transformer.rs::transformer::tests::resident_vs_optimized_s_d_a_t_parity",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-mochi",
+    "target": "candle_gen_mochi",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::nag_block_guides_only_video_rows",
+    "source": "crates/media/candle-gen/candle-gen-mochi/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_mochi",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic causal conv/DiT/VAE and packed/dense learned Linear seam fixtures; crates/media/candle-gen/candle-gen-mochi/src/transformer.rs::transformer::tests::nag_block_guides_only_video_rows",
+    "configuration_source": "crates/media/candle-gen/candle-gen-mochi/src/transformer.rs::transformer::tests::nag_block_guides_only_video_rows",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-mochi/src/transformer.rs::transformer::tests::nag_block_guides_only_video_rows/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-mochi/src/transformer.rs::transformer::tests::nag_block_guides_only_video_rows",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-mochi",
+    "target": "candle_gen_mochi",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::nag_denoise_is_one_guided_pass_and_zero_controls_are_nag_off",
+    "source": "crates/media/candle-gen/candle-gen-mochi/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_mochi",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic causal conv/DiT/VAE and packed/dense learned Linear seam fixtures; crates/media/candle-gen/candle-gen-mochi/src/transformer.rs::transformer::tests::nag_denoise_is_one_guided_pass_and_zero_controls_are_nag_off",
+    "configuration_source": "crates/media/candle-gen/candle-gen-mochi/src/transformer.rs::transformer::tests::nag_denoise_is_one_guided_pass_and_zero_controls_are_nag_off",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-mochi/src/transformer.rs::transformer::tests::nag_denoise_is_one_guided_pass_and_zero_controls_are_nag_off/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-mochi/src/transformer.rs::transformer::tests::nag_denoise_is_one_guided_pass_and_zero_controls_are_nag_off",
       "requirements": []
     }
   },
@@ -120683,6 +121223,60 @@
           "scope": "case"
         }
       ]
+    }
+  },
+  {
+    "package": "candle-gen-scail2",
+    "target": "candle_gen_scail2",
+    "target_kind": "lib",
+    "fqn": "model::tests::nag_guides_only_the_generated_video_tokens_of_the_text_cross_attention",
+    "source": "crates/media/candle-gen/candle-gen-scail2/src/model.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_scail2",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny synthetic two-block q8-packed SCAIL-2 DiT (64-wide) with random captions, CLIP features, reference/pose latents, a clean-history window, resident and one-block streamed stacks and a linear two-branch NAG oracle; crates/media/candle-gen/candle-gen-scail2/src/model.rs::model::tests::nag_guides_only_the_generated_video_tokens_of_the_text_cross_attention",
+    "configuration_source": "crates/media/candle-gen/candle-gen-scail2/src/model.rs::model::tests::nag_guides_only_the_generated_video_tokens_of_the_text_cross_attention",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-scail2/src/model.rs::model::tests::nag_guides_only_the_generated_video_tokens_of_the_text_cross_attention/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-scail2/src/model.rs::model::tests::nag_guides_only_the_generated_video_tokens_of_the_text_cross_attention",
+      "requirements": []
     }
   },
   {
@@ -144753,6 +145347,276 @@
           "scope": "case"
         }
       ]
+    }
+  },
+  {
+    "package": "candle-gen-wan",
+    "target": "candle_gen_wan",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::nag_guides_only_target_video_rows_of_the_text_cross_attention",
+    "source": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny synthetic two-block Wan DiT (16-wide, z16) with random positive and negative captions, a pinned conditioning frame, resident and one-block streamed stacks and a linear two-branch NAG oracle; crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::nag_guides_only_target_video_rows_of_the_text_cross_attention",
+    "configuration_source": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::nag_guides_only_target_video_rows_of_the_text_cross_attention",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::nag_guides_only_target_video_rows_of_the_text_cross_attention/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::nag_guides_only_target_video_rows_of_the_text_cross_attention",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-wan",
+    "target": "candle_gen_wan",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::nag_guides_only_the_packed_target_rows_of_forward_packed",
+    "source": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny synthetic two-block Wan DiT (16-wide, z16) with random positive and negative captions, a pinned conditioning frame, resident and one-block streamed stacks and a linear two-branch NAG oracle; crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::nag_guides_only_the_packed_target_rows_of_forward_packed",
+    "configuration_source": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::nag_guides_only_the_packed_target_rows_of_forward_packed",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::nag_guides_only_the_packed_target_rows_of_forward_packed/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::tests::nag_guides_only_the_packed_target_rows_of_forward_packed",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-wan",
+    "target": "candle_gen_wan",
+    "target_kind": "lib",
+    "fqn": "tests::ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical",
+    "source": "crates/media/candle-gen/candle-gen-wan/src/lib.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny synthetic two-block Wan DiT through the TI2V-5B provider denoise (two euler steps) with a pinned reference frame and NAG resolved from the route capability; crates/media/candle-gen/candle-gen-wan/src/lib.rs::tests::ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical",
+    "configuration_source": "crates/media/candle-gen/candle-gen-wan/src/lib.rs::tests::ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/src/lib.rs::tests::ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-wan/src/lib.rs::tests::ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-wan",
+    "target": "candle_gen_wan",
+    "target_kind": "lib",
+    "fqn": "wan14b::tests::a14b_nag_follows_the_expert_switch_and_off_is_bit_identical",
+    "source": "crates/media/candle-gen/candle-gen-wan/src/wan14b.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU two tiny synthetic Wan DiT experts (independent random weights) through the A14B provider expert slices (four euler steps, switch at step 2) with per-expert NAG projections; crates/media/candle-gen/candle-gen-wan/src/wan14b.rs::wan14b::tests::a14b_nag_follows_the_expert_switch_and_off_is_bit_identical",
+    "configuration_source": "crates/media/candle-gen/candle-gen-wan/src/wan14b.rs::wan14b::tests::a14b_nag_follows_the_expert_switch_and_off_is_bit_identical",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/src/wan14b.rs::wan14b::tests::a14b_nag_follows_the_expert_switch_and_off_is_bit_identical/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-wan/src/wan14b.rs::wan14b::tests::a14b_nag_follows_the_expert_switch_and_off_is_bit_identical",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-wan",
+    "target": "candle_gen_wan",
+    "target_kind": "lib",
+    "fqn": "vace::tests::vace_nag_guides_the_base_stack_and_leaves_control_and_references_unguided",
+    "source": "crates/media/candle-gen/candle-gen-wan/src/vace.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU tiny synthetic two-block Wan-VACE DiT with a two-block control stack, a prepended reference frame, resident and one-block streamed stacks and random captions; crates/media/candle-gen/candle-gen-wan/src/vace.rs::vace::tests::vace_nag_guides_the_base_stack_and_leaves_control_and_references_unguided",
+    "configuration_source": "crates/media/candle-gen/candle-gen-wan/src/vace.rs::vace::tests::vace_nag_guides_the_base_stack_and_leaves_control_and_references_unguided",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/src/vace.rs::vace::tests::vace_nag_guides_the_base_stack_and_leaves_control_and_references_unguided/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-wan/src/vace.rs::vace::tests::vace_nag_guides_the_base_stack_and_leaves_control_and_references_unguided",
+      "requirements": []
     }
   },
   {
@@ -183636,6 +184500,126 @@
     "package": "mlx-gen-bernini",
     "target": "mlx_gen_bernini",
     "target_kind": "lib",
+    "fqn": "forward::tests::nag_collapses_every_bernini_mode_to_the_guided_conditional_pass",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "s5_low.safetensors",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_bernini",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-bernini/src/forward.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-bernini/src/forward.rs::forward::tests::nag_collapses_every_bernini_mode_to_the_guided_conditional_pass; positive source lineage from own candidate+case scan",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-bernini",
+    "target": "mlx_gen_bernini",
+    "target_kind": "lib",
+    "fqn": "forward::tests::nag_guides_only_the_target_rows_of_a_bernini_image_packed_forward",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "s5_low.safetensors",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_bernini",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-bernini/src/forward.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-bernini/src/forward.rs::forward::tests::nag_guides_only_the_target_rows_of_a_bernini_image_packed_forward; positive source lineage from own candidate+case scan",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-bernini",
+    "target": "mlx_gen_bernini",
+    "target_kind": "lib",
+    "fqn": "forward::tests::nag_windowed_trunk_matches_the_resident_trunk",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "s5_low.safetensors",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_bernini",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-bernini/src/forward.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-bernini/src/forward.rs::forward::tests::nag_windowed_trunk_matches_the_resident_trunk; positive source lineage from own candidate+case scan",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-bernini",
+    "target": "mlx_gen_bernini",
+    "target_kind": "lib",
+    "fqn": "forward::tests::nag_stage2_steps_read_each_experts_own_negative",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "s5_low.safetensors",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_bernini",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-bernini/src/forward.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-bernini/src/forward.rs::forward::tests::nag_stage2_steps_read_each_experts_own_negative; positive source lineage from own candidate+case scan",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-bernini",
+    "target": "mlx_gen_bernini",
+    "target_kind": "lib",
     "fqn": "forward::tests::vae_txt_vit_dispatch_matches_manual",
     "execution_role": "direct",
     "backend": "mlx",
@@ -221351,6 +222335,105 @@
     }
   },
   {
+    "package": "mlx-gen-krea-realtime",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "causal_forward::nag_cached_chunked_matches_uncached_full_forward",
+    "source": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/causal_forward.rs",
+    "fixture_identity": "synthetic tiny Krea Realtime causal DiT (dim 64, 2 layers) with synthetic positive/negative UMT5 contexts: SW-7522 NAG through the cached chunked causal path vs one uncached guided pass under the block-causal mask (velocity + committed K/V), and guided vs unguided; crates/media/mlx-gen/mlx-gen-krea-realtime/tests/causal_forward.rs::causal_forward::nag_cached_chunked_matches_uncached_full_forward",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/causal_forward.rs::causal_forward::nag_cached_chunked_matches_uncached_full_forward",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/causal_forward.rs::causal_forward::nag_cached_chunked_matches_uncached_full_forward",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-gen-krea-realtime",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "ar_generate::nag_off_is_bit_identical_on_the_cached_ar_path",
+    "source": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/ar_generate.rs",
+    "fixture_identity": "synthetic tiny Krea Realtime causal DiT AR loop: SW-7522 NAG phi 0 and alpha 0 bit-identical latents and committed KV cache vs no NAG; active NAG changes both; crates/media/mlx-gen/mlx-gen-krea-realtime/tests/ar_generate.rs::ar_generate::nag_off_is_bit_identical_on_the_cached_ar_path",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/ar_generate.rs::ar_generate::nag_off_is_bit_identical_on_the_cached_ar_path",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/ar_generate.rs::ar_generate::nag_off_is_bit_identical_on_the_cached_ar_path",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "mlx-gen-krea-realtime",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "ar_generate::nag_guides_generated_tokens_but_not_the_warmed_reference",
+    "source": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/ar_generate.rs",
+    "fixture_identity": "synthetic tiny Krea Realtime causal DiT i2v AR loop: SW-7522 NAG leaves the warmed reference frame K/V bit-identical and guides only the generated chunks; crates/media/mlx-gen/mlx-gen-krea-realtime/tests/ar_generate.rs::ar_generate::nag_guides_generated_tokens_but_not_the_warmed_reference",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/ar_generate.rs::ar_generate::nag_guides_generated_tokens_but_not_the_warmed_reference",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea-realtime/tests/ar_generate.rs::ar_generate::nag_guides_generated_tokens_but_not_the_warmed_reference",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
     "package": "mlx-gen-ltx",
     "target": "integration",
     "target_kind": "test",
@@ -230658,6 +231741,66 @@
     }
   },
   {
+    "package": "mlx-gen-ltx",
+    "target": "mlx_gen_ltx",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::video_text_nag_guides_only_generated_video_rows_not_audio_or_conditioning",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "MLX tiny synthetic LTX-2.5 AudioVideo DiT (1 block, 12-wide, deterministic in-code weights) with a conditioned video token state (first frame, generated rows, appended control clip, generated-keyframe slot), synthetic positive/negative video contexts and a linear two-branch NAG oracle; crates/media/mlx-gen/mlx-gen-ltx/src/transformer/tests.rs::transformer::tests::video_text_nag_guides_only_generated_video_rows_not_audio_or_conditioning",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_ltx",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-ltx/src/transformer/tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ltx/src/transformer/tests.rs::transformer::tests::video_text_nag_guides_only_generated_video_rows_not_audio_or_conditioning"
+    }
+  },
+  {
+    "package": "mlx-gen-ltx",
+    "target": "mlx_gen_ltx",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::nag_samplers_guide_generated_rows_and_bypass_exactly",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "MLX tiny synthetic LTX-2.5 AudioVideo DiT (1 block, 12-wide, deterministic in-code weights) driven through the distilled token Euler and the RF-ancestral DFR tile sampler over a conditioned token state with synthetic positive/negative video contexts; crates/media/mlx-gen/mlx-gen-ltx/src/transformer/tests.rs::transformer::tests::nag_samplers_guide_generated_rows_and_bypass_exactly",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_ltx",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-ltx/src/transformer/tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ltx/src/transformer/tests.rs::transformer::tests::nag_samplers_guide_generated_rows_and_bypass_exactly"
+    }
+  },
+  {
     "package": "mlx-gen-minimax-h3",
     "target": "integration",
     "target_kind": "test",
@@ -238516,6 +239659,66 @@
     "package": "mlx-gen-minimax-h3",
     "target": "mlx_gen_minimax_h3",
     "target_kind": "lib",
+    "fqn": "dit::model::video_nag_tests::joint_dit_nag_guides_only_the_generated_video_against_a_two_branch_oracle",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny audio+video DiT (veda_fixture, feed-forward output zeroed) + synthetic in-code caption/latent arrays; text-only, first/last-keyframe and native-reference packings under both AdaLN residencies",
+    "configuration_source": "body-local construction",
+    "output_contract": "end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/dit/video_nag_tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/dit/video_nag_tests.rs::dit::model::video_nag_tests::joint_dit_nag_guides_only_the_generated_video_against_a_two_branch_oracle"
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "mlx_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::video_nag_through_the_provider_is_bit_identical_off_and_guides_every_route",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT (veda_fixture) + fixture conditioner/VAE/audio encoders/decoders + synthetic in-code keyframe images, RefMod latents, reference clip/image/audio",
+    "configuration_source": "body-local construction",
+    "output_contract": "end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs::model::tests::video_nag_through_the_provider_is_bit_identical_off_and_guides_every_route"
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "mlx_gen_minimax_h3",
+    "target_kind": "lib",
     "fqn": "h3_image::dit::tests::image_denoiser_pag_perturbs_only_generated_suffix_across_tiers_adapters_adaln_and_stream",
     "execution_role": "direct",
     "backend": "mlx",
@@ -241295,6 +242498,68 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/mlx-gen/mlx-gen-mochi/src/transformer.rs::transformer::tests::resident_vs_optimized_s_d_a_t_parity",
+      "requirements": []
+    },
+    "required_environment": []
+  },
+  {
+    "package": "mlx-gen-mochi",
+    "target": "mlx_gen_mochi",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::nag_block_guides_only_video_rows",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic in-code arrays",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_mochi",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-mochi/src/transformer.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-mochi/src/transformer.rs::transformer::tests::nag_block_guides_only_video_rows",
+      "requirements": []
+    },
+    "required_environment": []
+  },
+  {
+    "package": "mlx-gen-mochi",
+    "target": "mlx_gen_mochi",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::nag_denoise_is_one_guided_pass_and_zero_controls_are_nag_off",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "synthetic in-code arrays",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_mochi",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-mochi/src/transformer.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-mochi/src/transformer.rs::transformer::tests::nag_denoise_is_one_guided_pass_and_zero_controls_are_nag_off",
       "requirements": []
     },
     "required_environment": []
@@ -265812,6 +267077,36 @@
       "fixture_kind": "source-defined",
       "requirements": [],
       "source_identity": "crates/media/mlx-gen/mlx-gen-scail2/src/model.rs::model::tests::resident_and_sdat_deferred_chunked_video_forward_match@3a218bff0d31a122264504a10e9729bf8f8c0fcfc2d67c3640615f252628deb8"
+    }
+  },
+  {
+    "package": "mlx-gen-scail2",
+    "target": "mlx_gen_scail2",
+    "target_kind": "lib",
+    "fqn": "model::tests::nag_guides_only_the_generated_video_tokens_of_the_text_cross_attention",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Seeded synthetic two-block SCAIL-2 DiT (64-wide) written to a temp safetensors file, with random captions, CLIP features, reference/pose latents, a clean-history window, row-blocked queries, resident and one-block streamed stacks and a linear two-branch NAG oracle; crates/media/mlx-gen/mlx-gen-scail2/src/model.rs::model::tests::nag_guides_only_the_generated_video_tokens_of_the_text_cross_attention",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_scail2",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-scail2/src/model.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-scail2/src/model.rs::model::tests::nag_guides_only_the_generated_video_tokens_of_the_text_cross_attention"
     }
   },
   {
@@ -293205,6 +294500,156 @@
       "fixture_kind": "source-defined",
       "requirements": [],
       "source_identity": "crates/media/mlx-gen/mlx-gen-wan/src/vae.rs::vae::tests::tiled_decode_releases_its_pool_and_bounds_its_peak@14a22b54dcc29091fe44813e229ea00387180274a00e2e42492c3bda511f0570"
+    }
+  },
+  {
+    "package": "mlx-gen-wan",
+    "target": "mlx_gen_wan",
+    "target_kind": "lib",
+    "fqn": "transformer::nag_tests::nag_guides_only_target_video_rows_of_the_text_cross_attention",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Committed tiny 2-block Wan fixture (tests/fixtures/s5_low.safetensors) with seeded synthetic captions, hidden states and a two-frame latent; resident, per-token and one-block streamed stacks and a linear two-branch NAG oracle; crates/media/mlx-gen/mlx-gen-wan/src/transformer_nag_tests.rs::transformer::nag_tests::nag_guides_only_target_video_rows_of_the_text_cross_attention",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-wan/src/transformer_nag_tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-wan/src/transformer_nag_tests.rs::transformer::nag_tests::nag_guides_only_target_video_rows_of_the_text_cross_attention"
+    }
+  },
+  {
+    "package": "mlx-gen-wan",
+    "target": "mlx_gen_wan",
+    "target_kind": "lib",
+    "fqn": "transformer::nag_tests::nag_guides_only_the_packed_target_rows_of_forward_packed",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Committed tiny 2-block Wan fixture (tests/fixtures/s5_low.safetensors) with seeded synthetic captions, hidden states and a packed one-frame source plus one-frame target; resident, one-block, attached-stream and windowed packed stacks and a linear two-branch NAG oracle; crates/media/mlx-gen/mlx-gen-wan/src/transformer_nag_tests.rs::transformer::nag_tests::nag_guides_only_the_packed_target_rows_of_forward_packed",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-wan/src/transformer_nag_tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-wan/src/transformer_nag_tests.rs::transformer::nag_tests::nag_guides_only_the_packed_target_rows_of_forward_packed"
+    }
+  },
+  {
+    "package": "mlx-gen-wan",
+    "target": "mlx_gen_wan",
+    "target_kind": "lib",
+    "fqn": "pipeline::nag_tests::ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Committed tiny 2-block Wan fixture (tests/fixtures/s5_low.safetensors) through the TI2V mask-blend and dense denoise loops (three euler steps) with a pinned first frame and NAG resolved from the route capability; crates/media/mlx-gen/mlx-gen-wan/src/pipeline/nag_tests.rs::pipeline::nag_tests::ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-wan/src/pipeline/nag_tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-wan/src/pipeline/nag_tests.rs::pipeline::nag_tests::ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical"
+    }
+  },
+  {
+    "package": "mlx-gen-wan",
+    "target": "mlx_gen_wan",
+    "target_kind": "lib",
+    "fqn": "pipeline::nag_tests::a14b_nag_follows_the_expert_switch_and_off_is_bit_identical",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Committed tiny 2-block Wan expert fixtures (tests/fixtures/s5_high.safetensors, s5_low.safetensors) through the A14B expert slices and MoE entry (four euler steps, switch at step 2) with per-expert NAG projections; crates/media/mlx-gen/mlx-gen-wan/src/pipeline/nag_tests.rs::pipeline::nag_tests::a14b_nag_follows_the_expert_switch_and_off_is_bit_identical",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-wan/src/pipeline/nag_tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-wan/src/pipeline/nag_tests.rs::pipeline::nag_tests::a14b_nag_follows_the_expert_switch_and_off_is_bit_identical"
+    }
+  },
+  {
+    "package": "mlx-gen-wan",
+    "target": "mlx_gen_wan",
+    "target_kind": "lib",
+    "fqn": "vace::tests::vace_nag_guides_the_base_stack_and_leaves_control_and_references_unguided",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Committed tiny Wan-VACE fixture (tests/fixtures/wanvace_transformer_golden.safetensors, f32) with a seeded negative caption and a reference frame through the VACE forward, VACE and VACE-Fun denoise loops; crates/media/mlx-gen/mlx-gen-wan/src/vace.rs::vace::tests::vace_nag_guides_the_base_stack_and_leaves_control_and_references_unguided",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-wan/src/vace.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-wan/src/vace.rs::vace::tests::vace_nag_guides_the_base_stack_and_leaves_control_and_references_unguided"
     }
   },
   {

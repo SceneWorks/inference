@@ -29,6 +29,14 @@ pub(crate) fn attend(
     policy: AttnPolicy<'_>,
 ) -> Result<Tensor> {
     check(nag, inputs, policy)?;
+    if nag.layout.query_ranges(NagBranch::Negative).is_empty() {
+        // A query window without a guided row ([`NagLayout::query_window`]): every row is the
+        // positive result, and the negative branch has nothing to attend.
+        if policy.is_cancelled() {
+            return Err(CandleError::Canceled);
+        }
+        return Branch::gather(nag.layout, NagBranch::Positive, inputs)?.attend(policy);
+    }
     let _exact = exact_if_branches_differ(nag.layout, inputs, policy)?;
     let attend_branch = |branch| -> Result<Tensor> {
         if policy.is_cancelled() {
@@ -958,6 +966,47 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// SW-7522: a query block of a chunked cross-attention is one window of the declared layout.
+    /// A window without a guided row is the positive branch alone, bit for bit, and a window with
+    /// guided rows is that window of the whole call.
+    #[test]
+    fn query_windows_of_a_cross_layout_match_the_whole_call() {
+        let layout = NagLayout::new(
+            [NagSpan::shared(6), NagSpan::target(5), NagSpan::shared(3)],
+            [NagSpan::positive(4), NagSpan::negative(3)],
+        )
+        .unwrap();
+        let x = Operands::new(14, 7);
+        let whole = x.guided(&layout, AttnPolicy::dense()).unwrap();
+        let window = |start: usize, len: usize| {
+            let config = config();
+            let window = layout.query_window(start, len).unwrap();
+            let q = x.q.narrow(2, start, len).unwrap();
+            AttentionOp::attend(
+                AttnInputs::new(&q, &x.k, &x.v).with_nag(AttnNag {
+                    layout: &window,
+                    config: &config,
+                }),
+                AttnPolicy::dense(),
+            )
+            .unwrap()
+        };
+        let reference_rows: Vec<usize> = (0..6).collect();
+        let positive_keys: Vec<usize> = (0..4).collect();
+        assert_bits(
+            &window(0, 6),
+            &x.rows(&reference_rows, &positive_keys, None),
+            "a window without a guided row is the positive result",
+        );
+        for (start, len) in [(4, 5), (6, 8), (11, 3), (0, 14)] {
+            let part = window(start, len);
+            assert!(
+                max_abs_diff(&part, &whole.narrow(2, start, len).unwrap()) < 1e-6,
+                "window {start}+{len}"
+            );
         }
     }
 

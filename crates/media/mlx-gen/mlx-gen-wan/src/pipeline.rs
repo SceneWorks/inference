@@ -64,4 +64,7 @@ mod sc20686_hooks_tests;
 mod tests;
 
 #[cfg(test)]
+mod nag_tests;
+
+#[cfg(test)]
 mod denoise_activation_tests;

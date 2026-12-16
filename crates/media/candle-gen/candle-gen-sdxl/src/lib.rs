@@ -190,6 +190,10 @@ mod edit_validate;
 #[cfg(test)]
 mod nag_route_proofs;
 
+// Weight-free NAG workspace pricing at the long-prompt window count (SW-7522).
+#[cfg(test)]
+mod nag_price_tests;
+
 // Vendored, training-adapted SDXL UNet + VAE-encode stack (sc-5165) — used by the native LoRA/LoKr
 // trainer below. Inference continues to use the stock candle-transformers UNet via `pipeline`; the
 // vendored copy retains some unused upstream surface (decoder blocks, the additional-residuals
@@ -1168,6 +1172,25 @@ impl Generator for SdxlGenerator {
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
         validate_sdxl_request(&self.descriptor, Some(&self.file_pin_spec), req, false)
+    }
+
+    /// The long-prompt chunker reads `77 x windows` caption rows on both NAG captions; price the
+    /// exact request-wide window count from the generator's cached tokenizers (no weights).
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        gen_core_family::sdxl_nag::clip_windowed_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            req,
+            &req.prompt,
+            |prompt, negative| {
+                Some(
+                    self.tokenizers()
+                        .and_then(|toks| Ok(toks.common_window_count(prompt, negative)? as u64)),
+                )
+            },
+        )
     }
 
     fn generate(

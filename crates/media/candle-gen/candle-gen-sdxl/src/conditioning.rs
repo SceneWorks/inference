@@ -322,6 +322,17 @@ Tokenizer,
         combine_clip_embeddings(l, g)
     }
 
+    /// The request-wide CLIP window count [`encode`](Self::encode) reaches for `prompt` and
+    /// `negative` under CFG or NAG: the same plans and `crate::long_prompt::common_chunks` over
+    /// `[negative, prompt]`. Tokenizers only, no forward; the NAG price reads it (SW-7522).
+    pub fn common_window_count(&self, prompt: &str, negative: &str) -> Result<usize> {
+        let (plan_l, plan_g) = self.chunk_plans()?;
+        crate::long_prompt::common_chunks(
+            &[(&plan_l, &self.tok_l), (&plan_g, &self.tok_g)],
+            &[negative, prompt],
+        )
+    }
+
     /// The text conditioning of a NAG render: the prompt's hidden states and pooled vector (one row
     /// each), and the NAG negative prompt encoded the same way as the cross-attention's negative
     /// text. Both prompts share one window count, exactly as the `[uncond, cond]` rows of a CFG

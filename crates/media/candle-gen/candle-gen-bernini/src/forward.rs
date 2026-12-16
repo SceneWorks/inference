@@ -21,11 +21,12 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use candle_gen::candle_core::{Tensor, TensorId};
+use candle_gen::gen_core::NagConfig;
 use candle_gen::Result as CResult;
 
 use candle_gen_wan::config::TransformerConfig;
 use candle_gen_wan::rope::{apply_source_id, assign_source_ids, WanRope};
-use candle_gen_wan::transformer::WanTransformer;
+use candle_gen_wan::transformer::{WanCrossNag, WanTransformer};
 
 use crate::config::Mode;
 use crate::guidance::{normalized_guidance, normalized_guidance_chain, MomentumBuffer};
@@ -61,6 +62,15 @@ pub struct PackedForward {
     /// Memoized patch-embedded source tokens per `(expert, latent)` — the conditioning sources are
     /// step-invariant, so their patch-embed is computed once per expert instead of per `velocity` call.
     patch_cache: Mutex<HashMap<PatchKey, PatchEntry>>,
+}
+
+/// The request's Normalized Attention Guidance for one expert's packed forward (SW-7522): the NAG
+/// negative context projected by that expert ([`WanTransformer::embed_text`]) and the resolved
+/// controls. The positive context is the forward's own `context`.
+#[derive(Clone, Copy)]
+pub struct PackedNag<'a> {
+    pub negative: &'a Tensor,
+    pub config: &'a NagConfig,
 }
 
 /// The four conditioning combos (each a list of `(latent, source_id)`); the target is added per forward
@@ -148,6 +158,22 @@ impl PackedForward {
         t: f64,
         context: &Tensor,
     ) -> CResult<Tensor> {
+        self.velocity_nag(dit, target, sources, t, context, None)
+    }
+
+    /// [`Self::velocity`] with the request's NAG on the DiT text cross-attention (SW-7522): the
+    /// packed source rows stay unguided and only the trailing target rows are guided
+    /// ([`gen_core_family::wan_nag::bernini_packed_query_spans`]). `nag: None` is exactly
+    /// [`Self::velocity`].
+    pub fn velocity_nag(
+        &self,
+        dit: &WanTransformer,
+        target: &Tensor,
+        sources: &[(Tensor, f64)],
+        t: f64,
+        context: &Tensor,
+        nag: Option<PackedNag<'_>>,
+    ) -> CResult<Tensor> {
         let mut toks = Vec::with_capacity(sources.len() + 1);
         let mut coss = Vec::with_capacity(sources.len() + 1);
         let mut sins = Vec::with_capacity(sources.len() + 1);
@@ -173,7 +199,20 @@ impl PackedForward {
         let cos = Tensor::cat(&cos_refs, 0)?;
         let sin = Tensor::cat(&sin_refs, 0)?;
 
-        let out = dit.forward_packed(&tokens, t, context, &cos, &sin)?; // [1, total, oc·∏patch]
+        let cross_nag = nag
+            .map(|nag| {
+                let queries =
+                    gen_core_family::wan_nag::bernini_packed_query_spans(tokens.dim(1)? - l_t, l_t);
+                WanCrossNag::new(
+                    context.dim(1)?,
+                    nag.negative.clone(),
+                    &queries,
+                    nag.config.clone(),
+                )
+            })
+            .transpose()?;
+        // [1, total, oc·∏patch]
+        let out = dit.forward_packed_nag(&tokens, t, context, cross_nag.as_ref(), &cos, &sin)?;
         let total = out.dim(1)?;
         // Slice the target tokens (last l_t) and unpatchify to [1, 16, T, H8, W8].
         let target_tokens = out.narrow(1, total - l_t, l_t)?;
@@ -358,6 +397,44 @@ pub fn guided_velocity(
             from_x(noisy, sigma, &xg)
         }
     }
+}
+
+/// The conditioning combo of a renderer mode's fully conditioned pass (the text-conditioned term
+/// every mode's guidance chain ends on): target only for `t2v`/`t2v_apg`, the images for `r2v_apg`,
+/// every video and image for the video modes.
+fn conditional_sources(mode: Mode, combos: &Combos) -> &[(Tensor, f64)] {
+    match mode {
+        Mode::T2v | Mode::T2vApg => &combos.none,
+        Mode::R2vApg => &combos.i,
+        Mode::V2v | Mode::V2vChain | Mode::V2vApg | Mode::Rv2v => &combos.vi,
+    }
+}
+
+/// The renderer velocity while NAG is active (SW-7522): every guidance mode collapses to its one fully
+/// conditioned pass ([`guided_velocity`]'s `cond` forward over the mode's full combo), with NAG
+/// guiding the packed target rows against `nag`'s negative context. No unconditional pass, no
+/// guidance chain and no APG momentum run.
+#[allow(clippy::too_many_arguments)]
+pub fn nag_conditional_velocity(
+    pf: &PackedForward,
+    mode: Mode,
+    dit: &WanTransformer,
+    noisy: &Tensor,
+    videos: &[Tensor],
+    images: &[Tensor],
+    t: f64,
+    ctx_cond: &Tensor,
+    nag: PackedNag<'_>,
+) -> CResult<Tensor> {
+    let combos = pf.build_combos(videos, images);
+    pf.velocity_nag(
+        dit,
+        noisy,
+        conditional_sources(mode, &combos),
+        t,
+        ctx_cond,
+        Some(nag),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -551,6 +628,25 @@ pub fn vit_one_step(
             from_x(noisy, sigma, &xg)
         }
     }
+}
+
+/// The full-Bernini velocity while NAG is active (SW-7522): every ViT mode collapses to its fully
+/// conditioned pass `wvae · wtxt_wvit` (the term each mode's chain ends on), with NAG guiding the
+/// packed target rows against `nag`'s negative prompt-embed stream. The `wtxt_wovit`, `wotxt_wvit`
+/// and `wotxt_wovit` streams are not evaluated.
+#[allow(clippy::too_many_arguments)]
+pub fn vit_nag_velocity(
+    pf: &PackedForward,
+    dit: &WanTransformer,
+    noisy: &Tensor,
+    images: &[(Tensor, f64)],
+    videos: &[(Tensor, f64)],
+    t: f64,
+    wtxt_wvit: &Tensor,
+    nag: PackedNag<'_>,
+) -> CResult<Tensor> {
+    let wvae = ordered_wvae_sources(videos, images);
+    pf.velocity_nag(dit, noisy, &wvae, t, wtxt_wvit, Some(nag))
 }
 
 #[cfg(test)]
@@ -1044,6 +1140,542 @@ mod tests {
         println!(
             "\nMODEL_INFERENCE_BODY_COMPLETED forward::tests::vae_txt_vit_dispatch_matches_manual"
         );
+    }
+
+    fn nag_config() -> NagConfig {
+        NagConfig {
+            negative_prompt: "blurry".into(),
+            phi: 0.5,
+            tau: 20.0,
+            alpha: 1.0,
+        }
+    }
+
+    /// The target slice of a packed forward bound with an explicit query layout (`spans`): the
+    /// reference the Bernini NAG proofs compare [`PackedForward::velocity_nag`] against.
+    #[allow(clippy::too_many_arguments)]
+    fn packed_target_with_spans(
+        pf: &PackedForward,
+        dit: &WanTransformer,
+        target: &Tensor,
+        sources: &[(Tensor, f64)],
+        t: f64,
+        context: &Tensor,
+        negative: &Tensor,
+        spans: &[candle_gen::gen_core::nag::NagSpan],
+    ) -> Tensor {
+        let mut toks = Vec::new();
+        let mut coss = Vec::new();
+        let mut sins = Vec::new();
+        for (lat, sid) in sources {
+            let (tk, c, s, _) = pf.embed_segment(dit, lat, *sid).unwrap();
+            toks.push(tk);
+            coss.push(c);
+            sins.push(s);
+        }
+        let (tk, c, s, grid) = pf.embed_segment(dit, target, 0.0).unwrap();
+        let l_t = tk.dim(1).unwrap();
+        toks.push(tk);
+        coss.push(c);
+        sins.push(s);
+        let tokens = Tensor::cat(&toks, 1).unwrap();
+        let cos = Tensor::cat(&coss, 0).unwrap();
+        let sin = Tensor::cat(&sins, 0).unwrap();
+        let nag = WanCrossNag::new(
+            context.dim(1).unwrap(),
+            negative.clone(),
+            spans,
+            nag_config(),
+        )
+        .unwrap();
+        let out = dit
+            .forward_packed_nag(&tokens, t, context, Some(&nag), &cos, &sin)
+            .unwrap();
+        let total = out.dim(1).unwrap();
+        let sliced = out.narrow(1, total - l_t, l_t).unwrap();
+        dit.unpatchify_tokens(&sliced, grid).unwrap()
+    }
+
+    /// SW-7522 / SW-7521: Bernini Image (`frames == 1`, a one-frame target with a one-frame reference
+    /// image packed ahead of it). NAG through [`PackedForward::velocity_nag`] is exactly the packed
+    /// forward with the reference rows shared and only the target rows guided; guiding the reference
+    /// rows too would change the target (the two-block DiT's self-attention carries them into it), so
+    /// the reference rows demonstrably stay unguided. NAG moves the target velocity, a negative equal
+    /// to the positive context reproduces the unguided velocity, and `nag: None` is the plain
+    /// `velocity` bit for bit.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_guides_only_the_target_rows_of_a_bernini_image_packed_forward() {
+        let dev = Device::Cpu;
+        let cfg = tiny_cfg();
+        let dit = tiny_dit(&cfg, &dev);
+        let pf = PackedForward::new(cfg, 5.0, true);
+        let target = Tensor::randn(0f32, 1f32, (1, 16, 1, 4, 4), &dev).unwrap();
+        let reference = Tensor::randn(0f32, 1f32, (1, 16, 1, 4, 4), &dev).unwrap();
+        let sources = [(reference, 1.0)];
+        let ctx = dit
+            .embed_text(&Tensor::randn(0f32, 1f32, (1, 3, 16), &dev).unwrap())
+            .unwrap();
+        let neg = dit
+            .embed_text(&Tensor::randn(0f32, 1f32, (1, 5, 16), &dev).unwrap())
+            .unwrap();
+        let config = nag_config();
+        let nag = PackedNag {
+            negative: &neg,
+            config: &config,
+        };
+        let t = 833.0;
+
+        let plain = pf.velocity(&dit, &target, &sources, t, &ctx).unwrap();
+        let unbound = pf
+            .velocity_nag(&dit, &target, &sources, t, &ctx, None)
+            .unwrap();
+        assert_eq!(tensor_max_abs_diff(&unbound, &plain), 0.0, "nag None");
+
+        let guided = pf
+            .velocity_nag(&dit, &target, &sources, t, &ctx, Some(nag))
+            .unwrap();
+        assert_eq!(guided.dims(), target.dims());
+        assert!(
+            tensor_max_abs_diff(&guided, &plain) > 1e-4,
+            "NAG moves the target velocity"
+        );
+        // Four reference rows (one 2x2-patched frame), then four target rows.
+        let shared_reference = packed_target_with_spans(
+            &pf,
+            &dit,
+            &target,
+            &sources,
+            t,
+            &ctx,
+            &neg,
+            &[
+                candle_gen::gen_core::nag::NagSpan::shared(4),
+                candle_gen::gen_core::nag::NagSpan::target(4),
+            ],
+        );
+        assert_eq!(
+            tensor_max_abs_diff(&guided, &shared_reference),
+            0.0,
+            "the reference rows are shared, the target rows guided"
+        );
+        let all_guided = packed_target_with_spans(
+            &pf,
+            &dit,
+            &target,
+            &sources,
+            t,
+            &ctx,
+            &neg,
+            &[candle_gen::gen_core::nag::NagSpan::target(8)],
+        );
+        assert!(
+            tensor_max_abs_diff(&guided, &all_guided) > 1e-5,
+            "guiding the reference rows would change the target"
+        );
+        let neutral = pf
+            .velocity_nag(
+                &dit,
+                &target,
+                &sources,
+                t,
+                &ctx,
+                Some(PackedNag {
+                    negative: &ctx,
+                    config: &config,
+                }),
+            )
+            .unwrap();
+        assert!(
+            tensor_max_abs_diff(&neutral, &plain) < 1e-4,
+            "only the text cross-attention reads the negative context"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED forward::tests::nag_guides_only_the_target_rows_of_a_bernini_image_packed_forward");
+    }
+
+    /// SW-7522: while NAG is active every renderer mode and every full-Bernini ViT mode collapses to
+    /// its fully conditioned pass with NAG: one packed forward over the mode's full conditioning (the
+    /// renderer: target only, the images, or every video and image; the full route: `wvae`, videos
+    /// before images, over `wtxt_wvit`), never an unconditional or partial pass. Covers a one-frame
+    /// (Bernini Image) and a video target.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_collapses_every_bernini_mode_to_the_guided_conditional_pass() {
+        let dev = Device::Cpu;
+        let cfg = tiny_cfg();
+        let dit = tiny_dit(&cfg, &dev);
+        let pf = PackedForward::new(cfg, 5.0, true);
+        let ctx = dit
+            .embed_text(&Tensor::randn(0f32, 1f32, (1, 3, 16), &dev).unwrap())
+            .unwrap();
+        let neg = dit
+            .embed_text(&Tensor::randn(0f32, 1f32, (1, 4, 16), &dev).unwrap())
+            .unwrap();
+        let config = nag_config();
+        let nag = PackedNag {
+            negative: &neg,
+            config: &config,
+        };
+        let vid = Tensor::randn(0f32, 1f32, (1, 16, 2, 4, 4), &dev).unwrap();
+        let im = Tensor::randn(0f32, 1f32, (1, 16, 1, 4, 4), &dev).unwrap();
+        // Every mode gets a source video and a reference image, so the four combos (target only,
+        // the video, the image, video then image) are four distinct packings: a mode mapped to the
+        // wrong combo, or one that drops a source, moves the velocity.
+        let (videos, images) = (vec![vid.clone()], vec![im.clone()]);
+        let combos = pf.build_combos(&videos, &images);
+        let named = [
+            ("none", &combos.none),
+            ("v", &combos.v),
+            ("i", &combos.i),
+            ("vi", &combos.vi),
+        ];
+        for frames in [1usize, 2] {
+            let noisy = Tensor::randn(0f32, 1f32, (1, 16, frames, 4, 4), &dev).unwrap();
+            let by_combo: Vec<(&str, Tensor)> = named
+                .iter()
+                .map(|(name, sources)| {
+                    let v = pf
+                        .velocity_nag(&dit, &noisy, sources, 700.0, &ctx, Some(nag))
+                        .unwrap();
+                    (*name, v)
+                })
+                .collect();
+            // The fully conditioned term of each mode's guidance chain (`guided_velocity`).
+            for (mode, want) in [
+                (Mode::T2v, "none"),
+                (Mode::T2vApg, "none"),
+                (Mode::V2v, "vi"),
+                (Mode::V2vChain, "vi"),
+                (Mode::V2vApg, "vi"),
+                (Mode::R2vApg, "i"),
+                (Mode::Rv2v, "vi"),
+            ] {
+                let got = nag_conditional_velocity(
+                    &pf, mode, &dit, &noisy, &videos, &images, 700.0, &ctx, nag,
+                )
+                .unwrap();
+                for (name, velocity) in &by_combo {
+                    let diff = tensor_max_abs_diff(&got, velocity);
+                    if *name == want {
+                        assert_eq!(diff, 0.0, "{mode:?}/{frames}: the {want} NAG pass");
+                    } else {
+                        assert!(
+                            diff > 1e-5,
+                            "{mode:?}/{frames}: not the {name} pass ({diff:e})"
+                        );
+                    }
+                }
+            }
+            #[allow(clippy::type_complexity)]
+            let cases: [(Vec<(Tensor, f64)>, Vec<(Tensor, f64)>); 3] = [
+                (vec![(im.clone(), 1.0)], vec![]),
+                (vec![(im.clone(), 2.0)], vec![(vid.clone(), 1.0)]),
+                (vec![], vec![(vid.clone(), 1.0)]),
+            ];
+            for (images, videos) in cases {
+                let got = vit_nag_velocity(&pf, &dit, &noisy, &images, &videos, 700.0, &ctx, nag)
+                    .unwrap();
+                let wvae: Vec<(Tensor, f64)> = videos.iter().chain(&images).cloned().collect();
+                let want = pf
+                    .velocity_nag(&dit, &noisy, &wvae, 700.0, &ctx, Some(nag))
+                    .unwrap();
+                assert_eq!(
+                    tensor_max_abs_diff(&got, &want),
+                    0.0,
+                    "full route {frames}: wvae over wtxt_wvit with NAG"
+                );
+                if !videos.is_empty() && !images.is_empty() {
+                    let images_only = pf
+                        .velocity_nag(&dit, &noisy, &images, 700.0, &ctx, Some(nag))
+                        .unwrap();
+                    assert!(
+                        tensor_max_abs_diff(&got, &images_only) > 1e-5,
+                        "full route {frames}: the source video stays packed"
+                    );
+                }
+            }
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED forward::tests::nag_collapses_every_bernini_mode_to_the_guided_conditional_pass");
+    }
+
+    /// SW-7522: the block-streamed DiT (`WanTransformer::new_streamed`, the low-VRAM residency) binds
+    /// NAG on every block it loads, so a Bernini Image NAG velocity matches the resident DiT.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_streamed_blocks_match_the_resident_dit() {
+        let dev = Device::Cpu;
+        let cfg = tiny_cfg();
+        let tensors = crate::testfix::tiny_dit_tensors(&cfg, &dev);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bernini_nag_tiny.safetensors");
+        candle_gen::candle_core::safetensors::save(&tensors, &path).unwrap();
+        let resident = WanTransformer::new(
+            &cfg,
+            candle_gen::candle_nn::VarBuilder::from_tensors(tensors, DType::F32, &dev),
+        )
+        .unwrap();
+        let streamed = WanTransformer::new_streamed(&cfg, vec![path], DType::F32, &dev, 1).unwrap();
+        let pf = PackedForward::new(cfg, 5.0, true);
+        let target = Tensor::randn(0f32, 1f32, (1, 16, 1, 4, 4), &dev).unwrap();
+        let sources = [(
+            Tensor::randn(0f32, 1f32, (1, 16, 1, 4, 4), &dev).unwrap(),
+            1.0,
+        )];
+        let raw_ctx = Tensor::randn(0f32, 1f32, (1, 3, 16), &dev).unwrap();
+        let raw_neg = Tensor::randn(0f32, 1f32, (1, 5, 16), &dev).unwrap();
+        let config = nag_config();
+        let velocity = |dit: &WanTransformer, nag: bool| {
+            let ctx = dit.embed_text(&raw_ctx).unwrap();
+            let neg = dit.embed_text(&raw_neg).unwrap();
+            let nag = nag.then_some(PackedNag {
+                negative: &neg,
+                config: &config,
+            });
+            pf.velocity_nag(dit, &target, &sources, 833.0, &ctx, nag)
+                .unwrap()
+        };
+        let want = velocity(&resident, true);
+        let got = velocity(&streamed, true);
+        assert!(
+            tensor_max_abs_diff(&want, &got) < 1e-5,
+            "streamed blocks bind NAG like the resident DiT"
+        );
+        assert!(
+            tensor_max_abs_diff(&got, &velocity(&streamed, false)) > 1e-4,
+            "NAG moves the streamed target velocity"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED forward::tests::nag_streamed_blocks_match_the_resident_dit");
+    }
+
+    /// SW-7522: the production stage-2 step of both routes (the renderer's
+    /// `pipeline::RendererStage2Forward` and the full route's `bernini::VitNagStage2Forward`, what
+    /// the dual-expert driver calls every step) runs the expert the driver picked against that
+    /// expert's own NAG negative context: exactly the fully conditioned NAG pass with it, and
+    /// measurably not the pass that reads the positive context as the negative (NAG a no-op), the
+    /// other expert's negative or the other expert's DiT. Without NAG the renderer step is still the
+    /// mode's guidance chain over the expert's own contexts.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_stage2_steps_read_each_experts_own_negative() {
+        use crate::bernini::{BVitNagExpert, VitNagStage2Forward};
+        use crate::pipeline::{
+            BerniniExpert, BerniniStage2Forward, BerniniStage2Omegas, RendererStage2Forward,
+        };
+
+        let dev = Device::Cpu;
+        let cfg = tiny_cfg();
+        let (high, low) = (tiny_dit(&cfg, &dev), tiny_dit(&cfg, &dev));
+        let pf = PackedForward::new(cfg, 5.0, true);
+        let raw = |rows: usize| Tensor::randn(0f32, 1f32, (1, rows, 16), &dev).unwrap();
+        let (raw_high_pos, raw_high_neg, raw_low_pos, raw_low_neg) =
+            (raw(3), raw(4), raw(3), raw(5));
+        let high_pos = high.embed_text(&raw_high_pos).unwrap();
+        let high_neg = high.embed_text(&raw_high_neg).unwrap();
+        let low_pos = low.embed_text(&raw_low_pos).unwrap();
+        let low_neg = low.embed_text(&raw_low_neg).unwrap();
+        let config = nag_config();
+        let noisy = Tensor::randn(0f32, 1f32, (1, 16, 2, 4, 4), &dev).unwrap();
+        let vid = Tensor::randn(0f32, 1f32, (1, 16, 2, 4, 4), &dev).unwrap();
+        let im = Tensor::randn(0f32, 1f32, (1, 16, 1, 4, 4), &dev).unwrap();
+        let (videos, images) = (vec![vid.clone()], vec![im.clone()]);
+        let base = params();
+        let omegas = BerniniStage2Omegas {
+            omega_vid: base.omega_vid,
+            omega_img: base.omega_img,
+            omega_txt: base.omega_txt,
+            omega_tgt: None,
+        };
+        let (t, sigma) = (700.0, 0.7f32);
+        let differs = |a: &Tensor, b: &Tensor, what: &str| {
+            let diff = tensor_max_abs_diff(a, b);
+            assert!(diff > 1e-5, "{what} ({diff:e})");
+        };
+
+        // The renderer: one fully conditioned pass of the mode, guided against the expert's own
+        // projected NAG negative caption.
+        let mode = Mode::V2v;
+        let renderer_nag = RendererStage2Forward {
+            pf: &pf,
+            mode,
+            high: &high,
+            low: &low,
+            high_pos: &high_pos,
+            high_neg: &high_neg,
+            low_pos: &low_pos,
+            low_neg: &low_neg,
+            videos: &videos,
+            images: &images,
+            base_guidance: &base,
+            nag: Some(&config),
+        };
+        let renderer_off = RendererStage2Forward {
+            nag: None,
+            ..renderer_nag
+        };
+        let pass = |dit: &WanTransformer, pos: &Tensor, neg: &Tensor| {
+            nag_conditional_velocity(
+                &pf,
+                mode,
+                dit,
+                &noisy,
+                &videos,
+                &images,
+                t,
+                pos,
+                PackedNag {
+                    negative: neg,
+                    config: &config,
+                },
+            )
+            .unwrap()
+        };
+        for (expert, dit, other, pos, neg, other_neg) in [
+            (
+                BerniniExpert::High,
+                &high,
+                &low,
+                &high_pos,
+                &high_neg,
+                &low_neg,
+            ),
+            (
+                BerniniExpert::Low,
+                &low,
+                &high,
+                &low_pos,
+                &low_neg,
+                &high_neg,
+            ),
+        ] {
+            let got = renderer_nag
+                .predict_step_velocity(expert, &noisy, 0, t, sigma, omegas, false, &mut [])
+                .unwrap();
+            assert_eq!(
+                tensor_max_abs_diff(&got, &pass(dit, pos, neg)),
+                0.0,
+                "renderer {expert:?}: its own NAG negative"
+            );
+            differs(
+                &got,
+                &pass(dit, pos, pos),
+                "renderer: not the positive as negative",
+            );
+            differs(
+                &got,
+                &pass(dit, pos, other_neg),
+                "renderer: not the other negative",
+            );
+            differs(
+                &got,
+                &pass(other, pos, neg),
+                "renderer: not the other expert",
+            );
+            let off = renderer_off
+                .predict_step_velocity(expert, &noisy, 0, t, sigma, omegas, false, &mut [])
+                .unwrap();
+            let chain = guided_velocity(
+                &pf,
+                mode,
+                dit,
+                &noisy,
+                &videos,
+                &images,
+                t,
+                sigma,
+                pos,
+                neg,
+                &omegas.to_guidance(&base),
+                &mut [],
+            )
+            .unwrap();
+            assert_eq!(
+                tensor_max_abs_diff(&off, &chain),
+                0.0,
+                "renderer {expert:?}: NAG off is the guidance chain"
+            );
+        }
+
+        // The full route: `wvae · wtxt_wvit`, guided against the expert's own projected NAG negative
+        // prompt-embed stream.
+        let image_srcs = vec![(im, 2.0)];
+        let video_srcs = vec![(vid, 1.0)];
+        let high_expert = BVitNagExpert::build(&high, &raw_high_pos, &raw_high_neg).unwrap();
+        let low_expert = BVitNagExpert::build(&low, &raw_low_pos, &raw_low_neg).unwrap();
+        let full = VitNagStage2Forward {
+            pf: &pf,
+            low: &low_expert,
+            high: &high_expert,
+            images: &image_srcs,
+            videos: &video_srcs,
+            nag: &config,
+        };
+        let vit_pass = |dit: &WanTransformer, pos: &Tensor, neg: &Tensor| {
+            vit_nag_velocity(
+                &pf,
+                dit,
+                &noisy,
+                &image_srcs,
+                &video_srcs,
+                t,
+                pos,
+                PackedNag {
+                    negative: neg,
+                    config: &config,
+                },
+            )
+            .unwrap()
+        };
+        for (expert, dit, other, pos, neg, other_neg) in [
+            (
+                BerniniExpert::High,
+                &high,
+                &low,
+                &high_pos,
+                &high_neg,
+                &low_neg,
+            ),
+            (
+                BerniniExpert::Low,
+                &low,
+                &high,
+                &low_pos,
+                &low_neg,
+                &high_neg,
+            ),
+        ] {
+            let got = full
+                .predict_step_velocity(expert, &noisy, 0, t, sigma, omegas, false, &mut [])
+                .unwrap();
+            assert_eq!(
+                tensor_max_abs_diff(&got, &vit_pass(dit, pos, neg)),
+                0.0,
+                "full route {expert:?}: its own NAG negative"
+            );
+            differs(
+                &got,
+                &vit_pass(dit, pos, pos),
+                "full route: not the positive as negative",
+            );
+            differs(
+                &got,
+                &vit_pass(dit, pos, other_neg),
+                "full route: not the other negative",
+            );
+            differs(
+                &got,
+                &vit_pass(other, pos, neg),
+                "full route: not the other expert",
+            );
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED forward::tests::nag_stage2_steps_read_each_experts_own_negative");
     }
 
     #[test]

@@ -216,13 +216,71 @@ impl NagWorkspace {
             && self.image_patch_edge > 0
     }
 
+    /// Target rows of one `width` x `height` frame: one row per `image_patch_edge` square.
+    pub fn frame_target_rows(&self, width: u32, height: u32) -> u64 {
+        if self.image_patch_edge == 0 {
+            return u64::MAX;
+        }
+        u64::from(width.max(1).div_ceil(self.image_patch_edge))
+            .saturating_mul(u64::from(height.max(1).div_ceil(self.image_patch_edge)))
+    }
+
     /// Additional live bytes, excluding already resident weights and the existing attention score
     /// budget. Both score passes execute serially. The six packed buffers cover both retained
     /// attention outputs and branch assembly even on the image-first backend.
+    ///
+    /// This is the image law: one frame of target rows. A video route prices through
+    /// [`Self::incremental_video_workspace_bytes`].
     pub fn incremental_workspace_bytes(
         &self,
         width: u32,
         height: u32,
+        batch: u32,
+        positive_tokens: u64,
+        negative_tokens: u64,
+        reference_tokens: u64,
+    ) -> u64 {
+        self.incremental_target_workspace_bytes(
+            self.frame_target_rows(width, height),
+            batch,
+            positive_tokens,
+            negative_tokens,
+            reference_tokens,
+        )
+    }
+
+    /// The video law: one forward guides `target rows of one frame` x the token frames `video`
+    /// declares for a clip of `frames` output frames.
+    #[allow(clippy::too_many_arguments)]
+    pub fn incremental_video_workspace_bytes(
+        &self,
+        video: NagVideoRows,
+        width: u32,
+        height: u32,
+        frames: u32,
+        batch: u32,
+        positive_tokens: u64,
+        negative_tokens: u64,
+        reference_tokens: u64,
+    ) -> u64 {
+        if !video.is_valid() {
+            return u64::MAX;
+        }
+        self.incremental_target_workspace_bytes(
+            self.frame_target_rows(width, height)
+                .saturating_mul(video.guided_token_frames(frames)),
+            batch,
+            positive_tokens,
+            negative_tokens,
+            reference_tokens,
+        )
+    }
+
+    /// The law over an explicit count of guided `target_rows`, for a route that counts its own
+    /// packed rows (the image and video laws above are this with their target rows).
+    pub fn incremental_target_workspace_bytes(
+        &self,
+        target_rows: u64,
         batch: u32,
         positive_tokens: u64,
         negative_tokens: u64,
@@ -233,8 +291,7 @@ impl NagWorkspace {
         }
         let hidden = u64::from(self.hidden_size);
         let bytes = u64::from(self.activation_element_bytes);
-        let target = u64::from(width.max(1).div_ceil(self.image_patch_edge))
-            * u64::from(height.max(1).div_ceil(self.image_patch_edge));
+        let target = target_rows;
         let joint = target
             .saturating_add(reference_tokens)
             .saturating_add(positive_tokens)
@@ -254,6 +311,60 @@ impl NagWorkspace {
             .saturating_add(text)
             .saturating_add(reducer)
             .saturating_mul(u64::from(batch.max(1)))
+    }
+}
+
+/// How the guided rows of a video route grow with the clip (SW-7522). [`NagWorkspace`] prices one
+/// frame of target rows; a video forward guides that many rows in every token frame it carries.
+/// Conditioning frames a route leaves unguided are still counted, so the bound never falls short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NagVideoRows {
+    /// Output frames per latent frame after the first, which a causal video VAE encodes alone.
+    pub frame_stride: u32,
+    /// Latent frames per DiT token frame (the temporal patch).
+    pub temporal_patch: u32,
+    /// The most token frames one forward guides, for a sampler that generates the clip in causal
+    /// chunks; `0` when every forward carries the whole clip.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub max_guided_frames: u32,
+}
+
+const fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+impl NagVideoRows {
+    /// A route whose every forward carries the whole clip.
+    pub const fn new(frame_stride: u32, temporal_patch: u32) -> Self {
+        Self {
+            frame_stride,
+            temporal_patch,
+            max_guided_frames: 0,
+        }
+    }
+
+    /// A causal chunked sampler: one forward guides at most `frames` token frames.
+    pub const fn with_max_guided_frames(mut self, frames: u32) -> Self {
+        self.max_guided_frames = frames;
+        self
+    }
+
+    pub const fn is_valid(&self) -> bool {
+        self.frame_stride > 0 && self.temporal_patch > 0
+    }
+
+    /// Token frames one forward guides for a clip of `frames` output frames.
+    pub fn guided_token_frames(&self, frames: u32) -> u64 {
+        if !self.is_valid() {
+            return u64::MAX;
+        }
+        let latent = (frames.max(1) - 1) / self.frame_stride + 1;
+        let tokens = u64::from(latent.div_ceil(self.temporal_patch));
+        match self.max_guided_frames {
+            0 => tokens,
+            chunk => tokens.min(u64::from(chunk)),
+        }
     }
 }
 
@@ -291,6 +402,10 @@ pub struct NagCapability {
     /// Which request numbers are classifier-free guidance.
     #[serde(default, skip_serializing_if = "NagGuidance::is_cfg")]
     pub guidance: NagGuidance,
+    /// The temporal row law of a video route; `None` on an image route, whose
+    /// [`Self::workspace`] prices one frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<NagVideoRows>,
 }
 
 impl NagCapability {
@@ -300,11 +415,55 @@ impl NagCapability {
             cfg_off_guidance,
             workspace: None,
             guidance: NagGuidance::Cfg,
+            video: None,
         }
     }
     pub const fn with_workspace(mut self, workspace: NagWorkspace) -> Self {
         self.workspace = Some(workspace);
         self
+    }
+    /// Declare a video route: its workspace counts the guided rows of every token frame
+    /// `video` gives one forward.
+    pub const fn with_video_rows(mut self, video: NagVideoRows) -> Self {
+        self.video = Some(video);
+        self
+    }
+
+    /// The extra bytes NAG needs for a request of `width` x `height`, and `frames` output frames on
+    /// a video route, from the declared workspace (`None` when the route declares none). An image
+    /// route ignores `frames`; a video route without `frames` prices a one-frame clip.
+    #[allow(clippy::too_many_arguments)]
+    pub fn incremental_workspace_bytes(
+        &self,
+        width: u32,
+        height: u32,
+        frames: Option<u32>,
+        batch: u32,
+        positive_tokens: u64,
+        negative_tokens: u64,
+        reference_tokens: u64,
+    ) -> Option<u64> {
+        let workspace = self.workspace?;
+        Some(match self.video {
+            Some(video) => workspace.incremental_video_workspace_bytes(
+                video,
+                width,
+                height,
+                frames.unwrap_or(1),
+                batch,
+                positive_tokens,
+                negative_tokens,
+                reference_tokens,
+            ),
+            None => workspace.incremental_workspace_bytes(
+                width,
+                height,
+                batch,
+                positive_tokens,
+                negative_tokens,
+                reference_tokens,
+            ),
+        })
     }
     /// Declare that `guidance` is a distilled embedding. Both numbers given to [`Self::new`] then
     /// describe `true_cfg`.
@@ -587,6 +746,101 @@ mod tests {
         assert_eq!(
             serde_json::to_value(NagCapability::new(3.5, 0.0)).unwrap(),
             serde_json::json!({"defaultGuidance":3.5,"cfgOffGuidance":0.0})
+        );
+        let video = NagCapability::new(1.0, 1.0)
+            .with_video_rows(NagVideoRows::new(4, 1).with_max_guided_frames(3));
+        let wire = serde_json::to_value(video).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "defaultGuidance":1.0,"cfgOffGuidance":1.0,
+                "video":{"frameStride":4,"temporalPatch":1,"maxGuidedFrames":3}
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<NagCapability>(wire).unwrap(),
+            video
+        );
+        assert_eq!(
+            serde_json::to_value(NagVideoRows::new(8, 1)).unwrap(),
+            serde_json::json!({"frameStride":8,"temporalPatch":1})
+        );
+    }
+
+    fn workspace() -> NagWorkspace {
+        NagWorkspace {
+            hidden_size: 64,
+            intermediate_size: 128,
+            text_embedding_width: 32,
+            max_text_tokens: 16,
+            max_edit_text_tokens: 16,
+            activation_element_bytes: 4,
+            image_patch_edge: 16,
+        }
+    }
+
+    /// SW-7522: a video route's workspace counts the guided rows of every token frame one forward
+    /// carries; the image law is the one-frame case and the explicit-row law underlies both.
+    #[test]
+    fn video_workspace_counts_every_guided_token_frame() {
+        let rows = NagVideoRows::new(4, 1);
+        // Causal VAE: frame 0 alone, then one latent frame per four frames.
+        assert_eq!(rows.guided_token_frames(1), 1);
+        assert_eq!(rows.guided_token_frames(0), 1);
+        assert_eq!(rows.guided_token_frames(5), 2);
+        assert_eq!(rows.guided_token_frames(81), 21);
+        assert_eq!(NagVideoRows::new(8, 1).guided_token_frames(121), 16);
+        assert_eq!(NagVideoRows::new(4, 2).guided_token_frames(81), 11);
+        let chunked = rows.with_max_guided_frames(3);
+        assert_eq!(chunked.guided_token_frames(81), 3);
+        assert_eq!(chunked.guided_token_frames(5), 2);
+        assert!(!NagVideoRows::new(0, 1).is_valid());
+        assert!(!NagVideoRows::new(4, 0).is_valid());
+        assert_eq!(NagVideoRows::new(4, 0).guided_token_frames(9), u64::MAX);
+
+        let w = workspace();
+        assert_eq!(w.frame_target_rows(832, 480), 52 * 30);
+        let image = w.incremental_workspace_bytes(832, 480, 1, 16, 16, 0);
+        assert_eq!(
+            image,
+            w.incremental_target_workspace_bytes(52 * 30, 1, 16, 16, 0)
+        );
+        let clip = w.incremental_video_workspace_bytes(rows, 832, 480, 81, 1, 16, 16, 0);
+        assert_eq!(
+            clip,
+            w.incremental_target_workspace_bytes(21 * 52 * 30, 1, 16, 16, 0)
+        );
+        // 21 frames of packed rows at six hidden-width f32 activations each.
+        assert!(clip - image >= 20 * 52 * 30 * 6 * 64 * 4);
+        assert_eq!(
+            w.incremental_video_workspace_bytes(rows, 832, 480, 1, 1, 16, 16, 0),
+            image
+        );
+        assert_eq!(
+            w.incremental_video_workspace_bytes(NagVideoRows::new(0, 1), 832, 480, 81, 1, 0, 0, 0),
+            u64::MAX
+        );
+
+        let image_cap = NagCapability::new(1.0, 1.0).with_workspace(w);
+        assert_eq!(
+            image_cap.incremental_workspace_bytes(832, 480, Some(81), 1, 16, 16, 0),
+            Some(image),
+            "an image route ignores frames"
+        );
+        let video_cap = image_cap.with_video_rows(rows);
+        assert_eq!(
+            video_cap.incremental_workspace_bytes(832, 480, Some(81), 1, 16, 16, 0),
+            Some(clip)
+        );
+        assert_eq!(
+            video_cap.incremental_workspace_bytes(832, 480, None, 1, 16, 16, 0),
+            Some(image)
+        );
+        assert_eq!(
+            NagCapability::new(1.0, 1.0)
+                .with_video_rows(rows)
+                .incremental_workspace_bytes(832, 480, Some(81), 1, 16, 16, 0),
+            None
         );
     }
 

@@ -12,7 +12,7 @@ use crate::generate::chunk_frame_counts;
 use crate::scheduler::FewStepSchedule;
 use crate::t2v::{
     bounded_latent_frame_count, causal_codec_policy_for_config, resolve_request_config,
-    SPATIAL_STRIDE,
+    SPATIAL_STRIDE, TEMPORAL_STRIDE,
 };
 
 /// Default output cadence when a request omits `fps` (the reference realtime-video default).
@@ -32,6 +32,26 @@ pub(crate) struct ResolvedFrames {
     pub(crate) output: u32,
     pub(crate) output_latent: usize,
     pub(crate) generation_latent: usize,
+}
+
+impl ResolvedFrames {
+    /// Output frames of the clip the denoise actually runs over, the figure NAG is priced at.
+    ///
+    /// T2V and I2V denoise the requested output, but V2V allocates its full-noise latents from the
+    /// whole source clip ([`Self::generation_latent`]) and only trims the decode back to `output`,
+    /// so a short request over a long source still guides chunks of the source's length. This is
+    /// the larger of the requested output and the generation clip's causal frame count
+    /// `(generation_latent − 1) · TEMPORAL_STRIDE + 1`, which maps back to exactly
+    /// `generation_latent` latent frames.
+    pub(crate) fn denoised_frames(&self) -> u32 {
+        let generation = self
+            .generation_latent
+            .saturating_sub(1)
+            .saturating_mul(TEMPORAL_STRIDE)
+            .saturating_add(1);
+        self.output
+            .max(u32::try_from(generation).unwrap_or(u32::MAX))
+    }
 }
 
 /// Request route selected before weight loading.
@@ -68,6 +88,36 @@ pub struct KreaKvResidencyPlan {
     pub context_commits: usize,
 }
 
+/// Pre-load Normalized Attention Guidance plan (SW-7522), derived from the route's declared
+/// [`NagCapability`](mlx_gen::gen_core::NagCapability) and the resolved request.
+///
+/// Only the text cross-attention of the generated chunks is guided, one chunk per forward, so the
+/// guided rows of a forward are one chunk's video tokens. Reference/first-frame warm commits, the
+/// self-attention KV cache and v2v source latents are not guided.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KreaNagPlan {
+    /// The resolved, active controls.
+    pub config: mlx_gen::gen_core::NagConfig,
+    /// Guided rows of one forward: `frames_per_block · frame_seq_length`.
+    pub guided_rows_per_forward: usize,
+    /// Cached text rows of each prompt (the UMT5 context is padded to `text_len`).
+    pub text_rows: usize,
+    /// Extra bytes to reserve, from the exported capability's law
+    /// ([`NagCapability::incremental_workspace_bytes`](mlx_gen::gen_core::NagCapability::incremental_workspace_bytes)):
+    /// the guided rows of one causal chunk, and the negative prompt's text path, whose per-row
+    /// width includes its K and V in every block, held for the whole clip.
+    pub workspace_bytes: u64,
+    /// Denoise steps that run guided: every step of every generated chunk.
+    pub active_steps: u32,
+}
+
+impl KreaNagPlan {
+    /// The NAG receipt of a finished render of this plan.
+    pub fn execution_report(&self) -> mlx_gen::gen_core::NagExecutionReport {
+        self.config.execution_report(self.active_steps)
+    }
+}
+
 /// Complete pre-load execution plan for Krea Realtime 14B (`PIPE-16`, `§6.9`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct KreaRealtimeRenderPlan {
@@ -96,6 +146,9 @@ pub struct KreaRealtimeRenderPlan {
     pub chunk_residency: ChunkResidencyPolicy,
     pub causal_codec_state: CausalCodecStatePolicy,
     pub resolved_config: KreaRealtimeConfig,
+    /// Normalized Attention Guidance of this request, or `None` for the ordinary path (no NAG
+    /// request, or phi/alpha 0).
+    pub nag: Option<KreaNagPlan>,
 }
 
 /// Resolve the output cadence/count and its z16 latent count exactly once for provider validation and
@@ -399,6 +452,14 @@ impl KreaRealtimeRenderPlan {
         };
 
         let causal_codec_state = causal_codec_policy_for_config(&resolved_config);
+        let nag = nag_plan(
+            req,
+            &resolved_config,
+            frames.denoised_frames(),
+            frames_per_block,
+            frame_seq_length,
+            total_outer_steps,
+        )?;
         Ok(Self {
             route,
             width: req.width,
@@ -425,13 +486,368 @@ impl KreaRealtimeRenderPlan {
             chunk_residency: ChunkResidencyPolicy::TerminalWholeClip,
             causal_codec_state,
             resolved_config,
+            nag,
         })
     }
+}
+
+/// Extra live bytes an active NAG request adds to a Krea Realtime render, priced at the clip the
+/// provider actually denoises ([`ResolvedFrames::denoised_frames`]): the output frame count
+/// [`resolve_frames`] resolves (explicit, duration x fps, or the [`DEFAULT_FRAMES`] default clip),
+/// or the longer V2V source clip the full-noise latents are allocated from, never the raw
+/// request's `frames`. The provider's [`Generator::request_nag_workspace_bytes`](mlx_gen::Generator::request_nag_workspace_bytes)
+/// reports this, and the pre-load [`KreaNagPlan`] reserves the same figure through
+/// [`nag_workspace_bytes_at`], so admission and the plan cannot drift.
+///
+/// `Ok(None)` without an active NAG request, before resolving any geometry. A request whose frame
+/// count the provider refuses returns that error.
+pub(crate) fn krea_realtime_nag_workspace_bytes(
+    capabilities: &mlx_gen::gen_core::Capabilities,
+    req: &GenerationRequest,
+) -> mlx_gen::gen_core::Result<Option<u64>> {
+    // `resolve_nag` is `None` for an absent request and for phi 0 or alpha 0.
+    if capabilities.resolve_nag(req)?.is_none() {
+        return Ok(None);
+    }
+    let frames = resolve_frames(req)?;
+    nag_workspace_bytes_at(capabilities, req, frames.denoised_frames())
+}
+
+/// The declared workspace law at `denoised_frames`. Only the generated chunks' video tokens are
+/// guided: the i2v reference warm commit and the v2v source latents are never packed beside a
+/// guided chunk, so no reference rows are priced; the capability's row law saturates the target at
+/// one causal chunk per forward.
+fn nag_workspace_bytes_at(
+    capabilities: &mlx_gen::gen_core::Capabilities,
+    req: &GenerationRequest,
+    denoised_frames: u32,
+) -> mlx_gen::gen_core::Result<Option<u64>> {
+    mlx_gen::gen_core::nag_request_workspace_bytes(
+        capabilities,
+        req,
+        mlx_gen::gen_core::NagRequestShape::of(req)
+            .with_frames(denoised_frames)
+            .with_reference_tokens(0),
+    )
+}
+
+/// The request's NAG plan, resolved against the route's declared capability (never a model-id
+/// rule). An absent or inactive config is the ordinary path. The reservation is the exported
+/// capability's own workspace law at the resolved clip ([`nag_workspace_bytes_at`], shared with
+/// [`krea_realtime_nag_workspace_bytes`]), so the plan and every consumer price the same bytes; a
+/// loaded config whose causal chunk or caption is longer than the declared one is refused rather
+/// than under-priced.
+fn nag_plan(
+    req: &GenerationRequest,
+    cfg: &KreaRealtimeConfig,
+    denoised_frames: u32,
+    frames_per_block: usize,
+    frame_seq_length: usize,
+    total_outer_steps: usize,
+) -> Result<Option<KreaNagPlan>> {
+    let capabilities = crate::pipeline::descriptor().capabilities;
+    let Some(config) = capabilities.resolve_nag(req)? else {
+        return Ok(None);
+    };
+    let capability = capabilities
+        .nag
+        .ok_or_else(|| Error::Msg(format!("{MODEL_ID}: NAG resolved without a capability")))?;
+    let declared_chunk = capability.video.map_or(0, |video| video.max_guided_frames);
+    if declared_chunk == 0 || frames_per_block > declared_chunk as usize {
+        return Err(Error::Unsupported(format!(
+            "{MODEL_ID}: NAG is declared for causal chunks of {declared_chunk} latent frames; this \
+             checkpoint generates {frames_per_block} per chunk"
+        )));
+    }
+    let text_rows = cfg.wan.text_len;
+    let declared_text = capability
+        .workspace
+        .map_or(0, |workspace| workspace.max_text_tokens);
+    if text_rows > declared_text as usize {
+        return Err(Error::Unsupported(format!(
+            "{MODEL_ID}: NAG is declared for captions of {declared_text} rows; this checkpoint \
+             pads captions to {text_rows}"
+        )));
+    }
+    let workspace_bytes = nag_workspace_bytes_at(&capabilities, req, denoised_frames)?
+        .ok_or_else(|| Error::Msg(format!("{MODEL_ID}: NAG capability declares no workspace")))?;
+    Ok(Some(KreaNagPlan {
+        config: config.clone(),
+        guided_rows_per_forward: frames_per_block * frame_seq_length,
+        text_rows,
+        workspace_bytes,
+        active_steps: u32::try_from(total_outer_steps).unwrap_or(u32::MAX),
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlx_gen::gen_core::{
+        nag_request_workspace_bytes, Capabilities, NagConfig, NagRequestShape,
+    };
+
+    fn caps() -> Capabilities {
+        crate::pipeline::descriptor().capabilities
+    }
+
+    fn with_nag(req: GenerationRequest, phi: f32, alpha: f32) -> GenerationRequest {
+        let mut req = req;
+        req.features.nag = Some(NagConfig {
+            negative_prompt: "blurry, distorted".into(),
+            phi,
+            tau: 2.5,
+            alpha,
+        });
+        req
+    }
+
+    fn active(req: GenerationRequest) -> GenerationRequest {
+        with_nag(req, 4.0, 0.25)
+    }
+
+    fn t2v(frames: Option<u32>) -> GenerationRequest {
+        GenerationRequest {
+            width: 832,
+            height: 480,
+            frames,
+            count: 1,
+            ..Default::default()
+        }
+    }
+
+    fn i2v(frames: Option<u32>) -> GenerationRequest {
+        GenerationRequest {
+            conditioning: vec![Conditioning::Reference {
+                image: mlx_gen::Image {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![0; 3],
+                },
+                strength: None,
+            }],
+            ..t2v(frames)
+        }
+    }
+
+    fn v2v(source_frames: usize, frames: u32) -> GenerationRequest {
+        let source = mlx_gen::Image {
+            width: 1,
+            height: 1,
+            pixels: vec![0; 3],
+        };
+        GenerationRequest {
+            width: 512,
+            height: 512,
+            frames: Some(frames),
+            count: 1,
+            video_mode: Some("video_to_video".into()),
+            conditioning: vec![Conditioning::VideoClip {
+                frames: vec![source; source_frames],
+                frame_idx: 0,
+                strength: 0.5,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn price(req: &GenerationRequest) -> Option<u64> {
+        krea_realtime_nag_workspace_bytes(&caps(), req).unwrap()
+    }
+
+    fn plan_bytes(req: &GenerationRequest) -> u64 {
+        KreaRealtimeRenderPlan::from_generation_request(
+            &KreaRealtimeConfig::krea_realtime_14b(),
+            req,
+        )
+        .unwrap()
+        .nag
+        .expect("active NAG plans")
+        .workspace_bytes
+    }
+
+    /// Codex finding (1): an omitted `frames` is the provider's default 81-frame clip, which the
+    /// shared default refuses to price. The provider prices the clip it renders, the same bytes its
+    /// pre-load plan reserves.
+    #[test]
+    fn omitted_frames_price_the_default_clip_like_the_plan() {
+        for (label, omitted, explicit) in [
+            ("t2v", t2v(None), t2v(Some(DEFAULT_FRAMES))),
+            ("i2v", i2v(None), i2v(Some(DEFAULT_FRAMES))),
+        ] {
+            let omitted = active(omitted);
+            let explicit = active(explicit);
+            assert!(
+                nag_request_workspace_bytes(&caps(), &omitted, NagRequestShape::of(&omitted))
+                    .is_err(),
+                "{label}: the shared default refuses an unset clip length"
+            );
+            let bytes = price(&omitted).expect("active NAG is priced");
+            assert!(bytes > 0, "{label}");
+            assert_eq!(Some(bytes), price(&explicit), "{label}");
+            assert_eq!(bytes, plan_bytes(&omitted), "{label}");
+            assert_eq!(bytes, plan_bytes(&explicit), "{label}");
+        }
+    }
+
+    /// A duration-derived clip prices `round(duration x fps)` frames, with the default cadence
+    /// when `fps` is unset, exactly as `resolve_frames` renders it.
+    #[test]
+    fn duration_derived_frames_price_the_resolved_count() {
+        let from_duration = |duration: f32, fps: Option<u32>| {
+            active(GenerationRequest {
+                duration: Some(duration),
+                fps,
+                ..t2v(None)
+            })
+        };
+        let two_seconds = from_duration(2.0, Some(16));
+        assert_eq!(
+            price(&two_seconds),
+            price(&active(t2v(Some((2.0f32 * 16.0).round() as u32))))
+        );
+        assert_eq!(price(&two_seconds).unwrap(), plan_bytes(&two_seconds));
+
+        // Below one causal chunk the clip length changes the price: half a second at 16 fps is 8
+        // frames (2 latent frames), not the 81-frame default (saturated at 3).
+        let half_second = from_duration(0.5, Some(16));
+        let eight = price(&active(t2v(Some(8)))).unwrap();
+        assert_eq!(price(&half_second), Some(eight));
+        assert_eq!(eight, plan_bytes(&half_second));
+        assert!(eight < price(&active(t2v(None))).unwrap());
+        assert_eq!(
+            price(&from_duration(0.5, None)),
+            Some(eight),
+            "an unset fps resolves to the {DEFAULT_FPS} fps default"
+        );
+    }
+
+    /// A request `resolve_frames` refuses is refused with its error, never priced.
+    #[test]
+    fn unresolvable_frames_return_the_resolver_error() {
+        let zero_fps = active(GenerationRequest {
+            fps: Some(0),
+            ..t2v(Some(DEFAULT_FRAMES))
+        });
+        let expected = resolve_frames(&zero_fps).unwrap_err().to_string();
+        let error = krea_realtime_nag_workspace_bytes(&caps(), &zero_fps).unwrap_err();
+        assert!(expected.contains("fps must be >= 1"), "{expected}");
+        assert!(error.to_string().contains("fps must be >= 1"), "{error}");
+
+        for duration in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+            let req = active(GenerationRequest {
+                duration: Some(duration),
+                ..t2v(None)
+            });
+            assert!(resolve_frames(&req).is_err(), "{duration}");
+            let error = krea_realtime_nag_workspace_bytes(&caps(), &req).unwrap_err();
+            assert!(
+                error.to_string().contains("duration must be finite"),
+                "{duration}: {error}"
+            );
+        }
+    }
+
+    /// One guided forward carries one causal chunk, so a long clip saturates at the
+    /// `frames_per_block` = 3 guided latent frames, the same bytes the plan reserves.
+    #[test]
+    fn a_long_clip_saturates_at_one_guided_chunk_like_the_plan() {
+        let long = active(t2v(Some(161)));
+        let bytes = price(&long).unwrap();
+        assert_eq!(bytes, plan_bytes(&long));
+        // 9 output frames are exactly 3 latent frames, one full chunk.
+        assert_eq!(Some(bytes), price(&active(t2v(Some(9)))));
+        assert_eq!(Some(bytes), price(&active(t2v(Some(DEFAULT_FRAMES)))));
+        assert!(bytes > price(&active(t2v(Some(5)))).unwrap());
+    }
+
+    /// V2V guides only the generated chunks: the source clip's latents are never packed beside a
+    /// guided chunk, so no reference rows are priced, as in the plan.
+    #[test]
+    fn v2v_prices_no_source_rows_like_the_plan() {
+        let req = active(v2v(13, 13));
+        let bytes = price(&req).unwrap();
+        assert_eq!(bytes, plan_bytes(&req));
+        assert_eq!(
+            Some(bytes),
+            nag_request_workspace_bytes(
+                &caps(),
+                &req,
+                NagRequestShape::of(&req).with_reference_tokens(0)
+            )
+            .unwrap()
+        );
+        let with_source_rows =
+            nag_request_workspace_bytes(&caps(), &req, NagRequestShape::of(&req))
+                .unwrap()
+                .unwrap();
+        assert!(
+            bytes < with_source_rows,
+            "the shared default would add the source clip's rows"
+        );
+    }
+
+    /// V2V denoises the whole source clip and only trims the decode to the requested output, so a
+    /// short request over a long source is priced at the source's latent clip, in both the
+    /// admission override and the plan. A 13-frame source (4 latent frames) with `frames = 5` (2
+    /// latent frames) runs chunks `[3, 1]`, so one forward guides a full 3-frame chunk: it prices
+    /// like `frames = 9` (3 latent frames, the chunk cap), never like the 2-latent-frame output.
+    #[test]
+    fn v2v_prices_the_denoised_source_clip_not_the_trimmed_output() {
+        let short = active(v2v(13, 5));
+        let resolved = resolve_frames(&short).unwrap();
+        assert_eq!(resolved.output_latent, 2);
+        assert_eq!(resolved.generation_latent, 4);
+        assert_eq!(resolved.denoised_frames(), 13);
+        let plan = KreaRealtimeRenderPlan::from_generation_request(
+            &KreaRealtimeConfig::krea_realtime_14b(),
+            &short,
+        )
+        .unwrap();
+        assert_eq!(plan.chunk_frame_counts, vec![3, 1]);
+
+        let bytes = price(&short).unwrap();
+        assert_eq!(bytes, plan_bytes(&short), "admission and the plan agree");
+        let nine = active(v2v(9, 9));
+        assert_eq!(Some(bytes), price(&nine), "priced like frames = 9");
+        assert_eq!(bytes, plan_bytes(&nine));
+        assert!(
+            bytes > price(&active(v2v(5, 5))).unwrap(),
+            "the 2-latent-frame output alone would under-price the guided chunk"
+        );
+
+        // T2V/I2V denoise the requested output: nothing changes there.
+        for req in [active(t2v(Some(5))), active(i2v(Some(5)))] {
+            let resolved = resolve_frames(&req).unwrap();
+            assert_eq!(resolved.denoised_frames(), resolved.output);
+        }
+    }
+
+    /// Without active NAG nothing is priced, and no geometry is resolved: even a request whose
+    /// frames the provider would refuse returns `Ok(None)`.
+    #[test]
+    fn inactive_nag_prices_nothing() {
+        for frames in [None, Some(DEFAULT_FRAMES)] {
+            for req in [
+                t2v(frames),
+                with_nag(t2v(frames), 0.0, 0.25),
+                with_nag(t2v(frames), 4.0, 0.0),
+            ] {
+                assert_eq!(
+                    krea_realtime_nag_workspace_bytes(&caps(), &req).unwrap(),
+                    None
+                );
+                let unresolvable = GenerationRequest {
+                    fps: Some(0),
+                    ..req
+                };
+                assert_eq!(
+                    krea_realtime_nag_workspace_bytes(&caps(), &unresolvable).unwrap(),
+                    None
+                );
+            }
+        }
+    }
 
     #[test]
     fn plan_tracks_kv_residency_with_sink_and_q8_quantization() {

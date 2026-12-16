@@ -284,6 +284,19 @@ impl Generator for QwenEditGenerator {
         self.memory_contract.as_ref()
     }
 
+    /// Every reference packs at the condition size the dual-latent encode uses, not at the canvas
+    /// the default prices it at, and the negative edit caption carries the first reference's pads.
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        crate::vl_tokenizer::edit_request_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            self.model.processor(),
+            req,
+        )
+    }
+
     fn memory_strategy_safety_check(&self, context: &MemoryRunContext) -> MemorySafetyDecision {
         let Some(contract) = self.memory_contract.as_ref() else {
             return MemorySafetyDecision::Accept;
@@ -947,6 +960,76 @@ mod tests {
         control_plan
             .check_load(&gen_core::RenderLoadBinding::from_spec(&control_spec))
             .expect("control plan check_load succeeds");
+    }
+
+    /// SW-7522: every registered edit alias reports the condition-size NAG price through
+    /// `Generator::request_nag_workspace_bytes`, loaded weight-free from a deferred fixture.
+    #[test]
+    fn registry_loaded_qwen_edit_prices_nag_at_the_condition_size() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp
+            .path()
+            .join(crate::edit::EDIT_2511_REPO_DIR)
+            .join("snapshots")
+            .join(crate::edit::EDIT_2511_REVISION)
+            .join("bf16");
+        std::fs::create_dir_all(&base).expect("create snapshot base");
+        gen_core_testkit::write_multimodal_encoder_contract_fixture(
+            &base.join("text_encoder"),
+            crate::ENCODER_CONTRACT,
+            crate::VISION_ENCODER_CONTRACT,
+        )
+        .expect("write multimodal encoder fixture");
+        let spec = LoadSpec::new(WeightsSource::Dir(base))
+            .with_load_shape(gen_core::LoadShape::DeferredMaterialization)
+            .with_resolved_route(crate::edit::EDIT_2511_BASE_ROUTE);
+        let registry = crate::provider_registry().expect("qwen registry builds");
+        let generator = registry
+            .load("qwen_image_edit_2511", &spec)
+            .expect("registry loads qwen_image_edit_2511 trait object");
+
+        let mut req = GenerationRequest {
+            prompt: "relight portrait".into(),
+            width: 256,
+            height: 256,
+            count: 1,
+            guidance: Some(1.0),
+            conditioning: vec![Conditioning::Reference {
+                image: Image {
+                    width: 64,
+                    height: 64,
+                    pixels: vec![128; 64 * 64 * 3],
+                },
+                strength: None,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(generator.request_nag_workspace_bytes(&req).unwrap(), None);
+        req.features.nag = Some(gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        });
+        let priced = generator
+            .request_nag_workspace_bytes(&req)
+            .unwrap()
+            .expect("active NAG is priced");
+        // 576 condition rows for the reference; the negative caption's 1024 + 196 pad rows are
+        // capped at the 1058 - 64 = 994 rows the edit encode keeps.
+        assert_eq!(
+            priced,
+            crate::QWEN_IMAGE_NAG_WORKSPACE
+                .incremental_workspace_bytes(256, 256, 1, 2048, 994, 576)
+        );
+        let default = gen_core::nag_request_workspace_bytes(
+            &generator.descriptor().capabilities,
+            &req,
+            gen_core::NagRequestShape::of(&req),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(priced > default);
+        req.features.nag.as_mut().unwrap().phi = 0.0;
+        assert_eq!(generator.request_nag_workspace_bytes(&req).unwrap(), None);
     }
 
     #[test]

@@ -114,6 +114,11 @@ pub fn four_streams(
 ) -> Result<FourStreams> {
     let c = feat_to_renderer(cond_hidden, cond_gen_mask, connector)?;
     let u = feat_to_renderer(uncond_hidden, uncond_gen_mask, connector)?;
+    split_streams(c, u)
+}
+
+/// The 4 streams from the cond and uncond renderer features (`connector.for_gen` over every row).
+fn split_streams(c: RendererFeat, u: RendererFeat) -> Result<FourStreams> {
     Ok(FourStreams {
         wtxt_wovit: take_seq(&c.contexts, &c.txt_idx)?,
         wotxt_wvit: take_seq(&c.contexts, &c.vit_idx)?,
@@ -242,6 +247,22 @@ pub struct SampledStreams {
 /// yielding the current `input_embeds` for this step's backbone forward.
 fn splice_target(s: &StreamState, target: &Array) -> Result<Array> {
     scatter_rows(&s.input_embeds, &s.gen_idx, target)
+}
+
+/// The full renderer context of one more planner stream over the **finished** plan `target`
+/// (`pred_vit_embed`): splice the plan into the stream's gen-ViT slots, run the backbone to the
+/// penultimate layer and project every row with `connector.for_gen` — exactly how
+/// [`sample_vit_embed`] derives `wtxt_wvit` from the cond stream. The NAG negative of the full route
+/// (SW-7522) is this over a stream that differs from cond only in its caption.
+pub fn planner_context(
+    backbone: &Qwen25VlText,
+    connector: &MlpConnector,
+    s: &StreamState,
+    target: &Array,
+) -> Result<Array> {
+    let embeds = splice_target(s, target)?;
+    let hidden = backbone.penultimate(&embeds, &s.position_ids, &s.mask)?;
+    connector.for_gen(&hidden)
 }
 
 /// `[1, L, H]` penultimate hidden state at stream `s`'s gen slots → `connector.for_vit` → the ViT
@@ -561,6 +582,32 @@ pub fn sample_vit_embed(
     on_step: &mut dyn FnMut(usize),
     mask_token: &Array,
 ) -> Result<SampledStreams> {
+    let target = sample_vit_target(
+        backbone, connector, clip_diff, cond, uncond, imgcond, cfg, order, step_noise, cancel,
+        on_step, mask_token,
+    )?;
+    handoff_streams(backbone, connector, cond, uncond, target)
+}
+
+/// The MAR planning loop of [`sample_vit_embed`] alone: the finished plan (`pred_vit_embed`,
+/// `[1, n_query, H]`), without the handoff forwards. A caller that needs only some renderer streams
+/// derives them from it with [`planner_context`] (SW-7522: the full route under NAG reads only
+/// `wtxt_wvit` and its NAG negative).
+#[allow(clippy::too_many_arguments)]
+pub fn sample_vit_target(
+    backbone: &Qwen25VlText,
+    connector: &MlpConnector,
+    clip_diff: &mut DiffLossFm,
+    cond: &StreamState,
+    uncond: &StreamState,
+    imgcond: &StreamState,
+    cfg: &VitCfg,
+    order: &[i32],
+    step_noise: &[Array],
+    cancel: &CancelFlag,
+    on_step: &mut dyn FnMut(usize),
+    mask_token: &Array,
+) -> Result<Array> {
     let n_query = order.len() as i32;
     let h = mask_token.shape()[2];
     let schedule = mar_schedule(n_query, cfg.planning_step, order);
@@ -615,21 +662,33 @@ pub fn sample_vit_embed(
     let BoundaryState::XSigma(target) = out else {
         unreachable!("BerniniMarPlannerDriver always emits BoundaryState::XSigma");
     };
+    Ok(target)
+}
 
-    // ---- handoff: final cond + uncond forwards → feat_from_planner_to_renderer → 4 streams ----
-    let cond_embeds = splice_target(cond, &target)?;
-    let uncond_embeds = splice_target(uncond, &target)?;
-    let cond_hidden = backbone.penultimate(&cond_embeds, &cond.position_ids, &cond.mask)?;
-    let uncond_hidden = backbone.penultimate(&uncond_embeds, &uncond.position_ids, &uncond.mask)?;
-
+/// The handoff of [`sample_vit_embed`]: the final cond + uncond forwards over the finished plan
+/// `target` → `feat_from_planner_to_renderer` → the 4 renderer streams.
+pub fn handoff_streams(
+    backbone: &Qwen25VlText,
+    connector: &MlpConnector,
+    cond: &StreamState,
+    uncond: &StreamState,
+    target: Array,
+) -> Result<SampledStreams> {
+    // `planner_context` is the one derivation of a stream's renderer context; the NAG negative of the
+    // full route runs it over the negative-caption stream (SW-7522).
     let cond_gen = idx_to_bool(&cond.gen_idx, cond.input_embeds.shape()[1] as usize);
     let uncond_gen = idx_to_bool(&uncond.gen_idx, uncond.input_embeds.shape()[1] as usize);
-    let s = four_streams(
-        &cond_hidden,
-        &cond_gen,
-        &uncond_hidden,
-        &uncond_gen,
-        connector,
+    let s = split_streams(
+        RendererFeat {
+            contexts: planner_context(backbone, connector, cond, &target)?,
+            txt_idx: mask_to_idx(&cond_gen, false),
+            vit_idx: mask_to_idx(&cond_gen, true),
+        },
+        RendererFeat {
+            contexts: planner_context(backbone, connector, uncond, &target)?,
+            txt_idx: mask_to_idx(&uncond_gen, false),
+            vit_idx: mask_to_idx(&uncond_gen, true),
+        },
     )?;
 
     Ok(SampledStreams {

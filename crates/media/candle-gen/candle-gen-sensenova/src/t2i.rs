@@ -1304,11 +1304,7 @@ impl T2iModel {
             };
             question = format!("{prefix}{question}");
         }
-        let query = format!(
-            "{}<think>\n\n</think>\n\n<img>",
-            build_neo1_query(&question, SYSTEM_MESSAGE_FOR_GEN)
-        );
-        self.build_it2i_query_ids(tokenizer, &query, grids)
+        self.build_it2i_query_ids(tokenizer, &generation_query(&question), grids)
     }
 
     /// The NAG negative prefix of a render: `negative_prompt` (with the same source `images` for an
@@ -3206,13 +3202,18 @@ fn it2i_cache_requirements(cfg_scale: f32, img_cfg_scale: f32) -> (bool, bool) {
     (needs_img, needs_uncond)
 }
 
+/// The no-think generation query for `question` (the sentinel, then the image-block opener): the
+/// condition query of both the T2I and the it2i route, the NAG negative included.
+fn generation_query(question: &str) -> String {
+    format!(
+        "{}<think>\n\n</think>\n\n<img>",
+        build_neo1_query(question, SYSTEM_MESSAGE_FOR_GEN)
+    )
+}
+
 /// The T2I condition query (no-think sentinel, then the image-block opener) as ids.
 fn t2i_query_ids(tokenizer: &SenseNovaTokenizer, prompt: &str) -> Result<Vec<i32>> {
-    let query = format!(
-        "{}<think>\n\n</think>\n\n<img>",
-        build_neo1_query(prompt, SYSTEM_MESSAGE_FOR_GEN)
-    );
-    tokenizer.encode_ids(&query, true)
+    tokenizer.encode_ids(&generation_query(prompt), true)
 }
 
 /// The image block's temporal index after a prefix with temporal rows `temporal` (`max(t) + 1`).
@@ -3315,34 +3316,9 @@ fn merged_grid_position_ids(
     Ok((hh, ww))
 }
 
-/// `smart_resize` (Qwen2.5-VL, the vendored `utils.smart_resize`): round `height`/`width` to
-/// multiples of `factor` (use `patch·merge = 32`) with total pixels held in `[min_pixels,
-/// max_pixels]`. Returns `(height, width)`.
-pub fn smart_resize(
-    height: i32,
-    width: i32,
-    factor: i32,
-    min_pixels: i64,
-    max_pixels: i64,
-) -> (i32, i32) {
-    let round_by = |n: f64| ((n / factor as f64).round() as i32) * factor;
-    let floor_by = |n: f64| ((n / factor as f64).floor() as i32) * factor;
-    let ceil_by = |n: f64| ((n / factor as f64).ceil() as i32) * factor;
-    let (hf, wf) = (height as f64, width as f64);
-    let mut h_bar = factor.max(round_by(hf));
-    let mut w_bar = factor.max(round_by(wf));
-    let area = (h_bar as i64) * (w_bar as i64);
-    if area > max_pixels {
-        let beta = ((hf * wf) / max_pixels as f64).sqrt();
-        h_bar = factor.max(floor_by(hf / beta));
-        w_bar = factor.max(floor_by(wf / beta));
-    } else if area < min_pixels {
-        let beta = (min_pixels as f64 / (hf * wf)).sqrt();
-        h_bar = ceil_by(hf * beta);
-        w_bar = ceil_by(wf * beta);
-    }
-    (h_bar, w_bar)
-}
+/// `smart_resize` (Qwen2.5-VL, the vendored `utils.smart_resize`), shared with the MLX provider and
+/// the NAG pricing in `gen_core_family::sensenova_u1`, so the encode and the price read one law.
+pub use gen_core_family::sensenova_u1::smart_resize;
 
 /// The flow-matching step schedule: `linspace(0, 1, steps+1)`, optionally through
 /// [`apply_time_schedule`]. The boundary grid is ascending `0 → 1` (length `steps + 1`).
@@ -3406,6 +3382,52 @@ mod tests {
 
     fn flat(t: &Tensor) -> Vec<f32> {
         t.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+    }
+
+    /// The NAG price reads the generation query's template through
+    /// [`gen_core_family::sensenova_u1::QUERY_TEMPLATE_TOKENS`], measured on a template of
+    /// `QUERY_TEMPLATE_BYTES` bytes. A template edit fails here until the tokens are re-measured.
+    #[test]
+    fn generation_query_template_is_the_priced_one() {
+        use gen_core_family::sensenova_u1::QUERY_TEMPLATE_BYTES;
+        assert_eq!(generation_query("").len(), QUERY_TEMPLATE_BYTES);
+        let query = generation_query("a cat");
+        assert!(query.contains("<|im_start|>user\na cat<|im_end|>"));
+    }
+
+    /// Re-measures [`gen_core_family::sensenova_u1::QUERY_TEMPLATE_TOKENS`] on the snapshot
+    /// tokenizer and checks that real captions encode within the priced text rows. Run with
+    /// `SENSENOVA_TOKENIZER_DIR=<tier dir holding tokenizer.json> cargo test -p
+    /// candle-gen-sensenova --lib -- --ignored generation_query_tokens`.
+    #[test]
+    #[ignore = "needs the SenseNova-U1 tokenizer.json (SENSENOVA_TOKENIZER_DIR)"]
+    fn generation_query_tokens_match_the_snapshot_tokenizer() {
+        use gen_core_family::caption_bound::caption_text_token_bound;
+        use gen_core_family::sensenova_u1::QUERY_TEMPLATE_TOKENS;
+        let dir = std::env::var("SENSENOVA_TOKENIZER_DIR").expect("SENSENOVA_TOKENIZER_DIR");
+        let tokenizer = SenseNovaTokenizer::from_dir(dir).unwrap();
+        let empty = t2i_query_ids(&tokenizer, "").unwrap().len() as u64;
+        eprintln!(
+            "generation query: {empty} tokens, {} bytes",
+            generation_query("").len()
+        );
+        assert_eq!(empty, QUERY_TEMPLATE_TOKENS);
+        let long = "blurry, low quality, ".repeat(100);
+        let captions = [
+            "a cat",
+            "\n\n  leading whitespace and newlines",
+            " a leading space",
+            "Image-1: trailing newline\n",
+            "日本語のプロンプト、猫と犬",
+            "emoji 🐱🐶 and accents éàü",
+            "x <think> y </think> z",
+            long.as_str(),
+        ];
+        for caption in captions {
+            let ids = t2i_query_ids(&tokenizer, caption).unwrap().len() as u64;
+            let priced = QUERY_TEMPLATE_TOKENS + caption_text_token_bound(caption);
+            assert!(ids <= priced, "{caption:?}: {ids} tokens > {priced}");
+        }
     }
 
     #[test]

@@ -1350,6 +1350,19 @@ impl Generator for MiniMaxH3Image {
         )
     }
 
+    /// SW-7522: the caller's peak is NAG-off (its geometry carries no negative caption), so this is
+    /// the whole NAG increment the provider's own estimate adds, at the canvas and slots it renders.
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<u64>> {
+        crate::h3_image::admission::request_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            self.memory_facts.as_ref(),
+            req,
+        )
+    }
+
     fn memory_strategy_contract(&self) -> Option<&mlx_gen::gen_core::MemoryProviderContract> {
         Some(&self.memory_strategy)
     }

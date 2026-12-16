@@ -11,7 +11,7 @@
 //! [`mlx_gen::Conditioning::ControlClip`]. The provider VAE-encodes the inactive/reactive split + unfolds the
 //! mask into the 96-ch control latent ([`crate::vace::prepare_video_latents`] /
 //! [`prepare_masks`]) and runs the CFG VACE denoise loop
-//! ([`denoise_vace`]). Reference images (from [`mlx_gen::Conditioning::Reference`])
+//! ([`denoise_vace`](crate::vace::denoise_vace)). Reference images (from [`mlx_gen::Conditioning::Reference`])
 //! are encoded to leading latent frames and dropped after denoise (diffusers
 //! `latents[:, :, num_reference_images:]`).
 //!
@@ -50,7 +50,7 @@ use crate::pipeline::{
 use crate::scheduler::{compute_sigmas, integer_timesteps, SolverKind};
 use crate::text_encoder::encode_text_staged_for_tier_with_progress;
 use crate::vace::{
-    build_vace_control, denoise_vace, denoise_vace_moe, denoise_vace_slice, prepare_masks,
+    build_vace_control, denoise_vace_moe_nag, denoise_vace_nag, denoise_vace_slice, prepare_masks,
     prepare_video_latents, vace_control_scales, WanVaceTransformer,
 };
 
@@ -106,6 +106,9 @@ struct VacePrep {
     kind: SolverKind,
     context: Array,
     context_null: Option<Array>,
+    /// The NAG negative prompt's raw (padded) context when NAG is active (SW-7522); CFG is then off
+    /// and `context_null` is `None`.
+    nag_negative: Option<Array>,
     control: Array,
     t_total: i32,
     scales: Vec<f32>,
@@ -146,6 +149,7 @@ fn vace_prep(
     cfg_disabled: bool,
     load_quant: Option<Quant>,
     on_progress: &mut dyn FnMut(Progress),
+    nag: Option<&mlx_gen::gen_core::NagConfig>,
 ) -> Result<VacePrep> {
     let base = &config.base;
     let clip = req.control_clip().expect("validated present");
@@ -158,10 +162,15 @@ fn vace_prep(
     let height = align_dim(req.height, base.patch_size.1, VAE_S);
     let (steps, shift, kind, seed) =
         resolve_sampler_knobs(req, base.sample_steps, base.sample_shift);
-    let neg_prompt = req
-        .negative_prompt
-        .clone()
-        .unwrap_or_else(|| base.sample_neg_prompt.clone());
+    // NAG (SW-7522) carries its own negative prompt with CFG off: the negative encode slot then holds
+    // the NAG negative, never a CFG uncond.
+    let neg_prompt = match nag {
+        Some(config) => config.negative_prompt.clone(),
+        None => req
+            .negative_prompt
+            .clone()
+            .unwrap_or_else(|| base.sample_neg_prompt.clone()),
+    };
 
     // Control video [-1,1] + mask [0,1] (diffusers `clamp((m+1)/2)`), each [3, F, H, W].
     let control_video = preprocess_clip(clip.frames, width, height)?;
@@ -187,7 +196,7 @@ fn vace_prep(
         base,
         &req.prompt,
         &neg_prompt,
-        cfg_disabled,
+        cfg_disabled && nag.is_none(),
         load_quant,
         on_progress,
     )?;
@@ -198,6 +207,10 @@ fn vace_prep(
     let context_null = context_null
         .map(|null| vace_text_context(&null, base))
         .transpose()?;
+    let (context_null, nag_negative) = match nag {
+        Some(_) => (None, context_null),
+        None => (context_null, None),
+    };
 
     // --- Stage 2: z16 VAE encode the control + mask → 96-ch control latent ---
     let control = {
@@ -246,12 +259,32 @@ fn vace_prep(
         kind,
         context,
         context_null,
+        nag_negative,
         control,
         t_total,
         scales,
         init_noise,
         num_ref,
     })
+}
+
+/// The VACE NAG request of a prepared render (SW-7522): the encoded NAG negative, the resolved
+/// controls, and the leading reference-image latent frames, which stay unguided.
+fn vace_nag_request<'a>(
+    nag: Option<&'a mlx_gen::gen_core::NagConfig>,
+    prep: &'a VacePrep,
+) -> Result<Option<crate::vace::VaceNag<'a>>> {
+    match (nag, &prep.nag_negative) {
+        (None, _) => Ok(None),
+        (Some(config), Some(negative)) => Ok(Some(crate::vace::VaceNag {
+            negative,
+            config,
+            reference_frames: prep.num_ref,
+        })),
+        (Some(_), None) => Err(Error::Msg(
+            "wan vace NAG: the negative prompt was not encoded".into(),
+        )),
+    }
 }
 
 /// The shared VACE decode tail (Stage 4, F-072): drop the leading reference latent frames, then
@@ -339,7 +372,8 @@ pub(crate) fn route_vace() -> mlx_gen::gen_core::RouteRecord {
                 supports_h3_image_sampler: false,
             },
             denoiser: mlx_gen::gen_core::ModelBinding::family_model(
-                mlx_gen::gen_core::FamilyModelSpec::new("wan_vace_dit"),
+                mlx_gen::gen_core::FamilyModelSpec::new("wan_vace_dit")
+                    .with_nag(crate::nag::vace_nag_capability()),
             ),
             latent_codec: mlx_gen::gen_core::LatentCodecDeclaration {
                 codec_id: Some("wan_z16_vae"),
@@ -606,6 +640,12 @@ impl Generator for WanVace {
         let output = output_res?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
         report.step_cache = step_cache;
+        report.nag = crate::nag::nag_execution_report(
+            &self.descriptor,
+            req,
+            req.steps
+                .map_or(self.config.base.sample_steps, |s| s as usize),
+        )?;
         report.adapter_apply_reports = self
             .adapter_reports
             .lock()
@@ -642,6 +682,12 @@ impl Generator for WanVace {
             let output = output_res?;
             let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
             report.step_cache = step_cache;
+            report.nag = crate::nag::nag_execution_report(
+                &self.descriptor,
+                req,
+                req.steps
+                    .map_or(self.config.base.sample_steps, |s| s as usize),
+            )?;
             report.adapter_apply_reports = self
                 .adapter_reports
                 .lock()
@@ -657,6 +703,13 @@ impl Generator for WanVace {
 
     fn validate(&self, req: &GenerationRequest) -> mlx_gen::gen_core::Result<()> {
         validate_vace_clip(&self.descriptor, MODEL_ID_VACE, &self.config, req).map_err(Into::into)
+    }
+
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<u64>> {
+        vace_request_nag_workspace_bytes(&self.descriptor, &self.config, req)
     }
 
     fn generate(
@@ -751,6 +804,7 @@ impl WanVace {
             vace_denoise_tokens(&self.config, req)?,
             base.dim,
             false,
+            vace_nag_workspace_bytes(&self.descriptor, &self.config, req)?,
         )?;
 
         // Single-expert guidance: a scalar request `guidance` overrides the config; CFG off ⇒ ≤ 1.0.
@@ -758,6 +812,7 @@ impl WanVace {
         let cfg_disabled = guidance <= 1.0;
 
         // Stages 1–2 + noise seeding (shared with the dual-expert path, F-072).
+        let nag = self.descriptor.capabilities.resolve_nag(req)?.cloned();
         let prep = vace_prep(
             &self.root,
             &self.config,
@@ -765,7 +820,9 @@ impl WanVace {
             cfg_disabled,
             self.quantize,
             on_progress,
+            nag.as_ref(),
         )?;
+        let nag_request = vace_nag_request(nag.as_ref(), &prep)?;
 
         // --- Stage 3: load the VACE DiT, embed contexts, CFG denoise ---
         if sequential {
@@ -821,7 +878,7 @@ impl WanVace {
                     total,
                 })
             };
-            denoise_vace(
+            denoise_vace_nag(
                 &dit,
                 &prep.control,
                 &prep.scales,
@@ -835,6 +892,7 @@ impl WanVace {
                 &prep.init_noise,
                 &req.cancel,
                 &mut on_step,
+                nag_request,
             )?
         };
 
@@ -960,13 +1018,18 @@ pub(crate) fn route_vace_fun() -> mlx_gen::gen_core::RouteRecord {
     let mut route = route_vace();
     route.route_id = MODEL_ID_VACE_FUN;
     route.structure.denoiser = mlx_gen::gen_core::ModelBinding::family_model(
-        mlx_gen::gen_core::FamilyModelSpec::new("wan_vace_fun_dit_moe").with_expert_switching(),
+        mlx_gen::gen_core::FamilyModelSpec::new("wan_vace_fun_dit_moe")
+            .with_expert_switching()
+            .with_nag(crate::nag::vace_fun_nag_capability()),
     );
     route.structure.residency.supports_sequential_offload = true;
     route.structure.weight_plan.plan = Some(crate::weight_plan::wan_vace_weight_plan(
         "wan2_2_vace_fun_14b_mlx",
     ));
     route.defaults.shift = Some(12.0);
+    // VACE-Fun runs the T2V-A14B dual-expert guidance (3 low, 4 high; `into_vace_fun`), so its
+    // advertised default is the high-noise expert's, the same on both backends (SW-7522).
+    route.defaults.guidance = Some(gen_core_family::wan_nag::WAN_VACE_FUN_DEFAULT_GUIDANCE);
     route.bindings = mlx_gen::gen_core::RouteBindings::generator(descriptor_vace_fun, |spec| {
         load_vace_fun(spec).map_err(Into::into)
     });
@@ -1100,6 +1163,7 @@ impl WanVaceFun {
         block_window: Option<usize>,
         cancel: &mlx_gen::CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
+        nag: Option<crate::vace::VaceNag<'_>>,
     ) -> Result<Array> {
         let sigmas = compute_sigmas(steps, shift, num_train_timesteps);
         let timesteps = integer_timesteps(&sigmas, num_train_timesteps);
@@ -1164,6 +1228,7 @@ impl WanVaceFun {
                 cancel,
                 &mut state.driver_state,
                 &mut on_step,
+                nag,
             )
         };
 
@@ -1296,6 +1361,12 @@ impl Generator for WanVaceFun {
         let output = output_res?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
         report.step_cache = step_cache;
+        report.nag = crate::nag::nag_execution_report(
+            &self.descriptor,
+            req,
+            req.steps
+                .map_or(self.config.base.sample_steps, |s| s as usize),
+        )?;
         report.adapter_apply_reports = self.current_adapter_apply_reports();
         Ok(report)
     }
@@ -1328,6 +1399,12 @@ impl Generator for WanVaceFun {
             let output = output_res?;
             let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
             report.step_cache = step_cache;
+            report.nag = crate::nag::nag_execution_report(
+                &self.descriptor,
+                req,
+                req.steps
+                    .map_or(self.config.base.sample_steps, |s| s as usize),
+            )?;
             report.adapter_apply_reports = self.current_adapter_apply_reports();
             Ok(report)
         })
@@ -1339,6 +1416,12 @@ impl Generator for WanVaceFun {
     fn validate(&self, req: &GenerationRequest) -> mlx_gen::gen_core::Result<()> {
         validate_vace_clip(&self.descriptor, MODEL_ID_VACE_FUN, &self.config, req)
             .map_err(Into::into)
+    }
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<u64>> {
+        vace_request_nag_workspace_bytes(&self.descriptor, &self.config, req)
     }
     fn generate(
         &self,
@@ -1430,6 +1513,7 @@ impl WanVaceFun {
             vace_denoise_tokens(&self.config, req)?,
             base.dim,
             false,
+            vace_nag_workspace_bytes(&self.descriptor, &self.config, req)?,
         )?;
 
         // A scalar request `guidance` overrides both experts; otherwise the config (low, high) pair.
@@ -1437,6 +1521,7 @@ impl WanVaceFun {
         let cfg_disabled = low_gs <= 1.0 && high_gs <= 1.0;
 
         // Stages 1–2 + noise seeding (shared with the single-expert path, F-072).
+        let nag = self.descriptor.capabilities.resolve_nag(req)?.cloned();
         let prep = vace_prep(
             &self.root,
             &self.config,
@@ -1444,7 +1529,9 @@ impl WanVaceFun {
             cfg_disabled,
             self.quantize,
             on_progress,
+            nag.as_ref(),
         )?;
+        let nag_request = vace_nag_request(nag.as_ref(), &prep)?;
 
         if sequential {
             // `vace_prep` materializes the raw text contexts and control latent before returning;
@@ -1473,6 +1560,7 @@ impl WanVaceFun {
                 block_window,
                 &req.cancel,
                 on_progress,
+                nag_request,
             )?
         } else {
             // High-noise expert = `transformer/`; low-noise = `transformer_2/` (diffusers naming, the
@@ -1526,7 +1614,7 @@ impl WanVaceFun {
                     total,
                 })
             };
-            denoise_vace_moe(
+            denoise_vace_moe_nag(
                 &low_dit,
                 &high_dit,
                 &prep.control,
@@ -1543,6 +1631,7 @@ impl WanVaceFun {
                 &prep.init_noise,
                 &req.cancel,
                 &mut on_step,
+                nag_request,
             )?
         };
 
@@ -1630,6 +1719,8 @@ fn validate_vace_clip(
     req: &GenerationRequest,
 ) -> Result<()> {
     descriptor.capabilities.validate_request(id, req)?;
+    // NAG (SW-7522): CFG off, PAG refused — from the route capability.
+    descriptor.capabilities.resolve_nag(req)?;
     // sc-12607/sc-12308: reject an off-grid or over-area geometry rather than silently align-down
     // refitting it — candle hard-errors both on the same request (the widest of the three backend
     // behaviours was mlx's silent refit). Wan2.1's `vace-14B` aligns to `patch · VAE_S` = 16 like the
@@ -1711,6 +1802,43 @@ fn validate_vace_clip(
 /// SC-20686 estimate-plus-reserve admission: the [`crate::model::DenoiseFacts`] the two VACE
 /// routes' generate-time fit gates price for `req` (single expert, or the MoE residency of the
 /// dual-expert VACE-Fun), from the load spec, the snapshot headers and the request alone.
+/// The VACE denoise geometry: the aligned canvas and the control clip's frame count (one frame
+/// without a clip), shared by the fit gate's NAG workspace and the admission estimate.
+fn vace_denoise_geometry(config: &WanVaceConfig, req: &GenerationRequest) -> (u32, u32, usize) {
+    let base = &config.base;
+    (
+        align_dim(req.width, base.patch_size.2, VAE_S),
+        align_dim(req.height, base.patch_size.1, VAE_S),
+        req.control_clip().map(|c| c.frames.len()).unwrap_or(1),
+    )
+}
+
+/// An active NAG request's declared workspace on a VACE route (SW-7522), at its denoise geometry.
+fn vace_nag_workspace_bytes(
+    descriptor: &ModelDescriptor,
+    config: &WanVaceConfig,
+    req: &GenerationRequest,
+) -> Result<u64> {
+    Ok(vace_request_nag_workspace_bytes(descriptor, config, req)?.unwrap_or(0))
+}
+
+/// Extra live bytes an active NAG request adds to a VACE route's render, priced at
+/// [`vace_denoise_geometry`]: the canvas aligned down to the model grid and the control clip's
+/// frame count (one frame without a clip), never `req.frames`. Reference images keep the shared
+/// reference law. `Ok(None)` without active NAG. Shared by the fit gate, the admission estimate and
+/// both VACE providers' `Generator::request_nag_workspace_bytes`.
+fn vace_request_nag_workspace_bytes(
+    descriptor: &ModelDescriptor,
+    config: &WanVaceConfig,
+    req: &GenerationRequest,
+) -> mlx_gen::gen_core::Result<Option<u64>> {
+    if descriptor.capabilities.resolve_nag(req)?.is_none() {
+        return Ok(None);
+    }
+    let (width, height, frames) = vace_denoise_geometry(config, req);
+    crate::nag::wan_nag_workspace_bytes(descriptor, req, width, height, frames)
+}
+
 pub(crate) fn vace_denoise_facts(
     route: &str,
     spec: &LoadSpec,
@@ -1748,7 +1876,13 @@ pub(crate) fn vace_denoise_facts(
         }
     };
     let base = &config.base;
-    let frames = req.control_clip().map(|c| c.frames.len()).unwrap_or(1);
+    let (width, height, frames) = vace_denoise_geometry(&config, req);
+    let descriptor = if route == MODEL_ID_VACE {
+        descriptor_vace()
+    } else {
+        descriptor_vace_fun()
+    };
+    let nag_workspace_bytes = vace_nag_workspace_bytes(&descriptor, &config, req)?;
     // A load-time quantization (the product's forced Q4 on VACE-Fun) builds each expert dense
     // first; its bf16 surface is live beside the packs while they materialize.
     let load_transient_bytes = if spec.quantize.is_none() {
@@ -1771,8 +1905,9 @@ pub(crate) fn vace_denoise_facts(
         dim: base.dim,
         // VACE CFG runs cond/uncond as two sequential B=1 forwards (vace.rs F-073).
         cfg_batched: false,
-        width: align_dim(req.width, base.patch_size.2, VAE_S),
-        height: align_dim(req.height, base.patch_size.1, VAE_S),
+        nag_workspace_bytes,
+        width,
+        height,
         frames: u32::try_from(frames)
             .map_err(|_| Error::Msg(format!("{route}: frame count overflows")))?,
     })
@@ -2043,6 +2178,109 @@ mod tests {
             vace_denoise_tokens(&cfg, &clip_request(9, 79, 64, 0)).unwrap(),
             48
         );
+    }
+
+    /// SW-7522 (Codex finding 1): an active NAG request on either MLX VACE route is priced at
+    /// `vace_denoise_geometry`: the control clip's length whether `frames` is omitted or set to it
+    /// (one frame without a clip), the canvas aligned down to the grid, the reference image on the
+    /// shared reference law, a request `duration` changing nothing, and nothing without active NAG.
+    /// The fit gate reads the same core. Pure arithmetic: no weights load.
+    #[test]
+    fn vace_nag_workspace_prices_the_denoise_geometry() {
+        use mlx_gen::gen_core::{NagConfig, NagRequestShape};
+        let cfg = test_config();
+        for descriptor in [descriptor_vace(), descriptor_vace_fun()] {
+            let id = descriptor.id;
+            let request = |frames: Option<u32>, width: u32, height: u32| {
+                let mut req = clip_request(9, width, height, 1);
+                req.count = 1;
+                req.frames = frames;
+                req.guidance = Some(1.0);
+                req.features.nag = Some(NagConfig {
+                    negative_prompt: "blurry, distorted".into(),
+                    ..Default::default()
+                });
+                req
+            };
+            let price =
+                |req: &GenerationRequest| vace_request_nag_workspace_bytes(&descriptor, &cfg, req);
+            let shared = |req: &GenerationRequest| {
+                mlx_gen::gen_core::nag_request_workspace_bytes(
+                    &descriptor.capabilities,
+                    req,
+                    NagRequestShape::of(req),
+                )
+                .unwrap()
+            };
+
+            // 3. The clip drives the length: omitted == explicit clip length == the shared law.
+            let omitted = price(&request(None, 64, 64)).expect("an omitted clip is priced");
+            assert!(omitted.is_some_and(|bytes| bytes > 0), "{id}");
+            assert_eq!(omitted, price(&request(Some(9), 64, 64)).unwrap(), "{id}");
+            assert_eq!(omitted, shared(&request(Some(9), 64, 64)), "{id}");
+            let generator: Box<dyn Generator> = if id == MODEL_ID_VACE {
+                Box::new(WanVace {
+                    descriptor: descriptor_vace(),
+                    config: test_config(),
+                    root: PathBuf::new(),
+                    quantize: None,
+                    adapters: vec![],
+                    i2v_memory: None,
+                    adapter_reports: Default::default(),
+                })
+            } else {
+                Box::new(WanVaceFun {
+                    descriptor: descriptor_vace_fun(),
+                    config: test_config(),
+                    root: PathBuf::new(),
+                    quantize: None,
+                    adapters: vec![],
+                    offload_policy: OffloadPolicy::Resident,
+                    i2v_memory: None,
+                    adapter_outcomes: Default::default(),
+                })
+            };
+            assert_eq!(
+                generator
+                    .request_nag_workspace_bytes(&request(None, 64, 64))
+                    .unwrap(),
+                omitted,
+                "{id}: the generator's override prices through the route's own resolver"
+            );
+            assert_eq!(
+                omitted,
+                Some(vace_nag_workspace_bytes(&descriptor, &cfg, &request(None, 64, 64)).unwrap()),
+                "{id}: the fit gate reads the same price"
+            );
+
+            // 3. Without a clip the denoise runs one frame.
+            let mut no_clip = request(None, 64, 64);
+            no_clip
+                .conditioning
+                .retain(|c| !matches!(c, Conditioning::ControlClip { .. }));
+            let mut one_frame = no_clip.clone();
+            one_frame.frames = Some(1);
+            assert_eq!(price(&no_clip).unwrap(), shared(&one_frame), "{id}");
+
+            // 4. A canvas the route aligns down (79 -> 64) prices like the aligned canvas.
+            assert_eq!(price(&request(None, 79, 70)).unwrap(), omitted, "{id}");
+
+            // 6. Wan never derives frames from a duration.
+            let mut timed = request(None, 64, 64);
+            timed.duration = Some(1.0);
+            assert_eq!(price(&timed).unwrap(), omitted, "{id}");
+
+            // 5. Inactive NAG (absent, phi 0, alpha 0) costs nothing.
+            let mut absent = request(None, 64, 64);
+            absent.features.nag = None;
+            let mut phi = request(None, 64, 64);
+            phi.features.nag.as_mut().unwrap().phi = 0.0;
+            let mut alpha = request(None, 64, 64);
+            alpha.features.nag.as_mut().unwrap().alpha = 0.0;
+            for off in [absent, phi, alpha] {
+                assert_eq!(price(&off).unwrap(), None, "{id}");
+            }
+        }
     }
 
     /// sc-12459 — `validate_vace_clip` enforces the real frame ceiling (the gen-core floor only

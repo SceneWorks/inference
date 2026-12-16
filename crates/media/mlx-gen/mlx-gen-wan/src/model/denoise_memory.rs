@@ -40,6 +40,8 @@ pub(crate) struct DenoiseFacts {
     pub(crate) tokens: usize,
     pub(crate) dim: usize,
     pub(crate) cfg_batched: bool,
+    /// An active NAG request's declared workspace at this geometry (SW-7522); 0 without NAG.
+    pub(crate) nag_workspace_bytes: u64,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) frames: u32,
@@ -81,6 +83,11 @@ pub(crate) fn dense_denoise_facts(
         } else {
             0
         }
+    };
+    let descriptor = match route {
+        MODEL_ID_T2V_14B => descriptor_t2v_14b(),
+        MODEL_ID_I2V_14B => descriptor_i2v_14b(),
+        _ => descriptor(),
     };
     let (vae, resident_bytes, cfg_batched, load_transient_bytes) = match route {
         MODEL_ID => {
@@ -129,6 +136,13 @@ pub(crate) fn dense_denoise_facts(
         tokens: seq_len(latent, cfg.patch_size),
         dim: cfg.dim,
         cfg_batched,
+        nag_workspace_bytes: crate::nag::denoise_nag_workspace_bytes(
+            &descriptor,
+            req,
+            width,
+            height,
+            gen_frames,
+        )?,
         width,
         height,
         frames: u32::try_from(gen_frames)

@@ -1170,6 +1170,15 @@ impl Generator for Flux3Klein {
         self.validate_impl(req).map_err(Into::into)
     }
 
+    /// Priced at the reference plan [`Self::generate`] renders: its resolved canvas and exact
+    /// packed reference rows, not `req.width x req.height` with one canvas per reference.
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        gen_core_flux3::nag::request_nag_workspace_bytes(&self.descriptor.capabilities, req)
+    }
+
     fn generate(
         &self,
         req: &GenerationRequest,
@@ -1710,5 +1719,66 @@ mod tests {
             .resolve_nag(&req(Some(1.0)))
             .unwrap()
             .is_some());
+    }
+
+    /// The route's NAG price is the shared FLUX 3 law over its own declared capability: the
+    /// reference plan's packed rows (a 2048x2048 reference on a 512x512 output packs 16384, not
+    /// the default's 1024) and nothing when NAG is inactive. `Generator::request_nag_workspace_bytes`
+    /// is exactly this call on the loaded descriptor; no generator is constructible weight-free.
+    #[test]
+    fn route_nag_price_follows_the_reference_plan() {
+        for (desc, guidance) in [(descriptor(), None), (descriptor_base(), Some(1.0))] {
+            let mut req = GenerationRequest {
+                prompt: "a fox".into(),
+                width: 512,
+                height: 512,
+                guidance,
+                conditioning: vec![gen_core::Conditioning::Reference {
+                    image: gen_core::Image {
+                        width: 2048,
+                        height: 2048,
+                        pixels: vec![0; 2048 * 2048 * 3],
+                    },
+                    strength: None,
+                }],
+                features: gen_core::FeatureParams {
+                    nag: Some(gen_core::NagConfig {
+                        negative_prompt: "blurry".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let caps = &desc.capabilities;
+            let price = gen_core_flux3::nag::request_nag_workspace_bytes(caps, &req)
+                .unwrap()
+                .unwrap();
+            let exact = gen_core::nag_request_workspace_bytes(
+                caps,
+                &req,
+                gen_core::NagRequestShape::of(&req)
+                    .with_canvas(512, 512)
+                    .with_reference_tokens(128 * 128),
+            )
+            .unwrap()
+            .unwrap();
+            let default = gen_core::nag_request_workspace_bytes(
+                caps,
+                &req,
+                gen_core::NagRequestShape::of(&req),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(price, exact, "{}", desc.id);
+            assert!(price > default, "{}: {price} <= {default}", desc.id);
+            req.features.nag = None;
+            assert_eq!(
+                gen_core_flux3::nag::request_nag_workspace_bytes(caps, &req).unwrap(),
+                None,
+                "{}",
+                desc.id
+            );
+        }
     }
 }

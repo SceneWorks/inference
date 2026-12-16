@@ -2493,3 +2493,105 @@ fn turbo_nag_defaults_to_the_turbo_cfg_off_and_still_refuses_explicit_cfg() {
         ));
     }
 }
+
+/// The generator prices an active NAG edit at its typed references (which ride in
+/// `extensions.moss_image.edit`, never `conditioning`), on a weight-free generator.
+#[test]
+fn generator_prices_nag_edit_references_from_the_typed_edit_inputs() {
+    let generator = synthetic_generator();
+    let workspace = gen_core_moss_image::moss_image::MOSS_IMAGE_NAG_WORKSPACE;
+    let active = || gen_core::NagConfig {
+        negative_prompt: "blurry".into(),
+        ..Default::default()
+    };
+    let side = 2048u32;
+    let reference = Image {
+        width: side,
+        height: side,
+        pixels: vec![0; (side * side * 3) as usize],
+    };
+    let edit = |edge: u32, nag: Option<gen_core::NagConfig>| {
+        let mut req = GenerationRequest {
+            prompt: "make it night".into(),
+            width: 1024,
+            height: 1024,
+            count: 1,
+            guidance: Some(1.0),
+            ..Default::default()
+        };
+        req.features.nag = nag;
+        req.extensions.moss_image = Some(gen_core::MossImageExtension::from_edit(
+            gen_core::moss_image_edit::MossImageEditRequest {
+                references: vec![reference.clone(); 4],
+                reference_max_edge: edge,
+                ..Default::default()
+            },
+        ));
+        req
+    };
+    // Four 2048² references at edge 2048: 4 x 128 x 128 shared reference rows.
+    let wide = edit(2048, Some(active()));
+    assert_eq!(
+        generator.request_nag_workspace_bytes(&wide).unwrap(),
+        Some(workspace.incremental_workspace_bytes(1024, 1024, 1, 4096, 4096, 65_536))
+    );
+    // The default edge 512 resizes each to 512²: 4 x 32 x 32 rows.
+    let default_edge = edit(512, Some(active()));
+    assert_eq!(
+        default_edge
+            .extensions
+            .moss_image
+            .as_ref()
+            .and_then(|ext| ext.edit.as_ref())
+            .map(|edit| edit.reference_max_edge),
+        Some(gen_core::moss_image_edit::MossImageEditRequest::default().reference_max_edge)
+    );
+    assert_eq!(
+        generator
+            .request_nag_workspace_bytes(&default_edge)
+            .unwrap(),
+        Some(workspace.incremental_workspace_bytes(1024, 1024, 1, 4096, 4096, 4_096))
+    );
+    // Inactive NAG prices nothing.
+    for nag in [
+        None,
+        Some(gen_core::NagConfig {
+            phi: 0.0,
+            ..active()
+        }),
+        Some(gen_core::NagConfig {
+            alpha: 0.0,
+            ..active()
+        }),
+    ] {
+        assert_eq!(
+            generator
+                .request_nag_workspace_bytes(&edit(2048, nag))
+                .unwrap(),
+            None
+        );
+    }
+    // A text-to-image request keeps the shared default.
+    let mut t2i = GenerationRequest {
+        prompt: "a fox".into(),
+        width: 1024,
+        height: 1024,
+        count: 1,
+        guidance: Some(1.0),
+        ..Default::default()
+    };
+    t2i.features.nag = Some(active());
+    assert_eq!(
+        generator.request_nag_workspace_bytes(&t2i).unwrap(),
+        gen_core::nag_request_workspace_bytes(
+            &generator.descriptor().capabilities,
+            &t2i,
+            gen_core::NagRequestShape::of(&t2i),
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        generator.request_nag_workspace_bytes(&t2i).unwrap(),
+        Some(workspace.incremental_workspace_bytes(1024, 1024, 1, 4096, 4096, 0))
+    );
+}

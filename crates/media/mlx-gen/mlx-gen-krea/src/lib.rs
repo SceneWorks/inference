@@ -231,6 +231,157 @@ mod explicit_registry_tests {
         std::fs::remove_dir_all(root).ok();
     }
 
+    /// SW-7522: an active NAG edit prices both grounded captions with every source's vision pads and
+    /// one canvas frame of rows per source; the text-to-image routes keep the shared default.
+    #[test]
+    fn edit_nag_workspace_prices_grounded_captions_through_a_weightless_generator() {
+        use gen_core_family::krea_edit::{TEMPLATE_PREFIX_TOKENS, VISION_MARKER_TOKENS};
+        use gen_core_family::KREA_NAG_WORKSPACE as W;
+        use mlx_gen::gen_core::{
+            self, Conditioning, GenerationRequest, Image, NagConfig, NagRequestShape,
+        };
+
+        // The shared law's constants are this crate's encode constants.
+        assert_eq!(
+            TEMPLATE_PREFIX_TOKENS,
+            crate::text_encoder::tokenizer::PREFIX_TOKENS as u64
+        );
+        assert_eq!(
+            W.max_text_tokens as usize,
+            crate::text_encoder::tokenizer::MAX_TEXT_TOKENS
+        );
+        assert_eq!(
+            W.max_edit_text_tokens as usize,
+            crate::text_encoder::tokenizer::MAX_EDIT_TOKENS
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = super::provider_registry().unwrap();
+        let base = snapshot(&tmp, "nag-workspace");
+        let dit = tmp.path().join("imported.safetensors");
+        write_minimal_safetensors(&dit);
+        let spec = mlx_gen::LoadSpec::new(mlx_gen::WeightsSource::File(dit))
+            .with_component(
+                mlx_gen::BASE_SNAPSHOT_COMPONENT,
+                mlx_gen::WeightsSource::Dir(base),
+            )
+            .with_offload_policy(mlx_gen::OffloadPolicy::Sequential)
+            .with_load_shape(mlx_gen::LoadShape::DeferredMaterialization);
+        let image = |side: u32| Image {
+            width: side,
+            height: side,
+            pixels: vec![0; (side * side * 3) as usize],
+        };
+        let request = |references: Vec<Image>, nag: Option<NagConfig>| {
+            let mut req = GenerationRequest {
+                prompt: "make it autumn".into(),
+                width: 1024,
+                height: 1024,
+                count: 1,
+                guidance: Some(0.0),
+                conditioning: if references.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Conditioning::MultiReference { images: references }]
+                },
+                ..Default::default()
+            };
+            req.features.nag = nag;
+            req
+        };
+        let active = || NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let text = u64::from(W.max_text_tokens);
+        let frame = W.frame_target_rows(1024, 1024);
+        let law = |caption: u64, references: u64| {
+            W.incremental_workspace_bytes(1024, 1024, 1, caption, caption, references * frame)
+        };
+
+        for id in ["krea_2_edit", "krea_2_turbo_edit"] {
+            let generator = registry.load(id, &spec).expect("weightless edit generator");
+            // One 2048² source: 4096 merged pads (plus its two markers) in BOTH captions.
+            let one = request(vec![image(2048)], Some(active()));
+            let caption = text + 4096 + VISION_MARKER_TOKENS;
+            assert_eq!(
+                generator.request_nag_workspace_bytes(&one).unwrap(),
+                Some(law(caption, 1)),
+                "{id}"
+            );
+            let default = gen_core::nag_request_workspace_bytes(
+                &generator.descriptor().capabilities,
+                &one,
+                NagRequestShape::of(&one),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                default,
+                W.incremental_workspace_bytes(
+                    1024,
+                    1024,
+                    1,
+                    u64::from(W.max_edit_text_tokens),
+                    text,
+                    frame
+                ),
+                "{id}: the default prices the negative at the text cap alone"
+            );
+
+            // Two sources sum their pads and their packed rows.
+            let two = request(vec![image(1024), image(512)], Some(active()));
+            let caption = text + (1024 + 2) + (256 + 2);
+            assert_eq!(
+                generator.request_nag_workspace_bytes(&two).unwrap(),
+                Some(law(caption, 2)),
+                "{id}"
+            );
+
+            // Inactive NAG prices nothing.
+            for nag in [
+                None,
+                Some(NagConfig {
+                    phi: 0.0,
+                    ..active()
+                }),
+                Some(NagConfig {
+                    alpha: 0.0,
+                    ..active()
+                }),
+            ] {
+                let req = request(vec![image(2048)], nag);
+                assert_eq!(
+                    generator.request_nag_workspace_bytes(&req).unwrap(),
+                    None,
+                    "{id}"
+                );
+            }
+        }
+
+        // The text-to-image routes are unchanged: exactly the shared default.
+        for id in ["krea_2_turbo", "krea_2_raw"] {
+            let generator = registry.load(id, &spec).expect("weightless t2i generator");
+            let req = request(Vec::new(), Some(active()));
+            let expected = gen_core::nag_request_workspace_bytes(
+                &generator.descriptor().capabilities,
+                &req,
+                NagRequestShape::of(&req),
+            )
+            .unwrap();
+            assert_eq!(
+                expected,
+                Some(W.incremental_workspace_bytes(1024, 1024, 1, text, text, 0)),
+                "{id}"
+            );
+            assert_eq!(
+                generator.request_nag_workspace_bytes(&req).unwrap(),
+                expected,
+                "{id}"
+            );
+        }
+    }
+
     #[test]
     fn every_registered_file_route_has_load_footprint_and_memory_contract_parity() {
         use mlx_gen::gen_core::{MemoryStrategy, MemoryStrategySupport};

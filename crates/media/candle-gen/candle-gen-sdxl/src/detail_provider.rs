@@ -101,6 +101,12 @@ pub struct SdxlDetail {
 }
 
 impl SdxlDetail {
+    /// The request-wide CLIP window count the conditioner encodes `prompt` and `negative` at
+    /// (tokenizers only), for the NAG price (SW-7522).
+    pub(crate) fn common_window_count(&self, prompt: &str, negative: &str) -> Result<usize> {
+        self.conditioner.common_window_count(prompt, negative)
+    }
+
     pub fn load(paths: &SdxlDetailPaths) -> Result<Self> {
         let device = candle_gen::default_device()?;
         let root = paths.sdxl_base.as_path();

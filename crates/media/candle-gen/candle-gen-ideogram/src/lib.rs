@@ -161,6 +161,13 @@ impl Generator for Ideogram4Generator {
         &self.descriptor
     }
 
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        nag_workspace_bytes(&self.descriptor, req)
+    }
+
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
         Some(&self.memory_contract)
     }
@@ -326,6 +333,27 @@ impl Generator for Ideogram4Generator {
             self.generate_inner(req, on_progress)
         })
         .0
+    }
+}
+
+/// Active-NAG workspace for one of this crate's routes (SW-7522). Ideogram 4.6 dev renders at the
+/// canvas and packed reference rows its own planner resolves, which a 0×0 or reference-bearing
+/// request does not state; quality and turbo render the request's own canvas and keep the default.
+fn nag_workspace_bytes(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<u64>> {
+    if descriptor.id == MODEL_ID_DEV {
+        gen_core_family::ideogram_4_6::ideogram_4_6_nag_workspace_bytes(
+            &descriptor.capabilities,
+            req,
+        )
+    } else {
+        gen_core::nag_request_workspace_bytes(
+            &descriptor.capabilities,
+            req,
+            gen_core::NagRequestShape::of(req),
+        )
     }
 }
 
@@ -1270,6 +1298,73 @@ mod tests {
             .capabilities
             .validate_request(MODEL_ID_DEV, &nag_request(None))
             .is_ok());
+    }
+
+    /// SW-7522: only the dev route prices NAG at its planner's geometry; quality and turbo render
+    /// the request's own canvas and keep the trait default.
+    #[test]
+    fn nag_workspace_prices_dev_geometry_and_keeps_the_default_elsewhere() {
+        let nag_request = |width, height, guidance| {
+            let mut req = GenerationRequest {
+                prompt: "a lighthouse at dusk".into(),
+                width,
+                height,
+                guidance,
+                conditioning: vec![Conditioning::Reference {
+                    image: Image {
+                        width: 1000,
+                        height: 700,
+                        pixels: vec![9; 1000 * 700 * 3],
+                    },
+                    strength: None,
+                }],
+                ..Default::default()
+            };
+            req.features.nag = Some(gen_core::NagConfig {
+                negative_prompt: "blur".into(),
+                ..Default::default()
+            });
+            req
+        };
+        let default = |descriptor: &ModelDescriptor, req: &GenerationRequest| {
+            gen_core::nag_request_workspace_bytes(
+                &descriptor.capabilities,
+                req,
+                gen_core::NagRequestShape::of(req),
+            )
+            .unwrap()
+        };
+
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
+        let registry = crate::provider_registry().unwrap();
+        for (id, guidance) in [(MODEL_ID, Some(1.0)), (MODEL_ID_TURBO, None)] {
+            let generator = registry.load(id, &spec).unwrap();
+            let req = nag_request(1024, 768, guidance);
+            let price = generator.request_nag_workspace_bytes(&req).unwrap();
+            assert!(price.is_some(), "{id} prices active NAG");
+            assert_eq!(price, default(generator.descriptor(), &req), "{id}");
+        }
+
+        let dev = descriptor_dev();
+        let auto = nag_request(0, 0, None);
+        let price = nag_workspace_bytes(&dev, &auto).unwrap();
+        assert_eq!(
+            price,
+            gen_core_family::ideogram_4_6::ideogram_4_6_nag_workspace_bytes(
+                &dev.capabilities,
+                &auto
+            )
+            .unwrap()
+        );
+        // 0×0 renders at the reference's 992×672 snap, the same as stating it explicitly.
+        assert_eq!(
+            price,
+            nag_workspace_bytes(&dev, &nag_request(992, 672, None)).unwrap()
+        );
+        assert!(price.unwrap() > default(&dev, &auto).unwrap());
+        let mut inactive = auto;
+        inactive.features.nag = None;
+        assert_eq!(nag_workspace_bytes(&dev, &inactive).unwrap(), None);
     }
 
     #[test]

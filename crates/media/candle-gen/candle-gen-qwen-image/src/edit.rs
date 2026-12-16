@@ -673,6 +673,11 @@ impl QwenEdit {
         &self.device
     }
 
+    /// The image processor [`Self::encode_conditioning`] expands the first reference with.
+    pub(crate) fn processor(&self) -> &QwenImageProcessor {
+        &self.processor
+    }
+
     /// VL-encode one prompt against the precomputed `vision` embeds → `[1, S−64, 3584]` at the DiT
     /// dtype. `n_image_tokens` is the shared `<|image_pad|>` run length (from the image preprocess).
     /// Takes `vl_encoder` by ref so the resident and sequential paths encode identically.

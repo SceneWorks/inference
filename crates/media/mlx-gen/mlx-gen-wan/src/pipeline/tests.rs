@@ -597,7 +597,7 @@ fn denoise_peak_estimate_matches_5b_measurements() {
     // resident; measured total denoise peak at L tokens. The estimate must land within ~2 GiB.
     let weights = (11.5 * 1024.0 * 1024.0 * 1024.0) as u64;
     for (tokens, measured_peak) in [(1760usize, 11.2_f64), (16720, 17.5), (32560, 24.9)] {
-        let est = estimated_denoise_peak_gib(weights, tokens, 3072, true);
+        let est = estimated_denoise_peak_gib(weights, tokens, 3072, true, 0);
         assert!(
             (est - measured_peak).abs() < 2.0,
             "L={tokens}: estimate {est:.1} GiB vs measured {measured_peak:.1} GiB"
@@ -609,14 +609,17 @@ fn denoise_peak_estimate_matches_5b_measurements() {
 fn denoise_peak_scales_with_cfg_and_tokens() {
     let w = 10u64 << 30; // 10 GiB
                          // CFG doubles the activation term.
-    let on = estimated_denoise_peak_gib(w, 32560, 3072, true);
-    let off = estimated_denoise_peak_gib(w, 32560, 3072, false);
+    let on = estimated_denoise_peak_gib(w, 32560, 3072, true, 0);
+    let off = estimated_denoise_peak_gib(w, 32560, 3072, false, 0);
     assert!(
         on - 10.0 > 1.9 * (off - 10.0),
         "CFG should ~2× the activation term"
     );
     // Monotonic in tokens.
-    assert!(estimated_denoise_peak_gib(w, 40000, 3072, true) > on);
+    assert!(estimated_denoise_peak_gib(w, 40000, 3072, true, 0) > on);
+    // An active NAG request's declared workspace adds exactly its bytes (SW-7522).
+    let nag = estimated_denoise_peak_gib(w, 32560, 3072, false, 3 << 30);
+    assert!((nag - off - 3.0).abs() < 1e-9, "NAG adds its workspace");
 }
 
 #[test]
@@ -626,15 +629,22 @@ fn guard_rejects_over_budget_and_passes_under() {
     // restore. set_memory_limit returns the previous value.
     let prev = set_memory_limit(32 << 30);
     // A 14B-class resident (two bf16 experts ≈ 56 GiB) blows the 32 GiB budget on weights alone.
-    let res = preflight_denoise_memory_guard("wan_test", 56 << 30, 1024, 5120, true);
+    let res = preflight_denoise_memory_guard("wan_test", 56 << 30, 1024, 5120, true, 0);
     // A tiny model + small request fits comfortably (10 GiB + ~1.5 GiB acts < 27 GiB safe).
-    let ok = preflight_denoise_memory_guard("wan_test", 10 << 30, 5280, 3072, true);
+    let ok = preflight_denoise_memory_guard("wan_test", 10 << 30, 5280, 3072, true, 0);
+    // The same request with a NAG workspace that crosses the safe budget is refused before any
+    // load (SW-7522): 10 GiB + ~1.5 GiB + 16 GiB > 27.2 GiB.
+    let nag = preflight_denoise_memory_guard("wan_test", 10 << 30, 5280, 3072, true, 16 << 30);
     set_memory_limit(prev);
     assert!(
         res.is_err(),
         "56 GiB resident must be rejected under a 32 GiB budget"
     );
     assert!(ok.is_ok(), "11.5 GiB peak must pass under a 32 GiB budget");
+    let message = nag
+        .expect_err("the NAG workspace must be priced")
+        .to_string();
+    assert!(message.contains("NAG workspace"), "{message}");
 }
 
 #[test]
@@ -1494,6 +1504,7 @@ fn curated_video_phase_first_low_still_validates_high_adapters() {
         None,
         &CancelFlag::new(),
         &mut |_| panic!("no solver evaluation"),
+        None,
         |high| {
             assert!(
                 high,

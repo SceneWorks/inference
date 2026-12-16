@@ -168,8 +168,8 @@ pub fn conservative_video_encode_memory_profile(
 }
 
 pub use causal::{
-    block_causal_mask, build_block_causal_mask, CausalKreaTransformer, CausalKvCache,
-    PackedMetalRouteReceipt,
+    block_causal_mask, build_block_causal_mask, krea_cross_nag_layout, CausalKreaTransformer,
+    CausalKvCache, KreaCrossText, KreaNagCrossKv, PackedMetalRouteReceipt,
 };
 pub use compressed_kv::{
     AttentionGeometry, CancellationProbe, CompiledKernelBinding, CompressedInstrumentation,
@@ -186,7 +186,7 @@ pub use convert::{
 pub use generate::{
     generate_i2v_latents, generate_latents, generate_latents_conditioned_into,
     generate_latents_into, generate_v2v_latents, ArGenParams, KreaArBlockForward,
-    KreaRealtimeArDriver, RefConditioning,
+    KreaRealtimeArDriver, KreaRealtimeNag, RefConditioning,
 };
 pub use load::{
     expected_transformer_tensors, load_krea_realtime_transformer,
@@ -198,8 +198,11 @@ pub use memory_strategy::{
     canonical_artifact_identity, memory_strategy_contract, production_calibration_fingerprint,
     production_calibration_identity, STATIC_BEHAVIOR_FINGERPRINT,
 };
-pub use pipeline::{descriptor, load as load_generator, KreaRealtime, SELF_FORCING_SAMPLER};
-pub use plan::{KreaKvResidencyPlan, KreaRealtimeRenderPlan, KreaRealtimeRoute};
+pub use pipeline::{
+    descriptor, krea_realtime_nag_capability, load as load_generator, KreaRealtime,
+    KREA_REALTIME_NAG_FRAMES_PER_BLOCK, SELF_FORCING_SAMPLER,
+};
+pub use plan::{KreaKvResidencyPlan, KreaNagPlan, KreaRealtimeRenderPlan, KreaRealtimeRoute};
 pub use scheduler::{euler_x0, renoise_step, FewStepSchedule, NUM_TRAIN_TIMESTEPS};
 pub use t2v::{
     decode_latents_to_video, decode_tiling, generate_i2v, generate_i2v_from_components,

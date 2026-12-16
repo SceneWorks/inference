@@ -68,7 +68,9 @@ use mlx_rs::{random, Array};
 
 use crate::causal::CausalKreaTransformer;
 use crate::config::{KreaRealtimeConfig, MODEL_ID};
-use crate::generate::{generate_i2v_latents, generate_latents, generate_v2v_latents, ArGenParams};
+use crate::generate::{
+    generate_i2v_latents, generate_latents, generate_v2v_latents, ArGenParams, KreaRealtimeNag,
+};
 use crate::load::{
     load_transformer_weights, load_transformer_weights_deferred, probe_packed_quant,
     resolve_load_time_quant,
@@ -76,7 +78,7 @@ use crate::load::{
 use crate::{ProviderVae, VAE_TILING};
 
 /// z16 Wan VAE temporal compression (a latent frame decodes to `TEMPORAL_STRIDE` output frames).
-const TEMPORAL_STRIDE: usize = VAE_TILING.temporal_scale as usize;
+pub(crate) const TEMPORAL_STRIDE: usize = VAE_TILING.temporal_scale as usize;
 /// Model-local ceiling for the full latent clip allocated by the AR loop. The z16 temporal mapping
 /// means this accepts at most 1,028 source/output frames (`ceil(frames / 4) == 257`).
 pub(crate) const MAX_LATENT_FRAMES: usize = 257;
@@ -103,6 +105,9 @@ pub struct KreaRealtimeJob<'a> {
     /// Request-scoped shared-ladder levers, carried from the `GenerationRequest`. Only the
     /// authorized calibration-fault pair is consumed today (sc-22738); the default arms nothing.
     pub memory: mlx_gen::gen_core::GenerationMemory,
+    /// Normalized Attention Guidance the route resolved for this job (SW-7522), or `None`. Its
+    /// negative prompt is encoded beside the positive one in the same UMT5 phase.
+    pub nag: Option<&'a mlx_gen::gen_core::NagConfig>,
 }
 
 /// The **Mac memory-feasible** AR config: bound the KV read/store window to the streaming frame count
@@ -753,7 +758,8 @@ pub fn generate_v2v_from_components(
 /// Load the reused stock-Wan UMT5-XXL text encoder from the snapshot `root` and encode `prompt` →
 /// context `[text_len, text_dim]` (f32). Krea Realtime ships transformer-only, so the tokenizer +
 /// `t5_encoder.safetensors` are the stock Wan components (provisioned as caller-local paths). CFG is
-/// **off** (Krea Realtime is CFG-off), so only the positive prompt is encoded.
+/// **off** (Krea Realtime is CFG-off), so there is no unconditional prompt; an active NAG's
+/// `negative` prompt (SW-7522) is encoded by the same encoder load and returned separately.
 ///
 /// `te_quant` is the UMT5 tier for this run (`None` = the dense bf16 encoder). On a quantized DiT tier
 /// it is the shared Wan **Q8 floor** ([`mlx_gen_wan::model::effective_te_quant`], sc-12831): Q8 is
@@ -764,11 +770,13 @@ fn encode_prompt(
     root: &Path,
     cfg: &KreaRealtimeConfig,
     prompt: &str,
+    negative: Option<&str>,
     te_quant: Option<WanQuant>,
     on_progress: &mut dyn FnMut(Progress),
-) -> Result<Array> {
+) -> Result<(Array, Option<Array>)> {
     let tokenizer = load_tokenizer(root.join("tokenizer.json"), cfg.wan.text_len)?;
-    materialize_and_release_phase(|| {
+    let mut positive_rows = 0;
+    let encoded = materialize_and_release_phase(|| {
         let t5_path = root.join("t5_encoder.safetensors");
         let cancel = CancelFlag::new();
         let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
@@ -786,8 +794,31 @@ fn encode_prompt(
             Some(q) => Umt5Encoder::from_weights_quantized(&mut w, &cfg.wan, q)?,
             None => Umt5Encoder::from_weights(&w, &cfg.wan)?,
         };
-        mlx_gen::gen_core::with_prompt_encoding(on_progress, || enc.encode(&tokenizer, prompt))
-    })
+        mlx_gen::gen_core::with_prompt_encoding(on_progress, || -> Result<Array> {
+            let positive = enc.encode(&tokenizer, prompt)?;
+            positive_rows = positive.shape()[0];
+            match negative {
+                None => Ok(positive),
+                // One materialized output keeps the release phase's single-evaluation contract.
+                Some(negative) => Ok(concatenate_axis(
+                    &[&positive, &enc.encode(&tokenizer, negative)?],
+                    0,
+                )?),
+            }
+        })
+    })?;
+    if negative.is_none() {
+        return Ok((encoded, None));
+    }
+    let rows = encoded.shape()[0];
+    let split = |start: i32, len: i32| -> Result<Array> {
+        let idx: Vec<i32> = (start..start + len).collect();
+        Ok(encoded.take_axis(Array::from_slice(&idx, &[len]), 0)?)
+    };
+    Ok((
+        split(0, positive_rows)?,
+        Some(split(positive_rows, rows - positive_rows)?),
+    ))
 }
 
 /// Run one staged component phase whose weights live only inside `phase`, materialize its output,
@@ -1075,10 +1106,17 @@ pub(crate) fn generate_t2v_reported(
     // are installed onto the DiT inside `stage_components` (sc-15015, S14). The Conditioning
     // calibration boundary lives INSIDE that function, between the prompt encode and the DiT load —
     // see its doc comment.
-    let (context, transformer, vae, adapter_reports) = stage_components(
+    let StagedComponents {
+        context,
+        nag,
+        transformer,
+        vae,
+        adapter_reports,
+    } = stage_components(
         root,
         &cfg,
         job.prompt,
+        job.nag,
         &job.memory,
         adapters,
         quant,
@@ -1093,6 +1131,7 @@ pub(crate) fn generate_t2v_reported(
         latent_width: latent_w,
         fps: job.fps,
         memory: job.memory,
+        nag,
     };
     let decoded_frames = (num_latent_frames * TEMPORAL_STRIDE) as i32;
     let tiling = match crate::memory_strategy::explicit_decode_tiling(Some(job.memory))? {
@@ -1165,20 +1204,32 @@ fn stage_components(
     root: &Path,
     cfg: &KreaRealtimeConfig,
     prompt: &str,
+    nag: Option<&mlx_gen::gen_core::NagConfig>,
     memory: &mlx_gen::gen_core::GenerationMemory,
     adapters: &[AdapterSpec],
     quant: Option<Quant>,
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
-) -> Result<(
-    Array,
-    CausalKreaTransformer,
-    ProviderVae,
-    Vec<AdapterApplyReport>,
-)> {
+) -> Result<StagedComponents> {
     let te_quant = resolve_te_quant(root, cfg, quant)?;
     on_progress(Progress::Loading(mlx_gen::LoadPhase::TextEncoder));
-    let context = encode_prompt(root, cfg, prompt, te_quant, on_progress)?;
+    // An inactive NAG never reaches here (the route resolves it to `None`); the filter keeps the
+    // bypass exact for a direct caller too: no negative encode.
+    let nag = nag.filter(|config| config.is_active());
+    let (context, negative_context) = encode_prompt(
+        root,
+        cfg,
+        prompt,
+        nag.map(|config| config.negative_prompt.as_str()),
+        te_quant,
+        on_progress,
+    )?;
+    let nag = nag
+        .zip(negative_context)
+        .map(|(config, negative_context)| KreaRealtimeNag {
+            negative_context,
+            config: config.clone(),
+        });
     // SC-15449/sc-22738: the conditioning phase EXIT. `encode_prompt` has evaluated the context and
     // released the UMT5; the DiT and VAE below are not loaded yet.
     crate::memory_strategy::calibration_fault(memory, MemoryPhase::Conditioning)?;
@@ -1205,7 +1256,24 @@ fn stage_components(
         |_compiled, vae| Ok(vae),
         |vae, _receipt| Ok(vae),
     )?;
-    Ok((context, transformer, vae, adapter_reports))
+    Ok(StagedComponents {
+        context,
+        nag,
+        transformer,
+        vae,
+        adapter_reports,
+    })
+}
+
+/// The real-weight components [`stage_components`] stages for one render.
+struct StagedComponents {
+    /// UMT5 context of the prompt, `[text_len, text_dim]` (f32).
+    context: Array,
+    /// The resolved NAG with its encoded negative prompt, if active.
+    nag: Option<KreaRealtimeNag>,
+    transformer: CausalKreaTransformer,
+    vae: ProviderVae,
+    adapter_reports: Vec<AdapterApplyReport>,
 }
 
 /// The UMT5 tier for this run: the shared Wan Q8 floor whenever the DiT is quantized on **either**
@@ -1322,10 +1390,17 @@ pub(crate) fn generate_i2v_reported(
     );
     // The Conditioning calibration boundary lives INSIDE `stage_components`, between the prompt
     // encode and the DiT load — see its doc comment.
-    let (context, transformer, vae, adapter_reports) = stage_components(
+    let StagedComponents {
+        context,
+        nag,
+        transformer,
+        vae,
+        adapter_reports,
+    } = stage_components(
         root,
         &cfg,
         job.prompt,
+        job.nag,
         &job.memory,
         adapters,
         quant,
@@ -1340,6 +1415,7 @@ pub(crate) fn generate_i2v_reported(
         latent_width: latent_w,
         fps: job.fps,
         memory: job.memory,
+        nag,
     };
     let decoded_frames = ((F_REF + num_generate) * TEMPORAL_STRIDE) as i32;
     let tiling = match crate::memory_strategy::explicit_decode_tiling(Some(job.memory))? {
@@ -1463,10 +1539,17 @@ pub(crate) fn generate_v2v_reported(
     );
     // The Conditioning calibration boundary lives INSIDE `stage_components`, between the prompt
     // encode and the DiT load — see its doc comment.
-    let (context, transformer, vae, adapter_reports) = stage_components(
+    let StagedComponents {
+        context,
+        nag,
+        transformer,
+        vae,
+        adapter_reports,
+    } = stage_components(
         root,
         &cfg,
         job.prompt,
+        job.nag,
         &job.memory,
         adapters,
         quant,
@@ -1481,6 +1564,7 @@ pub(crate) fn generate_v2v_reported(
         latent_width: latent_w,
         fps: job.fps,
         memory: job.memory,
+        nag,
     };
     let decoded_frames = (num_latent * TEMPORAL_STRIDE) as i32;
     let tiling = match crate::memory_strategy::explicit_decode_tiling(Some(job.memory))? {
@@ -1813,6 +1897,7 @@ mod tests {
             seed: 0,
             steps: None,
             memory: Default::default(),
+            nag: None,
         };
         let missing = Path::new("/nonexistent-krea-realtime-snapshot");
         let t2v_error = generate_t2v(

@@ -20,6 +20,8 @@ impl Wan {
         // count, guidance/negative/true_cfg, sampler (`unipc`/`euler`/`dpmpp2m`), scheduler, and
         // conditioning (`Reference`/`Keyframe`).
         descriptor.capabilities.validate_request(MODEL_ID, req)?;
+        // NAG (SW-7522): CFG off, PAG refused, phi/alpha 0 an exact bypass — from the route capability.
+        descriptor.capabilities.resolve_nag(req)?;
         if let Some(frames) = req.frames {
             // num_frames must be 1 + 4·k (one VAE temporal chunk + 4× per chunk).
             if frames % 4 != 1 {
@@ -150,7 +152,7 @@ impl Wan {
         // --- Resolve request knobs against config defaults ---
         let vae = Ti2vProviderVae::VAE_TILING;
         let VideoDimensions {
-            frames: _,
+            frames,
             trim_out,
             width,
             height,
@@ -165,10 +167,16 @@ impl Wan {
             serde_json::json!({"sequential":sequential,"approximation":format!("{approximation:?}")}),
         );
         let cfg_disabled = guidance <= 1.0;
-        let neg_prompt = req
-            .negative_prompt
-            .clone()
-            .unwrap_or_else(|| cfg.sample_neg_prompt.clone());
+        // NAG (SW-7522) carries its own negative prompt and runs with CFG off (`resolve_nag` refuses
+        // CFG): the negative-prompt encode slot then holds the NAG negative, never a CFG uncond.
+        let nag = self.descriptor.capabilities.resolve_nag(req)?.cloned();
+        let neg_prompt = match &nag {
+            Some(config) => config.negative_prompt.clone(),
+            None => req
+                .negative_prompt
+                .clone()
+                .unwrap_or_else(|| cfg.sample_neg_prompt.clone()),
+        };
 
         // sc-4986 — fail fast (catchable) if the DiT-denoise stage won't fit, before any heavy load.
         // sc-12796: this is policy-INdependent for the dense 5B (unlike the A14B's `moe_denoise_resident_bytes`,
@@ -202,6 +210,13 @@ impl Wan {
             seq_len(lat, cfg.patch_size),
             cfg.dim,
             !cfg_disabled,
+            crate::nag::denoise_nag_workspace_bytes(
+                &self.descriptor,
+                req,
+                width,
+                height,
+                frames + trim_out,
+            )?,
         )?;
 
         // sc-4998 — pick the memory-budgeted z48 vae22 decode tiling now, so an over-budget decode
@@ -221,10 +236,14 @@ impl Wan {
             cfg,
             &req.prompt,
             &neg_prompt,
-            cfg_disabled,
+            cfg_disabled && nag.is_none(),
             self.quant,
             on_progress,
         )?;
+        let (context_null, nag_negative) = match &nag {
+            Some(_) => (None, context_null),
+            None => (context_null, None),
+        };
         // sc-12796: `encode_text_staged` already drops the UMT5 encoder before returning (only the small
         // `[L, dim]` contexts survive — the DiT projects them through its own `text_embedding` below).
         // Under `Sequential`, flush its ~11 GB bf16 weights (f32 activations — text_encoder.rs) out of
@@ -259,6 +278,8 @@ impl Wan {
         // the way in" the way it was when the builder took bare indices. `resolve_ti2v_pins` is pure
         // and unit-tested against non-default strengths (`ti2v_pins_carry_*`).
         let pins = resolve_ti2v_pins(req, t_lat)?;
+        // The pinned conditioning frames stay unguided under NAG.
+        let nag_shared = crate::nag::pinned_grid_frames(&pins, cfg.patch_size.0);
         let (latents_init, ti2v) = if pins.is_empty() {
             (init_noise.clone(), None)
         } else {
@@ -369,6 +390,19 @@ impl Wan {
                 Some(cn) => Some(dit.embed_text(cn)?),
                 None => None,
             };
+            let nag_request = match (&nag, &nag_negative) {
+                (Some(config), Some(negative)) => Some(crate::pipeline::WanNagRequest {
+                    negative,
+                    config,
+                    shared_frames: &nag_shared,
+                }),
+                (None, _) => None,
+                (Some(_), None) => {
+                    return Err(Error::Msg(
+                        "wan NAG: the negative prompt was not encoded".into(),
+                    ))
+                }
+            };
             let total = steps as u32;
             // Provider-neutral benchmark boundary: model construction, adapter/quant work, and
             // context embedding above are pre-denoise preparation. Emit only when the solver is
@@ -404,7 +438,7 @@ impl Wan {
                             total,
                         })
                     };
-                    denoise_ti2v(
+                    denoise_ti2v_nag(
                         &dit,
                         kind,
                         cfg.num_train_timesteps,
@@ -419,6 +453,7 @@ impl Wan {
                         mask_tokens,
                         &req.cancel,
                         &mut on_step,
+                        nag_request,
                     )?
                 }
                 (None, Some(phase)) => {
@@ -440,6 +475,7 @@ impl Wan {
                         &latents_init,
                         &req.cancel,
                         on_progress,
+                        nag_request,
                     )?
                 }
                 (None, None) => {
@@ -463,7 +499,7 @@ impl Wan {
                         steps,
                         grid.0 * grid.1 * grid.2,
                     )?;
-                    denoise_approx(
+                    denoise_approx_nag(
                         &dit,
                         kind,
                         cfg.num_train_timesteps,
@@ -477,6 +513,7 @@ impl Wan {
                         &mut on_step,
                         trunk.as_mut(),
                         prune.as_mut(),
+                        nag_request,
                     )?
                 }
             }
@@ -492,7 +529,14 @@ impl Wan {
         }
 
         if let Some(active) = active {
-            drop((context, context_null, latents_init, init_noise, ti2v));
+            drop((
+                context,
+                context_null,
+                nag_negative,
+                latents_init,
+                init_noise,
+                ti2v,
+            ));
             active.finish()?;
         }
 

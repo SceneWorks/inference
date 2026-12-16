@@ -43,12 +43,14 @@ use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::{AttentionBudget, AttentionChunkAxis, AttentionPlan, BoundedAttention};
 use mlx_gen::block_residency::BlockPlan;
 use mlx_gen::block_stack::{BlockStackConfig, NoopBlockHooks};
+use mlx_gen::gen_core::nag::{AttnNag, NagLayout};
+use mlx_gen::gen_core::NagConfig;
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, Result};
 
 use crate::denoise::{JointStep, JointVelocity, PackedLayout};
 use crate::dit::adaln::{AdaLnCache, AdaLnResidency, TimestepSchedule};
-use crate::dit::block::DitBlock;
+use crate::dit::block::{BlockGuidance, DitBlock};
 use crate::dit::config::{MiniMaxH3DitConfig, MODALITY_NUM};
 use crate::dit::heads::{AdaLayerNormOut, DitProjections, NormOutModulation};
 use crate::dit::pruned_adaln::PrunedAdaLnRuntime;
@@ -513,9 +515,16 @@ impl MiniMaxH3Dit {
         bounded: BoundedAttention<'_>,
         window: Option<(&BlockPlan, &CancelFlag)>,
     ) -> Result<(Array, Array)> {
-        self.forward_packed_windowed_veda(packed, blocks, norm_out, bounded, window, None)
+        self.forward_packed_windowed_veda(
+            packed, blocks, norm_out, bounded, window, None, None, None,
+        )
     }
 
+    /// `nag`, when given, declares the packed rows of an active NAG request (SW-7522): the text
+    /// rows then hold the negative caption's own rows after the generated video, and every block
+    /// attends through the shared NAG op. `trace`, when given, records the residual stream after
+    /// every block of a resident stack — the diagnostic [`JointDit::forward_traced`] reads.
+    #[allow(clippy::too_many_arguments)]
     fn forward_packed_windowed_veda(
         &self,
         packed: &PackedForward<'_>,
@@ -524,7 +533,14 @@ impl MiniMaxH3Dit {
         bounded: BoundedAttention<'_>,
         window: Option<(&BlockPlan, &CancelFlag)>,
         veda: Option<(&crate::veda::VedaRuntime, usize)>,
+        nag: Option<AttnNag<'_>>,
+        mut trace: Option<&mut Vec<(usize, Array)>>,
     ) -> Result<(Array, Array)> {
+        if nag.is_some() && veda.is_some() {
+            return Err(Error::Unsupported(
+                "minimax-h3: NAG cannot be combined with Veda sparse attention".into(),
+            ));
+        }
         if let BlockModulation::Cached(cache) = blocks {
             if cache.pruning_identity() != self.pruning_identity() {
                 return Err(Error::Msg(
@@ -560,12 +576,20 @@ impl MiniMaxH3Dit {
                 self.assert_one_residency_mode()?;
                 let mut x = x;
                 for (layer, block) in self.blocks.iter().enumerate() {
-                    x = self.run_block(block, layer, x, packed, blocks, bounded, veda)?;
+                    x = self.run_block(block, layer, x, packed, blocks, bounded, veda, nag)?;
+                    if let Some(trace) = trace.as_deref_mut() {
+                        trace.push((layer, x.clone()));
+                    }
                 }
                 x
             }
+            Some(_) if trace.is_some() => {
+                return Err(Error::Msg(
+                    "minimax-h3 dit: a block trace needs a resident stack".into(),
+                ))
+            }
             Some((plan, cancel)) => {
-                self.run_windowed_stack(x, packed, blocks, bounded, plan, cancel, veda)?
+                self.run_windowed_stack(x, packed, blocks, bounded, plan, cancel, veda, nag)?
             }
         };
 
@@ -602,9 +626,11 @@ impl MiniMaxH3Dit {
         blocks: BlockModulation<'_>,
         bounded: BoundedAttention<'_>,
         veda: Option<(&crate::veda::VedaRuntime, usize)>,
+        nag: Option<AttnNag<'_>>,
     ) -> Result<Array> {
+        let guidance = nag.map_or(BlockGuidance::Ordinary(None), BlockGuidance::Nag);
         match blocks {
-            BlockModulation::Cached(cache) => block.forward_bounded_veda(
+            BlockModulation::Cached(cache) => block.forward_bounded_guided(
                 &x,
                 cache.modulation(layer)?,
                 packed.adaln_indices,
@@ -612,6 +638,7 @@ impl MiniMaxH3Dit {
                 packed.tables,
                 bounded,
                 veda.map(|(v, step)| (v, layer, step)),
+                guidance,
             ),
             BlockModulation::Temb(temb) => {
                 let modulation = if let Some(pruned) = &self.pruned {
@@ -619,7 +646,7 @@ impl MiniMaxH3Dit {
                 } else {
                     block.modulation(temb)?
                 };
-                block.forward_bounded_veda(
+                block.forward_bounded_guided(
                     &x,
                     &modulation,
                     packed.adaln_indices,
@@ -627,6 +654,7 @@ impl MiniMaxH3Dit {
                     packed.tables,
                     bounded,
                     veda.map(|(v, step)| (v, layer, step)),
+                    guidance,
                 )
             }
         }
@@ -650,6 +678,7 @@ impl MiniMaxH3Dit {
         plan: &BlockPlan,
         cancel: &CancelFlag,
         veda: Option<(&crate::veda::VedaRuntime, usize)>,
+        nag: Option<AttnNag<'_>>,
     ) -> Result<Array> {
         let stream = self.stream.as_ref().ok_or_else(|| {
             Error::Msg(
@@ -702,6 +731,7 @@ impl MiniMaxH3Dit {
                     BlockModulation::Cached(cache),
                     bounded,
                     veda,
+                    nag,
                 )
             },
         )?;
@@ -895,6 +925,22 @@ pub struct JointDit {
     /// The cancel flag `run_windowed` checks at every window boundary. Rung 4 is the *other* place
     /// (with rung 3's chunk boundaries) a cancel can land inside a single DiT forward.
     window_cancel: CancelFlag,
+    /// The negative caption of an active NAG request ([`Self::bind_negative`], SW-7522).
+    nag: Option<VideoNag>,
+}
+
+/// What [`JointDit::bind_negative`] adds to a request: the NAG settings, the packed-row roles, and
+/// the rows the negative caption appends after the generated video.
+struct VideoNag {
+    config: NagConfig,
+    layout: NagLayout,
+    /// The layout's text rows, then the appended caption rows `seq_len..`.
+    text_indices: Vec<i32>,
+    /// `[added]` row class of every appended row: the text rows' class,
+    /// [`crate::denoise::RowClass::Video`].
+    classes: Array,
+    /// `[added]` modality tag of every appended row.
+    tags: Array,
 }
 
 impl JointDit {
@@ -1059,6 +1105,7 @@ impl JointDit {
             attention_cancel: None,
             block_window: None,
             window_cancel: CancelFlag::default(),
+            nag: None,
         })
     }
 
@@ -1157,6 +1204,7 @@ impl JointDit {
             attention_cancel: None,
             block_window: Some(plan),
             window_cancel: cancel,
+            nag: None,
         })
     }
 
@@ -1167,6 +1215,106 @@ impl JointDit {
             .as_ref()
             .map(|v| v.calls.borrow().clone())
             .unwrap_or_default()
+    }
+
+    /// Append the negative caption's own rows after the generated video, so every step is guided by
+    /// Normalized Attention Guidance (SW-7522). The rows already packed do not change; only the
+    /// generated video rows are guided ([`gen_core_h3::h3_image_nag::video_negative_rows`]).
+    ///
+    /// Call it once, before the first step. An inactive `config` is refused: NAG off is the
+    /// ordinary request, with nothing bound.
+    pub(crate) fn bind_negative(
+        &mut self,
+        negative: &crate::h3_image::dit::NegativeText,
+        config: &NagConfig,
+    ) -> Result<()> {
+        if self.nag.is_some() {
+            return Err(Error::Msg(
+                "minimax-h3 dit: the request already has a negative caption".into(),
+            ));
+        }
+        if !config.is_active() {
+            return Err(Error::Msg(
+                "minimax-h3 dit: an inactive NAG config binds no negative caption".into(),
+            ));
+        }
+        if self.veda.is_some() {
+            return Err(Error::Unsupported(
+                "minimax-h3: NAG cannot be combined with Veda sparse attention".into(),
+            ));
+        }
+        let refined = self.dit.embed_context(&negative.context)?;
+        let caption_rows = refined.shape()[1];
+        if negative.tags.len() != caption_rows as usize {
+            return Err(Error::Msg(format!(
+                "minimax-h3 dit: the negative context carries {caption_rows} rows but {} modality \
+                 tags",
+                negative.tags.len()
+            )));
+        }
+        let seq = self.layout.seq_len();
+        let (positions, layout) = gen_core_h3::h3_image_nag::video_negative_rows(
+            self.layout.num_text_tokens() as usize,
+            caption_rows as usize,
+            negative.shared_rows,
+            seq as usize,
+            self.layout.generated_video_rows(),
+        )?;
+        let added = positions.len() as i32;
+        let own_tags = &negative.tags[negative.shared_rows..];
+        if let Some(bad) = own_tags.iter().find(|&&t| !(0..MODALITY_NUM).contains(&t)) {
+            return Err(Error::Msg(format!(
+                "minimax-h3 dit: negative caption tag {bad} is outside [0, {MODALITY_NUM})"
+            )));
+        }
+        let rows =
+            crate::tensor::slice_axis(&refined, 1, negative.shared_rows as i32, caption_rows)?;
+        let text_rows = mlx_rs::ops::concatenate_axis(&[&self.text_rows, &rows], 1)?;
+        let appended = self
+            .dit
+            .rope
+            .tables(&crate::dit::positions::to_array(&positions)?)?;
+        let cos = mlx_rs::ops::concatenate_axis(&[&self.tables.cos, &appended.cos], 0)?;
+        let sin = mlx_rs::ops::concatenate_axis(&[&self.tables.sin, &appended.sin], 0)?;
+        let class = crate::denoise::RowClass::Video as i32;
+        let classes = Array::from_slice(&vec![class; added as usize], &[added]);
+        let tags = Array::from_slice(own_tags, &[added]);
+        // The resident residency's per-row indices are local: class · MODALITY_NUM + tag.
+        let resident = match &self.resident_adaln_indices {
+            Some(local) => {
+                let extra = mlx_rs::ops::add(
+                    &mlx_rs::ops::multiply(&classes, Array::from_int(MODALITY_NUM))?,
+                    &tags,
+                )?;
+                Some(mlx_rs::ops::concatenate_axis(&[local, &extra], 0)?)
+            }
+            None => None,
+        };
+        // Forced now, so that the caller can release the context.
+        mlx_gen::exec_policy::materialize_all([&text_rows, &cos, &sin])?;
+        let mut text_indices = self.layout.text_indices().to_vec();
+        text_indices.extend(seq..seq + added);
+        self.text_rows = text_rows;
+        self.tables.cos = cos;
+        self.tables.sin = sin;
+        if resident.is_some() {
+            self.resident_adaln_indices = resident;
+        }
+        self.nag = Some(VideoNag {
+            config: config.clone(),
+            layout,
+            text_indices,
+            classes,
+            tags,
+        });
+        Ok(())
+    }
+
+    fn attn_nag(&self) -> Option<AttnNag<'_>> {
+        self.nag.as_ref().map(|nag| AttnNag {
+            layout: &nag.layout,
+            config: &nag.config,
+        })
     }
 
     pub fn prepare_veda(
@@ -1268,6 +1416,18 @@ impl JointDit {
 
 impl JointVelocity for JointDit {
     fn forward(&mut self, step: &JointStep<'_>) -> Result<(Array, Array)> {
+        self.forward_traced(step, None)
+    }
+}
+
+impl JointDit {
+    /// [`JointVelocity::forward`], also recording the residual stream after every block into
+    /// `trace` (resident stacks only) — the diagnostic twin a block-level oracle reads.
+    pub(crate) fn forward_traced(
+        &mut self,
+        step: &JointStep<'_>,
+        trace: Option<&mut Vec<(usize, Array)>>,
+    ) -> Result<(Array, Array)> {
         self.forwards += 1;
         if self.veda.is_none() {
             if let Some(report) = &self.veda_report {
@@ -1286,20 +1446,38 @@ impl JointVelocity for JointDit {
         // The two row-addressing tensors. `timestep_indices` is DERIVED from `adaln_indices` rather
         // than rebuilt, so the block stack and `norm_out` cannot be handed inconsistent rows.
         let (adaln_indices, timestep_indices, resident_temb) = match &self.modulation {
-            Modulation::Cached(_) => (
-                step.adaln_indices.clone(),
-                AdaLayerNormOut::timestep_indices_from_adaln(step.adaln_indices)?,
-                None,
-            ),
+            Modulation::Cached(cache) => {
+                // A bound negative caption's rows follow, at the step's own text-row timestep.
+                let adaln_indices = match &self.nag {
+                    Some(nag) => mlx_rs::ops::concatenate_axis(
+                        &[
+                            step.adaln_indices,
+                            &cache
+                                .schedule()
+                                .adaln_indices(step.index, &nag.classes, &nag.tags)?,
+                        ],
+                        0,
+                    )?,
+                    None => step.adaln_indices.clone(),
+                };
+                let timestep_indices =
+                    AdaLayerNormOut::timestep_indices_from_adaln(&adaln_indices)?;
+                (adaln_indices, timestep_indices, None)
+            }
             Modulation::Resident => {
                 let local = self.resident_adaln_indices.as_ref().ok_or_else(|| {
                     Error::Msg(
                         "minimax-h3 dit: resident residency without its local AdaLN index".into(),
                     )
                 })?;
+                let classes = self.layout.row_classes().as_dtype(Dtype::Int32)?;
+                let classes = match &self.nag {
+                    Some(nag) => mlx_rs::ops::concatenate_axis(&[&classes, &nag.classes], 0)?,
+                    None => classes,
+                };
                 (
                     local.clone(),
-                    self.layout.row_classes().as_dtype(Dtype::Int32)?,
+                    classes,
                     Some(self.dit.embed_timesteps(&step.row_timesteps)?),
                 )
             }
@@ -1330,8 +1508,11 @@ impl JointVelocity for JointDit {
             timestep_indices: &timestep_indices,
             tables: &self.tables,
             // The layout's OWN index tensors drive the scatter, so a wrong one produces a wrong
-            // sequence rather than a coincidentally-right concatenation.
-            text_indices: self.layout.text_indices(),
+            // sequence rather than a coincidentally-right concatenation. A bound negative caption's
+            // rows follow the layout's text rows.
+            text_indices: self.nag.as_ref().map_or(self.layout.text_indices(), |nag| {
+                nag.text_indices.as_slice()
+            }),
             video_indices: self.layout.video_indices(),
             audio_indices: self.layout.audio_indices(),
         };
@@ -1353,9 +1534,15 @@ impl JointVelocity for JointDit {
                 .as_ref()
                 .map(|plan| (plan, &self.window_cancel)),
             self.veda.as_ref().map(|v| (v, step.index)),
+            self.attn_nag(),
+            trace,
         )
     }
 }
+
+#[cfg(test)]
+#[path = "video_nag_tests.rs"]
+mod video_nag_tests;
 
 #[cfg(test)]
 mod tests {

@@ -55,9 +55,12 @@ pub fn route() -> RouteRecord {
                 requires_sigma_shift: false,
                 supports_h3_image_sampler: false,
             },
-            denoiser: ModelBinding::family_driver(FamilyDriverSpec::new(
-                crate::drivers::h3_driver_support(MODEL_ID),
-            )),
+            // SW-7522: Normalized Attention Guidance over the generated video rows, the one H3
+            // layout path ([`gen_core_h3::h3_image_nag::video_negative_rows`]).
+            denoiser: ModelBinding::family_driver(
+                FamilyDriverSpec::new(crate::drivers::h3_driver_support(MODEL_ID))
+                    .with_nag(gen_core_h3::h3_image_nag::minimax_h3_video_nag_capability()),
+            ),
             latent_codec: LatentCodecDeclaration {
                 codec_id: Some("minimax_h3_video_vae"),
                 output_latent_space: None,

@@ -4220,3 +4220,40 @@ fn reused_import_loader_requires_declared_component_and_uses_ordinary_registrati
         .build()
         .is_err());
 }
+
+/// SW-7522: a declared NAG video row law must be valid and price through a declared workspace.
+#[test]
+fn model_descriptor_errors_flag_a_broken_nag_video_row_law() {
+    let workspace = crate::NagWorkspace {
+        hidden_size: 64,
+        intermediate_size: 128,
+        text_embedding_width: 32,
+        max_text_tokens: 16,
+        max_edit_text_tokens: 16,
+        activation_element_bytes: 4,
+        image_patch_edge: 16,
+    };
+    let with = |nag: crate::NagCapability| {
+        let mut descriptor = dummy_descriptor();
+        descriptor.capabilities.nag = Some(nag);
+        model_descriptor_errors(&descriptor)
+    };
+    let video = crate::NagCapability::new(5.0, 1.0)
+        .with_workspace(workspace)
+        .with_video_rows(crate::NagVideoRows::new(4, 1));
+    assert!(with(video).is_empty(), "{:?}", with(video));
+    let broken = crate::NagCapability {
+        video: Some(crate::NagVideoRows::new(0, 1)),
+        ..video
+    };
+    assert!(with(broken)
+        .iter()
+        .any(|error| error.contains("invalid NAG video row law")));
+    let unpriced = crate::NagCapability {
+        workspace: None,
+        ..video
+    };
+    assert!(with(unpriced)
+        .iter()
+        .any(|error| error.contains("a NAG video row law needs a workspace")));
+}
