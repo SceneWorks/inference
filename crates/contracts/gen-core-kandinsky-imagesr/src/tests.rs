@@ -322,8 +322,8 @@ fn plan_rejects_invalid_requests_and_allows_seed_and_batching() {
     });
     assert!(ImageSrPlan::from_request(&req, &mi, &tr_unbaked).is_err());
 
-    // Bad overlap.
-    for bad_overlap in [-0.01, 1.0, 1.5, f32::NAN, f32::INFINITY] {
+    // Bad overlap (including high-overlap tile amplification attacks near 1.0).
+    for bad_overlap in [-0.01, 0.51, 0.99999994, 1.0, 1.5, f32::NAN, f32::INFINITY] {
         let mut req = make_request(32, 32, TargetSize::ModelDefault);
         req.kandinsky_imagesr = Some(KandinskyImageSrOptions {
             overlap: Some(bad_overlap),
@@ -1010,5 +1010,24 @@ fn small_positive_overlap_normalizes_tiny_positive_weights_without_darkening() {
     assert!(
         out.pixels.iter().all(|&b| b == 255),
         "small positive overlap corner must normalize by actual positive weight without darkening"
+    );
+}
+
+#[test]
+fn plan_rejects_tile_count_exceeding_max_tile_count_before_allocating() {
+    // Even with a legal overlap (0.5), a tiny tile_size (32) over a large 2048x2048 output
+    // would produce 127*127 = 16,129 tiles (> MAX_TILE_COUNT = 1024) and must be rejected.
+    let (mi, tr) = small_configs(32);
+    let mut req = make_request(1024, 1024, TargetSize::Scale(2.0));
+    req.kandinsky_imagesr = Some(gen_core::KandinskyImageSrOptions {
+        overlap: Some(MAX_OVERLAP),
+        tile_size: Some(32),
+        ..Default::default()
+    });
+    let err = ImageSrPlan::from_request(&req, &mi, &tr)
+        .expect_err("plans exceeding MAX_TILE_COUNT must be rejected");
+    assert!(
+        err.to_string().contains("MAX_TILE_COUNT"),
+        "expected MAX_TILE_COUNT error, got: {err}"
     );
 }

@@ -61,6 +61,19 @@ pub const DEFAULT_TILE_SIZE: u32 = 1024;
 /// Default LQ tile overlap fraction (`model_index.json`: `overlap`).
 pub const DEFAULT_OVERLAP: f32 = 0.25;
 
+/// Maximum permitted LQ tile overlap fraction (`[0.0, 0.5]`).
+///
+/// Bounding overlap at `0.5` prevents degenerate stride collapse (`stride = 1`) and quadratic
+/// tile-count amplification when a caller supplies `overlap` near `1.0`.
+pub const MAX_OVERLAP: f32 = 0.5;
+
+/// Maximum permitted tiles in one planned [`crate::ImageSrPlan`] (`1024`).
+///
+/// Even the largest allowed 64 Mi-pixel output (`8192x8192` or `16384x4096`) at `MAX_OVERLAP = 0.5`
+/// with `tile_size = 1024` requires at most `225` tiles, so `1024` provides generous headroom for
+/// legitimate plans while bounding tile amplification before allocating the cell grid.
+pub const MAX_TILE_COUNT: usize = 1024;
+
 /// Default number of tiles evaluated together per model call.
 pub const DEFAULT_TILE_BATCH_SIZE: u32 = 1;
 

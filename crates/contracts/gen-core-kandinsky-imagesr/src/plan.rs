@@ -17,7 +17,7 @@ use crate::constants::{
     estimate_working_memory_bytes, CREATIVITY_TIMESTEPS_X1, CREATIVITY_TIMESTEPS_X2,
     CREATIVITY_TIMESTEPS_X4, DEFAULT_SCALE, DEFAULT_TILE_BATCH_SIZE,
     LEGACY_X1_CREATIVITY_TIMESTEPS, MAX_CREATIVITY, MAX_OUTPUT_DIMENSION, MAX_OUTPUT_PIXELS,
-    MODEL_ID,
+    MAX_OVERLAP, MAX_TILE_COUNT, MODEL_ID,
 };
 use crate::tiling::tile_positions;
 
@@ -195,9 +195,9 @@ impl ImageSrPlan {
         }
 
         let overlap = opts.overlap.unwrap_or(model_index.overlap);
-        if !(overlap.is_finite() && (0.0..1.0).contains(&overlap)) {
+        if !(overlap.is_finite() && (0.0..=MAX_OVERLAP).contains(&overlap)) {
             return Err(Error::Msg(format!(
-                "{MODEL_ID}: overlap must be finite and lie in [0, 1), got {overlap}"
+                "{MODEL_ID}: overlap must be finite and lie in [0, {MAX_OVERLAP}], got {overlap}"
             )));
         }
 
@@ -246,7 +246,21 @@ impl ImageSrPlan {
         let padded_w = (in_w as usize).max(lq_tile);
         let tops = tile_positions(padded_h, lq_tile, stride);
         let lefts = tile_positions(padded_w, lq_tile, stride);
-        let mut cells = Vec::with_capacity(tops.len() * lefts.len());
+        let tile_count = tops.len().checked_mul(lefts.len()).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "{MODEL_ID}: planned tile grid {}x{} overflows tile budget",
+                tops.len(),
+                lefts.len()
+            ))
+        })?;
+        if tile_count > MAX_TILE_COUNT {
+            return Err(Error::Unsupported(format!(
+                "{MODEL_ID}: planned tile count {tile_count} ({}x{}) exceeds MAX_TILE_COUNT ({MAX_TILE_COUNT})",
+                tops.len(),
+                lefts.len()
+            )));
+        }
+        let mut cells = Vec::with_capacity(tile_count);
         for row in 0..tops.len() {
             for col in 0..lefts.len() {
                 cells.push((row, col));

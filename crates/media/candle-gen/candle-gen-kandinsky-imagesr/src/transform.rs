@@ -10,7 +10,7 @@
 use candle_gen::attention::{attention_budget_from_usize, AttentionPlan, ATTN_SCORES_BUDGET};
 use candle_gen::candle_core::{DType, Device, Tensor, D};
 use candle_gen::codecs::kl2d::{
-    AutoencoderKl2d, Kl2dComputeDtype, Kl2dConfig, Kl2dKeyDialect, Kl2dOptionalLayer, NoopKl2dHooks,
+    AutoencoderKl2d, Kl2dComputeDtype, Kl2dConfig, Kl2dHooks, Kl2dKeyDialect, Kl2dOptionalLayer,
 };
 use candle_gen::gen_core::exec_policy::{ExecPolicy, MemoryScope};
 use candle_gen::gen_core::{
@@ -76,6 +76,28 @@ pub(crate) fn refuse_unsupported_spec(spec: &LoadSpec) -> Result<()> {
     }
     gen_core_kandinsky_imagesr::reject_unsupported_load_slots(spec)?;
     Ok(())
+}
+
+/// Propagates the request's resolved attention score-element budget into both VAE encode and
+/// decode passes (`AutoencoderKl2d` mid-block self-attention) so `GenerationMemory::chunk_attention`
+/// constrains the VAE as well as the transformer.
+#[derive(Clone, Copy, Debug)]
+struct BudgetKl2dHooks {
+    attention_budget: usize,
+}
+
+impl BudgetKl2dHooks {
+    fn for_request(attention_budget: Option<usize>) -> Self {
+        Self {
+            attention_budget: attention_budget.unwrap_or(ATTN_SCORES_BUDGET),
+        }
+    }
+}
+
+impl Kl2dHooks for BudgetKl2dHooks {
+    fn attention_budget(&self) -> usize {
+        self.attention_budget
+    }
 }
 
 /// Loaded native Candle Kandinsky ImageSR 2.0 super-resolution transform.
@@ -227,12 +249,14 @@ impl KandinskyImageSr {
         let tile = plan.tile_size as usize;
         let pixels = Tensor::from_slice(tiles_nchw, (batch, 3, tile, tile), &self.device)?;
 
+        let vae_hooks = BudgetKl2dHooks::for_request(attention_budget);
+
         // 1. Encode `[0, 1]` -> `[-1, 1]` in VAE weight dtype -> deterministic posterior mean
         //    multiplied by `scaling_factor` (with `shift_factor = 0.0`).
         let vae_in = pixels.affine(2.0, -1.0)?.to_dtype(self.vae_dtype)?;
         let lq = self
             .vae
-            .encode_mean_nchw(&vae_in, &NoopKl2dHooks)?
+            .encode_mean_nchw(&vae_in, &vae_hooks)?
             .to_dtype(DType::F32)?;
 
         // 2. Reshape `[B, C, H, W]` -> `[B, 1, H, W, C]` (plus optional visual_cond concat).
@@ -246,9 +270,9 @@ impl KandinskyImageSr {
         };
 
         // 3. Baked 3D transformer forward.
-        let budget = attention_budget.unwrap_or(ATTN_SCORES_BUDGET);
         let attention_plan =
-            AttentionPlan::from(attention_budget_from_usize(budget)).with_cancel(cancel);
+            AttentionPlan::from(attention_budget_from_usize(vae_hooks.attention_budget()))
+                .with_cancel(cancel);
         let pred = self.transformer.forward(
             &hidden_states,
             plan.timestep_index,
@@ -266,7 +290,7 @@ impl KandinskyImageSr {
 
         // 5. Decode via single-owner `AutoencoderKl2d::decode_nchw` (divides by `scaling_factor`
         //    once, casts to VAE weight dtype) and map `[-1, 1]` -> `[0, 1]`.
-        let decoded = self.vae.decode_nchw(&corrected, &NoopKl2dHooks)?;
+        let decoded = self.vae.decode_nchw(&corrected, &vae_hooks)?;
         let out = decoded
             .to_dtype(DType::F32)?
             .clamp(-1.0f32, 1.0f32)?
@@ -485,5 +509,19 @@ mod tests {
             ..Default::default()
         };
         assert!(ImageSrPlan::from_request(&bad_t, &model_index, &transformer).is_err());
+    }
+
+    #[test]
+    fn vae_hooks_propagate_selected_attention_budget() {
+        let constrained = BudgetKl2dHooks::for_request(Some(
+            crate::memory_strategy::ATTENTION_CHUNK_SIZE as usize,
+        ));
+        assert_eq!(
+            Kl2dHooks::attention_budget(&constrained),
+            crate::memory_strategy::ATTENTION_CHUNK_SIZE as usize
+        );
+
+        let default = BudgetKl2dHooks::for_request(None);
+        assert_eq!(Kl2dHooks::attention_budget(&default), ATTN_SCORES_BUDGET);
     }
 }

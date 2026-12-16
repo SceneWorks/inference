@@ -169,11 +169,14 @@ pub fn route() -> RouteRecord {
     }
 }
 
-/// Evaluates each KL-2D VAE stage/resnet in-place and releases Metal allocator cache across
+/// Evaluates each KL-2D VAE stage/resnet in-place, propagates the selected request
+/// [`AttentionPlan`] into VAE mid-block attention, and releases Metal allocator cache across
 /// spatial scale transitions so 1024x1024 encode/decode does not retain a multi-GiB lazy graph.
-struct VaeStageEvalHooks;
+struct VaeStageEvalHooks<'a> {
+    attention_plan: AttentionPlan<'a>,
+}
 
-impl VaeStageEvalHooks {
+impl VaeStageEvalHooks<'_> {
     fn eval_stage(build: &mut dyn FnMut() -> Result<Array>) -> Result<Array> {
         let out = build()?;
         MlxExecPolicy::new().materialize(&out)?;
@@ -188,7 +191,10 @@ impl VaeStageEvalHooks {
     }
 }
 
-impl Kl2dHooks for VaeStageEvalHooks {
+impl Kl2dHooks for VaeStageEvalHooks<'_> {
+    fn attention_plan(&self, _is_encoder: bool, _bounded: bool) -> AttentionPlan<'_> {
+        self.attention_plan
+    }
     fn run_decode_in(
         &self,
         _z: &Array,
@@ -372,6 +378,8 @@ impl KandinskyImageSR {
             )));
         }
 
+        let vae_hooks = VaeStageEvalHooks { attention_plan };
+
         // Stage 1: Per-tile VAE encode (`[1, 3, H, W]` -> `[1, 16, h, w]` F32) so pixel-space
         // allocator cache stays bounded at B=1 and is flushed before the DiT stage.
         let mut lq_tiles = Vec::with_capacity(batch);
@@ -386,7 +394,7 @@ impl KandinskyImageSR {
                     .as_dtype(self.vae.dtype())?;
                 let encoded = self
                     .vae
-                    .encode_mean_nchw(&vae_in, false, &VaeStageEvalHooks)?
+                    .encode_mean_nchw(&vae_in, false, &vae_hooks)?
                     .as_dtype(Dtype::Float32)?;
                 policy.materialize(&encoded)?;
                 encoded
@@ -459,7 +467,7 @@ impl KandinskyImageSR {
                 };
                 let decoded = self
                     .vae
-                    .decode_nchw(&corr_one, &VaeStageEvalHooks)?
+                    .decode_nchw(&corr_one, &vae_hooks)?
                     .as_dtype(Dtype::Float32)?;
                 let out = multiply(
                     &add(&clip(&decoded, (-1.0f32, 1.0f32))?, scalar(1.0))?,
@@ -757,6 +765,30 @@ mod tests {
                 .iter()
                 .all(|a| a.dtype() == Dtype::Float32),
             "every loaded VAE weight must remain Float32 under Precision::Fp32"
+        );
+    }
+
+    #[test]
+    fn vae_hooks_propagate_selected_attention_plan() {
+        let cancel = CancelFlag::new();
+        let constrained = memory_strategy::resolve_attention_plan(
+            Some(gen_core::GenerationMemory {
+                chunk_attention: true,
+                ..Default::default()
+            }),
+            &cancel,
+        )
+        .expect("chunk_attention resolves");
+        let hooks = VaeStageEvalHooks {
+            attention_plan: constrained,
+        };
+        assert_eq!(
+            Kl2dHooks::attention_plan(&hooks, true, false).budget,
+            constrained.budget
+        );
+        assert_eq!(
+            Kl2dHooks::attention_plan(&hooks, false, false).budget,
+            constrained.budget
         );
     }
 }
