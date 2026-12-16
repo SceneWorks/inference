@@ -41,12 +41,20 @@ fn needs_prompt_encoding(
     inputs: MossImageAdvancedInputs<'_>,
     acceleration: MossImageAcceleration,
     guidance: f32,
+    nag: bool,
 ) -> bool {
     inputs.positive.is_none()
+        || nag
         || (acceleration == MossImageAcceleration::Off
             && guidance != 1.0
             && inputs.negative.is_none())
 }
+
+/// PAG and NAG execution reports of one request.
+type GuidanceReports = (
+    Option<PagExecutionReport>,
+    Option<gen_core::NagExecutionReport>,
+);
 
 #[derive(Default)]
 struct State {
@@ -361,7 +369,7 @@ impl MossImageGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<(
         MossImageAdvancedOutput,
-        Option<PagExecutionReport>,
+        GuidanceReports,
         ExecutionIdentity,
         Option<gen_core::FamilyExecutionReport>,
         Vec<AdapterApplyReport>,
@@ -436,11 +444,21 @@ impl MossImageGenerator {
         edit: Option<MossImageEditInputs<'_>>,
         on_progress: &mut dyn FnMut(Progress),
         admission: Option<MemoryRunContext>,
-    ) -> gen_core::Result<(MossImageAdvancedOutput, Option<PagExecutionReport>)> {
+    ) -> gen_core::Result<(MossImageAdvancedOutput, GuidanceReports)> {
         self.descriptor
             .capabilities
             .validate_request(self.descriptor.id, req)?;
         let r = MossImageResolved::resolve(self.variant(), req)?;
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
+        if nag.is_some()
+            && (r.slg.is_some() || inputs.negative.is_some() || inputs.negative_prompts.is_some())
+        {
+            return Err(gen_core::Error::Unsupported(
+                "MOSS NAG runs without skip-layer guidance and takes its negative caption from \
+                 the NAG settings, not supplied negative embeddings or prompts"
+                    .into(),
+            ));
+        }
         let images = inputs.validate(req, &r)?;
         checked_host_elements(req, images)?;
         let mem_opts = memory_strategy::resolve_request_memory_options(&self.sources.spec, req)?;
@@ -499,7 +517,7 @@ impl MossImageGenerator {
         } else {
             req.prompt_batch.clone()
         };
-        let need_text = needs_prompt_encoding(inputs, r.acceleration, r.guidance);
+        let need_text = needs_prompt_encoding(inputs, r.acceleration, r.guidance, nag.is_some());
         if need_text && state.text.is_none() {
             if staged {
                 on_progress(Progress::Loading(LoadPhase::TextEncoder));
@@ -520,32 +538,47 @@ impl MossImageGenerator {
                     &req.cancel,
                 )?
             };
-            let negative =
-                if !matches!(r.acceleration, MossImageAcceleration::Dmd(_)) && r.guidance != 1.0 {
-                    Some(if let Some(e) = inputs.negative {
-                        text_encoder::supplied(e, &self.device)?
-                    } else {
-                        let texts = inputs
-                            .negative_prompts
-                            .map(<[String]>::to_vec)
-                            .unwrap_or_else(|| {
-                                vec![
-                                    req.negative_prompt.clone().unwrap_or_default();
-                                    positive.rows.len()
-                                ]
-                            });
-                        text_encoder::strings(
-                            &self.sources,
-                            state.text.as_ref().expect("text loaded"),
-                            &texts,
-                            r.max_sequence_length,
-                            &self.device,
-                            &req.cancel,
-                        )?
-                    })
+            let negative = if let Some(nag) = nag {
+                // One encode per render; every prompt row reads the same negative caption.
+                let once = text_encoder::strings(
+                    &self.sources,
+                    state.text.as_ref().expect("text loaded"),
+                    std::slice::from_ref(&nag.negative_prompt),
+                    r.max_sequence_length,
+                    &self.device,
+                    &req.cancel,
+                )?;
+                let rows = positive.rows.len();
+                Some(text_encoder::Conditioning {
+                    rows: vec![once.rows[0].clone(); rows],
+                    receipts: vec![once.receipts[0].clone(); rows],
+                })
+            } else if !matches!(r.acceleration, MossImageAcceleration::Dmd(_)) && r.guidance != 1.0
+            {
+                Some(if let Some(e) = inputs.negative {
+                    text_encoder::supplied(e, &self.device)?
                 } else {
-                    None
-                };
+                    let texts = inputs
+                        .negative_prompts
+                        .map(<[String]>::to_vec)
+                        .unwrap_or_else(|| {
+                            vec![
+                                req.negative_prompt.clone().unwrap_or_default();
+                                positive.rows.len()
+                            ]
+                        });
+                    text_encoder::strings(
+                        &self.sources,
+                        state.text.as_ref().expect("text loaded"),
+                        &texts,
+                        r.max_sequence_length,
+                        &self.device,
+                        &req.cancel,
+                    )?
+                })
+            } else {
+                None
+            };
             Ok((positive, negative))
         };
         let (positive, negative) = if need_text {
@@ -697,12 +730,13 @@ impl MossImageGenerator {
             MossImageSamplingReceipt::Dmd { step_codes, .. } => step_codes.len() as u32,
         };
         let pag_report = r.pag.as_ref().map(|pag| pag.execution_report(actual_steps));
+        let nag_report = nag.map(|nag| nag.execution_report(actual_steps));
         #[cfg(feature = "test-support")]
         if self.sources.is_fixture() {
             // Synthetic CPU fixtures execute the actual graph but cannot attest published assets.
             state.report = None;
             state.apply_reports = apply_reports;
-            return Ok((output, pag_report));
+            return Ok((output, (pag_report, nag_report)));
         }
         let conditioning = positive
             .receipts
@@ -710,7 +744,11 @@ impl MossImageGenerator {
             .enumerate()
             .map(|(i, positive)| MossImageConditioningReceipt {
                 positive,
-                negative: negative.as_ref().map(|n| n.receipts[i].clone()),
+                // The receipt records CFG conditioning; a NAG negative is reported by `nag`.
+                negative: negative
+                    .as_ref()
+                    .filter(|_| nag.is_none())
+                    .map(|n| n.receipts[i].clone()),
             })
             .collect();
         let report = MossImageExecutionReport::new(MossImageExecutionData {
@@ -770,7 +808,7 @@ impl MossImageGenerator {
             state.report = Some(report);
         }
         state.apply_reports = apply_reports;
-        Ok((output, pag_report))
+        Ok((output, (pag_report, nag_report)))
     }
 }
 impl MossImageAdvancedGenerator for MossImageGenerator {
@@ -840,7 +878,7 @@ impl Generator for MossImageGenerator {
             self.run_with_execution(request, MossImageAdvancedInputs::default(), None, progress)?
         };
         let mut report = GenerationReport::from_output(GenerationOutput::from(output));
-        report.pag = pag;
+        (report.pag, report.nag) = pag;
         report.adapter_apply_reports = apply_reports;
         report.family_report = family_report;
         CompletedGeneration::new(report, execution, &self.descriptor)
@@ -1158,7 +1196,11 @@ pub(crate) fn route(v: MossImageVariant) -> gen_core::RouteRecord {
             },
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new("moss_image_dit")
-                    .with_pag(moss_image_pag_capability()),
+                    .with_pag(moss_image_pag_capability())
+                    .with_nag(gen_core_moss_image::moss_image::moss_image_nag_capability())
+                    .with_nag_selected_default(
+                        gen_core_moss_image::moss_image::MOSS_IMAGE_NAG_SELECTED_DEFAULT,
+                    ),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("flux2_vae"),

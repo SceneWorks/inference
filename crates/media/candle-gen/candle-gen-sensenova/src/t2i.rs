@@ -48,7 +48,7 @@ use crate::fm::{
     apply_time_schedule, euler_step, patchify, patchify_channel_first, unpatchify, velocity,
     FmHead, TimestepEmbedder,
 };
-use crate::qwen3::{KvCache, Path, Qwen3Backbone, RopeMask};
+use crate::qwen3::{KvCache, NagGuide, NegativePrefix, Path, Qwen3Backbone, RopeMask};
 use crate::runtime::Sampler;
 use crate::text::{
     build_neo1_query, image_indexes, text_indexes, tokens, SenseNovaTokenizer,
@@ -398,6 +398,7 @@ struct ProductionSenseNovaForward<'a> {
     rm_cond: &'a RopeMask,
     cache_img: Option<(RefCell<&'a mut KvCache>, &'a RopeMask)>,
     cache_uncond: Option<(RefCell<&'a mut KvCache>, &'a RopeMask)>,
+    nag: Option<NagGuide<'a>>,
 }
 
 impl SenseNovaVelocityForward for ProductionSenseNovaForward<'_> {
@@ -414,6 +415,7 @@ impl SenseNovaVelocityForward for ProductionSenseNovaForward<'_> {
 
     fn predict_cond(&self, z: &Tensor, cond_emb: &Tensor, t: f32) -> Result<Tensor> {
         let mut cache = self.cache_cond.borrow_mut();
+        // NAG guides the conditional prediction only; it runs with every CFG branch off.
         self.model.predict_v(
             cond_emb,
             self.rm_cond,
@@ -423,6 +425,7 @@ impl SenseNovaVelocityForward for ProductionSenseNovaForward<'_> {
             self.t_eps,
             self.attention,
             self.transformer_window,
+            self.nag,
         )
     }
 
@@ -438,6 +441,7 @@ impl SenseNovaVelocityForward for ProductionSenseNovaForward<'_> {
             self.t_eps,
             self.attention,
             self.transformer_window,
+            None,
         )
     }
 
@@ -453,6 +457,7 @@ impl SenseNovaVelocityForward for ProductionSenseNovaForward<'_> {
             self.t_eps,
             self.attention,
             self.transformer_window,
+            None,
         )
     }
 
@@ -687,8 +692,9 @@ impl T2iModel {
         t_eps: f32,
         attention: AttentionPlan<'_>,
         transformer_window: Option<usize>,
+        nag: Option<NagGuide<'_>>,
     ) -> Result<Tensor> {
-        let hidden = self.backbone.forward_prepared_planned(
+        let hidden = self.backbone.forward_prepared_guided(
             image_embeds,
             rm,
             Path::Gen,
@@ -696,6 +702,7 @@ impl T2iModel {
             false,
             attention,
             transformer_window,
+            nag,
         )?;
         let x_pred = self.fm_head.forward(&hidden)?;
         Ok(velocity(&x_pred, z, t, t_eps)?)
@@ -761,6 +768,7 @@ impl T2iModel {
         width: usize,
         height: usize,
         opts: &T2iOptions,
+        nag: Option<NagGuide<'_>>,
         cancel: &CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
         preview: &PreviewHook<'_>,
@@ -773,11 +781,8 @@ impl T2iModel {
         }
 
         // ---- Condition prefix (no-think sentinel) ----
-        let query_cond = format!(
-            "{}<think>\n\n</think>\n\n<img>",
-            build_neo1_query(prompt, SYSTEM_MESSAGE_FOR_GEN)
-        );
-        let ids_cond = tokenizer.encode_ids(&query_cond, true)?;
+        let ids_cond = t2i_query_ids(tokenizer, prompt)?;
+        check_nag(nag, opts, ids_cond.len())?;
         let attention = self.attention_plan(opts, Some(cancel));
         let (mut cache_cond, text_len, mut cache_uncond, uncond_text_len) =
             candle_gen::gen_core::with_prompt_encoding(
@@ -809,6 +814,7 @@ impl T2iModel {
             height,
             &base_noise,
             opts,
+            nag,
             cancel,
             on_progress,
             preview,
@@ -829,6 +835,7 @@ impl T2iModel {
         width: usize,
         height: usize,
         opts: &T2iOptions,
+        nag: Option<NagGuide<'_>>,
         cancel: &CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
         preview: &PreviewHook<'_>,
@@ -851,40 +858,15 @@ impl T2iModel {
             ));
         }
 
-        let mut pv_parts = Vec::with_capacity(images.len());
-        let mut grids = Vec::with_capacity(images.len());
-        for image in images {
-            let (patches, grid) = self.preprocess_image(image)?;
-            pv_parts.push(patches);
-            grids.push(grid);
-        }
-        let pv_refs: Vec<&Tensor> = pv_parts.iter().collect();
-        let pixel_values = Tensor::cat(&pv_refs, 0)?;
-
-        let marker_count = prompt.matches("<image>").count();
-        let mut question = prompt.to_owned();
-        if images.len() > marker_count {
-            let missing = images.len() - marker_count;
-            let prefix = if marker_count == 0 && images.len() > 1 {
-                (0..images.len())
-                    .map(|index| format!("Image-{}:<image>\n", index + 1))
-                    .collect::<String>()
-            } else {
-                "<image>\n".repeat(missing)
-            };
-            question = format!("{prefix}{question}");
-        }
+        let (pixel_values, grids) = self.it2i_pixels(images)?;
 
         let (needs_img, needs_uncond) = it2i_cache_requirements(opts.cfg_scale, opts.img_cfg_scale);
         let attention = self.attention_plan(opts, Some(cancel));
 
-        let cond_query = format!(
-            "{}<think>\n\n</think>\n\n<img>",
-            build_neo1_query(&question, SYSTEM_MESSAGE_FOR_GEN)
-        );
-        let cond_ids = self.build_it2i_query_ids(tokenizer, &cond_query, &grids)?;
+        let cond_ids = self.it2i_query_ids(tokenizer, prompt, images.len(), &grids)?;
         let (cond_embeds, cond_t, cond_h, cond_w) =
             self.build_it2i_prefix(&cond_ids, Some(&pixel_values), &grids)?;
+        check_nag(nag, opts, block_temporal(&cond_t))?;
         let (mut cache_cond, cond_temporal, mut cache_img, mut cache_uncond) =
             candle_gen::gen_core::with_prompt_encoding(
                 on_progress,
@@ -934,6 +916,7 @@ impl T2iModel {
             height,
             &base_noise,
             opts,
+            nag,
             cancel,
             on_progress,
             preview,
@@ -953,6 +936,7 @@ impl T2iModel {
         height: usize,
         base_noise: &Tensor,
         opts: &T2iOptions,
+        nag: Option<NagGuide<'_>>,
         cancel: &CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
         preview: &PreviewHook<'_>,
@@ -1007,6 +991,7 @@ impl T2iModel {
                 .as_mut()
                 .zip(rm_uncond.as_ref())
                 .map(|(cu, rm)| (RefCell::new(&mut **cu), rm)),
+            nag,
         };
         let driver = SenseNovaFmDriver::new(
             "sensenova_t2i_euler",
@@ -1281,6 +1266,92 @@ impl T2iModel {
         let (embeds, t, h, w) = self.build_it2i_prefix(ids, pixel_values, grids)?;
         let (cache, last, img_temporal) = self.prefill_prefix(&embeds, &t, &h, &w, attention)?;
         Ok((cache, last, img_temporal - 1))
+    }
+
+    /// Preprocess it2i source images into the stacked understanding patches and their grids.
+    fn it2i_pixels(&self, images: &[Tensor]) -> Result<(Tensor, Vec<(usize, usize)>)> {
+        let mut pv_parts = Vec::with_capacity(images.len());
+        let mut grids = Vec::with_capacity(images.len());
+        for image in images {
+            let (patches, grid) = self.preprocess_image(image)?;
+            pv_parts.push(patches);
+            grids.push(grid);
+        }
+        let pv_refs: Vec<&Tensor> = pv_parts.iter().collect();
+        Ok((Tensor::cat(&pv_refs, 0)?, grids))
+    }
+
+    /// The it2i condition query ids for `prompt` over `count` source images: missing `<image>`
+    /// markers are prepended (`Image-N:` labels for several unmarked images), then the no-think
+    /// sentinel and the image-block opener.
+    fn it2i_query_ids(
+        &self,
+        tokenizer: &SenseNovaTokenizer,
+        prompt: &str,
+        count: usize,
+        grids: &[(usize, usize)],
+    ) -> Result<Vec<i32>> {
+        let marker_count = prompt.matches("<image>").count();
+        let mut question = prompt.to_owned();
+        if count > marker_count {
+            let missing = count - marker_count;
+            let prefix = if marker_count == 0 && count > 1 {
+                (0..count)
+                    .map(|index| format!("Image-{}:<image>\n", index + 1))
+                    .collect::<String>()
+            } else {
+                "<image>\n".repeat(missing)
+            };
+            question = format!("{prefix}{question}");
+        }
+        let query = format!(
+            "{}<think>\n\n</think>\n\n<img>",
+            build_neo1_query(&question, SYSTEM_MESSAGE_FOR_GEN)
+        );
+        self.build_it2i_query_ids(tokenizer, &query, grids)
+    }
+
+    /// The NAG negative prefix of a render: `negative_prompt` (with the same source `images` for an
+    /// edit) in the condition query, prefilled once into its own cache and laid out against the
+    /// image block of `prompt`'s condition query. Every image and step of the render reads it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn negative_prefix(
+        &self,
+        tokenizer: &SenseNovaTokenizer,
+        prompt: &str,
+        negative_prompt: &str,
+        images: &[Tensor],
+        opts: &T2iOptions,
+        cancel: &CancelFlag,
+    ) -> Result<NegativePrefix> {
+        let attention = self.attention_plan(opts, Some(cancel));
+        if images.is_empty() {
+            let positive_temporal = t2i_query_ids(tokenizer, prompt)?.len();
+            let ids = t2i_query_ids(tokenizer, negative_prompt)?;
+            let embeds = self.backbone.embed(&ids)?;
+            let (t, h, w) = text_indexes(ids.len());
+            return self.backbone.prefill_negative_prefix(
+                &embeds,
+                &t,
+                &h,
+                &w,
+                positive_temporal,
+                attention,
+            );
+        }
+        let (pixel_values, grids) = self.it2i_pixels(images)?;
+        let positive_ids = self.it2i_query_ids(tokenizer, prompt, images.len(), &grids)?;
+        let (positive_t, _, _) = self.get_thw_indexes(&positive_ids, &grids)?;
+        let ids = self.it2i_query_ids(tokenizer, negative_prompt, images.len(), &grids)?;
+        let (embeds, t, h, w) = self.build_it2i_prefix(&ids, Some(&pixel_values), &grids)?;
+        self.backbone.prefill_negative_prefix(
+            &embeds,
+            &t,
+            &h,
+            &w,
+            block_temporal(&positive_t),
+            attention,
+        )
     }
 
     /// Build the it2i condition prefix from a `base_query` + per-image patch grids, replacing each
@@ -1579,6 +1650,7 @@ impl T2iModel {
         height: usize,
         base_noise: &Tensor,
         opts: &T2iOptions,
+        nag: Option<NagGuide<'_>>,
         cancel: &CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
         preview: &PreviewHook<'_>,
@@ -1660,6 +1732,7 @@ impl T2iModel {
             cancel,
             step_preview,
             &mut driver_state,
+            nag,
             on_progress,
         )
     }
@@ -1688,6 +1761,7 @@ impl T2iModel {
         cancel: &CancelFlag,
         step_preview: StepPreview<'_>,
         driver_state: &mut DriverRunState,
+        nag: Option<NagGuide<'_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Tensor> {
         let attention = self.attention_plan(opts, Some(cancel));
@@ -1713,6 +1787,7 @@ impl T2iModel {
             cache_uncond: cache_uncond
                 .as_mut()
                 .map(|(c, rm)| (RefCell::new(&mut **c), *rm)),
+            nag,
         };
         let driver = SenseNovaFmDriver::new(
             "sensenova_it2i_euler",
@@ -3046,6 +3121,7 @@ impl SenseNovaInterleaveOps for ProductionInterleaveOps<'_> {
                 counter: &state.counter,
             },
             &mut state.driver_state,
+            None,
             &mut noop_progress,
         )?;
         Ok(())
@@ -3128,6 +3204,42 @@ fn it2i_cache_requirements(cfg_scale: f32, img_cfg_scale: f32) -> (bool, bool) {
     let needs_img = needs_cfg && (img_cfg_scale == 1.0 || cfg_scale != img_cfg_scale);
     let needs_uncond = needs_cfg && img_cfg_scale != 1.0;
     (needs_img, needs_uncond)
+}
+
+/// The T2I condition query (no-think sentinel, then the image-block opener) as ids.
+fn t2i_query_ids(tokenizer: &SenseNovaTokenizer, prompt: &str) -> Result<Vec<i32>> {
+    let query = format!(
+        "{}<think>\n\n</think>\n\n<img>",
+        build_neo1_query(prompt, SYSTEM_MESSAGE_FOR_GEN)
+    );
+    tokenizer.encode_ids(&query, true)
+}
+
+/// The image block's temporal index after a prefix with temporal rows `temporal` (`max(t) + 1`).
+fn block_temporal(temporal: &[i32]) -> usize {
+    temporal.iter().max().map_or(0, |max| *max as usize + 1)
+}
+
+/// NAG is the only guidance of its render: text and image CFG must be off, and the negative prefix
+/// must be laid out against this render's image block.
+fn check_nag(nag: Option<NagGuide<'_>>, opts: &T2iOptions, positive_temporal: usize) -> Result<()> {
+    let Some(nag) = nag else {
+        return Ok(());
+    };
+    if opts.cfg_scale != 1.0 || opts.img_cfg_scale != 1.0 {
+        return Err(CandleError::Unsupported(format!(
+            "sensenova NAG requires text and image CFG off (1.0), got {} / {}",
+            opts.cfg_scale, opts.img_cfg_scale
+        )));
+    }
+    if nag.prefix.positive_temporal() != positive_temporal {
+        return Err(CandleError::Msg(format!(
+            "sensenova NAG: negative prefix is laid out against image block {}, this render's is {}",
+            nag.prefix.positive_temporal(),
+            positive_temporal
+        )));
+    }
+    Ok(())
 }
 
 fn img_cache_err() -> CandleError {

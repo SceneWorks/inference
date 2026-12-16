@@ -24,12 +24,20 @@ fn needs_prompt_encoding(
     inputs: MossImageAdvancedInputs<'_>,
     acceleration: MossImageAcceleration,
     guidance: f32,
+    nag: bool,
 ) -> bool {
     inputs.positive.is_none()
+        || nag
         || (acceleration == MossImageAcceleration::Off
             && guidance != 1.0
             && inputs.negative.is_none())
 }
+
+/// PAG and NAG execution reports of one request.
+type GuidanceReports = (
+    Option<gen_core::PagExecutionReport>,
+    Option<gen_core::NagExecutionReport>,
+);
 
 fn selected_stream_device() -> Option<MossImageSelectedStreamDevice> {
     match mlx_rs::Stream::task_local_or_default()
@@ -189,7 +197,11 @@ pub(crate) fn route_for(variant: MossImageVariant) -> gen_core::RouteRecord {
             },
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new("moss_image_dit")
-                    .with_pag(moss_image_pag_capability()),
+                    .with_pag(moss_image_pag_capability())
+                    .with_nag(gen_core_moss_image::moss_image::moss_image_nag_capability())
+                    .with_nag_selected_default(
+                        gen_core_moss_image::moss_image::MOSS_IMAGE_NAG_SELECTED_DEFAULT,
+                    ),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("flux2_vae"),
@@ -487,6 +499,18 @@ impl MossImage {
             .capabilities
             .validate_request(descriptor.id, request)?;
         let resolved = MossImageResolved::resolve(variant, request)?;
+        let nag = descriptor.capabilities.resolve_nag(request)?;
+        if nag.is_some()
+            && (resolved.slg.is_some()
+                || inputs.negative.is_some()
+                || inputs.negative_prompts.is_some())
+        {
+            return Err(Error::Unsupported(
+                "MOSS NAG runs without skip-layer guidance and takes its negative caption from \
+                 the NAG settings, not supplied negative embeddings or prompts"
+                    .into(),
+            ));
+        }
         let count = inputs.validate(request, &resolved)?;
         if count > 64 {
             return Err(Error::Unsupported("MOSS expanded prompt-batch × image-count exceeds the native 64-output resource limit".into()));
@@ -586,7 +610,7 @@ impl MossImage {
         edit: Option<MossImageEditInputs<'_>>,
     ) -> Result<(
         MossImageAdvancedOutput,
-        Option<gen_core::PagExecutionReport>,
+        GuidanceReports,
         gen_core::generator::ExecutionIdentity,
         Option<gen_core::FamilyExecutionReport>,
         Vec<gen_core::AdapterApplyReport>,
@@ -663,10 +687,7 @@ impl MossImage {
         inputs: MossImageAdvancedInputs<'_>,
         progress: &mut dyn FnMut(Progress),
         edit: Option<MossImageEditInputs<'_>>,
-    ) -> Result<(
-        MossImageAdvancedOutput,
-        Option<gen_core::PagExecutionReport>,
-    )> {
+    ) -> Result<(MossImageAdvancedOutput, GuidanceReports)> {
         check(&request.cancel)?;
         let device_before = selected_stream_device();
         self.sources.ensure_unchanged()?;
@@ -695,7 +716,12 @@ impl MossImage {
         }
 
         // Phase 1: Conditioning.
-        let need_text = needs_prompt_encoding(inputs, resolved.acceleration, resolved.guidance);
+        let need_text = needs_prompt_encoding(
+            inputs,
+            resolved.acceleration,
+            resolved.guidance,
+            request.active_nag().is_some(),
+        );
         let (positive, negative, conditioning) = if mem_opts.stage_residency {
             if need_text {
                 progress(Progress::Loading(gen_core::LoadPhase::TextEncoder));
@@ -793,6 +819,7 @@ impl MossImage {
                     negative: &negative,
                     references,
                     use_cache: edit.use_kv_cache,
+                    nag: request.active_nag(),
                 }
                 .run(&noise, &request.cancel, progress)
             } else {
@@ -804,6 +831,7 @@ impl MossImage {
                     dataspace: dataspace
                         .as_ref()
                         .map(|(q, codes, _)| (q, codes.as_slice())),
+                    nag: request.active_nag(),
                 }
                 .run_with_seed(
                     &noise,
@@ -875,6 +903,9 @@ impl MossImage {
             .pag
             .as_ref()
             .map(|pag| pag.execution_report(actual_steps));
+        let nag_report = request
+            .active_nag()
+            .map(|nag| nag.execution_report(actual_steps));
         apply_reports.extend(adapter_reports.iter().cloned());
         #[cfg(feature = "test-support")]
         if self.sources.is_fixture() {
@@ -882,7 +913,7 @@ impl MossImage {
             // No sealed author receipt is manufactured for generated synthetic source bytes.
             state.report = None;
             state.apply_reports = apply_reports;
-            return Ok((output, pag_report));
+            return Ok((output, (pag_report, nag_report)));
         }
         let report = MossImageExecutionReport::new(MossImageExecutionData {
             execution_device: MossImageExecutionDevice::Mlx,
@@ -922,7 +953,7 @@ impl MossImage {
             state.report = Some(report);
         }
         state.apply_reports = apply_reports;
-        Ok((output, pag_report))
+        Ok((output, (pag_report, nag_report)))
     }
 
     /// Validate the request, select its immutable sources and check the structural peak (plus
@@ -977,6 +1008,20 @@ impl MossImage {
         let mut positive = Vec::new();
         let mut negative = Vec::new();
         let mut conditioning = Vec::new();
+        // One NAG negative encode per render; every prompt row reads the same caption.
+        let nag_negative = request
+            .active_nag()
+            .map(|nag| {
+                encoder
+                    .ok_or_else(|| Error::Msg("MOSS text encoder not loaded".into()))?
+                    .encode(
+                        &nag.negative_prompt,
+                        resolved.max_sequence_length,
+                        &request.cancel,
+                    )
+                    .map(|(array, _)| array)
+            })
+            .transpose()?;
         for row in 0..batch {
             check(&request.cancel)?;
             let (pos, pos_receipt) = if let Some(e) = inputs.positive {
@@ -991,7 +1036,18 @@ impl MossImage {
                     .ok_or_else(|| Error::Msg("MOSS text encoder not loaded".into()))?
                     .encode(text, resolved.max_sequence_length, &request.cancel)?
             };
-            let neg = if resolved.acceleration == MossImageAcceleration::Off
+            let neg = if let Some(array) = &nag_negative {
+                // A NAG negative: the receipt records CFG conditioning only; `nag` reports it.
+                for _ in 0..request.count {
+                    positive.push(pos.clone());
+                    negative.push(array.clone());
+                }
+                conditioning.push(MossImageConditioningReceipt {
+                    positive: pos_receipt,
+                    negative: None,
+                });
+                continue;
+            } else if resolved.acceleration == MossImageAcceleration::Off
                 && resolved.guidance != 1.0
             {
                 Some(if let Some(e) = inputs.negative {
@@ -1397,7 +1453,7 @@ impl Generator for MossImage {
         let (output, pag, execution, family_report, apply_reports) =
             self.execute_with_execution(&request, advanced, progress, edit_inputs)?;
         let mut report = gen_core::GenerationReport::from_output(GenerationOutput::from(output));
-        report.pag = pag;
+        (report.pag, report.nag) = pag;
         report.adapter_apply_reports = apply_reports;
         report.family_report = family_report;
         gen_core::generator::CompletedGeneration::new(report, execution, &self.descriptor)
@@ -1644,18 +1700,19 @@ mod cpu_tests {
                     ..Default::default()
                 };
                 assert_eq!(
-                    needs_prompt_encoding(inputs, MossImageAcceleration::Off, 1.0),
+                    needs_prompt_encoding(inputs, MossImageAcceleration::Off, 1.0, false),
                     positive.is_none()
                 );
                 assert_eq!(
-                    needs_prompt_encoding(inputs, MossImageAcceleration::Off, 2.0),
+                    needs_prompt_encoding(inputs, MossImageAcceleration::Off, 2.0, false),
                     positive.is_none() || negative.is_none()
                 );
                 assert_eq!(
                     needs_prompt_encoding(
                         inputs,
                         MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16),
-                        2.0
+                        2.0,
+                        false
                     ),
                     positive.is_none()
                 );
@@ -2109,13 +2166,17 @@ mod cpu_tests {
                     ),
                 );
                 let normal_a =
-                    edit_body_attention(&q, &k, &v, &ref_a, edit_text, false, &g, &cancel).unwrap();
+                    edit_body_attention(&q, &k, &v, &ref_a, edit_text, false, None, &g, &cancel)
+                        .unwrap();
                 let normal_b =
-                    edit_body_attention(&q, &k, &v, &ref_b, edit_text, false, &g, &cancel).unwrap();
+                    edit_body_attention(&q, &k, &v, &ref_b, edit_text, false, None, &g, &cancel)
+                        .unwrap();
                 let pert_a =
-                    edit_body_attention(&q, &k, &v, &ref_a, edit_text, true, &g, &cancel).unwrap();
+                    edit_body_attention(&q, &k, &v, &ref_a, edit_text, true, None, &g, &cancel)
+                        .unwrap();
                 let pert_b =
-                    edit_body_attention(&q, &k, &v, &ref_b, edit_text, true, &g, &cancel).unwrap();
+                    edit_body_attention(&q, &k, &v, &ref_b, edit_text, true, None, &g, &cancel)
+                        .unwrap();
                 assert_eq!(pert_a.shape(), &[1, g.heads, q_len, head_dim]);
                 assert_eq!(pert_a.dtype(), dtype);
 
@@ -2193,6 +2254,126 @@ mod review_lifecycle_tests {
             );
             assert!(state.report.is_none());
             assert!(state.renderer.is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod nag_capability_tests {
+    use super::*;
+
+    #[test]
+    fn routes_advertise_nag_with_cfg_off_and_refuse_it_with_cfg_or_pag() {
+        let request = |guidance: Option<f32>, phi: f32| GenerationRequest {
+            prompt: "a fox".into(),
+            guidance,
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blurry".into(),
+                    phi,
+                    tau: 2.5,
+                    alpha: 0.25,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let nag = gen_core_moss_image::moss_image::moss_image_nag_capability();
+        for desc in [descriptor_base(), descriptor_sft()] {
+            let caps = &desc.capabilities;
+            assert_eq!(caps.nag.as_ref(), Some(&nag), "{}", desc.id);
+            assert!(caps
+                .resolve_nag(&request(Some(1.0), 4.0))
+                .unwrap()
+                .is_some());
+            assert!(caps
+                .resolve_nag(&request(Some(1.0), 0.0))
+                .unwrap()
+                .is_none());
+            assert!(matches!(
+                caps.resolve_nag(&request(None, 4.0)),
+                Err(gen_core::Error::Msg(_))
+            ));
+            let mut with_pag = request(Some(1.0), 4.0);
+            with_pag.features.pag = Some(gen_core::PagConfig {
+                scale: 2.0,
+                ..Default::default()
+            });
+            assert!(caps.resolve_nag(&with_pag).is_err());
+        }
+    }
+
+    #[test]
+    fn turbo_nag_defaults_to_the_turbo_cfg_off_and_still_refuses_explicit_cfg() {
+        let request = |acceleration, guidance: Option<f32>| GenerationRequest {
+            prompt: "a fox".into(),
+            guidance,
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blurry".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            extensions: gen_core::FamilyExtensions {
+                moss_image: Some(gen_core::MossImageExtension::from_options(
+                    MossImageOptions {
+                        acceleration,
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for desc in [descriptor_base(), descriptor_sft()] {
+            assert_eq!(
+                desc.capabilities.nag_selected_default,
+                Some(MOSS_IMAGE_NAG_SELECTED_DEFAULT),
+                "{}",
+                desc.id
+            );
+        }
+        let sft = descriptor_sft();
+        let caps = &sft.capabilities;
+        for turbo in [
+            MossImageAcceleration::Turbo4Fp32,
+            MossImageAcceleration::Turbo4Bf16,
+            MossImageAcceleration::Turbo8Bf16,
+            MossImageAcceleration::Turbo8Fp32,
+        ] {
+            // The turbo flow's own default is CFG off, so NAG needs no `guidance`.
+            let omitted = request(turbo, None);
+            assert_eq!(
+                MossImageResolved::resolve(MossImageVariant::Sft, &omitted)
+                    .unwrap()
+                    .guidance,
+                1.0
+            );
+            assert!(caps.resolve_nag(&omitted).unwrap().is_some(), "{turbo:?}");
+            caps.validate_request(sft.id, &omitted).unwrap();
+            assert!(caps
+                .resolve_nag(&request(turbo, Some(1.0)))
+                .unwrap()
+                .is_some());
+            // An explicit CFG scale is still refused.
+            assert!(
+                matches!(
+                    caps.resolve_nag(&request(turbo, Some(3.0))),
+                    Err(gen_core::Error::Msg(_))
+                ),
+                "{turbo:?}"
+            );
+        }
+        // Ordinary sampling defaults to the published scale 3 and DMD to no guidance: both refuse.
+        for other in [
+            MossImageAcceleration::Off,
+            MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16),
+        ] {
+            assert!(matches!(
+                caps.resolve_nag(&request(other, None)),
+                Err(gen_core::Error::Msg(_))
+            ));
         }
     }
 }

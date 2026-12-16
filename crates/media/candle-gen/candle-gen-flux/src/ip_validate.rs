@@ -120,6 +120,7 @@ fn real_weight_ip_adapter() {
         // byte-identical to what this row measured before the field existed.
         preview: candle_gen::gen_core::PreviewSink::default(),
         pag: None,
+        nag: None,
         cancel: CancelFlag::new(),
     };
 

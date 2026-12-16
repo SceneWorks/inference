@@ -707,3 +707,117 @@ fn base_cfg_and_explicit_adapter_identity_match_frozen_source() {
         },
     );
 }
+
+/// NAG through the whole FLUX 3 DiT (SW-7518) in text-to-image and reference (`image_cond`)
+/// modes: a negative caption equal to the prompt reproduces the unguided velocity, a distinct one
+/// moves it, and NAG with active PAG is refused.
+#[test]
+fn nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides() {
+    cpu_process(
+        "dit_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides",
+        nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides_body,
+    );
+}
+
+fn nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides_body() {
+    use mlx_gen::gen_core::NagConfig;
+    use mlx_gen_flux3::{Flux3Nag, TextTokens};
+
+    on_cpu(|| {
+        let config = tiny_config();
+        let dit = load_dit(
+            &tiny_package().join("model.safetensors"),
+            &config,
+            Dtype::Float32,
+        )
+        .unwrap();
+        let golden = fixture("flux3_dit_golden.safetensors");
+        let text = fixture("flux3_text_golden.safetensors");
+        let tokens = text.require("short/tokens").unwrap();
+        let text_ids = text_ids(tokens.shape()[0] as usize);
+        let image_ids = ids_of(golden.require("single/image_ids").unwrap());
+        let image = golden.require("single/x").unwrap();
+        let negative_rows = tokens.shape()[0].min(3);
+        let negative = mlx_rs::ops::multiply(
+            tokens
+                .split_axis(&[negative_rows], 0)
+                .unwrap()
+                .swap_remove(0),
+            mlx_rs::array!(-0.75f32),
+        )
+        .unwrap();
+        let negative_ids = text_ids[..negative_rows as usize].to_vec();
+        let cond_width = config.dit.image_cond_in_channels as i32;
+        assert_eq!(image.shape()[1], cond_width);
+        let cond = mlx_rs::ops::add(
+            mlx_rs::ops::multiply(image, mlx_rs::array!(0.5f32)).unwrap(),
+            mlx_rs::array!(0.1f32),
+        )
+        .unwrap();
+        let cond_ids: Vec<[f32; 4]> = image_ids
+            .iter()
+            .map(|id| [1.0, id[1], id[2], id[3]])
+            .collect();
+        let nag = NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let max_diff = |a: &Array, b: &Array| {
+            a.subtract(b)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max(None)
+                .unwrap()
+                .item::<f32>()
+        };
+        for reference in [false, true] {
+            let sample = SampleTokens {
+                text: tokens,
+                text_ids: &text_ids,
+                image,
+                image_ids: &image_ids,
+                image_cond: reference.then_some((&cond, cond_ids.as_slice())),
+                timestep: scalar(golden.require("single/t").unwrap()),
+                target_timestep: Some(scalar(golden.require("single/t_ref").unwrap())),
+            };
+            let run = |negative: Option<TextTokens<'_>>, pag: Option<&[u32]>| {
+                let negatives: Vec<_> = negative.into_iter().collect();
+                dit.forward_guided(
+                    std::slice::from_ref(&sample),
+                    pag,
+                    (!negatives.is_empty()).then_some(Flux3Nag {
+                        negatives: &negatives,
+                        config: &nag,
+                    }),
+                )
+            };
+            let unguided = run(None, None).unwrap();
+            let identical = run(
+                Some(TextTokens {
+                    tokens,
+                    ids: &text_ids,
+                }),
+                None,
+            )
+            .unwrap();
+            let distinct = TextTokens {
+                tokens: &negative,
+                ids: &negative_ids,
+            };
+            let guided = run(Some(distinct), None).unwrap();
+            assert_eq!(guided.shape(), unguided.shape());
+            let drift = max_diff(&unguided, &identical);
+            assert!(
+                drift < 1e-4,
+                "reference {reference}: identical caption drifted {drift}"
+            );
+            let moved = max_diff(&unguided, &guided);
+            assert!(
+                moved > 100.0 * drift.max(f32::EPSILON),
+                "reference {reference}: a distinct caption must guide (moved {moved}, drift {drift})"
+            );
+            assert!(run(Some(distinct), Some(&[30])).is_err());
+        }
+    });
+}

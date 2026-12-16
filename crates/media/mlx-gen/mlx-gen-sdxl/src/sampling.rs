@@ -238,18 +238,8 @@ impl ResolvedSampling {
         } else {
             Some(Scheduler::from_name(scheduler_name).ok_or_else(|| invalid("unknown scheduler"))?)
         };
-        let ordinary = (crate::model::DEFAULT_STEPS, crate::model::DEFAULT_GUIDANCE);
-        let (base, defaults) = match sampler {
-            "euler_ancestral" => (SamplingRoute::Ancestral, ordinary),
-            "lcm" => (SamplingRoute::Lcm, (8, 1.0)),
-            "lightning" => (SamplingRoute::Lightning, (4, 1.0)),
-            "hyper" => (SamplingRoute::Hyper, (4, 1.0)),
-            "euler" | "heun" | "dpmpp_2m" | "dpmpp_sde" | "uni_pc" | "ddim" => (
-                SamplingRoute::Curated(Solver::from_name(sampler).expect("served solver")),
-                ordinary,
-            ),
-            _ => return Err(invalid(format!("unsupported sampler {sampler:?}"))),
-        };
+        let (base, defaults) = sampler_route(sampler)
+            .ok_or_else(|| invalid(format!("unsupported sampler {sampler:?}")))?;
         if base.is_acceleration() && scheduler.is_some() {
             return Err(invalid(format!(
                 "the {sampler:?} acceleration sampler uses its own distilled schedule and cannot honor the {scheduler_name:?} scheduler"
@@ -1094,6 +1084,30 @@ pub fn representative_recipes() -> Vec<SamplingRecipe> {
         }
     }
     recipes
+}
+
+/// The route and `(steps, guidance)` defaults a served sampler name selects; `None` for a name this
+/// route does not serve. The distilled acceleration samplers (`lcm`, `lightning`, `hyper`) default
+/// to CFG off.
+fn sampler_route(sampler: &str) -> Option<(SamplingRoute, (u32, f32))> {
+    let ordinary = (crate::model::DEFAULT_STEPS, crate::model::DEFAULT_GUIDANCE);
+    Some(match sampler {
+        "euler_ancestral" => (SamplingRoute::Ancestral, ordinary),
+        "lcm" => (SamplingRoute::Lcm, (8, 1.0)),
+        "lightning" => (SamplingRoute::Lightning, (4, 1.0)),
+        "hyper" => (SamplingRoute::Hyper, (4, 1.0)),
+        "euler" | "heun" | "dpmpp_2m" | "dpmpp_sde" | "uni_pc" | "ddim" => (
+            SamplingRoute::Curated(Solver::from_name(sampler).expect("served solver")),
+            ordinary,
+        ),
+        _ => return None,
+    })
+}
+
+/// The CFG default the request's sampler selects, from the same resolution
+/// [`ResolvedSampling::resolve`] uses; `None` for an unserved sampler (which `resolve` refuses).
+pub(crate) fn default_guidance(req: &GenerationRequest) -> Option<f32> {
+    sampler_route(req.sampler.as_deref().unwrap_or("euler_ancestral")).map(|(_, (_, g))| g)
 }
 
 #[cfg(test)]

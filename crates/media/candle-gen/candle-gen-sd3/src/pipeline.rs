@@ -102,6 +102,26 @@ impl Variant {
             Variant::Medium => Sd3Config::medium(),
         }
     }
+
+    /// Normalized Attention Guidance (SW-7519) on this variant: CFG is off at guidance `1.0`, and
+    /// NAG requires it off. The workspace is the variant's MMDiT geometry carrying a second
+    /// (negative) CLIP ++ T5 context; f32 activations bound every supported dtype.
+    pub fn nag_capability(self) -> gen_core::NagCapability {
+        let cfg = self.config();
+        let width = |value: usize| u32::try_from(value).expect("SD3.5 geometry fits u32");
+        let context = width(cfg.context_seq_len());
+        gen_core::NagCapability::new(self.default_cfg(), 1.0).with_workspace(
+            gen_core::NagWorkspace {
+                hidden_size: width(cfg.inner_dim),
+                intermediate_size: width(cfg.ff_hidden()),
+                text_embedding_width: width(cfg.joint_attention_dim),
+                max_text_tokens: context,
+                max_edit_text_tokens: context,
+                activation_element_bytes: 4,
+                image_patch_edge: width(VAE_SCALE as usize * cfg.patch_size),
+            },
+        )
+    }
 }
 
 /// VAE spatial downscale (image/8 per side) — re-exported from [`crate::vae`] for the latent geometry.
@@ -582,12 +602,14 @@ impl Pipeline {
         let mut enc = candle_gen::lock_recover(encoders);
         let cond_out = enc.encode(&req.prompt)?;
         let cond = aggregate(&self.cfg, &cond_out)?;
-        let uncond = if cfg_scale != 1.0 {
-            let neg = req.negative_prompt.as_deref().unwrap_or("");
-            let uncond_out = enc.encode(neg)?;
-            Some(aggregate(&self.cfg, &uncond_out)?)
-        } else {
-            None
+        // Active NAG (SW-7519) runs with CFG off: its negative rides the same `uncond` slot and
+        // [`DenoiseGuidance::new`] packs it into the joint attention instead of a second forward.
+        let uncond = match req.negative_conditioning_prompt(cfg_scale != 1.0) {
+            Some(neg) => {
+                let uncond_out = enc.encode(neg)?;
+                Some(aggregate(&self.cfg, &uncond_out)?)
+            }
+            None => None,
         };
         Ok((cond, uncond))
     }
@@ -655,6 +677,7 @@ impl Pipeline {
                 &cond,
                 uncond.as_ref(),
                 cfg_scale,
+                req.active_nag(),
                 steps,
                 req.scheduler_shift.unwrap_or(self.variant.shift()),
                 (lat_h, lat_w),
@@ -760,6 +783,7 @@ impl Pipeline {
                 &cond,
                 uncond.as_ref(),
                 cfg_scale,
+                req.active_nag(),
                 latent_hw,
                 seed,
                 self.device.clone(),
@@ -790,6 +814,95 @@ impl Pipeline {
         decoder.release()?;
         run.finish_rendering();
         Ok(images)
+    }
+}
+
+/// How each denoise step consumes the negative conditioning: a CFG blend over a second forward,
+/// or NAG (SW-7519) inside one forward whose text stream carries `[positive, negative]` context rows.
+enum DenoiseGuidance<'a> {
+    Cfg {
+        uncond: Option<&'a Sd3Conditioning>,
+        cfg_scale: f32,
+    },
+    Nag {
+        config: &'a gen_core::NagConfig,
+        context: Tensor,
+        positive_rows: usize,
+    },
+}
+
+impl<'a> DenoiseGuidance<'a> {
+    fn new(
+        cond: &Sd3Conditioning,
+        uncond: Option<&'a Sd3Conditioning>,
+        cfg_scale: f32,
+        nag: Option<&'a gen_core::NagConfig>,
+    ) -> Result<Self> {
+        let Some(config) = nag else {
+            return Ok(Self::Cfg { uncond, cfg_scale });
+        };
+        let negative = uncond.ok_or_else(|| {
+            candle_gen::CandleError::Msg("sd3: NAG needs the negative conditioning".into())
+        })?;
+        Ok(Self::Nag {
+            config,
+            context: Tensor::cat(&[&cond.context, &negative.context], 1)?,
+            positive_rows: cond.context.dim(1)?,
+        })
+    }
+
+    /// One velocity prediction at timestep `t`.
+    fn velocity(
+        &self,
+        transformer: &Sd3Transformer,
+        latents: &Tensor,
+        cond: &Sd3Conditioning,
+        t: &Tensor,
+        attn_scores_budget: Option<usize>,
+        cancel: &gen_core::CancelFlag,
+    ) -> Result<Tensor> {
+        match self {
+            Self::Nag {
+                config,
+                context,
+                positive_rows,
+            } => Ok(transformer.forward_guided(
+                latents,
+                context,
+                &cond.pooled,
+                t,
+                attn_scores_budget,
+                cancel,
+                Some(crate::transformer::Sd3Nag {
+                    config,
+                    positive_rows: *positive_rows,
+                }),
+            )?),
+            Self::Cfg { uncond, cfg_scale } => {
+                let v_cond = transformer.forward_with_memory(
+                    latents,
+                    &cond.context,
+                    &cond.pooled,
+                    t,
+                    attn_scores_budget,
+                    cancel,
+                )?;
+                Ok(match uncond {
+                    Some(uncond) => {
+                        let v_uncond = transformer.forward_with_memory(
+                            latents,
+                            &uncond.context,
+                            &uncond.pooled,
+                            t,
+                            attn_scores_budget,
+                            cancel,
+                        )?;
+                        (&v_uncond + ((&v_cond - &v_uncond)? * *cfg_scale as f64)?)?
+                    }
+                    None => v_cond,
+                })
+            }
+        }
     }
 }
 
@@ -833,6 +946,7 @@ pub(crate) fn render_core(
         cond,
         uncond,
         cfg_scale,
+        None,
         steps,
         shift,
         latent_hw,
@@ -859,6 +973,7 @@ pub(crate) fn render_core_with_memory(
     cond: &Sd3Conditioning,
     uncond: Option<&Sd3Conditioning>,
     cfg_scale: f32,
+    nag: Option<&gen_core::NagConfig>,
     steps: usize,
     shift: f32,
     latent_hw: (usize, usize),
@@ -876,6 +991,7 @@ pub(crate) fn render_core_with_memory(
     on_progress: &mut dyn FnMut(Progress),
     preview: &candle_gen::preview::PreviewHook<'_>,
 ) -> Result<Image> {
+    let guidance = DenoiseGuidance::new(cond, uncond, cfg_scale, nag)?;
     let (lat_h, lat_w) = latent_hw;
     let fallback_sigmas = resolve_sd3_sigmas(scheduler, steps, shift);
     let start = start_step.min(fallback_sigmas.len().saturating_sub(1));
@@ -923,28 +1039,8 @@ pub(crate) fn render_core_with_memory(
         Some(preview),
         |latents, sigma| -> Result<Tensor> {
             let t = Tensor::from_vec(vec![sigma * 1000.0], (1,), &device)?;
-            let v_cond = transformer.forward_with_memory(
-                latents,
-                &cond.context,
-                &cond.pooled,
-                &t,
-                attn_scores_budget,
-                cancel,
-            )?;
-            let v = match uncond {
-                Some(uncond) => {
-                    let v_uncond = transformer.forward_with_memory(
-                        latents,
-                        &uncond.context,
-                        &uncond.pooled,
-                        &t,
-                        attn_scores_budget,
-                        cancel,
-                    )?;
-                    (&v_uncond + ((&v_cond - &v_uncond)? * cfg_scale as f64)?)?
-                }
-                None => v_cond,
-            };
+            let v =
+                guidance.velocity(transformer, latents, cond, &t, attn_scores_budget, cancel)?;
             Ok(v.to_dtype(latents.dtype())?)
         },
     )?;
@@ -968,6 +1064,7 @@ fn denoise_latents(
     cond: &Sd3Conditioning,
     uncond: Option<&Sd3Conditioning>,
     cfg_scale: f32,
+    nag: Option<&gen_core::NagConfig>,
     latent_hw: (usize, usize),
     seed: u64,
     device: Device,
@@ -979,6 +1076,7 @@ fn denoise_latents(
     on_progress: &mut dyn FnMut(Progress),
     preview: &candle_gen::preview::PreviewHook<'_>,
 ) -> Result<Tensor> {
+    let guidance = DenoiseGuidance::new(cond, uncond, cfg_scale, nag)?;
     let (lat_h, lat_w) = latent_hw;
     let run_sigmas = run.plan().denoise_sigmas();
     let spans = run.plan().denoise_spans();
@@ -1010,28 +1108,8 @@ fn denoise_latents(
         Some(preview),
         |latents, sigma| -> Result<Tensor> {
             let t = Tensor::from_vec(vec![sigma * 1000.0], (1,), &device)?;
-            let v_cond = transformer.forward_with_memory(
-                latents,
-                &cond.context,
-                &cond.pooled,
-                &t,
-                attn_scores_budget,
-                cancel,
-            )?;
-            let v = match uncond {
-                Some(uncond) => {
-                    let v_uncond = transformer.forward_with_memory(
-                        latents,
-                        &uncond.context,
-                        &uncond.pooled,
-                        &t,
-                        attn_scores_budget,
-                        cancel,
-                    )?;
-                    (&v_uncond + ((&v_cond - &v_uncond)? * cfg_scale as f64)?)?
-                }
-                None => v_cond,
-            };
+            let v =
+                guidance.velocity(transformer, latents, cond, &t, attn_scores_budget, cancel)?;
             Ok(v.to_dtype(latents.dtype())?)
         },
     )?;
@@ -1504,6 +1582,7 @@ mod tests {
                 &cond,
                 None,
                 1.0,
+                None,
                 (lat, lat),
                 plan.base_seed(),
                 device.clone(),
@@ -1974,6 +2053,7 @@ mod tests {
             &cond,
             None,
             1.0,
+            None,
             (lat, lat),
             7,
             device.clone(),

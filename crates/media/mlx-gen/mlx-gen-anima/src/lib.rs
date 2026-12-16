@@ -69,7 +69,7 @@ pub use text_encoder::AnimaQwen3;
 pub use training::{
     trainer_descriptor_aesthetic, trainer_descriptor_base, trainer_descriptor_turbo, AnimaTrainer,
 };
-pub use transformer::CosmosDiT;
+pub use transformer::{AnimaNag, CosmosDiT};
 pub use vae::{load_vae, QwenVae};
 
 /// sc-16209 Apple-Silicon warm sweep: Anima Base q8 peaked below 7.67 GiB at 1024².

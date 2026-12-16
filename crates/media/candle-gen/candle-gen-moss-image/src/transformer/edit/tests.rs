@@ -255,6 +255,7 @@ fn sampler_precision(f: &Value, device: &Device, fp32: bool) {
             references: &refs,
             use_cache: true,
             images_per_prompt: 1,
+            nag: None,
         };
         crate::edit::SAMPLING_TRACE.with(|t| *t.borrow_mut() = Some(Vec::new()));
         let output = sampling
@@ -441,6 +442,7 @@ fn request_local_lifecycle(f: &Value, device: &Device) {
                     references: &references,
                     use_cache,
                     images_per_prompt: 1,
+                    nag: None,
                 }
                 .run(&noise, cancel, progress)
             };
@@ -483,6 +485,7 @@ fn request_local_lifecycle(f: &Value, device: &Device) {
                 references: &references,
                 use_cache: true,
                 images_per_prompt: 1,
+                nag: None,
             }
             .run(&noise, &CancelFlag::new(), &mut |_| {})
             .is_err());
@@ -547,6 +550,7 @@ fn request_local_lifecycle(f: &Value, device: &Device) {
                         references: &refs,
                         use_cache: true,
                         images_per_prompt: 1,
+                        nag: None,
                     }
                     .run(&hidden, &CancelFlag::new(), &mut |_| {})
                     .unwrap(),
@@ -696,6 +700,7 @@ fn run(device: &Device) {
             references: refs,
             use_cache: true,
             images_per_prompt: 1,
+            nag: None,
         };
         let mut steps = Vec::new();
         let sampled = sampling
@@ -860,4 +865,209 @@ fn frozen_edit_strict_f32_sampler_cuda() {
     );
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::edit::tests::frozen_edit_strict_f32_sampler_cuda");
+}
+
+/// NAG through the tiny MOSS DiT (checked-in synthetic weights), text-to-image and edit. A negative
+/// caption equal to the positive one reproduces the ordinary forward, which needs the edit
+/// reference keys to reach the negative branch exactly as the positive one; a different negative,
+/// shorter or longer, moves the output; inactive settings never reach attention.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn nag_guides_video_rows_and_shares_references_with_both_branches() {
+    let device = Device::Cpu;
+    let f = multi_fixture();
+    let model = model(&f, &device, true);
+    let input = &f["inputs"];
+    let hidden = array(&input["hidden_states"], &device)
+        .to_dtype(DType::F32)
+        .unwrap();
+    let positive = masked(&input["positive"], &input["positive_mask"], &device)
+        .to_dtype(DType::F32)
+        .unwrap();
+    let shorter = masked(&input["negative"], &input["negative_mask"], &device)
+        .to_dtype(DType::F32)
+        .unwrap();
+    let longer = Tensor::cat(&[&shorter, &shorter], 1).unwrap();
+    let references: Vec<_> = input["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| array(v, &device).to_dtype(DType::F32).unwrap())
+        .collect();
+    let cancel = CancelFlag::new();
+    let config = candle_gen::gen_core::NagConfig {
+        negative_prompt: "blurry".into(),
+        phi: 4.0,
+        tau: 2.5,
+        alpha: 0.25,
+    };
+    let off = candle_gen::gen_core::NagConfig {
+        phi: 0.0,
+        ..config.clone()
+    };
+    let cache = model.prepare_edit_cache(&references, &cancel).unwrap();
+    let edit = |cached: bool| crate::transformer::EditConditioning {
+        context: &positive,
+        references: &references,
+        cache: cached.then_some(&cache),
+    };
+    for mode in ["t2i", "edit", "edit-cached"] {
+        let forward = |negative: Option<(&Tensor, &candle_gen::gen_core::NagConfig)>| match (
+            mode, negative,
+        ) {
+            ("t2i", None) => model.forward(
+                &hidden,
+                500.0,
+                &positive,
+                &vec![1; positive.dim(1)?],
+                &[],
+                &cancel,
+            ),
+            ("t2i", Some((n, c))) => model.forward_nag(
+                &hidden,
+                500.0,
+                &positive,
+                crate::transformer::NagText {
+                    negative: n,
+                    config: c,
+                },
+                &cancel,
+            ),
+            (_, None) => model.forward_edit(&hidden, 0.73, edit(mode == "edit-cached"), &cancel),
+            (_, Some((n, c))) => model.forward_edit_nag(
+                &hidden,
+                0.73,
+                edit(mode == "edit-cached"),
+                crate::transformer::NagText {
+                    negative: n,
+                    config: c,
+                },
+                &cancel,
+            ),
+        };
+        let ordinary = forward(None).unwrap();
+        let mirrored = forward(Some((&positive, &config))).unwrap();
+        assert_eq!(mirrored.dims(), ordinary.dims());
+        let d = delta(&mirrored, &ordinary);
+        assert!(d < 1e-4, "{mode}: mirrored negative moved output by {d}");
+        for negative in [&shorter, &longer] {
+            let guided = forward(Some((negative, &config))).unwrap();
+            assert!(values(&guided).iter().all(|v| v.is_finite()));
+            let moved = delta(&guided, &ordinary);
+            assert!(
+                moved > 1e3 * d.max(f32::EPSILON),
+                "{mode}: NAG moved the output by only {moved}"
+            );
+        }
+        assert!(
+            forward(Some((&shorter, &off))).is_err(),
+            "{mode}: inactive NAG reached attention"
+        );
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED transformer::edit::tests::nag_guides_video_rows_and_shares_references_with_both_branches"
+    );
+}
+
+/// The private MOSS edit-body PAG split this crate carried before SW-F405, kept verbatim as the
+/// oracle of the shared [`AttnPerturbation::PagSpan`] route that replaced it.
+fn retired_edit_body_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    reference: &(Tensor, Tensor),
+    text: usize,
+    perturb_video: bool,
+    nag: Option<AttnNag<'_>>,
+) -> Result<Tensor> {
+    let seq_len = v.dim(2)?;
+    if text > seq_len {
+        return Err(CandleError::Msg(
+            "MOSS edit body text length exceeds sequence length".into(),
+        ));
+    }
+    let video_len = seq_len - text;
+    let insert = |body: &Tensor, ref_part: &Tensor| -> Result<Tensor> {
+        Ok(Tensor::cat(
+            &[
+                &body.narrow(2, 0, text)?,
+                ref_part,
+                &body.narrow(2, text, body.dim(2)? - text)?,
+            ],
+            2,
+        )?)
+    };
+    let k_all = insert(k, &reference.0)?;
+    let v_all = insert(v, &reference.1)?;
+    if let Some(nag) = nag {
+        return nag_heads_attention(q, &k_all, &v_all, nag);
+    }
+    if !perturb_video {
+        return attention(q, &k_all, &v_all);
+    }
+    let v_video = v.narrow(2, text, video_len)?;
+    if text == 0 {
+        return Ok(v_video.contiguous()?);
+    }
+    let q_text = q.narrow(2, 0, text)?;
+    let attn_text = attention(&q_text, &k_all, &v_all)?;
+    Ok(Tensor::cat(&[&attn_text, &v_video], 2)?)
+}
+
+/// Edit body queries `[text, video]` over `[text, reference, video]` keys: the shared span (value
+/// rows past the key-only reference rows) is bit-identical to the retired private split, perturbed
+/// or not, for every text length including none and all, in BF16 and F32.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn shared_pag_span_is_bit_identical_to_the_retired_private_edit_split() {
+    const HEADS: usize = 3;
+    const WIDTH: usize = 8;
+    const SEQ: usize = 7;
+    let bits = |x: &Tensor| -> Vec<u32> {
+        x.to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    };
+    for dtype in [DType::BF16, DType::F32] {
+        let make = |seq: usize, offset: usize| {
+            let values: Vec<f32> = (0..2 * HEADS * seq * WIDTH)
+                .map(|i| (((i * 11 + offset) % 31) as f32 - 15.) / 16.)
+                .collect();
+            Tensor::from_vec(values, (2, HEADS, seq, WIDTH), &Device::Cpu)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap()
+        };
+        let (q, k, v) = (make(SEQ, 1), make(SEQ, 5), make(SEQ, 9));
+        let reference = (make(5, 13), make(5, 17));
+        for text in [0, 3, SEQ] {
+            for perturb in [false, true] {
+                let retired =
+                    retired_edit_body_attention(&q, &k, &v, &reference, text, perturb, None)
+                        .unwrap();
+                let shared = __model_proof_output!(edit_body_attention(
+                    &q, &k, &v, &reference, text, perturb, None
+                ))
+                .unwrap();
+                let case = format!("{dtype:?} text {text} perturb {perturb}");
+                assert_eq!(retired.dims(), shared.dims(), "{case}");
+                assert_eq!(retired.dtype(), shared.dtype(), "{case}");
+                assert_eq!(bits(&retired), bits(&shared), "{case}");
+            }
+        }
+        assert!(edit_body_attention(&q, &k, &v, &reference, SEQ + 1, true, None).is_err());
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED transformer::edit::tests::shared_pag_span_is_bit_identical_to_the_retired_private_edit_split"
+    );
 }

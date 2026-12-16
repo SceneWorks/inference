@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use candle_gen::candle_core::{DType, Device, DeviceLocation, Tensor};
 use candle_gen::candle_nn::VarBuilder;
-use candle_gen::Result;
+use candle_gen::{CandleError, Result};
 
 use crate::adapt::AdaptLinear;
 use crate::config::DitConfig;
@@ -301,6 +301,40 @@ impl AdaLayerNorm {
     }
 }
 
+/// The NAG negative caption of a render: the conditioner output for the negative prompt,
+/// `[1 or B, 512, text_embed_dim]`, and its resolved controls. Only the DiT text cross-attention
+/// reads it; self-attention, the timestep/adaLN path and the conditioner never do.
+#[derive(Clone, Debug)]
+pub struct AnimaNag {
+    negative: Tensor,
+    config: candle_gen::gen_core::NagConfig,
+}
+
+impl AnimaNag {
+    pub fn new(negative: Tensor, config: candle_gen::gen_core::NagConfig) -> Self {
+        Self { negative, config }
+    }
+
+    pub fn config(&self) -> &candle_gen::gen_core::NagConfig {
+        &self.config
+    }
+
+    /// The negative caption for a call of `batch` samples. One encoded prompt serves every sample.
+    fn rows(&self, batch: usize) -> Result<Tensor> {
+        let (rows, len, dim) = self.negative.dims3()?;
+        match rows {
+            _ if rows == batch => Ok(self.negative.clone()),
+            1 => Ok(self
+                .negative
+                .broadcast_as((batch, len, dim))?
+                .contiguous()?),
+            _ => Err(CandleError::Msg(format!(
+                "anima NAG: {rows} negative caption rows for a batch of {batch}"
+            ))),
+        }
+    }
+}
+
 /// `CosmosAttention` — self (attn1: q/k/v from hidden, RoPE) or cross (attn2: q from hidden, k/v from
 /// text, no RoPE). Per-head q/k RMSNorm; heads == kv_heads (no GQA repeat for Anima).
 struct Attention {
@@ -342,6 +376,61 @@ impl Attention {
         rope: Option<(&Tensor, &Tensor)>,
         scores_budget: usize,
     ) -> Result<Tensor> {
+        let (b, sq, _) = hidden.dims3()?;
+        let (q, k, v) = self.project(hidden, encoder, rope)?;
+        let o = crate::nn::sdpa_with_budget(&q, &k, &v, self.scale, None, scores_budget)?;
+        let o = o
+            .transpose(1, 2)?
+            .reshape((b, sq, self.heads * self.head_dim))?;
+        Ok(self.to_out.forward(&o)?)
+    }
+
+    /// The text cross-attention with Normalized Attention Guidance: the keys and values are the
+    /// positive caption followed by the negative caption ([`AnimaNag`]), the queries are computed once,
+    /// and the shared [`candle_gen::attention::attend_nag`] op guides the latent rows. Without
+    /// `nag` this is [`Self::forward`].
+    fn forward_cross_nag(
+        &self,
+        hidden: &Tensor,
+        encoder: &Tensor,
+        nag: Option<&AnimaNag>,
+        scores_budget: usize,
+    ) -> Result<Tensor> {
+        let Some(nag) = nag else {
+            return self.forward(hidden, Some(encoder), None, scores_budget);
+        };
+        use candle_gen::attention::{
+            attend_nag, attention_budget_from_usize, AttnInputs, AttnPolicy,
+        };
+        let (b, sq, _) = hidden.dims3()?;
+        let positive = encoder.dim(1)?;
+        let negative = nag.rows(b)?;
+        let text = Tensor::cat(&[encoder, &negative.to_dtype(encoder.dtype())?], 1)?;
+        let (q, k, v) = self.project(hidden, Some(&text), None)?;
+        let layout = candle_gen::gen_core::nag::NagLayout::cross(sq, positive, negative.dim(1)?)
+            .map_err(|err| CandleError::Msg(err.to_string()))?;
+        let mut policy =
+            AttnPolicy::dense().with_budget(attention_budget_from_usize(scores_budget));
+        policy.scale = candle_gen::gen_core::attention::AttnScale::Explicit(self.scale as f32);
+        let inputs = AttnInputs::new(&q, &k, &v).with_nag(candle_gen::gen_core::nag::AttnNag {
+            layout: &layout,
+            config: &nag.config,
+        });
+        let o = attend_nag("anima", inputs, policy)?;
+        let o = o
+            .transpose(1, 2)?
+            .reshape((b, sq, self.heads * self.head_dim))?;
+        Ok(self.to_out.forward(&o)?)
+    }
+
+    /// The per-head normalized `[B, heads, S, head_dim]` query, key and value of one call: keys and
+    /// values from `encoder` (cross-attention) or from `hidden` (self-attention, with RoPE).
+    fn project(
+        &self,
+        hidden: &Tensor,
+        encoder: Option<&Tensor>,
+        rope: Option<(&Tensor, &Tensor)>,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
         let (b, sq, _) = hidden.dims3()?;
         let kv_src = encoder.unwrap_or(hidden);
         let sk = kv_src.dim(1)?;
@@ -390,11 +479,7 @@ impl Attention {
         let q = q.transpose(1, 2)?.contiguous()?;
         let k = k.transpose(1, 2)?.contiguous()?;
         let v = v.transpose(1, 2)?.contiguous()?;
-        let o = crate::nn::sdpa_with_budget(&q, &k, &v, self.scale, None, scores_budget)?;
-        let o = o
-            .transpose(1, 2)?
-            .reshape((b, sq, self.heads * self.head_dim))?;
-        Ok(self.to_out.forward(&o)?)
+        Ok((q, k, v))
     }
 
     fn prepare_training(&mut self, cross: bool) -> Result<()> {
@@ -547,6 +632,7 @@ impl Block {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
         hidden: &Tensor,
@@ -555,6 +641,7 @@ impl Block {
         temb: &Tensor,
         rope: (&Tensor, &Tensor),
         scores_budget: usize,
+        nag: Option<&AnimaNag>,
     ) -> Result<Tensor> {
         // 1. self attention (RoPE)
         let (normed, gate) = self.norm1.forward(hidden, embedded, temb)?;
@@ -569,7 +656,7 @@ impl Block {
         let (normed, gate) = self.norm2.forward(&hidden, embedded, temb)?;
         let attn = self
             .attn2
-            .forward(&normed, Some(encoder), None, scores_budget)?;
+            .forward_cross_nag(&normed, encoder, nag, scores_budget)?;
         let hidden = (hidden + gate.broadcast_mul(&attn)?)?;
         // 3. feed forward
         let (normed, gate) = self.norm3.forward(&hidden, embedded, temb)?;
@@ -902,6 +989,32 @@ impl CosmosDiT {
         attn_scores_budget: Option<usize>,
         cancel: &candle_gen::gen_core::CancelFlag,
     ) -> Result<Tensor> {
+        self.forward_prepared_with_memory_nag(
+            latents,
+            sigma,
+            encoder,
+            dtype,
+            prepared,
+            attn_scores_budget,
+            cancel,
+            None,
+        )
+    }
+
+    /// [`Self::forward_prepared_with_memory`] with the NAG negative caption bound on every block's
+    /// text cross-attention.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_prepared_with_memory_nag(
+        &self,
+        latents: &Tensor,
+        sigma: &Tensor,
+        encoder: &Tensor,
+        dtype: DType,
+        prepared: &PreparedRope,
+        attn_scores_budget: Option<usize>,
+        cancel: &candle_gen::gen_core::CancelFlag,
+        nag: Option<&AnimaNag>,
+    ) -> Result<Tensor> {
         let scores_budget = attn_scores_budget.unwrap_or(candle_gen::ATTN_SCORES_BUDGET);
         prepared
             .request
@@ -957,6 +1070,7 @@ impl CosmosDiT {
                         &temb,
                         (&prepared.rope.cos, &prepared.rope.sin),
                         scores_budget,
+                        nag,
                     )
                 },
             )?;
@@ -971,6 +1085,7 @@ impl CosmosDiT {
                     &temb,
                     (&prepared.rope.cos, &prepared.rope.sin),
                     scores_budget,
+                    nag,
                 )?;
             }
             hidden
@@ -1076,6 +1191,7 @@ impl CosmosDiT {
                         &state[3],
                         (rope_cos, rope_sin),
                         candle_gen::ATTN_SCORES_BUDGET,
+                        None,
                     )
                     .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
                 Ok(vec![
@@ -1298,10 +1414,8 @@ mod tests {
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::packed_dit_linear_loads_and_forwards_on_cpu");
     }
 
-    #[test]
-    #[ignore = "model inference; explicit model-proof workflow"]
-    fn resident_vs_optimized_streamed_dit_and_chunked_attention_parity() {
-        let dev = Device::Cpu;
+    /// A tiny two-block Cosmos DiT config and deterministic weights for every key it loads.
+    fn tiny_dit_weights(dev: &Device) -> (DitConfig, HashMap<String, Tensor>) {
         let cfg = DitConfig {
             in_channels: 4,
             out_channels: 4,
@@ -1339,7 +1453,7 @@ mod tests {
                 .collect();
             weights.insert(
                 k.to_string(),
-                Tensor::from_vec(vals, shape.to_vec(), &dev).unwrap(),
+                Tensor::from_vec(vals, shape.to_vec(), dev).unwrap(),
             );
         };
         put("x_embedder.proj.1.weight", &[h, patch_in], 1);
@@ -1380,6 +1494,14 @@ mod tests {
         put("final_layer.adaln_modulation.2.weight", &[2 * h, lora], 91);
         put("final_layer.linear.weight", &[proj_out, h], 92);
 
+        (cfg, weights)
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_vs_optimized_streamed_dit_and_chunked_attention_parity() {
+        let dev = Device::Cpu;
+        let (cfg, weights) = tiny_dit_weights(&dev);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("anima_tiny.safetensors");
         candle_gen::candle_core::safetensors::save(&weights, &path).unwrap();
@@ -1423,6 +1545,125 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity");
+    }
+
+    fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
+        (a - b)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap()
+    }
+
+    /// NAG guides only the DiT text cross-attention: a two-branch oracle per cross-attention, NAG off
+    /// is the ordinary forward, a negative caption equal to the positive one reproduces the unguided
+    /// trunk (so self-attention, the MLP and the adaLN path are untouched), and one negative caption
+    /// serves a batch.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_guides_only_the_dit_text_cross_attention() {
+        let dev = Device::Cpu;
+        let (cfg, weights) = tiny_dit_weights(&dev);
+        let vb = VarBuilder::from_tensors(weights, DType::F32, &dev);
+        let dit = CosmosDiT::new(&vb, cfg).unwrap();
+        // alpha = 1 with a tau that never clips: guided = (1 + phi) * positive - phi * negative.
+        let config = candle_gen::gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            phi: 0.5,
+            tau: 20.0,
+            alpha: 1.0,
+        };
+        let budget = candle_gen::ATTN_SCORES_BUDGET;
+
+        let attn = &dit.blocks[0].attn2;
+        let hidden = Tensor::randn(0f32, 0.5f32, (1, 4, cfg.hidden_size()), &dev).unwrap();
+        let encoder = Tensor::randn(0f32, 0.5f32, (1, 6, 16), &dev).unwrap();
+        let negative = Tensor::randn(0f32, 0.5f32, (1, 5, 16), &dev).unwrap();
+        let nag = AnimaNag::new(negative.clone(), config.clone());
+        let positive_only =
+            __model_proof_output!(attn.forward(&hidden, Some(&encoder), None, budget)).unwrap();
+        let negative_only = attn
+            .forward(&hidden, Some(&negative), None, budget)
+            .unwrap();
+        let guided =
+            __model_proof_output!(attn.forward_cross_nag(&hidden, &encoder, Some(&nag), budget))
+                .unwrap();
+        let oracle = ((&positive_only * 1.5).unwrap() - (&negative_only * 0.5).unwrap()).unwrap();
+        assert!(max_abs_diff(&guided, &oracle) < 1e-4, "two-branch oracle");
+        assert!(max_abs_diff(&guided, &positive_only) > 1e-3, "NAG moves it");
+        let off = attn
+            .forward_cross_nag(&hidden, &encoder, None, budget)
+            .unwrap();
+        assert_eq!(max_abs_diff(&off, &positive_only), 0.0);
+
+        // The whole trunk.
+        let latents = Tensor::randn(0f32, 0.5f32, (1, 4, 1, 4, 4), &dev).unwrap();
+        let sigma = Tensor::full(0.5f32, 1, &dev).unwrap();
+        let prepared = dit.prepare_rope(&latents).unwrap();
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let run = |nag: Option<&AnimaNag>| {
+            dit.forward_prepared_with_memory_nag(
+                &latents,
+                &sigma,
+                &encoder,
+                DType::F32,
+                &prepared,
+                None,
+                &cancel,
+                nag,
+            )
+            .unwrap()
+        };
+        let unguided = dit
+            .forward_prepared(&latents, &sigma, &encoder, DType::F32, &prepared)
+            .unwrap();
+        assert_eq!(max_abs_diff(&run(None), &unguided), 0.0, "NAG off");
+        let on = __model_proof_output!(dit.forward_prepared_with_memory_nag(
+            &latents,
+            &sigma,
+            &encoder,
+            DType::F32,
+            &prepared,
+            None,
+            &cancel,
+            Some(&nag),
+        ))
+        .unwrap();
+        assert!(max_abs_diff(&on, &unguided) > 1e-4, "NAG moves the trunk");
+        let same = AnimaNag::new(encoder.clone(), config.clone());
+        assert!(
+            max_abs_diff(&run(Some(&same)), &unguided) < 1e-4,
+            "neutral negative"
+        );
+
+        // One negative caption serves every sample of a batch.
+        let batch_latents =
+            Tensor::cat(&[&latents, &latents.affine(0.5, 0.1).unwrap()], 0).unwrap();
+        let batch_sigma = Tensor::full(0.5f32, 2, &dev).unwrap();
+        let batch_encoder = Tensor::cat(&[&encoder, &encoder], 0).unwrap();
+        let batch_prepared = dit.prepare_rope(&batch_latents).unwrap();
+        let batched = dit
+            .forward_prepared_with_memory_nag(
+                &batch_latents,
+                &batch_sigma,
+                &batch_encoder,
+                DType::F32,
+                &batch_prepared,
+                None,
+                &cancel,
+                Some(&nag),
+            )
+            .unwrap();
+        assert!(
+            max_abs_diff(&batched.narrow(0, 0, 1).unwrap(), &on) < 1e-5,
+            "batched sample"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::nag_guides_only_the_dit_text_cross_attention");
     }
 }
 

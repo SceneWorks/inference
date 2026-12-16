@@ -35,7 +35,8 @@ use std::path::Path;
 
 use crate::config::{ChromaTransformerConfig, ChromaVariant, DEFAULT_SAMPLER, HEUN_SAMPLER};
 use crate::loader;
-use crate::transformer::{ChromaTransformer, RopeTable};
+use crate::transformer::{ChromaNag, ChromaTransformer, RopeTable};
+use mlx_gen::gen_core::NagConfig;
 
 /// The strict heavy loader installs these adapters in order after quantization.
 fn applied_adapter_controls(spec: &LoadSpec) -> Vec<(usize, mlx_gen::runtime::AdapterKind, f32)> {
@@ -564,7 +565,8 @@ impl Chroma {
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Array> {
         self.with_parts(|tok, t5, tr, _| {
-            let encoded = encode_cfg(tok, t5, prompt, negative, guidance, None, cancel)?;
+            let negative = (guidance > 1.0).then_some(negative);
+            let encoded = encode_cfg(tok, t5, prompt, negative, None, cancel)?;
             self.denoise_prepared(
                 tr,
                 &encoded,
@@ -669,11 +671,27 @@ impl Chroma {
         cancel: &CancelFlag,
         attention: AttentionPlan<'_>,
         window: Option<usize>,
+        nag: Option<&NagConfig>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Array> {
         let _compile_glue = crate::transformer::CompileGlueGuard::enable();
         let (pos_embeds, pos_mask) = (&encoded.pos_embeds, &encoded.pos_mask);
         let txt_ids_pos = zero_text_ids(pos_embeds.shape()[1] as usize);
+        // NAG (SW-7519): one forward over `[positive caption, image, negative caption]`; the text
+        // stream carries both captions and true CFG is off.
+        let nag_text = match (nag, &encoded.neg) {
+            (Some(config), Some((neg_embeds, neg_mask))) => Some((
+                config,
+                concatenate_axis(&[pos_embeds, neg_embeds], 1)?,
+                neg_mask,
+            )),
+            (Some(_), None) => {
+                return Err(Error::Msg(
+                    "chroma: NAG needs the negative caption encoding".into(),
+                ))
+            }
+            (None, _) => None,
+        };
         #[allow(clippy::type_complexity)]
         let build_phase_ctx =
             |w: u32,
@@ -683,6 +701,21 @@ impl Chroma {
                 let w2 = (w / 16) as usize;
                 let si = (h2 * w2) as i32;
                 let img_ids = latent_image_ids(h2, w2);
+                if let Some((_, _, neg_mask)) = &nag_text {
+                    return Ok((
+                        tr.build_rope_table(
+                            &txt_ids_pos,
+                            &concatenate_axis(
+                                &[&img_ids, &zero_text_ids(neg_mask.shape()[1] as usize)],
+                                0,
+                            )?,
+                        )?,
+                        ChromaTransformer::attention_mask2d(Some(&nag_full_mask(
+                            pos_mask, si, neg_mask,
+                        )?))?,
+                        None,
+                    ));
+                }
                 let mask_pos = Self::full_mask(pos_mask, si)?;
                 let rope_pos = tr.build_rope_table(&txt_ids_pos, &img_ids)?;
                 let mask_pos2d = ChromaTransformer::attention_mask2d(Some(&mask_pos))?;
@@ -732,6 +765,21 @@ impl Chroma {
             };
             let ts = Array::from_slice(&[sigma], &[1]);
             let pooled = tr.pooled_temb(&ts)?;
+            if let Some((config, text, _)) = &nag_text {
+                return tr.forward_guided(
+                    latents,
+                    text,
+                    &pooled,
+                    rope_pos,
+                    mask_pos2d.as_ref(),
+                    attention,
+                    window,
+                    Some(ChromaNag {
+                        config,
+                        positive_rows: pos_embeds.shape()[1],
+                    }),
+                );
+            }
             let pos = tr.forward_prepared(
                 latents,
                 pos_embeds,
@@ -986,7 +1034,7 @@ pub(crate) struct ChromaEncoded {
     neg: Option<(Array, Array)>,
 }
 
-/// Encode the positive (and, for `guidance > 1`, the negative) prompt into [`ChromaEncoded`] — the
+/// Encode the positive (and, when a pass reads it, the negative) prompt into [`ChromaEncoded`] — the
 /// phase-A body shared by the production `generate` (its residency phase-A closure) and the public
 /// parity helpers via [`Chroma::denoise_with_schedule`]. Seed-independent, so hoisting it out of the
 /// per-image loop (as `generate` now does) is byte-identical to the pre-seam per-image re-encode.
@@ -994,25 +1042,34 @@ fn encode_cfg(
     tok: &TextTokenizer,
     t5: &T5TextEncoder,
     prompt: &str,
-    negative: &str,
-    guidance: f32,
+    negative: Option<&str>,
     window: Option<usize>,
     cancel: &CancelFlag,
 ) -> Result<ChromaEncoded> {
     let (pos_embeds, pos_mask) =
         crate::text::encode_prompt_windowed(tok, t5, prompt, window, cancel)?;
-    let neg = if guidance > 1.0 {
-        Some(crate::text::encode_prompt_windowed(
-            tok, t5, negative, window, cancel,
-        )?)
-    } else {
-        None
-    };
+    let neg = negative
+        .map(|negative| crate::text::encode_prompt_windowed(tok, t5, negative, window, cancel))
+        .transpose()?;
     Ok(ChromaEncoded {
         pos_embeds,
         pos_mask,
         neg,
     })
+}
+
+/// The packed NAG mask `[1, Lp + Si + Ln]` (0/1): positive caption mask ++ image ones ++ negative
+/// caption mask, in the row order of the packed joint attention (SW-7519).
+pub(crate) fn nag_full_mask(pos_mask: &Array, image_seq: i32, neg_mask: &Array) -> Result<Array> {
+    let ones = Array::ones::<f32>(&[1, image_seq])?;
+    Ok(concatenate_axis(
+        &[
+            &pos_mask.as_dtype(mlx_rs::Dtype::Float32)?,
+            &ones,
+            &neg_mask.as_dtype(mlx_rs::Dtype::Float32)?,
+        ],
+        1,
+    )?)
 }
 
 fn build_schedule_for(
@@ -1191,6 +1248,11 @@ impl Generator for Chroma {
             self.generate_planned_with_observer(req, plan, execution, observer, on_progress)?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
         report.low_res_start = plan.low_res_start_execution_report("bf16", 2, "base_dit")?;
+        report.nag = self
+            .descriptor
+            .capabilities
+            .resolve_nag(req)?
+            .map(|nag| nag.execution_report(plan.executed_steps() as u32));
         Ok(report)
     }
 
@@ -1280,7 +1342,9 @@ impl Chroma {
         self.validate_impl(req)?;
         let guidance = plan.guidance();
         mlx_gen::image_execution::scalar("chroma.guidance", guidance);
-        let negative = req.negative_prompt.as_deref().unwrap_or("").to_string();
+        // Active NAG (SW-7519) runs with true CFG off and reads its own negative caption.
+        let nag = req.active_nag();
+        let negative = req.negative_conditioning_prompt(guidance > 1.0);
         let base_seed = plan.base_seed();
 
         let rung_plan = self.rung_plan(req)?;
@@ -1324,8 +1388,7 @@ impl Chroma {
                         &text.tokenizer,
                         &text.t5,
                         &req.prompt,
-                        &negative,
-                        guidance,
+                        negative,
                         rung_plan.text_encoder_window(),
                         &req.cancel,
                     )
@@ -1335,8 +1398,7 @@ impl Chroma {
                             &text.tokenizer,
                             &text.t5,
                             &req.prompt,
-                            &negative,
-                            guidance,
+                            negative,
                             rung_plan.text_encoder_window(),
                             &req.cancel,
                         )
@@ -1389,6 +1451,7 @@ impl Chroma {
                             &req.cancel,
                             attention,
                             rung_plan.dit_window(),
+                            nag,
                             on_progress,
                         )?;
                         mlx_gen::exec_policy::materialize(&final_latents)?;
@@ -1571,6 +1634,50 @@ mod tests {
     use super::*;
     use mlx_gen::gen_core;
     use std::cell::Cell;
+
+    /// SW-7519: every Chroma route advertises NAG from one declared capability; CFG must be off.
+    #[test]
+    fn nag_capability_requires_true_cfg_off_and_drives_validation() {
+        for variant in [ChromaVariant::Hd, ChromaVariant::Base, ChromaVariant::Flash] {
+            let caps = variant.descriptor().capabilities;
+            let capability = caps.nag.expect("chroma advertises NAG");
+            assert_eq!(capability, crate::config::nag_capability(variant));
+            assert_eq!(capability.cfg_off_guidance, 1.0);
+            assert!(capability.workspace.is_some_and(|w| w.is_valid()));
+            let request = |true_cfg: Option<f32>, phi: f32| GenerationRequest {
+                prompt: "a lighthouse".into(),
+                true_cfg,
+                features: gen_core::FeatureParams {
+                    nag: Some(gen_core::NagConfig {
+                        negative_prompt: "blurry".into(),
+                        phi,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert!(validate_request_for_variant(variant, &request(Some(1.0), 4.0)).is_ok());
+            assert!(validate_request_for_variant(variant, &request(Some(4.0), 4.0)).is_err());
+            assert_eq!(
+                validate_request_for_variant(variant, &request(None, 4.0)).is_ok(),
+                variant == ChromaVariant::Flash
+            );
+            let off = request(Some(4.0), 0.0);
+            assert!(validate_request_for_variant(variant, &off).is_ok());
+            assert!(caps.resolve_nag(&off).unwrap().is_none());
+            assert!(off.negative_conditioning_prompt(false).is_none());
+        }
+    }
+
+    /// The packed NAG mask is the positive caption mask, image ones, then the negative caption mask.
+    #[test]
+    fn nag_full_mask_follows_the_packed_row_order() {
+        let pos = Array::from_slice(&[1f32, 0.], &[1, 2]);
+        let neg = Array::from_slice(&[1f32, 1., 0.], &[1, 3]);
+        let mask = nag_full_mask(&pos, 2, &neg).unwrap();
+        assert_eq!(mask.as_slice::<f32>(), [1., 0., 1., 1., 1., 1., 0.]);
+    }
 
     #[test]
     fn applied_adapter_controls_distinguish_scale_and_order() {

@@ -29,9 +29,9 @@ use candle_gen::block_stack::{
     BranchSet, CandleBlockStack, NoopBlockHooks,
 };
 use candle_gen::candle_core::{DType, Device, Result, Tensor};
-use candle_gen::gen_core::attention::AttnPerturbation;
 use candle_gen::gen_core::attention_budget::AttentionPlan;
 use candle_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
+use candle_gen::gen_core::AttnPerturbationSerde;
 use candle_gen::gen_core::NagConfig;
 use candle_gen::quant::{AdaptLinear, Nvfp4Context};
 use candle_gen::train::gradient_checkpoint::Segment;
@@ -50,14 +50,17 @@ use rope::RopeTables;
 
 /// Extract the Krea `perturb_after_prefix` token offset from a resolved [`BlockPerturbationAction`].
 ///
-/// Honors [`AttnPerturbation::PagPrefix`] (returning `Some(prefix_len)`) and
-/// [`AttnPerturbation::StgBypass`] (returning `Some(0)`, identity bypass for all tokens), while
-/// leaving unperturbed or non-attention actions as `None`.
+/// Honors [`AttnPerturbationSerde::PagPrefix`] (returning `Some(prefix_len)`) and
+/// [`AttnPerturbationSerde::StgBypass`] (returning `Some(0)`, identity bypass for all tokens),
+/// while leaving unperturbed or non-attention actions as `None`.
 fn krea_perturb_after_prefix(action: BlockPerturbationAction) -> Option<usize> {
-    match action.attn_perturbation() {
-        AttnPerturbation::PagPrefix { prefix_len } => Some(prefix_len),
-        AttnPerturbation::StgBypass => Some(0),
-        AttnPerturbation::None => None,
+    // Block actions carry only the serializable perturbations (`PagPrefix`, `StgBypass`).
+    match action {
+        BlockPerturbationAction::Attention(AttnPerturbationSerde::PagPrefix { prefix_len }) => {
+            Some(prefix_len)
+        }
+        BlockPerturbationAction::Attention(AttnPerturbationSerde::StgBypass) => Some(0),
+        _ => None,
     }
 }
 

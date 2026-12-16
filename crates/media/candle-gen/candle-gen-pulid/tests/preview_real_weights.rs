@@ -269,6 +269,7 @@ fn base_request(steps: usize, size: u32, sampler: Option<&str>) -> PulidFluxRequ
         use_pid: false,
         preview: PreviewSink::default(),
         pag: None,
+        nag: None,
         cancel: CancelFlag::new(),
     }
 }

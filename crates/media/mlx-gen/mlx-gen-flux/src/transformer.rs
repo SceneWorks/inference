@@ -4,7 +4,10 @@
 
 use mlx_gen::adapters::loader::BflTarget;
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
-use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionPlan, AttnPolicy};
+use mlx_gen::attention::{
+    sdpa_budgeted_bhsd, AttentionOp, AttentionPlan, AttnInputs, AttnPerturbation, AttnPolicy,
+    AttnScale,
+};
 use mlx_gen::block_stack::{
     BlockHookContext, BlockPerturbationPolicy, BlockPostResult, BlockStackConfig, BlockStackHooks,
     BlockStackLayout, BranchKind, BranchSet, ExtraKvPayload, MlxBlockStack, MlxPostBlockHook,
@@ -14,6 +17,8 @@ use mlx_gen::conditioning::{
     attend_decoupled_bhsd, ControlNetResidualInjector, ControlResidualSchedule,
     DecoupledExtraKvInjector, DecoupledKvPayload,
 };
+use mlx_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
+use mlx_gen::gen_core::NagConfig;
 use mlx_gen::nn::{gelu_tanh, gelu_tanh_ffn_impl, silu};
 use mlx_gen::weights::{join, Weights};
 use mlx_gen::Result;
@@ -479,10 +484,12 @@ impl FluxTransformer {
             attention,
             window,
             None,
+            None,
         )
     }
 
     /// Clean-base request-scoped forward with optional block windows and sorted PAG block indices.
+    /// `nag` is the negative caption of active NAG, which refuses active PAG.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_injected_memory_windowed_pag(
         &self,
@@ -497,6 +504,7 @@ impl FluxTransformer {
         attention: AttentionPlan<'_>,
         window: Option<crate::residency::FluxBlockWindow<'_>>,
         pag_layers: Option<&[u32]>,
+        nag: Option<NegativeCaption<'_>>,
     ) -> Result<Array> {
         self.forward_inner(
             hidden_states,
@@ -511,6 +519,7 @@ impl FluxTransformer {
             attention,
             window,
             pag_layers,
+            nag,
         )
     }
 
@@ -550,9 +559,12 @@ impl FluxTransformer {
             injector,
             control,
             None,
+            None,
         )
     }
 
+    /// [`Self::forward_control`] with sorted PAG block indices, or the negative caption of active
+    /// NAG (which refuses active PAG).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_control_pag(
         &self,
@@ -566,6 +578,7 @@ impl FluxTransformer {
         injector: Option<&dyn DitImageInjector>,
         control: Option<(&[Array], f32)>,
         pag_layers: Option<&[u32]>,
+        nag: Option<NegativeCaption<'_>>,
     ) -> Result<Array> {
         self.forward_inner(
             hidden_states,
@@ -580,6 +593,7 @@ impl FluxTransformer {
             AttentionPlan::UNBOUNDED,
             None,
             pag_layers,
+            nag,
         )
     }
 
@@ -602,19 +616,35 @@ impl FluxTransformer {
         attention: AttentionPlan<'_>,
         window: Option<crate::residency::FluxBlockWindow<'_>>,
         pag_layers: Option<&[u32]>,
+        nag: Option<NegativeCaption<'_>>,
     ) -> Result<Array> {
+        if nag.is_some() && pag_layers.is_some_and(|layers| !layers.is_empty()) {
+            return Err(mlx_gen::Error::Unsupported(
+                "flux1: NAG cannot be combined with active PAG".to_owned(),
+            ));
+        }
         let hidden = self.x_embedder.forward(hidden_states)?;
-        let encoder = self.context_embedder.forward(prompt_embeds)?;
+        // The text stream carries both captions as `[positive, negative]`; pooled CLIP and the
+        // timestep modulation below stay the positive prompt's.
+        let text = match nag {
+            Some(nag) => nag.pack_after(prompt_embeds)?,
+            None => prompt_embeds.clone(),
+        };
+        let encoder = self.context_embedder.forward(&text)?;
         let text_embeddings = self.time_text_embed.forward(
             sigma * 1000.0,
             pooled_prompt_embeds,
             guidance * 1000.0,
         )?;
-        let rope = self.pos_embed.forward(
-            prompt_embeds.shape()[1] as usize,
-            (height / 16) as usize,
-            (width / 16) as usize,
-        )?;
+        let rows = JointRows {
+            positive: prompt_embeds.shape()[1],
+            image: hidden.shape()[1],
+            negative: nag.map_or(0, |nag| nag.embeds.shape()[1]),
+        };
+        let rope =
+            self.pos_embed
+                .forward_rows(rows, (height / 16) as usize, (width / 16) as usize)?;
+        let layout = nag.map(|_| rows.nag_layout()).transpose()?;
         let scaled_control = self.scale_control(control)?;
         let stage = BlockStage {
             text_embeddings: &text_embeddings,
@@ -622,7 +652,12 @@ impl FluxTransformer {
             injector,
             attention,
             pag_layers,
-            txt_seq: encoder.shape()[1],
+            txt_seq: rows.positive,
+            rows,
+            nag: layout.as_ref().zip(nag).map(|(layout, nag)| AttnNag {
+                layout,
+                config: nag.config,
+            }),
         };
 
         let (encoder, hidden) = match window {
@@ -638,7 +673,7 @@ impl FluxTransformer {
             }
         };
 
-        let txt_seq = encoder.shape()[1];
+        let txt_seq = rows.positive;
         let img_seq = hidden.shape()[1];
         let img_idx = Array::from_slice(
             &(txt_seq..txt_seq + img_seq).collect::<Vec<i32>>(),
@@ -646,9 +681,12 @@ impl FluxTransformer {
         );
         // Both gather indices are loop-invariant (txt_seq/img_seq are fixed), so hoist `txt_idx`
         // out of the single-block loop alongside `img_idx` (F-017) instead of rebuilding it per
-        // injected block.
-        let txt_idx = Array::from_slice(&(0..txt_seq).collect::<Vec<i32>>(), &[txt_seq]);
-        let joint = concatenate_axis(&[&encoder, &hidden], 1)?;
+        // injected block. Under NAG the text rows are both captions, in `[positive, negative]` order.
+        let text_rows: Vec<i32> = (0..txt_seq)
+            .chain(txt_seq + img_seq..txt_seq + img_seq + rows.negative)
+            .collect();
+        let txt_idx = Array::from_slice(&text_rows, &[text_rows.len() as i32]);
+        let joint = rows.pack(&encoder, &hidden, 1)?;
         // The Shakker Union-Pro-2.0 checkpoint has 0 control SINGLE blocks, so there is no
         // single-stream control residual (diffusers `controlnet_single_block_samples = None`); the
         // single-block injector seam is the identity path, unchanged.
@@ -743,7 +781,8 @@ impl FluxTransformer {
                         stage.rope,
                         None,
                         stage.attention,
-                        ctx.perturbation.is_active(),
+                        stage.rows,
+                        stage.guidance(ctx.perturbation.is_active()),
                     )
                 },
             )?
@@ -766,7 +805,8 @@ impl FluxTransformer {
                         stage.rope,
                         None,
                         stage.attention,
-                        ctx.perturbation.is_active(),
+                        stage.rows,
+                        stage.guidance(ctx.perturbation.is_active()),
                     )
                 },
             )?
@@ -805,7 +845,8 @@ impl FluxTransformer {
                         stage.rope,
                         ip_source,
                         stage.attention,
-                        ctx.perturbation.is_active(),
+                        stage.rows,
+                        stage.guidance(ctx.perturbation.is_active()),
                     )
                 },
             )?
@@ -895,7 +936,8 @@ impl FluxTransformer {
                             stage.rope,
                             ip_source,
                             stage.attention,
-                            ctx.perturbation.is_active(),
+                            stage.rows,
+                            stage.guidance(ctx.perturbation.is_active()),
                         )
                         .map_err(|error| {
                             mlx_gen::Error::Msg(format!(
@@ -947,13 +989,12 @@ impl FluxTransformer {
                          _kv: Option<&mlx_gen::block_stack::ExtraKvPayload<()>>,
                          ctx: &mlx_gen::block_stack::BlockHookContext<'_>|
          -> Result<Array> {
-            let pag_txt_seq = ctx.perturbation.is_active().then_some(stage.txt_seq);
             block.forward_pag(
                 &joint,
                 stage.text_embeddings,
                 stage.rope,
                 stage.attention,
-                pag_txt_seq,
+                stage.guidance(ctx.perturbation.is_active()),
             )
         };
         let (out, _) = if stage.injector.is_none() {
@@ -968,7 +1009,7 @@ impl FluxTransformer {
             )?
         } else {
             let mut hook = MlxPostBlockHook::new(|joint: Array, ctx| {
-                inject_after_single(stage.injector, ctx.local_index, joint, idx)
+                inject_after_single(stage.injector, ctx.local_index, joint, idx, stage.rows)
             });
             stack.run_resident(
                 group_idx,
@@ -999,7 +1040,7 @@ impl FluxTransformer {
             .with_cancel_per_block(false);
         let active_single_window = Cell::new((0usize, 0usize));
         let mut hook = MlxPostBlockHook::new(|joint: Array, ctx| {
-            inject_after_single(stage.injector, ctx.local_index, joint, idx)
+            inject_after_single(stage.injector, ctx.local_index, joint, idx, stage.rows)
         });
         let result = stack
             .run_streamed(
@@ -1023,14 +1064,13 @@ impl FluxTransformer {
                     let (start, end) = ctx.window_range.unwrap_or((0, 0));
                     active_single_window.set((start, end));
                     let i = ctx.local_index;
-                    let pag_txt_seq = ctx.perturbation.is_active().then_some(stage.txt_seq);
                     block
                         .forward_pag(
                             &joint,
                             stage.text_embeddings,
                             stage.rope,
                             stage.attention,
-                            pag_txt_seq,
+                            stage.guidance(ctx.perturbation.is_active()),
                         )
                         .map_err(|error| {
                             mlx_gen::Error::Msg(format!(
@@ -1306,7 +1346,8 @@ impl JointBlock {
             rope,
             None,
             AttentionPlan::UNBOUNDED,
-            false,
+            JointRows::plain(encoder.shape()[1], hidden.shape()[1]),
+            JointGuidance::Ordinary,
         )
     }
 
@@ -1322,15 +1363,22 @@ impl JointBlock {
         rope: &RopeTable,
         ip: Option<DoubleBlockIp<'_>>,
         plan: AttentionPlan<'_>,
-        perturb_img: bool,
+        rows: JointRows,
+        guidance: JointGuidance<'_>,
     ) -> Result<(Array, Array)> {
         let (norm_hidden, gate_msa, shift_mlp, scale_mlp, gate_mlp) =
             self.norm1.forward_six(hidden, emb)?;
         let (norm_encoder, c_gate_msa, c_shift_mlp, c_scale_mlp, c_gate_mlp) =
             self.norm1_context.forward_six(encoder, emb)?;
-        let (attn_hidden, attn_context, ip_residual) =
-            self.attn
-                .forward_with_ip(&norm_hidden, &norm_encoder, rope, ip, plan, perturb_img)?;
+        let (attn_hidden, attn_context, ip_residual) = self.attn.forward_with_ip(
+            &norm_hidden,
+            &norm_encoder,
+            rope,
+            ip,
+            plan,
+            rows,
+            guidance,
+        )?;
         let hidden = apply_norm_ff(
             hidden,
             &attn_hidden,
@@ -1393,7 +1441,7 @@ impl SingleBlock {
         rope: &RopeTable,
         plan: AttentionPlan<'_>,
     ) -> Result<Array> {
-        self.forward_pag(hidden, emb, rope, plan, None)
+        self.forward_pag(hidden, emb, rope, plan, JointGuidance::Ordinary)
     }
 
     fn forward_pag(
@@ -1402,11 +1450,11 @@ impl SingleBlock {
         emb: &Array,
         rope: &RopeTable,
         plan: AttentionPlan<'_>,
-        pag_txt_seq: Option<i32>,
+        guidance: JointGuidance<'_>,
     ) -> Result<Array> {
         let residual = hidden;
         let (normed, gate) = self.norm.forward_three(hidden, emb)?;
-        let attn = self.attn.forward_pag(&normed, rope, plan, pag_txt_seq)?;
+        let attn = self.attn.forward_pag(&normed, rope, plan, guidance)?;
         let ff = gelu_ffn(&self.proj_mlp.forward(&normed)?)?;
         let out = concatenate_axis(&[&attn, &ff], 2)?;
         let proj = self.proj_out.forward(&out)?;
@@ -1465,6 +1513,7 @@ impl JointAttention {
     /// diffusers' `hidden_states = hidden_states + ip_attn_output` (the IP term bypasses `gate_msa`
     /// and the FF input entirely). `ip = None` returns `None` and is byte-identical to the plain
     /// joint attention.
+    #[allow(clippy::too_many_arguments)]
     fn forward_with_ip(
         &self,
         hidden: &Array,
@@ -1472,7 +1521,8 @@ impl JointAttention {
         rope: &RopeTable,
         ip: Option<DoubleBlockIp<'_>>,
         plan: AttentionPlan<'_>,
-        perturb_img: bool,
+        rows: JointRows,
+        guidance: JointGuidance<'_>,
     ) -> Result<(Array, Array, Option<Array>)> {
         let (q, k, v) = process_qkv(
             hidden,
@@ -1493,22 +1543,14 @@ impl JointAttention {
             &self.norm_added_q,
             &self.norm_added_k,
         )?;
-        let q = concatenate_axis(&[&eq, &q], 2)?;
-        let k = concatenate_axis(&[&ek, &k], 2)?;
-        let v = concatenate_axis(&[&ev, &v], 2)?;
+        let q = rows.pack(&eq, &q, 2)?;
+        let k = rows.pack(&ek, &k, 2)?;
+        let v = rows.pack(&ev, &v, 2)?;
         let (q, k) = apply_rope(&q, &k, rope)?;
-        let txt_seq = encoder.shape()[1];
-        let (out_txt, out_img) = if perturb_img {
-            pag_joint_attention_bhsd(&q, &k, &v, txt_seq, plan)?
-        } else {
-            // `out` is `[txt ; img]` along the sequence axis; split at `txt_seq` (a contiguous slice)
-            // rather than gathering two aranges (F-111). `out_txt` is consumed by `to_add_out` below.
-            let out = attention(&q, &k, &v, plan)?;
-            let mut out_parts = out.split_axis(&[txt_seq], 1)?;
-            let out_img = out_parts.swap_remove(1);
-            let out_txt = out_parts.swap_remove(0);
-            (out_txt, out_img)
-        };
+        // `out` is `[txt ; img]` (`[positive ; img ; negative]` under NAG) along the sequence axis,
+        // split by contiguous slices (F-111). `out_txt` is consumed by `to_add_out` below.
+        let out = joint_attention(&q, &k, &v, plan, guidance)?;
+        let (out_txt, out_img) = rows.unpack(&out, 1)?;
         let attn_img = self.to_out.forward(&out_img)?;
         // The IP residual is computed here but returned separately — the block adds it raw to the
         // final output (after gate_msa + FF), per diffusers. Folding it into `attn_img` (which is
@@ -1575,7 +1617,7 @@ impl SingleAttention {
     }
 
     fn forward(&self, hidden: &Array, rope: &RopeTable, plan: AttentionPlan<'_>) -> Result<Array> {
-        self.forward_pag(hidden, rope, plan, None)
+        self.forward_pag(hidden, rope, plan, JointGuidance::Ordinary)
     }
 
     fn forward_pag(
@@ -1583,7 +1625,7 @@ impl SingleAttention {
         hidden: &Array,
         rope: &RopeTable,
         plan: AttentionPlan<'_>,
-        pag_txt_seq: Option<i32>,
+        guidance: JointGuidance<'_>,
     ) -> Result<Array> {
         let (q, k, v) = process_qkv(
             hidden,
@@ -1594,13 +1636,7 @@ impl SingleAttention {
             &self.norm_k,
         )?;
         let (q, k) = apply_rope(&q, &k, rope)?;
-        match pag_txt_seq {
-            Some(txt_seq) => {
-                let (out_txt, out_img) = pag_joint_attention_bhsd(&q, &k, &v, txt_seq, plan)?;
-                Ok(concatenate_axis(&[&out_txt, &out_img], 1)?)
-            }
-            None => attention(&q, &k, &v, plan),
-        }
+        joint_attention(&q, &k, &v, plan, guidance)
     }
 
     fn quantize(&mut self, bits: i32) -> Result<()> {
@@ -1748,7 +1784,19 @@ impl FluxRope {
         latent_h: usize,
         latent_w: usize,
     ) -> Result<RopeTable> {
-        let total = (txt_seq + latent_h * latent_w) as i32;
+        self.forward_rows(JointRows::plain(txt_seq as i32, 0), latent_h, latent_w)
+    }
+
+    /// The table of `rows`: positive text, the `latent_h x latent_w` image, then negative text. Text
+    /// rows of either caption sit at position 0 on every axis.
+    pub(crate) fn forward_rows(
+        &self,
+        rows: JointRows,
+        latent_h: usize,
+        latent_w: usize,
+    ) -> Result<RopeTable> {
+        let txt_seq = rows.positive.max(0) as usize;
+        let total = (txt_seq + latent_h * latent_w + rows.negative.max(0) as usize) as i32;
         // Per-axis positions (the fork's `ids[..., i]`): axis 0 is all-zero; axis 1 = latent row (h),
         // axis 2 = latent col (w); text tokens sit at position 0 on every axis.
         let mut pos1 = vec![0f32; total as usize];
@@ -1811,28 +1859,125 @@ fn attention(q: &Array, k: &Array, v: &Array, plan: AttentionPlan<'_>) -> Result
     Ok(y.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, -1, DIM])?)
 }
 
-/// Perturbed-attention guidance over FLUX.1 `[txt, img]` joint BHSD tensors:
-/// `Q_txt` (`0..txt_seq`) attends normally over full `[K_txt, K_img]` / `[V_txt, V_img]`, while
-/// `Q_img` (`txt_seq..`) bypasses SDPA and receives `V_img` directly.
-pub(crate) fn pag_joint_attention_bhsd(
+/// How one FLUX.1 joint attention call treats its rows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum JointGuidance<'a> {
+    /// Ordinary joint attention.
+    Ordinary,
+    /// Perturbed-attention guidance through the shared op: the leading `text_rows` keep attention,
+    /// the image rows after them take their own `V` ([`AttnPerturbation::PagPrefix`]).
+    Pag { text_rows: i32 },
+    /// Normalized attention guidance over `[positive text, image, negative text]` rows, as the
+    /// layout declares them.
+    Nag(AttnNag<'a>),
+}
+
+/// Joint attention over post-RoPE `[B, H, S, D]` rows, returning `[B, S, H*D]`.
+pub(crate) fn joint_attention(
     q: &Array,
     k: &Array,
     v: &Array,
-    txt_seq: i32,
     plan: AttentionPlan<'_>,
-) -> Result<(Array, Array)> {
-    let sh = v.shape();
-    let (b, heads, _, head_dim) = (sh[0], sh[1], sh[2], sh[3]);
-    let q_parts = q.split_axis(&[txt_seq], 2)?;
-    let v_parts = v.split_axis(&[txt_seq], 2)?;
-    let out_txt = sdpa_budgeted_bhsd(&q_parts[0], k, v, (head_dim as f32).powf(-0.5), None, plan)?
-        .transpose_axes(&[0, 2, 1, 3])?
-        .reshape(&[b, txt_seq, heads * head_dim])?;
-    let out_img = v_parts[1]
-        .transpose_axes(&[0, 2, 1, 3])?
-        .reshape(&[b, -1, heads * head_dim])?
-        .as_dtype(out_txt.dtype())?;
-    Ok((out_txt, out_img))
+    guidance: JointGuidance<'_>,
+) -> Result<Array> {
+    let shared = || {
+        AttnPolicy::dense()
+            .with_plan(plan)
+            .with_scale(AttnScale::Explicit((HEAD_DIM as f32).powf(-0.5)))
+    };
+    let out = match guidance {
+        JointGuidance::Ordinary => return attention(q, k, v, plan),
+        JointGuidance::Pag { text_rows } => AttentionOp::attend(
+            AttnInputs::new(q, k, v),
+            shared().with_perturbation(AttnPerturbation::PagPrefix {
+                prefix_len: text_rows.max(0) as usize,
+            }),
+        )?,
+        JointGuidance::Nag(nag) => {
+            mlx_gen::nag::attend(AttnInputs::new(q, k, v).with_nag(nag), shared())?
+        }
+    };
+    let b = q.shape()[0];
+    Ok(out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, -1, DIM])?)
+}
+
+/// The rows of one joint FLUX.1 sequence: positive text, then the image, then the negative text NAG
+/// appends. Without NAG the negative span is empty and the order is the stock `[text, image]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct JointRows {
+    /// Positive caption rows.
+    pub(crate) positive: i32,
+    /// Generated image rows.
+    pub(crate) image: i32,
+    /// Negative caption rows (0 without NAG).
+    pub(crate) negative: i32,
+}
+
+impl JointRows {
+    /// The stock `[text, image]` rows.
+    pub(crate) const fn plain(text: i32, image: i32) -> Self {
+        Self {
+            positive: text,
+            image,
+            negative: 0,
+        }
+    }
+
+    /// The NAG declaration of these rows. Pooled text and timestep modulation stay positive.
+    pub(crate) fn nag_layout(self) -> Result<NagLayout> {
+        Ok(NagLayout::joint([
+            NagSpan::positive(self.positive.max(0) as usize),
+            NagSpan::target(self.image.max(0) as usize),
+            NagSpan::negative(self.negative.max(0) as usize),
+        ])?)
+    }
+
+    /// `[text, image]` -> `[positive text, image, negative text]` along `axis`. The text stream keeps
+    /// both captions as `[positive, negative]`.
+    pub(crate) fn pack(self, text: &Array, image: &Array, axis: i32) -> Result<Array> {
+        if self.negative == 0 {
+            return Ok(concatenate_axis(&[text, image], axis)?);
+        }
+        let parts = text.split_axis(&[self.positive], axis)?;
+        Ok(concatenate_axis(&[&parts[0], image, &parts[1]], axis)?)
+    }
+
+    /// Inverse of [`Self::pack`]: `(text, image)`.
+    pub(crate) fn unpack(self, joint: &Array, axis: i32) -> Result<(Array, Array)> {
+        if self.negative == 0 {
+            let mut parts = joint.split_axis(&[self.positive], axis)?;
+            let image = parts.swap_remove(1);
+            return Ok((parts.swap_remove(0), image));
+        }
+        let parts = joint.split_axis(&[self.positive, self.positive + self.image], axis)?;
+        let text = concatenate_axis(&[&parts[0], &parts[2]], axis)?;
+        Ok((text, parts[1].clone()))
+    }
+}
+
+/// The negative caption of active NAG for one FLUX.1 forward: its raw T5 rows `[1 | B, Ln, 4096]`.
+#[derive(Clone, Copy, Debug)]
+pub struct NegativeCaption<'a> {
+    /// Raw negative T5 rows, projected with the positive caption.
+    pub embeds: &'a Array,
+    /// The request's NAG settings.
+    pub config: &'a NagConfig,
+}
+
+impl NegativeCaption<'_> {
+    /// `[positive, negative]` caption rows, the negative broadcast over the positive batch.
+    fn pack_after(self, positive: &Array) -> Result<Array> {
+        let shape = self.embeds.shape();
+        let negative = if shape[0] == positive.shape()[0] {
+            self.embeds.clone()
+        } else {
+            mlx_rs::ops::broadcast_to(self.embeds, &[positive.shape()[0], shape[1], shape[2]])?
+        };
+        Ok(concatenate_axis(
+            &[positive, &negative.as_dtype(positive.dtype())?],
+            1,
+        )?)
+    }
 }
 
 fn apply_rope(q: &Array, k: &Array, rope: &RopeTable) -> Result<(Array, Array)> {
@@ -2082,9 +2227,22 @@ struct BlockStage<'a> {
     attention: AttentionPlan<'a>,
     pag_layers: Option<&'a [u32]>,
     txt_seq: i32,
+    rows: JointRows,
+    nag: Option<AttnNag<'a>>,
 }
 
-impl BlockStage<'_> {
+impl<'a> BlockStage<'a> {
+    /// The attention of one block: NAG when bound, otherwise PAG when the stack perturbs the block.
+    fn guidance(&self, perturb: bool) -> JointGuidance<'a> {
+        match (self.nag, perturb) {
+            (Some(nag), _) => JointGuidance::Nag(nag),
+            (None, true) => JointGuidance::Pag {
+                text_rows: self.txt_seq,
+            },
+            (None, false) => JointGuidance::Ordinary,
+        }
+    }
+
     fn stack_config(&self, window: Option<usize>) -> BlockStackConfig {
         let mut cfg = BlockStackConfig::resident_default().with_window(window);
         if let Some(layers) = self.pag_layers {
@@ -2123,13 +2281,14 @@ fn inject_after_single(
     i: usize,
     joint: Array,
     (img_idx, txt_idx): (&Array, &Array),
+    rows: JointRows,
 ) -> Result<Array> {
     if let Some(inj) = injector {
         if inj.injects_after_single(i) {
             let img = joint.take_axis(img_idx, 1)?;
             if let Some(r) = inj.after_single(i, &img)? {
                 let txt = joint.take_axis(txt_idx, 1)?;
-                return Ok(concatenate_axis(&[&txt, &add(&img, &r)?], 1)?);
+                return rows.pack(&txt, &add(&img, &r)?, 1);
             }
         }
     }
@@ -2968,64 +3127,340 @@ mod tests {
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::scale_zero_noop_mixed_stack_and_strict");
     }
 
+    /// The private FLUX.1 PAG split this crate carried before SW-7518, kept as the oracle of the
+    /// shared [`AttnPerturbation::PagPrefix`] that replaced it.
+    fn retired_pag_split(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        txt_seq: i32,
+        plan: AttentionPlan<'_>,
+    ) -> Array {
+        let sh = v.shape();
+        let (b, heads, _, head_dim) = (sh[0], sh[1], sh[2], sh[3]);
+        let q_parts = q.split_axis(&[txt_seq], 2).unwrap();
+        let v_parts = v.split_axis(&[txt_seq], 2).unwrap();
+        let out_txt =
+            sdpa_budgeted_bhsd(&q_parts[0], k, v, (head_dim as f32).powf(-0.5), None, plan)
+                .unwrap()
+                .transpose_axes(&[0, 2, 1, 3])
+                .unwrap()
+                .reshape(&[b, txt_seq, heads * head_dim])
+                .unwrap();
+        let out_img = v_parts[1]
+            .transpose_axes(&[0, 2, 1, 3])
+            .unwrap()
+            .reshape(&[b, -1, heads * head_dim])
+            .unwrap()
+            .as_dtype(out_txt.dtype())
+            .unwrap();
+        concatenate_axis(&[&out_txt, &out_img], 1).unwrap()
+    }
+
+    /// Deterministic `[b, HEADS, rows, HEAD_DIM]` values.
+    fn joint_values(b: i32, rows: i32, phase: f32) -> Array {
+        let elems = (b * HEADS * rows * HEAD_DIM) as usize;
+        let vals: Vec<f32> = (0..elems)
+            .map(|i| (i as f32 * 0.013 + phase).sin())
+            .collect();
+        Array::from_slice(&vals, &[b, HEADS, rows, HEAD_DIM])
+    }
+
     #[test]
-    fn pag_joint_attention_replaces_only_img_queries_with_v_img() {
-        let (b, h, txt_seq, img_seq, d) = (1i32, 2i32, 3i32, 4i32, 4i32);
-        let total = txt_seq + img_seq;
-        let elems = (b * h * total * d) as usize;
-        let q_vals: Vec<f32> = (0..elems).map(|i| (i as f32 * 0.31 + 0.1).sin()).collect();
-        let k_vals: Vec<f32> = (0..elems).map(|i| (i as f32 * 0.17 - 0.3).cos()).collect();
-        let v_vals: Vec<f32> = (0..elems).map(|i| i as f32 * 0.25 + 1.0).collect();
-        let q = Array::from_slice(&q_vals, &[b, h, total, d]);
-        let k = Array::from_slice(&k_vals, &[b, h, total, d]);
-        let v = Array::from_slice(&v_vals, &[b, h, total, d]);
+    fn shared_pag_prefix_is_bit_identical_to_the_retired_private_split() {
+        for (b, txt_seq, img_seq) in [(1, 3, 4), (2, 5, 9)] {
+            let total = txt_seq + img_seq;
+            for dtype in [Dtype::Float32, Dtype::Bfloat16] {
+                let q = joint_values(b, total, 0.1).as_dtype(dtype).unwrap();
+                let k = joint_values(b, total, -0.3).as_dtype(dtype).unwrap();
+                let v = joint_values(b, total, 1.0).as_dtype(dtype).unwrap();
+                let retired = retired_pag_split(&q, &k, &v, txt_seq, AttentionPlan::UNBOUNDED);
+                let shared = joint_attention(
+                    &q,
+                    &k,
+                    &v,
+                    AttentionPlan::UNBOUNDED,
+                    JointGuidance::Pag { text_rows: txt_seq },
+                )
+                .unwrap();
+                assert_eq!(retired.shape(), shared.shape());
+                assert_eq!(retired.dtype(), shared.dtype());
+                assert!(
+                    array_eq(&retired, &shared, false).unwrap().item::<bool>(),
+                    "shared PagPrefix must reproduce the retired split bit for bit"
+                );
+            }
+        }
+    }
 
-        let (o_txt, o_img) =
-            pag_joint_attention_bhsd(&q, &k, &v, txt_seq, AttentionPlan::UNBOUNDED).unwrap();
-        assert_eq!(o_txt.shape(), &[b, txt_seq, h * d]);
-        assert_eq!(o_img.shape(), &[b, img_seq, h * d]);
+    #[test]
+    fn joint_rows_declare_only_the_image_as_target_and_pack_both_captions() {
+        let rows = JointRows {
+            positive: 3,
+            image: 5,
+            negative: 2,
+        };
+        assert_eq!(rows.nag_layout().unwrap().target_rows(), 5);
+        let text = Array::from_slice(&(0..5).map(|i| i as f32).collect::<Vec<_>>(), &[1, 5, 1]);
+        let image = Array::from_slice(&(10..15).map(|i| i as f32).collect::<Vec<_>>(), &[1, 5, 1]);
+        let joint = rows.pack(&text, &image, 1).unwrap();
+        assert_eq!(
+            joint.as_slice::<f32>(),
+            &[0.0, 1.0, 2.0, 10.0, 11.0, 12.0, 13.0, 14.0, 3.0, 4.0]
+        );
+        let (text_back, image_back) = rows.unpack(&joint, 1).unwrap();
+        assert!(array_eq(&text_back, &text, false).unwrap().item::<bool>());
+        assert!(array_eq(&image_back, &image, false).unwrap().item::<bool>());
+        let plain = JointRows::plain(5, 5);
+        let stock = concatenate_axis(&[&text, &image], 1).unwrap();
+        assert!(
+            array_eq(plain.pack(&text, &image, 1).unwrap(), &stock, false)
+                .unwrap()
+                .item::<bool>()
+        );
+        // The RoPE table of NAG rows is the stock table with the negative text rows (position 0)
+        // appended after the image.
+        let stock_rope = FluxRope::new().forward(3, 2, 2).unwrap();
+        let nag_rope = FluxRope::new()
+            .forward_rows(
+                JointRows {
+                    positive: 3,
+                    image: 4,
+                    negative: 2,
+                },
+                2,
+                2,
+            )
+            .unwrap();
+        assert_eq!(nag_rope.cos.shape(), &[9, 64]);
+        let head = nag_rope.cos.split_axis(&[7], 0).unwrap();
+        assert!(array_eq(&head[0], &stock_rope.cos, false)
+            .unwrap()
+            .item::<bool>());
+        let text_row = stock_rope.cos.split_axis(&[1], 0).unwrap();
+        for row in head[1].split_axis(&[1], 0).unwrap() {
+            assert!(array_eq(&row, &text_row[0], false).unwrap().item::<bool>());
+        }
+    }
 
-        let full = sdpa_budgeted_bhsd(
+    #[test]
+    fn nag_attention_guides_only_image_rows_and_each_caption_sees_its_own_branch() {
+        let rows = JointRows {
+            positive: 3,
+            image: 5,
+            negative: 2,
+        };
+        let total = rows.positive + rows.image + rows.negative;
+        let q = joint_values(1, total, 0.2);
+        let k = joint_values(1, total, -0.7);
+        let v = joint_values(1, total, 1.3);
+        let layout = rows.nag_layout().unwrap();
+        let config = NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let plan = AttentionPlan::UNBOUNDED;
+        let guided = joint_attention(
             &q,
             &k,
             &v,
-            (d as f32).powf(-0.5),
-            None,
-            AttentionPlan::UNBOUNDED,
+            plan,
+            JointGuidance::Nag(AttnNag {
+                layout: &layout,
+                config: &config,
+            }),
         )
-        .unwrap()
-        .transpose_axes(&[0, 2, 1, 3])
-        .unwrap()
-        .reshape(&[b, total, h * d])
         .unwrap();
-        let full_parts = full.split_axis(&[txt_seq], 1).unwrap();
-        let txt_diff = o_txt
-            .subtract(&full_parts[0])
+        assert_eq!(guided.shape(), &[1, total, DIM]);
+        let rows_of = |t: &Array, start: i32, len: i32| {
+            mlx_gen::attention::slice_axis(t, 1, start, len).unwrap()
+        };
+        let branch = |start: i32, len: i32| {
+            let narrow = |t: &Array| mlx_gen::attention::slice_axis(t, 2, start, len).unwrap();
+            joint_attention(
+                &narrow(&q),
+                &narrow(&k),
+                &narrow(&v),
+                plan,
+                JointGuidance::Ordinary,
+            )
             .unwrap()
-            .abs()
-            .unwrap()
-            .max(None)
-            .unwrap()
-            .item::<f32>();
+        };
+        let positive = branch(0, rows.positive + rows.image);
         assert!(
-            txt_diff < 1e-6,
-            "Q_txt must match full SDPA, diff={txt_diff}"
+            max_abs_diff(
+                &rows_of(&guided, 0, rows.positive),
+                &rows_of(&positive, 0, rows.positive)
+            ) < 1e-5
         );
+        let negative = branch(rows.positive, rows.image + rows.negative);
+        assert!(
+            max_abs_diff(
+                &rows_of(&guided, rows.positive + rows.image, rows.negative),
+                &rows_of(&negative, rows.image, rows.negative)
+            ) < 1e-5
+        );
+        assert!(
+            max_abs_diff(
+                &rows_of(&guided, rows.positive, rows.image),
+                &rows_of(&positive, rows.positive, rows.image)
+            ) > 1e-4
+        );
+    }
 
-        let want_img = v
-            .split_axis(&[txt_seq], 2)
-            .unwrap()
-            .swap_remove(1)
-            .transpose_axes(&[0, 2, 1, 3])
-            .unwrap()
-            .reshape(&[b, img_seq, h * d])
-            .unwrap();
+    /// Seeded full-width FLUX.1 linears for the NAG proof (the head geometry is fixed).
+    struct RandomLinears(u64);
+
+    impl RandomLinears {
+        fn array(&mut self, shape: &[i32]) -> Array {
+            self.0 += 1;
+            let key = mlx_rs::random::key(self.0).unwrap();
+            mlx_rs::random::normal::<f32>(shape, None, Some(0.02), &key).unwrap()
+        }
+
+        fn lin(&mut self, out: i32, inp: i32) -> AdaptableLinear {
+            AdaptableLinear::dense(self.array(&[out, inp]), Some(self.array(&[out])))
+        }
+
+        fn ada_zero(&mut self, chunks: usize) -> AdaLayerNormZero {
+            AdaLayerNormZero {
+                inner: mlx_gen::adaln::AdaLayerNormZero::new(
+                    self.lin(DIM * chunks as i32, DIM),
+                    LN_EPS,
+                ),
+                chunks,
+            }
+        }
+
+        fn ff(&mut self, activation: Activation) -> FeedForward {
+            FeedForward {
+                linear1: self.lin(4 * DIM, DIM),
+                linear2: self.lin(DIM, 4 * DIM),
+                activation,
+            }
+        }
+
+        fn mlp(&mut self, inp: i32) -> MlpEmbedder {
+            MlpEmbedder {
+                linear_1: self.lin(DIM, inp),
+                linear_2: self.lin(DIM, DIM),
+            }
+        }
+
+        /// One joint and one single block over FLUX.1's real widths.
+        fn transformer(&mut self) -> FluxTransformer {
+            let ones = || Array::ones::<f32>(&[HEAD_DIM]).unwrap();
+            let joint = JointBlock {
+                norm1: self.ada_zero(6),
+                norm1_context: self.ada_zero(6),
+                attn: JointAttention {
+                    to_q: self.lin(DIM, DIM),
+                    to_k: self.lin(DIM, DIM),
+                    to_v: self.lin(DIM, DIM),
+                    to_out: self.lin(DIM, DIM),
+                    add_q: self.lin(DIM, DIM),
+                    add_k: self.lin(DIM, DIM),
+                    add_v: self.lin(DIM, DIM),
+                    to_add_out: self.lin(DIM, DIM),
+                    norm_q: ones(),
+                    norm_k: ones(),
+                    norm_added_q: ones(),
+                    norm_added_k: ones(),
+                },
+                ff: self.ff(Activation::Gelu),
+                ff_context: self.ff(Activation::GeluApprox),
+            };
+            let single = SingleBlock {
+                norm: self.ada_zero(3),
+                attn: SingleAttention {
+                    to_q: self.lin(DIM, DIM),
+                    to_k: self.lin(DIM, DIM),
+                    to_v: self.lin(DIM, DIM),
+                    norm_q: ones(),
+                    norm_k: ones(),
+                },
+                proj_mlp: self.lin(4 * DIM, DIM),
+                proj_out: self.lin(DIM, 5 * DIM),
+            };
+            FluxTransformer {
+                x_embedder: self.lin(DIM, 64),
+                context_embedder: self.lin(DIM, 4096),
+                time_text_embed: TimeTextEmbed {
+                    timestep: self.mlp(256),
+                    text: self.mlp(768),
+                    guidance: Some(self.mlp(256)),
+                },
+                blocks: vec![joint],
+                single_blocks: vec![single],
+                norm_out: AdaLayerNormContinuous {
+                    inner: mlx_gen::adaln::AdaLayerNormContinuous::new(
+                        self.lin(2 * DIM, DIM),
+                        LN_EPS,
+                    ),
+                },
+                proj_out: self.lin(64, DIM),
+                pos_embed: FluxRope::new(),
+                block_stream: None,
+            }
+        }
+    }
+
+    /// NAG through the whole FLUX.1 DiT (SW-7518): a negative caption equal to the prompt reproduces
+    /// the unguided render, a distinct one moves it, and NAG with active PAG is refused.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_identical_caption_reproduces_the_unguided_render_and_a_distinct_one_guides() {
+        let mut rng = RandomLinears(0x5EED);
+        let t = rng.transformer();
+        let latents = rng.array(&[1, 4, 64]);
+        let prompt = rng.array(&[1, 3, 4096]);
+        let negative = rng.array(&[1, 2, 4096]);
+        let pooled = rng.array(&[1, 768]);
+        let config = NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let run = |pag: Option<&[u32]>, nag: Option<NegativeCaption<'_>>| {
+            t.forward_injected_memory_windowed_pag(
+                &latents,
+                &prompt,
+                &pooled,
+                0.5,
+                3.5,
+                32,
+                32,
+                None,
+                AttentionPlan::UNBOUNDED,
+                None,
+                pag,
+                nag,
+            )
+        };
+        let unguided = run(None, None).unwrap();
+        let identical = run(
+            None,
+            Some(NegativeCaption {
+                embeds: &prompt,
+                config: &config,
+            }),
+        )
+        .unwrap();
+        let drift = max_abs_diff(&identical, &unguided);
+        assert!(drift < 1e-4, "identical negative caption drifted {drift}");
+        let caption = NegativeCaption {
+            embeds: &negative,
+            config: &config,
+        };
+        let guided = run(None, Some(caption)).unwrap();
+        assert_eq!(guided.shape(), unguided.shape());
+        let moved = max_abs_diff(&guided, &unguided);
         assert!(
-            mlx_rs::ops::array_eq(&o_img, &want_img, false)
-                .unwrap()
-                .item::<bool>(),
-            "Q_img must equal V_img exactly"
+            moved > 100.0 * drift.max(f32::EPSILON),
+            "a distinct negative caption must guide: moved {moved}, identical drift {drift}"
         );
+        assert!(run(Some(&[0]), Some(caption)).is_err());
+        crate::model_inference_device::record_model_inference_device();
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::nag_identical_caption_reproduces_the_unguided_render_and_a_distinct_one_guides");
     }
 
     #[test]

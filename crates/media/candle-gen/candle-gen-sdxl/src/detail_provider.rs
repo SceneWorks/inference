@@ -20,8 +20,8 @@ use rand::SeedableRng;
 
 use crate::conditioning::SdxlConditioner;
 use crate::denoise::{
-    decode_image_with_tiling, denoise_ip_control, preprocess_control_image, text_time_ids,
-    ControlContext, Denoiser,
+    decode_image_with_tiling, denoise_ip_multi_control_nag, preprocess_control_image,
+    text_time_ids, ControlContext, Denoiser,
 };
 use crate::loaders::{
     load_instantid_unet_with_adapters, load_sdxl_controlnet, load_sdxl_vae, load_sdxl_vae_encoder,
@@ -60,6 +60,10 @@ pub struct SdxlDetailRequest {
     pub seed: u64,
     pub cancel: CancelFlag,
     pub preview: PreviewSink,
+    /// Normalized Attention Guidance on the UNet's text cross-attention (`None` or an inactive
+    /// setting = off, the ordinary refinement). NAG replaces classifier-free guidance (`guidance`
+    /// must be 1.0); the tile ControlNet reads the positive caption only and stays unguided.
+    pub nag: Option<candle_gen::gen_core::NagConfig>,
 }
 
 impl Default for SdxlDetailRequest {
@@ -76,6 +80,7 @@ impl Default for SdxlDetailRequest {
             seed: 7,
             cancel: CancelFlag::default(),
             preview: PreviewSink::default(),
+            nag: None,
         }
     }
 }
@@ -187,9 +192,13 @@ impl SdxlDetail {
 
         let cfg_on = req.guidance > 1.0;
         candle_gen::execution::policy("sdxl/detail_provider/cfg_on", format!("{cfg_on:?}").into());
-        let (conditioning, pooled) = self
-            .conditioner
-            .encode(&req.prompt, &req.negative, cfg_on)?;
+        let (conditioning, pooled, nag) = self.conditioner.encode_guided(
+            &req.prompt,
+            &req.negative,
+            cfg_on,
+            req.nag.as_ref(),
+            "sdxl_detail",
+        )?;
         let batch = conditioning.dim(0)?;
         let time_ids = text_time_ids(batch, &self.device, DTYPE)?;
 
@@ -237,7 +246,9 @@ impl SdxlDetail {
             "sdxl/detail_provider",
             req.seed.wrapping_add(STEP_RNG_SALT),
         ));
-        let latents = denoise_ip_control(
+        // The tile ControlNet cross-attends to the positive caption (`conditioning`); NAG guides only
+        // the UNet's text cross-attention.
+        let latents = denoise_ip_multi_control_nag(
             &denoiser,
             x_t,
             &conditioning,
@@ -249,8 +260,9 @@ impl SdxlDetail {
             &req.cancel,
             on_progress,
             &req.preview,
-            &control_ctx,
+            std::slice::from_ref(&control_ctx),
             &conditioning,
+            nag.as_ref(),
         )?;
         on_progress(Progress::Decoding);
         let tiling = crate::denoise::decode_tiling(memory)?;
@@ -297,7 +309,7 @@ fn capture_detail_execution(
 
 /// Match the authoritative MLX img2img schedule: strength selects a truncated prefix length.
 /// Rust's float-to-integer cast floors finite non-negative values, which is deliberate here.
-fn ancestral_strength_steps(steps: usize, strength: f32) -> usize {
+pub(crate) fn ancestral_strength_steps(steps: usize, strength: f32) -> usize {
     (steps as f32 * strength) as usize
 }
 

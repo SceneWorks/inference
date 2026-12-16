@@ -55,7 +55,7 @@ use candle_gen_pid::{Gemma2, Gemma2Config};
 use crate::config::{DcAeConfig, SanaTransformerConfig};
 use crate::dc_ae::{DcAeDecoder, DcAeEncoder};
 use crate::text_encoder::SanaTextEncoder;
-use crate::transformer::SanaTransformer;
+use crate::transformer::{SanaNagCaption, SanaTransformer};
 
 /// DC-AE f32c32 latent channel count (the SANA trunk's `out_channels`).
 pub const LATENT_CHANNELS: usize = 32;
@@ -69,6 +69,32 @@ pub const SCHEDULE_SHIFT: f32 = 3.0;
 pub const DEFAULT_STEPS: usize = 20;
 /// diffusers `SanaPipeline` default `guidance_scale`.
 pub const DEFAULT_GUIDANCE: f32 = 4.5;
+
+/// NAG replaces classifier-free guidance; the CFG negative branch it would need is not built.
+fn nag_with_cfg() -> CandleError {
+    CandleError::Unsupported("sana: NAG requires CFG off (guidance 1.0)".into())
+}
+
+/// The NAG negative caption of a request, encoded with its padding mask by the same text encoder as
+/// the positive caption. `None` without active NAG; refused alongside CFG.
+fn encode_nag_caption(
+    text: &SanaTextEncoder,
+    nag: Option<&candle_gen::gen_core::NagConfig>,
+    cfg_on: bool,
+) -> Result<Option<SanaNagCaption>> {
+    let Some(config) = nag else {
+        return Ok(None);
+    };
+    if cfg_on {
+        return Err(nag_with_cfg());
+    }
+    let (caption, mask) = text.encode_with_mask(&config.negative_prompt)?;
+    Ok(Some(SanaNagCaption::new(
+        caption,
+        Some(mask),
+        config.clone(),
+    )))
+}
 /// Shared SANA img2img strength when neither the reference nor request supplies one.
 pub const DEFAULT_IMG2IMG_STRENGTH: f32 = 0.5;
 
@@ -259,6 +285,7 @@ pub fn denoise_cfg_from_memory(
         None,
         uncond,
         None,
+        None,
         guidance_scale,
         device,
         cancel,
@@ -284,6 +311,7 @@ pub(crate) fn denoise_cfg_from_masked_memory(
     cond_mask: Option<&Tensor>,
     uncond: Option<&Tensor>,
     uncond_mask: Option<&Tensor>,
+    nag: Option<&SanaNagCaption>,
     guidance_scale: f32,
     device: &Device,
     cancel: &CancelFlag,
@@ -292,6 +320,9 @@ pub(crate) fn denoise_cfg_from_masked_memory(
     memory: Option<candle_gen::gen_core::GenerationMemory>,
     run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
 ) -> Result<Tensor> {
+    if nag.is_some() && uncond.is_some() && guidance_scale > 1.0 {
+        return Err(nag_with_cfg());
+    }
     let attention_budget = memory
         .filter(|memory| memory.chunk_attention)
         .and_then(|memory| memory.attention_chunk_size)
@@ -310,6 +341,7 @@ pub(crate) fn denoise_cfg_from_masked_memory(
             None,
             cond_mask,
             attention_budget,
+            nag,
         )?;
         match uncond {
             Some(uc) if guidance_scale > 1.0 => {
@@ -320,6 +352,7 @@ pub(crate) fn denoise_cfg_from_masked_memory(
                     None,
                     uncond_mask,
                     attention_budget,
+                    None,
                 )?;
                 // pred = uncond + scale·(cond − uncond).
                 let delta = (&pred_cond - &pred_uncond)?;
@@ -431,6 +464,9 @@ pub struct SanaGenerateRequest<'a> {
     /// Optional img2img source. A positive `strength` encodes and renoises it; zero is txt2img.
     pub init_image: Option<&'a Image>,
     pub strength: Option<f32>,
+    /// Normalized Attention Guidance on every block's caption cross-attention (`None` = off). NAG
+    /// replaces classifier-free guidance (base: guidance 1.0).
+    pub nag: Option<&'a candle_gen::gen_core::NagConfig>,
 }
 
 /// Seed-independent base-SANA prompt conditioning, prepared once for a whole image batch.
@@ -439,6 +475,7 @@ pub(crate) struct SanaConditioning {
     cond_mask: Tensor,
     uncond: Option<Tensor>,
     uncond_mask: Option<Tensor>,
+    nag: Option<SanaNagCaption>,
 }
 
 /// Seed-independent Sprint caption conditioning, including the gathered padding mask applied by
@@ -446,6 +483,7 @@ pub(crate) struct SanaConditioning {
 pub(crate) struct SanaSprintConditioning {
     cond: Tensor,
     cond_mask: Tensor,
+    nag: Option<SanaNagCaption>,
 }
 
 impl<'a> SanaGenerateRequest<'a> {
@@ -464,6 +502,7 @@ impl<'a> SanaGenerateRequest<'a> {
             scheduler_shift: None,
             init_image: None,
             strength: None,
+            nag: None,
         }
     }
 }
@@ -579,11 +618,13 @@ impl SanaPipeline {
         } else {
             (None, None)
         };
+        let nag = encode_nag_caption(&self.text_encoder, req.nag, guidance > 1.0)?;
         Ok(SanaConditioning {
             cond,
             cond_mask,
             uncond,
             uncond_mask,
+            nag,
         })
     }
 
@@ -734,6 +775,7 @@ impl SanaPipeline {
             Some(&conditioning.cond_mask),
             conditioning.uncond.as_ref(),
             conditioning.uncond_mask.as_ref(),
+            conditioning.nag.as_ref(),
             guidance,
             device,
             cancel,
@@ -855,11 +897,13 @@ pub(crate) fn generate_base_staged(
                 } else {
                     (None, None)
                 };
+                let nag = encode_nag_caption(&text, req.nag, guidance > 1.0)?;
                 let conditioning = SanaConditioning {
                     cond,
                     cond_mask,
                     uncond,
                     uncond_mask,
+                    nag,
                 };
                 Ok(conditioning)
             },
@@ -947,6 +991,7 @@ pub(crate) fn generate_base_staged(
             Some(&conditioning.cond_mask),
             conditioning.uncond.as_ref(),
             conditioning.uncond_mask.as_ref(),
+            conditioning.nag.as_ref(),
             guidance,
             device,
             cancel,
@@ -1177,6 +1222,7 @@ pub fn denoise_sprint_memory(
         on_progress,
         preview,
         memory,
+        None,
     )
 }
 
@@ -1195,6 +1241,7 @@ pub(crate) fn denoise_sprint_masked_memory(
     on_progress: &mut dyn FnMut(Progress),
     preview: &candle_gen::preview::PreviewHook<'_>,
     memory: Option<candle_gen::gen_core::GenerationMemory>,
+    nag: Option<&SanaNagCaption>,
 ) -> Result<Tensor> {
     // The embedded guidance scalar (CFG-free): guidance_scale · guidance_embeds_scale, a [1] tensor
     // fed to the trunk's guidance embedder. Constant across steps.
@@ -1212,7 +1259,15 @@ pub(crate) fn denoise_sprint_masked_memory(
             .and_then(|memory| memory.attention_chunk_size)
             .map(|value| value as usize);
         transformer
-            .forward_with_guidance_mask_memory(lat_in, cond, &t, Some(&guidance), cond_mask, budget)
+            .forward_with_guidance_mask_memory(
+                lat_in,
+                cond,
+                &t,
+                Some(&guidance),
+                cond_mask,
+                budget,
+                nag,
+            )
             .map_err(CandleError::from)
     };
     run_scm_sampler(
@@ -1336,15 +1391,25 @@ impl SanaSprintPipeline {
         preview: &candle_gen::preview::PreviewHook<'_>,
     ) -> Result<Image> {
         let conditioning = candle_gen::gen_core::with_prompt_encoding(on_progress, || {
-            self.encode_conditioning(req.prompt)
+            self.encode_conditioning(req.prompt, req.nag)
         })?;
         self.generate_with_conditioning(req, &conditioning, device, cancel, on_progress, preview)
     }
 
     /// Encode the seed-independent Sprint prompt once for a whole `count` batch.
-    pub(crate) fn encode_conditioning(&self, prompt: &str) -> Result<SanaSprintConditioning> {
+    pub(crate) fn encode_conditioning(
+        &self,
+        prompt: &str,
+        nag: Option<&candle_gen::gen_core::NagConfig>,
+    ) -> Result<SanaSprintConditioning> {
         let (cond, cond_mask) = self.text_encoder.encode_with_mask(prompt)?;
-        Ok(SanaSprintConditioning { cond, cond_mask })
+        // Sprint's guidance is an embedded scalar, never a CFG branch.
+        let nag = encode_nag_caption(&self.text_encoder, nag, false)?;
+        Ok(SanaSprintConditioning {
+            cond,
+            cond_mask,
+            nag,
+        })
     }
 
     /// Encode the seed-independent Sprint img2img reference once for a whole `count` batch.
@@ -1466,6 +1531,7 @@ impl SanaSprintPipeline {
             on_progress,
             preview,
             memory,
+            conditioning.nag.as_ref(),
         )?;
         on_progress(Progress::Decoding);
         decode_to_image_memory(&self.decoder, &self.dc_ae_cfg, &latents, memory)
@@ -1523,7 +1589,12 @@ pub(crate) fn generate_sprint_staged(
         on_progress,
         || -> std::result::Result<_, candle_gen::CandleError> {
             let (cond, cond_mask) = text.encode_with_mask(req.prompt)?;
-            let conditioning = SanaSprintConditioning { cond, cond_mask };
+            let nag = encode_nag_caption(&text, req.nag, false)?;
+            let conditioning = SanaSprintConditioning {
+                cond,
+                cond_mask,
+                nag,
+            };
             Ok(conditioning)
         },
     )?;
@@ -1593,6 +1664,7 @@ pub(crate) fn generate_sprint_staged(
             on_progress,
             preview,
             Some(memory),
+            conditioning.nag.as_ref(),
         )?);
     }
     candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
@@ -1742,6 +1814,7 @@ pub fn denoise_sprint_from_memory(
         on_progress,
         preview,
         memory,
+        None,
     )
 }
 
@@ -1761,6 +1834,7 @@ pub(crate) fn denoise_sprint_from_masked_memory(
     on_progress: &mut dyn FnMut(Progress),
     preview: &candle_gen::preview::PreviewHook<'_>,
     memory: Option<candle_gen::gen_core::GenerationMemory>,
+    nag: Option<&SanaNagCaption>,
 ) -> Result<Tensor> {
     let embedded = candle_gen::execution::f32_policy(
         "sana/embedded_guidance",
@@ -1774,7 +1848,15 @@ pub(crate) fn denoise_sprint_from_masked_memory(
             .and_then(|memory| memory.attention_chunk_size)
             .map(|value| value as usize);
         transformer
-            .forward_with_guidance_mask_memory(lat_in, cond, &t, Some(&guidance), cond_mask, budget)
+            .forward_with_guidance_mask_memory(
+                lat_in,
+                cond,
+                &t,
+                Some(&guidance),
+                cond_mask,
+                budget,
+                nag,
+            )
             .map_err(CandleError::from)
     };
     run_scm_sampler_from(
@@ -1960,7 +2042,7 @@ mod tests {
             .matches("forward_with_guidance_mask_memory(")
             .count()
             != 1
-            || !sprint_denoise.contains("Some(&guidance),cond_mask,budget)")
+            || !sprint_denoise.contains("Some(&guidance),cond_mask,budget,nag,)")
         {
             return Err("Sprint transformer call must receive its gathered mask".into());
         }
@@ -1974,7 +2056,7 @@ mod tests {
             0,
         ));
         let masked_block_call =
-            "block.forward(&hidden,&caption,caption_mask,&temb,ph,pw,attention_budget,)?";
+            "block.forward(&hidden,&caption,caption_mask,&temb,ph,pw,attention_budget,nag.as_ref(),)?";
         if forward.matches(masked_block_call).count() != 2 {
             return Err(
                 "resident and streamed Candle block routes must both preserve caption_mask".into(),

@@ -18,7 +18,7 @@
 use mlx_gen::weights::Weights;
 use mlx_gen_flux2::{
     prepare_grid_ids, prepare_text_ids, CacheMode, CfgBranch, Flux2Config, Flux2ForwardInputs,
-    Flux2KvCache, Flux2KvCfgCaches, Flux2Transformer,
+    Flux2KvCache, Flux2KvCfgCaches, Flux2Nag, Flux2Transformer,
 };
 use mlx_rs::ops::{array_eq, concatenate_axis};
 use mlx_rs::Array;
@@ -413,6 +413,222 @@ fn extract_materializes_every_slot_with_the_step_output() {
     }
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED kv_cache_parity::extract_materializes_every_slot_with_the_step_output");
+}
+
+// -------------------------------------------------------------------------------------------------
+// NAG on the kv edit (SW-F405): the negative caption rows follow the reference span, so the extract
+// slices the references in front of them and a cached step splices them back there. The cached
+// reference keys are context of both NAG branches, as on the uncached Klein9bEdit route.
+// -------------------------------------------------------------------------------------------------
+
+fn nag_config() -> mlx_gen::gen_core::NagConfig {
+    mlx_gen::gen_core::NagConfig {
+        negative_prompt: "blurry".into(),
+        ..Default::default()
+    }
+}
+
+/// A 2-row negative caption (a different length from the positive one) and its position ids.
+fn nag_negative(f: &Fixture) -> (Array, Array) {
+    let width = f.txt.shape()[2];
+    let values: Vec<f32> = (0..2 * width).map(|i| (i as f32) * 0.031 - 0.4).collect();
+    (
+        Array::from_slice(&values, &[1, 2, width]),
+        mlx_gen_flux2::prepare_text_ids(2),
+    )
+}
+
+/// `Flux2Render::forward` with NAG: `[target, ref]` when `include_ref`, else `[target]`, threading
+/// `cache` (or none for the uncached Klein9bEdit route); keeps the target tokens.
+fn nag_forward(
+    f: &Fixture,
+    negative: Option<(&Array, &Array)>,
+    config: &mlx_gen::gen_core::NagConfig,
+    include_ref: bool,
+    cache: Option<&Flux2KvCache>,
+) -> Array {
+    let target_rows = f.target.shape()[1];
+    let (hidden, img_ids) = if include_ref {
+        (
+            concatenate_axis(&[&f.target, &f.ref_lat], 1).unwrap(),
+            concatenate_axis(&[&f.target_ids, &f.ref_ids], 1).unwrap(),
+        )
+    } else {
+        (f.target.clone(), f.target_ids.clone())
+    };
+    let out =
+        f.t.forward_with_mem_pag(
+            &Flux2ForwardInputs {
+                hidden_states: &hidden,
+                encoder_hidden_states: &f.txt,
+                img_ids: &img_ids,
+                txt_ids: &f.txt_ids,
+                timestep: TS,
+                guidance: None,
+            },
+            cache,
+            &mlx_gen_flux2::MemoryConfig::OFF,
+            mlx_gen::attention::AttentionPlan::UNBOUNDED,
+            None,
+            None,
+            negative.map(|(negative, negative_ids)| Flux2Nag {
+                negative,
+                negative_ids,
+                target_rows,
+                config,
+            }),
+        )
+        .unwrap();
+    leading(&out, target_rows)
+}
+
+#[ignore = "model inference; explicit model-proof workflow"]
+#[test]
+fn nag_kv_edit_matches_the_uncached_nag_edit_on_every_cached_step() {
+    let f = Fixture::load();
+    let config = nag_config();
+    let (negative, negative_ids) = nag_negative(&f);
+    let nag = Some((&negative, &negative_ids));
+    // The uncached Klein9bEdit NAG forward at the same latent and timestep.
+    let oracle = nag_forward(&f, nag, &config, true, None);
+    let unguided = nag_forward(&f, None, &config, true, None);
+    assert!(
+        max_abs_diff(&oracle, &unguided) > 0.0,
+        "the fixture must discriminate NAG from the unguided forward"
+    );
+
+    // Extract is transparent under NAG: it only stores the reference span in front of the
+    // negative caption rows.
+    let cache = Flux2KvCache::new(1, 1);
+    cache.configure(CacheMode::Extract, f.ref_seq());
+    let extract = nag_forward(&f, nag, &config, true, Some(&cache));
+    assert!(
+        exact_eq(&extract, &oracle),
+        "NAG extract must be byte-identical to the uncached NAG forward"
+    );
+    assert!(cache.is_populated());
+
+    // `Flux2::generate`'s loop: NAG runs with CFG off, so there is one (positive) cache.
+    let mut caches = Flux2KvCfgCaches::new(1, 1, false, f.ref_seq());
+    for step in 0..3 {
+        let kv = caches
+            .velocity(1.0, |branch, include_ref, cache| {
+                assert_eq!(branch, CfgBranch::Positive, "NAG runs with CFG off");
+                Ok(nag_forward(&f, nag, &config, include_ref, Some(cache)))
+            })
+            .unwrap();
+        let error = max_abs_diff(&kv, &oracle);
+        eprintln!("nag kv edit step {step}: max |kv - uncached nag| = {error:e}");
+        assert!(
+            exact_eq(&kv, &oracle),
+            "step {step}: the cached NAG forward diverged from the uncached NAG edit (max {error:e})"
+        );
+    }
+    let cached = caches.cache(CfgBranch::Positive).unwrap();
+    assert_eq!(cached.mode(), Some(CacheMode::Cached));
+    assert_eq!(cached.spliced_rows(), f.ref_seq() as i32);
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED kv_cache_parity::nag_kv_edit_matches_the_uncached_nag_edit_on_every_cached_step");
+}
+
+#[ignore = "model inference; explicit model-proof workflow"]
+#[test]
+fn nag_off_runs_the_unchanged_kv_cache_path() {
+    let f = Fixture::load();
+    let descriptor = mlx_gen_flux2::descriptor_klein_9b_kv_edit();
+    let request = |nag: mlx_gen::gen_core::NagConfig| mlx_gen::gen_core::GenerationRequest {
+        prompt: "a cat".into(),
+        width: 512,
+        height: 512,
+        steps: Some(4),
+        guidance: Some(1.0),
+        features: mlx_gen::gen_core::FeatureParams {
+            nag: Some(nag),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let stock = |caches: &mut Flux2KvCfgCaches| {
+        caches
+            .velocity(1.0, |_, include_ref, cache| {
+                Ok(cfg_forward(
+                    &f,
+                    &f.txt,
+                    CfgBranch::Positive,
+                    include_ref,
+                    Some(cache),
+                ))
+            })
+            .unwrap()
+    };
+    let mut reference = Flux2KvCfgCaches::new(1, 1, false, f.ref_seq());
+    let stock_steps: Vec<Array> = (0..3).map(|_| stock(&mut reference)).collect();
+
+    // phi = 0 or alpha = 0 resolves to no NAG: the render passes no negative caption and the
+    // forward is the stock cache path, byte for byte.
+    for inactive in [
+        mlx_gen::gen_core::NagConfig {
+            phi: 0.0,
+            ..nag_config()
+        },
+        mlx_gen::gen_core::NagConfig {
+            alpha: 0.0,
+            ..nag_config()
+        },
+    ] {
+        let inactive_request = request(inactive.clone());
+        let resolved = descriptor
+            .capabilities
+            .resolve_nag(&inactive_request)
+            .unwrap();
+        assert!(resolved.is_none(), "inactive NAG must be an exact bypass");
+        let (negative, negative_ids) = nag_negative(&f);
+        let mut caches = Flux2KvCfgCaches::new(1, 1, false, f.ref_seq());
+        for (step, want) in stock_steps.iter().enumerate() {
+            let got = caches
+                .velocity(1.0, |_, include_ref, cache| {
+                    Ok(nag_forward(
+                        &f,
+                        resolved.map(|_| (&negative, &negative_ids)),
+                        &inactive,
+                        include_ref,
+                        Some(cache),
+                    ))
+                })
+                .unwrap();
+            assert!(
+                exact_eq(&got, want),
+                "step {step}: inactive NAG changed the cache path"
+            );
+        }
+    }
+
+    // Active NAG with the positive caption as the negative one guides nothing: both branches read
+    // the same text and the same cached reference keys.
+    let config = nag_config();
+    let mut caches = Flux2KvCfgCaches::new(1, 1, false, f.ref_seq());
+    for (step, want) in stock_steps.iter().enumerate() {
+        let got = caches
+            .velocity(1.0, |_, include_ref, cache| {
+                Ok(nag_forward(
+                    &f,
+                    Some((&f.txt, &f.txt_ids)),
+                    &config,
+                    include_ref,
+                    Some(cache),
+                ))
+            })
+            .unwrap();
+        let drift = max_abs_diff(&got, want);
+        assert!(
+            drift < 1e-4,
+            "step {step}: identical negative caption drifted {drift}"
+        );
+    }
+    crate::model_inference_device::record_model_inference_device();
+    println!(
+        "MODEL_INFERENCE_BODY_COMPLETED kv_cache_parity::nag_off_runs_the_unchanged_kv_cache_path"
+    );
 }
 
 // -------------------------------------------------------------------------------------------------

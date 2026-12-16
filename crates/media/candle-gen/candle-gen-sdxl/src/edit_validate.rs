@@ -113,6 +113,8 @@ fn real_weight_edit() {
         // Inert: this harness validates the render, not the preview stream — sc-16954 covers that in
         // `tests/preview_real_weights.rs`.
         preview: candle_gen::gen_core::PreviewSink::default(),
+        // Ordinary CFG edit: this harness validates the edit/inpaint pipeline, not NAG.
+        nag: None,
     };
     let mut noop = |_p: Progress| {};
 

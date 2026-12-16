@@ -183,6 +183,55 @@ pub const MODEL_ID: &str = "sdxl";
 /// which register under this same `"sdxl"` generator) reuse this tag rather than redeclaring it.
 pub const PID_BACKBONE: &str = "sdxl";
 
+/// Extra activation geometry of NAG on the SDXL U-Net's text cross-attention: the widest
+/// cross-attention level (1280 channels, 5120-wide GEGLU), one 77-token dual-CLIP window (2048
+/// wide) per caption and one token per 16 pixels at the finest attention level. Mirrors
+/// `candle-gen-sdxl`.
+pub const SDXL_NAG_WORKSPACE: mlx_gen::gen_core::NagWorkspace = mlx_gen::gen_core::NagWorkspace {
+    hidden_size: 1280,
+    intermediate_size: 5120,
+    text_embedding_width: 2048,
+    max_text_tokens: 77,
+    max_edit_text_tokens: 77,
+    activation_element_bytes: 4,
+    image_patch_edge: 16,
+};
+
+/// NAG on the SDXL U-Net: classifier-free guidance (default 7.0) must be off (1.0); the guided
+/// rows are each text cross-attention's latent queries.
+pub fn sdxl_nag_capability() -> mlx_gen::gen_core::NagCapability {
+    mlx_gen::gen_core::NagCapability::new(7.0, 1.0).with_workspace(SDXL_NAG_WORKSPACE)
+}
+
+fn nag_selected_default(req: &GenerationRequest) -> Option<f32> {
+    crate::sampling::default_guidance(req)
+}
+
+/// The request's CFG default under its selected sampler, from the resolution the sampler uses: the
+/// distilled `lcm`, `lightning` and `hyper` samplers default to CFG off, so NAG on them needs no
+/// `guidance` (SW-F405). Declared beside [`sdxl_nag_capability`].
+pub const SDXL_NAG_SELECTED_DEFAULT: mlx_gen::gen_core::nag::NagSelectedDefault =
+    mlx_gen::gen_core::nag::NagSelectedDefault::new(nag_selected_default);
+
+/// The NAG receipt of a finished SDXL render: the resolved controls and the denoise steps they
+/// guided (the plan's executed steps, else the resolved sampling's).
+fn nag_execution_report(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+    plan: Option<&mlx_gen::gen_core::RenderPlan>,
+) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::NagExecutionReport>> {
+    let Some(config) = descriptor.capabilities.resolve_nag(req)? else {
+        return Ok(None);
+    };
+    let steps = match plan {
+        Some(plan) => plan.executed_steps(),
+        None => crate::sampling::ResolvedSampling::resolve(req)
+            .map_err(mlx_gen::gen_core::Error::from)?
+            .steps(),
+    };
+    Ok((steps > 0).then(|| config.execution_report(steps as u32)))
+}
+
 /// Primary typed route declaration for MLX SDXL (`REG-1`, `AP5`).
 pub(crate) fn route_sdxl() -> mlx_gen::gen_core::RouteRecord {
     let mut schedulers = vec!["discrete"];
@@ -237,7 +286,10 @@ pub(crate) fn route_sdxl() -> mlx_gen::gen_core::RouteRecord {
                 supports_h3_image_sampler: false,
             },
             denoiser: mlx_gen::gen_core::ModelBinding::family_model(
-                mlx_gen::gen_core::FamilyModelSpec::new("sdxl_unet").with_low_res_start(),
+                mlx_gen::gen_core::FamilyModelSpec::new("sdxl_unet")
+                    .with_low_res_start()
+                    .with_nag(sdxl_nag_capability())
+                    .with_nag_selected_default(SDXL_NAG_SELECTED_DEFAULT),
             ),
             latent_codec: mlx_gen::gen_core::LatentCodecDeclaration {
                 codec_id: Some("sdxl_vae"),
@@ -1322,7 +1374,9 @@ impl mlx_gen::gen_core::Generator for Sdxl {
         }
         let output =
             mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))?;
-        Ok(mlx_gen::gen_core::GenerationReport::from_output(output))
+        let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
+        report.nag = nag_execution_report(&self.descriptor, req, None)?;
+        Ok(report)
     }
 
     fn generate_planned_with_memory_execution(
@@ -1395,8 +1449,11 @@ impl mlx_gen::gen_core::Generator for Sdxl {
                 self.observe_loaded();
                 let mut progress =
                     |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                self.generate_observed_with_execution(req, execution, &mut progress)
-                    .map(mlx_gen::gen_core::GenerationReport::from_output)
+                let output =
+                    self.generate_observed_with_execution(req, execution, &mut progress)?;
+                let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
+                report.nag = nag_execution_report(&self.descriptor, req, None)?;
+                Ok(report)
             },
         )
     }
@@ -1534,6 +1591,7 @@ impl Sdxl {
         )?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
         report.low_res_start = plan.low_res_start_execution_report("f16", 2, "base_unet")?;
+        report.nag = nag_execution_report(&self.descriptor, req, Some(plan))?;
         Ok(report)
     }
 }
@@ -1674,6 +1732,14 @@ impl Sdxl {
             sampling.route().is_curated() || req.features.chained_denoise_passes.is_some();
         let cfg_on = sampling.guidance() > 1.0;
         let negative = req.negative_prompt.as_deref().unwrap_or("");
+        // NAG (classifier-free guidance off): the NAG negative prompt is tokenized as the second
+        // row, exactly where a CFG uncond row would be, and binds to the text cross-attention.
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
+        if nag.is_some() && cfg_on {
+            return Err(Error::Unsupported(
+                "sdxl: NAG requires classifier-free guidance off (guidance 1.0)".into(),
+            ));
+        }
         let base_seed = req.seed.unwrap_or_else(default_seed);
         let reference = self.resolve_reference(req)?;
         let mask = self.resolve_mask(req)?;
@@ -1712,9 +1778,12 @@ impl Sdxl {
         // window count is decided ONCE here, as the max over both CFG rows, so `[cond, uncond]` stay
         // stackable and the negative prompt takes exactly the same path as the positive one. A
         // request whose rows both fit is a single window that IS the pre-sc-20528 token batch.
-        let tokens = self
-            .tokenizer
-            .tokenize_windows(&req.prompt, if cfg_on { Some(negative) } else { None })?;
+        let second_row = match nag {
+            Some(config) => Some(config.negative_prompt.as_str()),
+            None if cfg_on => Some(negative),
+            None => None,
+        };
+        let tokens = self.tokenizer.tokenize_windows(&req.prompt, second_row)?;
 
         // ── Ladder request resolution (SC-15525) ────────────────────────────────────────────────
         // Rung 1 is request-scoped from here on: the load-time `OffloadPolicy` is only the default a
@@ -1762,6 +1831,7 @@ impl Sdxl {
             stage_residency,
             decode_tiling,
             forward_plan,
+            nag,
         })
     }
 
@@ -1787,6 +1857,28 @@ impl Sdxl {
     ) -> Result<SdxlDenoised> {
         let req = request.req;
         let heavy = heavy_owned.as_ref();
+        // NAG: the encoded rows are `[prompt, NAG negative]`. The denoise reads the prompt row (CFG
+        // is off), pooled text and `time_ids` stay positive, and the negative row binds to every
+        // U-Net text cross-attention through the forward plan.
+        let (conditioning, pooled, nag_negative) = match request.nag {
+            Some(_) => {
+                let row = |a: &mlx_rs::Array, k: i32| -> Result<mlx_rs::Array> {
+                    Ok(a.take_axis(mlx_rs::Array::from_slice(&[k], &[1]), 0)?)
+                };
+                (
+                    row(&conditioning, 0)?,
+                    row(&pooled, 0)?,
+                    Some(row(&conditioning, 1)?),
+                )
+            }
+            None => (conditioning, pooled, None),
+        };
+        let forward_plan = request.forward_plan.with_nag(
+            request
+                .nag
+                .zip(nag_negative.as_ref())
+                .map(|(config, negative)| crate::plan::SdxlNag { negative, config }),
+        );
         mlx_gen::image_execution::policy_debug("sdxl.sampling_route", &request.sampling.route());
         let (mode, guidance) = prepare_conditioning(request, heavy_owned, &heavy)?;
         let time_ids = text_time_ids(pooled.shape()[0]);
@@ -1825,6 +1917,7 @@ impl Sdxl {
             time_ids: &time_ids,
             latent_shape,
             vp_plan,
+            forward_plan,
         };
         // The common serial owner seeds before this closure and retains the appended latents
         // through every subsequent output, exactly as the historical inline count loop did.
@@ -1940,6 +2033,9 @@ struct SdxlRequest<'r> {
     stage_residency: bool,
     decode_tiling: Option<mlx_gen::tiling::TilingConfig>,
     forward_plan: crate::plan::SdxlForwardPlan<'r>,
+    /// The resolved NAG controls when NAG is active: the encoded second text row is then the NAG
+    /// negative text, not a CFG uncond row.
+    nag: Option<&'r mlx_gen::gen_core::NagConfig>,
 }
 
 /// The role the request's Reference / Mask / Control inputs play (sc-27336), resolved once from
@@ -2192,6 +2288,8 @@ struct SdxlRenderPlan<'a, 'p, 's> {
     time_ids: &'a mlx_rs::Array,
     latent_shape: [i32; 4],
     vp_plan: Option<VpCapturePlan>,
+    /// The request's forward plan with the NAG negative text bound (when active).
+    forward_plan: crate::plan::SdxlForwardPlan<'a>,
 }
 
 /// What an SDXL output's start keeps alive until its final latent has been collected — the same
@@ -2446,7 +2544,7 @@ impl<'a, 'p, 's> SdxlRenderPlan<'a, 'p, 's> {
                     controls,
                     ip,
                     None,
-                    self.request.forward_plan,
+                    self.forward_plan,
                 )?,
                 None => denoise_cfgpp_with_preview(
                     self.unet,
@@ -2464,7 +2562,7 @@ impl<'a, 'p, 's> SdxlRenderPlan<'a, 'p, 's> {
                     controls,
                     ip,
                     None,
-                    self.request.forward_plan,
+                    self.forward_plan,
                 )?,
             }
         } else {
@@ -2488,7 +2586,7 @@ impl<'a, 'p, 's> SdxlRenderPlan<'a, 'p, 's> {
                     controls,
                     ip,
                     None,
-                    self.request.forward_plan,
+                    self.forward_plan,
                 )?,
                 None => denoise_curated_with_preview(
                     self.unet,
@@ -2507,7 +2605,7 @@ impl<'a, 'p, 's> SdxlRenderPlan<'a, 'p, 's> {
                     controls,
                     ip,
                     None,
-                    self.request.forward_plan,
+                    self.forward_plan,
                 )?,
             }
         };
@@ -2529,7 +2627,7 @@ impl<'a, 'p, 's> SdxlRenderPlan<'a, 'p, 's> {
     ) -> Result<mlx_rs::Array> {
         let req = self.request.req;
         let cfg = self.request.sampling.guidance();
-        let d = Denoiser::with_plan(self.unet, sampler, self.request.forward_plan);
+        let d = Denoiser::with_plan(self.unet, sampler, self.forward_plan);
         if let Some(run) = self.run {
             run.reset_image_denoise_phases();
         }
@@ -3774,6 +3872,81 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_request(&caps, &req).is_err());
+    }
+
+    /// The SDXL route guides every U-Net text cross-attention with NAG once CFG is off (guidance
+    /// 1.0); CFG, PAG and an inactive setting never reach the NAG path, and the receipt counts the
+    /// executed steps. Mirrors `candle-gen-sdxl`.
+    #[test]
+    fn sdxl_declares_nag_with_cfg_off_and_reports_it() {
+        let d = descriptor();
+        assert_eq!(d.capabilities.nag, Some(sdxl_nag_capability()));
+        let guided = |guidance: Option<f32>| GenerationRequest {
+            prompt: "a fox".into(),
+            guidance,
+            steps: Some(12),
+            features: mlx_gen::gen_core::FeatureParams {
+                nag: Some(mlx_gen::gen_core::NagConfig {
+                    negative_prompt: "blurry".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let on = guided(Some(1.0));
+        assert!(validate_request(&d.capabilities, &on).is_ok());
+        assert!(d.capabilities.resolve_nag(&on).unwrap().is_some());
+        assert!(validate_request(&d.capabilities, &guided(None)).is_err());
+        assert!(validate_request(&d.capabilities, &guided(Some(7.0))).is_err());
+        let mut pag = guided(Some(1.0));
+        pag.features.pag = Some(mlx_gen::gen_core::PagConfig {
+            scale: 1.5,
+            ..Default::default()
+        });
+        assert!(d.capabilities.resolve_nag(&pag).is_err());
+        let mut off = guided(Some(1.0));
+        off.features.nag.as_mut().unwrap().alpha = 0.0;
+        assert!(nag_execution_report(&d, &off, None).unwrap().is_none());
+
+        // The distilled samplers default to CFG off, from the resolution the sampler uses: NAG on
+        // them needs no `guidance`, and an explicit CFG scale is still refused.
+        assert_eq!(
+            d.capabilities.nag_selected_default,
+            Some(SDXL_NAG_SELECTED_DEFAULT)
+        );
+        for (sampler, steps) in [("lcm", 8), ("lightning", 4), ("hyper", 4)] {
+            let omitted = GenerationRequest {
+                sampler: Some(sampler.into()),
+                steps: None,
+                ..guided(None)
+            };
+            let resolved = crate::sampling::ResolvedSampling::resolve(&omitted).unwrap();
+            assert_eq!(resolved.steps(), steps, "{sampler}");
+            assert!(
+                validate_request(&d.capabilities, &omitted).is_ok(),
+                "{sampler}"
+            );
+            assert!(
+                d.capabilities.resolve_nag(&omitted).unwrap().is_some(),
+                "{sampler}"
+            );
+            assert!(
+                d.capabilities
+                    .resolve_nag(&GenerationRequest {
+                        guidance: Some(4.0),
+                        ..omitted.clone()
+                    })
+                    .is_err(),
+                "{sampler}"
+            );
+        }
+        // An ordinary sampler keeps the production default of CFG on.
+        let euler = GenerationRequest {
+            sampler: Some("euler".into()),
+            ..guided(None)
+        };
+        assert!(d.capabilities.resolve_nag(&euler).is_err());
     }
 
     #[test]

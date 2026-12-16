@@ -204,7 +204,7 @@ mod tests {
     ) -> Vec<f32> {
         let (hidden, caption, temb) = inputs(cfg);
         let out = block
-            .forward(&hidden, &caption, None, &temb, 2, 2, budget)
+            .forward_nag(&hidden, &caption, None, None, &temb, 2, 2, budget)
             .unwrap();
         out.as_slice::<f32>().to_vec()
     }
@@ -262,9 +262,10 @@ mod tests {
     fn run(block: &SanaBlock, cfg: &SanaTransformerConfig) -> Vec<f32> {
         let (hidden, caption, temb) = inputs(cfg);
         let out = block
-            .forward(
+            .forward_nag(
                 &hidden,
                 &caption,
+                None,
                 None,
                 &temb,
                 2,

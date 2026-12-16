@@ -16,8 +16,8 @@ use gen_backend::{DType, LayerBackend};
 use gen_core_flux3::DitConfig;
 
 pub use dit::{
-    check_ref_time_pair, BlockParts, Flux3BlockId, Flux3Dit, Flux3DitParts, MlpParts,
-    PreparedTrainingForward, SampleTokens, REF_TIME_KEYS,
+    check_ref_time_pair, single_stream_nag_layout, BlockParts, Flux3BlockId, Flux3Dit,
+    Flux3DitParts, Flux3Nag, MlpParts, PreparedTrainingForward, SampleTokens, REF_TIME_KEYS,
 };
 pub use pipeline::{
     flux3_driver_support, image_ids, Flux3BaseDriver, Flux3FlowMapDriver, Flux3FlowMapForward,
@@ -130,8 +130,9 @@ pub trait Flux3Backend: LayerBackend {
         rope: &Self::RopeTable,
     ) -> Result<Self::Tensor, Self::Error>;
 
-    /// Packed per-sample SDPA (and optional PAG on leading image tokens), honoring
-    /// `OpMode::Composable`.
+    /// Packed per-sample SDPA (and optional PAG on leading image tokens, or NAG with one
+    /// [`gen_core::nag::NagLayout`] per sample bound), honoring `OpMode::Composable`. PAG and NAG
+    /// are never both set.
     #[allow(clippy::too_many_arguments)]
     fn packed_attention(
         &self,
@@ -141,6 +142,7 @@ pub trait Flux3Backend: LayerBackend {
         bounds: &[(usize, usize)],
         compute: DType,
         pag_image_placements: Option<&[(usize, usize)]>,
+        nag: Option<(&[gen_core::nag::NagLayout], &gen_core::NagConfig)>,
     ) -> Result<Self::Tensor, Self::Error>;
 
     /// Expand one `[1, hidden]` modulation row over `len` tokens.
@@ -365,11 +367,13 @@ mod tests {
     type PagCallLog = Arc<RefCell<Vec<(usize, Option<Vec<(usize, usize)>>)>>>;
     type BoundsLog = Arc<RefCell<Vec<Vec<(usize, usize)>>>>;
     type OpModeLog = Arc<RefCell<Vec<OpMode>>>;
+    type NagCallLog = Arc<RefCell<Vec<Option<Vec<gen_core::nag::NagLayout>>>>>;
 
     #[derive(Clone, Default)]
     struct MetaBackend {
         mode: Cell<OpMode>,
         pag_calls: PagCallLog,
+        nag_calls: NagCallLog,
         attn_bounds: BoundsLog,
         attn_modes: OpModeLog,
         materializes: Arc<AtomicUsize>,
@@ -899,8 +903,12 @@ mod tests {
             bounds: &[(usize, usize)],
             compute: DType,
             pag_image_placements: Option<&[(usize, usize)]>,
+            nag: Option<(&[gen_core::nag::NagLayout], &gen_core::NagConfig)>,
         ) -> Result<MetaTensor> {
             let [_b, h, n, d] = [q.dims[0], q.dims[1], q.dims[2], q.dims[3]];
+            self.nag_calls
+                .borrow_mut()
+                .push(nag.map(|(layouts, _)| layouts.to_vec()));
             self.attn_bounds.borrow_mut().push(bounds.to_vec());
             self.attn_modes.borrow_mut().push(self.mode.get());
             self.pag_calls
@@ -1228,6 +1236,114 @@ mod tests {
             })
             .unwrap();
         assert_eq!(comp_out.dims, vec![6, 16]);
+    }
+
+    #[test]
+    fn flux3_nag_guides_only_single_stream_image_rows_with_one_layout_per_sample() {
+        use gen_core::nag::{NagLayout, NagSpan};
+        let cfg = tiny_cfg(true);
+        let backend = MetaBackend::default();
+        let dit = meta_dit(backend.clone(), &cfg, DType::BF16);
+        let tensor = |rows: usize, width: usize| MetaTensor {
+            dims: vec![rows, width],
+            dtype: DType::BF16,
+        };
+        let (img0, img1, ref0) = (tensor(6, 16), tensor(4, 16), tensor(3, 16));
+        let (txt0, txt1, neg0, neg1) = (tensor(5, 64), tensor(5, 64), tensor(2, 64), tensor(3, 64));
+        let ids = |n: usize| vec![[0.0f32; 4]; n];
+        let (ids6, ids4, ids3, ids5, ids2) = (ids(6), ids(4), ids(3), ids(5), ids(2));
+        let samples = [
+            SampleTokens {
+                text: &txt0,
+                text_ids: &ids5,
+                image: &img0,
+                image_ids: &ids6,
+                image_cond: Some((&ref0, &ids3)),
+                timestep: 1.0,
+                target_timestep: Some(0.5),
+            },
+            SampleTokens {
+                text: &txt1,
+                text_ids: &ids5,
+                image: &img1,
+                image_ids: &ids4,
+                image_cond: None,
+                timestep: 0.75,
+                target_timestep: Some(0.25),
+            },
+        ];
+        let negatives = [
+            TextTokens {
+                tokens: &neg0,
+                ids: &ids2,
+            },
+            TextTokens {
+                tokens: &neg1,
+                ids: &ids3,
+            },
+        ];
+        let config = gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let nag = Flux3Nag {
+            negatives: &negatives,
+            config: &config,
+        };
+        let out = dit.forward_guided(&samples, None, Some(nag)).unwrap();
+        // Only the image rows leave the DiT.
+        assert_eq!(out.dims, vec![10, 16]);
+
+        // Early per-mode blocks are never guided; the negative captions are extra text prompts,
+        // one bound per prompt: [pos0, pos1, neg0, neg1].
+        let bounds = backend.attn_bounds.borrow();
+        let nag_log = backend.nag_calls.borrow();
+        assert_eq!(nag_log.len(), 8);
+        for call in 0..6 {
+            assert!(nag_log[call].is_none(), "early call {call}");
+        }
+        assert_eq!(bounds[4], vec![(0, 5), (5, 10), (10, 12), (12, 15)]);
+        // Single stream: per sample [image, image_cond, text, negative text] in one bound.
+        assert_eq!(bounds[6], vec![(0, 16), (16, 28)]);
+        let want = vec![
+            NagLayout::joint([
+                NagSpan::target(6),
+                NagSpan::shared(3),
+                NagSpan::positive(5),
+                NagSpan::negative(2),
+            ])
+            .unwrap(),
+            NagLayout::joint([
+                NagSpan::target(4),
+                NagSpan::positive(5),
+                NagSpan::negative(3),
+            ])
+            .unwrap(),
+        ];
+        for call in 6..8 {
+            assert_eq!(nag_log[call].as_ref(), Some(&want), "single call {call}");
+        }
+        assert_eq!(want[0].target_rows(), 6);
+        assert_eq!(
+            single_stream_nag_layout(6, 3, 5, 2)
+                .unwrap()
+                .branch_shapes(),
+            [(14, 14), (8, 11)]
+        );
+
+        // NAG off leaves the forward unchanged: no layouts anywhere.
+        drop(nag_log);
+        drop(bounds);
+        backend.nag_calls.borrow_mut().clear();
+        dit.forward_guided(&samples, None, None).unwrap();
+        assert!(backend.nag_calls.borrow().iter().all(Option::is_none));
+        // NAG refuses active PAG and a missing negative caption.
+        assert!(dit.forward_guided(&samples, Some(&[2]), Some(nag)).is_err());
+        let short = Flux3Nag {
+            negatives: &negatives[..1],
+            config: &config,
+        };
+        assert!(dit.forward_guided(&samples, None, Some(short)).is_err());
     }
 
     struct MetaFlowForward;

@@ -20,6 +20,7 @@ use crate::loader::{
 use crate::nvfp4_dit::{BlockLeaf, DitPlan};
 use crate::quant::QLinear;
 use candle_gen::attention::{attend_nag, repeat_kv_bshd, AttnInputs, AttnPolicy};
+use candle_gen::candle_layers::attention::{AttentionOp, AttnPerturbation};
 use candle_gen::gen_core::attention::AttnChunkAxis;
 #[cfg(test)]
 use candle_gen::gen_core::attention_budget::AttentionBudget;
@@ -954,7 +955,9 @@ pub struct SingleStreamBlock {
 /// Prefix queries `0..prefix_len` (`[ctx]` or `[ctx ; ref_latents…]`) execute normal planned SDPA
 /// (preserving head/query chunking and CUDA FlashAttention contiguity) against all keys and values
 /// `0..S`; target image tokens `prefix_len..S` bypass `softmax(Q Kᵀ)` and receive identity
-/// self-attention `V_target = v[:, :, prefix_len.., :]`.
+/// self-attention `V_target = v[:, :, prefix_len.., :]`. The shared op's
+/// [`AttnPerturbation::PagPrefix`] owns that row partition; `sdpa_planned` is Krea's kernel for the
+/// attended prefix rows.
 pub(crate) fn pag_attention_bhsd(
     q: &Tensor,
     k: &Tensor,
@@ -969,13 +972,13 @@ pub(crate) fn pag_attention_bhsd(
             "krea PAG: prefix_len {prefix_len} out of bounds for sequence length {s} (target slice must be non-empty)"
         )));
     }
-    if prefix_len == 0 {
-        return Ok(v.clone());
-    }
-    let q_prefix = q.narrow(2, 0, prefix_len)?.contiguous()?;
-    let o_prefix = sdpa_planned(&q_prefix, k, v, scale, attention_plan)?;
-    let v_target = v.narrow(2, prefix_len, s - prefix_len)?;
-    Ok(Tensor::cat(&[&o_prefix, &v_target], 2)?)
+    AttentionOp::attend_with_kernel(
+        AttnInputs::new(q, k, v),
+        AttnPolicy::dense()
+            .with_plan(attention_plan)
+            .with_perturbation(AttnPerturbation::PagPrefix { prefix_len }),
+        |rows| sdpa_planned(&rows.q.contiguous()?, rows.k, rows.v, scale, attention_plan),
+    )
 }
 
 impl SingleStreamBlock {
@@ -1533,6 +1536,92 @@ mod tests {
         let fallback = sdpa(&q, &k, &v, 0.5, 20).unwrap();
         assert_chunks(2, 4);
         approx_eq(&full, &fallback);
+    }
+
+    /// The private Krea PAG split this crate carried until SW-F405 (the prefix rows through
+    /// `sdpa_planned`, concatenated with the target value rows), kept verbatim as the oracle of
+    /// the shared `PagPrefix` row partition.
+    fn retired_pag_attention_bhsd(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        scale: f64,
+        prefix_len: usize,
+        attention_plan: AttentionPlan<'_>,
+    ) -> candle_gen::Result<Tensor> {
+        let s = q.dim(2)?;
+        if prefix_len >= s {
+            return Err(candle_gen::CandleError::Msg(format!(
+                "krea PAG: prefix_len {prefix_len} out of bounds for sequence length {s} (target slice must be non-empty)"
+            )));
+        }
+        if prefix_len == 0 {
+            return Ok(v.clone());
+        }
+        let q_prefix = q.narrow(2, 0, prefix_len)?.contiguous()?;
+        let o_prefix = sdpa_planned(&q_prefix, k, v, scale, attention_plan)?;
+        let v_target = v.narrow(2, prefix_len, s - prefix_len)?;
+        Ok(Tensor::cat(&[&o_prefix, &v_target], 2)?)
+    }
+
+    /// The shared `PagPrefix` partition is bit-identical to the retired private split: empty,
+    /// partial and one-short prefixes, F32 and F16 (CPU matmul has no BF16 kernel), unbounded and
+    /// head-chunked plans; an out-of-range prefix refuses alike.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn shared_pag_prefix_is_bit_identical_to_the_retired_private_split() {
+        let device = Device::Cpu;
+        let (b, h, s, hd) = (1usize, 4usize, 9usize, 16usize);
+        let bits = |t: &Tensor| -> Vec<u32> {
+            t.to_dtype(candle_gen::candle_core::DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        };
+        for dtype in [
+            candle_gen::candle_core::DType::F32,
+            candle_gen::candle_core::DType::F16,
+        ] {
+            let random = || {
+                Tensor::randn(0f32, 1f32, (b, h, s, hd), &device)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap()
+            };
+            let (q, k, v) = (random(), random(), random());
+            for plan in [
+                AttentionPlan::UNBOUNDED,
+                AttentionPlan::budgeted(AttentionBudget::from_score_elements(
+                    (2 * s * s) as u64,
+                    false,
+                )),
+            ] {
+                for prefix_len in [0, 4, s - 1] {
+                    let retired =
+                        retired_pag_attention_bhsd(&q, &k, &v, 0.5, prefix_len, plan).unwrap();
+                    let shared = __model_proof_output!(pag_attention_bhsd(
+                        &q, &k, &v, 0.5, prefix_len, plan
+                    ))
+                    .unwrap();
+                    let case = format!("{dtype:?} {:?} {prefix_len}", plan.budget);
+                    assert_eq!(retired.dims(), shared.dims(), "{case}");
+                    assert_eq!(retired.dtype(), shared.dtype(), "{case}");
+                    assert_eq!(bits(&retired), bits(&shared), "{case}");
+                }
+                assert!(retired_pag_attention_bhsd(&q, &k, &v, 0.5, s, plan).is_err());
+                assert!(pag_attention_bhsd(&q, &k, &v, 0.5, s, plan).is_err());
+            }
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::block::tests::shared_pag_prefix_is_bit_identical_to_the_retired_private_split"
+        );
     }
 
     /// Both shared fast-path decisions execute one outer delegation. The single-head case remains

@@ -70,6 +70,29 @@ pub const SOLVER_ORDER_1_SAMPLER: &str = "euler";
 pub const SAMPLERS: [&str; 2] = [SOLVER_ORDER_2_SAMPLER, SOLVER_ORDER_1_SAMPLER];
 /// Classifier-free guidance scale (`sample.cfg_scale`).
 pub const DEFAULT_CFG_SCALE: f32 = 3.0;
+/// Guidance that turns classifier-free guidance off; NAG (SW-7519) requires it.
+pub const NAG_CFG_OFF_GUIDANCE: f32 = 1.0;
+/// Activation workspace of one NAG step (SW-7519) on the release backbone: the 2560-wide trunk, its
+/// SwiGLU (`mlp_ratio` 4), the 2560-wide text adapter over the 300-token window, f32 operands and
+/// the 16-pixel patch grid.
+pub const NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
+    hidden_size: 2560,
+    intermediate_size: 10_240,
+    text_embedding_width: 2560,
+    max_text_tokens: 300,
+    max_edit_text_tokens: 300,
+    activation_element_bytes: 4,
+    image_patch_edge: SIZE_MULTIPLE,
+};
+
+/// The NAG capability of the Iris-3B text-to-image route, shared by both backends. Guidance
+/// defaults to [`DEFAULT_CFG_SCALE`], so NAG needs it explicitly at [`NAG_CFG_OFF_GUIDANCE`]. The
+/// depth and restoration routes take no text prompt and declare none.
+pub const fn nag_capability() -> gen_core::NagCapability {
+    gen_core::NagCapability::new(DEFAULT_CFG_SCALE, NAG_CFG_OFF_GUIDANCE)
+        .with_workspace(NAG_WORKSPACE)
+}
+
 /// CFG gate: guidance applies at model-evaluation times strictly inside this interval.
 pub const DEFAULT_CFG_INTERVAL: (f64, f64) = (0.0, 1.0);
 /// Default output side (`--height` / `--width`).
@@ -1278,6 +1301,9 @@ pub struct GenerationParams {
     pub prediction: Prediction,
     /// The caption-overflow policy in force for this request.
     pub caption_overflow: CaptionOverflowPolicy,
+    /// Active NAG (SW-7519): its negative caption is encoded with the prompt's template and guides
+    /// the trunk attention of every step. `None` when NAG is absent or a bypass (`phi`/`alpha` 0).
+    pub nag: Option<gen_core::NagConfig>,
 }
 
 impl GenerationParams {
@@ -1343,6 +1369,7 @@ impl GenerationParams {
                 Some(policy) => policy,
                 None => config.caption_overflow()?,
             },
+            nag: req.active_nag().cloned(),
         })
     }
 
@@ -1900,6 +1927,49 @@ flow:
         IrisConfig::parse(RELEASE_CONFIG).unwrap()
     }
 
+    /// NAG (SW-7519): only an active NAG reaches the resolved controls; `phi` or `alpha` 0 is the
+    /// exact bypass and resolves to none.
+    #[test]
+    fn params_carry_only_an_active_nag() {
+        let nag = |phi, alpha| GenerationRequest {
+            guidance: Some(NAG_CFG_OFF_GUIDANCE),
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blur".into(),
+                    phi,
+                    tau: 2.5,
+                    alpha,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let p = GenerationParams::resolve(&nag(4.0, 0.25), 7, &release()).unwrap();
+        assert_eq!(
+            p.nag.as_ref().map(|n| n.negative_prompt.as_str()),
+            Some("blur")
+        );
+        assert!(!p.uses_cfg(), "NAG runs with CFG off");
+        for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
+            let p = GenerationParams::resolve(&nag(phi, alpha), 7, &release()).unwrap();
+            assert_eq!(p.nag, None, "phi {phi} alpha {alpha}");
+        }
+        let capability = nag_capability();
+        assert_eq!(capability.default_guidance, DEFAULT_CFG_SCALE);
+        assert_eq!(capability.cfg_off_guidance, NAG_CFG_OFF_GUIDANCE);
+        assert!(NAG_WORKSPACE.is_valid());
+        // The workspace mirrors the release backbone it prices.
+        let model = &release().model;
+        assert_eq!(NAG_WORKSPACE.hidden_size as usize, model.hidden_size);
+        assert_eq!(
+            NAG_WORKSPACE.intermediate_size as usize,
+            (model.hidden_size as f64 * model.mlp_ratio) as usize
+        );
+        assert_eq!(NAG_WORKSPACE.text_embedding_width as usize, model.text_dim);
+        assert_eq!(NAG_WORKSPACE.max_text_tokens as usize, model.text_len);
+        assert_eq!(NAG_WORKSPACE.image_patch_edge as usize, model.patch_size);
+    }
+
     #[test]
     fn params_take_the_release_defaults() {
         let p = GenerationParams::resolve(&GenerationRequest::default(), 7, &release()).unwrap();
@@ -1913,6 +1983,7 @@ flow:
         assert_eq!(p.prompts, [""]);
         assert_eq!(p.prediction, Prediction::Velocity);
         assert_eq!(p.caption_overflow, CaptionOverflowPolicy::Warn);
+        assert_eq!(p.nag, None);
         assert!(p.uses_cfg());
     }
 

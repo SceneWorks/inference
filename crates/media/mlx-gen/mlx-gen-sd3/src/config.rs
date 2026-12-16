@@ -203,6 +203,27 @@ impl Sd3Variant {
         }
     }
 
+    /// Normalized Attention Guidance (SW-7519) on this variant: CFG is off at guidance `1.0`, and
+    /// NAG requires it off. The workspace is the variant's MMDiT geometry carrying a second
+    /// (negative) CLIP ++ T5 context at f32 activations. Twin of
+    /// `candle_gen_sd3::Variant::nag_capability`.
+    pub fn nag_capability(self) -> mlx_gen::gen_core::NagCapability {
+        let arch = self.arch();
+        let width = |value: usize| u32::try_from(value).expect("SD3.5 geometry fits u32");
+        let context = width(crate::text::CONTEXT_SEQ_LEN);
+        mlx_gen::gen_core::NagCapability::new(self.default_guidance(), 1.0).with_workspace(
+            mlx_gen::gen_core::NagWorkspace {
+                hidden_size: width(arch.hidden()),
+                intermediate_size: width(4 * arch.hidden()),
+                text_embedding_width: width(arch.joint_attention_dim),
+                max_text_tokens: context,
+                max_edit_text_tokens: context,
+                activation_element_bytes: 4,
+                image_patch_edge: width(8 * arch.patch_size),
+            },
+        )
+    }
+
     /// Primary typed route declaration for this SD3.5 variant (`REG-1`, `AP5`).
     pub fn route_record(self) -> mlx_gen::gen_core::RouteRecord {
         let mut samplers = curated_sampler_names();
@@ -248,7 +269,9 @@ impl Sd3Variant {
                     supports_h3_image_sampler: false,
                 },
                 denoiser: mlx_gen::gen_core::ModelBinding::family_model(
-                    mlx_gen::gen_core::FamilyModelSpec::new(model_id).with_low_res_start(),
+                    mlx_gen::gen_core::FamilyModelSpec::new(model_id)
+                        .with_low_res_start()
+                        .with_nag(self.nag_capability()),
                 ),
                 latent_codec: mlx_gen::gen_core::LatentCodecDeclaration {
                     codec_id: Some("sd3_vae"),

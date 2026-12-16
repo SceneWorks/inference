@@ -8,7 +8,10 @@
 pub mod dit;
 pub mod sampling;
 
-pub use dit::{run_block_parts_with_sdpa, SupraBlockParts, SupraDit, SupraDitParts, LN_EPS};
+pub use dit::{
+    run_block_parts_with_sdpa, run_block_parts_with_sdpa_nag, SupraBlockNag, SupraBlockParts,
+    SupraDit, SupraDitParts, SupraNagText, LN_EPS,
+};
 pub use sampling::{
     broadcast, denoise, denoise_with_forward, predict_velocity_with_dit, velocity, ContextBatch,
     Supra2DriverMeta, Supra2EulerDriver, Supra2VelocityForward,
@@ -459,6 +462,33 @@ mod tests {
             _scale: Option<f64>,
             _additive_mask: Option<&MetaTensor>,
         ) -> Result<MetaTensor> {
+            ATTENTION_CALLS.with(|calls| calls.borrow_mut().push(AttentionCall::Plain));
+            Ok(MetaTensor {
+                dims: vec![q.dims[0], q.dims[1], q.dims[2], v.dims[3]],
+                dtype: q.dtype,
+            })
+        }
+
+        fn sdpa_bhsd_nag(
+            &self,
+            q: &MetaTensor,
+            k: &MetaTensor,
+            v: &MetaTensor,
+            _scale: Option<f64>,
+            additive_mask: Option<&MetaTensor>,
+            nag: gen_backend::AttnNag<'_>,
+            plan: gen_backend::AttentionPlan<'_>,
+        ) -> Result<MetaTensor> {
+            ATTENTION_CALLS.with(|calls| {
+                calls.borrow_mut().push(AttentionCall::Nag {
+                    q: q.dims.clone(),
+                    k: k.dims.clone(),
+                    mask: additive_mask.map(|mask| mask.dims.clone()),
+                    target_rows: nag.layout.target_rows(),
+                    key_rows: nag.layout.key_rows(),
+                    budget: plan.budget,
+                })
+            });
             Ok(MetaTensor {
                 dims: vec![q.dims[0], q.dims[1], q.dims[2], v.dims[3]],
                 dtype: q.dtype,
@@ -526,6 +556,143 @@ mod tests {
         ) -> Result<MetaTensor> {
             Ok(x.clone())
         }
+    }
+
+    /// Attention calls of the metadata backend, in order.
+    #[derive(Clone, Debug, PartialEq)]
+    enum AttentionCall {
+        Plain,
+        Nag {
+            q: Vec<usize>,
+            k: Vec<usize>,
+            mask: Option<Vec<usize>>,
+            target_rows: usize,
+            key_rows: usize,
+            budget: gen_core::attention_budget::AttentionBudget,
+        },
+    }
+
+    thread_local! {
+        static ATTENTION_CALLS: std::cell::RefCell<Vec<AttentionCall>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn take_attention_calls() -> Vec<AttentionCall> {
+        ATTENTION_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
+    }
+
+    fn meta(dims: &[usize]) -> MetaTensor {
+        MetaTensor {
+            dims: dims.to_vec(),
+            dtype: DType::F32,
+        }
+    }
+
+    fn meta_dit(cfg: Supra2Config) -> SupraDit<MetaBackend> {
+        let pos = meta(&[1, cfg.num_tokens(), cfg.d_model]);
+        SupraDit::from_linear_loader(MetaBackend, cfg, (), pos, |p, s| {
+            Ok(MetaLinear {
+                prefix: p.to_string(),
+                out_dim: s[0],
+                in_dim: s[1],
+            })
+        })
+        .unwrap()
+    }
+
+    /// With NAG bound, every block's text cross-attention (and only it) goes through the shared
+    /// NAG op, packing the positive then the negative context on the key axis with the latent rows
+    /// as the guided queries, the key mask covering both, and the plan's budget; one negative
+    /// context serves the batch. Without NAG the call sequence is the ordinary one.
+    #[test]
+    fn nag_binds_only_the_text_cross_attention_of_every_block() {
+        let cfg = tiny_config();
+        let dit = meta_dit(cfg);
+        let (batch, s) = (3, cfg.latent_size);
+        let z = meta(&[batch, cfg.latent_channels, s, s]);
+        let t = meta(&[batch, cfg.freq_dim]);
+        let ctx = meta(&[batch, cfg.ctx_len, cfg.ctx_dim]);
+        let mask = meta(&[batch, 1, 1, cfg.ctx_len]);
+
+        take_attention_calls();
+        let off = dit.forward(&z, &t, &ctx, &mask).unwrap();
+        assert_eq!(off.dims, z.dims);
+        assert_eq!(
+            take_attention_calls(),
+            vec![AttentionCall::Plain; 2 * cfg.depth],
+            "NAG off: self + cross attention per block"
+        );
+
+        let negative_rows = 4;
+        let negative = meta(&[1, negative_rows, cfg.ctx_dim]);
+        let negative_mask = meta(&[1, 1, 1, negative_rows]);
+        let config = gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let budget = gen_core::attention_budget::AttentionBudget::from_score_elements(4096, false);
+        let nag = dit::SupraNagText {
+            context: &negative,
+            mask: &negative_mask,
+            config: &config,
+            plan: gen_backend::AttentionPlan::budgeted(budget),
+        };
+        let on = dit.forward_nag(&z, &t, &ctx, &mask, Some(nag)).unwrap();
+        assert_eq!(on.dims, z.dims);
+        let head_dim = cfg.d_model / cfg.num_heads;
+        let tokens = cfg.num_tokens();
+        let guided = AttentionCall::Nag {
+            q: vec![batch, cfg.num_heads, tokens, head_dim],
+            k: vec![batch, cfg.num_heads, cfg.ctx_len + negative_rows, head_dim],
+            mask: Some(vec![batch, 1, 1, cfg.ctx_len + negative_rows]),
+            target_rows: tokens,
+            key_rows: cfg.ctx_len + negative_rows,
+            budget,
+        };
+        assert_eq!(
+            take_attention_calls(),
+            [AttentionCall::Plain, guided]
+                .into_iter()
+                .cycle()
+                .take(2 * cfg.depth)
+                .collect::<Vec<_>>(),
+            "NAG on: plain self-attention, guided cross-attention per block"
+        );
+
+        // The callback-driven forward keeps its self-attention callback.
+        let mut callback_calls = 0usize;
+        dit.forward_with_sdpa_nag(&z, &t, &ctx, &mask, Some(nag), |q, _k, v, _m| {
+            callback_calls += 1;
+            Ok(meta(&[q.dims[0], q.dims[1], q.dims[2], v.dims[3]]))
+        })
+        .unwrap();
+        assert_eq!(
+            callback_calls, cfg.depth,
+            "only self-attention uses the callback"
+        );
+        assert_eq!(
+            take_attention_calls().len(),
+            cfg.depth,
+            "one guided cross-attention per block"
+        );
+
+        // A negative context that is neither one row nor the batch is refused.
+        let wrong = meta(&[2, negative_rows, cfg.ctx_dim]);
+        let wrong_mask = meta(&[2, 1, 1, negative_rows]);
+        let err = dit
+            .forward_nag(
+                &z,
+                &t,
+                &ctx,
+                &mask,
+                Some(dit::SupraNagText {
+                    context: &wrong,
+                    mask: &wrong_mask,
+                    ..nag
+                }),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("negative context rows"));
     }
 
     fn tiny_config() -> Supra2Config {

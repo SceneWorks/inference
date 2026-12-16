@@ -25,9 +25,13 @@ use mlx_rs::ops::{add, concatenate_axis, matmul, split};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::AdaptableLinear;
-use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionOp, AttentionPlan, AttnMask};
+use mlx_gen::attention::{
+    sdpa_budgeted_bhsd, AttentionOp, AttentionPlan, AttnInputs, AttnMask, AttnPolicy, AttnScale,
+};
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+use mlx_gen::gen_core::nag::{AttnNag, NagLayout, NagTextShift};
+use mlx_gen::gen_core::NagConfig;
 use mlx_gen::nn::{repeat_kv, swiglu};
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, Quant, Result};
@@ -365,6 +369,82 @@ pub struct RopeMask {
     cos_w: Array,
     sin_w: Array,
     mask: Array,
+    /// Every row shares one temporal index — one bidirectional image block, so each row sees every
+    /// cached and every new column (the generation step's shape, which NAG requires).
+    single_block: bool,
+}
+
+/// The negative prefix of a NAG render: the negative prompt (with the same source images) prefilled
+/// on the understanding path into its own cache, with its temporal positions moved so the
+/// positive image block sees it at the offsets a separate negative run would
+/// ([`NagTextShift::keep_positive`]). Built once per render and read by every step and image.
+pub struct NegativePrefix {
+    cache: KvCache,
+    layers: usize,
+    positive_temporal: usize,
+}
+
+impl NegativePrefix {
+    /// Prefix rows the image block reads.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.cache.offset() as usize
+    }
+
+    /// The image block's temporal index this prefix is laid out against.
+    pub fn positive_temporal(&self) -> usize {
+        self.positive_temporal
+    }
+
+    /// Bytes the retained keys and values hold.
+    pub fn bytes(&self) -> u64 {
+        self.cache.bytes()
+    }
+
+    /// Layer `index`'s retained `(keys, values)`, `[B, Hkv, S, D]`.
+    pub fn layer(&self, index: usize) -> Result<Option<(Array, Array)>> {
+        self.cache.peek(index).map_err(mll)
+    }
+}
+
+/// NAG on a generation-path forward: the negative prefix and the resolved parameters.
+#[derive(Clone, Copy)]
+pub struct NagGuide<'a> {
+    pub prefix: &'a NegativePrefix,
+    pub config: &'a NagConfig,
+}
+
+/// The NAG layout of the image block's call: `k = [positive prefix, image block, negative prefix]`.
+pub fn nag_cached_prefix_layout(
+    positive_prefix: usize,
+    target: usize,
+    negative_prefix: usize,
+) -> Result<NagLayout> {
+    NagLayout::cached_prefix(positive_prefix, target, negative_prefix)
+        .map_err(|error| Error::Msg(format!("sensenova NAG: {error}")))
+}
+
+/// Temporal positions of a negative prefix laid out against the positive image block: every row
+/// moves by `keep_positive(positive_temporal, negative_temporal)`, where each temporal is the image
+/// block index its own run would use (`max(t) + 1`). Height and width rows do not move — the image
+/// block's height and width do not depend on the prefix length.
+pub fn shifted_temporal(temporal: &[i32], positive_temporal: usize) -> Result<Vec<i32>> {
+    let negative_temporal = temporal.iter().max().map_or(0, |max| *max as usize + 1);
+    let shift = NagTextShift::keep_positive(positive_temporal, negative_temporal);
+    temporal
+        .iter()
+        .map(|t| {
+            i32::try_from(i64::from(*t) + shift).map_err(|_| {
+                Error::Msg(format!(
+                    "sensenova NAG: temporal position {t} shifted by {shift} overflows"
+                ))
+            })
+        })
+        .collect()
+}
+
+fn single_block(temporal: &[i32]) -> bool {
+    temporal.windows(2).all(|pair| pair[0] == pair[1])
 }
 
 impl Qwen3Backbone {
@@ -637,6 +717,39 @@ impl Qwen3Backbone {
             cos_w,
             sin_w,
             mask,
+            single_block: single_block(temporal),
+        })
+    }
+
+    /// Prefill a NAG negative prefix: `embeds` with its own `(temporal, height, width)` rows, the
+    /// temporal rows moved against the positive image block at `positive_temporal`
+    /// ([`shifted_temporal`]). The pass is the understanding-path prefill a separate negative run
+    /// makes; no image-block row ever reaches it.
+    pub fn prefill_negative_prefix(
+        &self,
+        embeds: &Array,
+        temporal: &[i32],
+        height: &[i32],
+        width: &[i32],
+        positive_temporal: usize,
+        attention: AttentionPlan<'_>,
+    ) -> Result<NegativePrefix> {
+        let shifted = shifted_temporal(temporal, positive_temporal)?;
+        let mut cache = self.new_cache();
+        self.forward_cached_budgeted(
+            embeds,
+            &shifted,
+            height,
+            width,
+            Path::Und,
+            &mut cache,
+            true,
+            attention,
+        )?;
+        Ok(NegativePrefix {
+            cache,
+            layers: self.layers.len(),
+            positive_temporal,
         })
     }
 
@@ -685,6 +798,49 @@ impl Qwen3Backbone {
         window: Option<usize>,
         calibration_stream_fault: bool,
     ) -> Result<Array> {
+        self.forward_prepared_guided(
+            embeds,
+            rm,
+            path,
+            cache,
+            append,
+            attention,
+            window,
+            calibration_stream_fault,
+            None,
+        )
+    }
+
+    /// [`Self::forward_prepared_memory`] with NAG on the image block: every generation layer's
+    /// attention reads `nag`'s negative prefix through the shared op. Only a use-only
+    /// generation-path forward of one image block is guided; anything else is refused.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prepared_guided(
+        &self,
+        embeds: &Array,
+        rm: &RopeMask,
+        path: Path,
+        cache: &mut KvCache,
+        append: bool,
+        attention: AttentionPlan<'_>,
+        window: Option<usize>,
+        calibration_stream_fault: bool,
+        nag: Option<NagGuide<'_>>,
+    ) -> Result<Array> {
+        if let Some(nag) = nag {
+            if path != Path::Gen || append || !rm.single_block {
+                return Err(Error::Unsupported(
+                    "sensenova NAG guides only a use-only generation-path image block".into(),
+                ));
+            }
+            if nag.prefix.layers != self.layers.len() {
+                return Err(Error::Msg(format!(
+                    "sensenova NAG: negative prefix has {} layers, backbone has {}",
+                    nag.prefix.layers,
+                    self.layers.len()
+                )));
+            }
+        }
         if path == Path::Gen {
             if let Some(stream) = &self.gen_stream {
                 if append {
@@ -711,8 +867,8 @@ impl Qwen3Backbone {
                                         .to_owned(),
                                 ));
                             }
-                            hidden =
-                                self.forward_gen_layer(hidden, &layer, rm, cache, i, attention)?;
+                            hidden = self
+                                .forward_gen_layer(hidden, &layer, rm, cache, i, attention, nag)?;
                         }
                         Ok(hidden)
                     },
@@ -756,6 +912,7 @@ impl Qwen3Backbone {
                         i,
                         append,
                         attention,
+                        None,
                     )?;
                     hidden = add(&hidden, &attn_out)?;
                     let normed = rms_norm(&hidden, &layer.post_ln, self.eps)?;
@@ -767,7 +924,7 @@ impl Qwen3Backbone {
                             "sensenova: deferred generation blocks require the stream".to_owned(),
                         )
                     })?;
-                    hidden = self.forward_gen_layer(hidden, gen, rm, cache, i, attention)?;
+                    hidden = self.forward_gen_layer(hidden, gen, rm, cache, i, attention, nag)?;
                 }
             }
         }
@@ -781,6 +938,7 @@ impl Qwen3Backbone {
         Ok(rms_norm(&hidden, final_norm, self.eps)?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_gen_layer(
         &self,
         mut hidden: Array,
@@ -789,6 +947,7 @@ impl Qwen3Backbone {
         cache: &mut KvCache,
         index: usize,
         attention: AttentionPlan<'_>,
+        nag: Option<NagGuide<'_>>,
     ) -> Result<Array> {
         let normed = rms_norm(&hidden, &layer.input_ln, self.eps)?;
         let attn_out = self.attention_cached(
@@ -805,6 +964,7 @@ impl Qwen3Backbone {
             index,
             false,
             attention,
+            nag,
         )?;
         hidden = add(&hidden, &attn_out)?;
         let normed = rms_norm(&hidden, &layer.post_ln, self.eps)?;
@@ -828,6 +988,7 @@ impl Qwen3Backbone {
         layer_idx: usize,
         append: bool,
         attention: AttentionPlan<'_>,
+        nag: Option<NagGuide<'_>>,
     ) -> Result<Array> {
         let sh = x.shape();
         let (b, s) = (sh[0], sh[1]);
@@ -881,10 +1042,48 @@ impl Qwen3Backbone {
             extend_use_only(cache, layer_idx, &k, &v)?
         };
         let groups = self.num_heads / self.num_kv_heads;
+        let scale = (hd as f32).powf(-0.5);
+        if let Some(nag) = nag {
+            // The image block sees every cached and every block column (`single_block`), so the
+            // additive mask is all zeros and the shared op needs none.
+            let (negative_k, negative_v) = nag.prefix.layer(layer_idx)?.ok_or_else(|| {
+                Error::Msg(format!(
+                    "sensenova NAG: negative prefix layer {layer_idx} is empty"
+                ))
+            })?;
+            let keys = k_all.shape()[2] as usize;
+            let layout = nag_cached_prefix_layout(
+                keys - s as usize,
+                s as usize,
+                negative_k.shape()[2] as usize,
+            )?;
+            let k_all = mlx_gen::qkv::repeat_kv(
+                &concatenate_axis(&[&k_all, &negative_k], 2)?,
+                groups,
+                mlx_gen::qkv::RotationAxes::HeadMajor,
+            )?;
+            let v_all = mlx_gen::qkv::repeat_kv(
+                &concatenate_axis(&[&v_all, &negative_v], 2)?,
+                groups,
+                mlx_gen::qkv::RotationAxes::HeadMajor,
+            )?;
+            let out = mlx_gen::nag::attend(
+                AttnInputs::new(&q, &k_all, &v_all).with_nag(AttnNag {
+                    layout: &layout,
+                    config: nag.config,
+                }),
+                AttnPolicy::dense()
+                    .with_plan(attention)
+                    .with_scale(AttnScale::Explicit(scale)),
+            )?;
+            let out = out
+                .transpose_axes(&[0, 2, 1, 3])?
+                .reshape(&[b, s, self.num_heads * hd])?;
+            return a.o_proj.forward(&out);
+        }
         let k_all = mlx_gen::qkv::repeat_kv(&k_all, groups, mlx_gen::qkv::RotationAxes::HeadMajor)?;
         let v_all = mlx_gen::qkv::repeat_kv(&v_all, groups, mlx_gen::qkv::RotationAxes::HeadMajor)?;
 
-        let scale = (hd as f32).powf(-0.5);
         // Preserve the historical eager kernel exactly unless rung 3 was selected. The shared MLX
         // helper uses fused SDPA even when its budget does not split, which is mathematically
         // equivalent but not byte-identical to SenseNova's reference eager softmax path.
@@ -1051,4 +1250,359 @@ fn block_causal_mask(temporal: &[i32]) -> Result<Array> {
         }
     }
     Ok(Array::from_slice(&data, &[1, 1, s as i32, s as i32]))
+}
+
+#[cfg(test)]
+mod nag_tests {
+    use super::*;
+    use crate::text::{image_indexes, text_indexes};
+
+    /// Temporal rows of an edit prefix: 3 text rows, one 2x2 source-image block at temporal 3, then
+    /// `text_after` text rows.
+    fn edit_rows(text_after: usize) -> [Vec<i32>; 3] {
+        let mut rows = [vec![0, 1, 2], vec![0; 3], vec![0; 3]];
+        for (h, w) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            rows[0].push(3);
+            rows[1].push(h);
+            rows[2].push(w);
+        }
+        for t in 0..text_after as i32 {
+            rows[0].push(4 + t);
+            rows[1].push(0);
+            rows[2].push(0);
+        }
+        rows
+    }
+
+    /// The negative prefix moves only its temporal rows, so every offset to the positive image block
+    /// is the one a separate negative run has to its own block.
+    #[test]
+    fn shifted_temporal_keeps_separate_run_offsets_to_the_positive_block() {
+        let negative = edit_rows(2);
+        let negative_block = 6usize;
+        assert_eq!(negative[0].iter().max(), Some(&5));
+        for positive_block in [12usize, 6, 4] {
+            let shifted = shifted_temporal(&negative[0], positive_block).unwrap();
+            for (moved, own) in shifted.iter().zip(&negative[0]) {
+                assert_eq!(
+                    positive_block as i32 - moved,
+                    negative_block as i32 - own,
+                    "positive block {positive_block}"
+                );
+            }
+        }
+        assert_eq!(shifted_temporal(&negative[0], 6).unwrap(), negative[0]);
+        assert!(shifted_temporal(&[0, i32::MAX - 1], usize::MAX >> 1).is_err());
+    }
+
+    #[test]
+    fn nag_layout_is_positive_prefix_image_block_then_negative_prefix() {
+        let layout = nag_cached_prefix_layout(11, 6, 9).unwrap();
+        assert_eq!(layout.query_rows(), 6);
+        assert_eq!(layout.key_rows(), 11 + 6 + 9);
+        assert_eq!(layout, NagLayout::cached_prefix(11, 6, 9).unwrap());
+    }
+
+    /// NAG needs every image-block row to see every column; only one temporal block does.
+    #[test]
+    fn only_one_bidirectional_block_is_guided() {
+        assert!(single_block(&image_indexes(2, 3, 9).0));
+        assert!(single_block(&[]));
+        assert!(!single_block(&[0, 1, 2]));
+        assert!(!single_block(&edit_rows(0)[0]));
+    }
+
+    /// The synthetic two-layer SenseNova backbone this crate commits, with its vocabulary size.
+    fn fixture() -> (Qwen3Backbone, i32) {
+        let w = Weights::from_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/runtime_golden.safetensors"
+        ))
+        .unwrap();
+        let m = |k: &str| w.metadata(k).unwrap().to_string();
+        let llm = serde_json::json!({
+            "model_type": "qwen3",
+            "hidden_size": m("hidden_size").parse::<u64>().unwrap(),
+            "intermediate_size": m("intermediate_size").parse::<u64>().unwrap(),
+            "num_hidden_layers": m("num_hidden_layers").parse::<u64>().unwrap(),
+            "num_attention_heads": m("num_attention_heads").parse::<u64>().unwrap(),
+            "num_key_value_heads": m("num_key_value_heads").parse::<u64>().unwrap(),
+            "head_dim": m("head_dim").parse::<u64>().unwrap(),
+            "rms_norm_eps": m("rms_norm_eps").parse::<f64>().unwrap(),
+            "rope_theta": m("rope_theta").parse::<f64>().unwrap(),
+            "rope_theta_hw": m("rope_theta_hw").parse::<f64>().unwrap(),
+            "vocab_size": m("vocab_size").parse::<u64>().unwrap(),
+            "attention_bias": false,
+        });
+        let v = serde_json::json!({ "model_type": "neo_chat", "tie_word_embeddings": false, "llm_config": llm, "vision_config": {} });
+        let cfg = NeoChatConfig::from_config_json(&v).unwrap();
+        let model = Qwen3Backbone::from_weights(&w, &cfg, "language_model").unwrap();
+        (model, cfg.llm.vocab_size as i32)
+    }
+
+    fn max_abs(a: &Array, b: &Array) -> f32 {
+        let diff = mlx_rs::ops::abs(mlx_rs::ops::subtract(a, b).unwrap())
+            .unwrap()
+            .max(None)
+            .unwrap();
+        MlxExecPolicy::new().materialize(&diff).unwrap();
+        diff.try_item::<f32>().unwrap()
+    }
+
+    fn peak_rel(want: &Array, got: &Array) -> f32 {
+        let peak = mlx_rs::ops::abs(want).unwrap().max(None).unwrap();
+        MlxExecPolicy::new().materialize(&peak).unwrap();
+        max_abs(want, got) / peak.try_item::<f32>().unwrap().max(1e-12)
+    }
+
+    fn bits(x: &Array) -> Vec<u32> {
+        let x = x
+            .as_dtype(Dtype::Float32)
+            .unwrap()
+            .flatten(None, None)
+            .unwrap();
+        MlxExecPolicy::new().materialize(&x).unwrap();
+        x.as_slice::<f32>().iter().map(|v| v.to_bits()).collect()
+    }
+
+    fn guide<'a>(prefix: &'a NegativePrefix, config: &'a NagConfig) -> Option<NagGuide<'a>> {
+        Some(NagGuide { prefix, config })
+    }
+
+    /// SW-7520 AC2 on the tiny backbone (the MLX twin of the Candle proof), for a text prefix and
+    /// for an edit prefix carrying a source-image block (the image block always attends it, on both
+    /// branches):
+    ///
+    /// - the negative prefix is a separate negative run's prefix: unshifted, every layer's keys and
+    ///   values match that run's cache; shifted, its values still do (values carry no RoPE);
+    /// - the shift is the right one: a negative prefix with the positive prefix's content, laid out
+    ///   against the positive block, leaves the guided forward on the ordinary one, and the same
+    ///   prefix one temporal step off moves it;
+    /// - the retained prefix (built once, read by every step) agrees bit for bit with a prefix
+    ///   rebuilt for each step, the positive cache is left as it was, and NAG off is the ordinary
+    ///   forward bit for bit;
+    /// - an inactive config, a persisting or understanding-path forward and a multi-block query are
+    ///   refused.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_negative_prefix_is_the_separate_run_and_cached_agrees() {
+        let (model, vocab) = fixture();
+        let ids: Vec<i32> = (0..24).map(|i| (i * 7 + 3) % vocab).collect();
+        let plan = AttentionPlan::UNBOUNDED;
+        let embed = |token_ids: &[i32]| {
+            model
+                .embed(&Array::from_slice(token_ids, &[1, token_ids.len() as i32]))
+                .unwrap()
+        };
+        let hidden = embed(&ids[..1]).shape()[2];
+        let config = NagConfig {
+            negative_prompt: "n".into(),
+            phi: 3.0,
+            tau: 2.5,
+            alpha: 0.25,
+        };
+        let text = |len: usize| -> [Vec<i32>; 3] {
+            let (t, h, w) = text_indexes(len);
+            [t, h, w]
+        };
+        let cases = [
+            ("t2i", text(16), text(11)),
+            ("edit", edit_rows(9), edit_rows(4)),
+        ];
+        let block = |seed: f32| -> Array {
+            let vals: Vec<f32> = (0..6 * hidden)
+                .map(|i| ((i as f32 * 0.37 + seed).sin()) * 0.5)
+                .collect();
+            Array::from_slice(&vals, &[1, 6, hidden])
+        };
+        let prefill = |token_ids: &[i32], rows: &[Vec<i32>; 3], shift: i32| -> KvCache {
+            let t: Vec<i32> = rows[0].iter().map(|t| t + shift).collect();
+            let mut cache = model.new_cache();
+            model
+                .forward_cached_budgeted(
+                    &embed(token_ids),
+                    &t,
+                    &rows[1],
+                    &rows[2],
+                    Path::Und,
+                    &mut cache,
+                    true,
+                    plan,
+                )
+                .unwrap();
+            cache
+        };
+        let negative_prefix = |token_ids: &[i32], rows: &[Vec<i32>; 3], positive_block: usize| {
+            model
+                .prefill_negative_prefix(
+                    &embed(token_ids),
+                    &rows[0],
+                    &rows[1],
+                    &rows[2],
+                    positive_block,
+                    plan,
+                )
+                .unwrap()
+        };
+        let block_of = |rows: &[Vec<i32>; 3]| *rows[0].iter().max().unwrap() as usize + 1;
+        let forward = |positive: &mut KvCache,
+                       x: &Array,
+                       rm: &RopeMask,
+                       nag: Option<NagGuide<'_>>| {
+            let out = model
+                .forward_prepared_guided(x, rm, Path::Gen, positive, false, plan, None, false, nag)
+                .unwrap();
+            MlxExecPolicy::new().materialize(&out).unwrap();
+            out
+        };
+
+        for (case, positive_rows, negative_rows) in cases {
+            let positive_ids = &ids[..positive_rows[0].len()];
+            let negative_ids: Vec<i32> = ids[..negative_rows[0].len()]
+                .iter()
+                .rev()
+                .copied()
+                .collect();
+            let positive_block = block_of(&positive_rows);
+            let negative_block = block_of(&negative_rows);
+            assert_ne!(
+                positive_block, negative_block,
+                "{case}: the fixture must shift"
+            );
+            let mut positive = prefill(positive_ids, &positive_rows, 0);
+            let (bt, bh, bw) = image_indexes(2, 3, positive_block);
+            let rm = model
+                .prepare_rope_mask(&bt, &bh, &bw, positive.offset())
+                .unwrap();
+
+            // The prefix-only pass is the separate negative run's prefix.
+            let separate = prefill(&negative_ids, &negative_rows, 0);
+            let unshifted = negative_prefix(&negative_ids, &negative_rows, negative_block);
+            let shifted = negative_prefix(&negative_ids, &negative_rows, positive_block);
+            assert_eq!(shifted.len(), negative_rows[0].len());
+            assert_eq!(shifted.positive_temporal(), positive_block);
+            for layer in 0..model.layers.len() {
+                let (sk, sv) = separate.peek(layer).unwrap().unwrap();
+                let (uk, uv) = unshifted.layer(layer).unwrap().unwrap();
+                assert_eq!(bits(&uk), bits(&sk), "{case} layer {layer}: k");
+                assert_eq!(bits(&uv), bits(&sv), "{case} layer {layer}: v");
+                let rel = peak_rel(&sv, &shifted.layer(layer).unwrap().unwrap().1);
+                assert!(rel < 1e-4, "{case} layer {layer}: shifted v {rel}");
+            }
+
+            // The shift is the right one: the positive content as the negative prefix leaves NAG
+            // on the ordinary forward; one temporal step off, it does not.
+            let x = block(0.25);
+            let ordinary = forward(&mut positive, &x, &rm, None);
+            let delta = 3usize;
+            let mut moved = prefill(positive_ids, &positive_rows, delta as i32);
+            let (mt, mh, mw) = image_indexes(2, 3, positive_block + delta);
+            let moved_rm = model
+                .prepare_rope_mask(&mt, &mh, &mw, moved.offset())
+                .unwrap();
+            let moved_ordinary = forward(&mut moved, &x, &moved_rm, None);
+            // Moving the whole positive run is invisible to RoPE's relative offsets.
+            let rel = peak_rel(&ordinary, &moved_ordinary);
+            assert!(rel < 1e-4, "{case}: moved positive run {rel}");
+            let same = negative_prefix(positive_ids, &positive_rows, positive_block + delta);
+            let identity = forward(&mut moved, &x, &moved_rm, guide(&same, &config));
+            let rel = peak_rel(&moved_ordinary, &identity);
+            assert!(rel < 1e-4, "{case}: NAG over the positive content {rel}");
+            let off = negative_prefix(positive_ids, &positive_rows, positive_block + delta + 1);
+            let off_by_one = forward(&mut moved, &x, &moved_rm, guide(&off, &config));
+            assert!(
+                peak_rel(&moved_ordinary, &off_by_one) > 1e-3,
+                "{case}: a wrong shift must move the guided forward"
+            );
+
+            // A real negative guides; NAG off is the ordinary forward bit for bit; the retained
+            // prefix agrees with one rebuilt for every step, and the positive cache is unchanged.
+            let positive_len = positive.offset();
+            for (step, seed) in [0.25f32, 1.5, 2.75].into_iter().enumerate() {
+                let x = block(seed);
+                let retained = forward(&mut positive, &x, &rm, guide(&shifted, &config));
+                let rebuilt = negative_prefix(&negative_ids, &negative_rows, positive_block);
+                assert_eq!(
+                    bits(&retained),
+                    bits(&forward(&mut positive, &x, &rm, guide(&rebuilt, &config))),
+                    "{case} step {step}: retained vs rebuilt"
+                );
+                let plain = model
+                    .forward_prepared_budgeted(&x, &rm, Path::Gen, &mut positive, false, plan)
+                    .unwrap();
+                assert_eq!(
+                    bits(&plain),
+                    bits(&forward(&mut positive, &x, &rm, None)),
+                    "{case} step {step}: NAG off"
+                );
+                assert!(
+                    max_abs(&plain, &retained) > 1e-4,
+                    "{case} step {step}: NAG must change the block"
+                );
+                assert_eq!(positive.offset(), positive_len);
+            }
+
+            // Refusals.
+            let inactive = NagConfig {
+                phi: 0.0,
+                ..config.clone()
+            };
+            let x = block(0.25);
+            let inactive_guide = Some(NagGuide {
+                prefix: &shifted,
+                config: &inactive,
+            });
+            assert!(model
+                .forward_prepared_guided(
+                    &x,
+                    &rm,
+                    Path::Gen,
+                    &mut positive,
+                    false,
+                    plan,
+                    None,
+                    false,
+                    inactive_guide,
+                )
+                .is_err());
+            for (path, append) in [(Path::Und, false), (Path::Gen, true)] {
+                assert!(matches!(
+                    model.forward_prepared_guided(
+                        &x,
+                        &rm,
+                        path,
+                        &mut positive,
+                        append,
+                        plan,
+                        None,
+                        false,
+                        guide(&shifted, &config),
+                    ),
+                    Err(Error::Unsupported(_))
+                ));
+            }
+            let text_rm = model
+                .prepare_rope_mask(&[0, 1, 2, 3, 4, 5], &[0; 6], &[0; 6], positive.offset())
+                .unwrap();
+            assert!(matches!(
+                model.forward_prepared_guided(
+                    &x,
+                    &text_rm,
+                    Path::Gen,
+                    &mut positive,
+                    false,
+                    plan,
+                    None,
+                    false,
+                    guide(&shifted, &config),
+                ),
+                Err(Error::Unsupported(_))
+            ));
+            assert_eq!(positive.offset(), positive_len);
+        }
+
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED qwen3::nag_tests::nag_negative_prefix_is_the_separate_run_and_cached_agrees");
+    }
 }

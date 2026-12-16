@@ -164,6 +164,9 @@ pub struct QwenEditRequest {
     pub preview: PreviewSink,
     /// Optional Perturbed-Attention Guidance (PAG) configuration (SW-7179).
     pub pag: Option<candle_gen::gen_core::PagConfig>,
+    /// Optional Normalized Attention Guidance (NAG). Active NAG needs CFG off (`guidance` 1.0) and
+    /// PAG off; its negative prompt replaces [`Self::negative`].
+    pub nag: Option<candle_gen::gen_core::NagConfig>,
 }
 
 impl Default for QwenEditRequest {
@@ -185,6 +188,7 @@ impl Default for QwenEditRequest {
             cancel: CancelFlag::default(),
             preview: PreviewSink::default(),
             pag: None,
+            nag: None,
         }
     }
 }
@@ -209,6 +213,40 @@ pub fn resolve_edit_pag(
             }
         },
     )
+}
+
+/// Validate and resolve the request's NAG against the edit capability: `None` when absent or
+/// inactive, a typed refusal while CFG or PAG is on.
+pub fn resolve_edit_nag(req: &QwenEditRequest) -> Result<Option<&candle_gen::gen_core::NagConfig>> {
+    let default_guidance = if req.lightning {
+        1.0
+    } else {
+        crate::config::DEFAULT_GUIDANCE
+    };
+    let pag_active = req.pag.as_ref().is_some_and(|pag| pag.scale > 0.0);
+    candle_gen::gen_core::resolve_nag_guided(
+        Some(&crate::nag_capability(default_guidance)),
+        req.nag.as_ref(),
+        Some(req.guidance),
+        None,
+        &[],
+        pag_active,
+    )
+    .map_err(|err| match err {
+        candle_gen::gen_core::NagPolicyError::Unsupported => {
+            CandleError::Unsupported(format!("qwen_image_edit: {err}"))
+        }
+        candle_gen::gen_core::NagPolicyError::Invalid(_) => {
+            CandleError::Msg(format!("qwen_image_edit: {err}"))
+        }
+    })
+}
+
+/// Guidance receipts of one edit.
+#[derive(Default)]
+struct EditGuidanceReports {
+    pag: Option<candle_gen::gen_core::PagExecutionReport>,
+    nag: Option<candle_gen::gen_core::NagExecutionReport>,
 }
 
 /// mmap a [`VarBuilder`] over every `.safetensors` in `root/sub` at `dtype`.
@@ -677,15 +715,21 @@ impl QwenEdit {
         // CFG-off on the lightning path: the distill LoRA is CFG-distilled, so a single forward per
         // step (no negative branch) — matching the MLX lightning recipe (sc-6220).
         let guidance = candle_gen::execution::f32_policy("qwen/direct_guidance", req.guidance);
-        let neg = if guidance != 1.0 {
-            let n = if req.negative.trim().is_empty() {
-                NEGATIVE_FALLBACK
-            } else {
-                req.negative.as_str()
-            };
-            Some(self.encode_prompt(vl_encoder, n, edit_img.n_image_tokens, &vision)?)
-        } else {
-            None
+        // Active NAG (CFG off) encodes its own negative against the same vision embeds.
+        let negative = match resolve_edit_nag(req)? {
+            Some(nag) => Some(nag.negative_prompt.as_str()),
+            None => (guidance != 1.0).then_some(req.negative.as_str()),
+        };
+        let neg = match negative {
+            Some(n) => {
+                let n = if n.trim().is_empty() {
+                    NEGATIVE_FALLBACK
+                } else {
+                    n
+                };
+                Some(self.encode_prompt(vl_encoder, n, edit_img.n_image_tokens, &vision)?)
+            }
+            None => None,
         };
 
         // Dual-latent references (static across steps): VAE-encode each reference at the VL condition
@@ -734,6 +778,7 @@ impl QwenEdit {
         static_latents: &Tensor,
         cond_grids: &[(usize, usize)],
         resolved_pag: Option<&candle_gen::gen_core::PagResolved>,
+        nag: Option<&candle_gen::gen_core::NagConfig>,
         run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<(Image, u32)> {
@@ -808,6 +853,26 @@ impl QwenEdit {
             |latents, sigma| -> Result<Tensor> {
                 // Concatenate the (updating) noise with the (static) reference latents over the sequence.
                 let joint = Tensor::cat(&[latents, static_latents], 1)?;
+                if let Some(config) = nag {
+                    let negative = neg.ok_or_else(|| {
+                        CandleError::Msg("qwen edit: NAG negative conditioning is missing".into())
+                    })?;
+                    return Ok(transformer
+                        .forward_edit_with_memory_nag(
+                            &joint,
+                            pos,
+                            crate::transformer::NagText { negative, config },
+                            sigma,
+                            lat_h,
+                            lat_w,
+                            cond_grids,
+                            self.zero_cond_t,
+                            attention_plan,
+                            transformer_window,
+                            &req.cancel,
+                        )?
+                        .narrow(1, 0, noise_seq)?);
+                }
                 let pos_v = transformer
                     .forward_edit_with_memory(
                         &joint,
@@ -944,7 +1009,7 @@ impl QwenEdit {
         run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
-        let (image, pag) = run_edit_request(
+        let (image, reports) = run_edit_request(
             &self.lifecycle,
             || {
                 read_with_prepared_spec(self.prepared_spec.as_ref(), || {
@@ -957,7 +1022,8 @@ impl QwenEdit {
         )
         .map_err(candle_gen::gen_core::Error::from)?;
         Ok(candle_gen::gen_core::GenerationReport {
-            pag,
+            pag: reports.pag,
+            nag: reports.nag,
             ..candle_gen::gen_core::GenerationReport::from_output(
                 candle_gen::gen_core::GenerationOutput::Images(vec![image]),
             )
@@ -1041,7 +1107,7 @@ impl QwenEdit {
         references: &[Image],
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
-        let (image, pag) = run_edit_request(
+        let (image, reports) = run_edit_request(
             &self.lifecycle,
             || {
                 read_with_prepared_spec(self.prepared_spec.as_ref(), || {
@@ -1074,7 +1140,8 @@ impl QwenEdit {
         )
         .map_err(candle_gen::gen_core::Error::from)?;
         Ok(candle_gen::gen_core::GenerationReport {
-            pag,
+            pag: reports.pag,
+            nag: reports.nag,
             ..candle_gen::gen_core::GenerationReport::from_output(
                 candle_gen::gen_core::GenerationOutput::Images(vec![image]),
             )
@@ -1127,7 +1194,7 @@ impl QwenEdit {
         req: &QwenEditRequest,
         references: &[Image],
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<(Image, Option<candle_gen::gen_core::PagExecutionReport>)> {
+    ) -> Result<(Image, EditGuidanceReports)> {
         self.generate_inner_with_execution(req, references, None, None, on_progress)
     }
 
@@ -1138,12 +1205,13 @@ impl QwenEdit {
         execution: Option<&candle_gen::gen_core::PreparedMemoryExecution>,
         run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<(Image, Option<candle_gen::gen_core::PagExecutionReport>)> {
+    ) -> Result<(Image, EditGuidanceReports)> {
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
         }
         let resolved_pag = resolve_edit_pag(req.pag.as_ref())?;
         crate::record_pag_policy("qwen_image_edit/pag", resolved_pag.as_ref());
+        let resolved_nag = resolve_edit_nag(req)?;
         if references.is_empty() {
             return Err(CandleError::Msg(
                 "qwen edit: at least one reference image is required".to_owned(),
@@ -1186,6 +1254,7 @@ impl QwenEdit {
                     &static_latents,
                     &cond_grids,
                     resolved_pag.as_ref(),
+                    resolved_nag,
                     run,
                     on_progress,
                 );
@@ -1194,9 +1263,12 @@ impl QwenEdit {
         )?;
         Ok((
             image,
-            resolved_pag
-                .as_ref()
-                .map(|p| p.execution_report(actual_steps)),
+            EditGuidanceReports {
+                pag: resolved_pag
+                    .as_ref()
+                    .map(|p| p.execution_report(actual_steps)),
+                nag: resolved_nag.map(|n| n.execution_report(actual_steps)),
+            },
         ))
     }
 }
@@ -2380,6 +2452,46 @@ mod tests {
         std::fs::remove_dir_all(tmp.join("processor")).unwrap();
         std::fs::remove_dir_all(tmp.join("tokenizer")).unwrap();
         assert!(tokenizer_json_path(&tmp).is_err());
+    }
+
+    #[test]
+    fn edit_nag_resolves_only_with_cfg_and_pag_off() {
+        let nag = |phi: f32, alpha: f32| {
+            Some(candle_gen::gen_core::NagConfig {
+                negative_prompt: "blurry".into(),
+                phi,
+                tau: 2.5,
+                alpha,
+            })
+        };
+        let req = |guidance: f32, nag| QwenEditRequest {
+            guidance,
+            nag,
+            ..QwenEditRequest::default()
+        };
+        assert!(resolve_edit_nag(&req(1.0, None)).unwrap().is_none());
+        assert!(resolve_edit_nag(&req(4.0, nag(0.0, 0.25)))
+            .unwrap()
+            .is_none());
+        assert!(resolve_edit_nag(&req(4.0, nag(4.0, 0.0)))
+            .unwrap()
+            .is_none());
+        let active = req(1.0, nag(4.0, 0.25));
+        assert_eq!(resolve_edit_nag(&active).unwrap(), active.nag.as_ref());
+        assert!(matches!(
+            resolve_edit_nag(&req(4.0, nag(4.0, 0.25))),
+            Err(CandleError::Msg(_))
+        ));
+        let with_pag = QwenEditRequest {
+            pag: Some(candle_gen::gen_core::PagConfig {
+                scale: 1.5,
+                ..Default::default()
+            }),
+            ..active.clone()
+        };
+        assert!(resolve_edit_nag(&with_pag).is_err());
+        let invalid = req(1.0, nag(f32::NAN, 0.25));
+        assert!(resolve_edit_nag(&invalid).is_err());
     }
 
     #[test]

@@ -40,14 +40,16 @@ use candle_gen_sdxl::ip_adapter::{load_ip_kv_pairs, IpImageEncoder, Resampler, R
 use candle_gen_sdxl::vision_encoder::{check_layer_count, ClipVisionEncoder, VisionConfig};
 use candle_gen_sdxl::weights::Weights;
 use candle_gen_sdxl::{
-    denoise_curated, load_vendored_unet_with_adapters, SdxlVaeDecoder, UNet2DConditionModel,
+    denoise_curated_nag, load_vendored_unet_with_adapters, NagText, SdxlVaeDecoder,
+    UNet2DConditionModel,
 };
 
 use crate::chatglm3::ChatGlmModel;
 use crate::common::{self, CuratedSetup};
 use crate::config::ChatGlmConfig;
 use crate::pipeline::{
-    curated_route, detect_packed_group, sdxl_vae_config, SynchronizedPhase, VAE_SCALE,
+    curated_route, detect_packed_group, nag_negative_context, project_nag_text, sdxl_vae_config,
+    SynchronizedPhase, VAE_SCALE,
 };
 use crate::sampler::KolorsEulerSampler;
 use crate::tokenizer::KolorsTokenizer;
@@ -107,7 +109,7 @@ pub struct IpAdapterKolorsRequest {
     /// Curated unified-sampler selection (epic 7114, sc-7297). `None` (or `euler_discrete`) keeps the
     /// bespoke leading-Euler default byte-exact (N1); a curated
     /// [`Solver`](candle_gen::gen_core::sampling::Solver) name routes the IP denoise
-    /// through [`denoise_curated`] over the Kolors `DiscreteModelSampling`.
+    /// through [`denoise_curated_nag`] over the Kolors `DiscreteModelSampling`.
     pub sampler: Option<String>,
     /// Curated σ-schedule selection (epic 7114). `None` ⇒ the native leading schedule; a `Scheduler`
     /// name re-shapes σ. A non-default scheduler alone also engages the curated path.
@@ -120,6 +122,11 @@ pub struct IpAdapterKolorsRequest {
     /// `GenerationRequest` -- the shape sc-16950 used for Krea's control route. The default (inert)
     /// sink leaves the render byte-identical. See [`crate::preview`].
     pub preview: PreviewSink,
+    /// Normalized Attention Guidance on the UNet's text cross-attention (`None` or an inactive
+    /// setting = off, the ordinary render). NAG replaces classifier-free guidance (`guidance` must be
+    /// 1.0); the negative prompt's ChatGLM3 context is projected by the UNet's `encoder_hid_proj`
+    /// like the positive, and the IP image tokens stay an unguided term.
+    pub nag: Option<candle_gen::gen_core::NagConfig>,
 }
 
 impl Default for IpAdapterKolorsRequest {
@@ -138,6 +145,7 @@ impl Default for IpAdapterKolorsRequest {
             cancel: CancelFlag::default(),
             // Inert by default: a caller that never sets a sink gets exactly today's render.
             preview: PreviewSink::default(),
+            nag: None,
         }
     }
 }
@@ -514,7 +522,7 @@ impl IpAdapterKolors {
         // CFG batch is [neg, pos] = uncond-first (the Kolors txt2img convention); without guidance only
         // the positive branch is built. Shared CFG-concat (sc-9001); the ChatGLM3 encode stays local
         // (its immutable `&self` borrow ends before the `&mut self.unet` call below).
-        let (context, pooled, batch) = candle_gen::gen_core::with_prompt_encoding(
+        let (context, pooled, batch, nag_context) = candle_gen::gen_core::with_prompt_encoding(
             on_progress,
             || -> std::result::Result<_, candle_gen::CandleError> {
                 let (context, pooled, batch) = common::cfg_batch_context(
@@ -528,12 +536,22 @@ impl IpAdapterKolors {
                     candle_gen::gen_core::CfgBatching::Batched,
                     |p| Self::encode_with(&resident.conditioning, p),
                 )?;
+                // NAG: the negative prompt's raw ChatGLM3 context, encoded once (CFG off).
+                let nag_context =
+                    nag_negative_context(req.nag.as_ref(), use_guide, NAG_FAMILY, |p| {
+                        Self::encode_with(&resident.conditioning, p)
+                    })?;
                 // Project the ChatGLM3 context to the cross-attention width once up front — the vendored UNet
-                Ok((context, pooled, batch))
+                Ok((context, pooled, batch, nag_context))
             },
         )?;
         // (unlike `KolorsUNet`) has no `encoder_hid_proj`, so its context must already be 2048-wide.
         let projected = resident.denoise.encoder_hid_proj.forward(&context)?;
+        let nag = bind_nag(
+            &resident.denoise.encoder_hid_proj,
+            nag_context.as_ref(),
+            req,
+        )?;
         let time_ids = common::build_time_ids(&self.device, batch, req.height, req.width)?;
         // The IP lane's genuine drift: the CFG-batched (uncond zeros-first) reference image tokens.
         let ip_tokens =
@@ -569,7 +587,7 @@ impl IpAdapterKolors {
             // The curated lane denoises in raw VE sigma-space, so the preview
             // renormalizes before projecting (sc-16954). Built per image.
             let preview = crate::preview::ve_hook(&req.preview);
-            denoise_curated(
+            denoise_curated_nag(
                 &resident.denoise.unet,
                 Some(sampler_name),
                 &setup.model_sampling,
@@ -586,6 +604,7 @@ impl IpAdapterKolors {
                 Some(&preview),
                 &[],
                 &projected,
+                nag.as_ref(),
             )?
         } else {
             let sampler = KolorsEulerSampler::new(req.steps).map_err(CandleError::Msg)?;
@@ -594,10 +613,13 @@ impl IpAdapterKolors {
             denoise_ip_native(
                 &sampler,
                 latents,
-                &resident.denoise.unet,
-                &projected,
-                &pooled,
-                &time_ids,
+                IpDenoiseText {
+                    unet: &resident.denoise.unet,
+                    projected: &projected,
+                    pooled: &pooled,
+                    time_ids: &time_ids,
+                    nag: nag.as_ref(),
+                },
                 use_guide,
                 req.guidance,
                 &req.cancel,
@@ -642,7 +664,7 @@ impl IpAdapterKolors {
             },
             self.device.clone(),
         );
-        let (context, pooled, batch) = candle_gen::gen_core::with_prompt_encoding(
+        let (context, pooled, batch, nag_context) = candle_gen::gen_core::with_prompt_encoding(
             on_progress,
             || -> std::result::Result<_, candle_gen::CandleError> {
                 let (context, pooled, batch) = common::cfg_batch_context(
@@ -652,7 +674,11 @@ impl IpAdapterKolors {
                     candle_gen::gen_core::CfgBatching::Batched,
                     |prompt| Self::encode_with(&conditioning, prompt),
                 )?;
-                Ok((context, pooled, batch))
+                let nag_context =
+                    nag_negative_context(req.nag.as_ref(), use_guide, NAG_FAMILY, |prompt| {
+                        Self::encode_with(&conditioning, prompt)
+                    })?;
+                Ok((context, pooled, batch, nag_context))
             },
         )?;
         let time_ids = common::build_time_ids(&self.device, batch, req.height, req.width)?;
@@ -674,6 +700,7 @@ impl IpAdapterKolors {
             self.device.clone(),
         );
         let projected = denoise.encoder_hid_proj.forward(&context)?;
+        let nag = bind_nag(&denoise.encoder_hid_proj, nag_context.as_ref(), req)?;
         denoise.unet.set_ip_context(
             Some(&ip_tokens),
             candle_gen::execution::f64_policy(
@@ -687,7 +714,7 @@ impl IpAdapterKolors {
             let noise = common::initial_noise(&self.device, req.seed, lat_h, lat_w)?;
             let setup = CuratedSetup::new(req.scheduler.as_deref(), req.steps, &noise)?;
             let preview = crate::preview::ve_hook(&req.preview);
-            denoise_curated(
+            denoise_curated_nag(
                 &denoise.unet,
                 Some(sampler_name),
                 &setup.model_sampling,
@@ -704,6 +731,7 @@ impl IpAdapterKolors {
                 Some(&preview),
                 &[],
                 &projected,
+                nag.as_ref(),
             )?
         } else {
             let sampler = KolorsEulerSampler::new(req.steps).map_err(CandleError::Msg)?;
@@ -712,10 +740,13 @@ impl IpAdapterKolors {
             denoise_ip_native(
                 &sampler,
                 current,
-                &denoise.unet,
-                &projected,
-                &pooled,
-                &time_ids,
+                IpDenoiseText {
+                    unet: &denoise.unet,
+                    projected: &projected,
+                    pooled: &pooled,
+                    time_ids: &time_ids,
+                    nag: nag.as_ref(),
+                },
                 use_guide,
                 req.guidance,
                 &req.cancel,
@@ -746,55 +777,71 @@ impl IpAdapterKolors {
     }
 }
 
+/// The NAG family name of the Kolors IP-Adapter route in the execution receipt.
+const NAG_FAMILY: &str = "kolors_ip_adapter";
+
+/// The NAG negative text of this request on the UNet text cross-attention, projected like the
+/// positive context (`None` without active NAG).
+fn bind_nag(
+    encoder_hid_proj: &QLinear,
+    negative_context: Option<&Tensor>,
+    req: &IpAdapterKolorsRequest,
+) -> Result<Option<NagText>> {
+    negative_context
+        .zip(req.nag.as_ref())
+        .map(|(negative, config)| project_nag_text(NAG_FAMILY, encoder_hid_proj, negative, config))
+        .transpose()
+}
+
+/// The UNet and its step-invariant text conditioning for one IP denoise: the projected context,
+/// pooled text and `time_ids` (CFG-batched under CFG, else the prompt row) and the NAG negative text.
+/// The IP image tokens are already set on the UNet.
+pub(crate) struct IpDenoiseText<'a> {
+    pub(crate) unet: &'a UNet2DConditionModel,
+    pub(crate) projected: &'a Tensor,
+    pub(crate) pooled: &'a Tensor,
+    pub(crate) time_ids: &'a Tensor,
+    pub(crate) nag: Option<&'a NagText>,
+}
+
+impl crate::sampler::KolorsLeadingEulerForward for IpDenoiseText<'_> {
+    fn predict_eps(&self, model_in: &Tensor, timestep: f64, _step_index: usize) -> Result<Tensor> {
+        Ok(self.unet.forward_instantid_nag(
+            model_in,
+            timestep,
+            self.projected,
+            self.pooled,
+            self.time_ids,
+            None,
+            None,
+            self.nag,
+        )?)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn denoise_ip_native(
+pub(crate) fn denoise_ip_native(
     sampler: &KolorsEulerSampler,
     latents: Tensor,
-    unet: &UNet2DConditionModel,
-    projected: &Tensor,
-    pooled: &Tensor,
-    time_ids: &Tensor,
+    text: IpDenoiseText<'_>,
     use_guide: bool,
     guidance: f32,
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
     preview: &PreviewSink,
 ) -> Result<Tensor> {
-    struct IpForward<'a> {
-        unet: &'a UNet2DConditionModel,
-        projected: &'a Tensor,
-        pooled: &'a Tensor,
-        time_ids: &'a Tensor,
-    }
-    impl crate::sampler::KolorsLeadingEulerForward for IpForward<'_> {
-        fn predict_eps(
-            &self,
-            model_in: &Tensor,
-            timestep: f64,
-            _step_index: usize,
-        ) -> Result<Tensor> {
-            Ok(self.unet.forward_instantid(
-                model_in,
-                timestep,
-                self.projected,
-                self.pooled,
-                self.time_ids,
-                None,
-                None,
-            )?)
-        }
+    // NAG replaces classifier-free guidance; the uncond row it would need is not built.
+    if use_guide && text.nag.is_some() {
+        return Err(CandleError::Unsupported(format!(
+            "{NAG_FAMILY}: NAG requires CFG off (guidance 1.0)"
+        )));
     }
     crate::sampler::run_leading_euler(
         sampler,
         latents,
         use_guide,
         guidance,
-        IpForward {
-            unet,
-            projected,
-            pooled,
-            time_ids,
-        },
+        text,
         cancel,
         None,
         on_progress,

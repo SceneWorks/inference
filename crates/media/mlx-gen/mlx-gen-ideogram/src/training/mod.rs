@@ -580,6 +580,7 @@ impl TrainLoopFamily for Runner<'_> {
                     (
                         text,
                         (cfg.sample_guidance_scale > 1.).then_some(&self.empty),
+                        None,
                     ),
                     Default::default(),
                     &mut |_| {},

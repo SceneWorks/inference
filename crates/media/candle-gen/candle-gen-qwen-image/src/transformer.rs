@@ -12,17 +12,21 @@
 //! is loaded **bias-less** (the checkpoint bias is ignored); the timestep proj scales by ×1000 inside
 //! the sinusoid; all the other Linears are **biased**.
 
+use candle_gen::attention::{attend_nag, AttnInputs, AttnPolicy};
 use candle_gen::block_stack::{
     BlockGroupKind, BlockGroupLayout, BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout,
     BranchKind, BranchSet, CandleBlockStack, NoopBlockHooks,
 };
 use candle_gen::candle_core::{DType, Device, Result, Tensor, D};
+use candle_gen::candle_layers::attention::AttentionOp;
 use candle_gen::candle_nn::{ops::softmax_last_dim, rms_norm, Module, RmsNorm, VarBuilder};
 use candle_gen::conditioning::{
     BoundaryRebuildSupport, ConditioningModuleSpec, ControlNetResidualInjector,
     ControlResidualSchedule, ReferenceConcatMode,
 };
+use candle_gen::gen_core::attention::{AttnPerturbation, PagSpan};
 use candle_gen::gen_core::attention_budget::{AttentionBudget, AttentionPlan};
+use candle_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
 use candle_gen::quant::PackedWeightSidecars;
 use std::sync::Arc;
 
@@ -181,6 +185,146 @@ fn to_heads(x: &Tensor, heads: usize, head_dim: usize, norm: Option<&RmsNorm>) -
     candle_gen::qkv::transpose_heads(&x)?.contiguous()
 }
 
+/// How one block's joint attention runs.
+#[derive(Clone, Copy)]
+enum JointGuidance<'a> {
+    Ordinary,
+    /// Perturbed-attention guidance: the first `target_tokens` image rows (the noise latent) bypass
+    /// to their values through the shared op; text and reference rows attend normally.
+    Pag {
+        target_tokens: usize,
+    },
+    /// Normalized attention guidance: the text stream carries `[positive; negative]` rows, the
+    /// first `positive_rows` of them positive.
+    Nag {
+        nag: AttnNag<'a>,
+        positive_rows: usize,
+    },
+}
+
+/// The negative caption that normalized attention guidance steers away from, for one forward.
+#[derive(Clone, Copy)]
+pub struct NagText<'a> {
+    /// Negative caption embeds `[B, N, joint_attention_dim]`, encoded like the positive caption.
+    pub negative: &'a Tensor,
+    /// Active, resolved NAG settings.
+    pub config: &'a candle_gen::gen_core::NagConfig,
+}
+
+/// Embedded caption rows with the RoPE tables of one forward.
+struct PreparedText {
+    encoder: Tensor,
+    img_cos: Tensor,
+    img_sin: Tensor,
+    txt_cos: Tensor,
+    txt_sin: Tensor,
+    positive_rows: usize,
+    negative_rows: usize,
+}
+
+/// Rotated `[B, H, S, D]` heads of the text and image streams.
+struct JointHeads<'a> {
+    tq: &'a Tensor,
+    tk: &'a Tensor,
+    tv: &'a Tensor,
+    ik: &'a Tensor,
+    iv: &'a Tensor,
+}
+
+/// PAG joint attention over `[txt, noise, refs]` in one shared call: text and reference rows
+/// (`ref_q`, edit only) attend over every key, while the noise rows take their values. The noise
+/// queries are never projected, so `q` is `[txt, refs]` and the span omits its queries
+/// ([`PagSpan::without_span_queries`]). Returns `(txt_o, img_o)` as `[B, S, H·D]`.
+fn joint_pag_attention(
+    heads: &JointHeads<'_>,
+    ref_q: Option<&Tensor>,
+    target_tokens: usize,
+    plan: AttentionPlan<'_>,
+) -> candle_gen::Result<(Tensor, Tensor)> {
+    let txt_seq = heads.tq.dim(2)?;
+    let k_all = Tensor::cat(&[heads.tk, heads.ik], 2)?;
+    let v_all = Tensor::cat(&[heads.tv, heads.iv], 2)?;
+    let q = match ref_q {
+        Some(rq) => Tensor::cat(&[heads.tq, rq], 2)?,
+        None => heads.tq.clone(),
+    };
+    candle_gen::execution::policy("attention_budget", format!("{:?}", plan.budget).into());
+    let o = AttentionOp::attend(
+        AttnInputs::new(&q, &k_all, &v_all),
+        AttnPolicy::dense()
+            .with_plan(plan)
+            .with_perturbation(AttnPerturbation::PagSpan(
+                PagSpan::new(txt_seq, target_tokens, txt_seq).without_span_queries(),
+            )),
+    )?;
+    let o = candle_gen::qkv::merge_heads(&o)?; // [B, txt + noise + refs, h·hd]
+    let txt_o = o.narrow(1, 0, txt_seq)?.contiguous()?;
+    let img_o = o.narrow(1, txt_seq, o.dim(1)? - txt_seq)?.contiguous()?;
+    Ok((txt_o, img_o))
+}
+
+/// Roles of the packed joint rows `[positive text, noise, refs, negative text]`.
+fn nag_joint_layout(
+    positive: usize,
+    target: usize,
+    shared: usize,
+    negative: usize,
+) -> candle_gen::Result<NagLayout> {
+    Ok(NagLayout::joint([
+        NagSpan::positive(positive),
+        NagSpan::target(target),
+        NagSpan::shared(shared),
+        NagSpan::negative(negative),
+    ])?)
+}
+
+/// NAG joint attention: packs `[positive text, image, negative text]`, attends through the shared
+/// op and splits back. The text stream's rows are `[positive; negative]`. Returns
+/// `(txt_o, img_o)` as `[B, S, H·D]`.
+fn joint_nag_attention(
+    heads: &JointHeads<'_>,
+    iq: &Tensor,
+    positive_rows: usize,
+    nag: AttnNag<'_>,
+    plan: AttentionPlan<'_>,
+) -> candle_gen::Result<(Tensor, Tensor)> {
+    let txt_seq = heads.tq.dim(2)?;
+    let img_seq = iq.dim(2)?;
+    let negative_rows = txt_seq.checked_sub(positive_rows).ok_or_else(|| {
+        candle_gen::CandleError::Msg(format!(
+            "qwen-image NAG: {positive_rows} positive rows exceed {txt_seq} text rows"
+        ))
+    })?;
+    let pack = |text: &Tensor, image: &Tensor| -> candle_gen::Result<Tensor> {
+        Ok(Tensor::cat(
+            &[
+                &text.narrow(2, 0, positive_rows)?,
+                image,
+                &text.narrow(2, positive_rows, negative_rows)?,
+            ],
+            2,
+        )?)
+    };
+    let q = pack(heads.tq, iq)?;
+    let k = pack(heads.tk, heads.ik)?;
+    let v = pack(heads.tv, heads.iv)?;
+    let o = attend_nag(
+        "qwen-image",
+        AttnInputs::new(&q, &k, &v).with_nag(nag),
+        AttnPolicy::dense().with_plan(plan),
+    )?;
+    let o = candle_gen::qkv::merge_heads(&o)?;
+    let txt_o = Tensor::cat(
+        &[
+            &o.narrow(1, 0, positive_rows)?,
+            &o.narrow(1, positive_rows + img_seq, negative_rows)?,
+        ],
+        1,
+    )?;
+    let img_o = o.narrow(1, positive_rows, img_seq)?.contiguous()?;
+    Ok((txt_o, img_o))
+}
+
 struct TimeEmbed {
     linear_1: QLinear,
     linear_2: QLinear,
@@ -316,7 +460,7 @@ impl JointAttention {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_pag(
+    fn forward_guided(
         &self,
         img: &Tensor,
         txt: &Tensor,
@@ -325,10 +469,10 @@ impl JointAttention {
         txt_cos: &Tensor,
         txt_sin: &Tensor,
         plan: AttentionPlan<'_>,
-        perturb_target_tokens: Option<usize>,
+        guidance: JointGuidance<'_>,
     ) -> candle_gen::Result<(Tensor, Tensor)> {
         let (h, hd) = (self.heads, self.head_dim);
-        let (b, img_seq, _) = img.dims3()?;
+        let img_seq = img.dim(1)?;
         let txt_seq = txt.dim(1)?;
 
         let ik = apply_rope(
@@ -349,38 +493,38 @@ impl JointAttention {
         )?;
         let tv = to_heads(&self.add_v.forward(txt)?, h, hd, None)?;
 
-        if let Some(target_tokens) = perturb_target_tokens {
-            let layout = pag_joint_segments(txt_seq, img_seq, target_tokens)?;
-            let k_all = Tensor::cat(&[&tk, &ik], 2)?;
-            let v_all = Tensor::cat(&[&tv, &iv], 2)?;
-
-            let txt_o = attention(&tq, &k_all, &v_all, hd, plan)?;
-            let noise_v = if layout.ref_len == 0 {
-                iv
-            } else {
-                iv.narrow(2, 0, layout.noise_len)?
-            };
-            let noise_o =
-                noise_v
-                    .transpose(1, 2)?
-                    .contiguous()?
-                    .reshape((b, layout.noise_len, h * hd))?;
-            let img_o = if layout.ref_len > 0 {
-                let ref_img = img
-                    .narrow(1, layout.noise_len, layout.ref_len)?
-                    .contiguous()?;
-                let ref_cos = img_cos.narrow(0, layout.noise_len, layout.ref_len)?;
-                let ref_sin = img_sin.narrow(0, layout.noise_len, layout.ref_len)?;
-                let rq = apply_rope(
+        if let JointGuidance::Pag { target_tokens } = guidance {
+            if target_tokens == 0 || target_tokens > img_seq {
+                return Err(candle_gen::CandleError::Msg(format!(
+                    "qwen-image PAG: target_tokens ({target_tokens}) must lie in 1..={img_seq}"
+                )));
+            }
+            // Reference rows (edit) are not perturbed: they attend normally in a second call.
+            let ref_q = if target_tokens < img_seq {
+                let ref_len = img_seq - target_tokens;
+                let ref_img = img.narrow(1, target_tokens, ref_len)?.contiguous()?;
+                let ref_cos = img_cos.narrow(0, target_tokens, ref_len)?;
+                let ref_sin = img_sin.narrow(0, target_tokens, ref_len)?;
+                Some(apply_rope(
                     &to_heads(&self.to_q.forward(&ref_img)?, h, hd, Some(&self.norm_q))?,
                     &ref_cos,
                     &ref_sin,
-                )?;
-                let ref_o = attention(&rq, &k_all, &v_all, hd, plan)?;
-                Tensor::cat(&[&noise_o, &ref_o], 1)?
+                )?)
             } else {
-                noise_o
+                None
             };
+            let (txt_o, img_o) = joint_pag_attention(
+                &JointHeads {
+                    tq: &tq,
+                    tk: &tk,
+                    tv: &tv,
+                    ik: &ik,
+                    iv: &iv,
+                },
+                ref_q.as_ref(),
+                target_tokens,
+                plan,
+            )?;
             return Ok((
                 self.to_out.forward(&img_o)?,
                 self.to_add_out.forward(&txt_o)?,
@@ -392,6 +536,26 @@ impl JointAttention {
             img_cos,
             img_sin,
         )?;
+
+        if let JointGuidance::Nag { nag, positive_rows } = guidance {
+            let (txt_o, img_o) = joint_nag_attention(
+                &JointHeads {
+                    tq: &tq,
+                    tk: &tk,
+                    tv: &tv,
+                    ik: &ik,
+                    iv: &iv,
+                },
+                &iq,
+                positive_rows,
+                nag,
+                plan,
+            )?;
+            return Ok((
+                self.to_out.forward(&img_o)?,
+                self.to_add_out.forward(&txt_o)?,
+            ));
+        }
 
         // Joint over the sequence, text first.
         let img_heads = candle_gen::qkv::QkvHeads {
@@ -537,7 +701,7 @@ impl Block {
         modulate_index: Option<&Tensor>,
         plan: AttentionPlan<'_>,
     ) -> candle_gen::Result<(Tensor, Tensor)> {
-        self.forward_pag(
+        self.forward_guided(
             hidden,
             encoder,
             temb,
@@ -547,12 +711,12 @@ impl Block {
             txt_sin,
             modulate_index,
             plan,
-            None,
+            JointGuidance::Ordinary,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_pag(
+    fn forward_guided(
         &self,
         hidden: &Tensor,
         encoder: &Tensor,
@@ -563,7 +727,7 @@ impl Block {
         txt_sin: &Tensor,
         modulate_index: Option<&Tensor>,
         plan: AttentionPlan<'_>,
-        perturb_target_tokens: Option<usize>,
+        guidance: JointGuidance<'_>,
     ) -> candle_gen::Result<(Tensor, Tensor)> {
         let act = temb.silu()?; // [1, inner] (or [2, inner] under zero_cond_t)
         let img_mod = self.img_mod.forward(&act)?; // [1 or 2, 6·inner]
@@ -586,15 +750,8 @@ impl Block {
         // attention path
         let (img_n, img_g1) = modulate_sel(hidden, &im0, modulate_index)?;
         let (txt_n, txt_g1) = modulate(encoder, &tm0)?;
-        let (img_attn, txt_attn) = self.attn.forward_pag(
-            &img_n,
-            &txt_n,
-            img_cos,
-            img_sin,
-            txt_cos,
-            txt_sin,
-            plan,
-            perturb_target_tokens,
+        let (img_attn, txt_attn) = self.attn.forward_guided(
+            &img_n, &txt_n, img_cos, img_sin, txt_cos, txt_sin, plan, guidance,
         )?;
         let hidden = gated(hidden, &img_g1, &img_attn)?;
         let encoder = gated(encoder, &txt_g1, &txt_attn)?;
@@ -991,7 +1148,20 @@ impl QwenTransformer {
         transformer_window: usize,
         cancel: &candle_gen::gen_core::CancelFlag,
         pag_perturb: Option<(&[bool], usize)>,
+        nag: Option<(AttnNag<'_>, usize)>,
     ) -> candle_gen::Result<(Tensor, Tensor)> {
+        if nag.is_some() && pag_perturb.is_some() {
+            return Err(candle_gen::CandleError::Unsupported(
+                "qwen-image: NAG cannot be combined with PAG".into(),
+            ));
+        }
+        let block_guidance = |perturbed: bool| match nag {
+            Some((nag, positive_rows)) => JointGuidance::Nag { nag, positive_rows },
+            None if perturbed => JointGuidance::Pag {
+                target_tokens: pag_perturb.map_or(0, |(_, t)| t),
+            },
+            None => JointGuidance::Ordinary,
+        };
         let block_count = self.block_count();
         if let Some((mask, _)) = pag_perturb {
             if mask.len() != block_count {
@@ -1031,7 +1201,7 @@ impl QwenTransformer {
                     (encoder, hidden),
                     &mut NoopBlockHooks,
                     |block, (encoder, hidden), _kv, ctx| {
-                        block.forward_pag(
+                        block.forward_guided(
                             &hidden,
                             &encoder,
                             temb,
@@ -1041,7 +1211,7 @@ impl QwenTransformer {
                             txt_sin,
                             modulate_index,
                             attention_plan,
-                            ctx.perturbation.is_active().then_some(target_tokens),
+                            block_guidance(ctx.perturbation.is_active()),
                         )
                     },
                 )?;
@@ -1090,7 +1260,7 @@ impl QwenTransformer {
                         Ok(block)
                     },
                     |block, (encoder, hidden), _kv, ctx| {
-                        block.forward_pag(
+                        block.forward_guided(
                             &hidden,
                             &encoder,
                             temb,
@@ -1100,7 +1270,7 @@ impl QwenTransformer {
                             txt_sin,
                             modulate_index,
                             attention_plan,
-                            ctx.perturbation.is_active().then_some(target_tokens),
+                            block_guidance(ctx.perturbation.is_active()),
                         )
                     },
                 )?;
@@ -1178,31 +1348,170 @@ impl QwenTransformer {
         cancel: &candle_gen::gen_core::CancelFlag,
         pag_perturb: Option<&[bool]>,
     ) -> candle_gen::Result<Tensor> {
+        self.forward_t2i_guided(
+            hidden_states,
+            encoder_hidden_states,
+            timestep,
+            lat_h,
+            lat_w,
+            attention_plan,
+            transformer_window,
+            cancel,
+            pag_perturb,
+            None,
+        )
+    }
+
+    /// [`forward_with_memory`](Self::forward_with_memory) under normalized attention guidance
+    /// against `nag.negative`, in one pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_memory_nag(
+        &self,
+        hidden_states: &Tensor,
+        encoder_hidden_states: &Tensor,
+        nag: NagText<'_>,
+        timestep: f32,
+        lat_h: usize,
+        lat_w: usize,
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: usize,
+        cancel: &candle_gen::gen_core::CancelFlag,
+    ) -> candle_gen::Result<Tensor> {
+        self.forward_t2i_guided(
+            hidden_states,
+            encoder_hidden_states,
+            timestep,
+            lat_h,
+            lat_w,
+            attention_plan,
+            transformer_window,
+            cancel,
+            None,
+            Some(nag),
+        )
+    }
+
+    /// `txt_norm → txt_in` over the caption rows and the RoPE tables of `grids`. With NAG the rows
+    /// are `[positive; negative]`; Qwen's text positions start at one origin past the image grids
+    /// whatever the caption length, so each caption takes the leading rows of one text table.
+    fn prepare_text(
+        &self,
+        positive: &Tensor,
+        negative: Option<&Tensor>,
+        grids: &[(usize, usize)],
+    ) -> candle_gen::Result<PreparedText> {
+        let positive_rows = positive.dim(1)?;
+        let negative_rows = negative.map(|n| n.dim(1)).transpose()?.unwrap_or(0);
+        let packed;
+        let rows = match negative {
+            Some(negative) => {
+                if negative.dims()[0] != positive.dims()[0] || negative.dtype() != positive.dtype()
+                {
+                    return Err(candle_gen::CandleError::Msg(format!(
+                        "qwen-image NAG: negative caption {:?}/{:?} does not match positive {:?}/{:?}",
+                        negative.dims(),
+                        negative.dtype(),
+                        positive.dims(),
+                        positive.dtype()
+                    )));
+                }
+                packed = Tensor::cat(&[positive, negative], 1)?;
+                &packed
+            }
+            None => positive,
+        };
+        let encoder = __model_proof_output!(self.txt_norm.forward(rows))?;
+        let encoder = self.txt_in.forward(&encoder)?;
+        let (img_cos, img_sin, txt_cos, txt_sin) = self.rope_cache.tables(
+            &self.rope,
+            grids,
+            positive_rows.max(negative_rows),
+            &self.device,
+        )?;
+        let (txt_cos, txt_sin) = if negative.is_some() {
+            let caption_rows = |table: &Tensor| -> candle_gen::Result<Tensor> {
+                Ok(Tensor::cat(
+                    &[
+                        &table.narrow(0, 0, positive_rows)?,
+                        &table.narrow(0, 0, negative_rows)?,
+                    ],
+                    0,
+                )?)
+            };
+            (caption_rows(&txt_cos)?, caption_rows(&txt_sin)?)
+        } else {
+            (txt_cos, txt_sin)
+        };
+        Ok(PreparedText {
+            encoder,
+            img_cos,
+            img_sin,
+            txt_cos,
+            txt_sin,
+            positive_rows,
+            negative_rows,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_t2i_guided(
+        &self,
+        hidden_states: &Tensor,
+        encoder_hidden_states: &Tensor,
+        timestep: f32,
+        lat_h: usize,
+        lat_w: usize,
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: usize,
+        cancel: &candle_gen::gen_core::CancelFlag,
+        pag_perturb: Option<&[bool]>,
+        nag: Option<NagText<'_>>,
+    ) -> candle_gen::Result<Tensor> {
         crate::observe_component_precision("dit", &self.device, self.dtype);
         let temb = self
             .time_embed
             .forward(timestep, &self.device, self.dtype)?;
+        let img_seq = hidden_states.dim(1)?;
         let hidden = self.img_in.forward(hidden_states)?;
-        let encoder = __model_proof_output!(self.txt_norm.forward(encoder_hidden_states))?;
-        let encoder = self.txt_in.forward(&encoder)?;
-        let txt_seq = encoder.dim(1)?;
-        let (img_cos, img_sin, txt_cos, txt_sin) =
-            self.rope_cache
-                .tables(&self.rope, &[(lat_h, lat_w)], txt_seq, &self.device)?;
+        let text = self.prepare_text(
+            encoder_hidden_states,
+            nag.map(|n| n.negative),
+            &[(lat_h, lat_w)],
+        )?;
+        let layout = nag
+            .map(|_| {
+                nag_joint_layout(
+                    text.positive_rows,
+                    lat_h * lat_w,
+                    img_seq - lat_h * lat_w,
+                    text.negative_rows,
+                )
+            })
+            .transpose()?;
+        let nag_arg = nag.zip(layout.as_ref()).map(|(n, layout)| {
+            (
+                AttnNag {
+                    layout,
+                    config: n.config,
+                },
+                text.positive_rows,
+            )
+        });
         let pag_arg = pag_perturb.map(|mask| (mask, lat_h * lat_w));
         let (_encoder, hidden) = self.run_blocks(
             hidden,
-            encoder,
+            text.encoder,
             &temb,
-            &img_cos,
-            &img_sin,
-            &txt_cos,
-            &txt_sin,
+            &text.img_cos,
+            &text.img_sin,
+            &text.txt_cos,
+            &text.txt_sin,
             None,
             attention_plan,
             transformer_window,
             cancel,
             pag_arg,
+            nag_arg,
         )?;
         let hidden = self.norm_out.forward(&hidden, &temb)?;
         Ok(self.proj_out.forward(&hidden)?)
@@ -1394,21 +1703,109 @@ impl QwenTransformer {
         cancel: &candle_gen::gen_core::CancelFlag,
         pag_perturb: Option<&[bool]>,
     ) -> candle_gen::Result<Tensor> {
+        self.forward_edit_guided(
+            hidden_states,
+            encoder_hidden_states,
+            timestep,
+            lat_h,
+            lat_w,
+            cond_grids,
+            zero_cond_t,
+            attention_plan,
+            transformer_window,
+            cancel,
+            pag_perturb,
+            None,
+        )
+    }
+
+    /// [`forward_edit_with_memory`](Self::forward_edit_with_memory) under normalized attention
+    /// guidance against `nag.negative`, in one pass. Reference rows are context of both branches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_edit_with_memory_nag(
+        &self,
+        hidden_states: &Tensor,
+        encoder_hidden_states: &Tensor,
+        nag: NagText<'_>,
+        timestep: f32,
+        lat_h: usize,
+        lat_w: usize,
+        cond_grids: &[(usize, usize)],
+        zero_cond_t: bool,
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: usize,
+        cancel: &candle_gen::gen_core::CancelFlag,
+    ) -> candle_gen::Result<Tensor> {
+        self.forward_edit_guided(
+            hidden_states,
+            encoder_hidden_states,
+            timestep,
+            lat_h,
+            lat_w,
+            cond_grids,
+            zero_cond_t,
+            attention_plan,
+            transformer_window,
+            cancel,
+            None,
+            Some(nag),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_edit_guided(
+        &self,
+        hidden_states: &Tensor,
+        encoder_hidden_states: &Tensor,
+        timestep: f32,
+        lat_h: usize,
+        lat_w: usize,
+        cond_grids: &[(usize, usize)],
+        zero_cond_t: bool,
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: usize,
+        cancel: &candle_gen::gen_core::CancelFlag,
+        pag_perturb: Option<&[bool]>,
+        nag: Option<NagText<'_>>,
+    ) -> candle_gen::Result<Tensor> {
         crate::observe_component_precision("dit", &self.device, self.dtype);
         let img_seq = hidden_states.dim(1)?;
         let hidden = self.img_in.forward(hidden_states)?;
-        let encoder = __model_proof_output!(self.txt_norm.forward(encoder_hidden_states))?;
-        let encoder = self.txt_in.forward(&encoder)?;
-        let txt_seq = encoder.dim(1)?;
 
         // 3-axis RoPE over the noise grid then each reference grid.
         let mut grids = Vec::with_capacity(1 + cond_grids.len());
         grids.push((lat_h, lat_w));
         grids.extend_from_slice(cond_grids);
         // Step-invariant (fixed noise + reference grids), so cache the RoPE tables per render (sc-8992).
-        let (img_cos, img_sin, txt_cos, txt_sin) =
-            self.rope_cache
-                .tables(&self.rope, &grids, txt_seq, &self.device)?;
+        let PreparedText {
+            encoder,
+            img_cos,
+            img_sin,
+            txt_cos,
+            txt_sin,
+            positive_rows,
+            negative_rows,
+        } = self.prepare_text(encoder_hidden_states, nag.map(|n| n.negative), &grids)?;
+        let target_rows = lat_h * lat_w;
+        let layout = nag
+            .map(|_| {
+                let shared = img_seq.checked_sub(target_rows).ok_or_else(|| {
+                    candle_gen::CandleError::Msg(format!(
+                        "qwen-image NAG: {target_rows} noise rows exceed {img_seq} image rows"
+                    ))
+                })?;
+                nag_joint_layout(positive_rows, target_rows, shared, negative_rows)
+            })
+            .transpose()?;
+        let nag_arg = nag.zip(layout.as_ref()).map(|(n, layout)| {
+            (
+                AttnNag {
+                    layout,
+                    config: n.config,
+                },
+                positive_rows,
+            )
+        });
 
         // zero_cond_t: double the temb to [real_t ; zero_t] and build the per-token select index.
         let zc = zero_cond_t && !cond_grids.is_empty();
@@ -1438,6 +1835,7 @@ impl QwenTransformer {
             transformer_window,
             cancel,
             pag_arg,
+            nag_arg,
         )?;
 
         // norm_out uses only the real-timestep embedding (the fork's temb[:B]).
@@ -1726,7 +2124,7 @@ impl QwenTransformer {
                     (encoder, hidden),
                     &mut ctrl_injector,
                     |block, (encoder, hidden), _kv, ctx| {
-                        block.forward_pag(
+                        block.forward_guided(
                             &hidden,
                             &encoder,
                             &temb,
@@ -1736,7 +2134,11 @@ impl QwenTransformer {
                             &txt_sin,
                             None,
                             plan_from_budget(candle_gen::ATTN_SCORES_BUDGET),
-                            ctx.perturbation.is_active().then_some(target_tokens),
+                            if ctx.perturbation.is_active() {
+                                JointGuidance::Pag { target_tokens }
+                            } else {
+                                JointGuidance::Ordinary
+                            },
                         )
                     },
                 )
@@ -1747,31 +2149,6 @@ impl QwenTransformer {
         let hidden = self.norm_out.forward(&hidden, &temb)?;
         self.proj_out.forward(&hidden)
     }
-}
-
-/// Pure segment lengths for Qwen-Image 1.0 / Edit `[txt, noise, ref0, ...]` PAG perturbation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PagJointSegments {
-    pub(crate) txt_len: usize,
-    pub(crate) noise_len: usize,
-    pub(crate) ref_len: usize,
-}
-
-pub(crate) fn pag_joint_segments(
-    txt_seq: usize,
-    img_seq: usize,
-    target_tokens: usize,
-) -> candle_gen::Result<PagJointSegments> {
-    if target_tokens == 0 || target_tokens > img_seq {
-        return Err(candle_gen::CandleError::Msg(format!(
-            "qwen-image PAG: target_tokens ({target_tokens}) must lie in 1..={img_seq}"
-        )));
-    }
-    Ok(PagJointSegments {
-        txt_len: txt_seq,
-        noise_len: target_tokens,
-        ref_len: img_seq - target_tokens,
-    })
 }
 
 #[cfg(test)]
@@ -2323,31 +2700,393 @@ mod tests {
         assert_eq!(branch.hint_index(3), None);
     }
 
-    #[test]
-    fn pag_joint_segments_and_target_value_layout_preserve_edit_streams() {
-        let t2i = super::pag_joint_segments(10, 64, 64).unwrap();
-        assert_eq!((t2i.txt_len, t2i.noise_len, t2i.ref_len), (10, 64, 0));
+    fn bits(t: &Tensor) -> Vec<u32> {
+        t.to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    }
 
-        let edit = super::pag_joint_segments(10, 100, 64).unwrap();
-        assert_eq!((edit.txt_len, edit.noise_len, edit.ref_len), (10, 64, 36));
-        assert!(super::pag_joint_segments(10, 64, 0).is_err());
-        assert!(super::pag_joint_segments(10, 64, 65).is_err());
-
-        // Verify `[B, H, target, D] -> transpose(1, 2) -> reshape((B, target, H*D))` preserves
-        // exact target-token head channels without mixing tokens or heads.
-        let dev = Device::Cpu;
-        let (b, h, target, hd) = (1usize, 2usize, 3usize, 4usize);
-        let vals: Vec<f32> = (0..(b * h * target * hd)).map(|i| i as f32).collect();
-        let v_bhtd = Tensor::from_vec(vals, (b, h, target, hd), &dev).unwrap();
-        let out = v_bhtd
+    /// The pre-SW-7518 private PAG split, kept verbatim as the oracle of the shared-op path.
+    fn legacy_pag_split(
+        heads: &JointHeads<'_>,
+        ref_q: Option<&Tensor>,
+        target_tokens: usize,
+        plan: AttentionPlan<'_>,
+    ) -> (Tensor, Tensor) {
+        let (b, h, _, hd) = heads.iv.dims4().unwrap();
+        let k_all = Tensor::cat(&[heads.tk, heads.ik], 2).unwrap();
+        let v_all = Tensor::cat(&[heads.tv, heads.iv], 2).unwrap();
+        let txt_o = attention(heads.tq, &k_all, &v_all, hd, plan).unwrap();
+        let noise_o = heads
+            .iv
+            .narrow(2, 0, target_tokens)
+            .unwrap()
             .transpose(1, 2)
             .unwrap()
-            .reshape((b, target, h * hd))
+            .contiguous()
             .unwrap()
-            .to_vec3::<f32>()
+            .reshape((b, target_tokens, h * hd))
             .unwrap();
-        // Token 1 should hold head 0 `[4,5,6,7]` followed by head 1 `[16,17,18,19]`.
-        assert_eq!(out[0][1], vec![4.0, 5.0, 6.0, 7.0, 16.0, 17.0, 18.0, 19.0]);
+        let img_o = match ref_q {
+            Some(rq) => {
+                let ref_o = attention(rq, &k_all, &v_all, hd, plan).unwrap();
+                Tensor::cat(&[&noise_o, &ref_o], 1).unwrap()
+            }
+            None => noise_o,
+        };
+        (txt_o, img_o)
+    }
+
+    #[test]
+    fn pag_through_the_shared_op_is_bit_identical_to_the_private_split() {
+        // Qwen's 128-wide heads: the shared op's `1/sqrt(d)` and the old `d^-0.5` agree in f32.
+        assert_eq!(
+            (128f64).powf(-0.5) as f32,
+            candle_gen::candle_layers::attention::effective_scale_f64(
+                128,
+                candle_gen::gen_core::attention::AttnScale::Default
+            ) as f32
+        );
+        let dev = Device::Cpu;
+        let (b, h, hd, txt, noise, refs) = (1usize, 2usize, 128usize, 5usize, 6usize, 4usize);
+        let rand = |s: usize, seed: f32| {
+            (Tensor::randn(0f32, 1f32, (b, h, s, hd), &dev).unwrap() * f64::from(seed)).unwrap()
+        };
+        // CPU matmul has no bf16 kernel; f16 stands in for the half-precision rounding.
+        for (img, ref_rows, dtype) in [
+            (noise, 0, DType::F32),
+            (noise + refs, refs, DType::F32),
+            (noise + refs, refs, DType::F16),
+        ] {
+            let cast = |t: Tensor| t.to_dtype(dtype).unwrap();
+            let (tq, tk, tv) = (
+                cast(rand(txt, 1.0)),
+                cast(rand(txt, 0.7)),
+                cast(rand(txt, 1.3)),
+            );
+            let (ik, iv) = (cast(rand(img, 0.9)), cast(rand(img, 1.1)));
+            let rq = (ref_rows > 0).then(|| cast(rand(ref_rows, 1.2)));
+            let heads = JointHeads {
+                tq: &tq,
+                tk: &tk,
+                tv: &tv,
+                ik: &ik,
+                iv: &iv,
+            };
+            for plan in [
+                plan_from_budget(candle_gen::ATTN_SCORES_BUDGET),
+                plan_from_budget(16),
+            ] {
+                let (old_txt, old_img) = legacy_pag_split(&heads, rq.as_ref(), noise, plan);
+                let (new_txt, new_img) =
+                    joint_pag_attention(&heads, rq.as_ref(), noise, plan).unwrap();
+                assert_eq!(bits(&old_txt), bits(&new_txt), "text rows, {dtype:?}");
+                assert_eq!(bits(&old_img), bits(&new_img), "image rows, {dtype:?}");
+                assert_eq!(new_img.dims(), &[b, img, h * hd]);
+            }
+        }
+    }
+
+    /// The SW-7518 Qwen-Image PAG composition this crate carried until SW-F405 (the text and noise
+    /// rows through the shared [`AttnPerturbation::PagPrefix`] over the text queries, the reference
+    /// rows through a second family SDPA call, concatenated), kept verbatim as the oracle of the
+    /// single shared call over a span without its queries.
+    fn retired_pag_prefix_composition(
+        heads: &JointHeads<'_>,
+        ref_q: Option<&Tensor>,
+        target_tokens: usize,
+        plan: AttentionPlan<'_>,
+    ) -> candle_gen::Result<(Tensor, Tensor)> {
+        let txt_seq = heads.tq.dim(2)?;
+        let k_all = Tensor::cat(&[heads.tk, heads.ik], 2)?;
+        let v_all = Tensor::cat(&[heads.tv, heads.iv], 2)?;
+        candle_gen::execution::policy("attention_budget", format!("{:?}", plan.budget).into());
+        let o = AttentionOp::attend(
+            AttnInputs::new(heads.tq, &k_all, &v_all),
+            AttnPolicy::dense()
+                .with_plan(plan)
+                .with_perturbation(AttnPerturbation::PagPrefix {
+                    prefix_len: txt_seq,
+                }),
+        )?;
+        let o = candle_gen::qkv::merge_heads(&o)?; // [B, txt + img, h·hd]
+        let txt_o = o.narrow(1, 0, txt_seq)?.contiguous()?;
+        let noise_o = o.narrow(1, txt_seq, target_tokens)?.contiguous()?;
+        let img_o = match ref_q {
+            Some(rq) => {
+                let ref_o = attention(rq, &k_all, &v_all, heads.tq.dim(3)?, plan)?;
+                Tensor::cat(&[&noise_o, &ref_o], 1)?
+            }
+            None => noise_o,
+        };
+        Ok((txt_o, img_o))
+    }
+
+    /// One shared [`PagSpan::without_span_queries`] call is bit-identical to the retired two-call
+    /// composition: text-to-image and edit, in F32 and F16 (CPU matmul has no BF16 kernel),
+    /// unbounded and query-chunked.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition() {
+        let dev = Device::Cpu;
+        let (b, h, hd, txt, noise, refs) = (1usize, 2usize, 128usize, 5usize, 6usize, 4usize);
+        let rand = |s: usize, seed: f32| {
+            (Tensor::randn(0f32, 1f32, (b, h, s, hd), &dev).unwrap() * f64::from(seed)).unwrap()
+        };
+        for (img, ref_rows, dtype) in [
+            (noise, 0, DType::F32),
+            (noise + refs, refs, DType::F32),
+            (noise, 0, DType::F16),
+            (noise + refs, refs, DType::F16),
+        ] {
+            let cast = |t: Tensor| t.to_dtype(dtype).unwrap();
+            let (tq, tk, tv) = (
+                cast(rand(txt, 1.0)),
+                cast(rand(txt, 0.7)),
+                cast(rand(txt, 1.3)),
+            );
+            let (ik, iv) = (cast(rand(img, 0.9)), cast(rand(img, 1.1)));
+            let rq = (ref_rows > 0).then(|| cast(rand(ref_rows, 1.2)));
+            let heads = JointHeads {
+                tq: &tq,
+                tk: &tk,
+                tv: &tv,
+                ik: &ik,
+                iv: &iv,
+            };
+            for plan in [
+                plan_from_budget(candle_gen::ATTN_SCORES_BUDGET),
+                plan_from_budget(16),
+            ] {
+                let case = format!("refs {ref_rows} {dtype:?} {:?}", plan.budget);
+                let (old_txt, old_img) =
+                    retired_pag_prefix_composition(&heads, rq.as_ref(), noise, plan).unwrap();
+                let (new_txt, new_img) = __model_proof_output!(
+                    joint_pag_attention(&heads, rq.as_ref(), noise, plan),
+                    pair
+                )
+                .unwrap();
+                assert_eq!(old_txt.dims(), new_txt.dims(), "{case}");
+                assert_eq!(old_img.dims(), new_img.dims(), "{case}");
+                assert_eq!(old_img.dtype(), new_img.dtype(), "{case}");
+                assert_eq!(bits(&old_txt), bits(&new_txt), "text rows, {case}");
+                assert_eq!(bits(&old_img), bits(&new_img), "image rows, {case}");
+            }
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition"
+        );
+    }
+
+    fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
+        (a - b)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap()
+    }
+
+    /// NAG through the tiny MMDiT, text-to-image and edit. A negative caption equal to the positive
+    /// one reproduces the ordinary forward, which needs the reference rows and the text positions to
+    /// reach the negative branch exactly as the positive one; a different negative moves only the
+    /// noise rows (one block: reference rows are positive-branch results); inactive settings never
+    /// reach attention.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_guides_noise_rows_and_shares_references_with_both_branches() {
+        use candle_gen::gen_core::{CancelFlag, NagConfig};
+        let dev = Device::Cpu;
+        let mut cfg = tiny_cfg();
+        cfg.num_layers = 2;
+        let (lat_h, lat_w, cond) = (2usize, 3usize, [(2usize, 2usize)]);
+        let (noise, refs) = (lat_h * lat_w, 4usize);
+        let edit_hidden =
+            Tensor::randn(0f32, 1f32, (1, noise + refs, cfg.in_channels), &dev).unwrap();
+        let t2i_hidden = edit_hidden.narrow(1, 0, noise).unwrap();
+        let pos = Tensor::randn(0f32, 1f32, (1, 5, cfg.joint_attention_dim), &dev).unwrap();
+        let neg = Tensor::randn(0f32, 1f32, (1, 3, cfg.joint_attention_dim), &dev).unwrap();
+        let config = NagConfig {
+            negative_prompt: "blurry".into(),
+            phi: 4.0,
+            tau: 2.5,
+            alpha: 0.25,
+        };
+        let plan = plan_from_budget(candle_gen::ATTN_SCORES_BUDGET);
+        let cancel = CancelFlag::default();
+        let sigma = 0.6;
+
+        for layers in [2usize, 1] {
+            cfg.num_layers = layers;
+            let model = QwenTransformer::new(&cfg, named_vb(17)).unwrap();
+            let t2i = |caption: Option<&Tensor>| match caption {
+                None => model.forward_with_memory(
+                    &t2i_hidden,
+                    &pos,
+                    sigma,
+                    lat_h,
+                    lat_w,
+                    plan,
+                    layers,
+                    &cancel,
+                ),
+                Some(negative) => model.forward_with_memory_nag(
+                    &t2i_hidden,
+                    &pos,
+                    NagText {
+                        negative,
+                        config: &config,
+                    },
+                    sigma,
+                    lat_h,
+                    lat_w,
+                    plan,
+                    layers,
+                    &cancel,
+                ),
+            };
+            let edit = |caption: Option<&Tensor>| match caption {
+                None => model.forward_edit_with_memory(
+                    &edit_hidden,
+                    &pos,
+                    sigma,
+                    lat_h,
+                    lat_w,
+                    &cond,
+                    true,
+                    plan,
+                    layers,
+                    &cancel,
+                ),
+                Some(negative) => model.forward_edit_with_memory_nag(
+                    &edit_hidden,
+                    &pos,
+                    NagText {
+                        negative,
+                        config: &config,
+                    },
+                    sigma,
+                    lat_h,
+                    lat_w,
+                    &cond,
+                    true,
+                    plan,
+                    layers,
+                    &cancel,
+                ),
+            };
+            for (mode, forward) in [
+                (
+                    "t2i",
+                    &t2i as &dyn Fn(Option<&Tensor>) -> candle_gen::Result<Tensor>,
+                ),
+                ("edit", &edit),
+            ] {
+                let ordinary = forward(None).unwrap();
+                let mirrored = forward(Some(&pos)).unwrap();
+                assert_eq!(mirrored.dims(), ordinary.dims());
+                let d = max_abs_diff(&mirrored, &ordinary);
+                assert!(
+                    d < 1e-4,
+                    "{mode}/{layers}: mirrored negative moved output by {d}"
+                );
+
+                let guided = forward(Some(&neg)).unwrap();
+                let noise_d = max_abs_diff(
+                    &guided.narrow(1, 0, noise).unwrap(),
+                    &ordinary.narrow(1, 0, noise).unwrap(),
+                );
+                eprintln!("{mode}/{layers}: mirrored {d:e}, guided noise {noise_d:e}");
+                assert!(
+                    noise_d > 1e3 * d.max(f32::EPSILON),
+                    "{mode}/{layers}: NAG moved noise rows by only {noise_d}"
+                );
+                if mode == "edit" && layers == 1 {
+                    let ref_d = max_abs_diff(
+                        &guided.narrow(1, noise, refs).unwrap(),
+                        &ordinary.narrow(1, noise, refs).unwrap(),
+                    );
+                    eprintln!("edit/1: reference rows {ref_d:e}");
+                    assert!(
+                        ref_d * 1e3 < noise_d,
+                        "reference rows were guided ({ref_d} vs noise {noise_d})"
+                    );
+                }
+            }
+
+            let off = NagConfig {
+                phi: 0.0,
+                ..config.clone()
+            };
+            let refused = model.forward_with_memory_nag(
+                &t2i_hidden,
+                &pos,
+                NagText {
+                    negative: &neg,
+                    config: &off,
+                },
+                sigma,
+                lat_h,
+                lat_w,
+                plan,
+                layers,
+                &cancel,
+            );
+            assert!(refused.is_err(), "inactive NAG reached attention");
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::nag_guides_noise_rows_and_shares_references_with_both_branches"
+        );
+    }
+
+    #[test]
+    fn nag_layout_guides_only_noise_rows_and_shares_references() {
+        use candle_gen::gen_core::nag::{NagBranch, NagOutput};
+        let (pos, noise, refs, neg) = (7, 16, 9, 4);
+        let layout = nag_joint_layout(pos, noise, refs, neg).unwrap();
+        assert_eq!(layout.query_rows(), pos + noise + refs + neg);
+        assert_eq!(layout.key_rows(), layout.query_rows());
+        assert_eq!(layout.target_rows(), noise);
+        assert_eq!(
+            layout.outputs(),
+            vec![
+                (NagOutput::Positive, 0..pos),
+                (NagOutput::Guided, pos..pos + noise),
+                (NagOutput::Positive, pos + noise..pos + noise + refs),
+                (
+                    NagOutput::Negative,
+                    pos + noise + refs..pos + noise + refs + neg
+                ),
+            ]
+        );
+        // References are context of both branches; each caption of one branch only.
+        assert_eq!(
+            layout.key_ranges(NagBranch::Positive),
+            vec![0..pos + noise + refs]
+        );
+        assert_eq!(
+            layout.key_ranges(NagBranch::Negative),
+            vec![pos..pos + noise + refs + neg]
+        );
+        // T2I: no reference rows.
+        let t2i = nag_joint_layout(pos, noise, 0, neg).unwrap();
+        assert_eq!(t2i.query_rows(), pos + noise + neg);
+        assert!(nag_joint_layout(pos, noise, refs, 0).is_err());
+        assert!(nag_joint_layout(pos, 0, refs, neg).is_err());
     }
 }
 

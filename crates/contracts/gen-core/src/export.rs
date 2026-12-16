@@ -1886,6 +1886,9 @@ impl ExportedCapabilitiesV2 {
             approximation,
             pag,
             nag,
+            // A per-request resolution of the provider's own sampler defaults, applied by the
+            // engine; the exported `nag` carries the route default.
+            nag_selected_default: _,
             supports_phases,
             supports_low_res_start,
             pass0_requirement,

@@ -1,0 +1,28 @@
+// Verbatim retired private PAG split (SW-F405): crates/media/mlx-gen/mlx-gen-z-image/src/attention.rs::apply_attention_with_pag at 6ff130160a^.
+/// Apply Z-Image PAG attention perturbation on `[B, H, seq_len, D]` BHSD arrays when
+/// `pag_x_len` is `Some(x_len)`: image prefix `0..x_len` receives `V_x` directly, while caption
+/// tail `x_len..seq_len` runs `sdpa(&q_cap, k, v)` against the full `[K_x, K_cap]` and
+/// `[V_x, V_cap]`.
+pub(crate) fn apply_attention_with_pag<F>(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    pag_x_len: Option<i32>,
+    sdpa: F,
+) -> Result<Array>
+where
+    F: FnOnce(&Array, &Array, &Array) -> Result<Array>,
+{
+    let Some(x_len) = pag_x_len else {
+        return sdpa(q, k, v);
+    };
+    let total_len = q.shape()[2];
+    let split = PagAttentionSplit::from_total(x_len, total_len)?;
+    let v_x = slice_axis(v, 2, 0, split.x_len)?;
+    if split.cap_len == 0 {
+        return Ok(v_x);
+    }
+    let q_cap = slice_axis(q, 2, split.x_len, split.cap_len)?;
+    let o_cap = sdpa(&q_cap, k, v)?;
+    Ok(concatenate_axis(&[&v_x, &o_cap], 2)?)
+}

@@ -19,36 +19,36 @@
             {
               "path": "crates/media/candle-gen/candle-gen-flux2/src/edit_provider.rs",
               "symbol": "sc20686_observer::activate_requested",
-              "line": 992
+              "line": 1021
             }
           ],
           "creation": [
             {
               "path": "crates/media/candle-gen/candle-gen-flux2/src/transformer.rs",
               "symbol": "to_k.forward",
-              "line": 413
+              "line": 532
             },
             {
               "path": "crates/media/candle-gen/candle-gen-flux2/src/transformer.rs",
               "symbol": "to_v.forward",
-              "line": 414
+              "line": 533
             },
             {
               "path": "crates/media/candle-gen/candle-gen-flux2/src/transformer.rs",
               "symbol": "add_k.forward",
-              "line": 424
+              "line": 543
             },
             {
               "path": "crates/media/candle-gen/candle-gen-flux2/src/transformer.rs",
               "symbol": "add_v.forward",
-              "line": 429
+              "line": 548
             }
           ],
           "reference_slice": [
             {
               "path": "crates/media/candle-gen/candle-gen-flux2/src/transformer.rs",
               "symbol": "record_flux_kv_created",
-              "line": 415
+              "line": 534
             },
             {
               "path": "crates/media/candle-gen/candle-gen-flux2/src/sc20686_observer.rs",
@@ -65,7 +65,7 @@
             {
               "path": "crates/media/candle-gen/candle-gen-flux2/src/transformer.rs",
               "symbol": "attention",
-              "line": 445
+              "line": 561
             }
           ],
           "release": [
@@ -325,26 +325,26 @@
             {
               "path": "crates/media/mlx-gen/mlx-gen-flux2/src/transformer.rs",
               "symbol": "sc20686::record_recomputed_kv",
-              "line": 164
+              "line": 170
             }
           ],
           "reference_slice": [
             {
               "path": "crates/media/mlx-gen/mlx-gen-flux2/src/transformer.rs",
               "symbol": "sc20686::bound_skv",
-              "line": 167
+              "line": 173
             },
             {
               "path": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs",
               "symbol": "sc20686::reference_forward",
-              "line": 1832
+              "line": 1864
             }
           ],
           "reads": [
             {
               "path": "crates/media/mlx-gen/mlx-gen-flux2/src/transformer.rs",
               "symbol": "sc20686_joint_read",
-              "line": 439
+              "line": 559
             }
           ],
           "release": [
@@ -386,28 +386,28 @@
             {
               "path": "crates/media/mlx-gen/mlx-gen-flux2/src/kv_cache.rs",
               "symbol": "sc20686::register_cache",
-              "line": 113
+              "line": 135
             }
           ],
           "reference_slice": [
             {
               "path": "crates/media/mlx-gen/mlx-gen-flux2/src/kv_cache.rs",
-              "symbol": "trailing",
-              "line": 108
+              "symbol": "reference_span",
+              "line": 130
             }
           ],
           "reads": [
             {
               "path": "crates/media/mlx-gen/mlx-gen-flux2/src/kv_cache.rs",
               "symbol": "sc20686_cached_read",
-              "line": 159
+              "line": 191
             }
           ],
           "release": [
             {
               "path": "crates/media/mlx-gen/mlx-gen-flux2/src/kv_cache.rs",
               "symbol": "sc20686::release_owner",
-              "line": 332
+              "line": 364
             }
           ],
           "current_kernel": "MLX fused SDPA over fresh [txt, target] K/V concatenated with the cached reference K/V; full joint duration is non-attributable context",

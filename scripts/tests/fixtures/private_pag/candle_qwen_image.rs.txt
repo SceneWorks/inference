@@ -1,0 +1,34 @@
+// Verbatim retired private PAG split (SW-F405): crates/media/candle-gen/candle-gen-qwen-image/src/transformer.rs::joint_pag_attention at fcdf5a25a7^.
+/// PAG joint attention over `[txt, noise, refs]` through the shared op's `PagPrefix`: text rows
+/// attend over every key, noise rows bypass to their values, and reference rows (`ref_q`, edit
+/// only) attend over every key in an ordinary call. Returns `(txt_o, img_o)` as `[B, S, H·D]`.
+fn joint_pag_attention(
+    heads: &JointHeads<'_>,
+    ref_q: Option<&Tensor>,
+    target_tokens: usize,
+    plan: AttentionPlan<'_>,
+) -> candle_gen::Result<(Tensor, Tensor)> {
+    let txt_seq = heads.tq.dim(2)?;
+    let k_all = Tensor::cat(&[heads.tk, heads.ik], 2)?;
+    let v_all = Tensor::cat(&[heads.tv, heads.iv], 2)?;
+    candle_gen::execution::policy("attention_budget", format!("{:?}", plan.budget).into());
+    let o = AttentionOp::attend(
+        AttnInputs::new(heads.tq, &k_all, &v_all),
+        AttnPolicy::dense()
+            .with_plan(plan)
+            .with_perturbation(AttnPerturbation::PagPrefix {
+                prefix_len: txt_seq,
+            }),
+    )?;
+    let o = candle_gen::qkv::merge_heads(&o)?; // [B, txt + img, h·hd]
+    let txt_o = o.narrow(1, 0, txt_seq)?.contiguous()?;
+    let noise_o = o.narrow(1, txt_seq, target_tokens)?.contiguous()?;
+    let img_o = match ref_q {
+        Some(rq) => {
+            let ref_o = attention(rq, &k_all, &v_all, heads.tq.dim(3)?, plan)?;
+            Tensor::cat(&[&noise_o, &ref_o], 1)?
+        }
+        None => noise_o,
+    };
+    Ok((txt_o, img_o))
+}

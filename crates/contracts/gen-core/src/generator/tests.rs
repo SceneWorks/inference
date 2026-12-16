@@ -2549,6 +2549,61 @@ fn non_finite_guidance_and_true_cfg_are_rejected() {
 }
 
 #[test]
+fn nag_default_follows_the_provider_declared_sampler_default() {
+    fn distilled_sampler_default(req: &GenerationRequest) -> Option<f32> {
+        (req.sampler.as_deref() == Some("distilled")).then_some(1.0)
+    }
+    let request = |sampler: Option<&str>, guidance, true_cfg| GenerationRequest {
+        sampler: sampler.map(Into::into),
+        guidance,
+        true_cfg,
+        features: FeatureParams {
+            nag: Some(crate::NagConfig {
+                negative_prompt: "blur".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..base_req()
+    };
+    let route = |selected_default| Capabilities {
+        supports_guidance: true,
+        supports_true_cfg: true,
+        samplers: vec!["euler", "distilled"],
+        nag: Some(crate::NagCapability::new(4.0, 1.0)),
+        nag_selected_default: selected_default,
+        ..caps()
+    };
+    let declared = route(Some(crate::nag::NagSelectedDefault::new(
+        distilled_sampler_default,
+    )));
+    // The selected sampler's own default is CFG off: nothing to supply, at the floor too.
+    let omitted = request(Some("distilled"), None, None);
+    assert!(declared.resolve_nag(&omitted).unwrap().is_some());
+    declared.validate_request("m", &omitted).unwrap();
+    // Explicit CFG on is still refused, through either knob, and so is the unselected default.
+    for req in [
+        request(Some("distilled"), Some(4.0), None),
+        request(Some("distilled"), None, Some(4.0)),
+        request(Some("euler"), None, None),
+        request(None, None, None),
+    ] {
+        assert!(
+            matches!(declared.resolve_nag(&req), Err(Error::Msg(_))),
+            "{:?} {:?} {:?}",
+            req.sampler,
+            req.guidance,
+            req.true_cfg
+        );
+    }
+    // Without the declaration the route default decides, as before.
+    assert!(matches!(
+        route(None).resolve_nag(&omitted),
+        Err(Error::Msg(_))
+    ));
+}
+
+#[test]
 fn nag_resolution_reads_true_cfg_only_where_the_route_does() {
     let request = |guidance, true_cfg| GenerationRequest {
         guidance,

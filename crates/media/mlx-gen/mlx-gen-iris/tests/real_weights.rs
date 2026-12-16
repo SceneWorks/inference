@@ -232,6 +232,7 @@ fn real_backbone_matches_upstream_in_fp32_on_cpu_body() {
         let conditioning = Conditioning {
             cond: vec![text("cond")],
             uncond: Some(text("null")),
+            nag: None,
             warnings: Vec::new(),
         };
         let params = GenerationParams::resolve(

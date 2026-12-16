@@ -93,6 +93,8 @@ pub struct IpAdapterFluxRequest {
     pub preview: PreviewSink,
     /// Optional Perturbed-Attention Guidance configuration for IP-conditioned FLUX.1.
     pub pag: Option<candle_gen::gen_core::PagConfig>,
+    /// Optional Normalized Attention Guidance against a negative caption.
+    pub nag: Option<candle_gen::gen_core::NagConfig>,
     /// Cooperative cancellation, checked before each denoise step (the engine contract).
     pub cancel: CancelFlag,
 }
@@ -113,6 +115,7 @@ impl Default for IpAdapterFluxRequest {
             memory: GenerationMemory::default(),
             preview: PreviewSink::default(),
             pag: None,
+            nag: None,
             cancel: CancelFlag::default(),
         }
     }
@@ -278,7 +281,8 @@ pub(crate) fn route_ip(variant: Variant) -> candle_gen::gen_core::RouteRecord {
         .low_res_start_forbids_reference_conditioning = false;
     route.structure.denoiser = candle_gen::gen_core::ModelBinding::family_model(
         candle_gen::gen_core::FamilyModelSpec::new("flux1_mmdit")
-            .with_pag(variant.pag_capability()),
+            .with_pag(variant.pag_capability())
+            .with_nag(crate::nag_capability()),
     );
     route.structure.weight_plan.requires_ip_adapter_overlay = true;
     route.structure.weight_plan.plan =
@@ -382,6 +386,7 @@ impl candle_gen::gen_core::Generator for FluxIpAdapterGenerator {
             memory: req.memory.unwrap_or_default(),
             preview: req.preview.clone(),
             pag: req.features.pag.clone(),
+            nag: req.features.nag.clone(),
             cancel: req.cancel.clone(),
         };
         let mut default_observer = if observer.is_none() {
@@ -409,13 +414,23 @@ impl candle_gen::gen_core::Generator for FluxIpAdapterGenerator {
         Ok(())
     }
 
+    /// The report the execution path built, PAG and NAG receipts included. The trait default would
+    /// rebuild a bare report from `generate`'s output and drop them.
+    fn generate_with_report(
+        &self,
+        request: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
+        self.generate_with_execution_report(request, on_progress)
+            .map(|completed| completed.generation)
+    }
+
     fn generate(
         &self,
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationOutput> {
-        self.generate_with_execution_report(request, on_progress)?
-            .generation
+        self.generate_with_report(request, on_progress)?
             .output
             .ok_or_else(|| {
                 candle_gen::gen_core::Error::Msg(format!(
@@ -600,6 +615,7 @@ fn typed_ip_request(
         preview: req.preview.clone(),
         features: candle_gen::gen_core::FeatureParams {
             pag: req.pag.clone(),
+            nag: req.nag.clone(),
             ..Default::default()
         },
         cancel: req.cancel.clone(),
@@ -771,10 +787,11 @@ impl IpAdapterFlux {
                 "FLUX.1 IP admitted model requires a memory context".into(),
             ));
         }
-        let pag = resolve_ip_pag_report(self.variant, req, plan)?;
+        let (pag, nag) = resolve_ip_reports(self.variant, req, plan)?;
         self.complete_ip_image(
             &req.cancel,
             "flux/ip_provider/generate",
+            nag,
             on_progress,
             |progress| {
                 let image =
@@ -794,10 +811,11 @@ impl IpAdapterFlux {
         plan: &RenderPlan,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        let pag = resolve_ip_pag_report(self.variant, req, plan)?;
+        let (pag, nag) = resolve_ip_reports(self.variant, req, plan)?;
         self.complete_ip_image(
             &req.cancel,
             "flux/ip_provider/generate_with_memory_context",
+            nag,
             on_progress,
             |progress| {
                 let image = self.generate_with_memory_context_planned(
@@ -812,6 +830,7 @@ impl IpAdapterFlux {
         &self,
         cancel: &CancelFlag,
         route: &'static str,
+        nag: Option<candle_gen::gen_core::NagExecutionReport>,
         on_progress: &mut dyn FnMut(Progress),
         run: impl FnOnce(
             &mut dyn FnMut(Progress),
@@ -830,6 +849,7 @@ impl IpAdapterFlux {
                     candle_gen::gen_core::GenerationOutput::Images(vec![image]),
                 );
                 report.pag = pag;
+                report.nag = nag;
                 Ok(report)
             },
         )
@@ -935,16 +955,31 @@ impl IpAdapterFlux {
         }
         validate_request(req)?;
         resolve_ip_pag(self.variant, req).map_err(|e| CandleError::Msg(e.to_string()))?;
+        let nag = resolve_ip_nag(self.variant, req)?;
 
         // Conditioning: text (T5 seq + CLIP pooled) and the reference image tokens (computed once).
         self.backbone
             .validate_native_vae_request(false, &req.cancel)?;
-        let (t5_emb, clip_emb, tokens) = run.encode(|| {
+        let (t5_emb, clip_emb, negative_t5, tokens) = run.encode(|| {
             let (t5, clip) = self.backbone.encode_text_with_memory_and_progress(
                 &req.prompt,
                 &req.cancel,
                 on_progress,
             )?;
+            candle_gen::check_cancel(&req.cancel)?;
+            // Active NAG: the raw T5 rows of the negative caption. Its pooled CLIP vector is unused;
+            // global conditioning stays positive.
+            let negative_t5 = nag
+                .map(|config| {
+                    self.backbone
+                        .encode_text_with_memory_and_progress(
+                            &config.negative_prompt,
+                            &req.cancel,
+                            on_progress,
+                        )
+                        .map(|(t5, _)| t5)
+                })
+                .transpose()?;
             candle_gen::check_cancel(&req.cancel)?;
             let embeds = self
                 .ip_encoder
@@ -956,7 +991,7 @@ impl IpAdapterFlux {
             candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
                 &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
             )?;
-            Ok::<_, CandleError>((t5, clip, tokens))
+            Ok::<_, CandleError>((t5, clip, negative_t5, tokens))
         })?;
         let injector = FluxIpInjector::new(&self.adapter, tokens, req.ip_adapter_scale as f64);
         let heavy = self.backbone.load_heavy(&req.cancel)?;
@@ -990,6 +1025,7 @@ impl IpAdapterFlux {
                 self.denoise(
                     req,
                     &state,
+                    nag.zip(negative_t5.as_ref()),
                     plan,
                     &run,
                     &injector,
@@ -1034,6 +1070,7 @@ impl IpAdapterFlux {
         &self,
         req: &IpAdapterFluxRequest,
         state: &State,
+        nag: Option<(&candle_gen::gen_core::NagConfig, &Tensor)>,
         render_plan: &RenderPlan,
         run: &RenderRun<'_, '_>,
         injector: &FluxIpInjector,
@@ -1055,13 +1092,22 @@ impl IpAdapterFlux {
         let mut eval_idx = 0usize;
         let b_sz = state.img.dim(0)?;
         let guidance_t = Tensor::full(render_plan.guidance(), b_sz, &self.device)?;
-        let prepared = self.backbone.prepare_conditioning(
-            heavy,
-            &state.img,
-            &state.img_ids,
-            &state.txt,
-            &state.txt_ids,
-        )?;
+        let nag = nag
+            .map(|(config, negative)| {
+                self.backbone
+                    .bind_nag(heavy, &state.img_ids, &state.txt_ids, negative, config)
+            })
+            .transpose()?;
+        let prepared = self
+            .backbone
+            .prepare_conditioning(
+                heavy,
+                &state.img,
+                &state.img_ids,
+                &state.txt,
+                &state.txt_ids,
+            )?
+            .with_nag(nag);
         candle_gen::run_flow_sampler_spans(
             Some(render_plan.sampler()),
             TimestepConvention::Sigma,
@@ -1129,6 +1175,17 @@ impl IpAdapterFlux {
     }
 }
 
+/// The guidance features of an IP request, as the route's typed request carries them.
+fn guidance_request(variant: Variant, req: &IpAdapterFluxRequest) -> GenerationRequest {
+    let mut typed = GenerationRequest {
+        guidance: variant.supports_guidance().then_some(req.guidance),
+        ..Default::default()
+    };
+    typed.features.pag = req.pag.clone();
+    typed.features.nag = req.nag.clone();
+    typed
+}
+
 fn resolve_ip_pag(
     variant: Variant,
     req: &IpAdapterFluxRequest,
@@ -1139,14 +1196,33 @@ fn resolve_ip_pag(
     descriptor.capabilities.resolve_pag(descriptor.id, &pag_req)
 }
 
-fn resolve_ip_pag_report(
+/// Active NAG of an IP request, refused with active PAG like on the base route.
+fn resolve_ip_nag(
+    variant: Variant,
+    req: &IpAdapterFluxRequest,
+) -> candle_gen::gen_core::Result<Option<&candle_gen::gen_core::NagConfig>> {
+    ip_descriptor(variant)
+        .capabilities
+        .resolve_nag(&guidance_request(variant, req))?;
+    Ok(req.nag.as_ref().filter(|nag| nag.is_active()))
+}
+
+fn resolve_ip_reports(
     variant: Variant,
     req: &IpAdapterFluxRequest,
     plan: &RenderPlan,
-) -> candle_gen::gen_core::Result<Option<candle_gen::gen_core::PagExecutionReport>> {
+) -> candle_gen::gen_core::Result<(
+    Option<candle_gen::gen_core::PagExecutionReport>,
+    Option<candle_gen::gen_core::NagExecutionReport>,
+)> {
     let total_steps = u32::try_from(plan.denoise_sigmas().len().saturating_sub(1))
         .map_err(|_| candle_gen::gen_core::Error::Unsupported("step count overflow".into()))?;
-    Ok(resolve_ip_pag(variant, req)?.map(|pag| pag.execution_report(total_steps)))
+    let pag = resolve_ip_pag(variant, req)?.map(|pag| pag.execution_report(total_steps));
+    let nag = ip_descriptor(variant)
+        .capabilities
+        .resolve_nag(&guidance_request(variant, req))?
+        .map(|nag| nag.execution_report(total_steps));
+    Ok((pag, nag))
 }
 
 /// Validate the seed-independent request knobs before any tensor work. The empty-prompt guard

@@ -22,12 +22,13 @@ use candle_gen::{CandleError, Result};
 
 use crate::conditioning::SdxlConditioner;
 use crate::denoise::{
-    decode_image_with_tiling, denoise_curated, seeded_sigma_prior, text_time_ids, ControlContext,
+    decode_image_with_tiling, denoise_curated_nag, seeded_sigma_prior, text_time_ids,
+    ControlContext,
 };
 use crate::loaders::{load_instantid_unet_with_adapters, load_sdxl_controlnet, load_sdxl_vae};
 use crate::pipeline::{lightning_policy, sdxl_alpha_schedule, SdxlComponents};
 use crate::unet::{ControlNet, ControlResiduals, UNet2DConditionModel};
-use crate::{descriptor, SdxlArtifactSeal, SdxlVaeDecoder, MODEL_ID, SIZE_MULTIPLE};
+use crate::{SdxlArtifactSeal, SdxlVaeDecoder, MODEL_ID, SIZE_MULTIPLE};
 
 const DTYPE: DType = DType::F16;
 const DEFAULT_STEPS: usize = 30;
@@ -45,12 +46,36 @@ fn observe_component_compute(component: &str, device: &Device, dtype: DType) {
 
 /// Resolve the guidance actually used by the selected denoise loop. Lightning is trained and run
 /// CFG-free, so an omitted value means `1.0`; ordinary SDXL retains its production default `7.0`.
+/// The Lightning default is [`crate::lightning_default_guidance`], which the route also declares as
+/// its NAG selected default.
 fn effective_guidance(req: &GenerationRequest) -> f64 {
-    if req.sampler.as_deref() == Some("lightning") {
-        req.guidance.unwrap_or(1.0) as f64
-    } else {
-        req.guidance.unwrap_or(DEFAULT_GUIDANCE as f32) as f64
-    }
+    req.guidance
+        .or_else(|| crate::lightning_default_guidance(req))
+        .unwrap_or(DEFAULT_GUIDANCE as f32) as f64
+}
+
+/// The denoise steps a request runs: Lightning's few-step default, else the ordinary SDXL default.
+fn resolved_steps(req: &GenerationRequest) -> usize {
+    req.steps
+        .unwrap_or(if req.sampler.as_deref() == Some("lightning") {
+            LIGHTNING_DEFAULT_STEPS as u32
+        } else {
+            DEFAULT_STEPS as u32
+        }) as usize
+}
+
+/// The NAG receipt of a ControlNet render: the resolved settings over every curated or Lightning step
+/// (the ControlNet branch itself stays unguided).
+fn control_nag_report(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<gen_core::NagExecutionReport>> {
+    let steps = resolved_steps(req);
+    Ok(descriptor
+        .capabilities
+        .resolve_nag(req)?
+        .filter(|_| steps > 0)
+        .map(|config| config.execution_report(steps as u32)))
 }
 
 /// The loaded, prompt-independent SDXL ControlNet graph.  The CLIP conditioner deliberately stays
@@ -66,6 +91,14 @@ struct ControlComponents {
 struct ControlDenoiseComponents {
     unet: Arc<UNet2DConditionModel>,
     controls: Arc<Vec<ControlNet>>,
+}
+
+/// One request's text conditioning: the UNet/ControlNet context and pooled text (uncond-first under
+/// CFG, else the prompt row), and the NAG negative text bound on the UNet text cross-attention.
+struct ControlText {
+    conditioning: Tensor,
+    pooled: Tensor,
+    nag: Option<crate::NagText>,
 }
 
 /// The registered generic SDXL ControlNet generator.  It serves ordinary SDXL-family snapshots
@@ -200,11 +233,16 @@ impl SdxlControlGenerator {
     fn denoise_images(
         &self,
         req: &GenerationRequest,
-        conditioning: &Tensor,
-        pooled: &Tensor,
+        text: &ControlText,
         components: &ControlDenoiseComponents,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Tensor>> {
+        let ControlText {
+            conditioning,
+            pooled,
+            nag,
+        } = text;
+        let (conditioning, pooled, nag) = (conditioning, pooled, nag.as_ref());
         let lightning = req.sampler.as_deref() == Some("lightning");
         let guidance = effective_guidance(req);
         candle_gen::execution::policy(
@@ -213,11 +251,7 @@ impl SdxlControlGenerator {
         );
         let cfg_on = !lightning && guidance > 1.0;
         candle_gen::execution::policy("sdxl/control_provider/cfg_on", format!("{cfg_on:?}").into());
-        let steps = req.steps.unwrap_or(if lightning {
-            LIGHTNING_DEFAULT_STEPS as u32
-        } else {
-            DEFAULT_STEPS as u32
-        }) as usize;
+        let steps = resolved_steps(req);
         let controls = self.control_requests(req).map_err(CandleError::from)?;
         let time_ids = text_time_ids(if cfg_on { 2 } else { 1 }, &self.device, DTYPE)?;
         observe_component_compute("controlnet", &self.device, DTYPE);
@@ -258,6 +292,8 @@ impl SdxlControlGenerator {
                         pooled,
                         &time_ids,
                         &contexts,
+                        nag,
+                        DTYPE,
                         image_seed,
                         req.width,
                         req.height,
@@ -285,7 +321,9 @@ impl SdxlControlGenerator {
                         sigmas[0],
                         &self.device,
                     )?;
-                    denoise_curated(
+                    // Every ControlNet cross-attends to the positive caption (`conditioning`); NAG
+                    // guides only the UNet's text cross-attention.
+                    denoise_curated_nag(
                         &components.unet,
                         req.sampler.as_deref().or(Some("ddim")),
                         &sampling,
@@ -302,6 +340,7 @@ impl SdxlControlGenerator {
                         Some(&preview),
                         &contexts,
                         conditioning,
+                        nag,
                     )?
                 };
                 images.push(latents);
@@ -360,6 +399,17 @@ impl SdxlControlGenerator {
 }
 
 impl Generator for SdxlControlGenerator {
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let output = self.generate(req, on_progress)?;
+        let mut report = gen_core::GenerationReport::from_output(output);
+        report.nag = control_nag_report(&self.descriptor, req)?;
+        Ok(report)
+    }
+
     fn generate_with_execution_report(
         &self,
         req: &candle_gen::gen_core::GenerationRequest,
@@ -490,6 +540,18 @@ impl Generator for SdxlControlGenerator {
         let cfg_on = req.sampler.as_deref() != Some("lightning") && effective_guidance(req) > 1.0;
         candle_gen::execution::policy("sdxl/control_provider/cfg_on", format!("{cfg_on:?}").into());
         let negative = req.negative_prompt.as_deref().unwrap_or("");
+        // NAG encodes its own negative prompt once and binds it to the UNet text cross-attention;
+        // the denoise then runs CFG off over the prompt row.
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
+        let encode = |conditioner: &SdxlConditioner| -> Result<ControlText> {
+            let (conditioning, pooled, nag) =
+                conditioner.encode_guided(&req.prompt, negative, cfg_on, nag, "sdxl_control")?;
+            Ok(ControlText {
+                conditioning,
+                pooled,
+                nag,
+            })
+        };
         if staged {
             crate::clear_resident_caches(&self.components, &self.conditioner, || {
                 candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
@@ -506,7 +568,7 @@ impl Generator for SdxlControlGenerator {
                     candle_gen::residency::check_cancel(&req.cancel)?;
                     observe_component_compute("text_conditioner", &self.device, DTYPE);
                     state.0 = Some(candle_gen::gen_core::with_prompt_encoding(state.2, || {
-                        conditioner.encode(&req.prompt, negative, cfg_on)
+                        encode(conditioner)
                     })?);
                     Ok(())
                 },
@@ -515,11 +577,10 @@ impl Generator for SdxlControlGenerator {
                     self.load_denoise()
                 },
                 |components, state| {
-                    let (conditioning, pooled) = state.0.as_ref().ok_or_else(|| {
+                    let text = state.0.as_ref().ok_or_else(|| {
                         CandleError::Msg("sdxl: missing control text phase".into())
                     })?;
-                    state.1 =
-                        self.denoise_images(req, conditioning, pooled, components, state.2)?;
+                    state.1 = self.denoise_images(req, text, components, state.2)?;
                     state.0.take();
                     Ok(())
                 },
@@ -539,17 +600,10 @@ impl Generator for SdxlControlGenerator {
             let components = self.components()?;
             let result = (|| -> Result<_> {
                 observe_component_compute("text_conditioner", &self.device, DTYPE);
-                let (conditioning, pooled) =
-                    candle_gen::gen_core::with_prompt_encoding(on_progress, || {
-                        conditioner.encode(&req.prompt, negative, cfg_on)
-                    })?;
-                let latents = self.denoise_images(
-                    req,
-                    &conditioning,
-                    &pooled,
-                    &components.denoise,
-                    on_progress,
-                )?;
+                let text = candle_gen::gen_core::with_prompt_encoding(on_progress, || {
+                    encode(&conditioner)
+                })?;
+                let latents = self.denoise_images(req, &text, &components.denoise, on_progress)?;
                 self.decode_images(req, &latents, &components.vae, on_progress)
             })();
             candle_gen::residency::synchronize_result(&self.device, result)?
@@ -596,8 +650,10 @@ fn preprocess_generic_control_image(
     Ok(hwc.permute((2, 0, 1))?.unsqueeze(0)?.contiguous()?)
 }
 
-fn control_descriptor() -> ModelDescriptor {
-    let mut descriptor = descriptor();
+pub(crate) fn control_descriptor() -> ModelDescriptor {
+    // The ControlNet denoise binds NAG on the UNet text cross-attention exactly like the plain
+    // route, so it keeps the route's declared capability; the ControlNets stay unguided.
+    let mut descriptor = crate::route_sdxl().compute_descriptor();
     descriptor.control_kinds = Some(AcceptedControlKinds::Any);
     descriptor.capabilities.conditioning = vec![ConditioningKind::Control];
     descriptor
@@ -607,12 +663,14 @@ fn control_descriptor() -> ModelDescriptor {
 /// correct trailing-Euler coefficients; this is its ControlNet-shaped twin, retaining the same
 /// `[1, ...]` conditioned batch and injecting the summed residuals before every UNet prediction.
 #[allow(clippy::too_many_arguments)]
-fn denoise_lightning_control(
+pub(crate) fn denoise_lightning_control(
     unet: &UNet2DConditionModel,
     conditioning: &Tensor,
     pooled: &Tensor,
     time_ids: &Tensor,
     controls: &[ControlContext],
+    nag: Option<&crate::NagText>,
+    compute_dtype: DType,
     seed: u64,
     width: u32,
     height: u32,
@@ -628,6 +686,7 @@ fn denoise_lightning_control(
         pooled: &'a Tensor,
         time_ids: &'a Tensor,
         controls: &'a [ControlContext<'a>],
+        nag: Option<&'a crate::NagText>,
     }
     impl crate::pipeline::SdxlLightningForward for ControlLightningForward<'_> {
         fn predict_eps(&self, input: &Tensor, timestep: f64, _step_index: usize) -> Result<Tensor> {
@@ -649,7 +708,7 @@ fn denoise_lightning_control(
             }
             let residuals =
                 combined.expect("admission requires one Control conditioning per checkpoint");
-            Ok(self.unet.forward_instantid(
+            Ok(self.unet.forward_instantid_nag(
                 input,
                 timestep,
                 self.conditioning,
@@ -657,6 +716,7 @@ fn denoise_lightning_control(
                 self.time_ids,
                 Some(&residuals.down),
                 Some(&residuals.mid),
+                self.nag,
             )?)
         }
     }
@@ -666,13 +726,14 @@ fn denoise_lightning_control(
     crate::pipeline::run_lightning_with_forward(
         latents,
         &policy,
-        DTYPE,
+        compute_dtype,
         ControlLightningForward {
             unet,
             conditioning,
             pooled,
             time_ids,
             controls,
+            nag,
         },
         cancel,
         None,
@@ -756,6 +817,63 @@ mod tests {
         assert_eq!(descriptor.control_kinds, Some(AcceptedControlKinds::Any));
         assert!(descriptor.capabilities.samplers.contains(&"ddim"));
         assert!(descriptor.capabilities.samplers.contains(&"lightning"));
+    }
+
+    /// The ControlNet route (and the base route loaded with a ControlNet) advertises the SDXL NAG
+    /// capability, receipts every curated or Lightning step, and refuses NAG under CFG. Lightning
+    /// runs CFG-free, so its declared selected default (1.0) lets NAG omit `guidance` there, while
+    /// an explicit CFG scale is still refused.
+    #[test]
+    fn control_nag_receipt_counts_every_step_and_refuses_cfg() {
+        let descriptor = control_descriptor();
+        assert_eq!(
+            descriptor.capabilities.nag,
+            Some(crate::sdxl_nag_capability())
+        );
+        let nag =
+            |sampler: Option<&str>, steps: Option<u32>, guidance: Option<f32>| GenerationRequest {
+                prompt: "a studio portrait".into(),
+                conditioning: vec![control()],
+                sampler: sampler.map(Into::into),
+                steps,
+                guidance,
+                features: gen_core::FeatureParams {
+                    nag: Some(gen_core::NagConfig {
+                        negative_prompt: "blurry".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+        let active = |req: &GenerationRequest| {
+            control_nag_report(&descriptor, req)
+                .unwrap()
+                .map(|report| report.active_steps)
+        };
+        assert_eq!(active(&nag(None, None, Some(1.0))), Some(30));
+        assert_eq!(active(&nag(Some("lightning"), None, Some(1.0))), Some(4));
+        assert_eq!(active(&nag(None, Some(12), Some(1.0))), Some(12));
+        let mut off = nag(None, None, Some(1.0));
+        off.features.nag.as_mut().unwrap().alpha = 0.0;
+        assert_eq!(active(&off), None);
+        assert_eq!(
+            descriptor.capabilities.nag_selected_default,
+            Some(crate::SDXL_NAG_SELECTED_DEFAULT)
+        );
+        let omitted = nag(Some("lightning"), None, None);
+        assert!((effective_guidance(&omitted) - 1.0).abs() < f64::EPSILON);
+        assert_eq!(active(&omitted), Some(4));
+        assert!(descriptor
+            .capabilities
+            .validate_request("sdxl_control", &omitted)
+            .is_ok());
+        assert!(control_nag_report(&descriptor, &nag(Some("lightning"), None, Some(7.0))).is_err());
+        assert!(control_nag_report(&descriptor, &nag(None, None, Some(7.0))).is_err());
+        assert!(descriptor
+            .capabilities
+            .validate_request("sdxl_control", &nag(None, None, None))
+            .is_err());
     }
 
     #[test]

@@ -78,9 +78,11 @@ pub fn route() -> RouteRecord {
                 requires_sigma_shift: false,
                 supports_h3_image_sampler: false,
             },
-            denoiser: ModelBinding::family_driver(FamilyDriverSpec::new(
-                crate::solver::iris_flow_dpm_driver_support(false),
-            )),
+            // NAG (SW-7519) over the trunk attention, with guidance at 1.0.
+            denoiser: ModelBinding::family_driver(
+                FamilyDriverSpec::new(crate::solver::iris_flow_dpm_driver_support(false))
+                    .with_nag(gen_core_iris::nag_capability()),
+            ),
             latent_codec: LatentCodecDeclaration {
                 codec_id: None,
                 output_latent_space: None,
@@ -809,7 +811,12 @@ impl Iris3b {
                 .collect(),
             prefix_kv_cache: None,
             pag: None,
-            nag: None,
+            nag: self
+                .descriptor
+                .capabilities
+                .resolve_nag(req)?
+                .filter(|_| params.steps > 0)
+                .map(|nag| nag.execution_report(params.steps as u32)),
             low_res_start: None,
             chained_denoise: None,
             step_cache: None,
@@ -1097,6 +1104,49 @@ impl Iris3b {
 mod tests {
     use super::*;
     use mlx_gen::WeightsSource;
+
+    /// NAG (SW-7519) is declared on the text-to-image route only; validation derives from it. The
+    /// depth and restoration routes take no text prompt, declare none, and refuse NAG by type. Kept
+    /// equal to the Candle test.
+    #[test]
+    fn nag_capability_requires_cfg_off_and_drives_validation() {
+        let nag_request = |guidance| GenerationRequest {
+            prompt: "a fox".into(),
+            guidance,
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blur".into(),
+                    phi: 4.0,
+                    tau: 2.5,
+                    alpha: 0.25,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let caps = descriptor().capabilities;
+        let nag = caps.nag.expect("Iris advertises NAG");
+        assert_eq!(nag, gen_core_iris::nag_capability());
+        assert_eq!(nag.workspace, Some(gen_core_iris::NAG_WORKSPACE));
+        assert!(caps
+            .validate_request(MODEL_ID, &nag_request(Some(1.0)))
+            .is_ok());
+        assert!(caps.validate_request(MODEL_ID, &nag_request(None)).is_err());
+        assert!(caps
+            .validate_request(MODEL_ID, &nag_request(Some(3.0)))
+            .is_err());
+        for route in [route_depth(), route_restore()] {
+            let d = route.compute_descriptor();
+            assert!(d.capabilities.nag.is_none(), "{}", d.id);
+            assert!(
+                d.capabilities
+                    .validate_request(route.route_id, &nag_request(Some(1.0)))
+                    .is_err(),
+                "{}",
+                d.id
+            );
+        }
+    }
 
     #[test]
     fn descriptor_is_pixel_space_and_honest() {

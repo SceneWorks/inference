@@ -1048,6 +1048,20 @@ impl UNet2DConditionModel {
             x, timestep, encoder_x, text_emb, time_ids, plan, batch, dtype,
         )?;
         let encoder_x = projected.as_ref().unwrap_or(encoder_x);
+        // A NAG negative text arrives in the raw context width, like `encoder_x`: the Kolors
+        // `encoder_hid_proj` projects it exactly like the positive context before any
+        // cross-attention reads it. (SDXL has no projection, so its negative passes through.)
+        let projected_nag = match (plan.nag, &self.encoder_hid_proj) {
+            (Some(nag), Some(projection)) => Some(projection.forward(nag.negative)?),
+            _ => None,
+        };
+        let plan = match (plan.nag, projected_nag.as_ref()) {
+            (Some(nag), Some(negative)) => plan.with_nag(Some(crate::plan::SdxlNag {
+                negative,
+                config: nag.config,
+            })),
+            _ => plan,
+        };
         mlx_gen::ios_quantum::finish(crate::quantum::UNET_STEM, &[&x, &temb, encoder_x])?;
         if mlx_gen::ios_quantum::enabled() {
             // Actual existing materialization + stream-completion barrier, not Rust-drop or a

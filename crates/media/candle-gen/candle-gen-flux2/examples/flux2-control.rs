@@ -252,6 +252,7 @@ fn main() -> Result<()> {
         // an inert sink is byte-identical to a render with no preview at all.
         preview: PreviewSink::default(),
         pag: None,
+        nag: None,
         cancel: CancelFlag::new(),
     };
     let mut on_progress = |p: Progress| {

@@ -9,11 +9,14 @@
 
 use std::path::Path;
 
+use gen_core_family::qwen_image_2_1::nag::qwen_image_2_1_nag_capability;
 use gen_core_family::qwen_image_2_1::pag::{
     qwen_image_2_1_pag_capability, qwen_image_2_1_turbo_pag_capability,
 };
+use mlx_gen::attention::AttentionPlan;
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+use mlx_gen::gen_core::nag::NagTextShift;
 use mlx_gen::gen_core::{
     ExecutionSurface, GenerationReport, PrefixKvCacheDomain, PrefixKvCacheMode, PrefixKvCacheReport,
 };
@@ -37,7 +40,7 @@ use crate::pipeline::{
 use crate::reference::{collect_references, PreparedReference};
 use crate::scheduler;
 use crate::text_encoder::{system_prompt_drop_count, QwenImage21TextEncoder};
-use crate::transformer::QwenImage21Transformer;
+use crate::transformer::{NagGuide, QwenImage21Transformer};
 use crate::vae::QwenImage21Vae;
 
 /// Registry id for Qwen-Image 2.1 (the SceneWorks worker's `payload.model`).
@@ -287,7 +290,8 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new("qwen_image_2_1_dit")
                     .with_low_res_start()
-                    .with_pag(qwen_image_2_1_pag_capability()),
+                    .with_pag(qwen_image_2_1_pag_capability())
+                    .with_nag(qwen_image_2_1_nag_capability()),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("qwen_image_2_1_vae"),
@@ -399,7 +403,8 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
     route.structure.denoiser = gen_core::ModelBinding::family_model(
         gen_core::FamilyModelSpec::new("qwen_image_2_1_dit")
             .with_low_res_start()
-            .with_pag(qwen_image_2_1_turbo_pag_capability()),
+            .with_pag(qwen_image_2_1_turbo_pag_capability())
+            .with_nag(qwen_image_2_1_nag_capability()),
     );
     route.structure.memory_contract =
         Some(crate::memory_strategy::memory_contract_spec(TURBO_MODEL_ID));
@@ -1014,6 +1019,9 @@ impl QwenImage21 {
             .capabilities
             .resolve_pag(self.variant.id(), req)?;
         mlx_gen::image_execution::policy_debug("qwen-image-2-1.pag", &resolved_pag);
+        // Resolved before any encode or weight access; `None` is the ordinary path, unchanged.
+        let resolved_nag = self.descriptor.capabilities.resolve_nag(req)?;
+        mlx_gen::image_execution::policy_debug("qwen-image-2-1.nag", &resolved_nag);
         let mut params = resolve_run_params(&self.schedule, req)?;
         if let Some(run) = run {
             params.base_seed = run.plan().base_seed();
@@ -1058,6 +1066,18 @@ impl QwenImage21 {
             }
             PrefixKvCacheMode::Prefill => 0,
         };
+        // The NAG negative prefix is held for the whole render in either mode: one prompt
+        // branch's prefix K/V at the priced prefix bound. Its prefix-only pass is no larger than a
+        // negative branch's prefill, which the transient prices.
+        let priced_cache_bytes = priced_cache_bytes.saturating_add(if resolved_nag.is_some() {
+            crate::memory_strategy::derived::prefix_kv_cache_bytes(
+                tier,
+                req.memory_reference_count(),
+                false,
+            )
+        } else {
+            0
+        });
         let _bounds = crate::memory_strategy::AllocatorBounds::enter_retaining(
             resident_bytes,
             // sc-25909: at the loaded tier — a packed tier's denoise is priced at the f32 it
@@ -1068,7 +1088,7 @@ impl QwenImage21 {
                 req.height,
                 crate::memory_strategy::derived::TABLE_CONDITIONING_TOKENS,
                 req.memory_reference_count(),
-                params.use_negative,
+                params.use_negative || resolved_nag.is_some(),
                 tiling
                     .as_ref()
                     .and_then(|t| t.spatial)
@@ -1123,6 +1143,12 @@ impl QwenImage21 {
                     neg,
                     references,
                 } = branches;
+                // NAG replaces true CFG: `neg` is then the NAG negative branch, which becomes a
+                // negative prefix rather than a second denoise branch.
+                let (neg, nag_branch) = match resolved_nag {
+                    Some(_) => (None, neg),
+                    None => (neg, None),
+                };
                 let channels = heavy.transformer.config().in_channels;
                 let transformer_window = crate::memory_strategy::resolve_window_size(
                     req,
@@ -1191,6 +1217,31 @@ impl QwenImage21 {
                     layout: &pos.layout,
                     negative_layout: neg.as_ref().map(|neg| &neg.layout),
                 });
+                // The NAG negative prefix: ONE text pass of the negative prompt and the same
+                // references, laid out against the positive target, held for every image and step.
+                let negative_prefix = match &nag_branch {
+                    Some(negative) => {
+                        let frame_shift = NagTextShift::keep_positive(
+                            pos.layout.target_frame() as usize,
+                            negative.layout.target_frame() as usize,
+                        );
+                        let references: Vec<&mlx_rs::Array> = reference_latents.iter().collect();
+                        Some(heavy.transformer.extract_negative_prefix(
+                            &negative.text,
+                            &references,
+                            &negative.layout,
+                            frame_shift,
+                            AttentionPlan::budgeted(attention_budget).with_cancel(&req.cancel),
+                            transformer_window,
+                            &req.cancel,
+                        )?)
+                    }
+                    None => None,
+                };
+                let nag_guide = negative_prefix
+                    .as_ref()
+                    .zip(resolved_nag)
+                    .map(|(prefix, config)| NagGuide { prefix, config });
                 if let Some(run) = run {
                     run.begin_rendering()?;
                 }
@@ -1232,6 +1283,7 @@ impl QwenImage21 {
                             kv_cache: loop_mode,
                         },
                         resolved_pag.as_ref(),
+                        nag_guide,
                         run,
                         attention_budget,
                         transformer_window,
@@ -1306,7 +1358,7 @@ impl QwenImage21 {
             pag: resolved_pag
                 .as_ref()
                 .map(|p| p.execution_report(actual_steps)),
-            nag: None,
+            nag: resolved_nag.map(|nag| nag.execution_report(actual_steps)),
             low_res_start: None,
             chained_denoise: None,
             step_cache: None,
@@ -1365,11 +1417,12 @@ pub(crate) fn assemble_reference_branches(
         joint_branch(&conditioning, &references, req.width, req.height)
     };
     let pos = branch(&req.prompt)?;
-    let neg = if use_negative {
-        Some(branch(req.negative_prompt.as_deref().unwrap_or(""))?)
-    } else {
-        None
-    };
+    // The NAG negative prompt when NAG is active, otherwise the CFG one when `use_negative`; each
+    // branch is encoded with the same references.
+    let neg = req
+        .negative_conditioning_prompt(use_negative)
+        .map(branch)
+        .transpose()?;
     let policy = MlxExecPolicy::new();
     match &neg {
         Some(neg) => policy.materialize_all([&pos.text, &neg.text])?,
@@ -1958,6 +2011,57 @@ mod tests {
             err.contains("qwen_image_2_1_turbo: steps must be >= 1"),
             "{err}"
         );
+    }
+
+    /// SW-7520: both ids advertise the shared NAG capability (the Candle twin's value); it
+    /// resolves with CFG off (unset or 1.0), refuses true CFG and PAG, phi 0 resolves to the
+    /// ordinary path, and the NAG negative prompt (not the CFG one) is the text that gets encoded.
+    #[test]
+    fn descriptors_advertise_qwen21_nag_and_refuse_cfg_and_pag() {
+        let nag = gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        for desc in [descriptor(), descriptor_turbo()] {
+            let caps = &desc.capabilities;
+            assert_eq!(
+                caps.nag,
+                Some(gen_core_family::qwen_image_2_1::nag::qwen_image_2_1_nag_capability())
+            );
+            let request = |guidance, true_cfg, pag_scale: f32| GenerationRequest {
+                prompt: "a red fox".into(),
+                negative_prompt: Some("cfg negative".into()),
+                guidance,
+                true_cfg,
+                features: gen_core::FeatureParams {
+                    nag: Some(nag.clone()),
+                    pag: (pag_scale > 0.0).then(|| gen_core::PagConfig {
+                        scale: pag_scale,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let on = request(None, None, 0.0);
+            assert_eq!(caps.resolve_nag(&on).unwrap(), Some(&nag));
+            assert_eq!(on.negative_conditioning_prompt(false), Some("blurry"));
+            assert!(caps
+                .resolve_nag(&request(Some(1.0), Some(1.0), 0.0))
+                .unwrap()
+                .is_some());
+            for refused in [
+                request(None, Some(4.0), 0.0),
+                request(Some(4.0), None, 0.0),
+                request(None, None, 2.0),
+            ] {
+                assert!(caps.resolve_nag(&refused).is_err());
+            }
+            let mut off = on.clone();
+            off.features.nag.as_mut().unwrap().phi = 0.0;
+            assert!(caps.resolve_nag(&off).unwrap().is_none());
+            assert_eq!(off.negative_conditioning_prompt(false), None);
+        }
     }
 
     /// The Turbo descriptor is the base descriptor under its own id with Turbo-tuned PAG

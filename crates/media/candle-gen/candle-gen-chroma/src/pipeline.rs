@@ -313,7 +313,8 @@ impl Pipeline {
     ) -> Result<Vec<Image>> {
         let guidance = run.plan().guidance();
         candle_gen::execution::policy("chroma/pipeline/guidance", format!("{guidance:?}").into());
-        let negative = req.negative_prompt.as_deref().unwrap_or("");
+        // The negative text of active NAG (SW-7519), else the CFG negative when CFG runs.
+        let negative = req.negative_conditioning_prompt(guidance > 1.0);
         let base_seed = run.plan().base_seed();
 
         let (pos_embeds, neg, pid_decoder) = if req.use_pid() {
@@ -322,11 +323,9 @@ impl Pipeline {
                 on_progress,
                 || -> std::result::Result<_, candle_gen::CandleError> {
                     let pos_embeds = self.encode(components, &req.prompt)?;
-                    let neg = if guidance > 1.0 {
-                        Some(self.encode(components, negative)?)
-                    } else {
-                        None
-                    };
+                    let neg = negative
+                        .map(|negative| self.encode(components, negative))
+                        .transpose()?;
                     Ok((pos_embeds, neg))
                 },
             )?;
@@ -347,11 +346,9 @@ impl Pipeline {
                     on_progress,
                     || -> std::result::Result<_, candle_gen::CandleError> {
                         let pos_embeds = self.encode(components, &req.prompt)?;
-                        let neg = if guidance > 1.0 {
-                            Some(self.encode(components, negative)?)
-                        } else {
-                            None
-                        };
+                        let neg = negative
+                            .map(|negative| self.encode(components, negative))
+                            .transpose()?;
                         Ok((pos_embeds, neg))
                     },
                 )?;
@@ -363,22 +360,15 @@ impl Pipeline {
             (pos_embeds, neg, None)
         };
 
-        let build_ropes = |w: u32, h: u32| -> Result<(rope::RopeTable, Option<rope::RopeTable>)> {
-            let h2 = (h as usize).div_ceil(16);
-            let w2 = (w as usize).div_ceil(16);
-            let rope_pos =
-                rope::build_for(&components.cfg, pos_embeds.dim(1)?, h2, w2, &self.device)?;
-            let rope_neg = match &neg {
-                Some(n) => Some(rope::build_for(
-                    &components.cfg,
-                    n.dim(1)?,
-                    h2,
-                    w2,
-                    &self.device,
-                )?),
-                None => None,
-            };
-            Ok((rope_pos, rope_neg))
+        let build_ropes = |w: u32, h: u32| {
+            build_branch_ropes(
+                &components.cfg,
+                &pos_embeds,
+                neg.as_ref(),
+                req.active_nag().is_some(),
+                (w, h),
+                &self.device,
+            )
         };
         let (phase0_w, phase0_h) = run.plan().phase_output_size(0);
         let (full_w, full_h) = run.plan().output_size();
@@ -404,6 +394,7 @@ impl Pipeline {
                     latents,
                     &pos_embeds,
                     neg.as_ref(),
+                    req.active_nag(),
                     &phase0_ropes,
                     phase1_ropes.as_ref(),
                     seed,
@@ -445,7 +436,7 @@ impl Pipeline {
         candle_gen::check_cancel(&req.cancel)?;
         let guidance = run.plan().guidance();
         candle_gen::execution::policy("chroma/pipeline/guidance", format!("{guidance:?}").into());
-        let negative = req.negative_prompt.as_deref().unwrap_or("");
+        let negative = req.negative_conditioning_prompt(guidance > 1.0);
         let base_seed = run.plan().base_seed();
 
         run.begin_conditioning().map_err(CandleError::from)?;
@@ -459,23 +450,21 @@ impl Pipeline {
             on_progress,
             || -> std::result::Result<_, candle_gen::CandleError> {
                 let pos_embeds = self.encode_parts(&text.tokenizer, &text.t5, &req.prompt)?;
-                let neg = if guidance > 1.0 {
-                    Some(self.encode_parts(&text.tokenizer, &text.t5, negative)?)
-                } else {
-                    None
-                };
+                let neg = negative
+                    .map(|negative| self.encode_parts(&text.tokenizer, &text.t5, negative))
+                    .transpose()?;
                 Ok((pos_embeds, neg))
             },
         )?;
-        let build_ropes = |w: u32, h: u32| -> Result<(rope::RopeTable, Option<rope::RopeTable>)> {
-            let h2 = (h as usize).div_ceil(16);
-            let w2 = (w as usize).div_ceil(16);
-            let rope_pos = rope::build_for(&text.cfg, pos_embeds.dim(1)?, h2, w2, &self.device)?;
-            let rope_neg = neg
-                .as_ref()
-                .map(|value| rope::build_for(&text.cfg, value.dim(1)?, h2, w2, &self.device))
-                .transpose()?;
-            Ok((rope_pos, rope_neg))
+        let build_ropes = |w: u32, h: u32| {
+            build_branch_ropes(
+                &text.cfg,
+                &pos_embeds,
+                neg.as_ref(),
+                req.active_nag().is_some(),
+                (w, h),
+                &self.device,
+            )
         };
         let (phase0_w, phase0_h) = run.plan().phase_output_size(0);
         let (full_w, full_h) = run.plan().output_size();
@@ -513,6 +502,7 @@ impl Pipeline {
                 noise,
                 &pos_embeds,
                 neg.as_ref(),
+                req.active_nag(),
                 &phase0_ropes,
                 phase1_ropes.as_ref(),
                 seed,
@@ -629,6 +619,7 @@ impl Pipeline {
         latents: Tensor,
         pos_embeds: &Tensor,
         neg_embeds: Option<&Tensor>,
+        nag: Option<&gen_core::NagConfig>,
         phase0_ropes: &(rope::RopeTable, Option<rope::RopeTable>),
         phase1_ropes: Option<&(rope::RopeTable, Option<rope::RopeTable>)>,
         seed: u64,
@@ -638,6 +629,17 @@ impl Pipeline {
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Tensor> {
         let guidance = run.plan().guidance();
+        // NAG (SW-7519): one forward over the positive caption rows followed by the negative ones.
+        // The capability gate keeps CFG off, so the negative caption never feeds a CFG branch.
+        let nag = match (nag, neg_embeds) {
+            (Some(config), Some(neg)) => Some((config, Tensor::cat(&[pos_embeds, neg], 1)?)),
+            (Some(_), None) => {
+                return Err(CandleError::Msg(
+                    "chroma: NAG negative conditioning is missing".into(),
+                ))
+            }
+            (None, _) => None,
+        };
         let phase0_tokens = run.plan().phase_packed_tokens(0);
         if let Some(low_res_report) = run
             .plan()
@@ -670,6 +672,26 @@ impl Pipeline {
                 };
                 let ts = Tensor::from_vec(vec![sigma], 1, &self.device)?;
                 let pooled = transformer.pooled_temb(&ts)?;
+                if let Some((config, text)) = &nag {
+                    let guided = transformer.forward_guided(
+                        latents,
+                        text,
+                        &pooled,
+                        rope_pos,
+                        attn_scores_budget,
+                        cancel,
+                        Some(crate::transformer::ChromaNag {
+                            config,
+                            positive_rows: pos_embeds.dim(1)?,
+                        }),
+                    )?;
+                    candle_gen::execution::component_runtime(
+                        "chroma/transformer",
+                        guided.device(),
+                        guided.dtype(),
+                    );
+                    return Ok(guided);
+                }
                 let pos = transformer.forward_prepared_with_memory(
                     latents,
                     pos_embeds,
@@ -848,6 +870,32 @@ fn pack(x: &Tensor) -> Result<Tensor> {
             .permute((0, 2, 4, 1, 3, 5))? // (b, h, w, c, ph, pw)
             .reshape((b, h / 2 * w / 2, c * 4))?,
     )
+}
+
+/// The RoPE tables of one denoise geometry: `(positive, Some(negative))` for CFG, `(positive,
+/// None)` without guidance, and with NAG (SW-7519) one table over `[positive text, image, negative
+/// text]` in the positive slot.
+fn build_branch_ropes(
+    cfg: &ChromaTransformerConfig,
+    pos_embeds: &Tensor,
+    neg: Option<&Tensor>,
+    nag: bool,
+    (w, h): (u32, u32),
+    device: &Device,
+) -> Result<(rope::RopeTable, Option<rope::RopeTable>)> {
+    let h2 = (h as usize).div_ceil(16);
+    let w2 = (w as usize).div_ceil(16);
+    match neg {
+        Some(neg) if nag => Ok((
+            rope::build_for_nag(cfg, pos_embeds.dim(1)?, neg.dim(1)?, h2, w2, device)?,
+            None,
+        )),
+        _ => Ok((
+            rope::build_for(cfg, pos_embeds.dim(1)?, h2, w2, device)?,
+            neg.map(|n| rope::build_for(cfg, n.dim(1)?, h2, w2, device))
+                .transpose()?,
+        )),
+    }
 }
 
 #[cfg(test)]

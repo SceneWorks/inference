@@ -127,6 +127,26 @@ pub fn flux3_pag_capability(flow_map: bool) -> gen_core::PagCapability {
     }
 }
 
+/// Activation geometry of FLUX 3 Image Klein NAG: the negative caption rides through the early
+/// text blocks as its own prompt and joins each sample's single-stream rows.
+pub const FLUX3_NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
+    hidden_size: 3072,
+    intermediate_size: 9216,
+    text_embedding_width: 20480,
+    max_text_tokens: TEXT_MAX_LENGTH as u32,
+    max_edit_text_tokens: TEXT_MAX_LENGTH as u32,
+    activation_element_bytes: 4,
+    image_patch_edge: DOWNSAMPLING_RATIO,
+};
+
+/// Normalized Attention Guidance capability of FLUX 3 Image Klein. The distilled flow map has no
+/// CFG, so NAG is always admissible there; the base checkpoint's CFG (default
+/// [`BASE_DEFAULT_GUIDANCE`]) must be off (`guidance == 1.0`).
+pub const fn flux3_nag_capability(flow_map: bool) -> gen_core::NagCapability {
+    let cfg_default = if flow_map { 1.0 } else { BASE_DEFAULT_GUIDANCE };
+    gen_core::NagCapability::new(cfg_default, 1.0).with_workspace(FLUX3_NAG_WORKSPACE)
+}
+
 /// Whether `flux3_klein_base` must encode the negative prompt for CFG.
 /// Since `u + g * (c - u)` equals `c` ONLY at `g == 1.0`, the negative branch may be
 /// skipped only when PAG is active AND `g == 1.0` (while `0.0 <= g < 1.0` still interpolates
@@ -1149,6 +1169,9 @@ pub struct GenerationParams {
     pub height: u32,
     /// Resolved Perturbed-Attention Guidance trajectory (`None` when unset or `scale == 0.0`).
     pub pag: Option<gen_core::PagResolved>,
+    /// Active Normalized Attention Guidance (`None` when unset or inactive): CFG is off and its
+    /// negative caption is encoded in place of the CFG negative.
+    pub nag: Option<gen_core::NagConfig>,
 }
 
 /// Upstream `generate.py`'s seed for a request that carries none:
@@ -1271,6 +1294,26 @@ impl GenerationParams {
                 gen_core::PagPolicyErrorKind::Invalid => Error::Msg(err.to_string()),
             },
         )?;
+        let phases: Vec<_> = req
+            .features
+            .phases
+            .iter()
+            .flatten()
+            .map(|phase| phase.guidance)
+            .collect();
+        let nag = gen_core::resolve_nag_guided(
+            Some(&flux3_nag_capability(config.dit.flow_map)),
+            req.features.nag.as_ref(),
+            req.guidance,
+            None,
+            &phases,
+            pag.is_some(),
+        )
+        .map_err(|err| match err {
+            gen_core::NagPolicyError::Unsupported => Error::Unsupported(err.to_string()),
+            gen_core::NagPolicyError::Invalid(_) => Error::Msg(err.to_string()),
+        })?
+        .cloned();
         Ok(Self {
             prompt: req.prompt.clone(),
             guidance,
@@ -1281,11 +1324,22 @@ impl GenerationParams {
             width,
             height,
             pag,
+            nag,
         })
     }
 
     pub fn schedule(&self) -> Result<Vec<f32>> {
         flow_map_schedule(self.steps, self.alpha)
+    }
+
+    /// The negative caption a render encodes: active NAG's (CFG is off then), otherwise the CFG
+    /// negative where the base checkpoint's guidance reads it ([`base_requires_negative_prompt`]).
+    pub fn negative_caption(&self) -> Option<&str> {
+        match &self.nag {
+            Some(nag) => Some(&nag.negative_prompt),
+            None => base_requires_negative_prompt(self.guidance, self.pag.as_ref())
+                .then_some(self.negative_prompt.as_str()),
+        }
     }
 
     pub fn latent_shape(&self) -> Result<(usize, usize)> {
@@ -1925,5 +1979,73 @@ mod tests {
             validate_generation_request("flux3_klein", &oob_req, &cfg),
             Err(Error::Msg(_))
         ));
+    }
+
+    #[test]
+    fn nag_capability_and_params_resolution_match_flux3_contract() {
+        assert!(FLUX3_NAG_WORKSPACE.is_valid());
+        for flow_map in [true, false] {
+            let cap = flux3_nag_capability(flow_map);
+            assert_eq!(cap.guidance, gen_core::NagGuidance::Cfg);
+            assert_eq!(cap.workspace, Some(FLUX3_NAG_WORKSPACE));
+            assert_eq!(cap.cfg_off_guidance, 1.0);
+        }
+        let nag = gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let with = |guidance: Option<f32>, nag: gen_core::NagConfig, pag: f32| GenerationRequest {
+            guidance,
+            features: gen_core::FeatureParams {
+                nag: Some(nag),
+                pag: (pag > 0.0).then(|| gen_core::PagConfig {
+                    scale: pag,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..request()
+        };
+        // The flow map has no CFG: NAG is admissible as is.
+        let distilled = release();
+        let params =
+            GenerationParams::resolve(&with(None, nag.clone(), 0.0), 0, &distilled).unwrap();
+        assert_eq!(params.nag.as_ref(), Some(&nag));
+        // PAG and NAG are refused together; phi 0 / alpha 0 is the exact bypass.
+        assert!(GenerationParams::resolve(&with(None, nag.clone(), 1.2), 0, &distilled).is_err());
+        for inactive in [
+            gen_core::NagConfig {
+                phi: 0.0,
+                ..nag.clone()
+            },
+            gen_core::NagConfig {
+                alpha: 0.0,
+                ..nag.clone()
+            },
+        ] {
+            let params =
+                GenerationParams::resolve(&with(None, inactive, 0.0), 0, &distilled).unwrap();
+            assert_eq!(params.nag, None);
+        }
+        // The base checkpoint: its default CFG (3.5) refuses NAG; guidance 1.0 turns CFG off.
+        let mut base = release();
+        base.dit.flow_map = false;
+        base.sampler.steps = BASE_DEFAULT_STEPS;
+        base.sampler.guidance = Some(3.5);
+        assert!(GenerationParams::resolve(&with(None, nag.clone(), 0.0), 0, &base).is_err());
+        let params =
+            GenerationParams::resolve(&with(Some(1.0), nag.clone(), 0.0), 0, &base).unwrap();
+        assert_eq!(params.nag.as_ref(), Some(&nag));
+        assert_eq!(params.guidance, Some(1.0));
+        // NAG's negative caption is encoded in place of the CFG negative.
+        let mut params = GenerationParams {
+            negative_prompt: "cfg negative".into(),
+            ..params
+        };
+        assert_eq!(params.negative_caption(), Some("blurry"));
+        params.nag = None;
+        assert_eq!(params.negative_caption(), Some("cfg negative"));
+        params.guidance = None;
+        assert_eq!(params.negative_caption(), None);
     }
 }

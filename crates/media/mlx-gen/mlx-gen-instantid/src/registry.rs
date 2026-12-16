@@ -54,9 +54,14 @@ pub(crate) fn route_instantid() -> gen_core::RouteRecord {
                 requires_sigma_shift: false,
                 supports_h3_image_sampler: false,
             },
-            denoiser: gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new(
-                "sdxl_unet_instantid",
-            )),
+            // NAG guides the U-Net text cross-attention; the face IP tokens and the IdentityNet /
+            // OpenPose ControlNets stay unguided.
+            denoiser: gen_core::ModelBinding::family_model(
+                gen_core::FamilyModelSpec::new("sdxl_unet_instantid").with_nag(
+                    gen_core::NagCapability::new(5.0, 1.0)
+                        .with_workspace(mlx_gen_sdxl::SDXL_NAG_WORKSPACE),
+                ),
+            ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("sdxl_vae"),
                 output_latent_space: Some(&gen_core::SDXL_LATENT_SPACE),
@@ -148,20 +153,35 @@ impl Generator for InstantIdGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
         let mut progress = |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-        mlx_gen::image_execution::complete_image_attempt(&self.descriptor, &req.cancel, || {
-            mlx_gen::image_execution::choice(
-                "instantid.route",
-                gen_core::generator::ExecutionFact::resolved(self.descriptor.id),
-            );
-            if self.adapter_count != 0 {
-                mlx_gen::image_execution::unavailable(
-                    "instantid_adapter_application_unobserved",
-                    "loaded SDXL adapters have no per-target application report on this route",
-                    "loaded_adapter_application",
+        mlx_gen::image_execution::complete_image_report_attempt(
+            &self.descriptor,
+            &req.cancel,
+            || {
+                mlx_gen::image_execution::choice(
+                    "instantid.route",
+                    gen_core::generator::ExecutionFact::resolved(self.descriptor.id),
                 );
-            }
-            self.generate(req, &mut progress)
-        })
+                if self.adapter_count != 0 {
+                    mlx_gen::image_execution::unavailable(
+                        "instantid_adapter_application_unobserved",
+                        "loaded SDXL adapters have no per-target application report on this route",
+                        "loaded_adapter_application",
+                    );
+                }
+                self.generate_with_report(req, &mut progress)
+            },
+        )
+    }
+
+    fn generate_with_report(
+        &self,
+        request: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let output = self.generate(request, on_progress)?;
+        let mut report = gen_core::GenerationReport::from_output(output);
+        report.nag = nag_execution_report(&self.descriptor, request)?;
+        Ok(report)
     }
 
     fn validate(&self, request: &GenerationRequest) -> gen_core::Result<()> {
@@ -204,6 +224,7 @@ impl Generator for InstantIdGenerator {
         let ip_adapter_scale = strength.unwrap_or(DEFAULT_IP_SCALE);
         let controlnet_scale = request.control_scale.unwrap_or(DEFAULT_CONTROLNET_SCALE);
         let base_seed = request.seed.unwrap_or(0);
+        let nag = self.descriptor.capabilities.resolve_nag(request)?.cloned();
         let mut model = self.model.borrow_mut();
         let mut images = Vec::with_capacity(request.count as usize);
         for idx in 0..request.count {
@@ -222,6 +243,7 @@ impl Generator for InstantIdGenerator {
                 seed: base_seed.wrapping_add(idx as u64),
                 use_pid: request.use_pid(),
                 cancel: request.cancel.clone(),
+                nag: nag.clone(),
             };
             images.push(
                 model
@@ -231,6 +253,22 @@ impl Generator for InstantIdGenerator {
         }
         Ok(GenerationOutput::Images(images))
     }
+}
+
+/// The NAG receipt of one InstantID render: the resolved settings over the executed steps.
+fn nag_execution_report(
+    descriptor: &ModelDescriptor,
+    request: &GenerationRequest,
+) -> gen_core::Result<Option<gen_core::NagExecutionReport>> {
+    let steps = request
+        .steps
+        .map(|steps| steps as usize)
+        .unwrap_or(InstantIdRequest::default().steps);
+    Ok(descriptor
+        .capabilities
+        .resolve_nag(request)?
+        .filter(|_| steps > 0)
+        .map(|config| config.execution_report(steps as u32)))
 }
 
 fn resolve_instantid_paths(
@@ -364,5 +402,46 @@ mod tests {
                 && err.to_string().contains("extra_controls"),
             "expected Unsupported extra_controls error, got: {err:?}"
         );
+    }
+
+    /// InstantID guides its text cross-attention with NAG (CFG off); the face IP tokens and the
+    /// IdentityNet stay unguided. An inactive setting is the ordinary path; CFG and PAG refuse it.
+    /// Mirrors `candle-gen-instantid`.
+    #[test]
+    fn instantid_declares_nag_and_reports_it_only_when_active() {
+        use gen_core::{FeatureParams, NagConfig, PagConfig};
+        let d = descriptor();
+        let capability = d.capabilities.nag.expect("instantid declares NAG");
+        assert_eq!(
+            (capability.default_guidance, capability.cfg_off_guidance),
+            (5.0, 1.0)
+        );
+        assert_eq!(capability.workspace, Some(mlx_gen_sdxl::SDXL_NAG_WORKSPACE));
+        let guided = |guidance: Option<f32>| GenerationRequest {
+            prompt: "a portrait".into(),
+            guidance,
+            steps: Some(6),
+            features: FeatureParams {
+                nag: Some(NagConfig {
+                    negative_prompt: "blurry".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let request = guided(Some(1.0));
+        let report = nag_execution_report(&d, &request).unwrap().unwrap();
+        assert_eq!(report.active_steps, 6);
+        assert!(d.capabilities.resolve_nag(&guided(None)).is_err());
+        let mut pag = guided(Some(1.0));
+        pag.features.pag = Some(PagConfig {
+            scale: 1.5,
+            ..Default::default()
+        });
+        assert!(d.capabilities.resolve_nag(&pag).is_err());
+        let mut off = guided(Some(1.0));
+        off.features.nag.as_mut().unwrap().phi = 0.0;
+        assert!(nag_execution_report(&d, &off).unwrap().is_none());
     }
 }

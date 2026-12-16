@@ -73,6 +73,7 @@ use candle_gen::gen_core::{
     WeightsSource,
 };
 use candle_gen::{CandleError, Result};
+use gen_core_family::sensenova_u1::sensenova_u1_nag_capability;
 
 use distill::{resolve_distill_lora, DistillLora, DISTILL_LORA_FILE, DISTILL_MERGED_MARKER};
 
@@ -80,6 +81,7 @@ use distill::{resolve_distill_lora, DistillLora, DISTILL_LORA_FILE, DISTILL_MERG
 // off the concrete `T2iModel` (its text / text+image output the neutral `Generator` contract can't
 // express), so re-export the types + a dense loader the worker assembles them from.
 pub use config::NeoChatConfig;
+pub use qwen3::{nag_cached_prefix_layout, shifted_temporal, NagGuide, NegativePrefix};
 pub use runtime::Sampler;
 pub use t2i::{
     compile_interleave_conditional_plan, compile_interleave_conditional_plan_from_shape,
@@ -171,9 +173,10 @@ pub(crate) fn route_for(id: &'static str) -> gen_core::RouteRecord {
                 requires_sigma_shift: true,
                 ..Default::default()
             },
-            denoiser: gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new(
-                "sensenova_u1_ar_fm",
-            )),
+            denoiser: gen_core::ModelBinding::family_model(
+                gen_core::FamilyModelSpec::new("sensenova_u1_ar_fm")
+                    .with_nag(sensenova_u1_nag_capability(is_fast)),
+            ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: None,
                 pixel_stride: Some(SIZE_MULTIPLE),
@@ -358,16 +361,43 @@ impl SenseNovaGenerator {
         }
     }
 
-    /// The rich-`Result` body behind [`Generator::generate`].
+    /// The rich-`Result` body behind [`Generator::generate_with_report`].
     fn generate_impl(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<GenerationOutput> {
+    ) -> Result<gen_core::GenerationReport> {
+        // Resolved from the declared capability before any weight access; `None` is the ordinary
+        // path, unchanged.
+        let resolved_nag = self.descriptor.capabilities.resolve_nag(req)?;
+        candle_gen::execution::policy("sensenova/nag", format!("{resolved_nag:?}").into());
         let comps = self.components()?;
         let base_seed = req.seed.unwrap_or_else(gen_core::default_seed);
         let (w, h) = (req.width as usize, req.height as usize);
         let references = references(req)?;
+        let steps = self.options(req, &comps.cfg, base_seed).num_steps as u32;
+        // The NAG negative prefix: ONE prefill of the negative prompt (with the same source
+        // images) per render, laid out against the image block every image of the render uses.
+        let negative_prefix = match resolved_nag {
+            Some(config) => {
+                let opts = self.options(req, &comps.cfg, base_seed);
+                Some(gen_core::with_prompt_encoding(on_progress, || {
+                    comps.model.negative_prefix(
+                        &comps.tokenizer,
+                        &req.prompt,
+                        &config.negative_prompt,
+                        &references,
+                        &opts,
+                        &req.cancel,
+                    )
+                })?)
+            }
+            None => None,
+        };
+        let nag = negative_prefix
+            .as_ref()
+            .zip(resolved_nag)
+            .map(|(prefix, config)| NagGuide { prefix, config });
 
         // The per-step preview seam (epic 16948, sc-16960): ONE hook, built over the REQUEST's own
         // sink, carrying the token cell of the very model whose denoise loop the frames come from.
@@ -390,6 +420,7 @@ impl SenseNovaGenerator {
                     w,
                     h,
                     &opts,
+                    nag,
                     &req.cancel,
                     on_progress,
                     &preview,
@@ -402,6 +433,7 @@ impl SenseNovaGenerator {
                     w,
                     h,
                     &opts,
+                    nag,
                     &req.cancel,
                     on_progress,
                     &preview,
@@ -410,7 +442,9 @@ impl SenseNovaGenerator {
             // `?` bridges the candle-side `tensor_to_image` error into `CandleError`.
             decode_generated_image(&img, on_progress)
         })?;
-        Ok(GenerationOutput::Images(images))
+        let mut report = gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
+        report.nag = resolved_nag.map(|nag| nag.execution_report(steps));
+        Ok(report)
     }
 }
 
@@ -478,14 +512,7 @@ impl Generator for SenseNovaGenerator {
         let id = self.descriptor.id;
         // Capability floor (count/size range, guidance, and Reference/MultiReference only).
         self.descriptor.capabilities.validate_request(id, req)?;
-        if let Some(marker) = RESERVED_IMAGE_MARKERS
-            .iter()
-            .find(|marker| req.prompt.contains(**marker))
-        {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{id}: prompt contains reserved internal image marker {marker}"
-            )));
-        }
+        validate_reserved_image_markers(id, req)?;
         // SenseNova consumes every supplied reference at full model-native conditioning. It has no
         // strength-weighted blend or schedule-tail primitive, so accepting either strength carrier
         // would silently discard a user control. Validate the per-reference carrier first: when a
@@ -542,6 +569,21 @@ impl Generator for SenseNovaGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
+        self.generate_with_report(req, on_progress)?
+            .output
+            .ok_or_else(|| {
+                gen_core::Error::Msg(format!(
+                    "{}: generation completed without output",
+                    self.descriptor.id
+                ))
+            })
+    }
+
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
         self.validate(req)?;
         self.ensure_inventory_unchanged()
             .map_err(gen_core::Error::from)?;
@@ -550,6 +592,48 @@ impl Generator for SenseNovaGenerator {
             .map_err(gen_core::Error::from)?;
         result.map_err(Into::into)
     }
+}
+
+/// Reject internal image-prefix sentinels before text reaches the token/grid expansion path.
+/// `<image>` remains the public placeholder and is deliberately not included here. The prompt is
+/// always checked. The NAG negative prompt is built into the same condition query, but only when
+/// NAG is active: `phi` or `alpha` 0 is the exact NAG-off bypass and never encodes the stored
+/// negative, so it is not refused for one. For requests that already passed capability validation
+/// (the shared NAG resolution), which is what makes [`GenerationRequest::active_nag`] sound.
+fn validate_reserved_image_markers(id: &str, req: &GenerationRequest) -> gen_core::Result<()> {
+    if let Some(marker) = RESERVED_IMAGE_MARKERS
+        .iter()
+        .find(|marker| req.prompt.contains(**marker))
+    {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{id}: prompt contains reserved internal image marker {marker}"
+        )));
+    }
+    if let Some(marker) = req.active_nag().and_then(|nag| {
+        RESERVED_IMAGE_MARKERS
+            .iter()
+            .find(|marker| nag.negative_prompt.contains(**marker))
+    }) {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{id}: NAG negative prompt contains reserved internal image marker {marker}"
+        )));
+    }
+    Ok(())
+}
+
+/// VQA and interleave run outside the image routes' NAG capability. The shared policy decides, with
+/// no capability: an active NAG request is refused (never run unguided), and an inactive one
+/// (`phi` or `alpha` 0) is the ordinary path, as on every route.
+fn refuse_direct_nag(request: &GenerationRequest) -> Result<()> {
+    gen_core::resolve_nag(None, request.features.nag.as_ref(), None, &[], false)
+        .map(|_| ())
+        .map_err(|error| match error {
+            gen_core::NagPolicyError::Unsupported => CandleError::Unsupported(
+                "sensenova: NAG guides only the image routes; VQA and interleave do not support it"
+                    .into(),
+            ),
+            gen_core::NagPolicyError::Invalid(message) => CandleError::Msg(message.into()),
+        })
 }
 
 /// Whether this request actually carries image guidance (an empty multi-reference is absent).
@@ -784,6 +868,7 @@ impl SenseNovaUnderstanding {
         request: &GenerationRequest,
         actual_reference_count: usize,
     ) -> Result<()> {
+        refuse_direct_nag(request)?;
         let actual_reference_count = u32::try_from(actual_reference_count)
             .map_err(|_| CandleError::Msg("sensenova: too many direct image references".into()))?;
         if request.image_reference_count() != actual_reference_count {
@@ -1727,6 +1812,148 @@ mod tests {
             error.contains("changed") || error.contains("identity"),
             "{error}"
         );
+    }
+
+    /// SW-7520: both ids advertise the shared SenseNova NAG capability on their image routes; the
+    /// base id's default text guidance (4.0) is CFG on and refused, guidance 1.0 resolves, image
+    /// CFG is refused, phi 0 resolves to the ordinary path, a reserved marker in the negative prompt
+    /// is refused before any weight access, and VQA / interleave refuse NAG with a typed reason.
+    #[test]
+    fn descriptors_advertise_sensenova_nag_and_refuse_cfg() {
+        let nag = gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
+        for (id, fast) in [(MODEL_ID, false), (MODEL_ID_FAST, true)] {
+            let desc = descriptor_for(id);
+            assert_eq!(
+                desc.capabilities.nag,
+                Some(gen_core_family::sensenova_u1::sensenova_u1_nag_capability(
+                    fast
+                ))
+            );
+            let caps = &desc.capabilities;
+            let request = |guidance: Option<f32>, true_cfg: Option<f32>| GenerationRequest {
+                prompt: "a red fox".into(),
+                width: 512,
+                height: 512,
+                guidance,
+                true_cfg,
+                conditioning: vec![Conditioning::Reference {
+                    image: Image::default(),
+                    strength: None,
+                }],
+                features: gen_core::FeatureParams {
+                    nag: Some(nag.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(caps.resolve_nag(&request(None, None)).is_ok(), fast);
+            assert_eq!(
+                caps.resolve_nag(&request(Some(1.0), None)).unwrap(),
+                Some(&nag)
+            );
+            assert!(caps.resolve_nag(&request(Some(1.0), Some(1.5))).is_err());
+            assert!(caps.resolve_nag(&request(Some(2.0), None)).is_err());
+            let mut off = request(Some(1.0), None);
+            off.features.nag.as_mut().unwrap().phi = 0.0;
+            assert!(caps.resolve_nag(&off).unwrap().is_none());
+
+            // The fast id stages a distill LoRA at load; the base id loads lazily from nothing.
+            if !fast {
+                let g = crate::provider_registry().unwrap().load(id, &spec).unwrap();
+                assert!(g.validate(&request(Some(1.0), None)).is_ok());
+                assert!(g.validate(&request(Some(4.0), None)).is_err());
+                let mut marked = request(Some(1.0), None);
+                marked.features.nag.as_mut().unwrap().negative_prompt = "x <img> y".into();
+                assert!(matches!(
+                    g.validate(&marked),
+                    Err(gen_core::Error::Unsupported(message)) if message.contains("NAG negative prompt")
+                ));
+            }
+            assert!(matches!(
+                refuse_direct_nag(&request(Some(1.0), None)),
+                Err(CandleError::Unsupported(_))
+            ));
+            // Inactive NAG is the ordinary path there too, like every route without the capability.
+            assert!(refuse_direct_nag(&off).is_ok());
+            assert!(refuse_direct_nag(&GenerationRequest::default()).is_ok());
+        }
+    }
+
+    /// A reserved marker in the stored NAG negative prompt is refused only when NAG is active.
+    /// `phi` 0 or `alpha` 0 is the exact NAG-off bypass: the negative is never encoded, so the
+    /// request is admitted as the ordinary path. The positive prompt is checked either way. Pure
+    /// admission (capability floor + marker check, the order `validate` runs them) for both ids,
+    /// plus the base id's real `validate`, which loads lazily from nothing; no weights, no compute.
+    #[test]
+    fn reserved_markers_in_nag_negative_are_refused_only_when_nag_is_active() {
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
+        let base = crate::provider_registry()
+            .unwrap()
+            .load(MODEL_ID, &spec)
+            .unwrap();
+        for id in [MODEL_ID, MODEL_ID_FAST] {
+            let desc = descriptor_for(id);
+            for marker in RESERVED_IMAGE_MARKERS {
+                let request = |phi: f32, alpha: f32, prompt: &str| GenerationRequest {
+                    prompt: prompt.into(),
+                    width: 512,
+                    height: 512,
+                    guidance: Some(1.0),
+                    conditioning: vec![Conditioning::Reference {
+                        image: Image::default(),
+                        strength: None,
+                    }],
+                    features: gen_core::FeatureParams {
+                        nag: Some(gen_core::NagConfig {
+                            negative_prompt: format!("blurry {marker} text"),
+                            phi,
+                            alpha,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let admit = |req: &GenerationRequest| -> gen_core::Result<()> {
+                    desc.capabilities.validate_request(id, req)?;
+                    validate_reserved_image_markers(id, req)?;
+                    if id == MODEL_ID {
+                        base.validate(req)?;
+                    }
+                    Ok(())
+                };
+                let active = gen_core::NagConfig::default();
+                for (phi, alpha) in [(0.0, active.alpha), (active.phi, 0.0)] {
+                    let off = request(phi, alpha, "a red fox");
+                    assert!(off.active_nag().is_none());
+                    admit(&off).unwrap_or_else(|e| {
+                        panic!("{id}: NAG off (phi {phi}, alpha {alpha}) with {marker}: {e}")
+                    });
+                    // NAG off does not relax the positive prompt.
+                    let positive = request(phi, alpha, &format!("a {marker} fox"));
+                    assert!(matches!(
+                        admit(&positive),
+                        Err(gen_core::Error::Unsupported(message))
+                            if message == format!(
+                                "{id}: prompt contains reserved internal image marker {marker}"
+                            )
+                    ));
+                }
+                let on = request(active.phi, active.alpha, "a red fox");
+                assert!(on.active_nag().is_some());
+                assert!(matches!(
+                    admit(&on),
+                    Err(gen_core::Error::Unsupported(message))
+                        if message == format!(
+                            "{id}: NAG negative prompt contains reserved internal image marker {marker}"
+                        )
+                ));
+            }
+        }
     }
 
     #[test]

@@ -16,9 +16,10 @@ use mlx_rs::{
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::{
-    sdpa_budgeted_bhsd, slice_axis, AttentionOp, AttentionPlan, AttnInputs, AttnMask, AttnPolicy,
-    AttnScale,
+    sdpa_budgeted_bhsd, slice_axis, AttentionOp, AttentionPlan, AttnInputs, AttnMask,
+    AttnPerturbation, AttnPolicy, AttnScale,
 };
+use mlx_gen::gen_core::attention::PagSpan;
 use mlx_gen::gen_core::nag::AttnNag;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -134,29 +135,30 @@ impl<'a> PagStepContext<'a> {
 /// Apply Z-Image PAG attention perturbation on `[B, H, seq_len, D]` BHSD arrays when
 /// `pag_x_len` is `Some(x_len)`: image prefix `0..x_len` receives `V_x` directly, while caption
 /// tail `x_len..seq_len` runs `sdpa(&q_cap, k, v)` against the full `[K_x, K_cap]` and
-/// `[V_x, V_cap]`.
+/// `[V_x, V_cap]`. The image rows are the shared op's leading [`PagSpan`]; `sdpa` is Z-Image's own
+/// attention dispatch for the attended rows.
 pub(crate) fn apply_attention_with_pag<F>(
     q: &Array,
     k: &Array,
     v: &Array,
     pag_x_len: Option<i32>,
-    sdpa: F,
+    mut sdpa: F,
 ) -> Result<Array>
 where
-    F: FnOnce(&Array, &Array, &Array) -> Result<Array>,
+    F: FnMut(&Array, &Array, &Array) -> Result<Array>,
 {
     let Some(x_len) = pag_x_len else {
         return sdpa(q, k, v);
     };
-    let total_len = q.shape()[2];
-    let split = PagAttentionSplit::from_total(x_len, total_len)?;
-    let v_x = slice_axis(v, 2, 0, split.x_len)?;
-    if split.cap_len == 0 {
-        return Ok(v_x);
-    }
-    let q_cap = slice_axis(q, 2, split.x_len, split.cap_len)?;
-    let o_cap = sdpa(&q_cap, k, v)?;
-    Ok(concatenate_axis(&[&v_x, &o_cap], 2)?)
+    let split = PagAttentionSplit::from_total(x_len, q.shape()[2])?;
+    let image_rows = usize::try_from(split.x_len)
+        .map_err(|_| Error::Msg(format!("z-image PAG split invalid: x_len={x_len}")))?;
+    AttentionOp::attend_with_kernel(
+        AttnInputs::new(q, k, v),
+        AttnPolicy::dense()
+            .with_perturbation(AttnPerturbation::PagSpan(PagSpan::leading(image_rows))),
+        |rows| sdpa(rows.q, rows.k, rows.v),
+    )
 }
 
 #[derive(Clone)]
@@ -458,6 +460,89 @@ mod tests {
         assert_eq!(
             packed.as_slice::<f32>(),
             [0.0, 1.0, 2.0, 3.0, 4.0, 9.0, 5.0]
+        );
+    }
+
+    /// The private Z-Image PAG split this crate carried until SW-F405 (the caption tail through
+    /// `sdpa`, concatenated after `V_x`), kept verbatim as the oracle of the shared leading span.
+    fn retired_apply_attention_with_pag<F>(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        pag_x_len: Option<i32>,
+        sdpa: F,
+    ) -> Result<Array>
+    where
+        F: FnOnce(&Array, &Array, &Array) -> Result<Array>,
+    {
+        let Some(x_len) = pag_x_len else {
+            return sdpa(q, k, v);
+        };
+        let total_len = q.shape()[2];
+        let split = PagAttentionSplit::from_total(x_len, total_len)?;
+        let v_x = slice_axis(v, 2, 0, split.x_len)?;
+        if split.cap_len == 0 {
+            return Ok(v_x);
+        }
+        let q_cap = slice_axis(q, 2, split.x_len, split.cap_len)?;
+        let o_cap = sdpa(&q_cap, k, v)?;
+        Ok(concatenate_axis(&[&v_x, &o_cap], 2)?)
+    }
+
+    /// The shared leading [`PagSpan`] is bit-identical to the retired private split: a partial
+    /// image prefix, every row perturbed, F32 and BF16, unbounded and query-chunked; invalid
+    /// splits refuse alike, and no PAG is plain attention. MLX twin of the Candle proof.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn shared_pag_span_is_bit_identical_to_the_retired_private_split() {
+        let (b, h, total, hd) = (2i32, 2i32, 7i32, 16i32);
+        let values = |phase: f32| -> Vec<f32> {
+            (0..b * h * total * hd)
+                .map(|i| (i as f32 * 0.37 + phase).sin())
+                .collect()
+        };
+        for dtype in [Dtype::Float32, Dtype::Bfloat16] {
+            let array = |phase: f32| {
+                Array::from_slice(&values(phase), &[b, h, total, hd])
+                    .as_dtype(dtype)
+                    .unwrap()
+            };
+            let (q, k, v) = (array(0.1), array(0.7), array(1.3));
+            for plan in [
+                AttentionPlan::UNBOUNDED,
+                AttentionPlan::budgeted(mlx_gen::attention::AttentionBudget::from_score_elements(
+                    16, false,
+                )),
+            ] {
+                let sdpa = |qs: &Array, ks: &Array, vs: &Array| {
+                    sdpa_budgeted_bhsd(qs, ks, vs, (hd as f32).powf(-0.5), None, plan)
+                };
+                for x_len in [None, Some(3), Some(total)] {
+                    let retired =
+                        retired_apply_attention_with_pag(&q, &k, &v, x_len, sdpa).unwrap();
+                    let shared = apply_attention_with_pag(&q, &k, &v, x_len, sdpa).unwrap();
+                    let case = format!("{dtype:?} {x_len:?}");
+                    assert_eq!(retired.shape(), shared.shape(), "{case}");
+                    assert_eq!(retired.dtype(), shared.dtype(), "{case}");
+                    assert!(
+                        mlx_rs::ops::array_eq(&retired, &shared, false)
+                            .unwrap()
+                            .item::<bool>(),
+                        "{case}"
+                    );
+                }
+                for bad in [0, total + 1] {
+                    assert!(retired_apply_attention_with_pag(&q, &k, &v, Some(bad), sdpa).is_err());
+                    assert!(apply_attention_with_pag(&q, &k, &v, Some(bad), sdpa).is_err());
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        crate::test_metal_guard::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED attention::tests::shared_pag_span_is_bit_identical_to_the_retired_private_split"
         );
     }
 

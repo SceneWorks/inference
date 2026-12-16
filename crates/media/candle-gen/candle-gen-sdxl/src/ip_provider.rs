@@ -7,7 +7,7 @@
 //!   ([`ClipVisionEncoder`]) → the IP-Adapter "plus" [`Resampler`] (`image_proj.*`), not ArcFace;
 //! - the decoupled cross-attention K/V (`ip_adapter.*`) are installed into the vendored UNet exactly
 //!   as for InstantID;
-//! - the denoise is [`denoise_ip_multi_control`] with an **empty** control set — pure IP, no
+//! - the denoise is [`crate::denoise::denoise_ip_multi_control`] with an **empty** control set — pure IP, no
 //!   IdentityNet/OpenPose residuals.
 //!
 //! The two candle divergences carried from sc-5491 hold: **CFG is uncond-first** (`[negative,
@@ -34,7 +34,7 @@ use rand::rngs::StdRng;
 use rand::SeedableRng;
 
 use crate::denoise::{
-    decode_image_with_tiling, denoise_curated, denoise_ip_multi_control, seeded_prior,
+    decode_image_with_tiling, denoise_curated_nag, denoise_ip_multi_control_nag, seeded_prior,
     seeded_sigma_prior, text_time_ids, Denoiser,
 };
 use crate::ip_adapter::{load_ip_kv_pairs, IpImageEncoder, Resampler, ResamplerConfig};
@@ -111,7 +111,7 @@ pub struct IpAdapterSdxlRequest {
     pub ip_adapter_scale: f32,
     /// Curated unified-sampler selection (epic 7114, sc-7297). `None` (or `euler_ancestral`) keeps the
     /// bespoke ancestral default byte-exact (N1); a curated [`Solver`] name routes the IP denoise
-    /// through [`denoise_curated`] over the SDXL [`DiscreteModelSampling`].
+    /// through [`crate::denoise_curated`] over the SDXL [`DiscreteModelSampling`].
     pub sampler: Option<String>,
     /// Curated σ-schedule selection (epic 7114). `None` ⇒ the discrete default; a [`Scheduler`] name
     /// re-shapes σ. A non-default scheduler alone also engages the curated path.
@@ -128,6 +128,9 @@ pub struct IpAdapterSdxlRequest {
     /// edit/Fun lanes — the sink travels on the request instead of on a `GenerationRequest`. The
     /// default (inert) sink leaves the render byte-identical. See [`crate::preview`].
     pub preview: PreviewSink,
+    /// Normalized Attention Guidance on the UNet's text cross-attention (`None` = off). NAG replaces
+    /// classifier-free guidance (`guidance` must be 1.0); the IP image tokens stay unguided.
+    pub nag: Option<candle_gen::gen_core::NagConfig>,
 }
 
 impl Default for IpAdapterSdxlRequest {
@@ -147,6 +150,7 @@ impl Default for IpAdapterSdxlRequest {
             cancel: CancelFlag::default(),
             // Inert by default: a caller that never sets a sink gets exactly today's render.
             preview: PreviewSink::default(),
+            nag: None,
         }
     }
 }
@@ -356,14 +360,18 @@ impl IpAdapterSdxl {
 
         // Everything that borrows `&self`, computed into owned values BEFORE the `&mut self.unet`
         // `set_ip_context` (so the disjoint-field borrows don't overlap — the InstantID pattern).
-        let (conditioning, pooled) = candle_gen::gen_core::with_prompt_encoding(
+        crate::conditioning::active_route_nag(req.nag.as_ref(), cfg_on, "sdxl_ip_adapter")?;
+        let (conditioning, pooled, nag) = candle_gen::gen_core::with_prompt_encoding(
             on_progress,
             || -> std::result::Result<_, candle_gen::CandleError> {
                 observe_component_compute("text_conditioner", &self.device, DTYPE);
-                let (conditioning, pooled) =
-                    self.conditioner
-                        .encode(&req.prompt, &req.negative, cfg_on)?;
-                Ok((conditioning, pooled))
+                self.conditioner.encode_guided(
+                    &req.prompt,
+                    &req.negative,
+                    cfg_on,
+                    req.nag.as_ref(),
+                    "sdxl_ip_adapter",
+                )
             },
         )?;
         let batch = conditioning.dim(0)?;
@@ -403,7 +411,7 @@ impl IpAdapterSdxl {
             // context (and fills the unused `controlnet_encoder` slot). IP tokens preconditioned above.
             // The curated lane denoises in raw VE σ-space, so the preview renormalizes (sc-16954).
             let preview = crate::preview::ve_hook(&req.preview);
-            denoise_curated(
+            denoise_curated_nag(
                 &self.unet,
                 Some(sampler_name),
                 &ms,
@@ -420,6 +428,7 @@ impl IpAdapterSdxl {
                 Some(&preview),
                 &[],
                 &conditioning,
+                nag.as_ref(),
             )?
         } else {
             let prior = self.seeded_prior_with(req.seed, req.width, req.height)?;
@@ -432,7 +441,7 @@ impl IpAdapterSdxl {
                 "sdxl/ip_provider",
                 req.seed.wrapping_add(STEP_RNG_SALT),
             ));
-            denoise_ip_multi_control(
+            denoise_ip_multi_control_nag(
                 &d,
                 prior,
                 &conditioning,
@@ -446,6 +455,7 @@ impl IpAdapterSdxl {
                 &req.preview, // ancestral: the running latent is already in the fit's domain
                 &[],          // pure IP — no ControlNet branches
                 &conditioning, // controlnet_encoder is unused with no controls
+                nag.as_ref(),
             )?
         };
         on_progress(Progress::Decoding);

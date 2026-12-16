@@ -16,6 +16,7 @@ use mlx_gen::block_stack::{
     BlockGroupKind, BlockGroupLayout, BlockStackConfig, BlockStackLayout, MlxBlockStack,
     NoopBlockHooks,
 };
+use mlx_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
 use mlx_gen::nn::{silu, TokenEmbedding};
 use mlx_gen::norm::{layer_norm_no_affine, rms_norm};
 use mlx_gen::timestep::{timestep_sincos_with_spec, SinusoidSpec};
@@ -31,6 +32,24 @@ use crate::loader::ComponentSource;
 /// Token role constants (upstream `ideogram4.constants`).
 const OUTPUT_IMAGE_INDICATOR: i32 = 2;
 const LLM_TOKEN_INDICATOR: i32 = 3;
+
+/// NAG rows of one packed Ideogram sequence (SW-7519): `[positive text, references, image,
+/// negative text]`. References are context of both prompts; only the image is guided. Negative text
+/// goes last, so each branch is one contiguous run of rows. Kept equal to the Candle declaration.
+pub(crate) fn nag_layout(
+    positive_text: usize,
+    references: usize,
+    image: usize,
+    negative_text: usize,
+) -> Result<NagLayout> {
+    NagLayout::joint([
+        NagSpan::positive(positive_text),
+        NagSpan::shared(references),
+        NagSpan::target(image),
+        NagSpan::negative(negative_text),
+    ])
+    .map_err(|error| Error::Msg(error.to_string()))
+}
 
 pub struct Ideogram4Transformer {
     input_proj: mlx_gen::adapters::AdaptableLinear,
@@ -306,6 +325,20 @@ impl Ideogram4Transformer {
         position_ids: &Array,
         image_tokens: i32,
     ) -> Result<PreparedConditioning> {
+        self.prepare_46_guided(text, None, reference_tokens, position_ids, image_tokens)
+    }
+
+    /// [`prepare_46`](Self::prepare_46) for `[text, references, image, negative text]` (SW-7519):
+    /// the NAG negative caption is projected like the caption and placed after the image rows.
+    /// `position_ids` covers every row.
+    pub(crate) fn prepare_46_guided(
+        &self,
+        text: &Array,
+        negative_text: Option<&Array>,
+        reference_tokens: Option<&Array>,
+        position_ids: &Array,
+        image_tokens: i32,
+    ) -> Result<PreparedConditioning> {
         let ref_projection = self.reference.as_ref().ok_or_else(|| {
             Error::Unsupported("Ideogram 4.6 reference projections were not loaded".into())
         })?;
@@ -313,18 +346,36 @@ impl Ideogram4Transformer {
         let num_text = text.shape()[1];
         let num_ref = reference_tokens.map_or(0, |array| array.shape()[1]);
         let cond_tokens = num_text + num_ref;
-        let num_all = cond_tokens + image_tokens;
+        let trailing = negative_text.map_or(0, |array| array.shape()[1]);
+        let num_all = cond_tokens + image_tokens + trailing;
         let hidden = self.t_emb_dim as i32;
         let padding = |n| -> Result<Array> { Ok(zeros::<f32>(&[1, n, hidden])?.as_dtype(dtype)?) };
+        let project = |text: &Array| -> Result<Array> {
+            let text = rms_norm(&text.as_dtype(dtype)?, &self.llm_cond_norm, 1e-6)?;
+            self.llm_cond_proj.forward(&text)
+        };
 
-        let text = rms_norm(&text.as_dtype(dtype)?, &self.llm_cond_norm, 1e-6)?;
-        let text = self.llm_cond_proj.forward(&text)?;
-        let llm_stream = concatenate_axis(&[&text, &padding(num_ref + image_tokens)?], 1)?;
+        let text = project(text)?;
+        let llm_stream = match negative_text {
+            Some(negative) => concatenate_axis(
+                &[
+                    &text,
+                    &padding(num_ref + image_tokens)?,
+                    &project(negative)?,
+                ],
+                1,
+            )?,
+            None => concatenate_axis(&[&text, &padding(num_ref + image_tokens)?], 1)?,
+        };
         let ref_stream = match reference_tokens {
             Some(latents) => {
                 let latents = ref_projection.latent.forward(&latents.as_dtype(dtype)?)?;
                 Some(concatenate_axis(
-                    &[&padding(num_text)?, &latents, &padding(image_tokens)?],
+                    &[
+                        &padding(num_text)?,
+                        &latents,
+                        &padding(image_tokens + trailing)?,
+                    ],
                     1,
                 )?)
             }
@@ -340,11 +391,16 @@ impl Ideogram4Transformer {
         Ok(PreparedConditioning {
             cos: cos.as_dtype(dtype)?,
             sin: sin.as_dtype(dtype)?,
-            image_input: ImageInput::Suffix { cond_tokens, dtype },
+            image_input: ImageInput::Suffix {
+                cond_tokens,
+                image_tokens,
+                trailing,
+                dtype,
+            },
             llm_stream,
             indicator_emb: self
                 .embed_image_indicator
-                .forward(&role_ids(cond_tokens, num_all))?,
+                .forward(&role_ids(cond_tokens, cond_tokens + image_tokens))?,
             reference: Some(PreparedReference {
                 stream: ref_stream,
                 indicator: ref_projection
@@ -381,6 +437,23 @@ impl Ideogram4Transformer {
         self.forward_with_training(x, t, prep, mask, attention_plan, block_window, None)
     }
 
+    /// As [`Self::forward_prepared_with_options`] over packed prompt branches (SW-7519). With
+    /// `nag`, the sequence is `[positive text, references, image, negative text]` as
+    /// [`nag_layout`] declares, and every block attends through the shared NAG op.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_prepared_guided(
+        &self,
+        x: &Array,
+        t: &Array,
+        prep: &PreparedConditioning,
+        mask: Option<&Array>,
+        attention_plan: AttentionPlan<'_>,
+        block_window: Option<(usize, &CancelFlag)>,
+        nag: Option<AttnNag<'_>>,
+    ) -> Result<Array> {
+        self.forward_inner(x, t, prep, mask, attention_plan, block_window, None, nag)
+    }
+
     // Keep the established forward inputs intact for both autograd and inference.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_with_training(
@@ -393,6 +466,35 @@ impl Ideogram4Transformer {
         block_window: Option<(usize, &CancelFlag)>,
         checkpoint: Option<&crate::training::step::Checkpoint<'_>>,
     ) -> Result<Array> {
+        self.forward_inner(
+            x,
+            t,
+            prep,
+            mask,
+            attention_plan,
+            block_window,
+            checkpoint,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_inner(
+        &self,
+        x: &Array,
+        t: &Array,
+        prep: &PreparedConditioning,
+        mask: Option<&Array>,
+        attention_plan: AttentionPlan<'_>,
+        block_window: Option<(usize, &CancelFlag)>,
+        checkpoint: Option<&crate::training::step::Checkpoint<'_>>,
+        nag: Option<AttnNag<'_>>,
+    ) -> Result<Array> {
+        if nag.is_some() && checkpoint.is_some() {
+            return Err(Error::Unsupported(
+                "ideogram: NAG is an inference guidance, not a training forward".into(),
+            ));
+        }
         let (x, t) = match &prep.image_input {
             ImageInput::Masked(mask) => {
                 let masked = multiply(x, mask)?;
@@ -401,11 +503,22 @@ impl Ideogram4Transformer {
                     t.clone(),
                 )
             }
-            ImageInput::Suffix { cond_tokens, dtype } => {
+            ImageInput::Suffix {
+                cond_tokens,
+                trailing,
+                dtype,
+                ..
+            } => {
                 let x = self.input_proj.forward(&x.as_dtype(*dtype)?)?;
-                let padding =
-                    zeros::<f32>(&[1, *cond_tokens, self.t_emb_dim as i32])?.as_dtype(*dtype)?;
-                (concatenate_axis(&[&padding, &x], 1)?, t.as_dtype(*dtype)?)
+                let padding = |rows| -> Result<Array> {
+                    Ok(zeros::<f32>(&[1, rows, self.t_emb_dim as i32])?.as_dtype(*dtype)?)
+                };
+                let x = if *trailing == 0 {
+                    concatenate_axis(&[&padding(*cond_tokens)?, &x], 1)?
+                } else {
+                    concatenate_axis(&[&padding(*cond_tokens)?, &x, &padding(*trailing)?], 1)?
+                };
+                (x, t.as_dtype(*dtype)?)
             }
         };
 
@@ -462,13 +575,14 @@ impl Ideogram4Transformer {
                         h,
                         &mut hooks,
                         |layer, hidden, _kv, _ctx| {
-                            layer.forward_with_attention(
+                            layer.forward_guided(
                                 &hidden,
                                 &prep.cos,
                                 &prep.sin,
                                 mask,
                                 &adaln_input,
                                 attention_plan,
+                                nag,
                             )
                         },
                     )?;
@@ -496,13 +610,14 @@ impl Ideogram4Transformer {
                         |view, idx| stream.materialize(view, idx),
                         mlx_gen::exec_policy::materialize,
                         |layer, hidden, _kv, _ctx| {
-                            layer.forward_with_attention(
+                            layer.forward_guided(
                                 &hidden,
                                 &prep.cos,
                                 &prep.sin,
                                 mask,
                                 &adaln_input,
                                 attention_plan,
+                                nag,
                             )
                         },
                     )?;
@@ -513,8 +628,18 @@ impl Ideogram4Transformer {
 
         // 4.6 only uses the output image velocities. The final layer is token-local, so
         // discard the other rows after the last attention block and before projecting.
-        if let ImageInput::Suffix { cond_tokens, .. } = &prep.image_input {
-            h = split_sections(&h, &[*cond_tokens], 1)?.swap_remove(1);
+        if let ImageInput::Suffix {
+            cond_tokens,
+            image_tokens,
+            trailing,
+            ..
+        } = &prep.image_input
+        {
+            h = if *trailing == 0 {
+                split_sections(&h, &[*cond_tokens], 1)?.swap_remove(1)
+            } else {
+                split_sections(&h, &[*cond_tokens, cond_tokens + image_tokens], 1)?.swap_remove(1)
+            };
         }
         // Final layer: scale = 1 + adaln(silu(c)); linear(layernorm_no_affine(h) · scale).
         let scale = self.final_adaln.forward(&silu(&adaln_input)?)?;
@@ -544,7 +669,14 @@ struct PreparedReference {
 
 enum ImageInput {
     Masked(Array),
-    Suffix { cond_tokens: i32, dtype: Dtype },
+    /// `cond_tokens` rows, the `image_tokens` input rows, then `trailing` rows of a NAG negative
+    /// caption (SW-7519).
+    Suffix {
+        cond_tokens: i32,
+        image_tokens: i32,
+        trailing: i32,
+        dtype: Dtype,
+    },
 }
 
 /// Adapter (LoRA) host map for the Ideogram 4 DiT — the key→`AdaptableLinear` resolution the shared
@@ -707,6 +839,10 @@ mod tests {
         cfg: &Ideogram4DitConfig,
         seed_offset: u32,
     ) {
+        crate::residency::save_test_safetensors(path, &tiny_dit_tensors(cfg, seed_offset)).unwrap();
+    }
+
+    fn tiny_dit_tensors(cfg: &Ideogram4DitConfig, seed_offset: u32) -> Vec<(String, Array)> {
         let e = cfg.emb_dim;
         let m = cfg.mlp_dim;
         let a = cfg.adaln_dim;
@@ -819,7 +955,7 @@ mod tests {
             ));
         }
 
-        crate::residency::save_test_safetensors(path, &tensors).unwrap();
+        tensors
     }
 
     fn max_abs_diff(a: &Array, b: &Array) -> f32 {
@@ -1204,6 +1340,288 @@ mod tests {
         #[cfg(feature = "model-inference-proof")]
         println!(
             "\nMODEL_INFERENCE_BODY_COMPLETED transformer::model::tests::ideogram_4_turbo_lora_optimized_parity"
+        );
+    }
+
+    // ── NAG (SW-7519) ─────────────────────────────────────────────────────────────────────
+
+    fn nag_config() -> mlx_gen::gen_core::NagConfig {
+        mlx_gen::gen_core::NagConfig {
+            negative_prompt: "blur".into(),
+            phi: 4.0,
+            tau: 2.5,
+            alpha: 0.25,
+        }
+    }
+
+    /// Rows `idx` of `x` along axis 1.
+    fn pick(x: &Array, idx: &[i32]) -> Array {
+        x.take_axis(Array::from_slice(idx, &[idx.len() as i32]), 1)
+            .unwrap()
+    }
+
+    #[test]
+    fn nag_layout_packs_references_as_context_of_both_prompts() {
+        use mlx_gen::gen_core::nag::NagBranch;
+        let layout = nag_layout(3, 2, 4, 2).unwrap();
+        assert_eq!(
+            layout,
+            NagLayout::joint([
+                NagSpan::positive(3),
+                NagSpan::shared(2),
+                NagSpan::target(4),
+                NagSpan::negative(2),
+            ])
+            .unwrap()
+        );
+        assert_eq!(layout.target_rows(), 4);
+        // Negative text last: each branch is one contiguous run, references in both.
+        assert_eq!(layout.query_ranges(NagBranch::Positive), vec![0..9]);
+        assert_eq!(layout.key_ranges(NagBranch::Positive), vec![0..9]);
+        assert_eq!(layout.query_ranges(NagBranch::Negative), vec![5..11]);
+        assert_eq!(layout.key_ranges(NagBranch::Negative), vec![3..11]);
+        assert!(nag_layout(3, 2, 4, 0).is_err());
+    }
+
+    /// Ideogram 4.6 key names of the tiny DiT: split attention projections and the reference
+    /// projections.
+    fn tiny_46_dit_tensors(cfg: &Ideogram4DitConfig, ref_dim: i32) -> Vec<(String, Array)> {
+        let e = cfg.emb_dim;
+        let mut tensors = Vec::new();
+        for (name, tensor) in tiny_dit_tensors(cfg, 500) {
+            if let Some(block) = name.strip_suffix(".attention.qkv.weight") {
+                let parts = mlx_rs::ops::split(&tensor, 3, 0).unwrap();
+                for (leaf, part) in ["to_q", "to_k", "to_v"].into_iter().zip(parts) {
+                    tensors.push((format!("{block}.attention.{leaf}.weight"), part));
+                }
+            } else if let Some(block) = name.strip_suffix(".attention.o.weight") {
+                tensors.push((format!("{block}.attention.to_out.0.weight"), tensor));
+            } else {
+                tensors.push((name, tensor));
+            }
+        }
+        tensors.push((
+            "ref_latent_proj.weight".into(),
+            det_tensor(&[e, ref_dim], 601, 0.125),
+        ));
+        tensors.push(("ref_latent_proj.bias".into(), det_tensor(&[e], 602, 0.125)));
+        tensors.push((
+            "reference_latent_indicator.weight".into(),
+            det_tensor(&[2, e], 603, 0.125),
+        ));
+        tensors
+    }
+
+    /// `[t, h, w]` positions and roles of `[text, references, image (2x2), negative text]`.
+    fn nag_packing(text: i32, references: i32, negative: i32) -> (Vec<i32>, Vec<i32>) {
+        let mut positions = Vec::new();
+        let mut indicator = Vec::new();
+        for i in 0..text {
+            positions.extend_from_slice(&[i, i, i]);
+            indicator.push(LLM_TOKEN_INDICATOR);
+        }
+        for j in 0..references {
+            positions.extend_from_slice(&[text, 500, 500 + j]);
+            indicator.push(5);
+        }
+        for j in 0..4 {
+            positions.extend_from_slice(&[1000, 1000 + j / 2, 1000 + j % 2]);
+            indicator.push(OUTPUT_IMAGE_INDICATOR);
+        }
+        for i in 0..negative {
+            positions.extend_from_slice(&[i, i, i]);
+            indicator.push(LLM_TOKEN_INDICATOR);
+        }
+        (positions, indicator)
+    }
+
+    /// The learned proof: NAG off is the ordinary forward bit for bit; identical captions reproduce
+    /// it on Ideogram 4.0 and on 4.6 with references (references and the projected negative caption
+    /// reach both branches); a real negative caption moves only the image rows of a block, with the
+    /// segment mask applied to each branch.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_guides_only_image_rows_of_a_tiny_ideogram_dit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tiny_dit_cfg(2);
+        let path = tmp.path().join("dit.safetensors");
+        write_tiny_dit_safetensors(&path, &cfg, 0);
+        let w = Weights::from_file(&path).unwrap();
+        let model = Ideogram4Transformer::from_weights(&w, "", &cfg).unwrap();
+        let nag_cfg = nag_config();
+        let (p, n, img) = (3i32, 2i32, 4i32);
+        let (llm_dim, ch) = (cfg.llm_features_dim, cfg.in_channels);
+        let t = Array::from_slice(&[0.5_f32], &[1]);
+        let pos = det_tensor(&[1, p, llm_dim], 81, 0.5);
+        let neg = det_tensor(&[1, n, llm_dim], 82, 0.5);
+        let z = det_tensor(&[1, img, ch], 83, 0.5);
+        let zeros_rows = |rows: i32, width: i32| zeros::<f32>(&[1, rows, width]).unwrap();
+        let cancel = CancelFlag::default();
+        let budget = AttentionBudget::from_score_elements(96, true);
+        let chunked = AttentionPlan::budgeted(budget).with_cancel(&cancel);
+
+        // Ideogram 4.0: the text features span the sequence, zero outside text rows.
+        let run_40 = |negative: Option<&Array>, plan: AttentionPlan<'_>, guided: bool| {
+            let rows = negative.map_or(0, |a| a.shape()[1]);
+            let (positions, indicator) = nag_packing(p, 0, rows);
+            let seq = indicator.len() as i32;
+            let mut llm = vec![pos.clone(), zeros_rows(img, llm_dim)];
+            llm.extend(negative.cloned());
+            let llm = concatenate_axis(&llm.iter().collect::<Vec<_>>(), 1).unwrap();
+            let x = concatenate_axis(&[&zeros_rows(p, ch), &z, &zeros_rows(rows, ch)], 1).unwrap();
+            let prep = model
+                .prepare(
+                    &llm,
+                    &Array::from_slice(&positions, &[1, seq, 3]),
+                    &Array::from_slice(&indicator, &[1, seq]),
+                    1,
+                    seq,
+                )
+                .unwrap();
+            let layout =
+                negative.map(|_| nag_layout(p as usize, 0, img as usize, rows as usize).unwrap());
+            let nag = layout.as_ref().filter(|_| guided).map(|layout| AttnNag {
+                layout,
+                config: &nag_cfg,
+            });
+            let out = model
+                .forward_prepared_guided(&x, &t, &prep, None, plan, None, nag)
+                .unwrap();
+            mlx_gen::attention::slice_axis(&out, 1, p, img).unwrap()
+        };
+        let plain = || {
+            let (positions, indicator) = nag_packing(p, 0, 0);
+            let seq = indicator.len() as i32;
+            let llm = concatenate_axis(&[&pos, &zeros_rows(img, llm_dim)], 1).unwrap();
+            let x = concatenate_axis(&[&zeros_rows(p, ch), &z], 1).unwrap();
+            let prep = model
+                .prepare(
+                    &llm,
+                    &Array::from_slice(&positions, &[1, seq, 3]),
+                    &Array::from_slice(&indicator, &[1, seq]),
+                    1,
+                    seq,
+                )
+                .unwrap();
+            model
+                .forward_prepared_with_options(&x, &t, &prep, None, AttentionPlan::UNBOUNDED, None)
+                .unwrap()
+        };
+        let ordinary = mlx_gen::attention::slice_axis(&plain(), 1, p, img).unwrap();
+        // NAG off: the guided entry without a declaration is the ordinary forward.
+        assert_eq!(
+            max_abs_diff(&run_40(None, AttentionPlan::UNBOUNDED, false), &ordinary),
+            0.0
+        );
+        let same = run_40(Some(&pos), AttentionPlan::UNBOUNDED, true);
+        let d = max_abs_diff(&same, &ordinary);
+        assert!(d < 1e-4, "identical captions: {d}");
+        let guided = run_40(Some(&neg), AttentionPlan::UNBOUNDED, true);
+        assert!(
+            max_abs_diff(&guided, &ordinary) > 1e-4,
+            "NAG must move the image"
+        );
+        let bounded = run_40(Some(&neg), chunked, true);
+        assert!(max_abs_diff(&bounded, &guided) < 1e-5, "bounded NAG");
+
+        // Block level, with a non-uniform segment mask: caption rows equal the ordinary block of
+        // their own prompt; only image rows are guided.
+        let block = &model.layers[0];
+        let (positions, _) = nag_packing(p, 0, n);
+        let rows = p + img + n;
+        let (cos, sin) = model
+            .rotary_emb
+            .forward(&Array::from_slice(&positions, &[1, rows, 3]))
+            .unwrap();
+        let h = det_tensor(&[1, rows, cfg.emb_dim], 84, 0.5);
+        let adaln = det_tensor(&[1, 1, cfg.adaln_dim], 85, 0.5);
+        // [pos 1 1 2 | image 1 1 2 2 | neg 1 2]
+        let seg = [1, 1, 2, 1, 1, 2, 2, 1, 2];
+        let layout = nag_layout(p as usize, 0, img as usize, n as usize).unwrap();
+        let block_run = |idx: &[i32], nag: Option<AttnNag<'_>>| {
+            let ids: Vec<i32> = idx.iter().map(|&i| seg[i as usize]).collect();
+            let len = idx.len() as i32;
+            let mask = segment_mask(&Array::from_slice(&ids, &[1, len]), 1, len).unwrap();
+            block
+                .forward_guided(
+                    &pick(&h, idx),
+                    &pick(&cos, idx),
+                    &pick(&sin, idx),
+                    Some(&mask),
+                    &adaln,
+                    AttentionPlan::UNBOUNDED,
+                    nag,
+                )
+                .unwrap()
+        };
+        let all: Vec<i32> = (0..rows).collect();
+        let positive: Vec<i32> = (0..p + img).collect();
+        let negative: Vec<i32> = (p..rows).collect();
+        let packed = block_run(
+            &all,
+            Some(AttnNag {
+                layout: &layout,
+                config: &nag_cfg,
+            }),
+        );
+        let pos_block = block_run(&positive, None);
+        let neg_block = block_run(&negative, None);
+        let rows_of =
+            |x: &Array, start, len| mlx_gen::attention::slice_axis(x, 1, start, len).unwrap();
+        let (dp, dn) = (
+            max_abs_diff(&rows_of(&packed, 0, p), &rows_of(&pos_block, 0, p)),
+            max_abs_diff(&rows_of(&packed, p + img, n), &rows_of(&neg_block, img, n)),
+        );
+        assert!(dp < 1e-4 && dn < 1e-4, "caption rows: {dp} {dn}");
+        assert!(
+            max_abs_diff(&rows_of(&packed, p, img), &rows_of(&pos_block, p, img)) > 1e-4,
+            "image rows are guided"
+        );
+
+        // Ideogram 4.6 with references: the negative caption is projected after the image rows.
+        let ref_dim = 6;
+        let path_46 = tmp.path().join("dit_46.safetensors");
+        crate::residency::save_test_safetensors(&path_46, &tiny_46_dit_tensors(&cfg, ref_dim))
+            .unwrap();
+        let w46 = Weights::from_file(&path_46).unwrap();
+        let model_46 = Ideogram4Transformer::from_layout(&w46, None, "", &cfg, true).unwrap();
+        let r = 2;
+        let refs = det_tensor(&[1, r, ref_dim], 86, 0.5);
+        let run_46 = |negative: Option<&Array>| {
+            let rows = negative.map_or(0, |a| a.shape()[1]);
+            let (positions, _) = nag_packing(p, r, rows);
+            let seq = (positions.len() / 3) as i32;
+            let prep = model_46
+                .prepare_46_guided(
+                    &pos,
+                    negative,
+                    Some(&refs),
+                    &Array::from_slice(&positions, &[1, seq, 3]),
+                    img,
+                )
+                .unwrap();
+            let layout = negative
+                .map(|_| nag_layout(p as usize, r as usize, img as usize, rows as usize).unwrap());
+            let nag = layout.as_ref().map(|layout| AttnNag {
+                layout,
+                config: &nag_cfg,
+            });
+            model_46
+                .forward_prepared_guided(&z, &t, &prep, None, AttentionPlan::UNBOUNDED, None, nag)
+                .unwrap()
+        };
+        let ordinary_46 = run_46(None);
+        let d = max_abs_diff(&run_46(Some(&pos)), &ordinary_46);
+        assert!(d < 1e-4, "identical captions with references: {d}");
+        assert!(
+            max_abs_diff(&run_46(Some(&neg)), &ordinary_46) > 1e-4,
+            "NAG must move the 4.6 image"
+        );
+
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::model::tests::nag_guides_only_image_rows_of_a_tiny_ideogram_dit"
         );
     }
 }

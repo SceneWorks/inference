@@ -7,7 +7,9 @@
 //!   [`AttnChunkAxis::HeadsRecomputed`] (checkpointed training axis, `SW-7097`).
 //! - Kernel-aware LLM prefill tiling (`vector` ≤ 8 rows, `full` 2048-row blocks, 256 MiB unfused
 //!   tile fallback, sliding-window causal tiles, Gemma-2 softcap, MLA mismatched `q_hd != v_hd`).
-//! - Perturbed-Attention Guidance (`PagPrefix`) and Spatio-Temporal Guidance (`StgBypass`).
+//! - Perturbed-Attention Guidance over any contiguous span of query rows (`PagSpan`, with
+//!   `PagPrefix` its trailing case; `attend_with_kernel` for family kernels, SW-F405) and
+//!   Spatio-Temporal Guidance (`StgBypass`).
 //! - Normalized Attention Guidance over packed prompts ([`AttnInputs::with_nag`]).
 //! - Structured sparse dispatch seam (`Veda` with automatic dense fallback).
 //! - Block-diagonal `cu_seqlens` vision attention (`attend_windowed_cu_seqlens`) and 3-D `[H, S, D]`
@@ -26,9 +28,9 @@ use mlx_rs::ops::{
 use mlx_rs::{Array, Dtype};
 
 pub use gen_core::attention::{
-    effective_scale, validate_pag_prefix, AttentionBudget, AttentionPlan, AttnChunkAxis,
-    AttnKernelPreference, AttnMaskMode, AttnPerturbation, AttnPolicy, AttnScale, AttnSparseMode,
-    PagPrefixPlan, CONSTRAINED_ATTN_SCORES_BUDGET,
+    effective_scale, plan_pag_rows, validate_pag_prefix, AttentionBudget, AttentionPlan,
+    AttnChunkAxis, AttnKernelPreference, AttnMaskMode, AttnPerturbation, AttnPolicy, AttnScale,
+    AttnSparseMode, PagPrefixPlan, PagRows, PagSpan, CONSTRAINED_ATTN_SCORES_BUDGET,
 };
 pub use gen_core::nag::AttnNag;
 use gen_core::runtime::CancelFlag;
@@ -413,29 +415,14 @@ impl AttentionOp {
             return crate::nag::attend(nag, inputs, policy);
         }
 
+        if policy.perturbation != AttnPerturbation::None {
+            let unperturbed = policy.with_perturbation(AttnPerturbation::None);
+            return Self::attend_with_kernel(inputs, policy, |rows| {
+                Self::attend(rows, unperturbed)
+            });
+        }
         let head_dim = inputs.q.shape().last().copied().unwrap_or(0).max(0) as usize;
         let scale = effective_scale(head_dim, policy.scale);
-
-        match policy.perturbation {
-            AttnPerturbation::StgBypass => {
-                if policy.is_cancelled() {
-                    return Err(Error::Canceled);
-                }
-                return Ok(inputs.v.clone());
-            }
-            AttnPerturbation::PagPrefix { prefix_len } => {
-                return Self::attend_bhsd_pag(
-                    inputs.q,
-                    inputs.k,
-                    inputs.v,
-                    scale,
-                    prefix_len,
-                    inputs.mask,
-                    policy.with_perturbation(AttnPerturbation::None),
-                );
-            }
-            AttnPerturbation::None => {}
-        }
 
         if let Some(sinks) = inputs.sinks {
             let materialized = materialize_mask_bhsd(inputs.q, inputs.k, inputs.mask)?;
@@ -747,25 +734,13 @@ impl AttentionOp {
         mask: AttnMask<'_>,
         policy: AttnPolicy<'_>,
     ) -> Result<Array> {
-        match policy.perturbation {
-            AttnPerturbation::StgBypass => {
-                if policy.is_cancelled() {
-                    return Err(Error::Canceled);
-                }
-                return Ok(v.clone());
-            }
-            AttnPerturbation::PagPrefix { prefix_len } => {
-                return Self::attend_bhsd_pag(
-                    q,
-                    k,
-                    v,
-                    scale,
-                    prefix_len,
-                    mask,
-                    policy.with_perturbation(AttnPerturbation::None),
-                );
-            }
-            AttnPerturbation::None => {}
+        if policy.perturbation != AttnPerturbation::None {
+            let unperturbed = policy.with_perturbation(AttnPerturbation::None);
+            return Self::attend_with_kernel(
+                AttnInputs::new(q, k, v).with_mask(mask),
+                policy,
+                |rows| Self::attend_bhsd(rows.q, rows.k, rows.v, scale, rows.mask, unperturbed),
+            );
         }
 
         match mask {
@@ -839,7 +814,9 @@ impl AttentionOp {
     /// - Trailing target rows `prefix_len..S` bypass spatial self-attention directly to `v`.
     ///
     /// Accepts either full-sequence `q` (`[B, H, S, D]`) or pre-sliced prefix `q`
-    /// (`[B, H, prefix_len, D]`) so callers can skip projecting `Q` on bypassed target rows.
+    /// (`[B, H, prefix_len, D]`) so callers can skip projecting `Q` on bypassed target rows. The
+    /// rows are those of [`AttnPerturbation::PagPrefix`] in [`Self::attend_with_kernel`], attended
+    /// by [`Self::attend_bhsd`] under `policy`.
     pub fn attend_bhsd_pag(
         q: &Array,
         k: &Array,
@@ -849,84 +826,167 @@ impl AttentionOp {
         mask: AttnMask<'_>,
         policy: AttnPolicy<'_>,
     ) -> Result<Array> {
-        let vs = v.shape();
-        if vs.len() != 4 {
-            return Err(Error::Msg(format!(
-                "attend_bhsd_pag expects v as [B, H, S, D], got {vs:?}"
-            )));
-        }
-        if matches!(mask, AttnMask::Causal | AttnMask::SlidingCausal { .. }) {
+        Self::attend_bhsd(
+            q,
+            k,
+            v,
+            scale,
+            mask,
+            policy.with_perturbation(AttnPerturbation::PagPrefix { prefix_len }),
+        )
+    }
+
+    /// Apply `policy.perturbation` around `kernel`, which attends the rows that are not perturbed
+    /// (`SW-F405`). [`Self::attend`] is this with its own policy dispatch as the kernel; a family
+    /// whose attention precision is its own (MOSS-Image's FP32 and BF16-rounded edit kernels)
+    /// passes that kernel instead, and keeps every PAG row decision here.
+    ///
+    /// - [`AttnPerturbation::None`] runs `kernel(inputs)`.
+    /// - [`AttnPerturbation::StgBypass`] returns `V`.
+    /// - [`AttnPerturbation::PagPrefix`] and [`AttnPerturbation::PagSpan`] run the [`PagRows`]
+    ///   of [`plan_pag_rows`]. Each attended part is one `kernel` call over its query rows (and
+    ///   their rows of an additive mask or relative-position bias) against the full `K/V`;
+    ///   perturbed rows take their value rows. A call with no perturbed row is one `kernel` call
+    ///   over the untouched inputs, and a call with no attended row never calls `kernel`.
+    ///
+    /// Refuses NAG inputs (route those through [`Self::attend`]) and, for PAG, implicit causal or
+    /// sliding masks.
+    pub fn attend_with_kernel(
+        inputs: AttnInputs<'_>,
+        policy: AttnPolicy<'_>,
+        mut kernel: impl FnMut(AttnInputs<'_>) -> Result<Array>,
+    ) -> Result<Array> {
+        if inputs.nag.is_some() {
             return Err(Error::Unsupported(
-                "attend_bhsd_pag does not support implicit Causal/SlidingCausal masks".into(),
+                "AttentionOp::attend_with_kernel: NAG routes through AttentionOp::attend".into(),
             ));
         }
-        let seq = vs[2].max(0) as usize;
-        match validate_pag_prefix(seq, prefix_len)? {
-            PagPrefixPlan::BypassAll => {
+        let rows = match policy.perturbation {
+            AttnPerturbation::None => return kernel(inputs),
+            AttnPerturbation::StgBypass => {
                 if policy.is_cancelled() {
                     return Err(Error::Canceled);
                 }
-                Ok(v.clone())
+                return Ok(inputs.v.clone());
             }
-            PagPrefixPlan::AttendAll => Self::attend_bhsd(
-                q,
-                k,
-                v,
-                scale,
-                mask,
-                policy.with_perturbation(AttnPerturbation::None),
-            ),
-            PagPrefixPlan::Split {
-                prefix_len,
-                suffix_len,
-            } => {
-                let qs = q.shape();
-                if qs.len() != 4 {
+            perturbation => {
+                let (q, v) = (inputs.q.shape(), inputs.v.shape());
+                if q.len() != 4 || v.len() != 4 {
                     return Err(Error::Msg(format!(
-                        "attend_bhsd_pag expects q as [B, H, Sq, D], got {qs:?}"
+                        "AttentionOp: PAG expects q and v as [B, H, S, D], got {q:?} and {v:?}"
                     )));
                 }
-                let p = prefix_len as i32;
-                let s_len = suffix_len as i32;
-                let q_prefix = if qs[2] == vs[2] {
-                    slice_axis(q, 2, 0, p)?
-                } else if qs[2] == p {
-                    q.clone()
-                } else {
-                    return Err(Error::Msg(format!(
-                        "attend_bhsd_pag: q query len {} must equal seq {} or prefix_len {p}",
-                        qs[2], vs[2]
-                    )));
-                };
-                let prefix_mask_storage;
-                let prefix_mask = match mask {
-                    AttnMask::None => AttnMask::None,
-                    AttnMask::Additive(m) | AttnMask::PerQueryAdditive(m)
-                        if m.shape().len() >= 2 && m.shape()[m.shape().len() - 2] == vs[2] =>
-                    {
-                        prefix_mask_storage = slice_axis(m, (m.shape().len() - 2) as i32, 0, p)?;
-                        AttnMask::Additive(&prefix_mask_storage)
-                    }
-                    AttnMask::Additive(m) | AttnMask::PerQueryAdditive(m) => AttnMask::Additive(m),
-                    AttnMask::Causal | AttnMask::SlidingCausal { .. } => {
-                        return Err(Error::Unsupported(
-                            "attend_bhsd_pag does not support implicit Causal/SlidingCausal masks"
-                                .into(),
-                        ));
-                    }
-                };
-                let out_prefix = Self::attend_bhsd(
-                    &q_prefix,
-                    k,
-                    v,
-                    scale,
-                    prefix_mask,
-                    policy.with_perturbation(AttnPerturbation::None),
-                )?;
-                let v_suffix = slice_axis(v, 2, p, s_len)?;
-                Ok(concatenate_axis(&[&out_prefix, &v_suffix], 2)?)
+                let (query_rows, key_rows) = (q[2].max(0) as usize, v[2].max(0) as usize);
+                plan_pag_rows(perturbation, query_rows, key_rows)
+                    .map_err(|error| Error::Msg(error.to_string()))?
+                    .expect("PAG perturbations plan their rows")
             }
+        };
+        Self::attend_pag_rows(inputs, policy, &rows, kernel)
+    }
+
+    /// Execute one resolved PAG row partition (see [`Self::attend_with_kernel`]).
+    fn attend_pag_rows(
+        inputs: AttnInputs<'_>,
+        policy: AttnPolicy<'_>,
+        rows: &PagRows,
+        mut kernel: impl FnMut(AttnInputs<'_>) -> Result<Array>,
+    ) -> Result<Array> {
+        if matches!(
+            inputs.mask,
+            AttnMask::Causal | AttnMask::SlidingCausal { .. }
+        ) {
+            return Err(Error::Unsupported(
+                "AttentionOp: PAG does not support implicit Causal/SlidingCausal masks".into(),
+            ));
         }
+        let (query_rows, key_rows) = (inputs.q.shape()[2], inputs.v.shape()[2]);
+        let to_i32 = |n: usize| {
+            i32::try_from(n)
+                .map_err(|_| Error::Msg(format!("AttentionOp: PAG row {n} exceeds i32")))
+        };
+        let values = if rows.values == (0..key_rows.max(0) as usize) {
+            inputs.v.clone()
+        } else {
+            slice_axis(
+                inputs.v,
+                2,
+                to_i32(rows.values.start)?,
+                to_i32(rows.values.len())?,
+            )?
+        };
+        if rows.bypasses_all() {
+            if policy.is_cancelled() {
+                return Err(Error::Canceled);
+            }
+            return Ok(values);
+        }
+        // A call with no perturbed row is the kernel over the untouched inputs.
+        if rows.attends_all(query_rows.max(0) as usize) {
+            return kernel(inputs);
+        }
+        // A per-query operand (mask or bias) follows the query rows: `q` holds every row, or (a
+        // pre-sliced `PagPrefix`, a span without its queries) only the attended ones while the
+        // operand may cover every output row. `output_start` is where a part's rows sit in the
+        // output: the attended rows after the span follow its values.
+        let output_rows = to_i32(rows.output_rows())?;
+        let query_part =
+            |operand: &Array, start: i32, output_start: i32, len: i32| -> Result<Array> {
+                let shape = operand.shape();
+                let axis = shape.len().saturating_sub(2);
+                if shape.len() < 2 {
+                    return Ok(operand.clone());
+                }
+                match shape[axis] {
+                    n if n == query_rows => slice_axis(operand, axis as i32, start, len),
+                    n if n == output_rows => slice_axis(operand, axis as i32, output_start, len),
+                    _ => Ok(operand.clone()),
+                }
+            };
+        let mut attend_part =
+            |part: &std::ops::Range<usize>, output_start: usize| -> Result<Array> {
+                let (start, len) = (to_i32(part.start)?, to_i32(part.len())?);
+                let output_start = to_i32(output_start)?;
+                let q = slice_axis(inputs.q, 2, start, len)?;
+                let mask = inputs
+                    .mask
+                    .as_array()
+                    .map(|m| query_part(m, start, output_start, len))
+                    .transpose()?;
+                let bias = inputs
+                    .rel_pos_bias
+                    .map(|b| query_part(b, start, output_start, len))
+                    .transpose()?;
+                let mut part_inputs = AttnInputs { q: &q, ..inputs };
+                part_inputs.mask = match (inputs.mask, mask.as_ref()) {
+                    (AttnMask::PerQueryAdditive(_), Some(mask)) => AttnMask::PerQueryAdditive(mask),
+                    (_, Some(mask)) => AttnMask::Additive(mask),
+                    (other, None) => other,
+                };
+                part_inputs.rel_pos_bias = bias.as_ref();
+                kernel(part_inputs)
+            };
+        let mut parts = Vec::with_capacity(3);
+        if !rows.attended_before.is_empty() {
+            parts.push(attend_part(&rows.attended_before, 0)?);
+        }
+        let mut after = None;
+        if !rows.attended_after.is_empty() {
+            let output_start = rows.attended_before.len() + rows.values.len();
+            after = Some(attend_part(&rows.attended_after, output_start)?);
+        }
+        let dtype = parts
+            .first()
+            .or(after.as_ref())
+            .map_or(values.dtype(), Array::dtype);
+        parts.push(if values.dtype() == dtype {
+            values
+        } else {
+            values.as_dtype(dtype)?
+        });
+        parts.extend(after);
+        let refs: Vec<&Array> = parts.iter().collect();
+        Ok(concatenate_axis(&refs, 2)?)
     }
 
     /// Training activation-checkpoint wrapper over MLX fused `scaled_dot_product_attention`.
@@ -2336,5 +2396,508 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pag_rows_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// `[B, 2, rows, 4]` with every element distinct per `offset`.
+    fn rows(batch: i32, rows: i32, offset: f32) -> Array {
+        let n = batch * 2 * rows * 4;
+        let values: Vec<f32> = (0..n).map(|i| offset + i as f32).collect();
+        Array::from_slice(&values, &[batch, 2, rows, 4])
+    }
+
+    fn part(a: &Array, start: i32, len: i32) -> Array {
+        slice_axis(a, 2, start, len).unwrap()
+    }
+
+    /// Same shape, dtype and every value (evaluated by MLX, so views need no packing).
+    fn same(a: &Array, b: &Array) -> bool {
+        a.shape() == b.shape()
+            && a.dtype() == b.dtype()
+            && mlx_rs::ops::array_eq(a, b, false).unwrap().item::<bool>()
+    }
+
+    /// What a fake kernel saw: query rows, key rows and the mask's query rows (if any).
+    type Seen = RefCell<Vec<(i32, i32, Option<i32>)>>;
+
+    /// The shared row partition with a fake kernel that returns its query rows `+ 1000`: no
+    /// attention runs, so every output row names where it came from.
+    fn run(
+        q: &Array,
+        kv: &Array,
+        mask: Option<&Array>,
+        perturbation: AttnPerturbation,
+        seen: &Seen,
+    ) -> Result<Array> {
+        let inputs = AttnInputs::new(q, kv, kv)
+            .with_mask(mask.map_or(AttnMask::None, AttnMask::PerQueryAdditive));
+        AttentionOp::attend_with_kernel(
+            inputs,
+            AttnPolicy::dense().with_perturbation(perturbation),
+            |rows| {
+                seen.borrow_mut().push((
+                    rows.q.shape()[2],
+                    rows.k.shape()[2],
+                    rows.mask.as_array().map(|m| m.shape()[2]),
+                ));
+                Ok(add(rows.q, Array::from_f32(1000.0))?)
+            },
+        )
+    }
+
+    #[test]
+    fn attend_with_kernel_partitions_rows_and_splices_values_without_attention() {
+        let q = rows(2, 7, 0.0);
+        let kv = rows(2, 12, 5000.0);
+        let seen = Seen::default();
+        let marked =
+            |a: &Array, start, len| part(&add(a, Array::from_f32(1000.0)).unwrap(), start, len);
+
+        // Inner span: attended rows on both sides, each part one kernel call over every key.
+        let kv7 = slice_axis(&kv, 2, 0, 7).unwrap();
+        let out = run(
+            &q,
+            &kv7,
+            None,
+            AttnPerturbation::PagSpan(PagSpan::new(2, 3, 2)),
+            &seen,
+        )
+        .unwrap();
+        assert_eq!(out.shape(), &[2, 2, 7, 4]);
+        assert!(same(&part(&out, 0, 2), &marked(&q, 0, 2)));
+        assert!(same(&part(&out, 2, 3), &part(&kv7, 2, 3)));
+        assert!(same(&part(&out, 5, 2), &marked(&q, 5, 2)));
+        assert_eq!(seen.take(), [(2, 7, None), (2, 7, None)]);
+
+        // Leading span (video-first, FLUX 3 image rows).
+        let out = run(
+            &q,
+            &kv7,
+            None,
+            AttnPerturbation::PagSpan(PagSpan::leading(4)),
+            &seen,
+        )
+        .unwrap();
+        assert!(same(&part(&out, 0, 4), &part(&kv7, 0, 4)));
+        assert!(same(&part(&out, 4, 3), &marked(&q, 4, 3)));
+        assert_eq!(seen.take(), [(3, 7, None)]);
+
+        // Key-only rows: queries [text 3, video 4] over keys [text 3, reference 5, video 4]; the
+        // perturbed video rows take the values past the reference rows, and a per-query mask is
+        // narrowed to the attended queries while a broadcast one is passed whole.
+        let span = AttnPerturbation::PagSpan(PagSpan::new(3, 4, 8));
+        let per_query = mlx_rs::ops::zeros::<f32>(&[2, 1, 7, 12]).unwrap();
+        let broadcast = mlx_rs::ops::zeros::<f32>(&[2, 1, 1, 12]).unwrap();
+        for (mask, mask_rows) in [
+            (None, None),
+            (Some(&per_query), Some(3)),
+            (Some(&broadcast), Some(1)),
+        ] {
+            let out = run(&q, &kv, mask, span, &seen).unwrap();
+            assert_eq!(out.shape(), &[2, 2, 7, 4]);
+            assert!(same(&part(&out, 0, 3), &marked(&q, 0, 3)));
+            assert!(same(&part(&out, 3, 4), &part(&kv, 8, 4)));
+            assert_eq!(seen.take(), [(3, 12, mask_rows)]);
+        }
+
+        // PagPrefix keeps its contract, including a pre-sliced q and a mask over every row.
+        let prefix = AttnPerturbation::PagPrefix { prefix_len: 3 };
+        let full_mask = mlx_rs::ops::zeros::<f32>(&[2, 1, 12, 12]).unwrap();
+        let q3 = slice_axis(&q, 2, 0, 3).unwrap();
+        for (query, mask, mask_rows) in [
+            (&rows(2, 12, 0.0), None, None),
+            (&q3, Some(&full_mask), Some(3)),
+        ] {
+            let out = run(query, &kv, mask, prefix, &seen).unwrap();
+            assert_eq!(out.shape(), &[2, 2, 12, 4]);
+            assert!(same(&part(&out, 0, 3), &marked(query, 0, 3)));
+            assert!(same(&part(&out, 3, 9), &part(&kv, 3, 9)));
+            assert_eq!(seen.take(), [(3, 12, mask_rows)]);
+        }
+
+        // No attended row: the values, and the kernel never runs; cancellation is honoured.
+        let out = run(
+            &q,
+            &kv7,
+            None,
+            AttnPerturbation::PagSpan(PagSpan::leading(7)),
+            &seen,
+        )
+        .unwrap();
+        assert!(same(&out, &kv7));
+        let out = run(
+            &q3,
+            &kv,
+            None,
+            AttnPerturbation::PagPrefix { prefix_len: 0 },
+            &seen,
+        )
+        .unwrap();
+        assert!(same(&out, &kv));
+        assert!(seen.take().is_empty());
+        let cancel = CancelFlag::new();
+        cancel.cancel();
+        let canceled = AttentionOp::attend_with_kernel(
+            AttnInputs::new(&q, &kv7, &kv7),
+            AttnPolicy::dense()
+                .with_cancel(&cancel)
+                .with_perturbation(AttnPerturbation::PagSpan(PagSpan::leading(7))),
+            |_| unreachable!("no row attends"),
+        );
+        assert!(matches!(canceled, Err(Error::Canceled)));
+
+        // No perturbed row: one kernel call over the untouched inputs.
+        let broadcast_q = slice_axis(&per_query, 2, 0, 1).unwrap();
+        for perturbation in [
+            AttnPerturbation::None,
+            AttnPerturbation::PagSpan(PagSpan::new(4, 0, 9)),
+            AttnPerturbation::PagPrefix { prefix_len: 12 },
+        ] {
+            let query = if perturbation == (AttnPerturbation::PagPrefix { prefix_len: 12 }) {
+                rows(2, 12, 0.0)
+            } else {
+                q.clone()
+            };
+            let len = query.shape()[2];
+            let out = run(&query, &kv, Some(&broadcast_q), perturbation, &seen).unwrap();
+            assert!(same(&out, &marked(&query, 0, len)));
+            assert_eq!(seen.take(), [(len, 12, Some(1))]);
+        }
+
+        // STG returns V whole.
+        let out = run(&q, &kv, None, AttnPerturbation::StgBypass, &seen).unwrap();
+        assert!(same(&out, &kv));
+        assert!(seen.take().is_empty());
+    }
+
+    /// `[2, 1, n, 9]` additive mask whose row `r` is `r * 10_000` in every column.
+    fn row_mask(n: i32) -> Array {
+        let values: Vec<f32> = (0..2 * n * 9)
+            .map(|i| ((i / 9) % n) as f32 * 10_000.0)
+            .collect();
+        Array::from_slice(&values, &[2, 1, n, 9])
+    }
+
+    /// A span without its queries (a caller that never projects the perturbed rows' `Q`): queries
+    /// `[text 3, reference 2]` over keys `[text 3, target 4, reference 2]` give the output rows
+    /// `[text, target values, reference]`, and a per-query operand is cut by `q` row when it has
+    /// `q`'s rows and by output row when it has every output row. Twin of the Candle test.
+    #[test]
+    fn attend_with_kernel_takes_a_span_without_its_queries() {
+        let q = rows(2, 5, 0.0);
+        let kv = rows(2, 9, 5000.0);
+        let seen = Seen::default();
+        let span = AttnPerturbation::PagSpan(PagSpan::new(3, 4, 3).without_span_queries());
+        // The fake kernel returns its query rows `+ 1000`, plus its mask rows' first column.
+        let kernel = |rows: AttnInputs<'_>| -> Result<Array> {
+            seen.borrow_mut().push((
+                rows.q.shape()[2],
+                rows.k.shape()[2],
+                rows.mask.as_array().map(|m| m.shape()[2]),
+            ));
+            let out = add(rows.q, Array::from_f32(1000.0))?;
+            Ok(match rows.mask.as_array() {
+                Some(mask) => add(&out, slice_axis(mask, 3, 0, 1)?)?,
+                None => out,
+            })
+        };
+        // `q` rows `start..start + len` marked like the kernel, with mask rows `mask_start..`.
+        let marked = |start: i32, len: i32, mask_start: Option<i32>| {
+            let rows = add(part(&q, start, len), Array::from_f32(1000.0)).unwrap();
+            match mask_start {
+                Some(m) => add(
+                    &rows,
+                    slice_axis(&part(&row_mask(m + len), m, len), 3, 0, 1).unwrap(),
+                )
+                .unwrap(),
+                None => rows,
+            }
+        };
+        for (mask, before, after) in [
+            (None, None, None),
+            (Some(row_mask(5)), Some(0), Some(3)),
+            (Some(row_mask(9)), Some(0), Some(7)),
+        ] {
+            let inputs = AttnInputs::new(&q, &kv, &kv).with_mask(
+                mask.as_ref()
+                    .map_or(AttnMask::None, AttnMask::PerQueryAdditive),
+            );
+            let out = AttentionOp::attend_with_kernel(
+                inputs,
+                AttnPolicy::dense().with_perturbation(span),
+                kernel,
+            )
+            .unwrap();
+            assert_eq!(out.shape(), &[2, 2, 9, 4]);
+            assert!(same(&part(&out, 0, 3), &marked(0, 3, before)));
+            assert!(same(&part(&out, 3, 4), &part(&kv, 3, 4)));
+            assert!(same(&part(&out, 7, 2), &marked(3, 2, after)));
+            let mask_rows = mask.as_ref().map(|_| 3);
+            assert_eq!(
+                seen.take(),
+                [(3, 9, mask_rows), (2, 9, mask_rows.map(|_| 2))]
+            );
+        }
+
+        // Without rows after it, the span is the pre-sliced trailing PagPrefix.
+        let q3 = part(&q, 0, 3);
+        let kv7 = part(&kv, 0, 7);
+        let prefix = AttentionOp::attend_with_kernel(
+            AttnInputs::new(&q3, &kv7, &kv7),
+            AttnPolicy::dense().with_perturbation(AttnPerturbation::PagPrefix { prefix_len: 3 }),
+            kernel,
+        )
+        .unwrap();
+        let spanned = AttentionOp::attend_with_kernel(
+            AttnInputs::new(&q3, &kv7, &kv7),
+            AttnPolicy::dense().with_perturbation(span),
+            kernel,
+        )
+        .unwrap();
+        assert!(same(&prefix, &spanned));
+        seen.take();
+
+        // A span whose `query_start` lies past `q` is refused.
+        let past = AttnPerturbation::PagSpan(PagSpan::new(6, 1, 0).without_span_queries());
+        let err = AttentionOp::attend_with_kernel(
+            AttnInputs::new(&q, &kv, &kv),
+            AttnPolicy::dense().with_perturbation(past),
+            kernel,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("PAG span"), "{err}");
+        assert!(seen.take().is_empty());
+    }
+
+    #[test]
+    fn attend_with_kernel_matches_the_kernel_dtype_and_refuses_unsupported_routes() {
+        let q = rows(1, 5, 0.0);
+        let kv = rows(1, 5, 100.0).as_dtype(Dtype::Bfloat16).unwrap();
+        // A family kernel whose output dtype differs from V (FP32 accumulation): the spliced value
+        // rows follow the attended rows' dtype.
+        let out = AttentionOp::attend_with_kernel(
+            AttnInputs::new(&q, &kv, &kv),
+            AttnPolicy::dense().with_perturbation(AttnPerturbation::PagSpan(PagSpan::leading(2))),
+            |rows| Ok(rows.q.clone()),
+        )
+        .unwrap();
+        assert_eq!(out.dtype(), Dtype::Float32);
+        assert!(same(
+            &part(&out, 0, 2),
+            &part(&kv, 0, 2).as_dtype(Dtype::Float32).unwrap()
+        ));
+
+        let span =
+            AttnPolicy::dense().with_perturbation(AttnPerturbation::PagSpan(PagSpan::new(4, 2, 0)));
+        let err =
+            AttentionOp::attend_with_kernel(AttnInputs::new(&q, &q, &q), span, |r| Ok(r.q.clone()))
+                .unwrap_err();
+        assert!(err.to_string().contains("PAG span"), "{err}");
+        let pag =
+            AttnPolicy::dense().with_perturbation(AttnPerturbation::PagSpan(PagSpan::leading(2)));
+        for mask in [AttnMask::Causal, AttnMask::SlidingCausal { window: 2 }] {
+            let err = AttentionOp::attend_with_kernel(
+                AttnInputs::new(&q, &q, &q).with_mask(mask),
+                pag,
+                |r| Ok(r.q.clone()),
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)), "{err}");
+        }
+        // Rows are axis 2 of `[B, H, S, D]`: a rank-3 `[N, S, D]` call (axis 2 is the head dim) is
+        // refused, including a prefix equal to the head dim that would otherwise attend every row.
+        let flat_q = q.reshape(&[2, 5, 4]).unwrap();
+        for perturbation in [
+            AttnPerturbation::PagPrefix { prefix_len: 4 },
+            AttnPerturbation::PagSpan(PagSpan::leading(2)),
+        ] {
+            let err = AttentionOp::attend_with_kernel(
+                AttnInputs::new(&flat_q, &flat_q, &flat_q),
+                AttnPolicy::dense().with_perturbation(perturbation),
+                |_| unreachable!("a rank-3 PAG call never reaches the kernel"),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("[B, H, S, D]"), "{err}");
+        }
+    }
+
+    /// The private [`AttentionOp::attend_bhsd_pag`] split before SW-F405, kept verbatim as the
+    /// oracle of the shared row partition that replaced it.
+    fn retired_attend_bhsd_pag(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: f32,
+        prefix_len: usize,
+        mask: AttnMask<'_>,
+        policy: AttnPolicy<'_>,
+    ) -> Result<Array> {
+        let vs = v.shape();
+        if vs.len() != 4 {
+            return Err(Error::Msg(format!(
+                "attend_bhsd_pag expects v as [B, H, S, D], got {vs:?}"
+            )));
+        }
+        if matches!(mask, AttnMask::Causal | AttnMask::SlidingCausal { .. }) {
+            return Err(Error::Unsupported(
+                "attend_bhsd_pag does not support implicit Causal/SlidingCausal masks".into(),
+            ));
+        }
+        let seq = vs[2].max(0) as usize;
+        match validate_pag_prefix(seq, prefix_len)? {
+            PagPrefixPlan::BypassAll => {
+                if policy.is_cancelled() {
+                    return Err(Error::Canceled);
+                }
+                Ok(v.clone())
+            }
+            PagPrefixPlan::AttendAll => AttentionOp::attend_bhsd(
+                q,
+                k,
+                v,
+                scale,
+                mask,
+                policy.with_perturbation(AttnPerturbation::None),
+            ),
+            PagPrefixPlan::Split {
+                prefix_len,
+                suffix_len,
+            } => {
+                let qs = q.shape();
+                if qs.len() != 4 {
+                    return Err(Error::Msg(format!(
+                        "attend_bhsd_pag expects q as [B, H, Sq, D], got {qs:?}"
+                    )));
+                }
+                let p = prefix_len as i32;
+                let s_len = suffix_len as i32;
+                let q_prefix = if qs[2] == vs[2] {
+                    slice_axis(q, 2, 0, p)?
+                } else if qs[2] == p {
+                    q.clone()
+                } else {
+                    return Err(Error::Msg(format!(
+                        "attend_bhsd_pag: q query len {} must equal seq {} or prefix_len {p}",
+                        qs[2], vs[2]
+                    )));
+                };
+                let prefix_mask_storage;
+                let prefix_mask = match mask {
+                    AttnMask::None => AttnMask::None,
+                    AttnMask::Additive(m) | AttnMask::PerQueryAdditive(m)
+                        if m.shape().len() >= 2 && m.shape()[m.shape().len() - 2] == vs[2] =>
+                    {
+                        prefix_mask_storage = slice_axis(m, (m.shape().len() - 2) as i32, 0, p)?;
+                        AttnMask::Additive(&prefix_mask_storage)
+                    }
+                    AttnMask::Additive(m) | AttnMask::PerQueryAdditive(m) => AttnMask::Additive(m),
+                    AttnMask::Causal | AttnMask::SlidingCausal { .. } => {
+                        return Err(Error::Unsupported(
+                            "attend_bhsd_pag does not support implicit Causal/SlidingCausal masks"
+                                .into(),
+                        ));
+                    }
+                };
+                let out_prefix = AttentionOp::attend_bhsd(
+                    &q_prefix,
+                    k,
+                    v,
+                    scale,
+                    prefix_mask,
+                    policy.with_perturbation(AttnPerturbation::None),
+                )?;
+                let v_suffix = slice_axis(v, 2, p, s_len)?;
+                Ok(concatenate_axis(&[&out_prefix, &v_suffix], 2)?)
+            }
+        }
+    }
+
+    /// `PagPrefix` through [`AttentionOp::attend`], [`AttentionOp::attend_bhsd`] and
+    /// [`AttentionOp::attend_bhsd_pag`] is bit-identical to the retired private split: every prefix
+    /// end, full and pre-sliced `q`, no, per-query and broadcast masks, unbounded and
+    /// query-chunked. MLX twin of the Candle proof of the same name.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn shared_pag_rows_are_bit_identical_to_the_retired_pag_prefix_split() {
+        let seq = 9;
+        let make = |rows: i32, offset: usize| {
+            let values: Vec<f32> = (0..(2 * 3 * rows * 8) as usize)
+                .map(|i| (((i * 7 + offset) % 29) as f32 - 14.0) / 16.0)
+                .collect();
+            Array::from_slice(&values, &[2, 3, rows, 8])
+        };
+        let (q, k, v) = (make(seq, 1), make(seq, 5), make(seq, 11));
+        let per_query = mlx_rs::ops::multiply(
+            slice_axis(&make(seq, 3), 1, 0, 1)
+                .unwrap()
+                .reshape(&[2, 1, seq, 8])
+                .unwrap(),
+            Array::from_f32(0.5),
+        )
+        .unwrap();
+        let per_query =
+            concatenate_axis(&[&per_query, &slice_axis(&per_query, 3, 0, 1).unwrap()], 3).unwrap();
+        let broadcast = slice_axis(&per_query, 2, 0, 1).unwrap();
+        let scale = effective_scale(8, AttnScale::Default);
+        for budget in [
+            AttentionPlan::UNBOUNDED,
+            AttentionPlan::budgeted(AttentionBudget::from_score_elements(2 * 3 * 9 * 2, false)),
+        ] {
+            let policy = AttnPolicy::dense().with_plan(budget);
+            for prefix_len in [0, 4, seq] {
+                for pre_sliced in [false, true] {
+                    let query = if pre_sliced {
+                        slice_axis(&q, 2, 0, prefix_len).unwrap()
+                    } else {
+                        q.clone()
+                    };
+                    for mask in [None, Some(&per_query), Some(&broadcast)] {
+                        let mask = mask.map_or(AttnMask::None, AttnMask::Additive);
+                        let case =
+                            format!("{budget:?} prefix {prefix_len} pre-sliced {pre_sliced}");
+                        let p = prefix_len as usize;
+                        let retired =
+                            retired_attend_bhsd_pag(&query, &k, &v, scale, p, mask, policy);
+                        let perturbed =
+                            policy.with_perturbation(AttnPerturbation::PagPrefix { prefix_len: p });
+                        let shared = [
+                            AttentionOp::attend_bhsd_pag(&query, &k, &v, scale, p, mask, policy),
+                            AttentionOp::attend_bhsd(&query, &k, &v, scale, mask, perturbed),
+                            AttentionOp::attend(
+                                AttnInputs::new(&query, &k, &v).with_mask(mask),
+                                perturbed,
+                            ),
+                        ];
+                        match retired {
+                            Ok(retired) => {
+                                for shared in shared {
+                                    let shared = shared.unwrap();
+                                    assert_eq!(retired.shape(), shared.shape(), "{case}");
+                                    assert_eq!(retired.dtype(), shared.dtype(), "{case}");
+                                    assert!(
+                                        mlx_rs::ops::array_eq(&retired, &shared, false)
+                                            .unwrap()
+                                            .item::<bool>(),
+                                        "{case}"
+                                    );
+                                }
+                            }
+                            Err(_) => assert!(shared.iter().all(Result::is_err), "{case}"),
+                        }
+                    }
+                }
+            }
+        }
+
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED attention::pag_rows_tests::shared_pag_rows_are_bit_identical_to_the_retired_pag_prefix_split"
+        );
     }
 }

@@ -77,6 +77,12 @@ impl FluxVariant {
         matches!(self, Self::Dev)
     }
 
+    /// NAG on every FLUX.1 route: schnell reads no guidance and dev's is the distilled embedding, so
+    /// neither runs classifier-free guidance.
+    pub const fn nag_capability() -> mlx_gen::gen_core::NagCapability {
+        gen_core_family::flux_embedded_nag_capability(gen_core_family::FLUX1_NAG_WORKSPACE)
+    }
+
     pub fn pag_capability(self) -> mlx_gen::gen_core::PagCapability {
         let (default_stop, recommended_scale) = match self {
             Self::Schnell => (0.75, 1.2),
@@ -146,7 +152,8 @@ impl FluxVariant {
                 denoiser: ModelBinding::family_model(
                     FamilyModelSpec::new("flux1_mmdit")
                         .with_low_res_start()
-                        .with_pag(self.pag_capability()),
+                        .with_pag(self.pag_capability())
+                        .with_nag(Self::nag_capability()),
                 ),
                 latent_codec: LatentCodecDeclaration {
                     codec_id: Some("flux1_ae"),

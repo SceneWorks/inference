@@ -78,6 +78,7 @@ fn real_weight_edit() {
         cancel: CancelFlag::new(),
         preview: PreviewSink::default(),
         pag: None,
+        nag: None,
     };
 
     let mut noop = |_p: Progress| {};
@@ -208,6 +209,7 @@ fn high_res_edit_avoids_i32_overflow() {
         cancel: CancelFlag::new(),
         preview: PreviewSink::default(),
         pag: None,
+        nag: None,
     };
     let mut noop = |_p: Progress| {};
 
@@ -278,6 +280,7 @@ fn lightning_edit_4steps() {
         cancel: CancelFlag::new(),
         preview: PreviewSink::default(),
         pag: None,
+        nag: None,
     };
     let mut noop = |_p: Progress| {};
 

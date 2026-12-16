@@ -132,7 +132,8 @@ pub(crate) fn route_distilled_for_target(cuda_target: bool) -> gen_core::RouteRe
                 gen_core::FamilyDriverSpec::new(crate::pipeline::flux3_driver_support(
                     "candle_flux3_flow_map",
                 ))
-                .with_pag(gen_core_flux3::flux3_pag_capability(true)),
+                .with_pag(gen_core_flux3::flux3_pag_capability(true))
+                .with_nag(gen_core_flux3::flux3_nag_capability(true)),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("flux3_ae"),
@@ -259,7 +260,8 @@ pub(crate) fn route_base_for_target(cuda_target: bool) -> gen_core::RouteRecord 
         gen_core::FamilyDriverSpec::new(crate::pipeline::flux3_driver_support(
             "candle_flux3_base_euler",
         ))
-        .with_pag(gen_core_flux3::flux3_pag_capability(false)),
+        .with_pag(gen_core_flux3::flux3_pag_capability(false))
+        .with_nag(gen_core_flux3::flux3_nag_capability(false)),
     );
     route.structure.memory_contract =
         Some(crate::memory_strategy::memory_contract_spec(BASE_MODEL_ID));
@@ -695,8 +697,7 @@ impl Flux3Klein {
             |progress|self.effective_params(req,progress),
             |te:&Flux3TextEncoder,params:GenerationParams| ->Result<(TextConditioning,Option<TextConditioning>,GenerationParams)> {
                 let text=te.encode(&params.prompt)?;
-                let encode_neg=gen_core_flux3::base_requires_negative_prompt(params.guidance,params.pag.as_ref());
-                let negative=if encode_neg{Some(te.encode(&params.negative_prompt)?)}else{None};
+                let negative=params.negative_caption().map(|caption|te.encode(caption)).transpose()?;
                 Ok((text,negative,params))
             },
             encoder_materialization_boundary(|| sync_device(&self.device)),
@@ -818,15 +819,10 @@ impl Flux3Klein {
              params: GenerationParams|
              -> Result<(TextConditioning, Option<TextConditioning>, GenerationParams)> {
                 let text = te.encode(&params.prompt)?;
-                let encode_neg = gen_core_flux3::base_requires_negative_prompt(
-                    params.guidance,
-                    params.pag.as_ref(),
-                );
-                let negative = if encode_neg {
-                    Some(te.encode(&params.negative_prompt)?)
-                } else {
-                    None
-                };
+                let negative = params
+                    .negative_caption()
+                    .map(|caption| te.encode(caption))
+                    .transpose()?;
                 Ok((text, negative, params))
             },
             encoder_materialization_boundary(|| sync_device(&self.device)),
@@ -903,6 +899,11 @@ impl Flux3Klein {
             .capabilities
             .resolve_pag(self.descriptor.id, req)?
             .map(|p| p.execution_report(resolved_steps));
+        let nag_report = self
+            .descriptor
+            .capabilities
+            .resolve_nag(req)?
+            .map(|nag| nag.execution_report(resolved_steps));
         checked_completion(
             &req.cancel,
             GenerationReport {
@@ -911,7 +912,7 @@ impl Flux3Klein {
                 warnings: Vec::new(),
                 prefix_kv_cache: None,
                 pag: pag_report,
-                nag: None,
+                nag: nag_report,
                 low_res_start: None,
                 chained_denoise: None,
                 step_cache: None,
@@ -1791,5 +1792,46 @@ mod tests {
         assert_eq!(base.default_layers, vec![19]);
         assert_eq!((base.default_start, base.default_stop), (0.0, 1.0));
         assert_eq!((base.recommended_scale, base.max_scale), (1.5, 15.0));
+    }
+
+    #[test]
+    fn descriptors_advertise_flux3_nag_on_both_routes() {
+        for (desc, flow_map) in [(descriptor(), true), (descriptor_base(), false)] {
+            assert_eq!(
+                desc.capabilities.nag,
+                Some(gen_core_flux3::flux3_nag_capability(flow_map)),
+                "{}",
+                desc.id
+            );
+        }
+        let nag = gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let req = |guidance: Option<f32>| GenerationRequest {
+            prompt: "a fox".into(),
+            width: 512,
+            height: 512,
+            guidance,
+            features: gen_core::FeatureParams {
+                nag: Some(nag.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // The flow map runs NAG as is; base needs CFG off.
+        let distilled = descriptor();
+        assert!(distilled
+            .capabilities
+            .resolve_nag(&req(None))
+            .unwrap()
+            .is_some());
+        let base = descriptor_base();
+        assert!(base.capabilities.resolve_nag(&req(None)).is_err());
+        assert!(base
+            .capabilities
+            .resolve_nag(&req(Some(1.0)))
+            .unwrap()
+            .is_some());
     }
 }

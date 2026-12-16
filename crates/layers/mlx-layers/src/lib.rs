@@ -23,6 +23,8 @@ pub mod int8_gemm;
 pub mod kernel_trace;
 pub mod llm_projection;
 pub mod mlp;
+#[cfg(test)]
+pub(crate) mod model_inference_device;
 mod nag;
 pub mod norm;
 pub mod op_mode;

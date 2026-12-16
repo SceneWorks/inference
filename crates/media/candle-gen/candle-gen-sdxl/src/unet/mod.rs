@@ -100,6 +100,7 @@ fn layer_norm_to_device(norm: &mut nn::LayerNorm, device: &Device) -> Result<()>
 pub use controlnet::{ControlNet, ControlNetConfig, ControlResiduals};
 // The canonical SDXL UNet sub-config, shared by the InstantID UNet loader (sc-5491) and the Kolors
 // IP-Adapter provider (sc-5488), which loads the SDXL-family Kolors UNet into this vendored stack.
+pub use attention::{cross_nag_layout, NagText};
 pub use controlnet::sdxl_unet_config;
 pub use unet_2d::{BlockConfig, UNet2DConditionModel, UNet2DConditionModelConfig};
 pub use vae_encode::VaeMomentsEncoder;

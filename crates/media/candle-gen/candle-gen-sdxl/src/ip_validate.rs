@@ -199,6 +199,7 @@ fn real_weight_ip_adapter() {
         // Inert: this harness validates the render, not the preview stream — sc-16954 covers that in
         // `tests/preview_real_weights.rs`.
         preview: candle_gen::gen_core::PreviewSink::default(),
+        nag: None,
     };
 
     let mut noop = |_p: Progress| {};

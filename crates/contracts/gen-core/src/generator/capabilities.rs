@@ -455,6 +455,9 @@ pub struct Capabilities {
     pub pag: Option<crate::PagCapability>,
     /// Support and effective CFG policy for normalized attention guidance.
     pub nag: Option<crate::NagCapability>,
+    /// The provider's per-request default guidance for a sampler or variant whose default differs
+    /// from [`Self::nag`]'s route default. [`Self::resolve_nag`] applies it.
+    pub nag_selected_default: Option<crate::nag::NagSelectedDefault>,
     /// Whether this model route honours [`crate::FeatureParams::phases`] multi-phase denoise
     /// (SW-6938). `Default` is `false`, and the shared floor refuses any `Some` `phases` on a
     /// non-supporting route with [`Error::Unsupported`] rather than letting a provider silently
@@ -777,8 +780,16 @@ impl Capabilities {
             .map(|phase| phase.guidance)
             .collect();
         let pag_active = req.effective_pag()?.is_some_and(|pag| pag.scale > 0.0);
+        // A sampler or variant with its own default (a distilled few-step recipe) replaces the
+        // route default, from the provider's own resolution.
+        let capability = self.nag.map(|capability| {
+            capability.with_selected_default(
+                self.nag_selected_default
+                    .and_then(|selected| selected.resolve(req)),
+            )
+        });
         crate::resolve_nag_guided(
-            self.nag.as_ref(),
+            capability.as_ref(),
             Some(config),
             req.guidance,
             // The support gate refuses a `true_cfg` the route does not read. Until then it must not

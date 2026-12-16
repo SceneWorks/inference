@@ -1,0 +1,75 @@
+// Verbatim retired private PAG split (SW-F405): crates/media/candle-gen/candle-gen-flux3/src/nn.rs::packed_attention_pag at eda8faec9c^.
+/// Perturbed-attention guidance over FLUX 3 packed `[1, H, L, D]` tokens:
+/// for each sample `s` with `bounds[s] = (start, end)` and `image_placements[s] = (start, img_end)`,
+/// `Q_image` (`start..img_end`) receives `V_image` directly, while any `[image_cond, text]` suffix
+/// (`img_end..end`) runs normal SDPA over the full sample `(K[start..end], V[start..end])`.
+///
+/// The perturbed image rows lead each sample, so they are the shared
+/// [`AttnPerturbation::PagPrefix`] with an empty attended prefix (every row takes its own `V`).
+pub fn packed_attention_pag(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    bounds: &[(usize, usize)],
+    image_placements: &[(usize, usize)],
+    compute: DType,
+) -> Result<Tensor> {
+    let (_, h, l, d) = q.dims4()?;
+    let kernel = DType::F32;
+    let prep = |a: &Tensor| -> Result<Tensor> { Ok(to(&to(a, compute)?, kernel)?.contiguous()?) };
+    let (q, k, v) = (prep(q)?, prep(k)?, prep(v)?);
+    let scale = 1.0 / (d as f64).sqrt();
+    let slice = |a: &Tensor, a_start: usize, a_end: usize| -> Result<Tensor> {
+        if a_start == 0 && a_end == l {
+            Ok(a.clone())
+        } else {
+            Ok(a.narrow(2, a_start, a_end - a_start)?.contiguous()?)
+        }
+    };
+    let mut chunks = Vec::with_capacity(bounds.len());
+    for (&(start, end), &(img_start, img_end)) in bounds.iter().zip(image_placements) {
+        if end <= start {
+            continue;
+        }
+        debug_assert_eq!(img_start, start);
+        let img_len = img_end - start;
+        let out_img = AttentionOp::attend(
+            AttnInputs::new(
+                &slice(&q, start, img_end)?,
+                &slice(&k, start, img_end)?,
+                &slice(&v, start, img_end)?,
+            ),
+            AttnPolicy::dense().with_perturbation(AttnPerturbation::PagPrefix { prefix_len: 0 }),
+        )?;
+        let out_img = to(&out_img, compute)?
+            .transpose(1, 2)?
+            .reshape((img_len, h * d))?;
+        if end > img_end {
+            let q_suffix = slice(&q, img_end, end)?;
+            let k_sample = slice(&k, start, end)?;
+            let v_sample = slice(&v, start, end)?;
+            let out_suffix = candle_gen::sdpa_budgeted_bhsd(
+                &q_suffix,
+                &k_sample,
+                &v_sample,
+                scale,
+                None,
+                softmax_last_dim,
+                active_attention_budget(),
+            )?;
+            let out_suffix = to(&out_suffix, compute)?
+                .transpose(1, 2)?
+                .reshape((end - img_end, h * d))?;
+            chunks.push(Tensor::cat(&[&out_img, &out_suffix], 0)?);
+        } else {
+            chunks.push(out_img);
+        }
+    }
+    match chunks.len() {
+        0 => Err(Error::Msg(
+            "flux3: packed attention over no tokens (every sample bound is empty)".into(),
+        )),
+        1 => Ok(chunks.pop().expect("one chunk")),
+        _ => Ok(Tensor::cat(&chunks, 0)?),
+    }
+}

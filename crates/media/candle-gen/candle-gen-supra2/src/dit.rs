@@ -12,8 +12,48 @@ use candle_gen::candle_layers::adapt::AdaptLinear;
 use candle_gen::{CandleError as Error, Result};
 use gen_core_checkpoint::supra2::Supra2Config;
 use gen_model_supra2::{
-    run_block_parts_with_sdpa, SupraBlockParts, SupraDit as GenericSupraDit, SupraDitParts,
+    run_block_parts_with_sdpa_nag, SupraBlockParts, SupraDit as GenericSupraDit, SupraDitParts,
+    SupraNagText,
 };
+
+/// The NAG negative text of a Supra2 render: the Flan-T5 context of the NAG negative prompt
+/// `[1, M, ctx_dim]`, its additive key mask `[1, 1, 1, M]`, and the resolved controls. Bound on
+/// every block's text cross-attention by [`SupraDit::forward_nag`].
+#[derive(Clone, Debug)]
+pub struct Supra2Nag {
+    context: Tensor,
+    mask: Tensor,
+    config: candle_gen::gen_core::NagConfig,
+}
+
+impl Supra2Nag {
+    pub fn new(context: Tensor, mask: Tensor, config: candle_gen::gen_core::NagConfig) -> Self {
+        Self {
+            context,
+            mask,
+            config,
+        }
+    }
+
+    pub fn config(&self) -> &candle_gen::gen_core::NagConfig {
+        &self.config
+    }
+
+    /// The shared graph's view, with the request-scoped attention budget in the plan.
+    fn text(&self) -> SupraNagText<'_, Tensor> {
+        let budget = REQUEST_ATTN_SCORES_BUDGET
+            .get()
+            .unwrap_or(candle_gen::ATTN_SCORES_BUDGET);
+        SupraNagText {
+            context: &self.context,
+            mask: &self.mask,
+            config: &self.config,
+            plan: candle_gen::gen_core::attention_budget::AttentionPlan::budgeted(
+                candle_gen::attention::attention_budget_from_usize(budget),
+            ),
+        }
+    }
+}
 
 thread_local! {
     static REQUEST_ATTN_SCORES_BUDGET: std::cell::Cell<Option<usize>> =
@@ -307,15 +347,29 @@ impl SupraDit {
         ctx: &Tensor,
         mask: &Tensor,
     ) -> Result<Tensor> {
+        self.forward_nag(z, t_features, ctx, mask, None)
+    }
+
+    /// [`Self::forward`] with the NAG negative text bound on every block's text cross-attention.
+    pub fn forward_nag(
+        &self,
+        z: &Tensor,
+        t_features: &Tensor,
+        ctx: &Tensor,
+        mask: &Tensor,
+        nag: Option<&Supra2Nag>,
+    ) -> Result<Tensor> {
+        let nag = nag.map(Supra2Nag::text);
         if let Some(streamed) = &self.streamed {
             let cancel = candle_gen::gen_core::CancelFlag::new();
             let config = candle_gen::block_stack::BlockStackConfig::windowed(streamed.window_size);
-            return __model_proof_output!(self.inner.forward_with_blocks(
+            return __model_proof_output!(self.inner.forward_with_blocks_nag(
                 z,
                 t_features,
                 ctx,
                 mask,
-                |x, cond, ctx, mask| {
+                nag,
+                |x, cond, ctx, mask, nag| {
                     let (out, _diag) = candle_gen::block_stack::run_streamed(
                         &streamed.stack,
                         &streamed.device,
@@ -333,7 +387,7 @@ impl SupraDit {
                         },
                         |vb, idx| load_block_from_vb(vb, idx, &streamed.config),
                         |block, cur_x, _kv, _ctx| {
-                            run_block_parts_with_sdpa(
+                            run_block_parts_with_sdpa_nag(
                                 &CandleLayerBackend,
                                 block,
                                 streamed.config.num_heads,
@@ -341,6 +395,7 @@ impl SupraDit {
                                 cond,
                                 ctx,
                                 mask,
+                                nag,
                                 &mut budgeted_or_default_sdpa,
                             )
                         },
@@ -350,15 +405,16 @@ impl SupraDit {
             ));
         }
         if REQUEST_ATTN_SCORES_BUDGET.get().is_some() {
-            __model_proof_output!(self.inner.forward_with_sdpa(
+            __model_proof_output!(self.inner.forward_with_sdpa_nag(
                 z,
                 t_features,
                 ctx,
                 mask,
+                nag,
                 budgeted_or_default_sdpa
             ))
         } else {
-            __model_proof_output!(self.inner.forward(z, t_features, ctx, mask))
+            __model_proof_output!(self.inner.forward_nag(z, t_features, ctx, mask, nag))
         }
     }
 
@@ -551,5 +607,215 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED dit::tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity");
+    }
+
+    fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
+        (a - b)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap()
+    }
+
+    /// NAG on the committed miniature Supra2 DiT: one block against a two-branch oracle driven
+    /// through the same block math (self-attention, AdaLN and MLP untouched; the negative context's
+    /// padded key never matters), NAG off is the ordinary block, and on the trunk a negative caption
+    /// equal to the positive one is the unguided velocity while the streamed, budget-chunked forward
+    /// guides exactly like the resident one.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_guides_only_the_text_cross_attention() {
+        use gen_backend::LayerBackend;
+        let dev = Device::Cpu;
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../mlx-gen/mlx-gen-supra2/tests/fixtures/tiny_dit_parity.safetensors");
+        let all = candle_gen::candle_core::safetensors::load(&fixture, &dev).unwrap();
+        let mut weights = std::collections::HashMap::new();
+        for (k, v) in &all {
+            if let Some(name) = k.strip_prefix("w.") {
+                weights.insert(name.to_string(), v.clone());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("supra2_tiny_dit.safetensors");
+        candle_gen::candle_core::safetensors::save(&weights, &path).unwrap();
+        let cfg = Supra2Config {
+            latent_channels: 4,
+            latent_size: 16,
+            patch: 2,
+            d_model: 32,
+            depth: 2,
+            num_heads: 2,
+            mlp_hidden: 128,
+            ctx_dim: 24,
+            ctx_len: 8,
+            freq_dim: 256,
+        };
+        // alpha = 1 with a tau that never clips: guided = (1 + phi) * positive - phi * negative.
+        let config = candle_gen::gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            phi: 0.5,
+            tau: 20.0,
+            alpha: 1.0,
+        };
+        let plan = candle_gen::gen_core::attention_budget::AttentionPlan::UNBOUNDED;
+
+        // One block, against the two-branch oracle.
+        let vb = candle_gen::mmap_var_builder(std::slice::from_ref(&path), CandleDType::F32, &dev)
+            .unwrap();
+        let parts = load_block_from_vb(&vb, 0, &cfg).unwrap();
+        let b = CandleLayerBackend;
+        let d = cfg.d_model;
+        let tokens = cfg.num_tokens();
+        let x = Tensor::randn(0f32, 0.5, (2, tokens, d), &dev).unwrap();
+        let c = Tensor::randn(0f32, 0.5, (2, d), &dev).unwrap();
+        let ctx = Tensor::randn(0f32, 0.5, (2, cfg.ctx_len, d), &dev).unwrap();
+        let mask01 = all["in.mask"]
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let mask = SupraDit::additive_mask(&mask01, 2, cfg.ctx_len, &dev).unwrap();
+        let negative = Tensor::randn(0f32, 0.5, (2, 5, d), &dev).unwrap();
+        let negative_mask =
+            SupraDit::additive_mask(&[1.0, 1.0, 0.0, 1.0, 1.0].repeat(2), 2, 5, &dev).unwrap();
+        let heads = cfg.num_heads;
+        let block_nag = |context: &Tensor| {
+            run_block_parts_with_sdpa_nag(
+                &b,
+                &parts,
+                heads,
+                &x,
+                &c,
+                &ctx,
+                &mask,
+                Some(gen_model_supra2::SupraBlockNag {
+                    context,
+                    mask: &negative_mask,
+                    config: &config,
+                    plan,
+                }),
+                &mut budgeted_or_default_sdpa,
+            )
+        };
+        let guided = __model_proof_output!(block_nag(&negative)).unwrap();
+        let [kn, vn] = b
+            .split_kv(&b.apply_linear(&parts.kv, &negative).unwrap(), heads)
+            .unwrap();
+        let oracle = gen_model_supra2::run_block_parts_with_sdpa(
+            &b,
+            &parts,
+            heads,
+            &x,
+            &c,
+            &ctx,
+            &mask,
+            &mut |q, k, v, m| match m {
+                None => budgeted_or_default_sdpa(q, k, v, None),
+                Some(m) => {
+                    let positive = budgeted_or_default_sdpa(q, k, v, Some(m))?;
+                    let negative = budgeted_or_default_sdpa(q, &kn, &vn, Some(&negative_mask))?;
+                    Ok(((positive * 1.5)? - (negative * 0.5)?)?)
+                }
+            },
+        )
+        .unwrap();
+        assert!(max_abs_diff(&guided, &oracle) < 1e-4, "two-branch oracle");
+        let unguided = gen_model_supra2::run_block_parts_with_sdpa(
+            &b,
+            &parts,
+            heads,
+            &x,
+            &c,
+            &ctx,
+            &mask,
+            &mut budgeted_or_default_sdpa,
+        )
+        .unwrap();
+        assert!(
+            max_abs_diff(&guided, &unguided) > 1e-3,
+            "NAG moves the block"
+        );
+        let off = run_block_parts_with_sdpa_nag(
+            &b,
+            &parts,
+            heads,
+            &x,
+            &c,
+            &ctx,
+            &mask,
+            None,
+            &mut budgeted_or_default_sdpa,
+        )
+        .unwrap();
+        assert_eq!(max_abs_diff(&off, &unguided), 0.0, "NAG off");
+        let mut padded = negative.to_vec3::<f32>().unwrap();
+        for row in &mut padded {
+            for value in &mut row[2] {
+                *value += 25.0;
+            }
+        }
+        let padded = Tensor::new(padded, &dev).unwrap();
+        assert!(
+            max_abs_diff(&block_nag(&padded).unwrap(), &guided) < 1e-5,
+            "padded negative key"
+        );
+
+        // The trunk.
+        let resident = SupraDit::load(&path, &cfg, &dev).unwrap();
+        let streamed = SupraDit::load_streamed(&path, &cfg, &dev, 1).unwrap();
+        let z = &all["in.z"];
+        let t_vals = all["in.t"].to_vec1::<f32>().unwrap();
+        let t_feat = resident.timestep_features(&t_vals).unwrap();
+        let raw_ctx = &all["in.ctx"];
+        let unguided = resident.forward(z, &t_feat, raw_ctx, &mask).unwrap();
+        assert_eq!(
+            max_abs_diff(
+                &resident
+                    .forward_nag(z, &t_feat, raw_ctx, &mask, None)
+                    .unwrap(),
+                &unguided
+            ),
+            0.0
+        );
+        let negative_ctx = Tensor::randn(0f32, 0.5, (1, 6, cfg.ctx_dim), &dev).unwrap();
+        let negative_ctx_mask =
+            SupraDit::additive_mask(&[1.0, 1.0, 1.0, 1.0, 0.0, 0.0], 1, 6, &dev).unwrap();
+        let nag = Supra2Nag::new(negative_ctx, negative_ctx_mask, config.clone());
+        let on =
+            __model_proof_output!(resident.forward_nag(z, &t_feat, raw_ctx, &mask, Some(&nag)))
+                .unwrap();
+        assert!(max_abs_diff(&on, &unguided) > 1e-4, "NAG moves the trunk");
+        let streamed_on = with_attention_budget(Some(32), || {
+            streamed.forward_nag(z, &t_feat, raw_ctx, &mask, Some(&nag))
+        })
+        .unwrap();
+        assert!(
+            max_abs_diff(&streamed_on, &on) < 1e-5,
+            "streamed + budget-chunked NAG"
+        );
+        let neutral = Supra2Nag::new(
+            raw_ctx.narrow(0, 0, 1).unwrap(),
+            SupraDit::additive_mask(&mask01[..cfg.ctx_len], 1, cfg.ctx_len, &dev).unwrap(),
+            config,
+        );
+        let neutral_on = resident
+            .forward_nag(z, &t_feat, raw_ctx, &mask, Some(&neutral))
+            .unwrap();
+        assert!(
+            max_abs_diff(
+                &neutral_on.narrow(0, 0, 1).unwrap(),
+                &unguided.narrow(0, 0, 1).unwrap()
+            ) < 1e-4,
+            "neutral negative"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED dit::tests::nag_guides_only_the_text_cross_attention"
+        );
     }
 }
