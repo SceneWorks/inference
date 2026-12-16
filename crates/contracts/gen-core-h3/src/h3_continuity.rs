@@ -1666,6 +1666,17 @@ mod tests {
         let neutral = capture(&mut req, shape);
         assert_eq!(ordinary.digest(), neutral.digest());
 
+        let mut front_only = request(continue_from(ordinary.clone(), 0));
+        front_only.extensions.h3_mut().protection = Some(Box::new(H3Protection {
+            front: Some(H3SceneAnchor {
+                frame: H3SceneFrame::Origin,
+                start_step: 0,
+            }),
+            ..Default::default()
+        }));
+        let front_only = capture(&mut front_only, shape);
+        assert!(front_only.metadata().scene.is_none());
+
         let mut anchor_only = GenerationRequest {
             conditioning: vec![Conditioning::GuideClip {
                 frames: vec![gen_core::Image {

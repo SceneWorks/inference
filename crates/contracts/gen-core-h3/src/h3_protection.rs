@@ -188,6 +188,15 @@ impl H3ProtectionPlan {
         self.options.scene == H3SceneSource::Reset
     }
 
+    pub(crate) fn establishes_scene_lineage(&self) -> bool {
+        self.options.scene != H3SceneSource::Inherit
+            || self.options.trailing.is_some()
+            || self
+                .options
+                .front
+                .is_some_and(|anchor| anchor.frame == H3SceneFrame::Tail)
+    }
+
     pub fn front(&self, step: usize) -> Option<&[f32]> {
         self.active_anchor(self.options.front, step)
     }
