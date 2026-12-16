@@ -57,6 +57,29 @@ fn compute_dtype(precision: Precision) -> Dtype {
     }
 }
 
+fn vae_kl_config(vae: &VaeConfig, precision: Precision) -> Kl2dConfig {
+    let mut kl_cfg = Kl2dConfig::kl2d_16ch(
+        "kandinsky_imagesr_2_vae",
+        vae.scaling_factor,
+        vae.effective_shift_factor(),
+    )
+    .with_load_encoder(true)
+    .with_load_decoder(true)
+    .with_key_dialect(Kl2dKeyDialect::Diffusers)
+    .with_quant_convs(Kl2dOptionalLayer::Disabled, Kl2dOptionalLayer::Disabled)
+    .with_block_out_channels(vae.block_out_channels.iter().map(|&c| c as i32).collect())
+    .with_layers_per_block(vae.layers_per_block)
+    .with_norm(vae.norm_num_groups as i32, 1e-6)
+    .with_latent_channels(vae.latent_channels as i32);
+    kl_cfg.compute_dtype = match precision {
+        Precision::Fp32 => Kl2dComputeDtype::ForceF32,
+        // Keep BF16 weights and cast FP32 inputs (including FP32 corrected latents) to weight
+        // dtype during encode/decode, promoting outputs back to Float32.
+        Precision::Bf16 => Kl2dComputeDtype::WeightDtypeOutputF32,
+    };
+    kl_cfg
+}
+
 /// Identity + capabilities, constructible without weights.
 pub fn descriptor() -> TransformDescriptor {
     TransformDescriptor {
@@ -161,30 +184,7 @@ impl KandinskyImageSR {
         drop(tx_weights);
 
         let vae_weights = Weights::from_file(&resources.vae_weights_path)?;
-        let mut kl_cfg = Kl2dConfig::kl2d_16ch(
-            "kandinsky_imagesr_2_vae",
-            resources.vae.scaling_factor,
-            resources.vae.effective_shift_factor(),
-        )
-        .with_load_encoder(true)
-        .with_load_decoder(true)
-        .with_key_dialect(Kl2dKeyDialect::Diffusers)
-        .with_quant_convs(Kl2dOptionalLayer::Disabled, Kl2dOptionalLayer::Disabled)
-        .with_block_out_channels(
-            resources
-                .vae
-                .block_out_channels
-                .iter()
-                .map(|&c| c as i32)
-                .collect(),
-        )
-        .with_layers_per_block(resources.vae.layers_per_block)
-        .with_norm(resources.vae.norm_num_groups as i32, 1e-6)
-        .with_latent_channels(resources.vae.latent_channels as i32);
-        kl_cfg.compute_dtype = match spec.precision {
-            Precision::Fp32 => Kl2dComputeDtype::ForceF32,
-            Precision::Bf16 => Kl2dComputeDtype::Native,
-        };
+        let kl_cfg = vae_kl_config(&resources.vae, spec.precision);
         let vae = AutoencoderKl2d::from_weights(&vae_weights, kl_cfg)?;
         drop(vae_weights);
 
@@ -298,6 +298,8 @@ impl KandinskyImageSR {
         }
 
         // 5. VAE decode (`AutoencoderKl2d::decode_nchw` divides by `scaling_factor`, `shift = 0.0`).
+        // With `Kl2dComputeDtype::WeightDtypeOutputF32` under `Precision::Bf16`, `decode_nchw`
+        // casts FP32 `corrected` to BF16, runs the decoder in BF16, and promotes outputs to FP32.
         let decoded = self
             .vae
             .decode_nchw(&corrected, &NoopKl2dHooks)?
@@ -452,5 +454,34 @@ mod tests {
 
         let missing = LoadSpec::new(WeightsSource::Dir("/kandinsky-not-on-disk".into()));
         assert!(KandinskyImageSR::load(&missing).is_err());
+    }
+
+    #[test]
+    fn vae_kl_config_selects_weight_dtype_output_f32_for_bf16() {
+        let vae_cfg = VaeConfig::from_json_str(
+            r#"{
+                "act_fn": "silu",
+                "block_out_channels": [128, 256, 512, 512],
+                "in_channels": 3,
+                "out_channels": 3,
+                "latent_channels": 16,
+                "layers_per_block": 2,
+                "norm_num_groups": 32,
+                "scaling_factor": 0.3611,
+                "shift_factor": 0.1159,
+                "use_quant_conv": false,
+                "use_post_quant_conv": false
+            }"#,
+        )
+        .expect("valid Kandinsky ImageSR VAE config");
+
+        let bf16 = vae_kl_config(&vae_cfg, Precision::Bf16);
+        assert_eq!(bf16.compute_dtype, Kl2dComputeDtype::WeightDtypeOutputF32);
+        assert_eq!(bf16.scaling_factor, 0.3611);
+        assert_eq!(bf16.shift_factor, 0.0);
+        assert_eq!(bf16.latent_channels, 16);
+
+        let fp32 = vae_kl_config(&vae_cfg, Precision::Fp32);
+        assert_eq!(fp32.compute_dtype, Kl2dComputeDtype::ForceF32);
     }
 }

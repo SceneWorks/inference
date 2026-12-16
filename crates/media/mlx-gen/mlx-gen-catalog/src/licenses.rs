@@ -947,9 +947,9 @@ mod tests {
         // sc-24213: `supra2_img` registers with its own complete row (80 / 70).
         // SW-7090: `minimax_h3_image` registers with its own complete row (81 / 71).
         // SW-6982: `instantid` joins as a registered MLX generator (82 / 72).
-        // SW-7278: `kandinsky_imagesr_2` transform registers with its own complete row (72 / 68).
-        assert_eq!(registered.len(), 72, "registered ids: {registered:?}");
-        assert_eq!(mapped.len(), 68);
+        // SW-7278: `kandinsky_imagesr_2` transform registers with its own complete row (73 / 69).
+        assert_eq!(registered.len(), 73, "registered ids: {registered:?}");
+        assert_eq!(mapped.len(), 69);
         assert_eq!(pinned.len(), IDS_WITHOUT_A_RESOLVABLE_COMPONENT.len());
         assert_eq!(pinned.len(), 4);
 
@@ -1016,7 +1016,7 @@ mod tests {
         );
         assert_eq!(
             mapped.difference(&incomplete).count(),
-            33,
+            34,
             "the complete ids are the mapped ids minus the pinned-incomplete ones \
              (qwen_image_2_1 joined the complete set in sc-24108, iris_3b in sc-25679, \
              iris_3b_restore in sc-25683, iris_3b_depth in sc-25687, qwen_image_2_1_turbo in \

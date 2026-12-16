@@ -1902,9 +1902,9 @@ mod tests {
         // sc-24213 adds `supra2_img` (its own complete row): 80 / 70.
         // SW-7090 adds `minimax_h3_image` (a generator with its own complete row): 81 / 71.
         // SW-6982 adds `instantid` (a generator with its own component row): 82 / 72.
-        // SW-7278 adds `kandinsky_imagesr_2` (a transform with its own complete row): 72 / 68.
-        assert_eq!(distinct.len(), 72);
-        assert_eq!(super::MLX_MEDIA_PROVIDER_COMPONENTS.len(), 68);
+        // SW-7278 adds `kandinsky_imagesr_2` (a transform with its own complete row): 73 / 69.
+        assert_eq!(distinct.len(), 73);
+        assert_eq!(super::MLX_MEDIA_PROVIDER_COMPONENTS.len(), 69);
     }
 
     /// Every shipped generator that advertises [`ConditioningKind::Control`] must also say **which**
