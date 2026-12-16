@@ -311,9 +311,15 @@ pub(crate) fn plan_layout(
     }
     let geometry = *geometry;
     geometry.validate()?;
-    if req.count != 1 || req.fps.is_some_and(|fps| fps != H3_CONTINUITY_FPS) {
-        return Err(invalid("native carry requires one video at 24 fps"));
+    if req.fps.is_some_and(|fps| fps != H3_CONTINUITY_FPS) {
+        return Err(invalid("native carry requires 24 fps"));
     }
+    crate::h3_memory::validate_request_geometry(
+        geometry.width,
+        geometry.height,
+        geometry.frames as u64,
+        req.count,
+    )?;
     if (options.input.is_some() || options.end.is_some())
         && req.conditioning.iter().any(|entry| {
             matches!(
@@ -365,6 +371,12 @@ fn validate_source(
     checkpoint: H3Checkpoint,
 ) -> Result<()> {
     let source = state.metadata();
+    crate::h3_memory::validate_request_geometry(
+        source.geometry.width,
+        source.geometry.height,
+        source.geometry.frames as u64,
+        1,
+    )?;
     geometry.frames = source.geometry.frames;
     if source.geometry != geometry {
         return Err(invalid(
@@ -944,6 +956,33 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("17 frames"));
+    }
+
+    #[test]
+    fn an_ordinary_guide_still_skips_the_native_carry_path() {
+        let shape = geometry(124, true);
+        let mut req = GenerationRequest::default();
+        req.conditioning.push(Conditioning::GuideClip {
+            frames: vec![gen_core::Image {
+                width: 1,
+                height: 1,
+                pixels: vec![0, 0, 0],
+            }],
+            audio: None,
+            frame_idx: 0,
+            trim_overlap: true,
+        });
+        assert!(
+            prepare_with_weights(&req, &shape, H3Checkpoint::Base, || panic!("weight lookup"))
+                .unwrap()
+                .is_none()
+        );
+        let state = capture(&mut request(H3Continuity::default()), shape);
+        req.extensions.h3_mut().continuity = Some(continue_from(state, 0));
+        let error =
+            prepare_with_weights(&req, &shape, H3Checkpoint::Base, || panic!("weight lookup"))
+                .unwrap_err();
+        assert!(error.to_string().contains("guide trimming"));
     }
 
     #[test]
