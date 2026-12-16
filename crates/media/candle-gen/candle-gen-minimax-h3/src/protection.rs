@@ -236,6 +236,28 @@ mod tests {
             assert!((actual - expected).abs() <= 2.0 * f32::EPSILON);
         }
     }
+    #[test]
+    fn zero_mass_in_either_group_leaves_attention_probabilities_untouched() {
+        let groups = AttentionGroups {
+            ordered: vec![(1..2, true), (2..3, false)],
+            keys: 4,
+        };
+        let input = [0.2f32, 0.0, 0.3, 0.5, 0.1, 0.6, 0.0, 0.3];
+        let rows = Tensor::from_slice(&input, (1, 1, 2, 4), &Device::Cpu).unwrap();
+        for balance in [0.0, 10.0] {
+            let result = groups
+                .redistribute(&rows, balance)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            assert!(result
+                .iter()
+                .zip(input)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+    }
 }
 
 pub(crate) struct TrailingScene {
