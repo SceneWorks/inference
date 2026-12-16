@@ -332,18 +332,20 @@ impl QwenFunControl {
         control: &Image,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Image> {
-        self.generate_with_run(req, control, None, on_progress)
+        self.generate_inner(req, control, None, on_progress)
+            .map(|(image, _)| image)
     }
 
+    /// One image plus the PAG receipt of the denoise that produced it, so the registry wrapper's
+    /// report carries the receipt on both the planned and the unplanned path.
     pub(crate) fn generate_with_run(
         &self,
         req: &QwenFunControlRequest,
         control: &Image,
         run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<Image> {
+    ) -> Result<(Image, Option<candle_gen::gen_core::PagExecutionReport>)> {
         self.generate_inner(req, control, run, on_progress)
-            .map(|(image, _)| image)
     }
 
     fn generate_inner(
