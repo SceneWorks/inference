@@ -5984,6 +5984,10 @@ mod tests {
         let base = staged_tier_dit(&tiers, "q4", 4);
         let reference = base.with_file_name(REFERENCE_DIT_PARTITION);
         stage_component_at(&reference, Some(4));
+        let reference_shard = reference.join("model-00001-of-00001.safetensors");
+        // Fixture staging creates byte-identical empty shards. Give the reference partition its
+        // own bytes before comparing the two content identities.
+        std::fs::write(&reference_shard, b"original reference checkpoint contents").unwrap();
         let spec = LoadSpec::new(WeightsSource::Dir(root))
             .with_quant(Quant::Q4)
             .with_component(crate::tier::DIT_COMPONENT, WeightsSource::Dir(base));
@@ -5996,11 +6000,7 @@ mod tests {
             .unwrap();
         assert_ne!(base_id, reference_id);
 
-        std::fs::write(
-            reference.join("model-00001-of-00001.safetensors"),
-            b"changed reference checkpoint contents",
-        )
-        .unwrap();
+        std::fs::write(&reference_shard, b"changed reference checkpoint contents").unwrap();
         assert_ne!(
             provider
                 .continuity_weights_identity(MiniMaxH3Task::Ref2va)
