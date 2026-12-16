@@ -123,8 +123,8 @@ fn narrow(array: &Array, axis: i32, range: &Range<usize>) -> Result<Array> {
     slice_axis(array, axis, range.start as i32, range.len() as i32)
 }
 
-/// Stable sum of probability-weighted values. Using the weighted sums directly avoids
-/// dividing by the mass of an individual group that may underflow to zero.
+/// Transfer mass within the scene and motion groups and keep an explicit unchanged
+/// result when either group underflows to zero.
 fn redistribute(
     scores: &Array,
     values: &Array,
@@ -158,13 +158,11 @@ fn redistribute(
     let updated_scene = multiply(&pool, &divide(&weighted_scene, &safe_combined)?)?;
     let zero = Array::from_f32(0.0);
     let nonzero_groups = logical_and(&gt(&scene_mass, &zero)?, &gt(&motion_mass, &zero)?)?;
-    let delta = which(
-        &nonzero_groups,
-        &subtract(&updated_scene, &scene_mass)?,
-        &zero,
-    )?;
+    let delta = subtract(&updated_scene, &scene_mass)?;
     let conditional_scene = divide(&scene_value, &maximum(&scene_mass, &floor)?)?;
     let conditional_motion = divide(&motion_value, &maximum(&motion_mass, &floor)?)?;
     let correction = multiply(&delta, &subtract(&conditional_scene, &conditional_motion)?)?;
-    Ok(add(&probs.matmul(values)?, &correction)?)
+    let ordinary = probs.matmul(values)?;
+    let updated = add(&ordinary, &correction)?;
+    Ok(which(&nonzero_groups, &updated, &ordinary)?)
 }

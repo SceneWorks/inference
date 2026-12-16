@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use gen_core_h3::h3_continuity::prepare;
 use gen_core_h3::h3_protection_proof::{summarize_take, write_contact_sheet, write_float_wav};
 use mlx_gen::gen_core::generator::{ExecutionFact, ExecutionIdentity};
-use mlx_gen::gen_core::h3_continuity::{H3CarryInput, H3CarryState, H3Continuity};
+use mlx_gen::gen_core::h3_continuity::{H3CarryInput, H3CarryState, H3Continuity, H3EndAnchor};
 use mlx_gen::gen_core::h3_protection::{
     H3Protection, H3ProtectionAttention, H3SceneAnchor, H3SceneFrame, H3SceneSource,
 };
@@ -287,9 +287,27 @@ fn verify_protection_validation(
         scene: H3SceneSource::Reset,
         ..Default::default()
     }));
+    reset.extensions.h3_mut().continuity.as_mut().unwrap().end = Some(H3EndAnchor {
+        state: parent.state.clone(),
+        frames: OVERLAP,
+        audio_hold_frames: 0,
+    });
     generator
         .validate(&reset)
-        .expect("reset can replace the scene while keeping motion");
+        .expect("reset can replace the scene while keeping the motion and end holds");
+    let source = protected.state.metadata();
+    let reset_plan = prepare(
+        &reset,
+        &source.geometry,
+        H3Checkpoint::Reference,
+        source.weights,
+    )
+    .expect("resolve native reset")
+    .expect("reset has a carry plan");
+    let reset_capture = reset_plan.capture_layout().unwrap();
+    assert_eq!(reset_capture.origin_frame, Some(7));
+    assert_eq!(reset_capture.scene_tail_frame, Some(24));
+    assert_eq!(reset_capture.video_tail, 25..37);
 
     let mut replace = case.request(&capture);
     let options = replace.extensions.h3_mut().protection.as_mut().unwrap();
@@ -489,6 +507,42 @@ fn assert_explicit_attention() {
                     );
                 }
             }
+        }
+    }
+
+    // Scene probability remains positive while every motion score underflows. In particular,
+    // a zero balance cannot discard scene mass when there is no motion group to receive it.
+    let mut keys = vec![0.0_f32; 6 * HEAD_DIM];
+    let mut queries = vec![0.0_f32; 6 * HEAD_DIM];
+    let mut basis = vec![0.0_f32; 6 * HEAD_DIM];
+    for row in 0..6 {
+        queries[row * HEAD_DIM] = 1.0;
+        basis[row * HEAD_DIM + row] = 1.0;
+    }
+    keys[HEAD_DIM] = -1_000.0;
+    keys[2 * HEAD_DIM] = -1_000.0;
+    let q = Array::from_slice(&queries, &[1, 1, 6, HEAD_DIM as i32]);
+    let k = Array::from_slice(&keys, &[1, 1, 6, HEAD_DIM as i32]);
+    let v = Array::from_slice(&basis, &[1, 1, 6, HEAD_DIM as i32]);
+    let mut zero_motion = H3ProtectionAttentionLayout {
+        queries: 3..5,
+        front_keys: Some(0..1),
+        motion_keys: 1..3,
+        trailing_keys: Some(5..6),
+        balance: 1.0,
+    };
+    let base = attend_scene_protection_for_proof(&q, &k, &v, 1.0, &zero_motion, bounded).unwrap();
+    zero_motion.balance = 0.0;
+    let protected =
+        attend_scene_protection_for_proof(&q, &k, &v, 1.0, &zero_motion, bounded).unwrap();
+    let base = base.as_slice::<f32>();
+    let protected = protected.as_slice::<f32>();
+    for query in zero_motion.queries {
+        let offset = query * HEAD_DIM;
+        assert_eq!(&base[offset + 1..offset + 3], &[0.0, 0.0]);
+        assert!(base[offset] > 0.0 && base[offset + 5] > 0.0);
+        for feature in 0..HEAD_DIM {
+            assert!((base[offset + feature] - protected[offset + feature]).abs() <= 1.0e-6);
         }
     }
 }
