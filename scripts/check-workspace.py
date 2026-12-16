@@ -640,6 +640,13 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
         "`mlx_gen::attention::CONSTRAINED_ATTN_SCORES_BUDGET as u32` on mlx; `_const_numbers` "
         "resolves same-crate names only (SW-7439)."
     ),
+    ("sdxl", "SDXL_NAG_SELECTED_DEFAULT"): (
+        "each backend's own sampler surface, not geometry (SW-F405): the selected default is a "
+        "function of the samplers a backend serves. candle serves one CFG-free distilled sampler, "
+        "`lightning` (`lightning_default_guidance`); mlx also serves `lcm` and `hyper`, and reads "
+        "the default from the same `sampling::sampler_route` its resolver uses "
+        "(`nag_selected_default`). Both default those samplers to CFG off (1.0)."
+    ),
     ("sdxl", "SIZE_MULTIPLE"): (
         "8 vs 32, both documented on purpose: candle validates the VAE /8 stride only; mlx "
         "enforces `8 * 2^2 = 32` because its U-Net mirrors exact skip concatenations and an odd "
