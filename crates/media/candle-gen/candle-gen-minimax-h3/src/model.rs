@@ -1808,6 +1808,7 @@ impl MiniMaxH3 {
         )?;
         phase.done();
         drop(curved);
+        model.record_protection_execution();
         if let Some(probe) = terminal_probe {
             self.veda_report.borrow_mut().terminal_telemetry =
                 Some(probe.finish(if self.device.is_cuda() {
@@ -2459,6 +2460,7 @@ impl MiniMaxH3 {
         )?;
         phase.done();
         drop(curved);
+        model.record_protection_execution();
         if let Some(probe) = terminal_probe {
             self.veda_report.borrow_mut().terminal_telemetry =
                 Some(probe.finish(if self.device.is_cuda() {
@@ -3168,20 +3170,6 @@ impl MiniMaxH3 {
             return Ok(None);
         };
         if let Some(protection) = plan.protection() {
-            let delayed_trailing =
-                protection.extra_condition_video_rows() != 0 && protection.trailing(0).is_none();
-            if delayed_trailing
-                && req
-                    .extensions
-                    .h3
-                    .as_ref()
-                    .and_then(|h3| h3.veda.as_ref())
-                    .is_some_and(|veda| veda.enabled)
-            {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{MODEL_ID}: Veda cannot change its sparse layout when a delayed trailing scene starts"
-                )));
-            }
             if protection
                 .attention_blocks()
                 .iter()
@@ -7040,3 +7028,6 @@ mod tests {
 
 #[cfg(test)]
 mod continuity_model_proof;
+
+#[cfg(test)]
+mod protection_model_proof;

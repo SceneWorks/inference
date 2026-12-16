@@ -754,6 +754,9 @@ impl MiniMaxH3Dit {
                         protected.as_ref(),
                     )?,
                 };
+                if let Some(active) = protection.filter(|_| protected.is_some()) {
+                    active.balanced_blocks.set(active.balanced_blocks.get() + 1);
+                }
                 if let Some(observe) = observe.as_mut() {
                     observe(layer, &x)?;
                 }
@@ -1484,6 +1487,12 @@ impl JointDit {
         Ok(())
     }
 
+    pub(crate) fn record_protection_execution(&self) {
+        if let Some(protection) = self.protection.as_ref() {
+            protection.record_execution();
+        }
+    }
+
     /// Attach the request's cancel flag so a cancel or stall stop lands within one layer (or one
     /// attention chunk on the budgeted fallback) instead of at the end of a minutes-long forward.
     pub fn set_cancel(&mut self, cancel: &CancelFlag) {
@@ -1662,11 +1671,15 @@ impl JointVelocity for JointDit {
             self.cancel.as_ref(),
             attention,
         )?;
-        let video = if trailing.is_some() {
+        let has_trailing = trailing.is_some();
+        let video = if has_trailing {
             video.narrow(1, 0, self.layout.video_indices().len())?
         } else {
             video
         };
+        if let Some((protection, inputs)) = self.protection.as_mut().zip(inputs.as_ref()) {
+            protection.record_evaluation(inputs, has_trailing);
+        }
         Ok((video, audio))
     }
 }

@@ -1,5 +1,6 @@
 //! Bounded native attention for latent scene protection.
 
+use std::cell::Cell;
 use std::ops::Range;
 
 use candle_gen::attention::AttentionBudget;
@@ -175,12 +176,15 @@ impl AttentionGroups {
             CandleError::Msg("minimax-h3: protection attention groups are missing".into())
         })?;
         let combined = (&scene + &motion)?;
-        let weighed = ((scene * f64::from(balance))? + motion)?;
-        // A row where both groups underflow to zero remains unmodified. Avoid 0/0 without
-        // introducing an epsilon into any positive eligible probability mass.
-        let denominator = (&weighed + weighed.eq(0f32)?.to_dtype(DType::F32)?)?;
-        let motion_factor = (&combined / &denominator)?;
-        let scene_factor = (&motion_factor * f64::from(balance))?;
+        let weighted = ((&scene * f64::from(balance))? + &motion)?;
+        // A zero-mass group leaves the row unchanged, including at balance zero. Use a
+        // nonzero divisor for that case without adding an epsilon to the positive mass.
+        let active = (scene.gt(0f32)? * motion.gt(0f32)?)?;
+        let ones = weighted.ones_like()?;
+        let denominator = active.where_cond(&weighted, &ones)?;
+        let ratio = (&combined / &denominator)?;
+        let motion_factor = active.where_cond(&ratio, &ones)?;
+        let scene_factor = active.where_cond(&(&ratio * f64::from(balance))?, &ones)?;
         let mut output = Vec::with_capacity(self.ordered.len() * 2 + 1);
         let mut start = 0;
         for (range, is_scene) in &self.ordered {
@@ -249,11 +253,17 @@ pub(crate) struct JointProtection {
     front: Option<Tensor>,
     pub(crate) trailing: Option<TrailingScene>,
     video_sigmas: Vec<f32>,
+    front_evaluations: usize,
+    trailing_evaluations: usize,
+    noised_evaluations: usize,
+    balanced_blocks: Cell<usize>,
 }
 
 pub(crate) struct ProtectedStep {
     pub(crate) video: Tensor,
     pub(crate) classes: Vec<u32>,
+    front_active: bool,
+    noised: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -262,6 +272,7 @@ pub(crate) struct ProtectionAttention<'a> {
     pub(crate) step: usize,
     pub(crate) first_video: usize,
     pub(crate) trailing_start: Option<usize>,
+    pub(crate) balanced_blocks: &'a Cell<usize>,
 }
 
 impl JointProtection {
@@ -303,6 +314,10 @@ impl JointProtection {
             front,
             trailing,
             video_sigmas: video_sigmas.to_vec(),
+            front_evaluations: 0,
+            trailing_evaluations: 0,
+            noised_evaluations: 0,
+            balanced_blocks: Cell::new(0),
         }))
     }
 
@@ -323,6 +338,7 @@ impl JointProtection {
             step: index,
             first_video: original.generated_video_rows()[0] as usize,
             trailing_start: trailing.map(|_| original.seq_len()),
+            balanced_blocks: &self.balanced_blocks,
         }
     }
 
@@ -341,6 +357,7 @@ impl JointProtection {
             .filter(|_| self.plan.front(step.index).is_some());
         let mut classes = layout.row_classes().to_vec();
         let mut replacements = Vec::with_capacity(2);
+        let front_active = front.is_some();
         if let Some(front) = front {
             replacements.push(RowReplacement {
                 target: prefix..prefix + plane,
@@ -352,7 +369,7 @@ impl JointProtection {
         // Each weight is computed on the temporal lattice and broadcast over its spatial rows.
         // The replacement is evaluated from the clean carried state and the original sampled noise,
         // so no previous approximation or scene replacement leaks into the sampler's boundary.
-        let start = self.motion.start.max(usize::from(front.is_some()));
+        let start = self.motion.start.max(usize::from(front_active));
         let sigma = self.video_sigmas[step.index];
         let weights: Vec<_> = (start..self.motion.end)
             .map(|time| {
@@ -360,7 +377,8 @@ impl JointProtection {
                     .context_noise_weight(time - self.motion.start, sigma)
             })
             .collect();
-        if weights.iter().any(|&weight| weight > 0.0) {
+        let noised = weights.iter().any(|&weight| weight > 0.0);
+        if noised {
             for (offset, &weight) in weights.iter().enumerate() {
                 if weight > 0.0 {
                     let packed = first_video + (start + offset) * plane;
@@ -389,6 +407,29 @@ impl JointProtection {
             &replacements,
             trailing.map(|scene| &scene.rows),
         )?;
-        Ok(ProtectedStep { video, classes })
+        Ok(ProtectedStep {
+            video,
+            classes,
+            front_active,
+            noised,
+        })
+    }
+
+    pub(crate) fn record_evaluation(&mut self, inputs: &ProtectedStep, has_trailing: bool) {
+        self.front_evaluations += usize::from(inputs.front_active);
+        self.trailing_evaluations += usize::from(has_trailing);
+        self.noised_evaluations += usize::from(inputs.noised);
+    }
+
+    pub(crate) fn record_execution(&self) {
+        candle_gen::execution::policy(
+            "h3_scene_protection",
+            serde_json::json!({
+                "front_evaluations": self.front_evaluations,
+                "trailing_evaluations": self.trailing_evaluations,
+                "noised_evaluations": self.noised_evaluations,
+                "balanced_blocks": self.balanced_blocks.get(),
+            }),
+        );
     }
 }

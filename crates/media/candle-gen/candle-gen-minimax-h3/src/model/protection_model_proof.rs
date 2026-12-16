@@ -1,0 +1,424 @@
+//! Matched real-weight CUDA renders for MiniMax-H3 scene protection.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use candle_gen::lock_recover;
+use gen_core::generator::{ExecutionFact, ExecutionIdentity};
+use gen_core::h3_continuity::{
+    H3CarryCapture, H3CarryInput, H3CarrySink, H3CarryState, H3Continuity,
+};
+use gen_core::h3_protection::{H3Protection, H3ProtectionAttention, H3SceneAnchor, H3SceneFrame};
+use gen_core::{Conditioning, GenerationMemory, H3Checkpoint, LoadShape, TransformerComponent};
+use gen_core_h3::h3_protection_proof::{summarize_take, write_contact_sheet, write_float_wav};
+use serde_json::{json, Value};
+
+use super::*;
+
+const WIDTH: u32 = 384;
+const HEIGHT: u32 = 224;
+const FRAMES: usize = 124;
+const FPS: u32 = 24;
+const STEPS: u32 = 4;
+const OVERLAP: usize = 39;
+const REGENERATE: usize = 17;
+const HELD: usize = OVERLAP - REGENERATE;
+const AUDIO_HOLD: usize = 13;
+const ADVANCE: usize = FRAMES - OVERLAP;
+const PARENT_PROMPT: &str =
+    "A person in a red coat walks toward the right as the camera tracks them. Natural indoor light. They speak calmly.";
+const CHILD_PROMPT: &str =
+    "The person in the red coat walks to the right, turns to look over one shoulder, and keeps speaking. The camera follows.";
+const REPEAT_PROMPT: &str =
+    "The person in the red coat turns forward again and walks toward the doorway. The camera slowly pans closer as they speak.";
+
+struct RenderedTake {
+    state: H3CarryState,
+    guide: Vec<Image>,
+    last_retained: Image,
+    preview: Vec<Image>,
+    receipt: Value,
+}
+
+struct Take<'a> {
+    name: &'static str,
+    prompt: &'static str,
+    seed: u64,
+    source: Option<&'a RenderedTake>,
+    protection: Option<H3Protection>,
+}
+
+impl Take<'_> {
+    fn request(&self, saved: &Arc<Mutex<Option<H3CarryState>>>) -> GenerationRequest {
+        let mut req = GenerationRequest {
+            prompt: self.prompt.into(),
+            width: WIDTH,
+            height: HEIGHT,
+            frames: Some(FRAMES as u32),
+            steps: Some(STEPS),
+            seed: Some(self.seed),
+            memory: Some(GenerationMemory {
+                stage_residency: true,
+                stream_transformer_blocks: true,
+                transformer_window_size: Some(1),
+                transformer_window_component: Some(TransformerComponent::Both),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        if let Some(source) = self.source {
+            req.conditioning.push(Conditioning::GuideClip {
+                frames: source.guide.clone(),
+                audio: None,
+                frame_idx: 0,
+                trim_overlap: false,
+            });
+        }
+        let saved = Arc::clone(saved);
+        let h3 = req.extensions.h3_mut();
+        h3.checkpoint = Some(H3Checkpoint::Base);
+        h3.protection = self.protection.clone().map(Box::new);
+        h3.continuity = Some(H3Continuity {
+            input: self.source.map(|previous| H3CarryInput {
+                state: previous.state.clone(),
+                overlap_frames: OVERLAP,
+                regenerate_frames: REGENERATE,
+                audio_hold_frames: AUDIO_HOLD,
+            }),
+            capture: Some(H3CarryCapture {
+                tail_frames: OVERLAP,
+                head_frames: Some(OVERLAP),
+                sink: H3CarrySink::new(move |state| {
+                    assert!(
+                        lock_recover(&saved).replace(state).is_none(),
+                        "duplicate scene continuity publication"
+                    );
+                }),
+            }),
+            ..Default::default()
+        });
+        req
+    }
+
+    fn settings(&self) -> Value {
+        let front = self.protection.as_ref().and_then(|p| p.front);
+        let trailing = self.protection.as_ref().and_then(|p| p.trailing);
+        let attention = self.protection.as_ref().and_then(|p| p.attention.as_ref());
+        json!({
+            "front_start_step": front.map(|a| a.start_step),
+            "trailing_start_step": trailing.map(|a| a.start_step),
+            "context_noise": self.protection.as_ref().map_or(0.0, |p| p.context_noise),
+            "attention_balance": attention.map(|a| a.balance),
+            "attention_blocks": attention.map_or(&[][..], |a| a.blocks.as_slice()),
+        })
+    }
+
+    fn observed_protection(&self, execution: ExecutionIdentity) -> Value {
+        let ExecutionIdentity::Resolved { identity } = execution else {
+            panic!("{} must report an observed execution identity", self.name);
+        };
+        let ExecutionFact::Resolved { value } = identity.quality_policy else {
+            panic!("{} must report observed quality policy", self.name);
+        };
+        let observed = &value["operations"]["h3_scene_protection"];
+        let Some(config) = self.protection.as_ref() else {
+            assert!(
+                observed.is_null(),
+                "carry-only runs use no protected model calls"
+            );
+            return Value::Null;
+        };
+        assert_eq!(
+            observed.as_array().expect("protection observations").len(),
+            1
+        );
+        assert_eq!(observed[0]["repetitions"], 1);
+        let observed = &observed[0]["value"];
+        let steps = STEPS as usize;
+        assert_eq!(
+            observed["front_evaluations"],
+            steps - config.front.unwrap().start_step
+        );
+        assert_eq!(
+            observed["trailing_evaluations"],
+            steps - config.trailing.unwrap().start_step
+        );
+        assert_eq!(
+            observed["noised_evaluations"],
+            if config.context_noise > 0.0 { steps } else { 0 }
+        );
+        assert_eq!(
+            observed["balanced_blocks"],
+            config
+                .attention
+                .as_ref()
+                .map_or(0, |a| a.blocks.len() * steps)
+        );
+        observed.clone()
+    }
+}
+
+fn protection(context_noise: f32, attention: bool) -> H3Protection {
+    H3Protection {
+        front: Some(H3SceneAnchor {
+            frame: H3SceneFrame::Origin,
+            start_step: 2,
+        }),
+        trailing: Some(H3SceneAnchor {
+            frame: H3SceneFrame::Tail,
+            start_step: 0,
+        }),
+        context_noise,
+        attention: attention.then(|| H3ProtectionAttention::lighting(10.0)),
+        ..Default::default()
+    }
+}
+
+fn same_bits(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
+}
+
+fn hex(bytes: [u8; 32]) -> String {
+    bytes.iter().map(|value| format!("{value:02x}")).collect()
+}
+
+fn assert_restored(
+    plan: &gen_core_h3::h3_continuity::H3CarryPlan,
+    source: &H3CarryState,
+    child: &H3CarryState,
+) {
+    let geometry = child.metadata().geometry;
+    let hold = &plan.video_holds()[0];
+    assert_eq!(hold.target, 0..7);
+    let plane = geometry.video_rows_per_latent * geometry.video_features;
+    let video = |span: &std::ops::Range<usize>| span.start * plane..span.end * plane;
+    assert!(same_bits(
+        &source.video_tail()[video(&hold.source)],
+        &child.video_head().expect("captured child head")[video(&hold.target)],
+    ));
+    assert!(same_bits(source.scene_origin(), child.scene_origin()));
+
+    let audio = plan.audio_hold().expect("independent audio hold");
+    assert!(!audio.target.is_empty());
+    let source_rows = source.audio_tail().expect("captured source soundtrack");
+    let child_rows = child.audio_head().expect("captured child soundtrack");
+    let features = geometry.audio_features;
+    assert_eq!(geometry.audio_channels, 2);
+    for channel in 0..geometry.audio_channels {
+        let range = |len, span: &std::ops::Range<usize>| {
+            (channel * len + span.start) * features..(channel * len + span.end) * features
+        };
+        assert!(same_bits(
+            &source_rows[range(source.audio_tail_latents(), &audio.source)],
+            &child_rows[range(child.audio_head_latents(), &audio.target)],
+        ));
+    }
+}
+
+fn render(
+    generator: &MiniMaxH3,
+    take: Take<'_>,
+    origin: Option<&Image>,
+    output: &Path,
+) -> RenderedTake {
+    let saved = Arc::new(Mutex::new(None));
+    let req = take.request(&saved);
+    let task = generator.resolve_task_with_resolution(&req).unwrap().2;
+    assert_eq!(task.is_composed(), take.source.is_some());
+    let carry = generator
+        .validate_video_request(&req)
+        .unwrap()
+        .expect("continuity plan");
+    let started = Instant::now();
+    let mut steps = 0;
+    let rendered = generator
+        .generate_with_execution_report(&req, &mut |progress| {
+            if let Progress::Step { current, total } = progress {
+                assert_eq!(total, STEPS);
+                steps += 1;
+                assert_eq!(current, steps);
+            }
+        })
+        .unwrap_or_else(|error| panic!("{} render failed: {error}", take.name));
+    let elapsed = started.elapsed().as_secs_f64();
+    assert_eq!(steps, STEPS);
+    let observed = take.observed_protection(rendered.execution);
+    let Some(GenerationOutput::Video {
+        frames,
+        fps,
+        audio: Some(audio),
+    }) = rendered.generation.output
+    else {
+        panic!(
+            "{} must return the complete video and generated soundtrack",
+            take.name
+        );
+    };
+    assert_eq!(frames.len(), FRAMES);
+    assert_eq!(fps, FPS);
+    assert!(frames
+        .iter()
+        .all(|frame| (frame.width, frame.height) == (WIDTH, HEIGHT)));
+    let state = lock_recover(&saved).take().expect("completed native carry");
+    let start = take.source.map_or(0, |source| {
+        source.state.metadata().start_frame + ADVANCE as u64
+    });
+    assert_eq!(state.metadata().start_frame, start);
+    assert_eq!(state.metadata().sampling.seed, take.seed);
+    assert_eq!(state.metadata().sampling.steps, STEPS as usize);
+    let expected_pcm = if start == 85 { 165_334 } else { 165_333 };
+    assert_eq!((audio.sample_rate, audio.channels), (32_000, 2));
+    assert_eq!(audio.samples.len(), expected_pcm * 2);
+    assert!(audio.samples.iter().all(|sample| sample.is_finite()));
+    let seam = take.source.map(|source| (&source.last_retained, HELD));
+    let metrics =
+        summarize_take(&frames, Some(&audio), origin.unwrap_or(&frames[0]), seam).unwrap();
+    assert!(
+        metrics["moving_pairs"].as_u64().unwrap() > 0,
+        "{} froze",
+        take.name
+    );
+    if let Some(source) = take.source {
+        assert_eq!(state.metadata().parent, Some(source.state.digest()));
+        assert_restored(&carry.plan, &source.state, &state);
+    }
+    if matches!(take.name, "control" | "protected") {
+        write_float_wav(&output.join(format!("{}.wav", take.name)), &audio).unwrap();
+    }
+    let incoming = if take.source.is_some() { HELD } else { 0 };
+    let preview = [0, incoming, FRAMES / 2, FRAMES - 1]
+        .map(|index| frames[index].clone())
+        .to_vec();
+    let receipt = json!({
+        "name": take.name, "seed": take.seed, "prompt": take.prompt,
+        "elapsed_seconds": elapsed, "start_frame": start,
+        "state_digest": hex(state.digest()), "parent_digest": state.metadata().parent.map(hex),
+        "settings": take.settings(), "observed_protection": observed, "metrics": metrics,
+        "composed_guide": task.is_composed(), "restored_video_planes": take.source.map_or(0, |_| 7),
+        "restored_audio_channels": take.source.map_or(0, |_| 2),
+    });
+    RenderedTake {
+        state,
+        guide: frames[ADVANCE..ADVANCE + HELD].to_vec(),
+        last_retained: frames[FRAMES - REGENERATE - 1].clone(),
+        preview,
+        receipt,
+    }
+}
+
+fn required_path(key: &str) -> PathBuf {
+    std::env::var_os(key)
+        .unwrap_or_else(|| panic!("{key} is required"))
+        .into()
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn h3_candle_protection_real() {
+    let output = required_path("MODEL_PROOF_OUTPUT_DIR");
+    std::fs::create_dir_all(&output).expect("create proof artifact directory");
+    let mut spec = LoadSpec::new(WeightsSource::Dir(required_path("MINIMAX_H3_SNAPSHOT")))
+        .with_component(
+            crate::tier::DIT_COMPONENT,
+            WeightsSource::Dir(required_path("MINIMAX_H3_REFMOD_DIT")),
+        )
+        .with_component(
+            crate::tier::TEXT_ENCODER_COMPONENT,
+            WeightsSource::Dir(required_path("MINIMAX_H3_REFMOD_TE")),
+        )
+        .with_quant(Quant::Q8);
+    spec.precision = Precision::Bf16;
+    spec.load_shape = LoadShape::DeferredMaterialization;
+    #[cfg(feature = "model-inference-proof")]
+    gen_core_h3::h3_proof_inputs::authenticate_q8(&mut spec, &output)
+        .expect("authenticate the pinned Q8 fixture");
+    let generator = MiniMaxH3::load(&spec).expect("load authenticated Q8 MiniMax-H3");
+    assert!(matches!(
+        generator.device().location(),
+        candle_gen::candle_core::DeviceLocation::Cuda { gpu_id: 0 }
+    ));
+    let parent = render(
+        &generator,
+        Take {
+            name: "parent",
+            seed: 7532,
+            prompt: PARENT_PROMPT,
+            source: None,
+            protection: None,
+        },
+        None,
+        &output,
+    );
+    let origin = &parent.preview[0];
+    let first_link = |name, protection| {
+        render(
+            &generator,
+            Take {
+                name,
+                seed: 7533,
+                prompt: CHILD_PROMPT,
+                source: Some(&parent),
+                protection,
+            },
+            Some(origin),
+            &output,
+        )
+    };
+    let control = first_link("control", None);
+    let anchor = first_link("anchor", Some(protection(0.0, false)));
+    let noise = first_link("noise", Some(protection(0.15, false)));
+    let protected = first_link("protected", Some(protection(0.15, true)));
+    for (before, after) in [(&control, &anchor), (&anchor, &noise), (&noise, &protected)] {
+        assert!(
+            !same_bits(before.state.video_tail(), after.state.video_tail()),
+            "matched control did not affect generated video"
+        );
+    }
+    let repeat = render(
+        &generator,
+        Take {
+            name: "repeat",
+            seed: 7534,
+            prompt: REPEAT_PROMPT,
+            source: Some(&protected),
+            protection: Some(protection(0.15, true)),
+        },
+        Some(origin),
+        &output,
+    );
+    for take in [&protected, &repeat] {
+        assert!(same_bits(
+            take.state.scene_tail().expect("captured scene tail"),
+            parent.state.last_video_plane(),
+        ));
+    }
+    let mut samples = Vec::with_capacity(6);
+    let mut takes = Vec::with_capacity(6);
+    for take in [parent, control, anchor, noise, protected, repeat] {
+        samples.push(take.preview);
+        takes.push(take.receipt);
+    }
+    write_contact_sheet(&output.join("protection_contact_sheet.png"), &samples).unwrap();
+    let receipt = json!({
+        "schema_version": 1, "backend": "candle-cuda",
+        "width": WIDTH, "height": HEIGHT, "frames": FRAMES, "fps": FPS, "steps": STEPS,
+        "overlap_frames": OVERLAP, "regenerate_frames": REGENERATE, "takes": takes,
+    });
+    std::fs::write(
+        output.join("protection_receipt.json"),
+        serde_json::to_vec_pretty(&receipt).unwrap(),
+    )
+    .unwrap();
+
+    #[cfg(feature = "model-inference-proof")]
+    spec.source_inventory()
+        .expect("pinned proof inputs")
+        .verify_unchanged()
+        .expect("Q8 fixture must stay unchanged across all six renders");
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED model::protection_model_proof::h3_candle_protection_real"
+    );
+}
