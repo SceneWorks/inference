@@ -419,19 +419,22 @@ fn h3_native_protection_real() {
         parent.state.last_video_plane(),
     ));
     verify_protection_validation(generator.as_ref(), &parent, &protected);
-    let repeated = render(
-        generator.as_ref(),
-        Take {
-            name: "repeat",
-            seed: 7534,
-            prompt: REPEAT_PROMPT,
-            from: Some(&protected),
-            end: None,
-            protection: Some(protection(0.15, true)),
-        },
-        Some(origin),
-        &output,
-    );
+    let second_link = |name, previous: &RenderedTake, protection| {
+        render(
+            generator.as_ref(),
+            Take {
+                name,
+                seed: 7534,
+                prompt: REPEAT_PROMPT,
+                from: Some(previous),
+                end: None,
+                protection,
+            },
+            Some(origin),
+            &output,
+        )
+    };
+    let repeated = second_link("repeat", &protected, Some(protection(0.15, true)));
     assert!(same_bits(
         repeated.state.scene_tail().expect("inherited scene tail"),
         parent.state.last_video_plane(),
@@ -477,18 +480,45 @@ fn h3_native_protection_real() {
     assert_eq!(reset.state.metadata().scene.as_ref().unwrap().source, None);
     let mut reset_receipt = reset.receipt;
     reset_receipt["scene_reset_verified"] = json!(true);
+
+    let front_only = H3Protection {
+        scene: H3SceneSource::Inherit,
+        front: Some(H3SceneAnchor {
+            frame: H3SceneFrame::Origin,
+            start_step: 2,
+        }),
+        ..Default::default()
+    };
+    let control_repeat = second_link("control_repeat", &control, None);
+    let gentle = first_link("gentle", Some(front_only.clone()));
+    let gentle_repeat = second_link("gentle_repeat", &gentle, Some(front_only));
+    for (control, gentle) in [(&control, &gentle), (&control_repeat, &gentle_repeat)] {
+        // Both tails are outside the restored prefix and these requests have no end hold.
+        assert!(
+            !same_bits(control.state.video_tail(), gentle.state.video_tail()),
+            "front-only carry did not change the generated video tail for {}",
+            gentle.receipt["name"],
+        );
+    }
+
     let mut takes = Vec::with_capacity(6);
-    let mut samples = Vec::with_capacity(7);
+    let mut samples = Vec::with_capacity(10);
     for take in [parent, control, anchor, noise, protected, repeated] {
         takes.push(take.receipt);
         samples.push(take.preview);
     }
     samples.push(reset.preview);
+    let mut comparison = Vec::with_capacity(3);
+    for take in [control_repeat, gentle, gentle_repeat] {
+        comparison.push(take.receipt);
+        samples.push(take.preview);
+    }
     write_contact_sheet(&output.join("protection_contact_sheet.png"), &samples).unwrap();
     let receipt = json!({
         "schema_version": 1, "backend": "mlx",
         "width": WIDTH, "height": HEIGHT, "frames": FRAMES, "fps": 24, "steps": STEPS,
         "overlap_frames": OVERLAP, "regenerate_frames": REGENERATE, "takes": takes, "reset": reset_receipt,
+        "comparison": comparison,
     });
     fs::write(
         output.join("protection_receipt.json"),
