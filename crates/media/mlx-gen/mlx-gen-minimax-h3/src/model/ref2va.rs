@@ -483,6 +483,7 @@ impl MiniMaxH3 {
                 req.cancel.clone(),
             )?,
         };
+        model.prepare_protection(carry, &video_rows, schedule, &req.cancel)?;
         if let Some(request) = req
             .extensions
             .h3
@@ -551,6 +552,7 @@ impl MiniMaxH3 {
             self.veda_report.borrow_mut().terminal_telemetry = Some(probe.finish("mlx"));
         }
         drop(curved);
+        model.record_protection();
 
         release((model, video_rows, audio_rows, holds));
 

@@ -23,6 +23,8 @@ use mlx_rs::ops::{multiply, sigmoid};
 use mlx_rs::transforms::compile::compile;
 use mlx_rs::{Array, Dtype};
 
+use gen_core_h3::h3_protection::H3ProtectionAttentionLayout;
+
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::{
     AttentionChunkAxis, AttentionOp, AttnMask, AttnPolicy, AttnSparseMode, BoundedAttention,
@@ -228,6 +230,13 @@ pub struct DitAttention {
     qk_norm_eps: f32,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct AttentionEffects<'a> {
+    pub(super) veda: Option<(&'a crate::veda::VedaRuntime, usize, usize)>,
+    pub(super) protection: Option<&'a H3ProtectionAttentionLayout>,
+    pub(super) pag_prefix_len: Option<i32>,
+}
+
 impl DitAttention {
     pub fn from_weights(
         w: &mut Weights,
@@ -319,20 +328,10 @@ impl DitAttention {
         rope: Option<(&MmRope, &MmRopeTables)>,
         bounded: BoundedAttention<'_>,
     ) -> Result<Array> {
-        self.forward_bounded_veda(x, rope, bounded, None)
+        self.forward_effects(x, rope, bounded, AttentionEffects::default())
     }
 
-    pub(crate) fn forward_bounded_veda(
-        &self,
-        x: &Array,
-        rope: Option<(&MmRope, &MmRopeTables)>,
-        bounded: BoundedAttention<'_>,
-        veda: Option<(&crate::veda::VedaRuntime, usize, usize)>,
-    ) -> Result<Array> {
-        self.forward_bounded_pag(x, rope, bounded, veda, None)
-    }
-
-    /// [`Self::forward_bounded_veda`] with optional Perturbed-Attention Guidance (PAG, SW-7175).
+    /// Native attention with optional request-scoped routing.
     ///
     /// When `pag_prefix_len` is `Some(prefix_len)`:
     /// - Leading conditioning rows `0..prefix_len` (Qwen3-VL text/vision tokens and any `1..=16`
@@ -340,14 +339,18 @@ impl DitAttention {
     ///   and `[V_prefix, V_gen]` sequence so conditioning streams stay intact for downstream blocks.
     /// - Trailing target-image rows `prefix_len..seq` bypass spatial self-attention (identity
     ///   self-attention perturbation) and receive `V_generated` directly before `to_out`.
-    pub(crate) fn forward_bounded_pag(
+    pub(super) fn forward_effects(
         &self,
         x: &Array,
         rope: Option<(&MmRope, &MmRopeTables)>,
         bounded: BoundedAttention<'_>,
-        veda: Option<(&crate::veda::VedaRuntime, usize, usize)>,
-        pag_prefix_len: Option<i32>,
+        effects: AttentionEffects<'_>,
     ) -> Result<Array> {
+        let AttentionEffects {
+            veda,
+            protection,
+            pag_prefix_len,
+        } = effects;
         let s = x.shape();
         if s.len() != 3 {
             return Err(Error::Msg(format!(
@@ -446,18 +449,29 @@ impl DitAttention {
         if veda.is_some() {
             policy = policy.with_sparse(AttnSparseMode::Veda);
         }
-        let out = AttentionOp::attend_sparse(
-            &qh,
-            &kh,
-            &vh,
-            scale,
-            AttnMask::None,
-            policy,
-            |q, k, v, _scale| match veda {
-                Some((runtime, layer, step)) => runtime.try_sparse(layer, step, q, k, v, bounded),
-                None => Ok(None),
-            },
-        )?;
+        let out = if let Some(protection) = protection {
+            if veda.is_some() {
+                return Err(Error::Unsupported(
+                    "minimax-h3: selective scene attention is incompatible with Veda".into(),
+                ));
+            }
+            super::protection::attend(&qh, &kh, &vh, scale, protection, bounded)?
+        } else {
+            AttentionOp::attend_sparse(
+                &qh,
+                &kh,
+                &vh,
+                scale,
+                AttnMask::None,
+                policy,
+                |q, k, v, _scale| match veda {
+                    Some((runtime, layer, step)) => {
+                        runtime.try_sparse(layer, step, q, k, v, bounded)
+                    }
+                    None => Ok(None),
+                },
+            )?
+        };
 
         let out = out
             .transpose_axes(&[0, 2, 1, 3])?

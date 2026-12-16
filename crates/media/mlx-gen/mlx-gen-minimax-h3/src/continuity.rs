@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+pub(crate) mod protection;
+
 use gen_core_h3::h3_continuity::{H3CaptureLayout, H3CarryPlan, H3CarryPublication, H3CarrySpan};
 use mlx_gen::{Error, Result};
 use mlx_rs::ops::concatenate_axis;
@@ -232,8 +234,8 @@ impl PendingCapture<'_> {
         };
         Ok(CapturedRows {
             origin: capture
-                .capture_origin
-                .then(|| video_span(0..1))
+                .origin_frame
+                .map(|frame| video_span(frame..frame + 1))
                 .transpose()?,
             video_tail: video_span(capture.video_tail.clone())?,
             audio_tail: audio_span(capture.audio_tail.clone())?,
