@@ -450,7 +450,7 @@ impl MiniMaxH3 {
             Some(_) => self.load_task_dit_deferred(task)?,
         };
         debug_assert_eq!(patch, dit.config().patch_size);
-        let layout = composed_layout(
+        let mut layout = composed_layout(
             geometry,
             &text_tags,
             &anchor_geometries,
@@ -462,6 +462,8 @@ impl MiniMaxH3 {
         let video_rows = prepend_condition_rows(&layout, condition_video.as_ref(), &video_rows)?;
         let audio_rows =
             prepend_condition_audio_rows(&layout, condition_audio.as_ref(), &audio_rows)?;
+        let holds =
+            crate::continuity::CarryRows::prepare(carry, &mut layout, &video_rows, &audio_rows)?;
         let adaln = crate::denoise::adaln_schedule(schedule)?;
         let mut model = match window {
             None => JointDit::new(
@@ -543,13 +545,14 @@ impl MiniMaxH3 {
             h3_terminal_telemetry
                 .then_some(&mut observe_step as &mut dyn FnMut(usize, std::time::Duration)),
             carry,
+            holds.as_ref(),
         )?;
         if let Some(probe) = terminal_probe {
             self.veda_report.borrow_mut().terminal_telemetry = Some(probe.finish("mlx"));
         }
         drop(curved);
 
-        release((model, video_rows, audio_rows));
+        release((model, video_rows, audio_rows, holds));
 
         // --- 4. decode --------------------------------------------------------------------------
         on_progress(Progress::Decoding);

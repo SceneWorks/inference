@@ -185,7 +185,7 @@ impl MiniMaxH3 {
             Some(_) => self.load_task_dit_deferred(task)?,
         };
         debug_assert_eq!(patch, dit.config().patch_size);
-        let layout = if anchors.is_empty() {
+        let mut layout = if anchors.is_empty() {
             t2va_layout(&geometry, context.shape()[1], patch)?
         } else {
             fl2va_layout(&geometry, &text_tags, &anchors, patch)?
@@ -193,6 +193,12 @@ impl MiniMaxH3 {
         let (video_rows, audio_rows) = initial_latents(&geometry, patch, seed)?;
         // The anchors LEAD the video row stream; the scheduler then writes only the tail.
         let video_rows = prepend_condition_rows(&layout, condition_rows.as_ref(), &video_rows)?;
+        let holds = crate::continuity::CarryRows::prepare(
+            carry.as_ref(),
+            &mut layout,
+            &video_rows,
+            &audio_rows,
+        )?;
         let adaln = crate::denoise::adaln_schedule(&schedule)?;
         // The 26.02 GB lever: project the whole schedule's modulation and release `adaln_proj`.
         // Every timestep this run evaluates at is enumerated in `adaln`, so the eviction is safe.
@@ -298,13 +304,14 @@ impl MiniMaxH3 {
             h3_terminal_telemetry
                 .then_some(&mut observe_step as &mut dyn FnMut(usize, std::time::Duration)),
             carry.as_ref(),
+            holds.as_ref(),
         )?;
         if let Some(probe) = terminal_probe {
             self.veda_report.borrow_mut().terminal_telemetry = Some(probe.finish("mlx"));
         }
         drop(curved);
 
-        release((model, video_rows, audio_rows));
+        release((model, video_rows, audio_rows, holds));
 
         // --- 3. decode ----------------------------------------------------------------------
         on_progress(Progress::Decoding);

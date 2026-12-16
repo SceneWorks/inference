@@ -394,6 +394,7 @@ fn h3_native_continuity_real() {
         "parent_carry_digest": hex(parent_digest), "child_carry_digest": hex(child.digest()),
         "overlap_frames": OVERLAP, "regenerated_frames": REGENERATE, "audio_hold_frames": AUDIO_HOLD,
         "held_video_latents": video_hold.target.len(), "held_audio_latents_per_channel": audio_hold.target.len(),
+        "held_row_model_timestep": 1.0,
         "end_video_latents": end_video.target.len(), "end_audio_latents_per_channel": end_audio.target.len(),
         "raw_parent_pcm_sample_frames": parent_samples, "raw_child_pcm_sample_frames": child_samples,
         "previous_pcm_sample_range": [prev_audio.start, prev_audio.end],
