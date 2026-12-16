@@ -145097,7 +145097,7 @@
     "cargo_features": [
       "model-inference-proof"
     ],
-    "fixture_identity": "CPU synthetic tiny Z-Image VACE control transformer (2 main layers, 2 refiner layers, dim 128, random VarMap weights): PAG on the control route vs the plain control forward, with and without CFG; crates/media/candle-gen/candle-gen-z-image/src/control.rs::control::tests::control_pag_perturbs_only_conditional_main_layers_and_scale_zero_is_bit_identical",
+    "fixture_identity": "CPU synthetic tiny Z-Image VACE control transformer (2 main layers, 2 refiner layers, dim 128, random VarMap weights) with the test-only forward probe: one PAG-guided control prediction vs the plain control forward, with and without CFG; crates/media/candle-gen/candle-gen-z-image/src/control.rs::control::tests::control_pag_perturbs_only_conditional_main_layers_and_scale_zero_is_bit_identical",
     "configuration_source": "crates/media/candle-gen/candle-gen-z-image/src/control.rs::control::tests::control_pag_perturbs_only_conditional_main_layers_and_scale_zero_is_bit_identical",
     "required_environment": [],
     "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
@@ -145117,7 +145117,7 @@
         ],
         "scope": "whole selected source case",
         "required_work": [
-          "Complete original assertions: PAG off (none, zero scale, inactive step) bit-identical to the plain control forward, active-step PAG equal to eps + scale*(v_cond - v_perturbed) with and without CFG, and the perturbed pass keeping the control hints; no early-return or missing-body acceptance"
+          "Complete original assertions: PAG off (none, step outside the window, in-window zero-scaled step) bit-identical to the plain control forward and running exactly the plain forwards; active-step PAG equal to eps + scale*(v_cond - v_perturbed) with and without CFG, adding exactly one perturbed conditional pass that perturbs the image prefix and injects the conditional pass's control hints bit for bit; no early-return or missing-body acceptance"
         ]
       }
     },
@@ -145125,6 +145125,60 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-z-image/src/control.rs::control::tests::control_pag_perturbs_only_conditional_main_layers_and_scale_zero_is_bit_identical",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-z-image",
+    "target": "candle_gen_z_image",
+    "target_kind": "lib",
+    "fqn": "control::tests::control_pag_denoise_loops_run_the_request_pag_and_report_its_steps",
+    "source": "crates/media/candle-gen/candle-gen-z-image/src/control.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_z_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic tiny Z-Image VACE control transformer (2 main layers, 2 refiner layers, dim 128, random VarMap weights) with the test-only forward probe: full 4-step control denoises through denoise_control (Turbo Euler loop; base CFG loop with the heun solver), PAG unset, zero-scaled and active; crates/media/candle-gen/candle-gen-z-image/src/control.rs::control::tests::control_pag_denoise_loops_run_the_request_pag_and_report_its_steps",
+    "configuration_source": "crates/media/candle-gen/candle-gen-z-image/src/control.rs::control::tests::control_pag_denoise_loops_run_the_request_pag_and_report_its_steps",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-z-image/src/control.rs::control::tests::control_pag_denoise_loops_run_the_request_pag_and_report_its_steps/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Complete original assertions for both loops: PAG unset and zero-scaled return no receipt, run no perturbed pass and give bit-identical latents; active PAG changes the latent, adds no evaluations, runs exactly one perturbed conditional pass per evaluation of a step with a positive PAG scale (tagged with that step and the schedule length, perturbing the image prefix, with the conditional pass's hints) and none on inactive steps, evaluates every step, and returns the receipt of the schedule (Turbo 3 of 4 active, base 2 of 4); no early-return or missing-body acceptance"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-z-image/src/control.rs::control::tests::control_pag_denoise_loops_run_the_request_pag_and_report_its_steps",
       "requirements": []
     }
   },

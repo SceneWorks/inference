@@ -134,6 +134,7 @@ pub(crate) fn resolve_control_pag(
 ///
 /// No PAG, a zero-scaled step, or a step outside the PAG window runs no extra pass and returns
 /// `eps` unchanged. All velocities are negated DiT outputs (the Z-Image sign convention).
+/// `control_scale` is read once per DiT forward (see [`ControlScalarObservation`]).
 #[allow(clippy::too_many_arguments)]
 fn predict_control_velocity(
     transformer: &ZImageControlTransformer,
@@ -141,7 +142,7 @@ fn predict_control_velocity(
     t: &Tensor,
     cond: &PreparedControlConditioning,
     uncond: Option<(&PreparedControlConditioning, f32)>,
-    control_scale: f64,
+    control_scale: &dyn Fn() -> f64,
     pag: Option<&candle_gen::gen_core::PagResolved>,
     step_idx: usize,
     total_steps: usize,
@@ -154,7 +155,7 @@ fn predict_control_velocity(
                 latents,
                 t,
                 prepared,
-                control_scale,
+                control_scale(),
                 memory,
                 cancel,
                 pag,
@@ -194,6 +195,338 @@ fn predict_control_velocity(
         &v_perturbed,
         step_scale,
     )?)
+}
+
+/// How a control denoise reads its two scalar controls (`control_scale` and the CFG `guidance`).
+/// The resident routes record both execution policies once, before the denoise; the staged route
+/// records them where the loop consumes them (the control scale once per DiT forward, the guidance
+/// once per denoise). Either way the value is the request's, bit for bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlScalarObservation {
+    /// The caller already recorded both policies.
+    Observed,
+    /// Record each policy where the loop consumes it.
+    AtUse,
+}
+
+impl ControlScalarObservation {
+    fn control_scale(self, req: &ZImageControlRequest) -> f64 {
+        let scale = req.control_scale as f64;
+        match self {
+            Self::Observed => scale,
+            Self::AtUse => candle_gen::execution::f64_policy("z-image/control_scale", scale),
+        }
+    }
+
+    fn guidance(self, req: &ZImageControlRequest) -> f32 {
+        let guidance = req.guidance.unwrap_or(BASE_DEFAULT_GUIDANCE);
+        match self {
+            Self::Observed => guidance,
+            Self::AtUse => candle_gen::execution::f32_policy("z-image/control_guidance", guidance),
+        }
+    }
+}
+
+/// The one control denoise every route runs: resident Turbo, resident base or experimental Turbo,
+/// and the staged (phase-loaded) route.
+///
+/// * It resolves the request's PAG itself, against the mode's capability (`base_mode`: base
+///   vs Turbo control), so the loop runs exactly the request's setting; the routes validate the same
+///   request up front only to refuse before any weight is touched.
+/// * It picks the loop the routes always picked: the distilled Turbo Euler loop, unless the mode is
+///   base, the request carries CFG guidance, or the run is a chained plan (then the CFG-capable
+///   sampler loop).
+/// * It returns the final latent and the PAG receipt of the schedule that ran (`None` when PAG is
+///   unset or zero-scaled).
+///
+/// `noise` is the initial latent noise `(1, 16, H/8, W/8)`; `neg_cap` is set only when CFG is on.
+#[allow(clippy::too_many_arguments)]
+fn denoise_control(
+    transformer: &ZImageControlTransformer,
+    req: &ZImageControlRequest,
+    base_mode: bool,
+    noise: &Tensor,
+    cap: &Tensor,
+    neg_cap: Option<&Tensor>,
+    control_context: &Tensor,
+    scalars: ControlScalarObservation,
+    run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<(Tensor, Option<candle_gen::gen_core::PagExecutionReport>)> {
+    let pag = resolve_control_pag(base_mode, req.pag.as_ref())?;
+    let sampler_loop = base_mode
+        || req.guidance.is_some()
+        || run.is_some_and(|run| run.plan().chained_denoise_passes().is_some());
+    let (latents, executed_steps) = if sampler_loop {
+        denoise_control_sampler(
+            transformer,
+            req,
+            noise,
+            cap,
+            neg_cap,
+            control_context,
+            pag.as_ref(),
+            scalars,
+            run,
+            on_progress,
+        )?
+    } else {
+        denoise_control_turbo(
+            transformer,
+            req,
+            noise,
+            cap,
+            control_context,
+            pag.as_ref(),
+            scalars,
+            run,
+            on_progress,
+        )?
+    };
+    let receipt = pag.map(|resolved| resolved.execution_report(executed_steps as u32));
+    Ok((latents, receipt))
+}
+
+/// The distilled Turbo control denoise: the 4-step shift-3.0 flow-match Euler schedule (the txt2img
+/// construction, `Some(mu)`), one conditional forward per step plus the PAG pass on active steps.
+/// Returns the final latent and the number of steps it ran.
+#[allow(clippy::too_many_arguments)]
+fn denoise_control_turbo(
+    transformer: &ZImageControlTransformer,
+    req: &ZImageControlRequest,
+    noise: &Tensor,
+    cap: &Tensor,
+    control_context: &Tensor,
+    pag: Option<&candle_gen::gen_core::PagResolved>,
+    scalars: ControlScalarObservation,
+    run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<(Tensor, usize)> {
+    if let Some(run) = run {
+        run.begin_denoise_phase(0).map_err(CandleError::from)?;
+    }
+    // Turbo (distilled) semantics: honor `req.steps` verbatim, only clamping the degenerate 0 up to
+    // a single step. This intentionally differs from the sampler loop, where `steps == 0` means "use
+    // the 50-step default": the distilled schedule expects a caller-chosen small count (about 4), so
+    // an unset value here is a floor, not a request for the default.
+    let steps = req.steps.max(1);
+    let total = steps as u32;
+    let device = noise.device();
+    let lat_h = (req.height / SPATIAL_SCALE) as usize;
+    let lat_w = (req.width / SPATIAL_SCALE) as usize;
+    let image_seq_len = ((lat_h as u32 / PATCH_SIZE) * (lat_w as u32 / PATCH_SIZE)) as usize;
+    let mu = calculate_shift(
+        image_seq_len,
+        BASE_IMAGE_SEQ_LEN,
+        MAX_IMAGE_SEQ_LEN,
+        BASE_SHIFT,
+        MAX_SHIFT,
+    );
+    let mut scheduler = FlowMatchEulerDiscreteScheduler::new(SchedulerConfig::z_image_turbo());
+    scheduler.set_timesteps(steps, Some(mu));
+    // prepare_inputs pads cap_feats (+ mask) and adds the frame axis → latents (1,16,1,lat_h,lat_w).
+    let prepared = prepare_inputs(noise, std::slice::from_ref(cap), device)?;
+    let mut latents = prepared.latents;
+    let dit_prepared = transformer.prepare_control_conditioning(
+        &latents,
+        &prepared.cap_feats,
+        &prepared.cap_mask,
+        control_context,
+        req.memory,
+        &req.cancel,
+    )?;
+    let control_scale = || scalars.control_scale(req);
+    // Per-step latent preview (epic 16948, sc-16957). A bespoke loop, so it numbers its own frames
+    // against the shared step-keyed counter — over the same `steps` it reports as `Progress::Step
+    // { total }`, so the preview and the progress bar cannot disagree. Emitted at the TOP of the
+    // iteration, on the latent ENTERING step `step_i`, which is exactly where the shared drivers
+    // emit (`candle-gen/src/sampler.rs`). The 33-channel control context is a capture of the
+    // prepared conditioning, never part of `latents`.
+    let preview_counter = crate::preview::bespoke_counter(steps);
+    candle_gen::execution::schedule_f64("z-image-turbo-euler", &scheduler.sigmas, "flow-velocity");
+    candle_gen::execution::runtime(latents.device(), latents.dtype());
+    for step_i in 0..steps {
+        candle_gen::check_cancel(&req.cancel)?;
+        candle_gen::preview::emit_preview_at(&req.preview, &preview_counter, step_i, || {
+            crate::preview::project_frame_latents(&latents)
+        });
+        let t = Tensor::from_vec(
+            vec![scheduler.current_timestep_normalized() as f32],
+            (1,),
+            device,
+        )?;
+        // Dual-injection control forward (+ PAG); the velocity is negated (Z-Image sign convention).
+        let velocity = predict_control_velocity(
+            transformer,
+            &latents,
+            &t,
+            &dit_prepared,
+            None,
+            &control_scale,
+            pag,
+            step_i,
+            steps,
+            req.memory,
+            &req.cancel,
+        )?;
+        latents = scheduler.step(&velocity, &latents)?;
+        on_progress(Progress::Step {
+            current: step_i as u32 + 1,
+            total,
+        });
+    }
+    if let Some(run) = run {
+        run.end_denoise_phase(0).map_err(CandleError::from)?;
+    }
+    Ok((latents, steps))
+}
+
+/// The CFG-capable control denoise (sc-8680): the base shift-6.0 schedule (default 50 steps)
+/// through the shared flow sampler, `v = v_uncond + guidance·(v_cond − v_uncond)` when `neg_cap`
+/// is set, then PAG on active steps. Multi-stage solvers share one outer step's PAG scale across
+/// their evaluations. Returns the final latent and the steps of the schedule.
+#[allow(clippy::too_many_arguments)]
+fn denoise_control_sampler(
+    transformer: &ZImageControlTransformer,
+    req: &ZImageControlRequest,
+    noise: &Tensor,
+    cap: &Tensor,
+    neg_cap: Option<&Tensor>,
+    control_context: &Tensor,
+    pag: Option<&candle_gen::gen_core::PagResolved>,
+    scalars: ControlScalarObservation,
+    run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<(Tensor, usize)> {
+    // Base (undistilled) semantics: `steps == 0` means "unset" → the 50-step default (the Turbo
+    // loop instead clamps 0 up to 1).
+    let steps = if req.steps == 0 {
+        BASE_DEFAULT_STEPS
+    } else {
+        req.steps
+    };
+    let device = noise.device();
+    // Static shift=6.0 schedule (the base model's scheduler_config.json). Unlike the Turbo loop's
+    // `Some(mu)` no-op, `None` fires the static-shift branch; `run_flow_sampler`'s `OneMinusSigma`
+    // reads t = 1−σ from these σ directly, so there is no timesteps desync to guard against.
+    let mut scheduler =
+        FlowMatchEulerDiscreteScheduler::new(crate::pipeline::base_scheduler_config());
+    scheduler.set_timesteps(steps, None);
+    let sigmas: Vec<f32> = scheduler.sigmas.iter().map(|&sigma| sigma as f32).collect();
+    let sigmas = candle_gen::resolve_flow_schedule_with_shift(
+        req.scheduler.as_deref(),
+        req.scheduler_shift,
+        6.0f32.ln(),
+        steps,
+        &sigmas,
+    )
+    .map_err(|error| CandleError::Msg(error.to_string()))?;
+    // prepare_inputs pads cap_feats (+ mask) and adds the frame axis for the cond and (when CFG is
+    // on) the uncond branch.
+    let prepared = prepare_inputs(noise, std::slice::from_ref(cap), device)?;
+    let uncond = match neg_cap {
+        Some(negative) => {
+            let prepared = prepare_inputs(noise, std::slice::from_ref(negative), device)?;
+            Some((prepared.cap_feats, prepared.cap_mask))
+        }
+        None => None,
+    };
+    let dit_prepared = transformer.prepare_control_conditioning(
+        &prepared.latents,
+        &prepared.cap_feats,
+        &prepared.cap_mask,
+        control_context,
+        req.memory,
+        &req.cancel,
+    )?;
+    let uncond_prepared = match uncond.as_ref() {
+        Some((features, mask)) => Some(transformer.prepare_control_conditioning(
+            &prepared.latents,
+            features,
+            mask,
+            control_context,
+            req.memory,
+            &req.cancel,
+        )?),
+        None => None,
+    };
+    // Real CFG: default 4.0 (the base card); the caller passes no `neg_cap` when it is 1.0.
+    let guidance = scalars.guidance(req);
+    let control_scale = || scalars.control_scale(req);
+    // Per-step latent preview (epic 16948, sc-16957). The CFG blend and the constant control
+    // context both live inside the predict closure below, so the hook only ever sees the single
+    // conditional target trajectory.
+    let preview = crate::preview::hook(&req.preview);
+    let spans = run.map_or_else(
+        || std::iter::once(0..sigmas.len().saturating_sub(1)).collect(),
+        |run| run.plan().denoise_spans(),
+    );
+    let total_steps = sigmas.len().saturating_sub(1);
+    let canonical_solver =
+        candle_gen::gen_core::sampling::canonical_solver_or_euler(req.sampler.as_deref());
+    let mut eval_idx = 0usize;
+    let latents = candle_gen::run_flow_sampler_spans(
+        req.sampler.as_deref(),
+        TimestepConvention::OneMinusSigma,
+        &sigmas,
+        &spans,
+        run,
+        false,
+        prepared.latents,
+        req.seed,
+        &req.cancel,
+        on_progress,
+        Some(&preview),
+        |latents, timestep| {
+            let t = Tensor::from_vec(vec![timestep], (1,), device)?;
+            // Multi-stage solvers evaluate an outer step more than once; every evaluation of step
+            // `i` shares step `i`'s PAG scale and layers (the base routes' indexing).
+            let step_idx = candle_gen::gen_core::sampling::step_index_for_eval(
+                canonical_solver,
+                eval_idx,
+                total_steps,
+            );
+            eval_idx += 1;
+            // The uncond branch threads the SAME constant control context + scale (residuals
+            // inject identically on both passes — the MLX base control loop's behaviour).
+            let uncond = match (uncond.as_ref(), uncond_prepared.as_ref()) {
+                (Some(_), Some(uncond_prepared)) => Some((uncond_prepared, guidance)),
+                (None, None) => None,
+                _ => {
+                    return Err(CandleError::Msg(
+                        "z-image control: CFG conditioning preparation mismatch".into(),
+                    ))
+                }
+            };
+            predict_control_velocity(
+                transformer,
+                latents,
+                &t,
+                &dit_prepared,
+                uncond,
+                &control_scale,
+                pag,
+                step_idx,
+                total_steps,
+                req.memory,
+                &req.cancel,
+            )
+        },
+    )?;
+    Ok((latents, total_steps))
+}
+
+/// The control route's report: its images and the PAG receipt of the denoise that produced them.
+pub(crate) fn control_generation_report(
+    images: Vec<Image>,
+    pag: Option<candle_gen::gen_core::PagExecutionReport>,
+) -> candle_gen::gen_core::GenerationReport {
+    candle_gen::gen_core::GenerationReport {
+        pag,
+        ..candle_gen::gen_core::GenerationReport::from_output(
+            candle_gen::gen_core::GenerationOutput::Images(images),
+        )
+    }
 }
 
 /// Channel count of the VAE-encoded control context: 16 control latent + 1 zero mask + 16 zero inpaint
@@ -369,6 +702,21 @@ struct ZImageControlTransformer {
     control_noise_refiner: Vec<ZImageControlBlock>,
     #[cfg(test)]
     prepare_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Opt-in record of every control forward (`None` = off, so real-weight tests pay nothing).
+    #[cfg(test)]
+    forward_probe: std::sync::Arc<std::sync::Mutex<Option<Vec<ControlForwardRecord>>>>,
+}
+
+/// One control DiT forward as the test probe saw it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ControlForwardRecord {
+    /// `(step_idx, total_steps, perturbed leading-span length)` exactly as handed to the main
+    /// layers, when the forward carried a PAG step context.
+    pag: Option<(usize, usize, usize)>,
+    /// Digest of the exact bits of every control-refiner and control-layer hint the forward
+    /// injected (equal digests: the control stack computed the same hints).
+    hints: u64,
 }
 
 struct PreparedControlConditioning {
@@ -445,6 +793,8 @@ impl ZImageControlTransformer {
             control_noise_refiner,
             #[cfg(test)]
             prepare_calls: Default::default(),
+            #[cfg(test)]
+            forward_probe: Default::default(),
         })
     }
 
@@ -645,11 +995,7 @@ impl ZImageControlTransformer {
         })
     }
 
-    /// Dual-injection control forward — re-walks the base DiT's embed → refiner → main phases (the
-    /// vendored [`ZImageTransformer2DModel`] internals) while interleaving the parallel control stack
-    /// and adding its scaled hints. Returns the **raw** velocity `(B, C, F, H, W)` (the caller negates,
-    /// the Z-Image sign convention). `control_context`: the `(B, 33, F, H/8, W/8)` VAE-encoded control;
-    /// `scale`: `control_scale`.
+    /// The unperturbed control forward (no PAG step context).
     #[allow(clippy::too_many_arguments)]
     #[cfg(test)]
     fn forward_control_prepared(
@@ -664,10 +1010,16 @@ impl ZImageControlTransformer {
         self.forward_control_prepared_with_pag(x, t, prepared, scale, memory, cancel, None)
     }
 
-    /// [`Self::forward_control_prepared`] with an optional PAG step context. PAG reaches only the
-    /// base DiT's main layers (through the shared op, image rows as the leading span); the control
-    /// refiner, the 15 control layers and the hints they inject are computed exactly as on the
-    /// unperturbed pass — MLX's `forward_with_control_rungs_with_pag`.
+    /// Dual-injection control forward — re-walks the base DiT's embed → refiner → main phases (the
+    /// vendored [`ZImageTransformer2DModel`] internals) while interleaving the parallel control stack
+    /// and adding its scaled hints. Returns the **raw** velocity `(B, C, F, H, W)` (the caller negates,
+    /// the Z-Image sign convention). `prepared` carries the `(B, 33, F, H/8, W/8)` VAE-encoded control
+    /// already embedded; `scale`: `control_scale`.
+    ///
+    /// `pag`: an optional PAG step context. PAG reaches only the base DiT's main layers (through the
+    /// shared op, the image rows as the leading span); the control refiner, the 15 control layers
+    /// and the hints they inject are computed exactly as on the unperturbed pass — MLX's
+    /// `forward_with_control_rungs_with_pag`.
     #[allow(clippy::too_many_arguments)]
     fn forward_control_prepared_with_pag(
         &self,
@@ -760,7 +1112,11 @@ impl ZImageControlTransformer {
             cancel,
         )?;
 
-        // 10. Base main layers, injecting the control hints at CONTROL_LAYERS_PLACES.
+        // 10. Base main layers, injecting the control hints at CONTROL_LAYERS_PLACES. PAG perturbs
+        // the image rows: the leading `img_seq_len` tokens of the `[image, caption]` sequence.
+        let pag = pag.map(|ctx| (ctx, prepared.img_seq_len));
+        #[cfg(test)]
+        self.record_forward(&refiner_hints, &main_hints, pag)?;
         unified = base.control_run_layers(
             unified,
             prepared.unified_attn_mask.as_ref(),
@@ -769,7 +1125,7 @@ impl ZImageControlTransformer {
             &adaln,
             attention_plan,
             transformer_window,
-            pag.map(|ctx| (ctx, prepared.img_seq_len)),
+            pag,
             |i, hidden| match hint_index(&CONTROL_LAYERS_PLACES, i) {
                 Some(n) => add_hint(&hidden, &main_hints[n], scale),
                 None => Ok(hidden),
@@ -794,6 +1150,56 @@ impl ZImageControlTransformer {
     fn prepare_calls(&self) -> usize {
         self.prepare_calls
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Start (or restart) recording every control forward.
+    #[cfg(test)]
+    fn start_forward_probe(&self) {
+        *self
+            .forward_probe
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Vec::new());
+    }
+
+    /// The forwards recorded since the probe (re)started; recording continues from empty.
+    #[cfg(test)]
+    fn take_forward_probe(&self) -> Vec<ControlForwardRecord> {
+        self.forward_probe
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn record_forward(
+        &self,
+        refiner_hints: &[Tensor],
+        main_hints: &[Tensor],
+        pag: Option<(common::PagStepContext<'_>, usize)>,
+    ) -> Result<()> {
+        use std::hash::{Hash, Hasher};
+
+        let mut probe = self
+            .forward_probe
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(records) = probe.as_mut() else {
+            return Ok(());
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for hint in refiner_hints.iter().chain(main_hints) {
+            hint.dims().hash(&mut hasher);
+            for value in hint.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()? {
+                value.to_bits().hash(&mut hasher);
+            }
+        }
+        records.push(ControlForwardRecord {
+            pag: pag.map(|(ctx, span)| (ctx.step_idx, ctx.total_steps, span)),
+            hints: hasher.finish(),
+        });
+        Ok(())
     }
 }
 
@@ -1077,234 +1483,15 @@ impl ZImageControl {
         Ok(Tensor::cat(&[&control_latents, &mask, &inpaint], 1)?.to_dtype(DTYPE)?)
     }
 
-    /// The staged Turbo denoise; returns the final latent and the steps it ran.
-    #[allow(clippy::too_many_arguments)]
-    fn denoise_turbo_with(
-        &self,
-        transformer: &ZImageControlTransformer,
-        req: &ZImageControlRequest,
-        cap: &Tensor,
-        control_context: &Tensor,
-        pag: Option<&candle_gen::gen_core::PagResolved>,
-        run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<(Tensor, u32)> {
-        if let Some(run) = run {
-            run.begin_denoise_phase(0).map_err(CandleError::from)?;
-        }
-        let steps = req.steps.max(1);
-        let total = steps as u32;
-        let lat_h = (req.height / SPATIAL_SCALE) as usize;
-        let lat_w = (req.width / SPATIAL_SCALE) as usize;
-        let noise = self.seed_noise(req.seed, lat_h, lat_w)?;
-        let image_seq_len = ((lat_h as u32 / PATCH_SIZE) * (lat_w as u32 / PATCH_SIZE)) as usize;
-        let mu = calculate_shift(
-            image_seq_len,
-            BASE_IMAGE_SEQ_LEN,
-            MAX_IMAGE_SEQ_LEN,
-            BASE_SHIFT,
-            MAX_SHIFT,
-        );
-        let mut scheduler = FlowMatchEulerDiscreteScheduler::new(SchedulerConfig::z_image_turbo());
-        scheduler.set_timesteps(steps, Some(mu));
-        let prepared = prepare_inputs(&noise, std::slice::from_ref(cap), &self.device)?;
-        let mut latents = prepared.latents;
-        let dit_prepared = transformer.prepare_control_conditioning(
-            &latents,
-            &prepared.cap_feats,
-            &prepared.cap_mask,
-            control_context,
-            req.memory,
-            &req.cancel,
-        )?;
-        // Per-step latent preview (epic 16948, sc-16957). A bespoke loop, so it numbers its own frames
-        // against the shared step-keyed counter — over the same `steps` it reports as `Progress::Step
-        // { total }`, so the preview and the progress bar cannot disagree. Emitted at the TOP of the
-        // iteration, on the latent ENTERING step `step_i`, which is exactly where the shared drivers
-        // emit (`candle-gen/src/sampler.rs`).
-        let preview_counter = crate::preview::bespoke_counter(steps);
-        candle_gen::execution::schedule_f64(
-            "z-image-turbo-euler",
-            &scheduler.sigmas,
-            "flow-velocity",
-        );
-        candle_gen::execution::runtime(latents.device(), latents.dtype());
-        for step_i in 0..steps {
-            candle_gen::check_cancel(&req.cancel)?;
-            candle_gen::preview::emit_preview_at(&req.preview, &preview_counter, step_i, || {
-                crate::preview::project_frame_latents(&latents)
-            });
-            let t = Tensor::from_vec(
-                vec![scheduler.current_timestep_normalized() as f32],
-                (1,),
-                &self.device,
-            )?;
-            let velocity = predict_control_velocity(
-                transformer,
-                &latents,
-                &t,
-                &dit_prepared,
-                None,
-                candle_gen::execution::f64_policy(
-                    "z-image/control_scale",
-                    req.control_scale as f64,
-                ),
-                pag,
-                step_i,
-                steps,
-                req.memory,
-                &req.cancel,
-            )?;
-            latents = scheduler.step(&velocity, &latents)?;
-            on_progress(Progress::Step {
-                current: step_i as u32 + 1,
-                total,
-            });
-        }
-        if let Some(run) = run {
-            run.end_denoise_phase(0).map_err(CandleError::from)?;
-        }
-        Ok((latents, total))
-    }
-
-    /// The staged base (CFG-capable) denoise; returns the final latent and the steps of the
-    /// schedule it ran.
-    #[allow(clippy::too_many_arguments)]
-    fn denoise_base_with(
-        &self,
-        transformer: &ZImageControlTransformer,
-        req: &ZImageControlRequest,
-        cap: &Tensor,
-        neg_cap: Option<&Tensor>,
-        control_context: &Tensor,
-        pag: Option<&candle_gen::gen_core::PagResolved>,
-        run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
-        on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<(Tensor, u32)> {
-        let steps = if req.steps == 0 {
-            BASE_DEFAULT_STEPS
-        } else {
-            req.steps
-        };
-        let lat_h = (req.height / SPATIAL_SCALE) as usize;
-        let lat_w = (req.width / SPATIAL_SCALE) as usize;
-        let noise = self.seed_noise(req.seed, lat_h, lat_w)?;
-        let mut scheduler =
-            FlowMatchEulerDiscreteScheduler::new(crate::pipeline::base_scheduler_config());
-        scheduler.set_timesteps(steps, None);
-        let sigmas: Vec<f32> = scheduler.sigmas.iter().map(|&sigma| sigma as f32).collect();
-        let sigmas = candle_gen::resolve_flow_schedule_with_shift(
-            req.scheduler.as_deref(),
-            req.scheduler_shift,
-            6.0f32.ln(),
-            steps,
-            &sigmas,
-        )
-        .map_err(|error| CandleError::Msg(error.to_string()))?;
-        let prepared = prepare_inputs(&noise, std::slice::from_ref(cap), &self.device)?;
-        let uncond = match neg_cap {
-            Some(negative) => {
-                let prepared =
-                    prepare_inputs(&noise, std::slice::from_ref(negative), &self.device)?;
-                Some((prepared.cap_feats, prepared.cap_mask))
-            }
-            None => None,
-        };
-        let dit_prepared = transformer.prepare_control_conditioning(
-            &prepared.latents,
-            &prepared.cap_feats,
-            &prepared.cap_mask,
-            control_context,
-            req.memory,
-            &req.cancel,
-        )?;
-        let uncond_prepared = match uncond.as_ref() {
-            Some((features, mask)) => Some(transformer.prepare_control_conditioning(
-                &prepared.latents,
-                features,
-                mask,
-                control_context,
-                req.memory,
-                &req.cancel,
-            )?),
-            None => None,
-        };
-        let guidance = candle_gen::execution::f32_policy(
-            "z-image/control_guidance",
-            req.guidance.unwrap_or(BASE_DEFAULT_GUIDANCE),
-        );
-        // Per-step latent preview (epic 16948, sc-16957). The CFG blend and the constant control
-        // context both live inside the predict closure below, so the hook only ever sees the single
-        // conditional target trajectory.
-        let preview = crate::preview::hook(&req.preview);
-        let spans = run.map_or_else(
-            || std::iter::once(0..sigmas.len().saturating_sub(1)).collect(),
-            |run| run.plan().denoise_spans(),
-        );
-        let total_steps = sigmas.len().saturating_sub(1);
-        let canonical_solver =
-            candle_gen::gen_core::sampling::canonical_solver_or_euler(req.sampler.as_deref());
-        let mut eval_idx = 0usize;
-        let latents = candle_gen::run_flow_sampler_spans(
-            req.sampler.as_deref(),
-            TimestepConvention::OneMinusSigma,
-            &sigmas,
-            &spans,
-            run,
-            false,
-            prepared.latents,
-            req.seed,
-            &req.cancel,
-            on_progress,
-            Some(&preview),
-            |latents, timestep| {
-                let t = Tensor::from_vec(vec![timestep], (1,), &self.device)?;
-                // Multi-stage solvers evaluate an outer step more than once; every evaluation of
-                // step `i` shares step `i`'s PAG scale and layers (the base routes' indexing).
-                let step_idx = candle_gen::gen_core::sampling::step_index_for_eval(
-                    canonical_solver,
-                    eval_idx,
-                    total_steps,
-                );
-                eval_idx += 1;
-                let uncond = match (uncond.as_ref(), uncond_prepared.as_ref()) {
-                    (Some(_), Some(uncond_prepared)) => Some((uncond_prepared, guidance)),
-                    (None, None) => None,
-                    _ => {
-                        return Err(CandleError::Msg(
-                            "z-image control: CFG conditioning preparation mismatch".into(),
-                        ))
-                    }
-                };
-                predict_control_velocity(
-                    transformer,
-                    latents,
-                    &t,
-                    &dit_prepared,
-                    uncond,
-                    candle_gen::execution::f64_policy(
-                        "z-image/control_scale",
-                        req.control_scale as f64,
-                    ),
-                    pag,
-                    step_idx,
-                    total_steps,
-                    req.memory,
-                    &req.cancel,
-                )
-            },
-        )?;
-        Ok((latents, total_steps as u32))
-    }
-
+    /// The phase-loaded route: VAE encoder, text encoder, control transformer and decode VAE are
+    /// each loaded for their phase only. Returns the image and the denoise's PAG receipt.
     fn generate_staged(
         &self,
         req: &ZImageControlRequest,
         skeleton: &Image,
-        pag: Option<&candle_gen::gen_core::PagResolved>,
         run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<(Image, u32)> {
+    ) -> Result<(Image, Option<candle_gen::gen_core::PagExecutionReport>)> {
         candle_gen::check_cancel(&req.cancel)?;
         on_progress(Progress::Loading(LoadPhase::Renderer));
         let encoder = self.pipeline.load_vae_encoder()?;
@@ -1345,28 +1532,27 @@ impl ZImageControl {
         candle_gen::check_cancel(&req.cancel)?;
         on_progress(Progress::Loading(LoadPhase::Renderer));
         let transformer = self.load_control_transformer(req.memory.stream_transformer_blocks)?;
-        let latents = if self.base
-            || req.guidance.is_some()
-            || run.is_some_and(|r| r.plan().chained_denoise_passes().is_some())
-        {
-            self.denoise_base_with(
+        let lat_h = (req.height / SPATIAL_SCALE) as usize;
+        let lat_w = (req.width / SPATIAL_SCALE) as usize;
+        let denoised = self.seed_noise(req.seed, lat_h, lat_w).and_then(|noise| {
+            denoise_control(
                 &transformer,
                 req,
+                self.base,
+                &noise,
                 &cap,
                 neg.as_ref(),
                 &control,
-                pag,
+                ControlScalarObservation::AtUse,
                 run,
                 on_progress,
             )
-        } else {
-            self.denoise_turbo_with(&transformer, req, &cap, &control, pag, run, on_progress)
-        };
+        });
         let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
             &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
         );
         drop(transformer);
-        let (latents, executed_steps) = latents?;
+        let (latents, pag_receipt) = denoised?;
         sync?;
 
         candle_gen::check_cancel(&req.cancel)?;
@@ -1400,7 +1586,7 @@ impl ZImageControl {
         drop(vae);
         let output = output?;
         sync?;
-        Ok((output, executed_steps))
+        Ok((output, pag_receipt))
     }
 
     /// Strict-pose generation: condition the Z-Image generation on `skeleton` (a rendered OpenPose /
@@ -1453,12 +1639,7 @@ impl ZImageControl {
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<candle_gen::gen_core::GenerationReport> {
         let (image, pag) = self.generate_with_run(req, skeleton, None, on_progress)?;
-        Ok(candle_gen::gen_core::GenerationReport {
-            pag,
-            ..candle_gen::gen_core::GenerationReport::from_output(
-                candle_gen::gen_core::GenerationOutput::Images(vec![image]),
-            )
-        })
+        Ok(control_generation_report(vec![image], pag))
     }
 
     /// Validate and resolve a request's PAG settings against this model's mode (base or Turbo)
@@ -1470,9 +1651,11 @@ impl ZImageControl {
         resolve_control_pag(self.base, req.pag.as_ref())
     }
 
-    /// One image plus the PAG receipt of the denoise that produced it: the resolved settings and
-    /// the steps of the schedule that ran (the plan's on a planned run), so the registry wrapper's
-    /// report carries the receipt on both its planned and unplanned paths.
+    /// One image plus the PAG receipt of the denoise that produced it (built by
+    /// [`denoise_control`] from the resolved settings and the steps of the schedule that ran, the
+    /// plan's on a planned run), so the registry wrapper's report carries the receipt on both its
+    /// planned and unplanned paths. PAG is validated here, before any work, so an invalid setting
+    /// refuses before a weight is touched.
     pub(crate) fn generate_with_run(
         &self,
         req: &ZImageControlRequest,
@@ -1496,12 +1679,11 @@ impl ZImageControl {
             effective.guidance = None;
         }
         let req = &effective;
-        let pag = resolved_pag.as_ref();
-        let (image, executed_steps) = read_with_prepared_spec(self.prepared_spec.as_ref(), || {
+        read_with_prepared_spec(self.prepared_spec.as_ref(), || {
             if req.cancel.is_cancelled() {
                 return Err(CandleError::Canceled);
             }
-            common::observe_pag_policy(pag);
+            common::observe_pag_policy(resolved_pag.as_ref());
             if self.transformer.is_none() {
                 if !req.memory.stage_residency {
                     return Err(CandleError::Msg(
@@ -1509,25 +1691,21 @@ impl ZImageControl {
                             .into(),
                     ));
                 }
-                return self.generate_staged(req, skeleton, pag, run, on_progress);
+                return self.generate_staged(req, skeleton, run, on_progress);
             }
             if self.base || experimental {
-                self.generate_base(req, skeleton, pag, run, on_progress)
+                self.generate_base(req, skeleton, run, on_progress)
             } else {
-                self.generate_turbo(req, skeleton, pag, run, on_progress)
+                self.generate_turbo(req, skeleton, run, on_progress)
             }
-        })?;
-        let receipt = resolved_pag
-            .as_ref()
-            .map(|resolved| resolved.execution_report(executed_steps));
-        Ok((image, receipt))
+        })
     }
 
-    /// The original **Turbo** (distilled, no-CFG) control denoise — condition Z-Image-Turbo on the
+    /// The original **Turbo** (distilled, no-CFG) control render — condition Z-Image-Turbo on the
     /// control image via the Fun-ControlNet, denoising with the distilled flow-match Euler schedule
-    /// (4-step shift-3.0, single cond forward per step). **Byte-unchanged by sc-8680** — Z-Image-Turbo is
-    /// guidance-distilled, so this stays exactly as validated (`req.guidance`/`req.negative_prompt` are
-    /// ignored here).
+    /// (4-step shift-3.0, single cond forward per step; [`denoise_control`]). **Byte-unchanged by
+    /// sc-8680** — Z-Image-Turbo is guidance-distilled, so this stays exactly as validated
+    /// (`req.guidance`/`req.negative_prompt` are ignored here).
     ///
     /// With PAG, an active step runs one extra conditional forward with the step's main layers
     /// perturbed (`v + scale·(v − v_perturbed)`, MLX Turbo control's no-CFG combination).
@@ -1535,16 +1713,9 @@ impl ZImageControl {
         &self,
         req: &ZImageControlRequest,
         skeleton: &Image,
-        pag: Option<&candle_gen::gen_core::PagResolved>,
         run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<(Image, u32)> {
-        // Turbo (distilled) semantics: honor `req.steps` verbatim, only clamping the degenerate 0 up to
-        // a single step. This intentionally differs from `generate_base`, where `steps == 0` means "use
-        // the 50-step default" — the distilled schedule expects a caller-chosen small count (≈4), so an
-        // unset value here is a floor, not a request for the default.
-        let steps = req.steps.max(1);
-        let total = steps as u32;
+    ) -> Result<(Image, Option<candle_gen::gen_core::PagExecutionReport>)> {
         let lat_h = (req.height / SPATIAL_SCALE) as usize;
         let lat_w = (req.width / SPATIAL_SCALE) as usize;
 
@@ -1556,100 +1727,39 @@ impl ZImageControl {
 
         // Deterministic, launch-portable initial noise (sc-3673), CPU RNG → device.
         let noise = self.seed_noise(req.seed, lat_h, lat_w)?;
-
-        // Flow-match Euler schedule (the txt2img construction: Some(mu), no static shift).
-        let image_seq_len = ((lat_h as u32 / PATCH_SIZE) * (lat_w as u32 / PATCH_SIZE)) as usize;
-        let mu = calculate_shift(
-            image_seq_len,
-            BASE_IMAGE_SEQ_LEN,
-            MAX_IMAGE_SEQ_LEN,
-            BASE_SHIFT,
-            MAX_SHIFT,
-        );
-        let mut scheduler = FlowMatchEulerDiscreteScheduler::new(SchedulerConfig::z_image_turbo());
-        scheduler.set_timesteps(steps, Some(mu));
-
-        // prepare_inputs pads cap_feats (+ mask) and adds the frame axis → latents (1,16,1,lat_h,lat_w).
-        let prepared = prepare_inputs(&noise, std::slice::from_ref(&cap), &self.device)?;
-        let cap_feats = prepared.cap_feats;
-        let cap_mask = prepared.cap_mask;
-        let mut latents = prepared.latents;
-        let scale =
-            candle_gen::execution::f64_policy("z-image/control_scale", req.control_scale as f64);
+        // The resident route records the control scale once, before the denoise.
+        candle_gen::execution::f64_policy("z-image/control_scale", req.control_scale as f64);
         let transformer = self.resident_transformer()?;
-        let dit_prepared = transformer.prepare_control_conditioning(
-            &latents,
-            &cap_feats,
-            &cap_mask,
+        let (latents, pag_receipt) = denoise_control(
+            transformer,
+            req,
+            self.base,
+            &noise,
+            &cap,
+            None,
             &control_context,
-            req.memory,
-            &req.cancel,
+            ControlScalarObservation::Observed,
+            run,
+            on_progress,
         )?;
-
-        // Per-step latent preview (epic 16948, sc-16957). A bespoke loop, so it numbers its own frames
-        // against the shared step-keyed counter — over the same `steps` it reports as `Progress::Step
-        // { total }`. Emitted at the TOP of the iteration, on the latent ENTERING step `step_i`, which
-        // is where the shared drivers emit (`candle-gen/src/sampler.rs`). The 33-channel control
-        // context is a closure capture inside `forward_control_prepared`, never part of `latents`.
-        let preview_counter = crate::preview::bespoke_counter(steps);
-        candle_gen::execution::schedule_f64(
-            "z-image-turbo-euler",
-            &scheduler.sigmas,
-            "flow-velocity",
-        );
-        candle_gen::execution::runtime(latents.device(), latents.dtype());
-        if let Some(run) = run {
-            run.begin_denoise_phase(0).map_err(CandleError::from)?;
-        }
-        for step_i in 0..steps {
-            if req.cancel.is_cancelled() {
-                return Err(CandleError::Canceled);
-            }
-            candle_gen::preview::emit_preview_at(&req.preview, &preview_counter, step_i, || {
-                crate::preview::project_frame_latents(&latents)
-            });
-            let t_norm = scheduler.current_timestep_normalized();
-            let t = Tensor::from_vec(vec![t_norm as f32], (1,), &self.device)?;
-            // Dual-injection control forward; the velocity is negated (Z-Image sign convention).
-            let velocity = predict_control_velocity(
-                transformer,
-                &latents,
-                &t,
-                &dit_prepared,
-                None,
-                scale,
-                pag,
-                step_i,
-                steps,
-                req.memory,
-                &req.cancel,
-            )?;
-            latents = scheduler.step(&velocity, &latents)?;
-            on_progress(Progress::Step {
-                current: step_i as u32 + 1,
-                total,
-            });
-        }
-        if let Some(run) = run {
-            run.end_denoise_phase(0).map_err(CandleError::from)?;
-        }
 
         on_progress(Progress::Decoding);
         // Decode the final latent: native Z-Image VAE by default, or the `zimage-turbo` PiD student (4× SR)
         // when this generation opted in (`req.use_pid`) and `with_pid` loaded one (epic 7840, sc-8044).
         let pid_decoder = self.pid_decoder_for(req)?;
-        Ok((self.decode(&latents, pid_decoder.as_ref())?, total))
+        Ok((self.decode(&latents, pid_decoder.as_ref())?, pag_receipt))
     }
 
-    /// The **base** (undistilled, full-CFG) control denoise (sc-8680) — the candle sibling of
+    /// The **base** (undistilled, full-CFG) control render (sc-8680) — the candle sibling of
     /// `mlx-gen-z-image::model_base_control` / `pipeline::denoise_control_cfg_with_progress`. It reuses
-    /// the identical dual-injection control transformer but mirrors [`crate::pipeline::render_base`]:
+    /// the identical dual-injection control transformer but mirrors the base txt2img render
+    /// (`crate::pipeline::render_base`), through [`denoise_control`]'s sampler loop:
     ///
     /// * **Static shift = 6.0** schedule ([`crate::pipeline::base_scheduler_config`], `set_timesteps(N,
-    ///   None)`), default ~**50 steps** ([`BASE_DEFAULT_STEPS`]). We feed that σ table to
+    ///   None)`), default ~**50 steps** ([`BASE_DEFAULT_STEPS`]). That σ table feeds
     ///   [`run_flow_sampler`](candle_gen::run_flow_sampler) with [`TimestepConvention::OneMinusSigma`],
     ///   which derives the DiT timestep `t = 1−σ` from the σ schedule itself — structurally free of the
-    ///   Turbo `Some(mu)`-vs-`None` timesteps-desync speckle (we never read `current_timestep_normalized`).
+    ///   Turbo `Some(mu)`-vs-`None` timesteps-desync speckle (it never reads `current_timestep_normalized`).
     /// * **Real CFG**: each step runs the control DiT **twice** — once on the prompt conditioning and
     ///   once on the negative/uncond conditioning — both threading the **same** constant control context +
     ///   scale (control residuals inject identically on each pass, per the MLX base control loop), and
@@ -1662,21 +1772,13 @@ impl ZImageControl {
         &self,
         req: &ZImageControlRequest,
         skeleton: &Image,
-        pag: Option<&candle_gen::gen_core::PagResolved>,
         run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<(Image, u32)> {
-        // Base (undistilled) semantics: `steps == 0` means "unset" → the 50-step default. This differs
-        // from `generate_turbo`, which clamps 0 up to 1 rather than substituting a default (see there).
-        let steps = if req.steps == 0 {
-            BASE_DEFAULT_STEPS
-        } else {
-            req.steps
-        };
+    ) -> Result<(Image, Option<candle_gen::gen_core::PagExecutionReport>)> {
         let lat_h = (req.height / SPATIAL_SCALE) as usize;
         let lat_w = (req.width / SPATIAL_SCALE) as usize;
-        let scale =
-            candle_gen::execution::f64_policy("z-image/control_scale", req.control_scale as f64);
+        // The resident route records the control scale and the guidance once, before the denoise.
+        candle_gen::execution::f64_policy("z-image/control_scale", req.control_scale as f64);
 
         // Real CFG: default 4.0 (the base card); 1.0 turns CFG off (single cond forward).
         let guidance = candle_gen::execution::f32_policy(
@@ -1700,130 +1802,25 @@ impl ZImageControl {
 
         // Deterministic, launch-portable initial noise (sc-3673).
         let noise = self.seed_noise(req.seed, lat_h, lat_w)?;
-
-        // Static shift=6.0 schedule (the base model's scheduler_config.json). Unlike the Turbo path's
-        // `Some(mu)` no-op, `None` fires the static-shift branch; `run_flow_sampler`'s `OneMinusSigma`
-        // reads t = 1−σ from these σ directly, so there is no timesteps desync to guard against.
-        let mut scheduler =
-            FlowMatchEulerDiscreteScheduler::new(crate::pipeline::base_scheduler_config());
-        scheduler.set_timesteps(steps, None);
-        let sigmas: Vec<f32> = scheduler.sigmas.iter().map(|&s| s as f32).collect();
-        let sigmas = candle_gen::resolve_flow_schedule_with_shift(
-            req.scheduler.as_deref(),
-            req.scheduler_shift,
-            6.0f32.ln(),
-            steps,
-            &sigmas,
-        )
-        .map_err(|error| CandleError::Msg(error.to_string()))?;
-
-        // prepare_inputs pads cap_feats (+ mask) and adds the frame axis for the cond and (when CFG is
-        // on) the uncond branch.
-        let prepared = prepare_inputs(&noise, std::slice::from_ref(&cap), &self.device)?;
-        let cap_feats = prepared.cap_feats;
-        let cap_mask = prepared.cap_mask;
-        let uncond = match neg_cap.as_ref() {
-            Some(neg) => {
-                let p = prepare_inputs(&noise, std::slice::from_ref(neg), &self.device)?;
-                Some((p.cap_feats, p.cap_mask))
-            }
-            None => None,
-        };
         let transformer = self.resident_transformer()?;
-        let dit_prepared = transformer.prepare_control_conditioning(
-            &prepared.latents,
-            &cap_feats,
-            &cap_mask,
+        let (latents, pag_receipt) = denoise_control(
+            transformer,
+            req,
+            self.base,
+            &noise,
+            &cap,
+            neg_cap.as_ref(),
             &control_context,
-            req.memory,
-            &req.cancel,
-        )?;
-        let uncond_prepared = match uncond.as_ref() {
-            Some((features, mask)) => Some(transformer.prepare_control_conditioning(
-                &prepared.latents,
-                features,
-                mask,
-                &control_context,
-                req.memory,
-                &req.cancel,
-            )?),
-            None => None,
-        };
-
-        // Per-step latent preview (epic 16948, sc-16957). The CFG blend and the constant 33-channel
-        // control context both live inside the predict closure below, so the hook only ever sees the
-        // single conditional target trajectory.
-        let preview = crate::preview::hook(&req.preview);
-        let spans = run.map_or_else(
-            || std::iter::once(0..sigmas.len().saturating_sub(1)).collect(),
-            |run| run.plan().denoise_spans(),
-        );
-        let total_steps = sigmas.len().saturating_sub(1);
-        let canonical_solver =
-            candle_gen::gen_core::sampling::canonical_solver_or_euler(req.sampler.as_deref());
-        let mut eval_idx = 0usize;
-        let latents = candle_gen::run_flow_sampler_spans(
-            req.sampler.as_deref(),
-            TimestepConvention::OneMinusSigma,
-            &sigmas,
-            &spans,
+            ControlScalarObservation::Observed,
             run,
-            false,
-            prepared.latents,
-            req.seed,
-            &req.cancel,
             on_progress,
-            Some(&preview),
-            |latents, t| -> Result<Tensor> {
-                let t_tensor = Tensor::from_vec(vec![t], (1,), &self.device)?;
-                // Multi-stage solvers evaluate an outer step more than once; every evaluation of
-                // step `i` shares step `i`'s PAG scale and layers (the base routes' indexing).
-                let step_idx = candle_gen::gen_core::sampling::step_index_for_eval(
-                    canonical_solver,
-                    eval_idx,
-                    total_steps,
-                );
-                eval_idx += 1;
-                // The uncond branch threads the SAME constant control context + scale (residuals
-                // inject identically on both passes — the MLX base control loop's behaviour).
-                let uncond = match (uncond.as_ref(), uncond_prepared.as_ref()) {
-                    (Some((_neg_feats, _neg_mask)), Some(uncond_prepared)) => {
-                        Some((uncond_prepared, guidance))
-                    }
-                    (None, None) => None,
-                    _ => {
-                        return Err(CandleError::Msg(
-                            "z-image control: CFG conditioning preparation mismatch".into(),
-                        ))
-                    }
-                };
-                // Conditional velocity (Z-Image sign convention: the DiT output is negated before the
-                // flow-match step), CFG, then PAG. The control context + scale thread through every
-                // forward.
-                predict_control_velocity(
-                    transformer,
-                    latents,
-                    &t_tensor,
-                    &dit_prepared,
-                    uncond,
-                    scale,
-                    pag,
-                    step_idx,
-                    total_steps,
-                    req.memory,
-                    &req.cancel,
-                )
-            },
         )?;
 
         on_progress(Progress::Decoding);
         // Decode the final latent: native Z-Image VAE by default, or the `zimage-turbo` PiD student (4× SR)
         // when this generation opted in (`req.use_pid`) and `with_pid` loaded one (epic 7840, sc-8044).
         let pid_decoder = self.pid_decoder_for(req)?;
-        Ok((
-            self.decode(&latents, pid_decoder.as_ref())?,
-            total_steps as u32,
-        ))
+        Ok((self.decode(&latents, pid_decoder.as_ref())?, pag_receipt))
     }
 
     /// Deterministic, launch-portable initial latent noise (sc-3673, shared [`common::seed_noise`]).
@@ -2252,15 +2249,50 @@ mod tests {
             .all(|&step| (turbo.step_scale(step, 4) > 0.0) == (step < 3)));
     }
 
+    /// The control report carries every image and exactly the receipt it was handed — the one
+    /// assembly both the registered route (planned and unplanned) and `generate_with_report` use.
+    #[test]
+    fn control_generation_report_carries_images_and_the_pag_receipt() {
+        let image = |value: u8| Image {
+            width: 2,
+            height: 1,
+            pixels: vec![value; 6],
+        };
+        let receipt = candle_gen::gen_core::PagResolved {
+            scale: 1.2,
+            adaptive_scale: 0.0,
+            layers: vec![15],
+            start: 0.0,
+            stop: 0.75,
+        }
+        .execution_report(4);
+        let report = control_generation_report(vec![image(1), image(2)], Some(receipt.clone()));
+        assert_eq!(report.pag, Some(receipt));
+        match report.output {
+            Some(candle_gen::gen_core::GenerationOutput::Images(images)) => {
+                assert_eq!(images, vec![image(1), image(2)])
+            }
+            other => panic!("control report must carry its images, got {other:?}"),
+        }
+        assert_eq!(control_generation_report(vec![image(3)], None).pag, None);
+    }
+
     /// PAG on the control route perturbs only the conditional pass's selected main layers: at an
     /// active step the velocity is `eps + scale·(v_cond − v_perturbed)` over the (CFG) `eps`, with the
-    /// uncond branch and the control stack untouched; with no PAG, a zero scale, or a step outside
-    /// the window the velocity is bit-identical to the plain control forward.
+    /// uncond branch and the control stack untouched; with no PAG, a step outside the window, or an
+    /// in-window step whose (decayed) scale is zero, the velocity is bit-identical to the plain
+    /// control forward and no perturbed pass runs.
+    ///
+    /// A test-only probe records every control forward: its PAG step context, the leading span it
+    /// perturbed, and a digest of the exact hints the control stack injected. So this also shows the
+    /// forward count of each case, that the perturbed span is the image prefix (not the whole
+    /// `[image, caption]` sequence), and that the perturbed pass's control refiner and control
+    /// layers computed the conditional pass's hints bit for bit.
     #[test]
     #[ignore = "model inference; explicit model-proof workflow"]
     fn control_pag_perturbs_only_conditional_main_layers_and_scale_zero_is_bit_identical() {
         use candle_gen::candle_nn::VarMap;
-        use candle_gen::gen_core::{PagConfig, PagResolved};
+        use candle_gen::gen_core::PagResolved;
 
         let dev = Device::Cpu;
         let mut cfg = DitConfig::z_image_turbo();
@@ -2299,6 +2331,9 @@ mod tests {
         let uncond = transformer
             .prepare_control_conditioning(&latent, &neg_cap, &mask, &control, memory, &cancel)
             .unwrap();
+        // One frame of 4×4 latents in 2×2 patches: the image prefix is 4 tokens, ahead of the
+        // caption tokens in the unified sequence.
+        let image_tokens = 4usize;
         let control_scale = 0.7;
         let guidance = 4.0f32;
         let total_steps = 4;
@@ -2326,25 +2361,37 @@ mod tests {
             .neg()
             .unwrap()
         };
+        // One prediction and the control forwards it ran.
         let predict = |cfg_on: bool, pag: Option<&PagResolved>, step_idx: usize| {
-            predict_control_velocity(
+            transformer.start_forward_probe();
+            let velocity = predict_control_velocity(
                 &transformer,
                 &latent,
                 &t,
                 &cond,
                 cfg_on.then_some((&uncond, guidance)),
-                control_scale,
+                &|| control_scale,
                 pag,
                 step_idx,
                 total_steps,
                 memory,
                 &cancel,
             )
-            .unwrap()
+            .unwrap();
+            (velocity, transformer.take_forward_probe())
         };
 
+        transformer.start_forward_probe();
         let v_cond = forward(&cond, None);
         let v_uncond = forward(&uncond, None);
+        let plain = transformer.take_forward_probe();
+        assert_eq!(plain.len(), 2);
+        assert!(plain.iter().all(|record| record.pag.is_none()));
+        let (cond_pass, uncond_pass) = (plain[0], plain[1]);
+        assert_ne!(
+            cond_pass.hints, uncond_pass.hints,
+            "the control-layer hints see the caption, so the two conditionings must differ"
+        );
         let eps_cfg =
             (&v_uncond + ((&v_cond - &v_uncond).unwrap() * guidance as f64).unwrap()).unwrap();
         // The tiny DiT has two main layers; perturb the second on a Turbo-shaped window.
@@ -2355,6 +2402,19 @@ mod tests {
             start: 0.0,
             stop: 0.75,
         };
+        // An in-window step whose decayed scale is exactly zero: 1 − 2·(2/4) = 0.
+        let decayed = PagResolved {
+            scale: 1.0,
+            adaptive_scale: 2.0,
+            layers: vec![1],
+            start: 0.0,
+            stop: 1.0,
+        };
+        assert!(decayed.step_scale(1, total_steps) > 0.0);
+        assert_eq!(decayed.step_scale(2, total_steps), 0.0);
+        assert_eq!(resolved.step_scale(3, total_steps), 0.0);
+
+        transformer.start_forward_probe();
         let v_perturbed = forward(
             &cond,
             Some(common::PagStepContext {
@@ -2362,6 +2422,15 @@ mod tests {
                 step_idx: 0,
                 total_steps,
             }),
+        );
+        let perturbed_pass = ControlForwardRecord {
+            pag: Some((0, total_steps, image_tokens)),
+            hints: cond_pass.hints,
+        };
+        assert_eq!(
+            transformer.take_forward_probe(),
+            vec![perturbed_pass],
+            "the perturbed pass perturbs the image prefix and keeps the conditional hints"
         );
         assert_ne!(
             bits(&v_perturbed),
@@ -2371,25 +2440,21 @@ mod tests {
 
         for cfg_on in [false, true] {
             let eps = if cfg_on { &eps_cfg } else { &v_cond };
-            // PAG off: no PAG, a zero-scaled config (resolves to no PAG), and a step outside the
-            // window all run no perturbed pass and are bit-identical to the plain control forward.
-            assert_eq!(bits(&predict(cfg_on, None, 0)), bits(eps));
-            for base in [false, true] {
-                let zero = resolve_control_pag(
-                    base,
-                    Some(&PagConfig {
-                        scale: 0.0,
-                        ..Default::default()
-                    }),
-                )
-                .unwrap();
-                assert!(zero.is_none());
-                assert_eq!(bits(&predict(cfg_on, zero.as_ref(), 0)), bits(eps));
+            let unperturbed = if cfg_on {
+                vec![cond_pass, uncond_pass]
+            } else {
+                vec![cond_pass]
+            };
+            // PAG off: no PAG, a step outside the window, and an in-window zero-scaled step each run
+            // exactly the plain forwards (no perturbed pass) and are bit-identical to them.
+            for (pag, step_idx) in [(None, 0), (Some(&resolved), 3), (Some(&decayed), 2)] {
+                let (velocity, forwards) = predict(cfg_on, pag, step_idx);
+                assert_eq!(bits(&velocity), bits(eps), "cfg {cfg_on}, step {step_idx}");
+                assert_eq!(forwards, unperturbed, "cfg {cfg_on}, step {step_idx}");
             }
-            assert_eq!(bits(&predict(cfg_on, Some(&resolved), 3)), bits(eps));
 
-            // PAG on: eps + scale·(v_cond − v_perturbed), the perturbed pass on the conditional
-            // branch only (the uncond branch enters through eps unperturbed).
+            // PAG on: eps + scale·(v_cond − v_perturbed), the one perturbed pass on the
+            // conditional branch only (the uncond branch enters through eps unperturbed).
             let expected = candle_gen::gen_core::guidance::pag_apply(
                 &candle_gen::CandleLatentOps,
                 eps,
@@ -2398,14 +2463,17 @@ mod tests {
                 resolved.scale,
             )
             .unwrap();
-            let actual = predict(cfg_on, Some(&resolved), 0);
+            let (actual, forwards) = predict(cfg_on, Some(&resolved), 0);
             assert_eq!(bits(&actual), bits(&expected));
             assert_ne!(bits(&actual), bits(eps));
+            let mut with_perturbed = unperturbed.clone();
+            with_perturbed.push(perturbed_pass);
+            assert_eq!(forwards, with_perturbed, "cfg {cfg_on}");
         }
 
-        // The perturbed pass leaves the control stack's hints alone: with the hints scaled to zero
-        // PAG still changes the output, and its change differs from the hinted pass's — the hints
-        // enter the perturbed pass exactly as they enter the conditional one.
+        // The hints enter the perturbed pass exactly as they enter the conditional one: with the
+        // hints scaled to zero PAG still changes the output, and its change differs from the
+        // hinted pass's.
         let unhinted = |pag| {
             transformer
                 .forward_control_prepared_with_pag(&latent, &t, &cond, 0.0, memory, &cancel, pag)
@@ -2425,6 +2493,244 @@ mod tests {
         #[cfg(feature = "model-inference-proof")]
         println!(
             "\nMODEL_INFERENCE_BODY_COMPLETED control::tests::control_pag_perturbs_only_conditional_main_layers_and_scale_zero_is_bit_identical"
+        );
+    }
+
+    /// Both control denoise loops — the distilled Turbo Euler loop and the CFG-capable sampler loop
+    /// with a two-stage solver — run the request's PAG and report what ran, through
+    /// [`denoise_control`], the function every route (resident Turbo, resident base, staged) calls.
+    ///
+    /// For every evaluation the probe shows the unperturbed conditional pass, the unperturbed uncond
+    /// pass when CFG is on, and exactly one perturbed pass when that evaluation's outer step has a
+    /// positive PAG scale: tagged with that step and the schedule length, perturbing the image
+    /// prefix, with the conditional pass's hints. Inactive steps (outside the window, or decayed to
+    /// zero) run no perturbed pass. The receipt names the steps of the schedule and the active ones;
+    /// PAG unset or zero-scaled returns no receipt and a bit-identical latent.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn control_pag_denoise_loops_run_the_request_pag_and_report_its_steps() {
+        use candle_gen::candle_nn::VarMap;
+        use candle_gen::gen_core::sampling::{canonical_solver_or_euler, step_index_for_eval};
+        use candle_gen::gen_core::PagConfig;
+
+        let dev = Device::Cpu;
+        let mut cfg = DitConfig::z_image_turbo();
+        cfg.dim = 128;
+        cfg.n_heads = 1;
+        cfg.n_kv_heads = 1;
+        cfg.n_layers = 2;
+        cfg.n_refiner_layers = 2;
+        cfg.cap_feat_dim = 64;
+        cfg.use_accelerated_attn = false;
+        let base_vars = VarMap::new();
+        let base = ZImageTransformer2DModel::new_inference(
+            &cfg,
+            VarBuilder::from_varmap(&base_vars, DType::F32, &dev),
+        )
+        .unwrap();
+        let control_vars = VarMap::new();
+        let transformer = ZImageControlTransformer::from_weights(
+            base,
+            &cfg,
+            VarBuilder::from_varmap(&control_vars, DType::F32, &dev),
+            false,
+        )
+        .unwrap();
+        // A 32×32 request: 4×4 latents, so the image prefix is 4 tokens.
+        let image_tokens = 4usize;
+        let noise = Tensor::randn(0f32, 1f32, (1, cfg.in_channels, 4, 4), &dev).unwrap();
+        let control = Tensor::randn(0f32, 1f32, (1, CONTROL_IN_DIM, 1, 4, 4), &dev).unwrap();
+        let cap = Tensor::randn(0f32, 1f32, (3, cfg.cap_feat_dim), &dev).unwrap();
+        let neg_cap = Tensor::randn(0f32, 1f32, (5, cfg.cap_feat_dim), &dev).unwrap();
+        let total_steps = 4usize;
+        let request = |pag: Option<PagConfig>, guidance: Option<f32>, sampler: Option<&str>| {
+            ZImageControlRequest {
+                width: 32,
+                height: 32,
+                steps: total_steps,
+                control_scale: 0.7,
+                guidance,
+                sampler: sampler.map(str::to_string),
+                seed: 7,
+                pag,
+                ..Default::default()
+            }
+        };
+        let bits = |t: &Tensor| -> Vec<u32> {
+            t.flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        };
+        // One full denoise through the routes' shared entry point, and the forwards it ran.
+        let denoise = |base_mode: bool, req: &ZImageControlRequest, neg: Option<&Tensor>| {
+            transformer.start_forward_probe();
+            let (latents, receipt) = denoise_control(
+                &transformer,
+                req,
+                base_mode,
+                &noise,
+                &cap,
+                neg,
+                &control,
+                ControlScalarObservation::Observed,
+                None,
+                &mut |_: Progress| {},
+            )
+            .unwrap();
+            (latents, receipt, transformer.take_forward_probe())
+        };
+        // Split a loop's forwards into evaluations: (conditional pass, perturbed pass if any).
+        let evaluations = |forwards: &[ControlForwardRecord], cfg_on: bool| {
+            let mut out: Vec<(ControlForwardRecord, Option<ControlForwardRecord>)> = Vec::new();
+            let mut next = 0;
+            while next < forwards.len() {
+                let cond = forwards[next];
+                assert!(
+                    cond.pag.is_none(),
+                    "evaluation {} must open unperturbed",
+                    out.len()
+                );
+                next += 1;
+                if cfg_on {
+                    let uncond = forwards[next];
+                    assert!(uncond.pag.is_none(), "the uncond pass is never perturbed");
+                    assert_ne!(
+                        uncond.hints, cond.hints,
+                        "the uncond pass uses its own caption"
+                    );
+                    next += 1;
+                }
+                let perturbed = forwards.get(next).copied().filter(|r| r.pag.is_some());
+                next += usize::from(perturbed.is_some());
+                out.push((cond, perturbed));
+            }
+            out
+        };
+
+        for (mode, base_mode, guidance, sampler, neg, pag, expected_active) in [
+            // Turbo control: Turbo's window [0, 0.75) is active on steps 0..=2 of 4.
+            (
+                "turbo euler",
+                false,
+                None,
+                None,
+                None,
+                PagConfig {
+                    scale: 1.5,
+                    layers: Some(vec![1]),
+                    ..Default::default()
+                },
+                3u32,
+            ),
+            // Base control with CFG and a two-stage solver: 1 − 2·progress is positive on steps
+            // 0 and 1 of 4 and decays to zero, inside the window, from step 2.
+            (
+                "base cfg heun",
+                true,
+                Some(4.0),
+                Some("heun"),
+                Some(&neg_cap),
+                PagConfig {
+                    scale: 1.0,
+                    adaptive_scale: Some(2.0),
+                    layers: Some(vec![1]),
+                    ..Default::default()
+                },
+                2u32,
+            ),
+        ] {
+            let cfg_on = neg.is_some();
+            let solver = canonical_solver_or_euler(sampler);
+            let resolved = resolve_control_pag(base_mode, Some(&pag))
+                .unwrap()
+                .expect("an active PAG setting resolves");
+
+            // PAG unset, and PAG at scale zero: no receipt, no perturbed pass, the same latent.
+            let (off, off_receipt, off_forwards) =
+                denoise(base_mode, &request(None, guidance, sampler), neg);
+            assert_eq!(off_receipt, None, "{mode}");
+            assert!(off_forwards.iter().all(|r| r.pag.is_none()), "{mode}");
+            let zero = PagConfig {
+                scale: 0.0,
+                ..pag.clone()
+            };
+            let (zeroed, zero_receipt, zero_forwards) =
+                denoise(base_mode, &request(Some(zero), guidance, sampler), neg);
+            assert_eq!(zero_receipt, None, "{mode}");
+            assert_eq!(bits(&zeroed), bits(&off), "{mode}");
+            assert_eq!(zero_forwards, off_forwards, "{mode}");
+
+            // PAG on.
+            let (on, receipt, forwards) = denoise(
+                base_mode,
+                &request(Some(pag.clone()), guidance, sampler),
+                neg,
+            );
+            assert_ne!(bits(&on), bits(&off), "{mode}: PAG must change the denoise");
+            let evals = evaluations(&forwards, cfg_on);
+            assert_eq!(
+                evaluations(&off_forwards, cfg_on).len(),
+                evals.len(),
+                "{mode}: PAG adds passes, never evaluations"
+            );
+            if matches!(solver, candle_gen::gen_core::sampling::Solver::Euler) {
+                assert_eq!(evals.len(), total_steps, "{mode}");
+            } else {
+                assert!(evals.len() > total_steps, "{mode}: a two-stage solver");
+            }
+            let mut evaluated_steps = std::collections::BTreeSet::new();
+            let mut perturbed_steps = std::collections::BTreeSet::new();
+            for (eval_idx, (cond, perturbed)) in evals.iter().enumerate() {
+                let step = step_index_for_eval(solver, eval_idx, total_steps);
+                evaluated_steps.insert(step);
+                match perturbed {
+                    Some(perturbed) => {
+                        assert!(resolved.step_scale(step, total_steps) > 0.0, "{mode}");
+                        assert_eq!(
+                            perturbed.pag,
+                            Some((step, total_steps, image_tokens)),
+                            "{mode}: evaluation {eval_idx}"
+                        );
+                        assert_eq!(perturbed.hints, cond.hints, "{mode}: {eval_idx}");
+                        perturbed_steps.insert(step);
+                    }
+                    None => assert_eq!(
+                        resolved.step_scale(step, total_steps),
+                        0.0,
+                        "{mode}: evaluation {eval_idx} skipped an active step"
+                    ),
+                }
+            }
+            assert_eq!(
+                evaluated_steps,
+                (0..total_steps).collect(),
+                "{mode}: every step evaluated"
+            );
+            assert_eq!(perturbed_steps.len() as u32, expected_active, "{mode}");
+            let receipt = receipt.expect("an active PAG run returns its receipt");
+            assert_eq!(
+                receipt,
+                resolved.execution_report(total_steps as u32),
+                "{mode}"
+            );
+            assert_eq!(
+                (
+                    receipt.total_steps,
+                    receipt.active_steps,
+                    receipt.layers.clone()
+                ),
+                (total_steps as u32, expected_active, vec![1]),
+                "{mode}"
+            );
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED control::tests::control_pag_denoise_loops_run_the_request_pag_and_report_its_steps"
         );
     }
 

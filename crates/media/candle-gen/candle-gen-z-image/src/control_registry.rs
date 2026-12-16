@@ -213,10 +213,10 @@ impl ZImageControlGenerator {
         if let Some(run) = run {
             run.finish_rendering();
         }
-        Ok(gen_core::GenerationReport {
-            pag: pag_receipt,
-            ..gen_core::GenerationReport::from_output(GenerationOutput::Images(images))
-        })
+        Ok(crate::control::control_generation_report(
+            images,
+            pag_receipt,
+        ))
     }
 
     fn generate_planned_inner(
