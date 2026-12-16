@@ -2493,33 +2493,31 @@ fn continuity_publication_respects_the_final_cancellation_boundary() {
 fn native_memory_prepare_prices_the_unified_carry_allowance_once() {
     use mlx_gen::gen_core::{
         h3_continuity::{H3CarryCapture, H3CarrySink, H3Continuity},
-        standard_memory_behavior_context, MemoryBehaviorRoute, MemoryMode, MemoryStrategy,
+        LoadShape, MemoryStrategy,
     };
 
-    let model = generator_at("/snap/transformer");
+    let root = tempfile::tempdir().expect("fixture root");
+    weightless_snapshot(root.path());
+    let spec = LoadSpec::new(WeightsSource::Dir(root.path().to_path_buf()))
+        .with_load_shape(LoadShape::DeferredMaterialization);
+    let model = load(&spec).expect("weights-free load");
+    let contract = model
+        .memory_strategy_contract()
+        .expect("loaded memory contract");
+    let mut context =
+        crate::memory_strategy::registered_fixture(&spec, contract, MemoryStrategy::BoundedDecode)
+            .expect("bounded decode contexts")
+            .into_iter()
+            .next()
+            .expect("text-to-video context")
+            .context;
     let mut req = GenerationRequest {
         prompt: "a lighthouse".into(),
-        width: 384,
-        height: 224,
-        frames: Some(124),
+        width: context.geometry.width,
+        height: context.geometry.height,
+        frames: Some(context.geometry.frames),
         ..Default::default()
     };
-    let mut context = standard_memory_behavior_context(
-        &model.memory_strategy,
-        MemoryStrategy::BoundedDecode,
-        model.memory_tier,
-        MemoryBehaviorRoute {
-            mode: MemoryMode::TextToImage,
-            reference_count: 0,
-            use_pid: false,
-            has_phases: true,
-            overlay: None,
-        },
-    )
-    .unwrap();
-    context.geometry.width = req.width;
-    context.geometry.height = req.height;
-    context.geometry.frames = req.frames.unwrap();
     let baseline = context.predicted_peak_bytes;
     req.extensions.h3_mut().continuity = Some(H3Continuity {
         capture: Some(H3CarryCapture {
@@ -2536,9 +2534,14 @@ fn native_memory_prepare_prices_the_unified_carry_allowance_once() {
         .combined_bytes();
     assert!(allowance > 0);
     context.budget.total_bytes = baseline + allowance - 1;
-    assert!(model
+    let refusal = model
         .prepare_memory_execution(&req, &context, None)
-        .is_err());
+        .err()
+        .expect("one byte below the carry budget must be refused");
+    assert!(
+        refusal.to_string().contains("exceeds effective budget"),
+        "{refusal}"
+    );
     context.budget.total_bytes += 1;
     let admitted = model
         .prepare_memory_execution(&req, &context, None)
