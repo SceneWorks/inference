@@ -8,7 +8,7 @@ use mlx_gen::attention::{
 };
 use mlx_gen::{Error, Result};
 use mlx_rs::ops::{
-    add, concatenate_axis, divide, greater, logical_and, maximum, multiply, softmax_axis, subtract,
+    add, concatenate_axis, divide, gt, logical_and, maximum, multiply, softmax_axis, subtract,
     which,
 };
 use mlx_rs::{Array, Dtype};
@@ -157,10 +157,7 @@ fn redistribute(
     let pool = add(&scene_mass, &motion_mass)?;
     let updated_scene = multiply(&pool, &divide(&weighted_scene, &safe_combined)?)?;
     let zero = Array::from_f32(0.0);
-    let nonzero_groups = logical_and(
-        &greater(&scene_mass, &zero)?,
-        &greater(&motion_mass, &zero)?,
-    )?;
+    let nonzero_groups = logical_and(&gt(&scene_mass, &zero)?, &gt(&motion_mass, &zero)?)?;
     let delta = which(
         &nonzero_groups,
         &subtract(&updated_scene, &scene_mass)?,

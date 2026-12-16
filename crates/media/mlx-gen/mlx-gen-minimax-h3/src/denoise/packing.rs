@@ -763,8 +763,7 @@ impl PackedLayout {
         let stride = self.rows_per_frame as usize;
         let first = generated[0] as usize;
         let mut positions = self.position_rows.clone();
-        let time = positions[first][0]
-            + crate::denoise::ROPE_FRAME_RESCALE * f64::from(self.geometry.num_frames);
+        let time = positions[first][0] + self.geometry.video_rope_span();
         positions.extend(
             self.position_rows[first..first + stride]
                 .iter()

@@ -1,7 +1,6 @@
 //! Model-call-only H3 scene conditions. The native solver state stays on the ordinary layout.
 
 use std::cell::Cell;
-use std::ops::Range;
 
 use gen_core_h3::h3_continuity::H3CarryPlan;
 use gen_core_h3::h3_protection::H3ProtectionPlan;
