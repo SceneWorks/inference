@@ -26,6 +26,7 @@ pub mod providers {
     pub use candle_gen_instantid as instantid;
     pub use candle_gen_iris as iris;
     pub use candle_gen_joycaption as joycaption;
+    pub use candle_gen_kandinsky_imagesr as kandinsky_imagesr;
     pub use candle_gen_kolors as kolors;
     pub use candle_gen_krea as krea;
     pub use candle_gen_ltx as ltx;
@@ -262,6 +263,7 @@ pub const SHARED_ATTENTION_ROUTING: &[(&str, SharedAttentionRouting)] = {
         ("z_image_control", ALL),
         ("z_image_turbo_control", ALL),
         ("iris_3b_restore", ALL),
+        ("kandinsky_imagesr_2", ALL),
         // The identity routes denoise with FLUX.1 / the vendored SDXL UNet.
         (candle_gen_pulid::memory_strategy::PROVIDER_ID, ALL),
         (candle_gen_instantid::memory_strategy::PROVIDER_ID, ALL),
@@ -367,6 +369,7 @@ fn register_providers_with_flux3_mode(
     let registry = candle_gen_instantid::register_providers(registry);
     let registry = candle_gen_iris::register_providers(registry);
     let registry = candle_gen_joycaption::register_providers(registry);
+    let registry = candle_gen_kandinsky_imagesr::register_providers(registry);
     let registry = candle_gen_kolors::register_providers(registry);
     let registry = candle_gen_krea::register_providers(registry);
     let registry = candle_gen_ltx::register_providers(registry);

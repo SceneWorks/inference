@@ -613,6 +613,26 @@ pub const IRIS_3B: ComponentLicense = ComponentLicense {
     retrieved: "2026-10-10",
 };
 
+/// `kandinskylab/Kandinsky-ImageSR-2.0` — the baked one-step DiT transformer and pipeline
+/// (SW-7278). The model card front matter at pinned revision
+/// `124c46dec91d01085e2f13cb791bb8ca04ff5722` declares `license: mit`, and the upstream code
+/// repository (`kandinskylab/kandinsky-image-sr` @ `908daa1a26cf942b1ecb06a0b02cab5776e39bb6`)
+/// ships the MIT License (`Copyright (c) 2026 kandinskylab`, `Copyright (c) 2026 gen-ai-team`).
+///
+/// The bundled `vae/` is redistributed from `black-forest-labs/FLUX.1-schnell` under Apache-2.0
+/// (confirmed by both the model card's License section and `vae/config.json`'s `_name_or_path`),
+/// so it resolves separately through [`FLUX1_SCHNELL`] per the redistributed-component rule.
+/// Provider catalogs map `kandinsky_imagesr_2` to `&["kandinsky_imagesr_2", "flux1_schnell"]`.
+pub const KANDINSKY_IMAGESR_2: ComponentLicense = ComponentLicense {
+    component: "kandinsky_imagesr_2",
+    source_url: "https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0",
+    gated: false,
+    declared: "mit",
+    family: "mit",
+    attribution: Some("Kandinsky ImageSR 2.0 \u{a9} 2026 kandinskylab — licensed under MIT"),
+    retrieved: "2026-12-16",
+};
+
 /// `Kwai-Kolors/Kolors-IP-Adapter-Plus`. Unlike its `Kolors-ControlNet-Pose` sibling, which declares
 /// nothing at all, this repository declares `apache-2.0` — so the absence next door is one
 /// repository's omission and not a Kwai-Kolors-wide policy. Its bundled CLIP-ViT-L/14-336 image
@@ -1461,6 +1481,7 @@ pub const MEDIA_COMPONENT_LICENSES: &[ComponentLicense] = &[
     INSTANTID,
     IP_ADAPTER,
     IRIS_3B,
+    KANDINSKY_IMAGESR_2,
     KOLORS_IP_ADAPTER_PLUS,
     KREA_2_RAW,
     KREA_2_TURBO,
@@ -1533,8 +1554,9 @@ mod tests {
     fn every_row_is_in_the_slice_and_resolves_by_key() {
         // The sync preserves the 77 shared rows plus all three FLUX3 and all three MOSS rows;
         // sc-24213 adds Supra2-IMG, Flan-T5-Base and sd-vae-ft-mse: 83 -> 86. SW-7099 adds
-        // MiniMax-H3-Image-PE: 87. SW-7090 adds MiniMax-H3-Image: 88.
-        assert_eq!(MEDIA_COMPONENT_LICENSES.len(), 89);
+        // MiniMax-H3-Image-PE: 87. SW-7090 adds MiniMax-H3-Image: 88. SW-7485 adds Ideogram 4.6
+        // Dev: 89. SW-7278 adds Kandinsky ImageSR 2.0: 90.
+        assert_eq!(MEDIA_COMPONENT_LICENSES.len(), 90);
         for row in MEDIA_COMPONENT_LICENSES {
             assert_eq!(
                 resolve_component(MEDIA_COMPONENT_LICENSES, row.component),
@@ -1943,6 +1965,8 @@ mod tests {
         // docs/licensing/sw-7099-minimax-h3-image-pe-licence-evidence.md.
         // SW-7485 read the pinned Ideogram 4.6 license on 2026-12-09. See
         // docs/licensing/sw-7485-ideogram-4-6-licence-evidence.md.
+        // SW-7278 read the pinned Kandinsky ImageSR 2.0 model card and LICENSE on 2026-12-16. See
+        // docs/licensing/sw-7278-kandinsky-imagesr-2-licence-evidence.md.
         const EVIDENCE_PACK_DATES: &[&str] = &[
             "2026-08-02",
             "2026-08-12",
@@ -1955,6 +1979,7 @@ mod tests {
             "2026-10-20",
             "2026-11-10",
             "2026-12-09",
+            "2026-12-16",
         ];
         for row in MEDIA_COMPONENT_LICENSES {
             assert!(

@@ -1120,7 +1120,7 @@ fn complete_catalog_has_stable_conforming_surface() {
         .transforms()
         .map(|r| (r.descriptor)().id.to_string())
         .collect();
-    assert_eq!(transforms, ["iris_3b_restore"]);
+    assert_eq!(transforms, ["iris_3b_restore", "kandinsky_imagesr_2"]);
     assert!(registry
         .transforms()
         .all(|r| (r.descriptor)().backend == "candle"));
@@ -1217,6 +1217,7 @@ fn complete_catalog_has_stable_conforming_surface() {
         [
             "anima_base",
             "flux3_klein_base",
+            "ideogram_4_6_dev",
             "iris_3b",
             "iris_3b_depth",
             "iris_3b_restore",
@@ -1275,8 +1276,8 @@ fn complete_catalog_has_stable_conforming_surface() {
         .chain(&text_embedders)
         .chain(&transforms)
         .collect();
-    assert_eq!(distinct.len(), 83);
-    assert_eq!(super::provider_components().len(), 79);
+    assert_eq!(distinct.len(), 84);
+    assert_eq!(super::provider_components().len(), 80);
 }
 
 /// The manifest emitter runs on **this** catalog's three slices, and its output is
@@ -2539,6 +2540,7 @@ fn slice_c_migrated_routes_derive_memory_contracts_without_legacy_fixtures() {
         "iris_3b",
         "iris_3b_depth",
         "iris_3b_restore",
+        "kandinsky_imagesr_2",
         "krea_2_raw",
         "krea_2_edit",
         "krea_2_turbo",

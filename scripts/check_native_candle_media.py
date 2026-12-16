@@ -20,6 +20,11 @@ ROUTES = {
     "instantid": ("model:Weights::from_file(", "model:Resampler::from_weights(", "model:load_sdxl_controlnet("),
     "iris": ("nn:mmap_var_builder(", "nn:src.native_linear("),
     "joycaption": ("lib:candle_llm::text_registry(", "lib:.load_for_model_with("),
+    "kandinsky_imagesr": (
+        "transformer:Weights::from_file_with_key_dtype(",
+        "transformer:w.linear(",
+        "transform:mmap_var_builder(",
+    ),
     "kolors": ("pipeline:mmap_var_builder(", "chatglm3:CausalLm::from_weights_on_device_with_options("),
     "krea": ("loader:LogicalWeightReader", "loader:.native_projection(", "control_provider:Weights::from_file("),
     "ltx": ("tier:mmap_var_builder_with_geometry(", "quant:.native_linear_weight("),

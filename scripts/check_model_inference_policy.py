@@ -615,6 +615,7 @@ NEUTRAL_TEST_PACKAGES = {
     'sceneworks-gen-core-family',
     'sceneworks-gen-core-flux3', 'sceneworks-gen-core-h3',
     'sceneworks-gen-core-image', 'sceneworks-gen-core-iris',
+    'sceneworks-gen-core-kandinsky-imagesr',
     'sceneworks-gen-core-ltx', 'sceneworks-gen-core-memory-wan',
     'sceneworks-gen-core-moss-image', 'sceneworks-gen-core-moss-image-policy',
     'sceneworks-gen-core-nag-policy',

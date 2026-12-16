@@ -259,6 +259,13 @@ pub const PROVIDER_COMPONENTS: &[ProviderComponents] = &[
         provider_id: "iris_3b_restore",
         components: &["iris_3b"],
     },
+    // --- kandinsky-imagesr (SW-7279) --------------------------------------------------------
+    // Prompt-free baked 3D DiT (`kandinskylab/Kandinsky-ImageSR-2.0`, Apache-2.0) paired with the
+    // bundled FLUX.1-schnell AutoencoderKL (`vae/config.json`'s `_name_or_path`).
+    ProviderComponents {
+        provider_id: "kandinsky_imagesr_2",
+        components: &["kandinsky_imagesr_2", "flux1_schnell"],
+    },
     // --- kolors -----------------------------------------------------------------------------
     // The `Kwai-Kolors/Kolors-diffusers` repository row is an AMBIGUOUS hole (sc-16662 U6), so the
     // UNet, VAE and derived tokenizer contribute nothing. The ChatGLM3-6B text encoder is governed
@@ -694,7 +701,7 @@ mod tests {
     /// failing.
     #[test]
     fn mapping_is_sorted_and_every_key_resolves() {
-        assert_eq!(PROVIDER_COMPONENTS.len(), 76);
+        assert_eq!(PROVIDER_COMPONENTS.len(), 77);
         let ids: Vec<&str> = PROVIDER_COMPONENTS.iter().map(|p| p.provider_id).collect();
         let mut sorted = ids.clone();
         sorted.sort_unstable();
@@ -726,10 +733,10 @@ mod tests {
         let registered = registered_ids();
         assert_eq!(
             registered.len(),
-            80,
-            "80 distinct Candle provider ids: 73 generators (including SW-6982 bespoke & Qwen Edit \
+            81,
+            "81 distinct Candle provider ids: 73 generators (including SW-6982 bespoke & Qwen Edit \
              registrations) + 20 trainers (16 also generator ids) + 1 captioner + 2 embedders + \
-             1 transform (iris_3b_restore)"
+             2 transforms (iris_3b_restore, kandinsky_imagesr_2)"
         );
 
         let mapped: BTreeSet<&str> = PROVIDER_COMPONENTS.iter().map(|p| p.provider_id).collect();
@@ -922,6 +929,7 @@ mod tests {
                 "iris_3b",
                 "iris_3b_depth",
                 "iris_3b_restore",
+                "kandinsky_imagesr_2",
                 "ltx_2_3",
                 "ltx_2_3_distilled",
                 "minimax_h3",

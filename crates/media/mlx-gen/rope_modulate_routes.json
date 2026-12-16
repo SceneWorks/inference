@@ -30,6 +30,10 @@
       "rope": "shared: qkv::apply_rope_eager AdjacentPair RestoreInput (DiT Rope::apply, SW-6140) + mlx-llm primitives::rope (Qwen3-VL tower); cos/sin (2-D grid; the 1-D text table built by Rope::line_1d is a fused-eligible candidate not yet routed through apply_rope_1d)",
       "modulate": "shared: nn::modulate_eager one_matches_scale=true (nn::modulate, SW-6140)"
     },
+    "mlx-gen-kandinsky-imagesr": {
+      "rope": "shared: mlx_layers::rope::apply_rope AdjacentPair TokenMajor RestoreInput over cached 3-D cos/sin tables (SW-F380); cos/sin (3-axis)",
+      "modulate": "shared: mlx_layers::adaln::modulate_eager strong-f32 1 (blocks + OutLayer, SW-F380)"
+    },
     "mlx-gen-kolors": {
       "rope": "shared: qkv::apply_rope_eager AdjacentPair, rot_dims=rotary_dim (ChatGLM3, SW-6140); cos/sin (explicit left-padded positions)",
       "modulate": "n/a (SDXL UNet, no adaLN)"
