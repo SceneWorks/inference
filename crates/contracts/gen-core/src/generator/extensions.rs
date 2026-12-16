@@ -325,7 +325,7 @@ pub struct H3Extension {
     /// Opt-in native H3 carry input, end anchor and capture.
     pub continuity: Option<crate::h3_continuity::H3Continuity>,
     /// Opt-in scene reference, delayed anchors, tapered carry noise and attention balance.
-    pub protection: Option<crate::h3_protection::H3Protection>,
+    pub protection: Option<Box<crate::h3_protection::H3Protection>>,
 }
 
 impl H3Extension {
