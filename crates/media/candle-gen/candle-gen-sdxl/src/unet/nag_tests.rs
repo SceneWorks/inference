@@ -27,7 +27,7 @@ fn wave(shape: (usize, usize, usize), step: f32) -> Tensor {
 
 /// Replace every variable's random initialization with a fixed wave, so the proof is reproducible.
 fn fix_weights(varmap: &nn::VarMap) {
-    let vars = varmap.data().lock().unwrap();
+    let vars = candle_gen::lock_recover(varmap.data());
     let mut names: Vec<&String> = vars.keys().collect();
     names.sort();
     for (index, name) in names.into_iter().enumerate() {

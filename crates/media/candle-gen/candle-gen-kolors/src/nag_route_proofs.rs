@@ -80,7 +80,7 @@ fn wave(shape: &[usize], step: f32, scale: f32) -> Tensor {
 /// Replace every variable's random initialization with a fixed wave: fan-in-scaled projections and
 /// convolutions, unit-centred normalization gains, small biases.
 fn fix_weights(varmap: &VarMap) {
-    let vars = varmap.data().lock().unwrap();
+    let vars = candle_gen::lock_recover(varmap.data());
     let mut names: Vec<&String> = vars.keys().collect();
     names.sort();
     for (index, name) in names.into_iter().enumerate() {

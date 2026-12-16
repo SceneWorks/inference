@@ -996,14 +996,17 @@ mod tests {
     ///   `render_base`) that the two registered descriptors reach, and their staged-residency twins
     ///   (`denoise_sequential`, `denoise_base_sequential`) that a `stage_residency` request reaches
     ///   instead. txt2img and img2img are the same site — img2img only changes the start step.
-    /// * `control.rs` — **two** hooked driver sites (the base-mode staged and resident control lanes)
-    ///   plus **two** direct emissions (the distilled Turbo lanes, which own bespoke Euler loops).
+    /// * `control.rs` — **one** hooked driver site (`denoise_control_sampler`, the CFG-capable loop
+    ///   that the base-mode and experimental control lanes, resident and staged alike, all run) plus
+    ///   **one** direct emission (`denoise_control_turbo`, the distilled Turbo lanes' bespoke Euler
+    ///   loop, again shared by the resident and staged lanes). Every control lane reaches them through
+    ///   the one `denoise_control` entry point.
     /// * `edit.rs` — **one** direct emission, the img2img / masked-edit provider's bespoke loop.
     ///
     /// `training.rs` is the deliberate omission and is pinned as such below.
     ///
     /// Counts alone are not the whole assertion. Each direct emission also has its **sink** and its
-    /// **step index** pinned positionally, per file: `control.rs`'s two must emit into `&req.preview`
+    /// **step index** pinned positionally, per file: `control.rs`'s one must emit into `&req.preview`
     /// at the absolute `step_i`, `edit.rs`'s one at the re-based `step_i - start` its reduced schedule
     /// requires. Both are silent-wrong-output defects that a count cannot see.
     ///
@@ -1024,7 +1027,7 @@ mod tests {
                 0usize,
                 "",
             ),
-            ("control.rs", include_str!("control.rs"), 2, 2, "step_i"),
+            ("control.rs", include_str!("control.rs"), 1, 1, "step_i"),
             ("edit.rs", include_str!("edit.rs"), 0, 1, "step_i - start"),
         ] {
             let mut total_sites = 0usize;
@@ -1136,8 +1139,8 @@ mod tests {
             }
         }
         assert_eq!(
-            constructions, 6,
-            "expected 6 hook constructions (4 in pipeline.rs, 2 in control.rs)"
+            constructions, 5,
+            "expected 5 hook constructions (4 in pipeline.rs, 1 in control.rs)"
         );
     }
 

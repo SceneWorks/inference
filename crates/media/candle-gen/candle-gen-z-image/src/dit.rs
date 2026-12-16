@@ -1817,6 +1817,9 @@ impl ZImageTransformer2DModel {
         Ok(out)
     }
 
+    /// The main-layer traversal of the VACE control forward. `pag` is `(step context, image prefix
+    /// length)`: the shared op perturbs the selected main layers exactly as the base forward does,
+    /// while `after_layer` still adds the (unperturbed) control hints after each block.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn control_run_layers<F>(
         &self,
@@ -1827,6 +1830,7 @@ impl ZImageTransformer2DModel {
         adaln: &Tensor,
         attention_plan: AttentionPlan<'_>,
         transformer_window: usize,
+        pag: Option<(crate::common::PagStepContext<'_>, usize)>,
         after_layer: F,
     ) -> candle_gen::Result<Tensor>
     where
@@ -1841,7 +1845,7 @@ impl ZImageTransformer2DModel {
             attention_plan,
             transformer_window,
             None,
-            None,
+            pag,
             after_layer,
         )
     }

@@ -9,6 +9,8 @@
 //! (`control_scale > 0`) and **without** (`control_scale = 0` → the VACE hints contribute zero, so the
 //! forward reduces to the base Z-Image txt2img) — and assert the outputs differ meaningfully. Plus the
 //! cancel contract. The "does it match the pose" judgement is the eyeball check on the written PPMs.
+//! A PAG render at the mode's recommended scale checks the real route end to end: it must return the
+//! PAG receipt of the schedule it ran (and an unset PAG none) and must change the image.
 //!
 //! Run (after deploying weights into a local dir):
 //! ```text
@@ -30,7 +32,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use candle_gen::gen_core::runtime::CancelFlag;
-use candle_gen::gen_core::Progress;
+use candle_gen::gen_core::{GenerationOutput, Image, PagConfig, Progress};
 use candle_gen::testkit::{env_path, mean_abs_diff, read_ppm, write_ppm};
 
 use crate::control::{ZImageControl, ZImageControlPaths, ZImageControlRequest};
@@ -116,19 +118,62 @@ fn run_control_validation(
         // Inert: this harness validates the pose-control pipeline. The per-step preview stream
         // (epic 16948, sc-16957) has its own real-weight harness, `tests/preview_real_weights.rs`.
         preview: candle_gen::gen_core::PreviewSink::default(),
+        pag: None,
     };
 
     let mut noop = |_p: Progress| {};
 
-    // With control.
+    // With control (PAG unset: the report carries no PAG receipt).
     let t = std::time::Instant::now();
-    let out_ctrl = model
-        .generate(&req, &skeleton, &mut noop)
+    let report = model
+        .generate_with_report(&req, &skeleton, &mut noop)
         .expect("generate (control)");
     println!("[{tag}][control] {:?}", t.elapsed());
+    assert_eq!(report.pag, None, "PAG unset must report no PAG receipt");
+    let out_ctrl = single_image(report);
     write_ppm(
         &out_dir.join(format!("zimage_control_{tag}.ppm")),
         &out_ctrl,
+    );
+
+    // With control + PAG at the mode's recommended scale (Turbo 1.2 on [0, 0.75), base 1.5 on
+    // [0, 1)): the real route returns the receipt of the schedule it ran and the extra perturbed
+    // passes change the image. Before the adapter branch below, so the registered (adapter-set)
+    // configuration runs it too.
+    let pag_req = ZImageControlRequest {
+        pag: Some(PagConfig {
+            scale: crate::control::control_pag_capability(base).recommended_scale,
+            ..Default::default()
+        }),
+        ..req.clone()
+    };
+    let resolved = model
+        .validate_pag(&pag_req)
+        .expect("recommended PAG resolves")
+        .expect("recommended PAG is active");
+    let t = std::time::Instant::now();
+    let report = model
+        .generate_with_report(&pag_req, &skeleton, &mut noop)
+        .expect("generate (control + PAG)");
+    println!("[{tag}][control+pag] {:?}", t.elapsed());
+    let receipt = report
+        .pag
+        .clone()
+        .expect("an active PAG render reports its receipt");
+    assert_eq!(receipt, resolved.execution_report(steps as u32));
+    assert!(receipt.active_steps > 0, "{receipt:?}");
+    let out_pag = single_image(report);
+    assert_eq!(
+        (out_pag.width, out_pag.height),
+        (out_ctrl.width, out_ctrl.height)
+    );
+    assert_ne!(
+        out_pag.pixels, out_ctrl.pixels,
+        "PAG must change the control render"
+    );
+    write_ppm(
+        &out_dir.join(format!("zimage_control_{tag}_pag.ppm")),
+        &out_pag,
     );
     if let Some(adapter) = std::env::var_os("ZIMG_CTRL_LORA") {
         drop(model);
@@ -243,4 +288,12 @@ fn run_control_validation(
     println!(
         "[{tag}] Z-Image Fun-ControlNet validation PASS ✅ (eyeball the PPMs for pose adherence)"
     );
+}
+
+/// The one image of a single-image control report.
+fn single_image(report: candle_gen::gen_core::GenerationReport) -> Image {
+    match report.output {
+        Some(GenerationOutput::Images(mut images)) if images.len() == 1 => images.remove(0),
+        other => panic!("a control render returns exactly one image, got {other:?}"),
+    }
 }
