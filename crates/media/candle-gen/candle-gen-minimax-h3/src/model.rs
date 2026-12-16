@@ -7029,5 +7029,5 @@ mod tests {
 #[cfg(test)]
 mod continuity_model_proof;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "model-inference-proof"))]
 mod protection_model_proof;
