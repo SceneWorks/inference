@@ -2622,6 +2622,7 @@ dependencies = [
  "mlx-gen-instantid",
  "mlx-gen-iris",
  "mlx-gen-joycaption",
+ "mlx-gen-kandinsky-imagesr",
  "mlx-gen-kolors",
  "mlx-gen-krea",
  "mlx-gen-krea-realtime",
@@ -2830,6 +2831,21 @@ dependencies = [
  "mlx-gen",
  "mlx-llm",
  "sceneworks-gen-core-testkit",
+]
+
+[[package]]
+name = "mlx-gen-kandinsky-imagesr"
+version = "0.0.0"
+dependencies = [
+ "image",
+ "mlx-gen",
+ "mlx-layers",
+ "pmetal-mlx-rs",
+ "sceneworks-gen-core",
+ "sceneworks-gen-core-kandinsky-imagesr",
+ "sceneworks-gen-core-testkit",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

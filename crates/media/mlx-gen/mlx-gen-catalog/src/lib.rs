@@ -32,6 +32,7 @@ pub mod providers {
     pub use mlx_gen_instantid as instantid;
     pub use mlx_gen_iris as iris;
     pub use mlx_gen_joycaption as joycaption;
+    pub use mlx_gen_kandinsky_imagesr as kandinsky_imagesr;
     pub use mlx_gen_kolors as kolors;
     pub use mlx_gen_krea as krea;
     pub use mlx_gen_krea_realtime as krea_realtime;
@@ -98,6 +99,7 @@ pub fn register_providers(registry: ProviderRegistryBuilder) -> ProviderRegistry
     let registry = mlx_gen_instantid::register_providers(registry);
     let registry = mlx_gen_iris::register_providers(registry);
     let registry = mlx_gen_joycaption::register_providers(registry);
+    let registry = mlx_gen_kandinsky_imagesr::register_providers(registry);
     let registry = mlx_gen_kolors::register_providers(registry);
     let registry = mlx_gen_krea::register_providers(registry);
     let registry = mlx_gen_krea_realtime::register_providers(registry);
@@ -1057,7 +1059,8 @@ mod tests {
         // `mlx-gen-ltx` `ltx_2_3` to the full 12-surface deferred matrix (+6 surfaces), and
         // promotes `mlx-gen-svd` from `resident_only: true` to S+D (`resident_only: false`,
         // +4 surfaces) — 61 -> 62 registrations, 3 -> 2 resident-only routes, 592 -> 614 surfaces.
-        assert_eq!(registry.memory_strategy_registrations().len(), 63);
+        // SW-7278 adds `kandinsky_imagesr_2` (+1 composed memory registration, +4 Bf16Only surfaces).
+        assert_eq!(registry.memory_strategy_registrations().len(), 64);
         let route_derived: Vec<_> = registry
             .memory_strategy_registrations()
             .filter(|registration| {
@@ -1132,12 +1135,14 @@ mod tests {
         // 50 -> 51), `mochi_1` joins the 12-surface group (+12, 51 -> 52), and `svd_xt` leaves
         // `resident_only` to publish dense bf16 x 2 policies x 2 load shapes (+4) — 686 total
         // with SW-7439's `flux3_klein`/`flux3_klein_base`/`supra2_img`/`moss_image_{base,sft}` upgrades.
+        // SW-7278 adds `kandinsky_imagesr_2` (+4 Bf16Only surfaces).
         assert_eq!(
             surfaces.len(),
-            52 * 12 + 12 + 4 + 4 + 12 + 12 + 2 + 4 + 8 + 4 + 4
+            52 * 12 + 12 + 4 + 4 + 12 + 12 + 2 + 4 + 8 + 4 + 4 + 4
         );
-        // The MLX catalog's only composed memory routes are Iris depth (a provider-specific API)
-        // and Iris restoration (a transform): real routes with no gen-core generator registration.
+        // The MLX catalog's composed memory routes are Iris depth (a provider-specific API),
+        // Iris restoration (a transform), and Kandinsky ImageSR 2.0 (a transform): real routes
+        // with no gen-core generator registration.
         let composed: std::collections::BTreeSet<_> = surfaces
             .iter()
             .filter(|surface| surface.composed)
@@ -1145,7 +1150,7 @@ mod tests {
             .collect();
         assert_eq!(
             composed.into_iter().collect::<Vec<_>>(),
-            ["iris_3b_depth", "iris_3b_restore"]
+            ["iris_3b_depth", "iris_3b_restore", "kandinsky_imagesr_2"]
         );
         let spec = mlx_gen::LoadSpec::new(mlx_gen::WeightsSource::Dir("/nonexistent".into()))
             .with_load_shape(mlx_gen::LoadShape::DeferredMaterialization);
@@ -1748,7 +1753,7 @@ mod tests {
             .transforms()
             .map(|r| (r.descriptor)().id.to_string())
             .collect();
-        assert_eq!(transforms, ["iris_3b_restore"]);
+        assert_eq!(transforms, ["iris_3b_restore", "kandinsky_imagesr_2"]);
         assert!(registry
             .transforms()
             .all(|r| (r.descriptor)().backend == "mlx"));
@@ -1897,8 +1902,9 @@ mod tests {
         // sc-24213 adds `supra2_img` (its own complete row): 80 / 70.
         // SW-7090 adds `minimax_h3_image` (a generator with its own complete row): 81 / 71.
         // SW-6982 adds `instantid` (a generator with its own component row): 82 / 72.
-        assert_eq!(distinct.len(), 71);
-        assert_eq!(super::MLX_MEDIA_PROVIDER_COMPONENTS.len(), 67);
+        // SW-7278 adds `kandinsky_imagesr_2` (a transform with its own complete row): 72 / 68.
+        assert_eq!(distinct.len(), 72);
+        assert_eq!(super::MLX_MEDIA_PROVIDER_COMPONENTS.len(), 68);
     }
 
     /// Every shipped generator that advertises [`ConditioningKind::Control`] must also say **which**

@@ -205760,6 +205760,101 @@
     }
   },
   {
+    "package": "mlx-gen-kandinsky-imagesr",
+    "target": "mlx_gen_kandinsky_imagesr",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::synthetic_tiny_baked_transformer_and_pipeline_parity",
+    "source": "crates/media/mlx-gen/mlx-gen-kandinsky-imagesr/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "mlx_gen_kandinsky_imagesr",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Deterministic tiny KandinskyImageSRBakedTransformer3DModel MLX fixture; crates/media/mlx-gen/mlx-gen-kandinsky-imagesr/src/transformer.rs::transformer::tests::synthetic_tiny_baked_transformer_and_pipeline_parity",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "Baked vs unbaked visual modulation parity in FP32, BF16 tile_batch_size=2 vs 1 parity, one_step_t vs creativity parity, unbaked timestep refusal, and end-only body/device markers",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kandinsky-imagesr/src/transformer.rs::transformer::tests::synthetic_tiny_baked_transformer_and_pipeline_parity",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-kandinsky-imagesr",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "kandinsky_imagesr_real_weights::real_weights_kandinsky_imagesr_2_mlx_proof",
+    "source": "crates/media/mlx-gen/mlx-gen-kandinsky-imagesr/tests/kandinsky_imagesr_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "kandinskylab/Kandinsky-ImageSR-2.0@124c46dec91d01085e2f13cb791bb8ca04ff5722, official BF16 baked transformer + FLUX 16ch VAE, source-defined deterministic RGB inputs (257x193 x2, 160x128 x4 creativity 0/8, 320x280 x4 multi-tile batch 1/2, raw one_step_t=0.15, mid-run cancel)",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-kandinsky-imagesr/tests/kandinsky_imagesr_real_weights.rs::kandinsky_imagesr_real_weights::real_weights_kandinsky_imagesr_2_mlx_proof",
+    "required_environment": [
+      "KANDINSKY_IMAGESR_2_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "KANDINSKY_IMAGESR_2_SNAPSHOT",
+        "pin": "kandinskylab/Kandinsky-ImageSR-2.0@124c46dec91d01085e2f13cb791bb8ca04ff5722"
+      }
+    ],
+    "device_witness": "Selected device at the successful learned backend tensor boundary.",
+    "output_contract": "Registered Kandinsky ImageSR 2.0 transform runs odd/rectangular x2, x4 creativity 0 vs 8 delta, multi-tile 320x280 x4 seam continuity, tile_batch_size 2 vs 1 parity, raw one_step_t=0.15 vs creativity=4 parity, and mid-run cancellation; preserves input/output PNGs and receipt.json.",
+    "output_artifacts": [
+      "input_photo_257x193.png",
+      "output_photo_x2_c4.png",
+      "input_illus_160x128.png",
+      "output_illus_x4_c0.png",
+      "output_illus_x4_c8.png",
+      "input_grid_320x280.png",
+      "output_grid_x4_c4_b1.png",
+      "output_grid_x4_c4_b2.png",
+      "receipt.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kandinsky-imagesr/tests/kandinsky_imagesr_real_weights.rs::kandinsky_imagesr_real_weights::real_weights_kandinsky_imagesr_2_mlx_proof",
+      "requirements": [
+        {
+          "slot": "kandinsky-imagesr-components",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
     "package": "mlx-gen-kolors",
     "target": "integration",
     "target_kind": "test",

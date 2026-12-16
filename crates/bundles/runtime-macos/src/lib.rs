@@ -983,8 +983,9 @@ mod tests {
             }
         }
         assert_eq!(media_eligible, 33, "macos-mlx eligible media route count");
+        // SW-7278 adds `kandinsky_imagesr_2` (+1 non-diffusion ineligible route: 35 -> 36).
         assert_eq!(
-            media_ineligible, 35,
+            media_ineligible, 36,
             "macos-mlx ineligible media route count"
         );
 
