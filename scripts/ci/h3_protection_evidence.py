@@ -106,6 +106,8 @@ def verify_receipt(value: dict, backend: str) -> dict:
         if "parent_digest" not in take or take["parent_digest"] != parent:
             raise ValueError(f"H3 protection take {name} is not linked to its declared native carry")
         start = {"parent": 0, "repeat": 2 * advance}.get(name, advance)
+        if type(take.get("start_frame")) is not int or take["start_frame"] != start:
+            raise ValueError(f"H3 protection take {name} starts at the wrong absolute frame")
         verify_metrics(take.get("metrics"), GEOMETRY["frames"], start, joined=(name != "parent"))
         by_name[name] = take
     prompt = by_name["control"]["prompt"]

@@ -36,6 +36,7 @@ def receipt():
             "seed": evidence.SEEDS[index],
             "prompt": "moving camera" if name != "repeat" else "moving subject",
             "elapsed_seconds": 1.0,
+            "start_frame": start,
             "state_digest": f"{index:064x}",
             "parent_digest": parent,
             "settings": deepcopy(evidence.SETTINGS[name]),
@@ -57,6 +58,7 @@ class H3ProtectionEvidence(unittest.TestCase):
         changes = (
             ("prompt", "different prompt"),
             ("seed", 99),
+            ("start_frame", 84),
             ("parent_digest", "f" * 64),
             ("settings", evidence.SETTINGS["anchor"]),
         )
