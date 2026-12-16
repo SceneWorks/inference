@@ -496,6 +496,13 @@ CONTINUITY_PROOF_ROUTES = {
     ("mlx", "continuity_real", "h3_native_continuity_real"): (
         MLX_TESTS / "continuity_real.rs", "mlx-gen-minimax-h3", "integration", "test", "mlx",
     ),
+    ("mlx", "protection_real", "h3_native_protection_real"): (
+        MLX_TESTS / "protection_real.rs", "mlx-gen-minimax-h3", "integration", "test", "mlx",
+    ),
+    ("candle", "model::protection_model_proof", "h3_candle_protection_real"): (
+        CANDLE_SRC / "model/protection_model_proof.rs",
+        "candle-gen-minimax-h3", "candle_gen_minimax_h3", "lib", "candle-cuda",
+    ),
     ("candle", "model::continuity_model_proof", "h3_candle_paired_latent_continuity_real"): (
         CANDLE_SRC / "model/continuity_model_proof.rs",
         "candle-gen-minimax-h3", "candle_gen_minimax_h3", "lib", "candle-cuda",
