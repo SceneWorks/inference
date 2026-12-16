@@ -25,8 +25,8 @@
 
 use gen_core::nag::{NagLayout, NagSpan};
 use gen_core::{
-    GenerationRequest, ModelDescriptor, NagCapability, NagExecutionReport, NagVideoRows,
-    NagWorkspace, Result,
+    Conditioning, GenerationRequest, ModelDescriptor, NagCapability, NagConfig, NagExecutionReport,
+    NagVideoRows, NagWorkspace, Result,
 };
 
 /// UMT5-XXL caption rows per prompt; Wan pads every caption to this length.
@@ -128,18 +128,79 @@ pub const fn krea_realtime_nag_capability(frames_per_block: u32) -> NagCapabilit
 /// Route default text guidance (`omega_txt`) of both Bernini routes.
 pub const BERNINI_DEFAULT_GUIDANCE: f32 = 4.0;
 
+/// Workspace of the Bernini expert pair. Both experts' negative contexts are prepared before the
+/// denoise starts and held until it ends (MLX prepares every block's negative K/V of both experts
+/// up front; Candle holds both experts' projected negative context), so a negative caption row
+/// holds its UMT5 row plus, for each of the two experts, its projected row and its key and value
+/// in every block.
+pub const BERNINI_NAG_WORKSPACE: NagWorkspace = {
+    let one = WAN_14B_NAG_WORKSPACE;
+    NagWorkspace {
+        text_embedding_width: UMT5_WIDTH + 2 * (one.text_embedding_width - UMT5_WIDTH),
+        ..one
+    }
+};
+
 /// NAG on the Bernini renderer and the full Bernini pipeline (which also serves Bernini Image as a
 /// one-frame request), declared by both routes on both backends. The DiT is a Wan2.2-A14B expert
-/// pair that reads the caption only through the text cross-attention; the experts never hold their
-/// negative context at the same time.
+/// pair that reads the caption only through the text cross-attention; both experts hold their
+/// negative context for the whole denoise ([`BERNINI_NAG_WORKSPACE`]).
 ///
 /// A Bernini request turns its multi-pass guidance off with `guidance == 1.0`, the same law as every
 /// Wan route. While NAG is active every renderer mode (`t2v`, `t2v_apg`, `v2v`, `v2v_chain`,
 /// `v2v_apg`, `r2v_apg`, `rv2v`) and every full-Bernini ViT mode (`vae_txt_vit[_wapg]`,
 /// `rv2v_wapg`, `r2v_wapg`, `v2v_apg`) runs only its fully conditioned pass, with NAG guiding the
 /// packed target rows; the image, video and target omegas and the APG momentum are not used.
+///
+/// The packed source segments (reference images, video clips, the source video of an edit) sit
+/// outside the target clip on the token axis, so the row law's `frames` does not count them: a
+/// consumer prices them as `reference_tokens`, through [`bernini_packed_source_rows`].
+///
+/// The full route's semantic planner (the Qwen2.5-VL MAR loop that plans the ViT embeddings both
+/// DiT branches read) is outside the NAG and CFG law: its fixed planner-internal text and image ViT
+/// guidance and its three streams ([`bernini_planner_captions`], the unconditional one over the
+/// request's CFG negative caption) run the same whether NAG is active or not. NAG and the request's
+/// `guidance` govern the DiT denoise only.
 pub const fn bernini_nag_capability() -> NagCapability {
-    wan_nag_capability(BERNINI_DEFAULT_GUIDANCE, WAN_14B_NAG_WORKSPACE)
+    wan_nag_capability(BERNINI_DEFAULT_GUIDANCE, BERNINI_NAG_WORKSPACE)
+}
+
+/// Packed source token rows of one Bernini forward for a `width` x `height` request: every reference
+/// image (one latent frame each) and every conditioning video clip (its Wan token frames), each
+/// encoded at the request's size and packed ahead of the target. Pass as `reference_tokens` to
+/// [`NagCapability::incremental_workspace_bytes`]; the row law's `frames` counts the target only.
+pub fn bernini_packed_source_rows(width: u32, height: u32, conditioning: &[Conditioning]) -> u64 {
+    let frames: u64 = conditioning
+        .iter()
+        .map(|c| match c {
+            Conditioning::Reference { .. } => 1,
+            Conditioning::MultiReference { images } => images.len() as u64,
+            Conditioning::VideoClip { frames, .. } => {
+                WAN_VIDEO_ROWS.guided_token_frames(u32::try_from(frames.len()).unwrap_or(u32::MAX))
+            }
+            _ => 0,
+        })
+        .fold(0u64, u64::saturating_add);
+    BERNINI_NAG_WORKSPACE
+        .frame_target_rows(width, height)
+        .saturating_mul(frames)
+}
+
+/// The negative caption a Bernini route encodes for its DiT, on either backend: the NAG negative
+/// caption while NAG is active (the collapsed pass never reads a CFG negative, so none is encoded),
+/// otherwise the request's CFG negative caption `cfg_negative`.
+pub fn bernini_negative_caption<'a>(nag: Option<&'a NagConfig>, cfg_negative: &'a str) -> &'a str {
+    match nag {
+        Some(config) => config.negative_prompt.as_str(),
+        None => cfg_negative,
+    }
+}
+
+/// Captions of the full route's three MAR planner streams, `[cond, imgcond, uncond]`: the prompt
+/// with the source visuals, the prompt alone, and the request's CFG negative caption alone. The
+/// planner is outside the NAG law ([`bernini_nag_capability`]), so these never depend on NAG.
+pub fn bernini_planner_captions<'a>(prompt: &'a str, cfg_negative: &'a str) -> [&'a str; 3] {
+    [prompt, prompt, cfg_negative]
 }
 
 /// Query spans of one Bernini packed forward: the conditioning sources (reference image latents,
@@ -344,14 +405,14 @@ mod tests {
     }
 
     /// SW-7522 / SW-7521: both Bernini routes share one declaration: the route default `omega_txt`,
-    /// CFG off at 1.0, the 14B workspace and the Wan row law (a one-frame Bernini Image request is one
-    /// token frame). A packed forward guides only its trailing target rows.
+    /// CFG off at 1.0, the expert pair's workspace and the Wan row law (a one-frame Bernini Image
+    /// request is one token frame). A packed forward guides only its trailing target rows.
     #[test]
     fn bernini_guides_only_the_packed_target_rows() {
         let capability = bernini_nag_capability();
         assert_eq!(capability.default_guidance, BERNINI_DEFAULT_GUIDANCE);
         assert_eq!(capability.cfg_off_guidance, 1.0);
-        assert_eq!(capability.workspace, Some(WAN_14B_NAG_WORKSPACE));
+        assert_eq!(capability.workspace, Some(BERNINI_NAG_WORKSPACE));
         assert_eq!(capability.video, Some(WAN_VIDEO_ROWS));
         assert_eq!(WAN_VIDEO_ROWS.guided_token_frames(1), 1, "Bernini Image");
         assert_eq!(WAN_VIDEO_ROWS.guided_token_frames(81), 21);
@@ -376,6 +437,119 @@ mod tests {
         );
         // Nothing to guide: no layout.
         assert!(cross_layout(&bernini_packed_query_spans(8, 0), 512, 512).is_err());
+    }
+
+    /// Both Bernini experts hold their negative context for the whole denoise, so one negative
+    /// caption row prices two experts' projected row and per-block K/V, the 14B DiT's geometry
+    /// otherwise.
+    #[test]
+    fn bernini_prices_both_experts_retained_negative_context() {
+        let (dim, blocks) = (5120u64, 40u64);
+        assert!(BERNINI_NAG_WORKSPACE.is_valid());
+        let one_row = |w: NagWorkspace| {
+            w.incremental_workspace_bytes(64, 64, 1, 0, 1, 0)
+                - w.incremental_workspace_bytes(64, 64, 1, 0, 0, 0)
+        };
+        assert_eq!(
+            one_row(BERNINI_NAG_WORKSPACE) - one_row(WAN_14B_NAG_WORKSPACE),
+            (dim + 2 * blocks * dim) * 4,
+            "the second expert's projected row and per-block K/V"
+        );
+        assert_eq!(
+            NagWorkspace {
+                text_embedding_width: WAN_14B_NAG_WORKSPACE.text_embedding_width,
+                ..BERNINI_NAG_WORKSPACE
+            },
+            WAN_14B_NAG_WORKSPACE
+        );
+    }
+
+    fn frame(width: u32, height: u32) -> gen_core::Image {
+        gen_core::Image {
+            width,
+            height,
+            pixels: vec![0; (width * height * 3) as usize],
+        }
+    }
+
+    /// The packed sources sit outside the target clip, so a Bernini request prices them as
+    /// reference rows: a v2v request's bytes grow with its source clip, and every reference image
+    /// adds one frame of rows.
+    #[test]
+    fn bernini_prices_its_packed_source_rows() {
+        let (w, h) = (832u32, 480u32);
+        let frame_rows = 52 * 30;
+        let clip = |frames: usize| Conditioning::VideoClip {
+            frames: (0..frames).map(|_| frame(8, 8)).collect(),
+            frame_idx: 0,
+            strength: 1.0,
+        };
+        let reference = Conditioning::Reference {
+            image: frame(8, 8),
+            strength: None,
+        };
+        assert_eq!(bernini_packed_source_rows(w, h, &[]), 0);
+        assert_eq!(
+            bernini_packed_source_rows(w, h, &[clip(81)]),
+            21 * frame_rows
+        );
+        assert_eq!(
+            bernini_packed_source_rows(
+                w,
+                h,
+                &[
+                    clip(5),
+                    reference.clone(),
+                    Conditioning::MultiReference {
+                        images: vec![frame(8, 8), frame(8, 8)]
+                    }
+                ]
+            ),
+            (2 + 1 + 2) * frame_rows
+        );
+        let capability = bernini_nag_capability();
+        let priced = |conditioning: &[Conditioning]| {
+            capability
+                .incremental_workspace_bytes(
+                    w,
+                    h,
+                    Some(81),
+                    1,
+                    512,
+                    512,
+                    bernini_packed_source_rows(w, h, conditioning),
+                )
+                .unwrap()
+        };
+        let t2v = priced(&[]);
+        let short = priced(&[clip(5)]);
+        let long = priced(&[clip(81)]);
+        assert!(t2v < short && short < long, "{t2v} {short} {long}");
+        // The 81-frame source clip's 21 token frames, at six packed hidden-width rows each.
+        assert_eq!(long - t2v, 21 * frame_rows * 6 * 5120 * 4);
+        assert!(priced(&[reference]) > t2v);
+    }
+
+    /// The DiT's negative caption is the NAG one while NAG is active, the CFG one otherwise; the
+    /// MAR planner's captions never depend on NAG.
+    #[test]
+    fn bernini_negative_and_planner_captions() {
+        let config = NagConfig {
+            negative_prompt: "nag negative".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            bernini_negative_caption(Some(&config), "cfg negative"),
+            "nag negative"
+        );
+        assert_eq!(
+            bernini_negative_caption(None, "cfg negative"),
+            "cfg negative"
+        );
+        assert_eq!(
+            bernini_planner_captions("prompt", "cfg negative"),
+            ["prompt", "prompt", "cfg negative"]
+        );
     }
 
     #[test]
