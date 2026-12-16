@@ -183,46 +183,56 @@ pub(crate) struct CapturedRows {
     audio_head: Option<Vec<f32>>,
 }
 
-pub(crate) fn capture_rows(
-    capture: &H3CaptureLayout,
-    geometry: &JointGeometry,
-    video: &Array,
-    audio: &Array,
-) -> Result<CapturedRows> {
-    let video_rows_per_latent = video.shape()[1] / geometry.num_latent_frames;
-    let video_span = |span: Range<usize>| {
-        read_rows(
-            video,
-            span.start as i32 * video_rows_per_latent,
-            span.len() as i32 * video_rows_per_latent,
-        )
-    };
-    let audio_span = |span: Range<usize>| -> Result<Option<Vec<f32>>> {
-        if span.is_empty() {
-            return Ok(None);
-        }
-        let count = span.len() as i32;
-        let mut result = Vec::with_capacity(
-            span.len() * audio.shape()[2] as usize * usize::from(AUDIO_OUTPUT_CHANNELS),
-        );
-        for channel in 0..i32::from(AUDIO_OUTPUT_CHANNELS) {
-            let start = channel * geometry.num_audio_latents + span.start as i32;
-            result.extend(read_rows(audio, start, count)?);
-        }
-        Ok(Some(result))
-    };
-    Ok(CapturedRows {
-        origin: capture
-            .capture_origin
-            .then(|| video_span(0..1))
-            .transpose()?,
-        video_tail: video_span(capture.video_tail.clone())?,
-        audio_tail: audio_span(capture.audio_tail.clone())?,
-        video_head: (!capture.video_head.is_empty())
-            .then(|| video_span(capture.video_head.clone()))
-            .transpose()?,
-        audio_head: audio_span(capture.audio_head.clone())?,
-    })
+/// Retain only aliases of the final packed arrays until the caller releases the DiT.
+/// The host state is allocated before either decode or output trimming.
+pub(crate) struct PendingCapture<'a> {
+    pub(crate) layout: &'a H3CaptureLayout,
+    pub(crate) geometry: JointGeometry,
+    pub(crate) video: Array,
+    pub(crate) audio: Array,
+}
+
+impl PendingCapture<'_> {
+    pub(crate) fn readback(self) -> Result<CapturedRows> {
+        let capture = self.layout;
+        let geometry = self.geometry;
+        let video = &self.video;
+        let audio = &self.audio;
+        let video_rows_per_latent = video.shape()[1] / geometry.num_latent_frames;
+        let video_span = |span: Range<usize>| {
+            read_rows(
+                video,
+                span.start as i32 * video_rows_per_latent,
+                span.len() as i32 * video_rows_per_latent,
+            )
+        };
+        let audio_span = |span: Range<usize>| -> Result<Option<Vec<f32>>> {
+            if span.is_empty() {
+                return Ok(None);
+            }
+            let count = span.len() as i32;
+            let mut result = Vec::with_capacity(
+                span.len() * audio.shape()[2] as usize * usize::from(AUDIO_OUTPUT_CHANNELS),
+            );
+            for channel in 0..i32::from(AUDIO_OUTPUT_CHANNELS) {
+                let start = channel * geometry.num_audio_latents + span.start as i32;
+                result.extend(read_rows(audio, start, count)?);
+            }
+            Ok(Some(result))
+        };
+        Ok(CapturedRows {
+            origin: capture
+                .capture_origin
+                .then(|| video_span(0..1))
+                .transpose()?,
+            video_tail: video_span(capture.video_tail.clone())?,
+            audio_tail: audio_span(capture.audio_tail.clone())?,
+            video_head: (!capture.video_head.is_empty())
+                .then(|| video_span(capture.video_head.clone()))
+                .transpose()?,
+            audio_head: audio_span(capture.audio_head.clone())?,
+        })
+    }
 }
 
 fn read_rows(rows: &Array, start: i32, count: i32) -> Result<Vec<f32>> {

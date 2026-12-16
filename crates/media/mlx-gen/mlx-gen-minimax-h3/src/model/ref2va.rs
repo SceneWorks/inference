@@ -531,7 +531,7 @@ impl MiniMaxH3 {
         };
         let mut curved = crate::step_curve::StepCurveVelocity::new(&mut model, curved);
         release(blurred_rows);
-        let (rendered, captured) = render_latents_with_carry(
+        let (rendered, capture) = render_latents_with_carry(
             &mut curved,
             &layout,
             schedule,
@@ -556,6 +556,9 @@ impl MiniMaxH3 {
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
+        let captured = capture
+            .map(crate::continuity::PendingCapture::readback)
+            .transpose()?;
         let frames = self.decode_video(req, &rendered.video)?;
         let audio = self.decode_audio(&rendered.audio)?;
         let audio = fit_audio_to_video(audio, geometry)?;
