@@ -114,6 +114,9 @@ mod joint_denoise;
 #[path = "pipeline.rs"]
 mod pipeline;
 
+#[path = "protection_real.rs"]
+mod protection_real;
+
 #[path = "pruned_adaln.rs"]
 mod pruned_adaln;
 
