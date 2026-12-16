@@ -180,12 +180,12 @@ pub fn summarize_take(
 pub fn write_contact_sheet(path: &Path, rows: &[Vec<Image>]) -> Result<()> {
     const WIDTH: u32 = 192;
     const HEIGHT: u32 = 112;
-    if rows.len() != 7 || rows.iter().any(|row| row.len() != 4) {
+    if rows.len() != 10 || rows.iter().any(|row| row.len() != 4) {
         return Err(invalid(
-            "H3 protection proof needs seven rows of four previews",
+            "H3 protection proof needs ten rows of four previews",
         ));
     }
-    let mut sheet = RgbImage::new(4 * WIDTH, 7 * HEIGHT);
+    let mut sheet = RgbImage::new(4 * WIDTH, 10 * HEIGHT);
     for (y, row) in rows.iter().enumerate() {
         for (x, frame) in row.iter().enumerate() {
             let preview =
