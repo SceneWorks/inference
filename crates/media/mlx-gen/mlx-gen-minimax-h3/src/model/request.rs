@@ -7,10 +7,13 @@ use gen_core_h3::h3_plan::H3RenderPlan;
 use super::*;
 
 pub(super) fn uses_continuity(req: &GenerationRequest) -> bool {
-    req.extensions
-        .h3
-        .as_ref()
-        .is_some_and(|options| options.continuity.is_some())
+    req.extensions.h3.as_ref().is_some_and(|options| {
+        options.continuity.is_some()
+            || options
+                .protection
+                .as_ref()
+                .is_some_and(|p| !p.is_identity())
+    })
 }
 
 impl MiniMaxH3 {
@@ -27,6 +30,29 @@ impl MiniMaxH3 {
 
         if !uses_continuity(req) {
             return Ok(None);
+        }
+        if let Some(protection) = req
+            .extensions
+            .h3
+            .as_ref()
+            .and_then(|h3| h3.protection.as_ref())
+        {
+            if let Some(attention) = protection
+                .attention
+                .as_ref()
+                .filter(|attention| attention.balance != 1.0)
+            {
+                if attention
+                    .blocks
+                    .iter()
+                    .any(|&layer| layer >= cfg.num_layers as usize)
+                {
+                    return Err(Error::Unsupported(format!(
+                        "{MODEL_ID}: selective scene attention names a block outside the selected checkpoint's {} layers",
+                        cfg.num_layers,
+                    )));
+                }
+            }
         }
         let [pt, ph, pw] = cfg.patch_size;
         let g = &geometry.joint;
@@ -71,9 +97,22 @@ pub(crate) fn validate_request(
     caps: &Capabilities,
     req: &GenerationRequest,
 ) -> Result<H3RenderPlan> {
-    if let Some(veda) = req.extensions.h3.as_ref().and_then(|h3| h3.veda.as_ref()) {
-        veda.validate(50, req.steps.unwrap_or(DEFAULT_STEPS) as usize)
-            .map_err(Error::Msg)?;
+    if let Some(h3) = &req.extensions.h3 {
+        if let Some(veda) = &h3.veda {
+            veda.validate(50, req.steps.unwrap_or(DEFAULT_STEPS) as usize)
+                .map_err(Error::Msg)?;
+            if veda.enabled
+                && h3
+                    .protection
+                    .as_ref()
+                    .and_then(|p| p.trailing)
+                    .is_some_and(|trailing| trailing.start_step != 0)
+            {
+                return Err(Error::Unsupported(
+                    "minimax-h3 protection: a delayed trailing scene changes Veda's packed layout; start it at step 0 or disable Veda".into(),
+                ));
+            }
+        }
     }
     if req.prompt.trim().is_empty() {
         return Err(Error::Msg(format!("{MODEL_ID}: prompt must not be empty")));
