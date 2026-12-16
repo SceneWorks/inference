@@ -631,6 +631,7 @@ pub fn render_latents_with_observer(
         on_step,
         on_observed_step,
         None,
+        None,
     )?;
     Ok(rendered)
 }
@@ -648,15 +649,12 @@ pub(crate) fn render_latents_with_carry<'a>(
     on_step: &mut dyn FnMut(usize),
     on_observed_step: Option<&mut dyn FnMut(usize, std::time::Duration)>,
     carry: Option<&'a gen_core_h3::h3_continuity::H3CarryPlan>,
+    holds: Option<&crate::continuity::CarryRows>,
 ) -> Result<(
     RenderedLatents,
     Option<crate::continuity::PendingCapture<'a>>,
 )> {
     let g = *layout.geometry();
-    let holds = carry
-        .map(|plan| crate::continuity::CarryRows::new(plan, layout, video_rows, audio_rows))
-        .transpose()?
-        .flatten();
     let adaln = adaln_schedule(schedule)?;
     let (video, audio) = crate::denoise::denoise_av_with_holds(
         model,
@@ -668,9 +666,8 @@ pub(crate) fn render_latents_with_carry<'a>(
         cancel,
         on_step,
         on_observed_step,
-        holds.as_ref(),
+        holds,
     )?;
-    drop(holds);
 
     if cancel.is_cancelled() {
         return Err(Error::Canceled);

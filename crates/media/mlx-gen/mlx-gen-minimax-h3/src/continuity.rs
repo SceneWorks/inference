@@ -22,12 +22,15 @@ pub(crate) struct CarryRows {
 }
 
 impl CarryRows {
-    pub(crate) fn new(
-        plan: &H3CarryPlan,
-        layout: &PackedLayout,
+    pub(crate) fn prepare(
+        plan: Option<&H3CarryPlan>,
+        layout: &mut PackedLayout,
         video: &Array,
         audio: &Array,
     ) -> Result<Option<Self>> {
+        let Some(plan) = plan else {
+            return Ok(None);
+        };
         let g = layout.geometry();
         let video_prefix = layout.num_condition_video_rows();
         let audio_prefix = layout.num_condition_audio_rows();
@@ -81,9 +84,16 @@ impl CarryRows {
                 )?);
             }
         }
+        if rows.video.is_empty() && rows.audio.is_empty() {
+            return Ok(None);
+        }
         // Prefix and end holds are separate per audio channel, in channel-major row order.
         rows.audio.sort_unstable_by_key(|rows| rows.target.start);
-        Ok((!rows.video.is_empty() || !rows.audio.is_empty()).then_some(rows))
+        layout.mark_clean_targets(
+            rows.video.iter().map(|row| row.target.clone()),
+            rows.audio.iter().map(|row| row.target.clone()),
+        )?;
+        Ok(Some(rows))
     }
 
     pub(crate) fn apply(&self, state: MlxH3AvState) -> Result<MlxH3AvState> {
