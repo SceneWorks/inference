@@ -73,7 +73,9 @@ fn sample_span(start: u64, end: u64, sample_rate: u32) -> Result<u64> {
     if sample_rate == 0 {
         return Err(invalid("audio sample rate must be positive"));
     }
-    Ok(clock_boundary(end, sample_rate)? - clock_boundary(start, sample_rate)?)
+    clock_boundary(end, sample_rate)?
+        .checked_sub(clock_boundary(start, sample_rate)?)
+        .ok_or_else(|| invalid("audio sample interval is reversed"))
 }
 
 /// Conservative additions to the native H3 working set for this carry window.
@@ -92,6 +94,7 @@ impl H3CarryMemoryAllowance {
 
 /// Verified capture awaiting success at the outer generation boundary. Dropping it discards
 /// the state without notifying the caller, including when cancellation wins after decoding.
+#[derive(Debug)]
 #[must_use]
 pub struct H3CarryPublication {
     state: H3CarryState,
@@ -505,12 +508,28 @@ fn plan_overlaps(input: &H3CarryInput, plan: &mut H3CarryPlan) -> Result<()> {
             source.geometry.frames,
             source.tail_frames,
         )?;
-        let source_rows = window_audio_span(
+        let source_end = previous_offset + audio_hold;
+        let mut source_rows = window_audio_span(
             source.start_frame,
             source.geometry.frames,
-            previous_offset..previous_offset + audio_hold,
+            previous_offset..source_end,
         )?;
         let target = window_audio_span(start, incoming, 0..audio_hold)?;
+        if source_rows.len() != target.len() {
+            // Both spans share absolute bounds. Only the fixed native end of the previous
+            // window can disagree by a tick. Use the saved edge row to match the target
+            // exactly while keeping the previous render's audio anchored at its end.
+            if source_end != source.geometry.frames || source_rows.len().abs_diff(target.len()) != 1
+            {
+                return Err(invalid(
+                    "audio overlap does not share native clock boundaries",
+                ));
+            }
+            source_rows.start = source_rows
+                .end
+                .checked_sub(target.len())
+                .ok_or_else(|| invalid("audio overlap exceeds prior native window"))?;
+        }
         if source_rows.start < captured.start || source_rows.end > captured.end {
             return Err(invalid(
                 "audio hold exceeds the captured tail on the shared clock",
@@ -634,6 +653,7 @@ pub fn weights_identity_with_sources(
 
 /// Weight identity paired with the directory and file seals that established it. Verification
 /// trusts only unchanged inventory tokens and never rereads checkpoint contents.
+#[derive(Debug)]
 pub struct H3CarryWeightSeal {
     digest: [u8; 32],
     inventory: Arc<SourceInventory>,
@@ -882,11 +902,20 @@ mod tests {
     }
 
     fn capture(req: &mut GenerationRequest, geometry: H3CarryGeometry) -> H3CarryState {
+        capture_with_spans(req, geometry, 39, 5)
+    }
+
+    fn capture_with_spans(
+        req: &mut GenerationRequest,
+        geometry: H3CarryGeometry,
+        tail_frames: usize,
+        head_frames: usize,
+    ) -> H3CarryState {
         let stored = Arc::new(Mutex::new(None));
         let observed = stored.clone();
         req.extensions.h3_mut().continuity.as_mut().unwrap().capture = Some(H3CarryCapture {
-            tail_frames: 39,
-            head_frames: Some(5),
+            tail_frames,
+            head_frames: Some(head_frames),
             sink: H3CarrySink::new(move |state| *observed.lock().unwrap() = Some(state)),
         });
         let mut plan = prepare(req, &geometry, H3Checkpoint::Base, WEIGHTS)
@@ -980,13 +1009,26 @@ mod tests {
         let mut total = clock_boundary(124, 32_000).unwrap();
         let mut naive = total;
         for i in 1..=4 {
-            let mut req = request(continue_from(state.clone(), 13));
+            let mut options = continue_from(state.clone(), 13);
+            options.end = Some(H3EndAnchor {
+                state: original.clone(),
+                frames: 5,
+                audio_hold_frames: 5,
+            });
+            let mut req = request(options);
             let plan = prepare(&req, &shape, H3Checkpoint::Base, WEIGHTS)
                 .unwrap()
                 .unwrap();
             let join = plan.join().unwrap();
             let previous = join.previous_audio_samples(32_000).unwrap();
             let incoming = join.incoming_audio_samples(32_000).unwrap();
+            assert_eq!(
+                plan.output_audio_samples(32_000).unwrap() as u64,
+                incoming.end
+            );
+            let end_audio = plan.end_audio_hold().unwrap();
+            assert_eq!(end_audio.target.end, 207);
+            assert_eq!(end_audio.source.len(), end_audio.target.len());
             let previous_start = state.metadata().start_frame;
             let previous_total = sample_span(previous_start, previous_start + 124, 32_000).unwrap();
             total = total - (previous_total - previous.end) + (incoming.end - incoming.start);
@@ -995,9 +1037,11 @@ mod tests {
             assert_eq!(total, clock_boundary(absolute_end, 32_000).unwrap());
             if i == 1 {
                 assert_eq!((total, naive), (278_667, 278_666));
+                assert_eq!(plan.output_audio_samples(32_000).unwrap(), 165_334);
             }
             let next = capture(&mut req, shape);
             assert_eq!(next.metadata().parent, Some(state.digest()));
+            assert_eq!(next.metadata().end_anchor, Some(original.digest()));
             assert_eq!(next.metadata().start_frame, i * 85);
             assert!(Arc::ptr_eq(
                 &next.shared_scene_origin(),
@@ -1006,6 +1050,95 @@ mod tests {
             state = next;
         }
         assert_ne!(total, naive);
+    }
+
+    #[test]
+    fn adjacent_motion_and_end_audio_share_one_native_boundary() {
+        let source = capture_with_spans(
+            &mut request(H3Continuity::default()),
+            geometry(141, true),
+            39,
+            141,
+        );
+        let options = H3Continuity {
+            input: Some(H3CarryInput {
+                state: source.clone(),
+                overlap_frames: 22,
+                regenerate_frames: 17,
+                audio_hold_frames: 17,
+            }),
+            end: Some(H3EndAnchor {
+                state: source,
+                frames: 141,
+                audio_hold_frames: 141,
+            }),
+            capture: None,
+        };
+        let plan = prepare(
+            &request(options),
+            &geometry(158, true),
+            H3Checkpoint::Base,
+            WEIGHTS,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan.join().unwrap().start_frame, 119);
+        assert_eq!(plan.audio_hold().unwrap().target, 0..29);
+        assert_eq!(plan.end_audio_hold().unwrap().target, 29..263);
+        assert_eq!(plan.end_audio_hold().unwrap().source, 0..234);
+        assert_eq!(plan.video_holds()[0].target, 0..2);
+        assert_eq!(plan.end_video_hold().unwrap().target, 5..47);
+        let allowance = plan.memory_allowance(2, 3).unwrap();
+        assert!(allowance.host_bytes > 0 && allowance.device_bytes > 0);
+        assert_eq!(
+            allowance.combined_bytes(),
+            allowance.host_bytes + allowance.device_bytes
+        );
+    }
+
+    #[test]
+    fn full_audio_overlap_reuses_the_saved_end_across_all_clock_phases() {
+        let shape = geometry(158, true);
+        let mut state = capture(&mut request(H3Continuity::default()), shape);
+        for phase in [0, 2, 1, 0] {
+            assert_eq!(state.metadata().start_frame % 3, phase);
+            let mut req = request(continue_from(state.clone(), 39));
+            let plan = prepare(&req, &shape, H3Checkpoint::Base, WEIGHTS)
+                .unwrap()
+                .unwrap();
+            let span = plan.audio_hold().unwrap();
+            assert_eq!(span.target, 0..65);
+            assert_eq!(span.source.len(), 65);
+            assert_eq!(span.source.end, state.audio_tail_latents());
+            state = capture(&mut req, shape);
+        }
+    }
+
+    #[test]
+    fn a_prepared_capture_only_publishes_when_committed() {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed_in_sink = observed.clone();
+        let req = request(H3Continuity {
+            capture: Some(H3CarryCapture {
+                tail_frames: 5,
+                head_frames: None,
+                sink: H3CarrySink::new(move |state| observed_in_sink.lock().unwrap().push(state)),
+            }),
+            ..Default::default()
+        });
+        let mut plan = prepare(&req, &geometry(124, false), H3Checkpoint::Base, WEIGHTS)
+            .unwrap()
+            .unwrap();
+        plan.record_sampling(1, 8, 1.0, 12.0);
+        let stage = || {
+            plan.build_publication(Some(vec![0.; 6]), vec![1.; 12], None, None, None)
+                .unwrap()
+        };
+        drop(stage());
+        let pending = stage();
+        assert!(observed.lock().unwrap().is_empty());
+        pending.commit();
+        assert_eq!(observed.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -1107,8 +1240,11 @@ mod tests {
         let selected_weight = selected.path().join("ref.safetensors");
         let effective = [("selected_dit", selected.path())];
         std::fs::write(&selected_weight, b"selected reference model").unwrap();
-        let selected_digest = weights_identity_with_sources(&spec, &effective).unwrap();
+        let selected_seal = seal_weights_with_sources(&spec, &effective).unwrap();
+        let selected_digest = selected_seal.digest();
+        selected_seal.verify_unchanged().unwrap();
         std::fs::write(&selected_weight, b"replacement reference model").unwrap();
+        assert!(selected_seal.verify_unchanged().is_err());
         assert_ne!(
             weights_identity_with_sources(&spec, &effective).unwrap(),
             selected_digest

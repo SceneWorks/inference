@@ -227,48 +227,41 @@ pub fn window_audio_boundary(start: u64, frames: usize, offset: usize) -> Result
     usize::try_from(end - base).map_err(|_| invalid("audio boundary exceeds platform limits"))
 }
 
-/// Resolve an absolute-time hold to local packed audio rows. An untrimmed window gets
-/// the checkpoint's fixed local row count. At its end the absolute clock can expect one
-/// more row; shift the native span back by that tick while retaining its requested length.
+/// Use the same packed boundary for adjacent holds. The endpoint is the native checkpoint's
+/// fixed local row count, which can differ from the absolute clock by one latent.
 pub fn window_audio_span(start: u64, frames: usize, offsets: Range<usize>) -> Result<Range<usize>> {
-    let begin = window_audio_boundary(start, frames, offsets.start)?;
     if offsets.start > offsets.end || offsets.end > frames {
         return Err(invalid("audio hold lies outside its window"));
     }
-    let absolute_start = start
-        .checked_add(offsets.start as u64)
-        .ok_or_else(|| invalid("audio hold overflows"))?;
-    let absolute_end = start
-        .checked_add(offsets.end as u64)
-        .ok_or_else(|| invalid("audio hold overflows"))?;
-    let count = clock_boundary(absolute_end, H3_CONTINUITY_AUDIO_HZ)?
-        - clock_boundary(absolute_start, H3_CONTINUITY_AUDIO_HZ)?;
-    let count = usize::try_from(count).map_err(|_| invalid("audio hold exceeds local limits"))?;
-    let total = audio_latents_for_frames(frames)?;
-    let last_start = total
-        .checked_sub(count)
-        .ok_or_else(|| invalid("audio hold exceeds native window duration"))?;
-    let begin = if offsets.end == frames {
-        last_start
-    } else {
-        begin.min(last_start)
-    };
-    Ok(begin..begin + count)
+    Ok(window_audio_boundary(start, frames, offsets.start)?
+        ..window_audio_boundary(start, frames, offsets.end)?)
 }
 
-/// Include the edge row needed if rounding on the absolute timeline shifts a tail hold.
+/// Include the edge row needed to copy an exact-length hold from the end of a prior window
+/// when its local row count is one shorter than its absolute-clock length.
 pub fn audio_tail_range(start: u64, frames: usize, tail_frames: usize) -> Result<Range<usize>> {
     let offset = frames
         .checked_sub(tail_frames)
         .ok_or_else(|| invalid("audio tail exceeds window"))?;
-    let total = audio_latents_for_frames(frames)?;
+    let native = window_audio_span(start, frames, offset..frames)?;
     if offset == 0 {
-        return Ok(0..total);
+        return Ok(native);
     }
-    let span = window_audio_span(start, frames, offset..frames)?;
-    Ok(span
-        .start
-        .min(window_audio_boundary(start, frames, offset)?)..total)
+    let absolute_start = start
+        .checked_add(offset as u64)
+        .ok_or_else(|| invalid("audio tail overflows"))?;
+    let absolute_end = start
+        .checked_add(frames as u64)
+        .ok_or_else(|| invalid("audio tail overflows"))?;
+    let count = clock_boundary(absolute_end, H3_CONTINUITY_AUDIO_HZ)?
+        - clock_boundary(absolute_start, H3_CONTINUITY_AUDIO_HZ)?;
+    let count =
+        usize::try_from(count).map_err(|_| invalid("audio tail exceeds platform limits"))?;
+    let guard_start = native
+        .end
+        .checked_sub(count)
+        .ok_or_else(|| invalid("audio tail exceeds native window duration"))?;
+    Ok(native.start.min(guard_start)..native.end)
 }
 
 /// Include the extra row that a head translated to another absolute clock phase may need.
@@ -280,7 +273,10 @@ pub fn audio_head_range(frames: usize, head_frames: usize) -> Result<Range<usize
     let count = (head_frames as u128 * u128::from(H3_CONTINUITY_AUDIO_HZ))
         .div_ceil(u128::from(H3_CONTINUITY_FPS));
     let count = usize::try_from(count).map_err(|_| invalid("audio head exceeds local limits"))?;
-    Ok(0..count.min(total))
+    // An integral span can include one extra native endpoint row when it lands in a different
+    // clock phase. The head retains that row whenever its own window has one available.
+    let guard = usize::from(head_frames != 0 && head_frames.is_multiple_of(3));
+    Ok(0..count.saturating_add(guard).min(total))
 }
 
 /// Absolute sample or latent boundary with integer, round-half-up alignment. Differences on
