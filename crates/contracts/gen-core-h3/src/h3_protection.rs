@@ -384,3 +384,54 @@ pub fn redistribute_probabilities(
 fn invalid(message: &str) -> Error {
     Error::Msg(format!("minimax-h3 protection: {message}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redistribution_preserves_every_unrelated_weight_and_matches_mass_transfer() {
+        let input = [0.2, 0.15, 0.1, 0.05, 0.25, 0.1, 0.15];
+        let mut layout = H3ProtectionAttentionLayout {
+            queries: 3..5,
+            front_keys: Some(1..2),
+            trailing_keys: Some(2..3),
+            motion_keys: 3..5,
+            balance: 10.0,
+        };
+        let mut actual = input;
+        redistribute_probabilities(&mut actual, &layout).unwrap();
+        for i in [0, 5, 6] {
+            assert_eq!(actual[i].to_bits(), input[i].to_bits());
+        }
+        let expected_scene = 0.55f32 * 2.5 / 2.8;
+        let expected_motion = 0.55 - expected_scene;
+        assert!((actual[1] + actual[2] - expected_scene).abs() < 1e-6);
+        assert!((actual[3] + actual[4] - expected_motion).abs() < 1e-6);
+        assert!((actual.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        let values = [2., -3., 4., 5., -6., 7., 8.];
+        let under = |weights: [f32; 7]| {
+            weights
+                .into_iter()
+                .zip(values)
+                .map(|(prob, value)| prob * value)
+                .sum::<f32>()
+        };
+        let mean_scene = (0.15 * values[1] + 0.1 * values[2]) / 0.25;
+        let mean_motion = (0.05 * values[3] + 0.25 * values[4]) / 0.3;
+        let transfer = attention_mass_delta(0.25, 0.3, layout.balance);
+        assert!(
+            (under(input) + transfer * (mean_scene - mean_motion) - under(actual)).abs() < 1e-6
+        );
+
+        let mut neutral = input;
+        layout.balance = 1.0;
+        redistribute_probabilities(&mut neutral, &layout).unwrap();
+        assert_eq!(neutral.map(f32::to_bits), input.map(f32::to_bits));
+        let no_scene = [0.2, 0., 0., 0.05, 0.5, 0.1, 0.15];
+        let mut zero_mass = no_scene;
+        layout.balance = 10.0;
+        redistribute_probabilities(&mut zero_mass, &layout).unwrap();
+        assert_eq!(zero_mass.map(f32::to_bits), no_scene.map(f32::to_bits));
+    }
+}

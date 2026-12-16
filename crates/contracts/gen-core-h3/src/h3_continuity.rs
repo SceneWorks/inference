@@ -459,8 +459,9 @@ pub(crate) fn plan_layout(
     let protection = h3
         .and_then(|h3| h3.protection.as_ref())
         .filter(|p| !p.is_identity());
+    let requested_carry = h3.and_then(|h3| h3.continuity.as_ref());
     let no_carry = H3Continuity::default();
-    let options = match h3.and_then(|h3| h3.continuity.as_ref()) {
+    let options = match requested_carry {
         Some(options) => options,
         None if protection.is_some() => &no_carry,
         None => return Ok(None),
@@ -484,15 +485,17 @@ pub(crate) fn plan_layout(
         req.count,
     )?;
     // A captured state describes the same untrimmed timeline as future joins.
-    if req.conditioning.iter().any(|entry| {
-        matches!(
-            entry,
-            Conditioning::GuideClip {
-                trim_overlap: true,
-                ..
-            }
-        )
-    }) {
+    if requested_carry.is_some()
+        && req.conditioning.iter().any(|entry| {
+            matches!(
+                entry,
+                Conditioning::GuideClip {
+                    trim_overlap: true,
+                    ..
+                }
+            )
+        })
+    {
         return Err(invalid(
             "guide trimming conflicts with the untrimmed carry timeline",
         ));
@@ -1424,6 +1427,275 @@ mod tests {
                 .unwrap();
             assert_eq!(next.join().unwrap().start_frame, 85);
         }
+    }
+
+    #[test]
+    fn protected_scene_survives_different_motion_tails_and_unprotected_links() {
+        use crate::h3_protection::{H3Protection, H3SceneAnchor, H3SceneFrame};
+
+        let shape = geometry(124, false);
+        let original = capture(&mut request(H3Continuity::default()), shape);
+        let selected = H3CarryState::new(
+            original.metadata().clone(),
+            H3CarryBuffers {
+                origin: Arc::new(vec![2.0; original.scene_origin().len()]),
+                video_tail: vec![3.0; original.video_tail().len()],
+                video_head: original.video_head().map(<[f32]>::to_vec),
+                audio_tail: None,
+                audio_head: None,
+                scene_tail: None,
+            },
+        )
+        .unwrap();
+        let mut old_bytes = Vec::new();
+        selected.write_to(&mut old_bytes).unwrap();
+        assert_eq!(old_bytes[7], 1);
+        let selected = H3CarryState::read_from(old_bytes.as_slice()).unwrap();
+        let mut exact_round_trip = Vec::new();
+        selected.write_to(&mut exact_round_trip).unwrap();
+        assert_eq!(exact_round_trip, old_bytes);
+
+        let tail = H3SceneAnchor {
+            frame: H3SceneFrame::Tail,
+            start_step: 2,
+        };
+        let legacy_child = capture(&mut request(continue_from(original, 0)), shape);
+        let mut req = request(continue_from(legacy_child.clone(), 0));
+        req.extensions.h3_mut().protection = Some(Box::new(H3Protection {
+            trailing: Some(tail),
+            ..Default::default()
+        }));
+        let error =
+            prepare_with_weights(&req, &shape, H3Checkpoint::Base, || panic!("weight lookup"))
+                .unwrap_err();
+        assert!(error.to_string().contains("select the first capture"));
+
+        req.extensions.h3_mut().protection.as_mut().unwrap().scene =
+            H3SceneSource::Replace(selected.clone());
+        let child = capture(&mut req, shape);
+        assert_eq!(child.metadata().parent, Some(legacy_child.digest()));
+        assert_eq!(
+            child.metadata().scene.as_ref().unwrap().source,
+            Some(selected.digest())
+        );
+        assert_eq!(child.scene_origin(), selected.scene_origin());
+        assert_eq!(child.scene_tail().unwrap(), selected.last_video_plane());
+        assert_ne!(child.scene_tail().unwrap(), child.last_video_plane());
+        let mut v2 = Vec::new();
+        child.write_to(&mut v2).unwrap();
+        assert_eq!(v2[7], 2);
+        assert!(v2.len() as u64 <= shape.max_capture_state_bytes(39, Some(5), true).unwrap());
+
+        let child = H3CarryState::read_from(v2.as_slice()).unwrap();
+        let skipped = capture(&mut request(continue_from(child, 0)), shape);
+        let mut resumed = request(continue_from(skipped, 0));
+        resumed.extensions.h3_mut().protection = Some(Box::new(H3Protection {
+            trailing: Some(tail),
+            ..Default::default()
+        }));
+        let resumed = prepare(&resumed, &shape, H3Checkpoint::Base, WEIGHTS)
+            .unwrap()
+            .unwrap();
+        let protected = resumed.protection().unwrap();
+        assert!(protected.trailing(1).is_none());
+        assert_eq!(protected.trailing(2).unwrap(), selected.last_video_plane());
+    }
+
+    #[test]
+    fn reset_captures_first_unheld_plane_and_starts_fresh_scene_lineage() {
+        use crate::h3_protection::H3Protection;
+
+        let shape = geometry(124, false);
+        let source = capture(&mut request(H3Continuity::default()), shape);
+        let mut req = request(continue_from(source.clone(), 0));
+        req.extensions.h3_mut().protection = Some(Box::new(H3Protection {
+            scene: H3SceneSource::Reset,
+            ..Default::default()
+        }));
+        let error =
+            prepare_with_weights(&req, &shape, H3Checkpoint::Base, || panic!("weight lookup"))
+                .unwrap_err();
+        assert!(error.to_string().contains("reset requires a capture"));
+        let reset = capture(&mut req, shape);
+        assert_eq!(reset.metadata().parent, Some(source.digest()));
+        assert_eq!(reset.metadata().scene.as_ref().unwrap().source, None);
+        assert!(reset.scene_tail().is_some());
+        let planned = prepare(&req, &shape, H3Checkpoint::Base, WEIGHTS)
+            .unwrap()
+            .unwrap();
+        assert_eq!(planned.capture_layout().unwrap().origin_frame, Some(7));
+    }
+
+    #[test]
+    fn protected_queries_and_motion_donors_follow_active_slots_only() {
+        use crate::h3_protection::{
+            H3Protection, H3ProtectionAttention, H3SceneAnchor, H3SceneFrame,
+        };
+
+        let shape = geometry(124, true);
+        let source = capture(&mut request(H3Continuity::default()), shape);
+        let mut options = continue_from(source.clone(), 13);
+        options.end = Some(H3EndAnchor {
+            state: source,
+            frames: 5,
+            audio_hold_frames: 0,
+        });
+        let original_req = request(options);
+        let mut req = original_req.clone();
+        req.steps = Some(4);
+        req.extensions.h3_mut().protection = Some(Box::new(H3Protection {
+            front: Some(H3SceneAnchor {
+                frame: H3SceneFrame::Origin,
+                start_step: 1,
+            }),
+            trailing: Some(H3SceneAnchor {
+                frame: H3SceneFrame::Tail,
+                start_step: 2,
+            }),
+            context_noise: 0.8,
+            attention: Some(H3ProtectionAttention::lighting(10.0)),
+            ..Default::default()
+        }));
+        let plan = prepare(&req, &shape, H3Checkpoint::Base, WEIGHTS)
+            .unwrap()
+            .unwrap();
+        let protected = plan.protection().unwrap();
+        assert!(protected.front(0).is_none());
+        assert!(protected.front(1).is_some());
+        assert!(protected.trailing(1).is_none());
+        assert!(protected.trailing(2).is_some());
+        assert_eq!(protected.extra_condition_video_rows(), 2);
+        assert!((protected.context_noise_weight(0, 0.5) - 0.4).abs() < 1e-6);
+        assert!((protected.context_noise_weight(3, 0.5) - 0.2).abs() < 1e-6);
+        assert_eq!(protected.context_noise_weight(6, 0.5), 0.0);
+        assert!(protected
+            .attention_layout(0, 31, 100, None)
+            .unwrap()
+            .is_none());
+        assert!(protected
+            .attention_layout(1, 30, 100, None)
+            .unwrap()
+            .is_none());
+        let front_only = protected
+            .attention_layout(1, 31, 100, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(front_only.queries, 114..170);
+        assert_eq!(front_only.motion_keys, 102..114);
+        assert_eq!(front_only.front_keys, Some(100..102));
+        assert_eq!(front_only.trailing_keys, None);
+        assert!(protected.attention_layout(2, 31, 100, None).is_err());
+        let both = protected
+            .attention_layout(2, 31, 100, Some(174))
+            .unwrap()
+            .unwrap();
+        assert_eq!(both.trailing_keys, Some(174..176));
+        let original_plan = prepare(&original_req, &shape, H3Checkpoint::Base, WEIGHTS)
+            .unwrap()
+            .unwrap();
+        assert!(
+            plan.memory_allowance(6, 0).unwrap().device_bytes
+                > original_plan.memory_allowance(6, 0).unwrap().device_bytes
+        );
+    }
+
+    #[test]
+    fn sparse_paths_keep_fixed_scene_rows_and_refuse_changing_layout_or_balance() {
+        use crate::h3_protection::{
+            H3Protection, H3ProtectionAttention, H3SceneAnchor, H3SceneFrame,
+        };
+
+        let shape = geometry(124, false);
+        let source = capture(&mut request(H3Continuity::default()), shape);
+        let mut req = request(continue_from(source, 0));
+        req.width = shape.width;
+        req.height = shape.height;
+        req.frames = Some(shape.frames as u32);
+        req.extensions.h3_mut().veda = Some(gen_core::VedaRequest {
+            enabled: true,
+            ..Default::default()
+        });
+        let base = crate::veda::workspace::h3_row_bound((&req).into()).unwrap();
+        req.extensions.h3_mut().protection = Some(Box::new(H3Protection {
+            trailing: Some(H3SceneAnchor {
+                frame: H3SceneFrame::Tail,
+                start_step: 0,
+            }),
+            ..Default::default()
+        }));
+        let fixed = crate::veda::workspace::h3_row_bound((&req).into()).unwrap();
+        assert_eq!((fixed.0 - base.0, fixed.1 - base.1), (4, 4));
+        assert!(prepare(&req, &shape, H3Checkpoint::Base, WEIGHTS)
+            .unwrap()
+            .is_some());
+        req.extensions
+            .h3_mut()
+            .protection
+            .as_mut()
+            .unwrap()
+            .trailing
+            .as_mut()
+            .unwrap()
+            .start_step = 1;
+        let delayed =
+            prepare_with_weights(&req, &shape, H3Checkpoint::Base, || panic!("weight lookup"))
+                .unwrap_err();
+        assert!(delayed.to_string().contains("changes the sparse layout"));
+        let options = req.extensions.h3_mut().protection.as_mut().unwrap();
+        options.trailing.as_mut().unwrap().start_step = 0;
+        options.attention = Some(H3ProtectionAttention::lighting(10.0));
+        let balanced =
+            prepare_with_weights(&req, &shape, H3Checkpoint::Base, || panic!("weight lookup"))
+                .unwrap_err();
+        assert!(balanced.to_string().contains("requires exact attention"));
+    }
+
+    #[test]
+    fn neutral_protection_preserves_v1_and_an_anchor_alone_accepts_ordinary_trim() {
+        use crate::h3_protection::{
+            H3Protection, H3ProtectionAttention, H3SceneAnchor, H3SceneFrame,
+        };
+
+        let shape = geometry(124, false);
+        let mut req = request(H3Continuity::default());
+        let ordinary = capture(&mut req, shape);
+        req.extensions.h3_mut().protection = Some(Box::new(H3Protection {
+            attention: Some(H3ProtectionAttention::lighting(1.0)),
+            ..Default::default()
+        }));
+        let neutral = capture(&mut req, shape);
+        assert_eq!(ordinary.digest(), neutral.digest());
+
+        let mut anchor_only = GenerationRequest {
+            conditioning: vec![Conditioning::GuideClip {
+                frames: vec![gen_core::Image {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![0; 3],
+                }],
+                audio: None,
+                frame_idx: 0,
+                trim_overlap: true,
+            }],
+            ..Default::default()
+        };
+        anchor_only.extensions.h3_mut().protection = Some(Box::new(H3Protection {
+            scene: H3SceneSource::Replace(ordinary.clone()),
+            front: Some(H3SceneAnchor {
+                frame: H3SceneFrame::Origin,
+                start_step: 0,
+            }),
+            ..Default::default()
+        }));
+        let plan = prepare(&anchor_only, &shape, H3Checkpoint::Base, WEIGHTS)
+            .unwrap()
+            .unwrap();
+        assert!(plan.join().is_none());
+        assert!(plan.capture_layout().is_none());
+        assert_eq!(
+            plan.protection().unwrap().front(0).unwrap(),
+            ordinary.scene_origin()
+        );
     }
 
     #[test]
