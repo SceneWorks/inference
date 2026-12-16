@@ -951,6 +951,50 @@ mod tests {
     }
 
     #[test]
+    fn trailing_scene_preserves_original_targets_and_stays_global_for_veda() {
+        use candle_gen::gen_core::veda::contract::TileShape;
+
+        let mut original = layout(&[]);
+        let plane = original.rows_per_frame();
+        original
+            .mark_clean_holds(std::iter::once(0..plane), std::iter::empty())
+            .unwrap();
+        let trailing = original.with_trailing_scene().unwrap();
+        let start = original.seq_len();
+        assert_eq!(trailing.seq_len(), start + plane);
+        assert_eq!(
+            trailing.generated_video_rows(),
+            original.generated_video_rows()
+        );
+        assert_eq!(trailing.audio_indices(), original.audio_indices());
+        assert_eq!(trailing.text_indices(), original.text_indices());
+        assert_eq!(&trailing.position_rows()[..start], original.position_rows());
+        assert_eq!(&trailing.row_classes()[..start], original.row_classes());
+        assert_eq!(&trailing.token_tags()[..start], original.token_tags());
+        assert_eq!(
+            &trailing.video_indices()[original.video_indices().len()..],
+            &(start as u32..(start + plane) as u32).collect::<Vec<_>>()
+        );
+        let new_rows = &trailing.position_rows()[start..];
+        let base_rows = &original.position_rows()[start - plane..];
+        for (appended, previous) in new_rows.iter().zip(base_rows) {
+            assert!(appended[0] > previous[0]);
+            assert_eq!(appended[1..], previous[1..]);
+        }
+        assert!(trailing.row_classes()[start..]
+            .iter()
+            .all(|&class| class == RowClass::ConditionAudio as u32));
+        assert!(trailing.token_tags()[start..]
+            .iter()
+            .all(|&tag| tag == VIDEO_TAG));
+        let original_tiles = original.veda_layout(TileShape([2, 4, 16])).unwrap();
+        let trailing_tiles = trailing.veda_layout(TileShape([2, 4, 16])).unwrap();
+        assert_eq!(trailing_tiles.target_tokens, original_tiles.target_tokens);
+        assert_eq!(trailing_tiles.ref_tokens, original_tiles.ref_tokens);
+        assert_eq!(trailing_tiles.valid.iter().sum::<usize>(), start + plane);
+    }
+
+    #[test]
     fn veda_multimodal_reference_segments_use_the_shared_contract() {
         use crate::reference::ReferenceKind;
         use candle_gen::gen_core::veda::contract::TileShape;

@@ -206,35 +206,54 @@ impl AttentionGroups {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use candle_gen::candle_core::Device;
+/// The dedicated CUDA proof compares the native tensor redistribution with explicit
+/// probabilities, including the two zero-mass groups for which any balance is a no-op.
+#[cfg(all(test, feature = "model-inference-proof"))]
+pub(crate) fn assert_probability_redistribution_for_proof(
+    device: &candle_gen::candle_core::Device,
+) {
+    let groups = AttentionGroups {
+        ordered: vec![(1..2, true), (2..4, false), (5..6, true)],
+        keys: 6,
+    };
+    let input = [0.1f32, 0.1, 0.1, 0.3, 0.3, 0.1];
+    let input = Tensor::from_slice(&input, (1, 1, 1, 6), device).unwrap();
+    // Scene share 0.2 and motion 0.4. Balance 2 makes the shares 0.3 each while
+    // maintaining the original distribution within each group.
+    let expected = [0.1f32, 0.15, 0.075, 0.225, 0.3, 0.15];
+    let result = groups
+        .redistribute(&input, 2.0)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+    assert_eq!(result[0].to_bits(), expected[0].to_bits());
+    assert_eq!(result[4].to_bits(), expected[4].to_bits());
+    for (actual, expected) in result.into_iter().zip(expected) {
+        assert!((actual - expected).abs() <= 2.0 * f32::EPSILON);
+    }
 
-    use super::*;
-
-    #[test]
-    fn protection_preserves_unrelated_key_probabilities_and_redistributes_scene_motion_mass() {
-        let groups = AttentionGroups {
-            ordered: vec![(1..2, true), (2..4, false), (5..6, true)],
-            keys: 6,
-        };
-        let input = [0.1f32, 0.1, 0.1, 0.3, 0.3, 0.1];
-        let input = Tensor::from_slice(&input, (1, 1, 1, 6), &Device::Cpu).unwrap();
-        // Scene share 0.2 and motion 0.4. Balance 2 makes the shares 0.3 each while
-        // maintaining the original distribution within each group.
-        let expected = [0.1f32, 0.15, 0.075, 0.225, 0.3, 0.15];
+    let groups = AttentionGroups {
+        ordered: vec![(1..2, true), (2..3, false)],
+        keys: 4,
+    };
+    // Row 0 has no scene mass. Row 1 has positive scene mass and zero motion mass.
+    // In particular, balance zero must neither drop the scene mass nor divide by zero.
+    let input = [0.2f32, 0.0, 0.3, 0.5, 0.1, 0.6, 0.0, 0.3];
+    let rows = Tensor::from_slice(&input, (1, 1, 2, 4), device).unwrap();
+    for balance in [0.0, 10.0] {
         let result = groups
-            .redistribute(&input, 2.0)
+            .redistribute(&rows, balance)
             .unwrap()
             .flatten_all()
             .unwrap()
             .to_vec1::<f32>()
             .unwrap();
-        assert_eq!(result[0].to_bits(), expected[0].to_bits());
-        assert_eq!(result[4].to_bits(), expected[4].to_bits());
-        for (actual, expected) in result.into_iter().zip(expected) {
-            assert!((actual - expected).abs() <= 2.0 * f32::EPSILON);
-        }
+        assert!(result
+            .iter()
+            .zip(input)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 }
 

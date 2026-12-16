@@ -338,6 +338,9 @@ fn h3_candle_protection_real() {
         generator.device().location(),
         candle_gen::candle_core::DeviceLocation::Cuda { gpu_id: 0 }
     ));
+
+    #[cfg(feature = "model-inference-proof")]
+    crate::protection::assert_probability_redistribution_for_proof(generator.device());
     let parent = render(
         &generator,
         Take {
