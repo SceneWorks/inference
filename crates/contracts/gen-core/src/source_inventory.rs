@@ -669,9 +669,13 @@ impl SourceInventory {
         let mut found = false;
         for pin in &self.pins {
             if let Ok(relative) = pin.loader_path().strip_prefix(&path) {
-                let name = relative.as_os_str().as_encoded_bytes();
-                hash.update((name.len() as u64).to_le_bytes());
-                hash.update(name);
+                let components = relative.components();
+                hash.update((components.clone().count() as u64).to_le_bytes());
+                for component in components {
+                    let name = component.as_os_str().as_encoded_bytes();
+                    hash.update((name.len() as u64).to_le_bytes());
+                    hash.update(name);
+                }
                 hash.update([u8::from(pin.is_identity_attested())]);
                 hash.update(pin.content_or_identity_digest());
                 found = true;
