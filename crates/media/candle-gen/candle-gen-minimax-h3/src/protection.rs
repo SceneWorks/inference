@@ -4,7 +4,8 @@ use std::cell::RefCell;
 use std::ops::Range;
 
 use candle_gen::attention::AttentionBudget;
-use candle_gen::candle_core::{DType, Tensor};
+use candle_gen::candle_core::Tensor;
+use candle_gen::candle_layers::attention::{AttentionOp, AttentionPlan};
 use candle_gen::gen_core::CancelFlag;
 use candle_gen::{CandleError, Result};
 use gen_core_h3::h3_continuity::H3CarryPlan;
@@ -32,7 +33,6 @@ pub(crate) fn attention(
     }
     let (batch, heads, query_rows, _) = q.dims4()?;
     let keys = k.dim(2)?;
-    let groups = AttentionGroups::new(layout, keys)?;
     if layout.queries.is_empty() || layout.queries.end > query_rows {
         return Err(CandleError::Msg(
             "minimax-h3: invalid protection attention queries".into(),
@@ -60,22 +60,39 @@ pub(crate) fn attention(
         output.push(crate::nn::sdpa_planned(&rows, k, v, scale, cancel)?);
     }
 
+    let queries = q.narrow(2, layout.queries.start, layout.queries.len())?;
+    let plan = AttentionPlan { budget, cancel };
+    let receiver_keys: Vec<_> = layout
+        .front_keys
+        .iter()
+        .chain(&layout.trailing_keys)
+        .cloned()
+        .collect();
     let heads = (0..heads)
         .step_by(head_chunk)
         .map(|head_start| {
             let count = head_chunk.min(heads - head_start);
-            balanced_head_group(
+            let (block, elements) = crate::nn::materializing_chunk_shape(
+                batch,
+                count,
+                layout.queries.len(),
+                keys,
+                budget,
+            )?;
+            let attended = AttentionOp::attend_partitioned_balance_bhsd(
                 (
-                    &q.narrow(1, head_start, count)?,
+                    &queries.narrow(1, head_start, count)?,
                     &k.narrow(1, head_start, count)?,
                     &v.narrow(1, head_start, count)?,
                 ),
                 scale,
-                layout,
-                &groups,
-                budget,
-                cancel,
-            )
+                &receiver_keys,
+                layout.motion_keys.clone(),
+                layout.balance,
+                plan,
+            )?;
+            crate::nn::record_attention_execution(true, block, elements)?;
+            Ok(attended)
         })
         .collect::<Result<Vec<_>>>()?;
     output.push(Tensor::cat(&heads, 1)?);
@@ -88,180 +105,50 @@ pub(crate) fn attention(
     Ok(Tensor::cat(&output, 2)?)
 }
 
-fn balanced_head_group(
-    (q, k, v): (&Tensor, &Tensor, &Tensor),
-    scale: f64,
-    layout: &H3ProtectionAttentionLayout,
-    groups: &AttentionGroups,
-    budget: AttentionBudget,
-    cancel: Option<&CancelFlag>,
-) -> Result<Tensor> {
-    let (batch, heads, _, _) = q.dims4()?;
-    let (block, elements) = crate::nn::materializing_chunk_shape(
-        batch,
-        heads,
-        layout.queries.len(),
-        k.dim(2)?,
-        budget,
-    )?;
-    let k_transposed = k.transpose(2, 3)?.to_dtype(DType::F32)?;
-    let v = v.contiguous()?;
-    let mut chunks = Vec::new();
-    let mut start = layout.queries.start;
-    while start < layout.queries.end {
-        if cancel.is_some_and(CancelFlag::is_cancelled) {
-            return Err(CandleError::Canceled);
-        }
-        let count = (block as usize).min(layout.queries.end - start);
-        let probabilities = {
-            let rows = q.narrow(2, start, count)?.to_dtype(DType::F32)?;
-            candle_gen::candle_nn::ops::softmax_last_dim(&(rows.matmul(&k_transposed)? * scale)?)?
-        };
-        let adjusted = groups.redistribute(&probabilities, layout.balance)?;
-        drop(probabilities);
-        chunks.push(adjusted.to_dtype(v.dtype())?.matmul(&v)?);
-        start += count;
-    }
-    crate::nn::record_attention_execution(true, block, elements)?;
-    Ok(Tensor::cat(&chunks, 2)?)
-}
-
-struct AttentionGroups {
-    ordered: Vec<(Range<usize>, bool)>,
-    keys: usize,
-}
-
-impl AttentionGroups {
-    fn new(layout: &H3ProtectionAttentionLayout, keys: usize) -> Result<Self> {
-        let mut ordered = vec![(layout.motion_keys.clone(), false)];
-        ordered.extend(
-            layout
-                .front_keys
-                .iter()
-                .chain(&layout.trailing_keys)
-                .map(|range| (range.clone(), true)),
-        );
-        ordered.sort_unstable_by_key(|(range, _)| range.start);
-        if ordered.len() < 2
-            || ordered
-                .iter()
-                .any(|(range, _)| range.is_empty() || range.end > keys)
-            || ordered
-                .windows(2)
-                .any(|pair| pair[0].0.end > pair[1].0.start)
-        {
-            return Err(CandleError::Msg(
-                "minimax-h3: invalid protection attention key groups".into(),
-            ));
-        }
-        Ok(Self { ordered, keys })
-    }
-
-    /// Multiply the scene odds within the two groups while preserving their original combined
-    /// share. Entries outside both groups pass through unchanged.
-    fn redistribute(&self, probabilities: &Tensor, balance: f32) -> Result<Tensor> {
-        let mut scene = None::<Tensor>;
-        let mut motion = None::<Tensor>;
-        for (range, is_scene) in &self.ordered {
-            let mass = probabilities
-                .narrow(3, range.start, range.len())?
-                .sum_keepdim(3)?;
-            let group = if *is_scene { &mut scene } else { &mut motion };
-            *group = Some(match group.take() {
-                Some(prior) => (&prior + &mass)?,
-                None => mass,
-            });
-        }
-        let (scene, motion) = scene.zip(motion).ok_or_else(|| {
-            CandleError::Msg("minimax-h3: protection attention groups are missing".into())
-        })?;
-        let active = (scene.gt(0f32)? * motion.gt(0f32)?)?;
-        let ones = scene.ones_like()?;
-        let scene_denominator = active.where_cond(&scene, &ones)?;
-        let motion_denominator = active.where_cond(&motion, &ones)?;
-        // These masses have one value per query/head. Widen only those values so the weighted
-        // scene share remains representable across the full finite f32 balance range.
-        let scene = scene.to_dtype(DType::F64)?;
-        let motion = motion.to_dtype(DType::F64)?;
-        let combined = (&scene + &motion)?;
-        let weighted_scene = (&scene * f64::from(balance))?;
-        let weighted = (&weighted_scene + &motion)?;
-        let denominator = active.where_cond(&weighted, &weighted.ones_like()?)?;
-        let scene_share = ((&weighted_scene / &denominator)? * &combined)?.to_dtype(DType::F32)?;
-        let motion_share = ((&motion / &denominator)? * &combined)?.to_dtype(DType::F32)?;
-        let mut output = Vec::with_capacity(self.ordered.len() * 2 + 1);
-        let mut start = 0;
-        for (range, is_scene) in &self.ordered {
-            if start < range.start {
-                output.push(probabilities.narrow(3, start, range.start - start)?);
-            }
-            let values = probabilities.narrow(3, range.start, range.len())?;
-            let (mass, share) = if *is_scene {
-                (&scene_denominator, &scene_share)
-            } else {
-                (&motion_denominator, &motion_share)
-            };
-            // Normalize each element before transferring group mass. Computing share/mass
-            // first overflows when a positive motion probability is subnormal at zero balance.
-            let adjusted = values.broadcast_div(mass)?.broadcast_mul(share)?;
-            output.push(
-                active
-                    .broadcast_as(values.shape())?
-                    .where_cond(&adjusted, &values)?,
-            );
-            start = range.end;
-        }
-        if start < self.keys {
-            output.push(probabilities.narrow(3, start, self.keys - start)?);
-        }
-        Ok(Tensor::cat(&output, 3)?)
-    }
-}
-
 /// The dedicated CUDA proof compares the native tensor redistribution with explicit
 /// probabilities, including the two zero-mass groups for which any balance is a no-op.
 #[cfg(all(test, feature = "model-inference-proof"))]
 pub(crate) fn assert_probability_redistribution_for_proof(
     device: &candle_gen::candle_core::Device,
 ) {
-    let groups = AttentionGroups {
-        ordered: vec![(1..2, true), (2..4, false), (5..6, true)],
-        keys: 6,
-    };
     let input = [0.1f32, 0.1, 0.1, 0.3, 0.3, 0.1];
     let input = Tensor::from_slice(&input, (1, 1, 1, 6), device).unwrap();
     // Scene share 0.2 and motion 0.4. Balance 2 makes the shares 0.3 each while
     // maintaining the original distribution within each group.
     let expected = [0.1f32, 0.15, 0.075, 0.225, 0.3, 0.15];
-    let result = groups
-        .redistribute(&input, 2.0)
-        .unwrap()
-        .flatten_all()
-        .unwrap()
-        .to_vec1::<f32>()
-        .unwrap();
+    let result = AttentionOp::redistribute_partitioned_probabilities_for_proof(
+        input,
+        &[1..2, 5..6],
+        2..4,
+        2.0,
+    )
+    .unwrap()
+    .flatten_all()
+    .unwrap()
+    .to_vec1::<f32>()
+    .unwrap();
     assert_eq!(result[0].to_bits(), expected[0].to_bits());
     assert_eq!(result[4].to_bits(), expected[4].to_bits());
     for (actual, expected) in result.into_iter().zip(expected) {
         assert!((actual - expected).abs() <= 2.0 * f32::EPSILON);
     }
 
-    let groups = AttentionGroups {
-        ordered: vec![(1..2, true), (2..3, false)],
-        keys: 4,
-    };
     // Row 0 has no scene mass. Row 1 has positive scene mass and zero motion mass.
     // In particular, balance zero must neither drop the scene mass nor divide by zero.
     let input = [0.2f32, 0.0, 0.3, 0.5, 0.1, 0.6, 0.0, 0.3];
     let rows = Tensor::from_slice(&input, (1, 1, 2, 4), device).unwrap();
     for balance in [0.0, 10.0] {
-        let result = groups
-            .redistribute(&rows, balance)
-            .unwrap()
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
+        let result = AttentionOp::redistribute_partitioned_probabilities_for_proof(
+            rows.clone(),
+            std::slice::from_ref(&(1..2)),
+            2..3,
+            balance,
+        )
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
         assert!(result
             .iter()
             .zip(input)
@@ -270,20 +157,20 @@ pub(crate) fn assert_probability_redistribution_for_proof(
 
     // Even two positive subnormal motion probabilities must receive all the scene mass at
     // zero balance. Their conditional distribution remains uniform.
-    let groups = AttentionGroups {
-        ordered: vec![(1..2, true), (2..4, false)],
-        keys: 5,
-    };
     let tiny = f32::from_bits(1);
     let input = [0.125f32, 0.5, tiny, tiny, 0.375];
     let rows = Tensor::from_slice(&input, (1, 1, 1, 5), device).unwrap();
-    let result = groups
-        .redistribute(&rows, 0.0)
-        .unwrap()
-        .flatten_all()
-        .unwrap()
-        .to_vec1::<f32>()
-        .unwrap();
+    let result = AttentionOp::redistribute_partitioned_probabilities_for_proof(
+        rows,
+        std::slice::from_ref(&(1..2)),
+        2..4,
+        0.0,
+    )
+    .unwrap()
+    .flatten_all()
+    .unwrap()
+    .to_vec1::<f32>()
+    .unwrap();
     assert_eq!(result, [0.125, 0.0, 0.25, 0.25, 0.375]);
 }
 
