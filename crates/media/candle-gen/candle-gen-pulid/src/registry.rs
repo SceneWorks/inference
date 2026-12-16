@@ -328,10 +328,20 @@ impl Generator for PulidFluxGenerator {
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        self.generate_with_execution_report(request, on_progress)?
-            .generation
+        self.generate_with_report(request, on_progress)?
             .output
             .ok_or_else(|| gen_core::Error::Msg("pulid_flux: generation produced no output".into()))
+    }
+
+    /// The report the execution path built, PAG and NAG receipts included. The trait default would
+    /// rebuild a bare report from `generate`'s output and drop them.
+    fn generate_with_report(
+        &self,
+        request: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        self.generate_with_execution_report(request, on_progress)
+            .map(|completed| completed.generation)
     }
 }
 

@@ -31,6 +31,8 @@ pub struct Case {
     /// Edit the checked-in reference photograph instead of generating from text alone.
     pub edit: bool,
     pub nag: bool,
+    /// NAG `(phi, alpha)` in place of the defaults; `tau` keeps its default.
+    pub nag_strength: Option<(f32, f32)>,
 }
 
 pub const KREA_TEXT_TO_IMAGE: Case = Case {
@@ -42,6 +44,7 @@ pub const KREA_TEXT_TO_IMAGE: Case = Case {
     negative_prompt: "Vivid blue background, deep cobalt blue wall and blue tabletop.",
     edit: false,
     nag: true,
+    nag_strength: None,
 };
 
 /// The negative prompt names the rug behind the dog, so the edit and NAG push the same way.
@@ -53,20 +56,23 @@ pub const KREA_EDIT: Case = Case {
     ..KREA_TEXT_TO_IMAGE
 };
 
-/// MiniMax-H3-Image runs its six distilled steps without CFG. The prompt asks for what the negative
-/// prompt names, so NAG on and off differ where suppression shows.
+/// MiniMax-H3-Image runs its six distilled steps without CFG. The negative prompt names a detail the
+/// prompt does not ask for but the render without NAG has, so suppression shows as its absence
+/// rather than as a fight with the prompt.
 pub const H3_IMAGE_TEXT_TO_IMAGE: Case = Case {
     provider: "minimax_h3_image",
     tier: "q4",
     steps: 6,
     guidance: None,
+    negative_prompt: "The apple's brown stem.",
     ..KREA_TEXT_TO_IMAGE
 };
 
-/// The edit keeps the dog and adds the sea that the negative prompt names.
+/// The edit puts the dog on a beach. The negative prompt names the footprints that the render
+/// without NAG leaves in the sand and the prompt does not ask for.
 pub const H3_IMAGE_EDIT: Case = Case {
     prompt: "Place the dog from <Picture 1> on a sunny beach, with blue ocean waves behind it.",
-    negative_prompt: "Blue ocean water and waves.",
+    negative_prompt: "Footprints in the sand.",
     edit: true,
     ..H3_IMAGE_TEXT_TO_IMAGE
 };
@@ -257,9 +263,15 @@ fn request(case: &Case) -> GenerationRequest {
         seed: Some(SEED),
         conditioning,
         features: FeatureParams {
-            nag: case.nag.then(|| NagConfig {
-                negative_prompt: case.negative_prompt.into(),
-                ..Default::default()
+            nag: case.nag.then(|| {
+                let defaults = NagConfig::default();
+                let (phi, alpha) = case.nag_strength.unwrap_or((defaults.phi, defaults.alpha));
+                NagConfig {
+                    negative_prompt: case.negative_prompt.into(),
+                    phi,
+                    alpha,
+                    ..defaults
+                }
             }),
             ..Default::default()
         },
@@ -340,6 +352,11 @@ mod tests {
         let evidence = stub_render(&H3_IMAGE_EDIT, |_| {});
         assert_eq!(evidence["nag_receipt"]["active_steps"], 6);
         assert_eq!(
+            evidence["requested_nag"]["negative_prompt"],
+            "Footprints in the sand."
+        );
+        assert_eq!(evidence["prompt"], H3_IMAGE_EDIT.prompt);
+        assert_eq!(
             evidence["reference_rgb_sha256"],
             rgb_sha256(&reference().pixels).as_str()
         );
@@ -396,6 +413,46 @@ mod tests {
             assert!(nag.is_active());
             assert_eq!(format!("{on:?}"), format!("{off:?}"), "{}", case.provider);
         }
+    }
+
+    /// A strength override changes only `phi` and `alpha`; `tau` and the negative stay.
+    #[test]
+    fn a_strength_override_sets_phi_and_alpha_only() {
+        let defaults = NagConfig::default();
+        let nag = request(&H3_IMAGE_EDIT).features.nag.unwrap();
+        assert_eq!((nag.phi, nag.alpha), (defaults.phi, defaults.alpha));
+        let strong = request(&Case {
+            nag_strength: Some((8.0, 0.5)),
+            ..H3_IMAGE_EDIT
+        })
+        .features
+        .nag
+        .unwrap();
+        assert_eq!(
+            (strong.phi, strong.alpha, strong.tau),
+            (8.0, 0.5, defaults.tau)
+        );
+        assert_eq!(strong.negative_prompt, H3_IMAGE_EDIT.negative_prompt);
+    }
+
+    /// The H3 negatives name a detail of the render without NAG that the prompt does not ask for;
+    /// the prompts stay those of the renders without NAG.
+    #[test]
+    fn h3_negatives_name_what_the_prompt_does_not_ask_for() {
+        for (case, negative, detail) in [
+            (H3_IMAGE_TEXT_TO_IMAGE, "The apple's brown stem.", "stem"),
+            (H3_IMAGE_EDIT, "Footprints in the sand.", "footprint"),
+        ] {
+            assert_eq!(case.negative_prompt, negative);
+            let nag = request(&case).features.nag.unwrap();
+            assert_eq!(nag.negative_prompt, negative);
+            assert!(
+                !case.prompt.to_lowercase().contains(detail),
+                "{}",
+                case.prompt
+            );
+        }
+        assert_eq!(H3_IMAGE_TEXT_TO_IMAGE.prompt, KREA_TEXT_TO_IMAGE.prompt);
     }
 
     #[test]

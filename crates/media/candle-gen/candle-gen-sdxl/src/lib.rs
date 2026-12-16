@@ -1358,7 +1358,7 @@ pub(crate) fn lightning_default_guidance(req: &GenerationRequest) -> Option<f32>
     (req.sampler.as_deref() == Some(pipeline::LIGHTNING_SAMPLER)).then_some(1.0)
 }
 
-/// [`lightning_default_guidance`] as the NAG selected default of the routes whose provider runs the
+/// `lightning_default_guidance` as the NAG selected default of the routes whose provider runs the
 /// `lightning` sampler CFG-free (the plain route and its ControlNet twin), so NAG on Lightning needs
 /// no `guidance` (SW-F405).
 pub const SDXL_NAG_SELECTED_DEFAULT: gen_core::nag::NagSelectedDefault =

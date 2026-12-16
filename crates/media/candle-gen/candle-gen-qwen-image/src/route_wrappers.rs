@@ -409,28 +409,37 @@ impl Generator for QwenEditGenerator {
         Ok(())
     }
 
-    fn generate(
+    /// The edit report, PAG and NAG receipts included. `generate_with_execution_report` reaches
+    /// this through `capture_with`, so the trait default (a bare report rebuilt from `generate`'s
+    /// output) would drop both receipts from every unplanned edit.
+    fn generate_with_report(
         &self,
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<GenerationOutput> {
-        let report = if request.features.chained_denoise_passes.is_some() {
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if request.features.chained_denoise_passes.is_some() {
             if let Some(plan) = crate::compile_edit_render_plan_for(
                 self.descriptor.clone(),
                 self.lightning,
                 &self.loaded_spec,
                 request,
             )? {
-                self.generate_planned_checked(request, &plan, None, None, on_progress)?
-            } else {
-                self.generate_report_inner(request, None, None, on_progress)?
+                return self.generate_planned_checked(request, &plan, None, None, on_progress);
             }
-        } else {
-            self.generate_report_inner(request, None, None, on_progress)?
-        };
-        report.output.ok_or_else(|| {
-            gen_core::Error::Msg(format!("{}: produced no output", self.descriptor.id))
-        })
+        }
+        self.generate_report_inner(request, None, None, on_progress)
+    }
+
+    fn generate(
+        &self,
+        request: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationOutput> {
+        self.generate_with_report(request, on_progress)?
+            .output
+            .ok_or_else(|| {
+                gen_core::Error::Msg(format!("{}: produced no output", self.descriptor.id))
+            })
     }
 }
 
@@ -626,7 +635,6 @@ impl QwenFunControlGenerator {
         };
         let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
         self.generate_with_optional_run(req, Some(&run), on_progress)
-            .map(gen_core::GenerationReport::from_output)
     }
 
     fn generate_with_optional_run(
@@ -634,7 +642,7 @@ impl QwenFunControlGenerator {
         request: &GenerationRequest,
         run: Option<&gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<GenerationOutput> {
+    ) -> gen_core::Result<gen_core::GenerationReport> {
         self.validate(request)?;
         let (control_image, cond_scale) = extract_control_input(request, self.descriptor.id)?;
         let steps = crate::resolve_steps(request.steps);
@@ -652,6 +660,10 @@ impl QwenFunControlGenerator {
             run.begin_rendering()?;
         }
         let mut images = Vec::with_capacity(request.count as usize);
+        // The PAG receipt of the denoise that ran; every image of the request shares it (only the
+        // seed differs). A planned run denoises the plan's spans over the same schedule, so the
+        // model's step count is the plan's. The route declares no NAG.
+        let mut pag = None;
         for idx in 0..request.count {
             if let Some(run) = run {
                 run.reset_image_denoise_phases();
@@ -672,11 +684,14 @@ impl QwenFunControlGenerator {
                 preview: request.preview.clone(),
                 pag: request.features.pag.clone(),
             };
-            images.push(
-                self.model
-                    .generate_with_run(&control_req, control_image, run, on_progress)
-                    .map_err(gen_core::Error::from)?,
-            );
+            let (image, image_pag) = self
+                .model
+                .generate_with_run(&control_req, control_image, run, on_progress)
+                .map_err(gen_core::Error::from)?;
+            images.push(image);
+            if pag.is_none() {
+                pag = image_pag;
+            }
             if let Some(run) = run {
                 run.finish_image_denoise_phases()?;
             }
@@ -684,7 +699,10 @@ impl QwenFunControlGenerator {
         if let Some(run) = run {
             run.finish_rendering();
         }
-        Ok(GenerationOutput::Images(images))
+        Ok(gen_core::GenerationReport {
+            pag,
+            ..gen_core::GenerationReport::from_output(GenerationOutput::Images(images))
+        })
     }
 }
 
@@ -761,25 +779,32 @@ impl Generator for QwenFunControlGenerator {
         Ok(())
     }
 
+    /// The control report, PAG receipt included. `generate_with_execution_report` reaches this
+    /// through `capture_with`, so the trait default (a bare report rebuilt from `generate`'s
+    /// output) would drop the receipt from every unplanned control render.
+    fn generate_with_report(
+        &self,
+        request: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if request.features.chained_denoise_passes.is_some() {
+            if let Some(plan) = crate::compile_control_render_plan(&self.loaded_spec, request)? {
+                return self.generate_planned_inner(request, &plan, None, None, on_progress);
+            }
+        }
+        self.generate_with_optional_run(request, None, on_progress)
+    }
+
     fn generate(
         &self,
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        if request.features.chained_denoise_passes.is_some() {
-            if let Some(plan) = crate::compile_control_render_plan(&self.loaded_spec, request)? {
-                return self
-                    .generate_planned_inner(request, &plan, None, None, on_progress)?
-                    .output
-                    .ok_or_else(|| {
-                        gen_core::Error::Msg(format!(
-                            "{}: planned generator returned no output",
-                            self.descriptor.id
-                        ))
-                    });
-            }
-        }
-        self.generate_with_optional_run(request, None, on_progress)
+        self.generate_with_report(request, on_progress)?
+            .output
+            .ok_or_else(|| {
+                gen_core::Error::Msg(format!("{}: produced no output", self.descriptor.id))
+            })
     }
 }
 

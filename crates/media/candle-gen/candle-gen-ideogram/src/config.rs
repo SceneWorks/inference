@@ -71,7 +71,7 @@ pub const NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
     max_text_tokens: MAX_TEXT_TOKENS as u32,
     max_edit_text_tokens: MAX_TEXT_TOKENS as u32,
     activation_element_bytes: 4,
-    image_patch_edge: (PATCH * AE_SCALE) as u32,
+    image_patch_edge: PATCH as u32 * AE_SCALE as u32,
 };
 
 /// The NAG capability of an Ideogram route whose guidance defaults to `default_guidance`.

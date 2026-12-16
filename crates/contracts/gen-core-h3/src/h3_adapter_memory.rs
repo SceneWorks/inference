@@ -131,6 +131,51 @@ pub fn normalize_raw_container(path: &str) -> String {
         path.to_string()
     }
 }
+
+/// The runtime module one **MLX** MiniMax-H3 LoKr stem names (SW-7517), shared by the MLX installer
+/// (`mlx_gen_minimax_h3::adapters`, which passes its `normalize_minimax_h3_key`) and this pricer
+/// (which passes its own `normalize`), so the module a LoKr is installed on and the one it is
+/// priced on cannot drift apart.
+///
+/// Mirrors Candle's LoKr stem set (`classify_lokr_key` + `lokr_candidates`) as far as the MLX
+/// hosts' modules reach: the namespace/alias `normalize`, a kohya `lora_unet_` stem through
+/// [`weightsmeta::minimax_h3_kohya_key_to_dotted`], the native block containers
+/// ([`normalize_raw_container`]) and the two **pure** native renames `attn.out_proj → attn.to_out.0`
+/// and `mlp.fc2 → ff.net.2`. The two **fused** native modules have no MLX LoKr route (Candle
+/// composes them as a per-target output slice and a gate/value half swap), so `Err` names the fused
+/// leaf and the caller refuses the file.
+pub fn mlx_lokr_module_path(
+    stem: &str,
+    normalize: impl Fn(&str) -> String,
+) -> std::result::Result<String, &'static str> {
+    let mut path = normalize(stem);
+    if path.starts_with(weightsmeta::KOHYA_PREFIX) {
+        // The shared kohya table is keyed by a LoRA role; `.alpha` is the role-free one.
+        if let Some(dotted) = weightsmeta::minimax_h3_kohya_key_to_dotted(&format!("{path}.alpha"))
+        {
+            path = normalize(dotted.strip_suffix(".alpha").unwrap_or(&dotted));
+        }
+    }
+    let path = normalize_raw_container(&path);
+    for (raw, runtime) in [
+        (".attn.out_proj", ".attn.to_out.0"),
+        (".mlp.fc2", ".ff.net.2"),
+    ] {
+        if let Some(root) = path.strip_suffix(raw) {
+            return Ok(format!("{root}{runtime}"));
+        }
+    }
+    for fused in ["attn.qkv_proj", "mlp.fc1"] {
+        if path
+            .strip_suffix(fused)
+            .is_some_and(|root| root.is_empty() || root.ends_with('.'))
+        {
+            return Err(fused);
+        }
+    }
+    Ok(path)
+}
+
 fn lora_key(key: &str) -> Option<(String, bool)> {
     for (suffix, down) in [
         (".lora_A.default.weight", true),
@@ -564,9 +609,16 @@ fn price_lokr(
         ] {
             if let Some(path) = h.name.strip_suffix(format!(".{factor}").as_str()) {
                 let path = match backend {
-                    // MLX apply_lokr uses Dotted resolution: unlike Candle, no
-                    // Comfy/PEFT prefix rewrite is applied to native LoKr groups.
-                    NativeBackend::Mlx { .. } => path.to_string(),
+                    // The MLX installer canonicalizes every LoKr stem through this same
+                    // function before its dotted install (SW-7517).
+                    NativeBackend::Mlx { .. } => {
+                        mlx_lokr_module_path(path, normalize).map_err(|leaf| {
+                            invalid(format!(
+                                "MLX H3 LoKr `{path}` names the fused native `{leaf}`, which \
+                                 has no MLX LoKr route"
+                            ))
+                        })?
+                    }
                     NativeBackend::Candle { .. } => normalize(path),
                 };
                 groups.entry(path).or_default().insert(factor, h);
@@ -877,6 +929,70 @@ mod tests {
         assert_eq!(p.resident_bytes, 102_760_448);
         assert!(p.resident_bytes > source * 1000);
         assert!(p.install_peak_bytes > p.resident_bytes);
+    }
+
+    /// SW-7517: the MLX installer canonicalizes LoKr stems, so the MLX pricer prices a namespaced,
+    /// kohya or native-renamed stem on the bare module it installs on — byte-identical to the bare
+    /// spelling — and refuses a fused native one, which the installer refuses too.
+    #[test]
+    fn mlx_lokr_prices_every_spelling_on_the_module_the_installer_adapts() {
+        let bare = profile_from_headers(
+            MLX,
+            &[lokr("transformer_blocks.0.attn.to_q")],
+            &[target("transformer_blocks.0.attn.to_q", 7168, 7168, false)],
+        )
+        .unwrap();
+        for (stem, module) in [
+            (
+                "transformer.transformer_blocks.0.attn.to_q",
+                "transformer_blocks.0.attn.to_q",
+            ),
+            (
+                "diffusion_model.transformer_blocks.0.attn.to_q",
+                "transformer_blocks.0.attn.to_q",
+            ),
+            (
+                "lora_unet_transformer_blocks_0_attn_to_q",
+                "transformer_blocks.0.attn.to_q",
+            ),
+            (
+                "blocks.0.attn.out_proj",
+                "transformer_blocks.0.attn.to_out.0",
+            ),
+            (
+                "model.diffusion_model.token_refiner.blocks.1.mlp.fc2",
+                "token_refiner.refiner_blocks.1.ff.net.2",
+            ),
+        ] {
+            assert_eq!(
+                mlx_lokr_module_path(stem, normalize).as_deref(),
+                Ok(module),
+                "{stem}"
+            );
+            let p = profile_from_headers(MLX, &[lokr(stem)], &[target(module, 7168, 7168, false)])
+                .unwrap_or_else(|e| panic!("{stem}: {e}"));
+            assert_eq!(p.resident_bytes, bare.resident_bytes, "{stem}");
+        }
+        // A kohya-flattened raw-H3 (`lora_unet_blocks_…`) LoKr is already refused upstream by the
+        // trainer-namespace classifier, so only the mapping itself is asserted for it.
+        assert_eq!(
+            mlx_lokr_module_path("lora_unet_blocks_0_attn_qkv_proj", normalize),
+            Err("attn.qkv_proj")
+        );
+        for (stem, leaf) in [
+            ("blocks.0.attn.qkv_proj", "attn.qkv_proj"),
+            ("diffusion_model.blocks.0.mlp.fc1", "mlp.fc1"),
+        ] {
+            assert_eq!(mlx_lokr_module_path(stem, normalize), Err(leaf), "{stem}");
+            let e = profile_from_headers(
+                MLX,
+                &[lokr(stem)],
+                &[target("transformer_blocks.0.attn.to_q", 7168, 7168, false)],
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("fused native"), "{stem}: {e}");
+        }
     }
 
     #[test]

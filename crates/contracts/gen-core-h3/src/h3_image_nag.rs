@@ -8,6 +8,17 @@
 //! The negative caption's own rows are appended after the generated rows, so no existing row moves.
 //! Only the generated image or the generated **video** rows are guided: every row between the
 //! caption and them, the target audio included, is context of both branches.
+//!
+//! # Negative caption of an edit
+//!
+//! A native-reference edit encodes its negative prompt alone, in the text-to-image presentation,
+//! and puts it behind the positive caption's vision rows ([`vision_prefix_rows`]). Both branches
+//! read those rows; only the negative prompt's rows are appended. SW-7517 compared this with
+//! encoding the negative prompt with the references as the positive one is, on one q4 1024x1024
+//! six-step MLX edit with the same seed and negative prompt. The two images were near-identical:
+//! the same composition, dog and scene. Reusing the vision rows denoised at 28.0 s per step against
+//! 33.2 s (23.9 s with NAG off), encoded the negative prompt in 0.63 s against 5.45 s, and peaked at
+//! the same ~15.0 GB. Reuse was kept and the full encode removed.
 
 use gen_core::nag::{NagLayout, NagSpan, NagTextShift};
 use gen_core::{Error, NagCapability, NagWorkspace, Result};
@@ -127,20 +138,9 @@ pub fn video_negative_rows(
     )
 }
 
-/// Where the vision rows of a native-reference edit's negative caption come from. Both exist only
-/// until SW-7517 has compared them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NegativeEdit {
-    /// The negative prompt is encoded with the references, as the positive one is.
-    #[default]
-    Full,
-    /// The negative prompt is encoded alone and both branches read the positive caption's vision
-    /// rows.
-    ReuseVision,
-}
-
 /// Rows of an edit caption up to the end of its last vision block: all but the prompt. `0` for a
-/// caption without a vision block.
+/// caption without a vision block. An edit's negative caption shares these rows with the positive
+/// one.
 pub fn vision_prefix_rows<T: Copy + Into<i64>>(tags: &[T]) -> usize {
     tags.iter()
         .rposition(|&tag| tag.into() == i64::from(gen_core::h3_image::IMAGE_TAG))

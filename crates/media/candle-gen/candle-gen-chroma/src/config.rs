@@ -107,11 +107,15 @@ pub const NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
     hidden_size: 3072,
     intermediate_size: 12_288,
     text_embedding_width: 4096,
-    max_text_tokens: 512,
-    max_edit_text_tokens: 512,
+    max_text_tokens: MAX_SEQUENCE_LENGTH as u32,
+    max_edit_text_tokens: MAX_SEQUENCE_LENGTH as u32,
     activation_element_bytes: 4,
     image_patch_edge: 16,
 };
+
+/// T5 sequence length Chroma conditions on (diffusers `_get_t5_prompt_embeds(max_sequence_length=512)`).
+/// Kept equal to `mlx_gen_chroma::config::MAX_SEQUENCE_LENGTH`.
+pub const MAX_SEQUENCE_LENGTH: usize = 512;
 
 /// Static dims of `ChromaTransformer2DModel` (diffusers defaults — identical across the three
 /// variants; only the weights and sampling profile differ).

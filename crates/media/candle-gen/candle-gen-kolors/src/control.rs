@@ -104,7 +104,7 @@ pub struct KolorsControlRequest {
     /// Curated unified-sampler selection (epic 7114, sc-7297). `None` (or `euler_discrete`) keeps the
     /// bespoke leading-Euler default byte-exact (N1); a curated
     /// [`Solver`](candle_gen::gen_core::sampling::Solver) name routes the pose-control
-    /// denoise through [`denoise_curated`] over the Kolors `DiscreteModelSampling`.
+    /// denoise through [`denoise_curated_nag`] over the Kolors `DiscreteModelSampling`.
     pub sampler: Option<String>,
     /// Curated σ-schedule selection (epic 7114). `None` ⇒ the native leading schedule; a `Scheduler`
     /// name re-shapes σ. A non-default scheduler alone also engages the curated path.

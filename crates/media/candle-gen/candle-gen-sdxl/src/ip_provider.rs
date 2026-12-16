@@ -7,7 +7,7 @@
 //!   ([`ClipVisionEncoder`]) → the IP-Adapter "plus" [`Resampler`] (`image_proj.*`), not ArcFace;
 //! - the decoupled cross-attention K/V (`ip_adapter.*`) are installed into the vendored UNet exactly
 //!   as for InstantID;
-//! - the denoise is [`denoise_ip_multi_control`] with an **empty** control set — pure IP, no
+//! - the denoise is [`crate::denoise::denoise_ip_multi_control`] with an **empty** control set — pure IP, no
 //!   IdentityNet/OpenPose residuals.
 //!
 //! The two candle divergences carried from sc-5491 hold: **CFG is uncond-first** (`[negative,

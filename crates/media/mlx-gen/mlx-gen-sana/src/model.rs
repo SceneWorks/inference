@@ -838,13 +838,9 @@ impl Generator for Sana {
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
         if self.sprint {
-            let output = mlx_gen::image_execution::without_capture(|| {
-                self.generate_impl(req, None, None, on_progress)
-                    .map_err(mlx_gen::gen_core::Error::from)
-            })?;
-            let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
-            report.nag = nag_execution_report(&self.descriptor, req, sprint_executed_steps(req)?)?;
-            return Ok(report);
+            return mlx_gen::image_execution::without_capture(|| {
+                self.sprint_report(req, None, on_progress)
+            });
         }
         let plan = compile_trajectory_for(&self.descriptor, req)?;
         mlx_gen::image_execution::without_capture(|| {
@@ -915,14 +911,13 @@ impl Generator for Sana {
             exec.validate_admitted_request(req)?;
         }
         if self.sprint {
-            return mlx_gen::image_execution::complete_image_attempt(
+            return mlx_gen::image_execution::complete_image_report_attempt(
                 &self.descriptor,
                 &req.cancel,
                 || {
                     let mut progress =
                         |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                    self.generate_impl(req, execution, None, &mut progress)
-                        .map_err(Into::into)
+                    self.sprint_report(req, execution, &mut progress)
                 },
             );
         }
@@ -990,6 +985,23 @@ impl Generator for Sana {
 }
 
 impl Sana {
+    /// One SANA-Sprint render with its NAG receipt. Sprint has no render plan, so the receipt
+    /// counts the SCM steps the request executes. Both the direct report path and the memory
+    /// execution path complete through this, so neither can drop the receipt.
+    fn sprint_report(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&mlx_gen::gen_core::PreparedMemoryExecution>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
+        let output = self
+            .generate_impl(req, execution, None, on_progress)
+            .map_err(mlx_gen::gen_core::Error::from)?;
+        let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
+        report.nag = nag_execution_report(&self.descriptor, req, sprint_executed_steps(req)?)?;
+        Ok(report)
+    }
+
     /// The rich-`Result` body behind [`Generator::generate`] — kept on the crate's own
     /// [`mlx_gen::Error`] so `?` lifts `mlx_rs` device exceptions transparently; the trait wrapper
     /// bridges the tail into [`gen_core::Error`]. The staged residency lifecycle (Gemma encode → **drop
@@ -2391,5 +2403,50 @@ mod tests {
             sprint_executed_steps(&request).unwrap(),
             crate::pipeline::SPRINT_DEFAULT_STEPS
         );
+    }
+
+    fn check_sprint_paths_carry_the_nag_receipt(source: &str) -> Result<()> {
+        let body = braced_item(source, "    fn sprint_report(");
+        if !body.contains("report.nag = nag_execution_report(&self.descriptor, req, sprint_executed_steps(req)?)?;") {
+            return Err(Error::Msg("the Sprint report no longer attaches its NAG receipt".into()));
+        }
+        for marker in [
+            "    fn generate_with_report(",
+            "    fn generate_with_memory_execution(",
+        ] {
+            let path = braced_item(source, marker);
+            if !path.contains("self.sprint_report(req,")
+                || path.contains("complete_image_attempt(")
+                || path.contains("from_output(")
+            {
+                return Err(Error::Msg(format!(
+                    "{marker} completes a Sprint render without the receipt-carrying report"
+                )));
+            }
+        }
+        if !braced_item(source, "    fn generate_with_memory_execution(")
+            .contains("complete_image_report_attempt(")
+        {
+            return Err(Error::Msg(
+                "the Sprint execution path must keep the provider report".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The worker completes a Sprint render through `generate_with_memory_execution`, not
+    /// `generate_with_report`; both must keep the NAG receipt `sprint_report` builds. An
+    /// output-only completion (`complete_image_attempt`) rebuilds a bare report and drops it.
+    #[test]
+    fn sprint_report_paths_keep_the_nag_receipt() {
+        let shipped = include_str!("model.rs");
+        check_sprint_paths_carry_the_nag_receipt(shipped).unwrap();
+        let reverted = shipped.replacen(
+            "image_execution::complete_image_report_attempt(",
+            "image_execution::complete_image_attempt(",
+            1,
+        );
+        assert_ne!(reverted, shipped);
+        assert!(check_sprint_paths_carry_the_nag_receipt(&reverted).is_err());
     }
 }

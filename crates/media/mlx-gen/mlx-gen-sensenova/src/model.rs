@@ -932,7 +932,7 @@ impl Generator for SenseNova {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))?
+        self.generate_with_report(req, on_progress)?
             .output
             .ok_or_else(|| {
                 gen_core::Error::Msg(format!(
@@ -940,6 +940,16 @@ impl Generator for SenseNova {
                     self.descriptor.id
                 ))
             })
+    }
+
+    /// The report `generate_observed` built, NAG receipt included, like the Candle twin. The trait
+    /// default would rebuild a bare report from `generate`'s output and drop the receipt.
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        mlx_gen::image_execution::without_capture(|| self.generate_observed(req, on_progress))
     }
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
@@ -1122,8 +1132,12 @@ fn refuse_direct_nag(request: &GenerationRequest) -> Result<()> {
         })
 }
 
-/// Reject internal image-prefix sentinels before the prompt reaches the token/grid expansion
-/// path. `<image>` remains the public placeholder and is deliberately not included here.
+/// Reject internal image-prefix sentinels before text reaches the token/grid expansion path.
+/// `<image>` remains the public placeholder and is deliberately not included here. The prompt is
+/// always checked. The NAG negative prompt is built into the same condition query, but only when
+/// NAG is active: `phi` or `alpha` 0 is the exact NAG-off bypass and never encodes the stored
+/// negative, so it is not refused for one. For requests that already passed capability validation
+/// (the shared NAG resolution), which is what makes [`GenerationRequest::active_nag`] sound.
 fn validate_reserved_image_markers(id: &str, req: &GenerationRequest) -> Result<()> {
     if let Some(marker) = RESERVED_IMAGE_MARKERS
         .iter()
@@ -1133,8 +1147,7 @@ fn validate_reserved_image_markers(id: &str, req: &GenerationRequest) -> Result<
             "{id}: prompt contains reserved internal image marker {marker}"
         )));
     }
-    // The NAG negative prompt is built into the same condition query.
-    if let Some(marker) = req.features.nag.as_ref().and_then(|nag| {
+    if let Some(marker) = req.active_nag().and_then(|nag| {
         RESERVED_IMAGE_MARKERS
             .iter()
             .find(|marker| nag.negative_prompt.contains(**marker))
@@ -1526,6 +1539,73 @@ mod tests {
             // Inactive NAG is the ordinary path there too, like every route without the capability.
             assert!(refuse_direct_nag(&off).is_ok());
             assert!(refuse_direct_nag(&GenerationRequest::default()).is_ok());
+        }
+    }
+
+    /// A reserved marker in the stored NAG negative prompt is refused only when NAG is active.
+    /// `phi` 0 or `alpha` 0 is the exact NAG-off bypass: the negative is never encoded, so the
+    /// request is admitted as the ordinary path. The positive prompt is checked either way. Pure
+    /// admission (capability floor + marker check, the order `validate` runs them); no weights.
+    #[test]
+    fn reserved_markers_in_nag_negative_are_refused_only_when_nag_is_active() {
+        for desc in [descriptor(), descriptor_fast()] {
+            for marker in RESERVED_IMAGE_MARKERS {
+                let request = |phi: f32, alpha: f32, prompt: &str| GenerationRequest {
+                    prompt: prompt.into(),
+                    width: 512,
+                    height: 512,
+                    guidance: Some(1.0),
+                    conditioning: vec![Conditioning::Reference {
+                        image: Image::default(),
+                        strength: None,
+                    }],
+                    features: gen_core::FeatureParams {
+                        nag: Some(gen_core::NagConfig {
+                            negative_prompt: format!("blurry {marker} text"),
+                            phi,
+                            alpha,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let admit = |req: &GenerationRequest| -> gen_core::Result<()> {
+                    desc.capabilities.validate_request(desc.id, req)?;
+                    validate_reserved_image_markers(desc.id, req).map_err(Into::into)
+                };
+                let active = gen_core::NagConfig::default();
+                for (phi, alpha) in [(0.0, active.alpha), (active.phi, 0.0)] {
+                    let off = request(phi, alpha, "a red fox");
+                    assert!(off.active_nag().is_none());
+                    admit(&off).unwrap_or_else(|e| {
+                        panic!(
+                            "{}: NAG off (phi {phi}, alpha {alpha}) with {marker}: {e}",
+                            desc.id
+                        )
+                    });
+                    // NAG off does not relax the positive prompt.
+                    let positive = request(phi, alpha, &format!("a {marker} fox"));
+                    assert!(matches!(
+                        admit(&positive),
+                        Err(gen_core::Error::Unsupported(message))
+                            if message == format!(
+                                "{}: prompt contains reserved internal image marker {marker}",
+                                desc.id
+                            )
+                    ));
+                }
+                let on = request(active.phi, active.alpha, "a red fox");
+                assert!(on.active_nag().is_some());
+                assert!(matches!(
+                    admit(&on),
+                    Err(gen_core::Error::Unsupported(message))
+                        if message == format!(
+                            "{}: NAG negative prompt contains reserved internal image marker {marker}",
+                            desc.id
+                        )
+                ));
+            }
         }
     }
 

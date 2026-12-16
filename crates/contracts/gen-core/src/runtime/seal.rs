@@ -319,9 +319,11 @@ impl ArtifactSeal {
     }
 
     /// Whether this token pinned `path`. [`Self::loader_path`] records `std::path::absolute` of the
-    /// pinned path, which also resolves `..` on Windows, so `path` is compared in that same form: a
-    /// relative or `..` spelling of the pinned file matches. Use this, not `loader_path() == path`,
-    /// to match a requested path against its token.
+    /// pinned path, so `path` is compared in that same form: a relative spelling of the pinned file
+    /// matches on every OS. On Windows `absolute` also resolves `..`, so a `..` spelling matches
+    /// there too; on Unix `absolute` keeps `..` (collapsing it lexically would be unsound through a
+    /// symlinked directory), so a `..` spelling matches only that same `..` spelling. Use this, not
+    /// `loader_path() == path`, to match a requested path against its token.
     pub fn pins_path(&self, path: &Path) -> bool {
         std::path::absolute(path).is_ok_and(|absolute| self.loader_path() == absolute)
     }
@@ -626,9 +628,21 @@ mod pins_path_tests {
             .join("adapter.safetensors");
         for pinned in [&file, &dotted] {
             let pin = PinnedWeightsFile::pin(pinned).unwrap();
-            assert!(pin.pins_path(&file), "{}", pinned.display());
-            assert!(pin.pins_path(&dotted), "{}", pinned.display());
-            assert!(!pin.pins_path(&other));
+            // Every spelling matches itself and no other file matches, on every OS.
+            assert!(pin.pins_path(pinned), "{}", pinned.display());
+            assert!(!pin.pins_path(&other), "{}", pinned.display());
+            // `std::path::absolute` resolves `..` on Windows only, so the plain and dotted
+            // spellings are interchangeable there. On Unix it keeps `..` (`sub` could be a
+            // symlink, so collapsing it lexically would be unsound) and the two spellings are
+            // distinct: a token pinned through one does not claim the other.
+            let counterpart = if pinned == &file { &dotted } else { &file };
+            assert_eq!(
+                pin.pins_path(counterpart),
+                cfg!(windows),
+                "pinned {}, asked {}",
+                pinned.display(),
+                counterpart.display()
+            );
         }
         // A path relative to the working directory names the same file as its absolute form.
         let cwd = std::env::current_dir().unwrap();
