@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use candle_gen::lock_recover;
 use gen_core::h3_continuity::{
     H3CarryCapture, H3CarryInput, H3CarrySink, H3CarryState, H3Continuity, H3EndAnchor,
 };
@@ -64,7 +65,7 @@ fn capture(
         head_frames: Some(head_frames),
         sink: H3CarrySink::new(move |state| {
             assert!(
-                output.lock().unwrap().replace(state).is_none(),
+                lock_recover(&output).replace(state).is_none(),
                 "duplicate continuity publication"
             );
             if let Some(cancel) = &cancel_after_publication {
@@ -169,9 +170,7 @@ fn h3_candle_paired_latent_continuity_real() {
         .2
         .is_composed());
     let (parent_frames, parent_audio) = render(&generator, &parent, 165_333);
-    let parent_state = parent_output
-        .lock()
-        .unwrap()
+    let parent_state = lock_recover(&parent_output)
         .take()
         .expect("successful parent capture");
     let mut bytes = Vec::new();
@@ -262,7 +261,7 @@ fn h3_candle_paired_latent_continuity_real() {
         "{invalid_geometry}"
     );
     assert!(
-        child_output.lock().unwrap().is_none(),
+        lock_recover(&child_output).is_none(),
         "refusals must publish no state"
     );
     drop((malformed, incompatible, bytes));
@@ -292,9 +291,7 @@ fn h3_candle_paired_latent_continuity_real() {
         child.cancel.is_cancelled(),
         "the committed sink canceled the request after success"
     );
-    let child_state = child_output
-        .lock()
-        .unwrap()
+    let child_state = lock_recover(&child_output)
         .take()
         .expect("successful child capture");
     let overlap = &plan.video_holds()[0];
