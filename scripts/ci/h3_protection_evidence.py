@@ -79,6 +79,25 @@ def verify_settings(value, name: str) -> None:
             raise ValueError(f"H3 protection take {name} has unexpected {key}")
 
 
+def verify_observed_protection(take: dict, name: str) -> None:
+    observed = take.get("observed_protection")
+    if name in ("parent", "control"):
+        if "observed_protection" not in take or observed is not None:
+            raise ValueError(f"H3 protection take {name} must execute the ordinary sampling path")
+        return
+    controls = SETTINGS[name]
+    steps = GEOMETRY["steps"]
+    expected = {
+        "front_evaluations": steps - controls["front_start_step"],
+        "trailing_evaluations": steps - controls["trailing_start_step"],
+        "noised_evaluations": steps if controls["context_noise"] else 0,
+        "balanced_blocks": len(controls["attention_blocks"]) * steps,
+    }
+    if (not isinstance(observed, dict)
+            or any(type(observed.get(key)) is not int or observed[key] != count for key, count in expected.items())):
+        raise ValueError(f"H3 protection take {name} did not report the planned native activation counts")
+
+
 def delta(a: dict, b: dict) -> dict:
     """Changes in native media proxies, without turning them into a perceptual score."""
     return {key: b[key] - a[key] for key in FEATURES if a[key] is not None and b[key] is not None}
@@ -102,6 +121,7 @@ def verify_receipt(value: dict, backend: str) -> dict:
                 or not bounded_number(take.get("elapsed_seconds")) or take["elapsed_seconds"] <= 0):
             raise ValueError(f"H3 protection take {name} lacks exact matched-run provenance")
         verify_settings(take.get("settings"), name)
+        verify_observed_protection(take, name)
         parent = None if name == "parent" else by_name["protected" if name == "repeat" else "parent"]["state_digest"]
         if "parent_digest" not in take or take["parent_digest"] != parent:
             raise ValueError(f"H3 protection take {name} is not linked to its declared native carry")

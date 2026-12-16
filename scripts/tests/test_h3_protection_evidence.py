@@ -40,6 +40,12 @@ def receipt():
             "state_digest": f"{index:064x}",
             "parent_digest": parent,
             "settings": deepcopy(evidence.SETTINGS[name]),
+            "observed_protection": None if index < 2 else {
+                "front_evaluations": 2,
+                "trailing_evaluations": 4,
+                "noised_evaluations": 4 if index >= 3 else 0,
+                "balanced_blocks": 52 if index >= 4 else 0,
+            },
             "metrics": metrics(124, start, index != 0),
         })
     return {"schema_version": 1, "backend": "mlx", **evidence.GEOMETRY, "takes": takes}
@@ -68,6 +74,16 @@ class H3ProtectionEvidence(unittest.TestCase):
                 data["takes"][4][key] = value
                 with self.assertRaises(ValueError):
                     evidence.verify_receipt(data, "mlx")
+
+    def test_rejects_a_requested_protection_without_native_observations(self):
+        data = receipt()
+        data["takes"][4]["observed_protection"]["balanced_blocks"] = 0
+        with self.assertRaisesRegex(ValueError, "native activation counts"):
+            evidence.verify_receipt(data, "mlx")
+        data = receipt()
+        data["takes"][1]["observed_protection"] = {}
+        with self.assertRaisesRegex(ValueError, "ordinary sampling path"):
+            evidence.verify_receipt(data, "mlx")
 
     def test_rejects_a_still_take_or_local_pcm_rounding(self):
         data = receipt()
