@@ -89,6 +89,15 @@ class H3ProtectionEvidence(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "native activation counts"):
             evidence.verify_receipt(data, "mlx")
         data = receipt()
+        step_lists = data["takes"][4]["observed_protection"]["balanced_layers_by_step"]
+        step_lists[0] = [*step_lists[0][:-1], 48]
+        with self.assertRaisesRegex(ValueError, "native activation counts"):
+            evidence.verify_receipt(data, "mlx")
+        data = receipt()
+        data["reset"]["scene_reset_verified"] = False
+        with self.assertRaisesRegex(ValueError, "new scene after reset"):
+            evidence.verify_receipt(data, "mlx")
+        data = receipt()
         data["takes"][1]["observed_protection"] = {}
         with self.assertRaisesRegex(ValueError, "ordinary sampling path"):
             evidence.verify_receipt(data, "mlx")
