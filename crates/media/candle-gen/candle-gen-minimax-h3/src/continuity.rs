@@ -19,6 +19,7 @@ pub(crate) struct RenderContinuity {
 
 struct CapturedRows {
     origin: Option<Vec<f32>>,
+    scene_tail: Option<Vec<f32>>,
     video_tail: Vec<f32>,
     audio_tail: Option<Vec<f32>>,
     video_head: Option<Vec<f32>>,
@@ -74,6 +75,10 @@ impl RenderContinuity {
                 .origin_frame
                 .map(|index| video_latents(index..index + 1))
                 .transpose()?,
+            scene_tail: capture
+                .scene_tail_frame
+                .map(|index| video_latents(index..index + 1))
+                .transpose()?,
             video_tail: video_latents(capture.video_tail.clone())?,
             audio_tail: audio_latents(capture.audio_tail.clone())?,
             video_head: (!capture.video_head.is_empty())
@@ -86,12 +91,13 @@ impl RenderContinuity {
 
     pub(crate) fn into_publication(self) -> Result<Option<H3CarryPublication>> {
         if let Some(rows) = self.captured {
-            return Ok(Some(self.plan.build_publication(
+            return Ok(Some(self.plan.build_publication_with_scene_tail(
                 rows.origin,
                 rows.video_tail,
                 rows.audio_tail,
                 rows.video_head,
                 rows.audio_head,
+                rows.scene_tail,
             )?));
         }
         if self.plan.capture_layout().is_some() {
