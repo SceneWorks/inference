@@ -375,7 +375,7 @@ fn verify_protection_validation(
     );
     assert_eq!(
         capture.scene_tail_frame,
-        Some(reset.plan.video_holds()[1].target.start - 1)
+        Some(reset.plan.end_video_hold().unwrap().target.start - 1)
     );
 
     let mut replace = take.request(&saved);
