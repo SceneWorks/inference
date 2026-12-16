@@ -71,7 +71,8 @@ impl MiniMaxH3 {
         let (task, resolution) = MiniMaxH3Task::resolve_request(req)?;
         let cfg = self.task_dit_config(task)?;
         let patch = cfg.patch_size;
-        let mut carry = self.prepare_continuity(req, &geometry, &cfg, resolution.checkpoint)?;
+        let mut carry =
+            self.prepare_continuity(req, &geometry, &cfg, task, resolution.checkpoint)?;
         if let Some(plan) = carry.as_mut() {
             plan.record_sampling(seed, schedule.num_evals(), 1.0, video_shift);
         }

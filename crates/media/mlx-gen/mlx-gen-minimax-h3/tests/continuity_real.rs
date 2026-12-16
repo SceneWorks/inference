@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use gen_core_h3::h3_continuity::{prepare, weights_identity};
+use gen_core_h3::h3_continuity::{prepare, weights_identity_with_sources};
 use mlx_gen::gen_core::h3_continuity::{
     H3CarryCapture, H3CarryGeometry, H3CarryInput, H3CarrySink, H3CarryState, H3Continuity,
     H3EndAnchor,
@@ -17,7 +17,7 @@ use mlx_gen::gen_core::{
 };
 use mlx_gen::media::{AudioTrack, Image};
 use mlx_gen_minimax_h3::memory_strategy::TRANSFORMER_WINDOW_SIZE;
-use mlx_gen_minimax_h3::model::{DIT_COMPONENT, TEXT_ENCODER_COMPONENT};
+use mlx_gen_minimax_h3::model::{DIT_COMPONENT, REFERENCE_DIT_PARTITION, TEXT_ENCODER_COMPONENT};
 use serde_json::json;
 
 const WIDTH: u32 = 384;
@@ -183,11 +183,10 @@ fn hex(bytes: [u8; 32]) -> String {
 fn h3_native_continuity_real() {
     let out = required_path("MODEL_PROOF_OUTPUT_DIR");
     fs::create_dir_all(&out).expect("create proof directory");
+    let dit_dir = required_path("MINIMAX_H3_REFMOD_DIT");
+    let reference_dir = dit_dir.with_file_name(REFERENCE_DIT_PARTITION);
     let spec = LoadSpec::new(WeightsSource::Dir(required_path("MINIMAX_H3_SNAPSHOT")))
-        .with_component(
-            DIT_COMPONENT,
-            WeightsSource::Dir(required_path("MINIMAX_H3_REFMOD_DIT")),
-        )
+        .with_component(DIT_COMPONENT, WeightsSource::Dir(dit_dir))
         .with_component(
             TEXT_ENCODER_COMPONENT,
             WeightsSource::Dir(required_path("MINIMAX_H3_REFMOD_TE")),
@@ -273,7 +272,8 @@ fn h3_native_continuity_real() {
 
     let video_rows_per_latent = ((WIDTH / 32) * (HEIGHT / 32)) as usize;
     let video_features = 96;
-    let weights = weights_identity(&spec).expect("resolve weight identity");
+    let weights = weights_identity_with_sources(&spec, &[("selected_dit", &reference_dir)])
+        .expect("resolve weight identity");
     let plan = prepare(
         &child_request,
         &H3CarryGeometry {
