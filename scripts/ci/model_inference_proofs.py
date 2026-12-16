@@ -58,6 +58,13 @@ SENSENOVA_PROOFS = {
     'mlx': 'mlx-llm/integration/sensenova_loop_real_weights::sensenova_loop_release_proof',
     'candle-cuda': 'candle-llm/sensenova_loop_real_weights/sensenova_loop_release_proof',
 }
+H3_CONTINUITY_PROOFS = {
+    'mlx': 'mlx-gen-minimax-h3/integration/continuity_real::h3_native_continuity_real',
+    'candle-cuda': (
+        'candle-gen-minimax-h3/candle_gen_minimax_h3/'
+        'model::continuity_model_proof::h3_candle_paired_latent_continuity_real'
+    ),
+}
 IRIS_QUANT_PROOFS = frozenset(
     f'{package}/integration/quant_real_weights::{test}'
     for package in ('mlx-gen-iris', 'candle-gen-iris')
@@ -643,9 +650,10 @@ def select(rows: tuple[dict, ...], selection: str, backend: str, configuration: 
     if candidates and all(row.get('parent_only_helper') for row in candidates):
         raise ValueError('parent-only helper is not a standalone proof; select its registered parent cases')
     candidates = tuple(row for row in candidates if not row.get('parent_only_helper'))
-    # These cases require the paired source-oracle stage; package/all selectors do not have it.
+    # These cases require their exact asset setup or a paired source oracle.
     candidates = tuple(row for row in candidates if selection == identity(row) or (
         identity(row) not in SENSENOVA_PROOFS.values()
+        and identity(row) not in H3_CONTINUITY_PROOFS.values()
         and 'SCENEWORKS_QWEN4_LORA_FIXTURE' not in row.get('required_environment', [])))
     if configuration is not None and not any('configurations' in row for row in candidates):
         raise ValueError('selected cases declare no named configurations')
@@ -709,6 +717,9 @@ def request(raw: str, backend: str) -> dict:
             raise ValueError('SenseNova publication selection requires an explicit boolean')
     elif {'sensenova_reference_policy', 'sensenova_publish', 'sensenova_source_sha'} & value.keys():
         raise ValueError('SenseNova reference and publication options require one exact SenseNova proof binding')
+    if backend == 'mlx' and value['selection'] == H3_CONTINUITY_PROOFS['mlx']:
+        if value.get('runner') != 'nax-cv-validation' or value.get('download_missing') is not True:
+            raise ValueError('H3 continuity requires the provisioned nax-cv-validation route and download_missing=true')
     multi_cuda.validate_request(value, backend)
     return value
 
@@ -2107,10 +2118,12 @@ def main() -> int:
             from scripts.ci.prepare_mlx_training_proof_assets import exact_bindings as mlx_training_bindings
             if mlx_training_bindings(rows, args.backend, value.get('runner')) is not None:
                 asset_setup = 'mlx-training'
+            if value['selection'] == H3_CONTINUITY_PROOFS.get(args.backend):
+                asset_setup = 'h3-continuity'
             hub_snapshots = bind_hub_snapshots(rows, value)
-            if (value.get('download_missing') and asset_setup != 'mlx-training'
+            if (value.get('download_missing') and asset_setup not in ('mlx-training', 'h3-continuity')
                     and not any(pin.get('gated') for pin in hub_snapshots.values())):
-                raise ValueError('download_missing needs a bound MLX training or gated Hub snapshot proof')
+                raise ValueError('download_missing needs bound MLX training, H3 continuity or a gated Hub snapshot proof')
             if hub_snapshots:
                 if asset_setup != 'none':
                     raise ValueError('pinned Hub snapshots cannot combine with another asset setup')
