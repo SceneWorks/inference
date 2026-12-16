@@ -394,6 +394,22 @@ impl H3MemoryFootprintSpec {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct H3ContinuityMemory {
+    host_bytes: u64,
+    device_bytes: u64,
+}
+
+impl H3ContinuityMemory {
+    fn add_to(self, footprint: &mut H3MemoryFootprintSpec) {
+        footprint.host_staging_bytes += self.host_bytes;
+        footprint.joint_attention_workspace_bytes += self.device_bytes;
+        if footprint.domain == H3BudgetDomainKey::UnifiedMemory {
+            footprint.joint_attention_workspace_bytes += self.host_bytes;
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct H3DomainMemorySummary {
     pub domain: H3BudgetDomainKey,
@@ -548,6 +564,8 @@ pub struct H3RenderPlan {
     pub streamed_window: H3StreamedWindowPolicy,
     pub envelope: H3EnvelopeSpec,
     pub memory: H3DomainMemorySummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuity_memory: Option<H3ContinuityMemory>,
     #[serde(skip)]
     cached_footprint: Option<H3MemoryFootprintSpec>,
 }
@@ -831,9 +849,62 @@ impl H3RenderPlan {
         let streamed_window = H3StreamedWindowPolicy::from_request_memory(req)?;
         let veda = req.extensions.h3.as_ref().and_then(|h3| h3.veda.clone());
         let veda_enabled = veda.as_ref().is_some_and(|v| v.enabled);
-        let footprint = H3MemoryFootprintSpec::streamed_default(domain, &envelope, veda_enabled);
+        let mut footprint =
+            H3MemoryFootprintSpec::streamed_default(domain, &envelope, veda_enabled);
+        let standard_carry_geometry = gen_core::h3_continuity::H3CarryGeometry {
+            width,
+            height,
+            frames: frames as usize,
+            video_rows_per_latent: grid,
+            video_features: VIDEO_ROW_FEATURE_DIM,
+            audio_channels: usize::from(AUDIO_OUTPUT_CHANNELS),
+            audio_features: usize::from(H3_AUDIO_LATENT_CHANNELS),
+        };
+        let source_geometry = req
+            .extensions
+            .h3
+            .as_ref()
+            .and_then(|h3| h3.continuity.as_ref())
+            .and_then(|options| {
+                options
+                    .input
+                    .as_ref()
+                    .map(|input| input.state.metadata().geometry)
+                    .or_else(|| {
+                        options
+                            .end
+                            .as_ref()
+                            .map(|end| end.state.metadata().geometry)
+                    })
+            })
+            .unwrap_or(standard_carry_geometry);
+        let carry_geometry = gen_core::h3_continuity::H3CarryGeometry {
+            width,
+            height,
+            frames: frames as usize,
+            ..source_geometry
+        };
+        let continuity_memory = if let Some(carry) =
+            crate::h3_continuity::plan_layout(req, &carry_geometry, task.checkpoint)?
+        {
+            // Source-verified providers check the exact patch layout at preparation. The
+            // generic conditioning count above is in canonical 2x2 patch units.
+            let condition_video_rows = condition_video_tokens
+                .saturating_mul(VIDEO_ROW_FEATURE_DIM)
+                .div_ceil(carry_geometry.video_features);
+            let (host_bytes, device_bytes) =
+                carry.extra_memory(condition_video_rows, condition_audio_rows)?;
+            let memory = H3ContinuityMemory {
+                host_bytes,
+                device_bytes,
+            };
+            memory.add_to(&mut footprint);
+            Some(memory)
+        } else {
+            None
+        };
 
-        Self::build(H3RenderPlanInput {
+        let mut plan = Self::build(H3RenderPlanInput {
             route,
             domain,
             width,
@@ -855,7 +926,9 @@ impl H3RenderPlan {
             streamed_window,
             envelope,
             footprint,
-        })
+        })?;
+        plan.continuity_memory = continuity_memory;
+        Ok(plan)
     }
 
     /// Build and validate a pre-load image plan from [`GenerationRequest`] and resolved output size.
@@ -1119,6 +1192,7 @@ impl H3RenderPlan {
                     streamed_window: input.streamed_window,
                     envelope: input.envelope,
                     memory,
+                    continuity_memory: None,
                     cached_footprint: Some(input.footprint),
                 })
             }
@@ -1230,6 +1304,7 @@ impl H3RenderPlan {
                     streamed_window: input.streamed_window,
                     envelope: input.envelope,
                     memory,
+                    continuity_memory: None,
                     cached_footprint: Some(input.footprint),
                 })
             }
@@ -1277,11 +1352,15 @@ impl H3RenderPlan {
     /// Reconstruct the complete `MEM-3` [`RequestLiveSetPlan`] for domain inspection.
     pub fn live_set_plan(&self) -> Result<RequestLiveSetPlan> {
         let footprint = self.cached_footprint.clone().unwrap_or_else(|| {
-            H3MemoryFootprintSpec::streamed_default(
+            let mut footprint = H3MemoryFootprintSpec::streamed_default(
                 self.memory.domain,
                 &self.envelope,
                 self.veda_policy.is_veda_enabled(),
-            )
+            );
+            if let Some(memory) = self.continuity_memory {
+                memory.add_to(&mut footprint);
+            }
+            footprint
         });
         build_h3_live_set_plan(&self.bundle, self.condition_audio_rows, &footprint)
     }
@@ -1303,7 +1382,12 @@ impl H3RenderPlan {
             tile_rows: 16,
             workspace_bytes: self.envelope.cublas_workspace_bytes,
         };
-        let dense = profile.bounded_cuda_denoise_peak_bytes(task, backend, rows, window_size)?;
+        let carry = self
+            .continuity_memory
+            .map_or(0, |memory| memory.device_bytes);
+        let dense = profile
+            .bounded_cuda_denoise_peak_bytes(task, backend, rows, window_size)?
+            .saturating_add(carry);
         let (with_veda, sparse_dev, fallback_dev) = match veda_bound {
             Some(bound) => {
                 if !self.veda_policy.is_veda_enabled() {
@@ -1319,7 +1403,7 @@ impl H3RenderPlan {
                     bound,
                 )?;
                 (
-                    Some(combined),
+                    Some(combined.saturating_add(carry)),
                     Some(bound.lifetimes.sparse.device),
                     Some(bound.lifetimes.dense_fallback.device),
                 )
@@ -1530,6 +1614,46 @@ mod tests {
     use gen_core::h3_memory::NativeTaskSelection;
     use gen_core::veda::workspace::Backend;
     use gen_core::{GenerationMemory, PagConfig, VedaBudget};
+
+    #[test]
+    fn native_carry_capture_prices_host_state_and_packed_decoder_overlap() {
+        use gen_core::h3_continuity::{H3CarryCapture, H3CarrySink, H3Continuity};
+
+        let mut req = GenerationRequest {
+            prompt: "a lighthouse".into(),
+            width: 384,
+            height: 256,
+            frames: Some(124),
+            ..Default::default()
+        };
+        let summary = |request: &GenerationRequest, domain| {
+            H3RenderPlan::from_video_generation_request(request, domain, H3EnvelopeSpec::m5_24gib())
+                .unwrap()
+                .memory
+        };
+        let normal = summary(&req, H3BudgetDomainKey::DeviceVram);
+        req.extensions.h3_mut().continuity = Some(H3Continuity {
+            capture: Some(H3CarryCapture {
+                tail_frames: 39,
+                head_frames: None,
+                sink: H3CarrySink::new(|_| panic!("pricing must never publish")),
+            }),
+            ..Default::default()
+        });
+        let device = summary(&req, H3BudgetDomainKey::DeviceVram);
+        let unified = summary(&req, H3BudgetDomainKey::UnifiedMemory);
+        let host_extra = device.host_ram_peak_bytes - normal.host_ram_peak_bytes;
+        assert!(host_extra > 0);
+        assert!(device.joint_workspace_bytes > normal.joint_workspace_bytes);
+        assert_eq!(
+            unified.joint_workspace_bytes - device.joint_workspace_bytes,
+            host_extra
+        );
+        assert_eq!(
+            device.video_stream_activation_bytes,
+            normal.video_stream_activation_bytes
+        );
+    }
 
     #[test]
     fn h3_plan_round_trips_json_and_preserves_paired_va_shifts() {

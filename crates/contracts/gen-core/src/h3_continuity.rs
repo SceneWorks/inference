@@ -145,6 +145,7 @@ impl H3CarryMetadata {
         if self.sampling.steps == 0
             || !self.sampling.guidance.is_finite()
             || !self.sampling.shift.is_finite()
+            || self.sampling.shift <= 0.0
         {
             return Err(invalid("invalid effective H3 sampling settings"));
         }
