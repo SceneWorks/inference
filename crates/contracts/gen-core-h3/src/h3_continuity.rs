@@ -394,17 +394,16 @@ pub(crate) fn plan_layout(
         geometry.frames as u64,
         req.count,
     )?;
-    if (options.input.is_some() || options.end.is_some())
-        && req.conditioning.iter().any(|entry| {
-            matches!(
-                entry,
-                Conditioning::GuideClip {
-                    trim_overlap: true,
-                    ..
-                }
-            )
-        })
-    {
+    // A captured state describes the same untrimmed timeline as future joins.
+    if req.conditioning.iter().any(|entry| {
+        matches!(
+            entry,
+            Conditioning::GuideClip {
+                trim_overlap: true,
+                ..
+            }
+        )
+    }) {
         return Err(invalid(
             "guide trimming conflicts with the untrimmed carry timeline",
         ));
@@ -1219,6 +1218,62 @@ mod tests {
             prepare_with_weights(&req, &shape, H3Checkpoint::Base, || panic!("weight lookup"))
                 .unwrap_err();
         assert!(error.to_string().contains("guide trimming"));
+    }
+
+    #[test]
+    fn capture_requires_untrimmed_media_for_head_and_tail_guides() {
+        use crate::h3_task::{output_trim, plan_guides, request_guides};
+
+        let shape = geometry(124, true);
+        for (frame_idx, ordinary_trim) in [(0, (5, 0)), (-5, (0, 5))] {
+            let guide = |trim_overlap| Conditioning::GuideClip {
+                frames: vec![
+                    gen_core::Image {
+                        width: 1,
+                        height: 1,
+                        pixels: vec![0, 0, 0],
+                    };
+                    5
+                ],
+                audio: None,
+                frame_idx,
+                trim_overlap,
+            };
+            let mut req = GenerationRequest {
+                conditioning: vec![guide(true)],
+                ..Default::default()
+            };
+            let guides = plan_guides(&request_guides(&req.conditioning), shape.frames).unwrap();
+            let trim = output_trim(&guides, shape.frames).unwrap();
+            assert_eq!((trim.head, trim.tail), ordinary_trim);
+            assert!(
+                prepare_with_weights(&req, &shape, H3Checkpoint::Base, || panic!("weight lookup"))
+                    .unwrap()
+                    .is_none()
+            );
+
+            req.extensions.h3_mut().continuity = Some(H3Continuity {
+                capture: Some(H3CarryCapture {
+                    tail_frames: 39,
+                    head_frames: Some(5),
+                    sink: H3CarrySink::new(|_| panic!("trimmed capture published")),
+                }),
+                ..Default::default()
+            });
+            let error =
+                prepare_with_weights(&req, &shape, H3Checkpoint::Base, || panic!("weight lookup"))
+                    .unwrap_err();
+            assert!(error.to_string().contains("guide trimming"));
+
+            req.conditioning[0] = guide(false);
+            let state = capture(&mut req, shape);
+            assert_eq!(state.metadata().geometry.frames, shape.frames);
+            let child = request(continue_from(state, 13));
+            let next = prepare(&child, &shape, H3Checkpoint::Base, WEIGHTS)
+                .unwrap()
+                .unwrap();
+            assert_eq!(next.join().unwrap().start_frame, 85);
+        }
     }
 
     #[test]
