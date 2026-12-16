@@ -1356,6 +1356,41 @@ mod tests {
     }
 
     #[test]
+    fn trailing_scene_preserves_every_original_packed_row() {
+        let original = layout(&[KeyframeAnchor::First]);
+        let trailing = original.with_trailing_scene().unwrap();
+        let stride = original.rows_per_frame() as usize;
+        let start = original.seq_len() as usize;
+        assert_eq!(trailing.seq_len() as usize, start + stride);
+        assert_eq!(&trailing.position_rows[..start], &original.position_rows);
+        assert_eq!(
+            trailing.generated_video_rows(),
+            original.generated_video_rows()
+        );
+        assert_eq!(
+            trailing.generated_audio_rows(),
+            original.generated_audio_rows()
+        );
+        assert_eq!(trailing.text_indices(), original.text_indices());
+        let prefix = original.num_condition_video_rows() as usize;
+        let added = &trailing.video_indices()[prefix..prefix + stride];
+        assert!(added.iter().copied().eq(start as i32..trailing.seq_len()));
+        let target = original.generated_video_rows()[0] as usize;
+        let time = original.position_rows[target][0] + original.geometry().video_rope_span();
+        for (i, [t, h, w]) in trailing.position_rows[start..].iter().copied().enumerate() {
+            assert_eq!(t, time);
+            assert_eq!([h, w], original.position_rows[target + i][1..]);
+        }
+        let old_classes = original.row_classes().as_slice::<i32>();
+        let classes = trailing.row_classes().as_slice::<i32>();
+        assert_eq!(&classes[..start], old_classes);
+        assert!(classes[start..]
+            .iter()
+            .all(|&class| class == RowClass::CLEAN as i32));
+        assert_eq!(trailing.condition_spans, original.condition_spans);
+    }
+
+    #[test]
     fn held_targets_use_clean_time_without_changing_other_rows() {
         let mut layout = layout(&[KeyframeAnchor::First]);
         let original = layout.row_classes().as_slice::<i32>().to_vec();
