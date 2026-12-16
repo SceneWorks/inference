@@ -37,6 +37,7 @@ use gen_core::{
     Result, TransformerComponent, VedaRequest,
 };
 
+use crate::h3_continuity::H3CarryMemoryAllowance;
 use crate::h3_image_refmod::{native_reference_tokens, request_image_slots};
 use crate::h3_keyframe::{resolve_keyframe_canvas, resolve_keyframe_slots};
 use crate::h3_memory::{
@@ -394,23 +395,17 @@ impl H3MemoryFootprintSpec {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct H3ContinuityMemory {
-    host_bytes: u64,
-    device_bytes: u64,
-}
-
-impl H3ContinuityMemory {
+impl H3CarryMemoryAllowance {
     fn add_to(self, footprint: &mut H3MemoryFootprintSpec) {
         footprint.host_staging_bytes = footprint.host_staging_bytes.saturating_add(self.host_bytes);
+        let device = if footprint.domain == H3BudgetDomainKey::UnifiedMemory {
+            self.combined_bytes()
+        } else {
+            self.device_bytes
+        };
         footprint.joint_attention_workspace_bytes = footprint
             .joint_attention_workspace_bytes
-            .saturating_add(self.device_bytes);
-        if footprint.domain == H3BudgetDomainKey::UnifiedMemory {
-            footprint.joint_attention_workspace_bytes = footprint
-                .joint_attention_workspace_bytes
-                .saturating_add(self.host_bytes);
-        }
+            .saturating_add(device);
     }
 }
 
@@ -569,7 +564,7 @@ pub struct H3RenderPlan {
     pub envelope: H3EnvelopeSpec,
     pub memory: H3DomainMemorySummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    continuity_memory: Option<H3ContinuityMemory>,
+    continuity_memory: Option<H3CarryMemoryAllowance>,
     #[serde(skip)]
     cached_footprint: Option<H3MemoryFootprintSpec>,
 }
@@ -896,12 +891,7 @@ impl H3RenderPlan {
             let condition_video_rows = condition_video_tokens
                 .saturating_mul(VIDEO_ROW_FEATURE_DIM)
                 .div_ceil(carry_geometry.video_features);
-            let (host_bytes, device_bytes) =
-                carry.extra_memory(condition_video_rows, condition_audio_rows)?;
-            let memory = H3ContinuityMemory {
-                host_bytes,
-                device_bytes,
-            };
+            let memory = carry.memory_allowance(condition_video_rows, condition_audio_rows)?;
             memory.add_to(&mut footprint);
             Some(memory)
         } else {
@@ -1351,6 +1341,11 @@ impl H3RenderPlan {
             )));
         }
         Ok(())
+    }
+
+    /// Additional working-set bytes to include in the backend's budget and warm fit.
+    pub fn continuity_memory_allowance(&self) -> Option<H3CarryMemoryAllowance> {
+        self.continuity_memory
     }
 
     /// Reconstruct the complete `MEM-3` [`RequestLiveSetPlan`] for domain inspection.

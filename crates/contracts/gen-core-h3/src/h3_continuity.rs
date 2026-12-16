@@ -18,6 +18,7 @@ use gen_core::{
     Conditioning, Error, GenerationRequest, H3Checkpoint, LoadSpec, Result, SourceInventory,
     WeightsSource,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,8 +60,7 @@ impl H3CarryJoin {
     }
 
     /// Sample frames retained from the incoming untrimmed clip, local to its absolute window.
-    /// Standalone audio is rounded from a zero-start frame clock and can be one sample shorter
-    /// or longer. Assembly reconciles that boundary sample against the requested range.
+    /// The native provider fits that clip's decoded audio to the same absolute boundaries.
     pub fn incoming_audio_samples(&self, sample_rate: u32) -> Result<Range<u64>> {
         Ok(
             sample_span(self.start_frame, self.audio_join_frame, sample_rate)?
@@ -74,6 +74,34 @@ fn sample_span(start: u64, end: u64, sample_rate: u32) -> Result<u64> {
         return Err(invalid("audio sample rate must be positive"));
     }
     Ok(clock_boundary(end, sample_rate)? - clock_boundary(start, sample_rate)?)
+}
+
+/// Conservative additions to the native H3 working set for this carry window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct H3CarryMemoryAllowance {
+    pub host_bytes: u64,
+    pub device_bytes: u64,
+}
+
+impl H3CarryMemoryAllowance {
+    /// Physical cost on unified memory, including host-side state and transfers.
+    pub fn combined_bytes(self) -> u64 {
+        self.host_bytes.saturating_add(self.device_bytes)
+    }
+}
+
+/// Verified capture awaiting success at the outer generation boundary. Dropping it discards
+/// the state without notifying the caller, including when cancellation wins after decoding.
+#[must_use]
+pub struct H3CarryPublication {
+    state: H3CarryState,
+    sink: H3CarrySink,
+}
+
+impl H3CarryPublication {
+    pub fn commit(self) {
+        self.sink.emit(self.state);
+    }
 }
 
 #[derive(Debug)]
@@ -94,6 +122,10 @@ pub struct H3CarryPlan {
 }
 
 impl H3CarryPlan {
+    pub fn weights(&self) -> [u8; 32] {
+        self.weights
+    }
+
     pub fn input(&self) -> Option<&H3CarryState> {
         self.options.input.as_ref().map(|input| &input.state)
     }
@@ -124,6 +156,14 @@ impl H3CarryPlan {
         self.join.as_ref()
     }
 
+    /// PCM sample frames per channel in this untrimmed native window. Rounding each
+    /// boundary on the absolute frame timeline prevents accumulated drift along the chain.
+    pub fn output_audio_samples(&self, sample_rate: u32) -> Result<usize> {
+        let end = checked_frame(self.start_frame, self.geometry.frames)?;
+        let samples = sample_span(self.start_frame, end, sample_rate)?;
+        usize::try_from(samples).map_err(|_| invalid("PCM length exceeds platform limits"))
+    }
+
     pub fn capture_layout(&self) -> Option<&H3CaptureLayout> {
         self.capture_layout.as_ref()
     }
@@ -137,16 +177,16 @@ impl H3CarryPlan {
         });
     }
 
-    /// Call only after successful media production, passing slices of the final, untrimmed
-    /// target rows. Ownership of state passes to the request's receipt sink.
-    pub fn publish(
+    /// Build verified state from the final, untrimmed rows. Publishers commit only after the
+    /// outermost generation boundary has accepted the render and checked cancellation.
+    pub fn build_publication(
         &self,
         origin: Option<Vec<f32>>,
         video_tail: Vec<f32>,
         audio_tail: Option<Vec<f32>>,
         video_head: Option<Vec<f32>>,
         audio_head: Option<Vec<f32>>,
-    ) -> Result<()> {
+    ) -> Result<H3CarryPublication> {
         let capture = self
             .options
             .capture
@@ -175,7 +215,23 @@ impl H3CarryPlan {
                 audio_head,
             },
         )?;
-        capture.sink.emit(state);
+        Ok(H3CarryPublication {
+            state,
+            sink: capture.sink.clone(),
+        })
+    }
+
+    /// Publish at a generation boundary that has already completed all fallible work.
+    pub fn publish(
+        &self,
+        origin: Option<Vec<f32>>,
+        video_tail: Vec<f32>,
+        audio_tail: Option<Vec<f32>>,
+        video_head: Option<Vec<f32>>,
+        audio_head: Option<Vec<f32>>,
+    ) -> Result<()> {
+        self.build_publication(origin, video_tail, audio_tail, video_head, audio_head)?
+            .commit();
         Ok(())
     }
 
@@ -183,11 +239,11 @@ impl H3CarryPlan {
     /// replacement allocates a new packed destination while its input and uploaded spans
     /// are live. Capture can retain the final packed pair during native layout conversion
     /// and gathers a single span at a time before copying it to the host.
-    pub(crate) fn extra_memory(
+    pub fn memory_allowance(
         &self,
         condition_video_rows: usize,
         condition_audio_rows: usize,
-    ) -> Result<(u64, u64)> {
+    ) -> Result<H3CarryMemoryAllowance> {
         let geometry = self.geometry;
         let video_values = geometry.video_rows_per_latent as u64 * geometry.video_features as u64;
         let audio_values = geometry.audio_channels as u64 * geometry.audio_features as u64;
@@ -206,15 +262,30 @@ impl H3CarryPlan {
             .chain(&self.end_audio)
             .map(|span| span.target.len() as u64 * audio_values)
             .sum::<u64>();
-        let mut replacement = video_held + audio_held;
-        if video_held > 0 {
-            replacement += video_latents * video_values
-                + condition_video_rows as u64 * geometry.video_features as u64;
-        }
-        if audio_held > 0 {
-            replacement += audio_latents * audio_values
-                + condition_audio_rows as u64 * geometry.audio_features as u64;
-        }
+        let packed_replacement = |held, target: u64, condition_rows, features| {
+            if held == 0 {
+                return Ok(0);
+            }
+            let condition_values = (condition_rows as u64)
+                .checked_mul(features as u64)
+                .ok_or_else(|| invalid("conditioning row allowance overflows"))?;
+            Ok::<u64, Error>(target.saturating_add(condition_values))
+        };
+        let video_replacement = packed_replacement(
+            video_held,
+            video_latents * video_values,
+            condition_video_rows,
+            geometry.video_features,
+        )?;
+        let audio_replacement = packed_replacement(
+            audio_held,
+            audio_latents * audio_values,
+            condition_audio_rows,
+            geometry.audio_features,
+        )?;
+        let replacement = (video_held + audio_held)
+            .saturating_add(video_replacement)
+            .saturating_add(audio_replacement);
 
         let mut host = video_held + audio_held;
         if let Some(input) = self.input() {
@@ -234,10 +305,10 @@ impl H3CarryPlan {
                 + counts.into_iter().max().unwrap_or(0) as u64;
         }
         let f32_bytes = std::mem::size_of::<f32>() as u64;
-        Ok((
-            host * f32_bytes,
-            replacement.max(capture_device) * f32_bytes,
-        ))
+        Ok(H3CarryMemoryAllowance {
+            host_bytes: host.saturating_mul(f32_bytes),
+            device_bytes: replacement.max(capture_device).saturating_mul(f32_bytes),
+        })
     }
 
     fn metadata(&self, capture: &H3CarryCapture) -> H3CarryMetadata {
@@ -558,17 +629,43 @@ pub fn weights_identity_with_sources(
     spec: &LoadSpec,
     effective: &[(&str, &Path)],
 ) -> Result<[u8; 32]> {
-    let captured;
-    let inventory = match spec.source_inventory() {
+    Ok(seal_weights_with_sources(spec, effective)?.digest())
+}
+
+/// Weight identity paired with the directory and file seals that established it. Verification
+/// trusts only unchanged inventory tokens and never rereads checkpoint contents.
+pub struct H3CarryWeightSeal {
+    digest: [u8; 32],
+    inventory: Arc<SourceInventory>,
+    resolved: Vec<SourceInventory>,
+}
+
+impl H3CarryWeightSeal {
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    pub fn verify_unchanged(&self) -> Result<()> {
+        self.inventory.verify_unchanged()?;
+        for inventory in &self.resolved {
+            inventory.verify_unchanged()?;
+        }
+        Ok(())
+    }
+}
+
+pub fn seal_weights_with_sources(
+    spec: &LoadSpec,
+    effective: &[(&str, &Path)],
+) -> Result<H3CarryWeightSeal> {
+    let inventory = match spec.retained_source_inventory() {
         Some(inventory) => {
             inventory.verify_for(spec)?;
             inventory
         }
-        None => {
-            captured = SourceInventory::capture(spec)?;
-            &captured
-        }
+        None => Arc::new(SourceInventory::capture(spec)?),
     };
+    let mut resolved = Vec::new();
     let required = |inventory: &SourceInventory, path: &Path| {
         inventory
             .source_digest(path)?
@@ -585,7 +682,7 @@ pub fn weights_identity_with_sources(
             WeightsSource::Dir(path) | WeightsSource::File(path) => path,
         };
         hash_bytes(&mut hash, role.as_bytes());
-        hash.update(required(inventory, path)?);
+        hash.update(required(&inventory, path)?);
         Ok(())
     };
     source("primary", &spec.weights)?;
@@ -596,7 +693,7 @@ pub fn weights_identity_with_sources(
         source(&format!("component:{name}"), component)?;
     }
     for adapter in &spec.adapters {
-        hash.update(required(inventory, &adapter.path)?);
+        hash.update(required(&inventory, &adapter.path)?);
         hash_config(
             &mut hash,
             format_args!(
@@ -610,14 +707,20 @@ pub fn weights_identity_with_sources(
         let digest = match inventory.source_digest(path)? {
             Some(existing) => existing,
             None => {
-                let resolved = LoadSpec::new(WeightsSource::from_path(path));
-                let inventory = SourceInventory::capture(&resolved)?;
-                required(&inventory, path)?
+                let selected = LoadSpec::new(WeightsSource::from_path(path));
+                let acquired = SourceInventory::capture(&selected)?;
+                let digest = required(&acquired, path)?;
+                resolved.push(acquired);
+                digest
             }
         };
         hash.update(digest);
     }
-    Ok(hash.finalize().into())
+    Ok(H3CarryWeightSeal {
+        digest: hash.finalize().into(),
+        inventory,
+        resolved,
+    })
 }
 
 fn request_digest(req: &GenerationRequest, options: &H3Continuity) -> Result<[u8; 32]> {
