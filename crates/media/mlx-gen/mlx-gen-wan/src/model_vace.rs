@@ -11,7 +11,7 @@
 //! [`mlx_gen::Conditioning::ControlClip`]. The provider VAE-encodes the inactive/reactive split + unfolds the
 //! mask into the 96-ch control latent ([`crate::vace::prepare_video_latents`] /
 //! [`prepare_masks`]) and runs the CFG VACE denoise loop
-//! ([`denoise_vace`]). Reference images (from [`mlx_gen::Conditioning::Reference`])
+//! ([`denoise_vace`](crate::vace::denoise_vace)). Reference images (from [`mlx_gen::Conditioning::Reference`])
 //! are encoded to leading latent frames and dropped after denoise (diffusers
 //! `latents[:, :, num_reference_images:]`).
 //!

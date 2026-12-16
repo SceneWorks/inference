@@ -4,11 +4,11 @@
 //! channel-concat image conditioning, in_dim 36 — sc-2681), plus their registry self-registration.
 //!
 //! The 5B [`Wan`] struct runs the complete dense pipeline (sc-2680) — [`Wan::generate`]: UMT5-XXL
-//! encode → the dense [`crate::pipeline::denoise`] (T2V) or the [`denoise_ti2v`] per-token mask-blend (TI2V, single- or
+//! encode → the dense [`crate::pipeline::denoise`] (T2V) or the [`denoise_ti2v`](crate::pipeline::denoise_ti2v) per-token mask-blend (TI2V, single- or
 //! multi-keyframe) → z48 VAE decode → RGB8 frames, with Q4/Q8 + LoRA. The shared [`Wan14b`] struct
 //! serves both A14B variants — [`Wan14b::generate`] runs the
 //! complete pipeline: UMT5-XXL encode → (I2V only) build the channel-concat conditioning `y` →
-//! per-step dual-expert MoE denoise (boundary-switched high/low experts, [`denoise_moe`]) → z16 VAE
+//! per-step dual-expert MoE denoise (boundary-switched high/low experts, [`denoise_moe`](crate::pipeline::denoise_moe)) → z16 VAE
 //! decode → RGB8 frames, **staging** each heavy component (T5, the two 27 GB experts, the VAE) in and
 //! out to bound peak memory (mirrors `generate_wan.py`). The I2V variant differs only by the `y`
 //! conditioning (the image's first-frame VAE latent + temporal mask, channel-concatenated to in_dim
