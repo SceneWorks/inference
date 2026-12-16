@@ -68,8 +68,8 @@ use crate::forward::{
 use crate::guidance::MomentumBuffer;
 use crate::latent_dims;
 use crate::mar::{
-    mar_schedule, planner_context, post_process_input_embeds, sample_vit_embed_with_progress,
-    StreamState, VitCfg,
+    handoff_streams, mar_schedule, planner_context, post_process_input_embeds,
+    sample_vit_target_with_progress, StreamState, VitCfg,
 };
 use crate::pipeline::{
     run_bernini_candle_stage2_driver, BerniniExpert, BerniniStage2Forward, BerniniStage2Omegas,
@@ -411,6 +411,53 @@ fn gen_target_grid(height: i64, width: i64, frames: usize, fps: u32) -> [i32; 3]
 fn grid_tokens(grid: [i32; 3]) -> i64 {
     let m2 = (MERGE_SIZE * MERGE_SIZE) as i32;
     (grid[0] * grid[1] * grid[2] / m2) as i64
+}
+
+/// Everything a planner stream is built over except its caption: the task, the present source
+/// visuals and the gen target. One request builds every stream from one value: cond and the NAG
+/// negative (SW-7522) over it, imgcond and uncond over its [`Self::text_only`], so a stream's
+/// visuals cannot drift from cond's.
+#[derive(Clone, Copy)]
+struct PlannerStreamInputs<'a> {
+    task: &'a str,
+    images: &'a [SourceVisual],
+    videos: &'a [SourceVisual],
+    gen_grid: [i32; 3],
+    gen_is_video: bool,
+    out_h: i64,
+    out_w: i64,
+}
+
+impl PlannerStreamInputs<'_> {
+    /// The same inputs without the source visuals (the imgcond and uncond streams).
+    fn text_only(self) -> Self {
+        Self {
+            images: &[],
+            videos: &[],
+            ..self
+        }
+    }
+
+    /// The stream with `caption` over these inputs ([`build_stream`]).
+    fn stream(
+        &self,
+        planner: &BerniniPlanner,
+        caption: &str,
+        dev: &Device,
+    ) -> CResult<(StreamState, i32)> {
+        build_stream(
+            planner,
+            self.task,
+            caption,
+            self.images,
+            self.videos,
+            self.gen_grid,
+            self.gen_is_video,
+            self.out_h,
+            self.out_w,
+            dev,
+        )
+    }
 }
 
 /// Build one planner stream's [`StreamState`] (cond / uncond / imgcond). `images`/`videos` are the
@@ -869,6 +916,13 @@ impl Generator for Bernini {
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
         self.render_plan(req)?;
+        // NAG binds the planner's `max_sequence_length` context rows per branch; refuse one longer
+        // than the priced workspace here, from the planner sidecar, before any weight is read.
+        if self.descriptor.capabilities.resolve_nag(req)?.is_some() {
+            refuse_nag_beyond_priced_context(
+                PlannerKnobs::from_dir(&self.root)?.max_sequence_length,
+            )?;
+        }
         // Reconciled memory lanes: the existing public still surface and SC-20765's exact V2V
         // surface share the provider but retain separate, fail-closed request identities.
         if req.frames == Some(1) || req.memory.is_some() {
@@ -1055,16 +1109,7 @@ impl Bernini {
         // --- Stage 1: planner (loaded → 3 streams + MAR loop → freed) ---
         // Source latents (VAE) are computed here and carried past the planner drop; the ViT features are
         // consumed inside the planner block.
-        let (
-            max_seq,
-            src_videos,
-            src_images,
-            s_wtxt_wvit,
-            s_wtxt_wovit,
-            s_wotxt_wvit,
-            s_wotxt_wovit,
-            s_nag,
-        ) = {
+        let (max_seq, src_videos, src_images, s_wtxt_wvit, s_cfg, s_nag) = {
             let mut planner = BerniniPlanner::load(&self.root, dev, &req.cancel)?;
             if nag.is_some() {
                 refuse_nag_beyond_priced_context(planner.knobs.max_sequence_length)?;
@@ -1124,42 +1169,22 @@ impl Bernini {
             );
 
             // Three streams: cond (full), imgcond (text, no visuals), uncond (neg text, no visuals).
-            let (cond, n_query) = build_stream(
-                &planner,
+            // Every stream is built over one `PlannerStreamInputs`, so no stream's visuals can drift
+            // from cond's.
+            let inputs = PlannerStreamInputs {
                 task,
-                &req.prompt,
-                &images,
-                &videos,
+                images: &images,
+                videos: &videos,
                 gen_grid,
-                out_video,
-                height as i64,
-                width as i64,
-                dev,
-            )?;
-            let (imgcond, _) = build_stream(
-                &planner,
-                task,
-                &req.prompt,
-                &[],
-                &[],
-                gen_grid,
-                out_video,
-                height as i64,
-                width as i64,
-                dev,
-            )?;
-            let (uncond, _) = build_stream(
-                &planner,
-                task,
-                &neg,
-                &[],
-                &[],
-                gen_grid,
-                out_video,
-                height as i64,
-                width as i64,
-                dev,
-            )?;
+                gen_is_video: out_video,
+                out_h: height as i64,
+                out_w: width as i64,
+            };
+            let [cond_caption, imgcond_caption, uncond_caption] =
+                gen_core_family::wan_nag::bernini_planner_captions(&req.prompt, &neg);
+            let (cond, n_query) = inputs.stream(&planner, cond_caption, dev)?;
+            let (imgcond, _) = inputs.text_only().stream(&planner, imgcond_caption, dev)?;
+            let (uncond, _) = inputs.text_only().stream(&planner, uncond_caption, dev)?;
 
             if n_query > planner.knobs.num_mask_token {
                 return Err(CandleError::Msg(format!(
@@ -1192,7 +1217,7 @@ impl Bernini {
                     total: folded_total,
                 });
             };
-            let streams = sample_vit_embed_with_progress(
+            let target = sample_vit_target_with_progress(
                 &planner.backbone,
                 &planner.connector,
                 &mut planner.clip_diff,
@@ -1207,39 +1232,45 @@ impl Bernini {
                 &planner.mask_token,
             )?;
 
-            // NAG (SW-7522): the negative of the one stream the collapsed pass reads (`wtxt_wvit`) is
-            // that stream with the caption swapped for the NAG negative caption: the same source
-            // visuals and the same finished plan, through the same `planner_context` derivation.
-            let s_nag = match &nag {
-                Some(config) => {
-                    let (nag_stream, _) = build_stream(
-                        &planner,
-                        task,
-                        &config.negative_prompt,
-                        &images,
-                        &videos,
-                        gen_grid,
-                        out_video,
-                        height as i64,
-                        width as i64,
-                        dev,
-                    )?;
-                    Some(
-                        planner_context(
-                            &planner.backbone,
-                            &planner.connector,
-                            &nag_stream,
-                            &streams.pred_vit_embed,
-                        )?
-                        .to_dtype(ENC_DTYPE)?,
-                    )
-                }
-                None => None,
-            };
-
             // Cast the planner streams to f32 for the UMT5 concat (UMT5 runs f32). The renderer's
             // `embed_text` consumes the f32 context (as the renderer path does).
             let f32c = |a: &Tensor| a.to_dtype(ENC_DTYPE);
+            let (s_wtxt_wvit, s_cfg, s_nag) = match &nag {
+                // NAG (SW-7522): the collapsed pass reads only `wtxt_wvit` (cond's context over the
+                // plan) and its negative: the same stream inputs with the caption swapped for the
+                // NAG negative caption, over the same finished plan, through the same
+                // `planner_context` derivation. The uncond handoff forward and the other three
+                // streams are never computed.
+                Some(config) => {
+                    let (nag_stream, _) = inputs.stream(&planner, &config.negative_prompt, dev)?;
+                    let context = |stream: &StreamState| {
+                        planner_context(&planner.backbone, &planner.connector, stream, &target)
+                    };
+                    (
+                        f32c(&context(&cond)?)?,
+                        None,
+                        Some(f32c(&context(&nag_stream)?)?),
+                    )
+                }
+                None => {
+                    let s = handoff_streams(
+                        &planner.backbone,
+                        &planner.connector,
+                        &cond,
+                        &uncond,
+                        target,
+                    )?;
+                    (
+                        f32c(&s.wtxt_wvit)?,
+                        Some([
+                            f32c(&s.wtxt_wovit)?,
+                            f32c(&s.wotxt_wvit)?,
+                            f32c(&s.wotxt_wovit)?,
+                        ]),
+                        None,
+                    )
+                }
+            };
             let out = (
                 planner.knobs.max_sequence_length.max(1),
                 videos
@@ -1250,10 +1281,8 @@ impl Bernini {
                     .iter()
                     .map(|s| s.vae_latent.clone())
                     .collect::<Vec<_>>(),
-                f32c(&streams.wtxt_wvit)?,
-                f32c(&streams.wtxt_wovit)?,
-                f32c(&streams.wotxt_wvit)?,
-                f32c(&streams.wotxt_wovit)?,
+                s_wtxt_wvit,
+                s_cfg,
                 s_nag,
             );
             out
@@ -1266,10 +1295,7 @@ impl Bernini {
         // UMT5 encoder + tokenizer are cached components (F-097), not reloaded per generate.
         // Under NAG the negative caption is the NAG negative, paired with the NAG planner stream; the
         // CFG negative caption is not encoded (the collapsed pass never reads a `wotxt_*` stream).
-        let neg_caption = match &nag {
-            Some(config) => config.negative_prompt.as_str(),
-            None => neg.as_str(),
-        };
+        let neg_caption = gen_core_family::wan_nag::bernini_negative_caption(nag, &neg);
         let (t5_pos, t5_neg) = {
             let (pos, neg) = candle_gen::gen_core::with_prompt_encoding(
                 on_progress,
@@ -1286,15 +1312,17 @@ impl Bernini {
             .as_ref()
             .map(|s_nag| concat_with_zero_init(&t5_neg, s_nag, max_seq))
             .transpose()?;
-        let other_streams = if pe_nag.is_none() {
-            Some((
-                concat_with_zero_init(&t5_pos, &s_wtxt_wovit, max_seq)?,
-                concat_with_zero_init(&t5_neg, &s_wotxt_wvit, max_seq)?,
-                concat_with_zero_init(&t5_neg, &s_wotxt_wovit, max_seq)?,
-            ))
-        } else {
-            None
-        };
+        let other_streams = s_cfg
+            .map(
+                |[s_wtxt_wovit, s_wotxt_wvit, s_wotxt_wovit]| -> CResult<_> {
+                    Ok((
+                        concat_with_zero_init(&t5_pos, &s_wtxt_wovit, max_seq)?,
+                        concat_with_zero_init(&t5_neg, &s_wotxt_wvit, max_seq)?,
+                        concat_with_zero_init(&t5_neg, &s_wotxt_wovit, max_seq)?,
+                    ))
+                },
+            )
+            .transpose()?;
 
         // --- Stage 3: load both experts, ViT-conditioned APG denoise ---
         let (t_lat, h_lat, w_lat) = latent_dims(frames as u32, width, height);
@@ -1585,6 +1613,49 @@ impl<'a> BVitNagExpert<'a> {
     }
 }
 
+/// One full-Bernini denoise step while NAG is active, for the expert the driver picked: that
+/// expert's positive `wtxt_wvit` context guided against its own NAG negative context.
+pub(crate) struct VitNagStage2Forward<'a> {
+    pub(crate) pf: &'a PackedForward,
+    pub(crate) low: &'a BVitNagExpert<'a>,
+    pub(crate) high: &'a BVitNagExpert<'a>,
+    pub(crate) images: &'a [(Tensor, f64)],
+    pub(crate) videos: &'a [(Tensor, f64)],
+    pub(crate) nag: &'a NagConfig,
+}
+
+impl BerniniStage2Forward for VitNagStage2Forward<'_> {
+    fn predict_step_velocity(
+        &self,
+        expert: BerniniExpert,
+        latent: &Tensor,
+        _step: usize,
+        timestep: f64,
+        _sigma: f32,
+        _omegas: BerniniStage2Omegas,
+        _switched_to_low: bool,
+        _mbufs: &mut [MomentumBuffer],
+    ) -> CResult<Tensor> {
+        let expert = match expert {
+            BerniniExpert::High => self.high,
+            BerniniExpert::Low => self.low,
+        };
+        vit_nag_velocity(
+            self.pf,
+            expert.transformer,
+            latent,
+            self.images,
+            self.videos,
+            timestep,
+            &expert.positive,
+            PackedNag {
+                negative: &expert.negative,
+                config: self.nag,
+            },
+        )
+    }
+}
+
 /// The full-Bernini denoise while NAG is active (SW-7522): the same boundary-switched stage-2 driver
 /// as [`denoise_bernini_wvitcfg`], each step one [`vit_nag_velocity`] (the fully conditioned
 /// `wvae · wtxt_wvit` pass with NAG on the packed target rows). No guidance chain and no APG momentum
@@ -1615,47 +1686,6 @@ pub fn denoise_bernini_wvit_nag(
             "mode": format!("{mode:?}"), "boundary_bits": boundary_ts.to_bits()
         }),
     );
-
-    struct VitNagStage2Forward<'a> {
-        pf: &'a PackedForward,
-        low: &'a BVitNagExpert<'a>,
-        high: &'a BVitNagExpert<'a>,
-        images: &'a [(Tensor, f64)],
-        videos: &'a [(Tensor, f64)],
-        nag: &'a NagConfig,
-    }
-
-    impl BerniniStage2Forward for VitNagStage2Forward<'_> {
-        fn predict_step_velocity(
-            &self,
-            expert: BerniniExpert,
-            latent: &Tensor,
-            _step: usize,
-            timestep: f64,
-            _sigma: f32,
-            _omegas: BerniniStage2Omegas,
-            _switched_to_low: bool,
-            _mbufs: &mut [MomentumBuffer],
-        ) -> CResult<Tensor> {
-            let expert = match expert {
-                BerniniExpert::High => self.high,
-                BerniniExpert::Low => self.low,
-            };
-            vit_nag_velocity(
-                self.pf,
-                expert.transformer,
-                latent,
-                self.images,
-                self.videos,
-                timestep,
-                &expert.positive,
-                PackedNag {
-                    negative: &expert.negative,
-                    config: self.nag,
-                },
-            )
-        }
-    }
 
     let mut progress_adapter = |progress: Progress| {
         if let Progress::Step { current, .. } = progress {
@@ -1688,11 +1718,12 @@ pub fn denoise_bernini_wvit_nag(
 }
 
 /// NAG prices the Wan text cross-attention at `WAN_TEXT_TOKENS` rows per branch
-/// (`gen_core_family::wan_nag::WAN_14B_NAG_WORKSPACE`). A planner whose `max_sequence_length` exceeds it would bind a
-/// longer context than the reservation covers, so NAG on it refuses typed instead of running
-/// unpriced. The shipped planner uses 512.
+/// (`gen_core_family::wan_nag::BERNINI_NAG_WORKSPACE`). A planner whose `max_sequence_length`
+/// exceeds it would bind a longer context than the reservation covers, so NAG on it refuses typed
+/// at validation, before any weight is read, instead of running unpriced. The shipped planner uses
+/// 512.
 pub(crate) fn refuse_nag_beyond_priced_context(max_sequence_length: usize) -> CResult<()> {
-    let priced = gen_core_family::wan_nag::WAN_14B_NAG_WORKSPACE.max_text_tokens as usize;
+    let priced = gen_core_family::wan_nag::BERNINI_NAG_WORKSPACE.max_text_tokens as usize;
     if max_sequence_length > priced {
         return Err(CandleError::Unsupported(format!(
             "bernini: NAG prices the text cross-attention at {priced} rows per branch, but this \
@@ -1868,6 +1899,44 @@ mod tests {
     use super::*;
     use crate::testfix::{tiny_cfg, tiny_dit};
     use candle_gen_wan::config::NUM_TRAIN_TIMESTEPS;
+
+    /// SW-7522: every planner stream of a request is built over one [`PlannerStreamInputs`]: the
+    /// cond stream and the NAG negative read its visuals, imgcond and uncond its `text_only()`,
+    /// which drops the visuals and keeps the task and the gen target.
+    #[test]
+    fn planner_stream_inputs_text_only_keeps_the_target_and_drops_the_visuals() {
+        let dev = Device::Cpu;
+        let visual = || SourceVisual {
+            vit_feat: Tensor::zeros((1, 2), DType::F32, &dev).unwrap(),
+            vit_grid: [1, 2, 2],
+            vae_latent: Tensor::zeros((1, 16, 1, 2, 2), DType::F32, &dev).unwrap(),
+            hw: (16, 16),
+        };
+        let (images, videos) = (vec![visual(), visual()], vec![visual()]);
+        let inputs = PlannerStreamInputs {
+            task: "r2v",
+            images: &images,
+            videos: &videos,
+            gen_grid: [2, 4, 6],
+            gen_is_video: true,
+            out_h: 480,
+            out_w: 832,
+        };
+        let text = inputs.text_only();
+        assert!(text.images.is_empty() && text.videos.is_empty());
+        assert_eq!(
+            (
+                text.task,
+                text.gen_grid,
+                text.gen_is_video,
+                text.out_h,
+                text.out_w
+            ),
+            ("r2v", [2, 4, 6], true, 480, 832)
+        );
+        assert!(std::ptr::eq(inputs.images, images.as_slice()));
+        assert!(std::ptr::eq(inputs.videos, videos.as_slice()));
+    }
 
     /// The full `bernini` engine registers + resolves via the gen_core registry (lazy load succeeds for
     /// a missing dir; the descriptor identity is what we pin).

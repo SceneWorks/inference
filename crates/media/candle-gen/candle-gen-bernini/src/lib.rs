@@ -291,8 +291,10 @@ mod explicit_registry_tests {
 ///   with the NAG negative caption, the same source images and clips and the same finished MAR plan,
 ///   through the same backbone/connector derivation as `wtxt_wvit`. Its planner ViT context rows are
 ///   therefore the input-ViT and planned gen-ViT rows read under the negative caption. The
-///   `wtxt_wovit`, `wotxt_wvit` and `wotxt_wovit` streams are not built, and the planner's own MAR
-///   ViT guidance (its fixed text/image CFG over the request negative prompt) is unchanged.
+///   `wtxt_wovit`, `wotxt_wvit` and `wotxt_wovit` streams and the uncond handoff forward are not
+///   computed. The planner itself is outside the NAG/CFG law (see
+///   [`gen_core_family::wan_nag::bernini_nag_capability`]): its own MAR ViT guidance (its fixed
+///   text/image CFG over the request negative prompt) is unchanged.
 ///
 /// `phi` 0 or `alpha` 0 is the exact bypass: no extra planner stream, no NAG encode, the unchanged
 /// multi-pass guidance. NAG with CFG on (any other `guidance`, including the route default) or with
@@ -493,5 +495,53 @@ mod nag_tests {
             ),
             "typed Unsupported"
         );
+    }
+
+    /// The full route reads the planner's `max_sequence_length` from its sidecar at validation, so
+    /// NAG on a planner context longer than the priced one is refused typed before any weight is
+    /// read; without NAG the same snapshot validates.
+    #[test]
+    fn full_route_validate_refuses_nag_beyond_the_priced_text_context() {
+        let registry = super::provider_registry().unwrap();
+        let request = with_nag(
+            &GenerationRequest {
+                prompt: "a red panda".into(),
+                width: 512,
+                height: 512,
+                frames: Some(1),
+                steps: Some(10),
+                sampler: Some("uni_pc".into()),
+                video_mode: Some("t2i".into()),
+                guidance: Some(1.0),
+                ..Default::default()
+            },
+            4.0,
+            0.25,
+        );
+        for (max_sequence_length, refused) in [(512, false), (513, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join(crate::convert::PLANNER_SIDECAR_FILE),
+                format!(r#"{{"max_sequence_length": {max_sequence_length}}}"#),
+            )
+            .unwrap();
+            let spec = LoadSpec::new(WeightsSource::Dir(dir.path().to_path_buf()));
+            let g = registry.load(super::bernini::MODEL_ID, &spec).unwrap();
+            let without_nag = GenerationRequest {
+                features: FeatureParams::default(),
+                ..request.clone()
+            };
+            g.validate(&without_nag).unwrap();
+            match g.validate(&request) {
+                Ok(()) => assert!(!refused, "{max_sequence_length}"),
+                Err(error) => {
+                    assert!(refused, "{max_sequence_length}: {error}");
+                    assert!(
+                        matches!(error, gen_core::Error::Unsupported(_)),
+                        "typed Unsupported: {error}"
+                    );
+                }
+            }
+        }
     }
 }

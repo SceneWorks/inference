@@ -588,6 +588,32 @@ pub fn sample_vit_embed_with_progress(
     on_step: &mut dyn FnMut(usize),
     mask_token: &Tensor,
 ) -> CResult<SampledStreams> {
+    let target = sample_vit_target_with_progress(
+        backbone, connector, clip_diff, cond, uncond, imgcond, cfg, order, step_noise, cancel,
+        on_step, mask_token,
+    )?;
+    handoff_streams(backbone, connector, cond, uncond, target)
+}
+
+/// The MAR planning loop of [`sample_vit_embed_with_progress`] alone: the finished plan
+/// (`pred_vit_embed`, `[1, n_query, H]`), without the handoff forwards. A caller that needs only
+/// some renderer streams derives them from it with [`planner_context`] (SW-7522: the full route
+/// under NAG reads only `wtxt_wvit` and its NAG negative).
+#[allow(clippy::too_many_arguments)]
+pub fn sample_vit_target_with_progress(
+    backbone: &Qwen25VlText,
+    connector: &MlpConnector,
+    clip_diff: &mut DiffLossFm,
+    cond: &StreamState,
+    uncond: &StreamState,
+    imgcond: &StreamState,
+    cfg: &VitCfg,
+    order: &[i32],
+    step_noise: &[Tensor],
+    cancel: &CancelFlag,
+    on_step: &mut dyn FnMut(usize),
+    mask_token: &Tensor,
+) -> CResult<Tensor> {
     let n_query = order.len();
     let h = mask_token.dim(2)?;
     let initial_target = mask_token.broadcast_as((1, n_query, h))?.contiguous()?;
@@ -635,8 +661,18 @@ pub fn sample_vit_embed_with_progress(
     let BoundaryState::XSigma(target) = out else {
         unreachable!("BerniniMarPlannerDriver always emits BoundaryState::XSigma");
     };
+    Ok(target)
+}
 
-    // ---- handoff: final cond + uncond forwards → feat_from_planner_to_renderer → 4 streams ----
+/// The handoff of [`sample_vit_embed`]: the final cond + uncond forwards over the finished plan
+/// `target` → `feat_from_planner_to_renderer` → the 4 renderer streams.
+pub fn handoff_streams(
+    backbone: &Qwen25VlText,
+    connector: &MlpConnector,
+    cond: &StreamState,
+    uncond: &StreamState,
+    target: Tensor,
+) -> CResult<SampledStreams> {
     // `planner_context` is the one derivation of a stream's renderer context; the NAG negative of the
     // full route runs it over the negative-caption stream (SW-7522).
     let cond_gen = idx_to_bool(&cond.gen_idx, cond.input_embeds.dim(1)?);

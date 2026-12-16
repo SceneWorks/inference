@@ -42,6 +42,7 @@ use candle_gen::{CandleError, Result as CResult};
 use candle_gen_wan::config::{TextEncoderConfig, TransformerConfig, NEGATIVE_FALLBACK};
 use candle_gen_wan::pipeline::{create_noise, frames_to_images};
 use candle_gen_wan::scheduler::{flow_sigmas, Sampler, WanNativeDriver};
+use candle_gen_wan::transformer::WanTransformer;
 use gen_core_family::bernini_plan::{
     build_bernini_render_plan, BerniniBackendKind, BerniniEntrypoint, BerniniOutputContract,
     BerniniPlanKnobs, BerniniRenderPlan, BerniniRendererGuidanceMode,
@@ -343,6 +344,101 @@ pub trait BerniniStage2Forward {
         switched_to_low: bool,
         mbufs: &mut [MomentumBuffer],
     ) -> CResult<Tensor>;
+}
+
+/// APG momentum buffers a renderer denoise carries: the mode's, or none while NAG is active (the
+/// collapsed NAG pass runs no APG).
+pub(crate) fn renderer_momentum_buffers(mode: Mode, nag_active: bool) -> usize {
+    if nag_active {
+        0
+    } else {
+        num_momentum_buffers(mode)
+    }
+}
+
+/// One renderer denoise step for the expert the driver picked: each expert reads its own projected
+/// positive and negative context (`*_neg` is the CFG negative caption, or under NAG the NAG negative
+/// caption). With `nag` every mode is its one fully conditioned pass with NAG
+/// ([`nag_conditional_velocity`]); without it the mode's guidance chain ([`guided_velocity`]).
+pub(crate) struct RendererStage2Forward<'a> {
+    pub(crate) pf: &'a PackedForward,
+    pub(crate) mode: Mode,
+    pub(crate) high: &'a WanTransformer,
+    pub(crate) low: &'a WanTransformer,
+    pub(crate) high_pos: &'a Tensor,
+    pub(crate) high_neg: &'a Tensor,
+    pub(crate) low_pos: &'a Tensor,
+    pub(crate) low_neg: &'a Tensor,
+    pub(crate) videos: &'a [Tensor],
+    pub(crate) images: &'a [Tensor],
+    pub(crate) base_guidance: &'a GuidanceParams,
+    pub(crate) nag: Option<&'a gen_core::NagConfig>,
+}
+
+impl BerniniStage2Forward for RendererStage2Forward<'_> {
+    fn predict_step_velocity(
+        &self,
+        expert: BerniniExpert,
+        latent: &Tensor,
+        _step: usize,
+        timestep: f64,
+        sigma: f32,
+        omegas: BerniniStage2Omegas,
+        switched_to_low: bool,
+        mbufs: &mut [MomentumBuffer],
+    ) -> CResult<Tensor> {
+        let (dit, ctx_pos, ctx_neg) = match expert {
+            BerniniExpert::High => (self.high, self.high_pos, self.high_neg),
+            BerniniExpert::Low => (self.low, self.low_pos, self.low_neg),
+        };
+        if let Some(config) = self.nag {
+            // The NAG parameters themselves are the request's, receipted as `report.nag`.
+            candle_gen::execution::policy(
+                "bernini_renderer_nag",
+                serde_json::json!({
+                    "mode": format!("{:?}", self.mode), "low_expert": switched_to_low
+                }),
+            );
+            return nag_conditional_velocity(
+                self.pf,
+                self.mode,
+                dit,
+                latent,
+                self.videos,
+                self.images,
+                timestep,
+                ctx_pos,
+                PackedNag {
+                    negative: ctx_neg,
+                    config,
+                },
+            );
+        }
+        let g = omegas.to_guidance(self.base_guidance);
+        candle_gen::execution::policy(
+            "bernini_renderer_guidance",
+            serde_json::json!({
+                "mode": format!("{:?}", self.mode), "low_expert": switched_to_low,
+                "omega_txt_bits": g.omega_txt.to_bits(), "omega_img_bits": g.omega_img.to_bits(),
+                "omega_vid_bits": g.omega_vid.to_bits(), "eta_bits": g.eta.to_bits(),
+                "norm_threshold_bits": g.norm_threshold.map(f32::to_bits)
+            }),
+        );
+        guided_velocity(
+            self.pf,
+            self.mode,
+            dit,
+            latent,
+            self.videos,
+            self.images,
+            timestep,
+            sigma,
+            ctx_pos,
+            ctx_neg,
+            &g,
+            mbufs,
+        )
+    }
 }
 
 struct BerniniStage2History {
@@ -805,14 +901,14 @@ impl BerniniRenderer {
         // --- Text encode (pos + neg) once; project to each expert's context (per-expert embedder) ---
         // The negative context is the CFG negative caption, or under NAG the NAG negative caption (the
         // collapsed single pass never reads a CFG negative, so none is encoded).
+        let neg_prompt = gen_core_family::wan_nag::bernini_negative_caption(
+            nag,
+            req.negative_prompt.as_deref().unwrap_or(NEGATIVE_FALLBACK),
+        );
         let (pos, neg) = candle_gen::gen_core::with_prompt_encoding(
             on_progress,
             || -> std::result::Result<_, candle_gen::CandleError> {
                 let pos = self.encode(comps, &req.prompt)?;
-                let neg_prompt = match &nag {
-                    Some(config) => config.negative_prompt.as_str(),
-                    None => req.negative_prompt.as_deref().unwrap_or(NEGATIVE_FALLBACK),
-                };
                 let neg = self.encode(comps, neg_prompt)?;
                 Ok((pos, neg))
             },
@@ -849,86 +945,6 @@ impl BerniniRenderer {
             norm_threshold: [Defaults::NORM_THRESHOLD, Defaults::NORM_THRESHOLD],
         };
 
-        struct RendererStage2Forward<'a> {
-            pf: &'a PackedForward,
-            mode: Mode,
-            comps: &'a RendererComponents,
-            high_pos: &'a Tensor,
-            high_neg: &'a Tensor,
-            low_pos: &'a Tensor,
-            low_neg: &'a Tensor,
-            videos: &'a [Tensor],
-            images: &'a [Tensor],
-            base_guidance: &'a GuidanceParams,
-            nag: Option<&'a gen_core::NagConfig>,
-        }
-
-        impl BerniniStage2Forward for RendererStage2Forward<'_> {
-            fn predict_step_velocity(
-                &self,
-                expert: BerniniExpert,
-                latent: &Tensor,
-                _step: usize,
-                timestep: f64,
-                sigma: f32,
-                omegas: BerniniStage2Omegas,
-                switched_to_low: bool,
-                mbufs: &mut [MomentumBuffer],
-            ) -> CResult<Tensor> {
-                let (dit, ctx_pos, ctx_neg) = match expert {
-                    BerniniExpert::High => (&self.comps.high, self.high_pos, self.high_neg),
-                    BerniniExpert::Low => (&self.comps.low, self.low_pos, self.low_neg),
-                };
-                if let Some(config) = self.nag {
-                    // The NAG parameters themselves are the request's, receipted as `report.nag`.
-                    candle_gen::execution::policy(
-                        "bernini_renderer_nag",
-                        serde_json::json!({
-                            "mode": format!("{:?}", self.mode), "low_expert": switched_to_low
-                        }),
-                    );
-                    return nag_conditional_velocity(
-                        self.pf,
-                        self.mode,
-                        dit,
-                        latent,
-                        self.videos,
-                        self.images,
-                        timestep,
-                        ctx_pos,
-                        PackedNag {
-                            negative: ctx_neg,
-                            config,
-                        },
-                    );
-                }
-                let g = omegas.to_guidance(self.base_guidance);
-                candle_gen::execution::policy(
-                    "bernini_renderer_guidance",
-                    serde_json::json!({
-                        "mode": format!("{:?}", self.mode), "low_expert": switched_to_low,
-                        "omega_txt_bits": g.omega_txt.to_bits(), "omega_img_bits": g.omega_img.to_bits(),
-                        "omega_vid_bits": g.omega_vid.to_bits(), "eta_bits": g.eta.to_bits(),
-                        "norm_threshold_bits": g.norm_threshold.map(f32::to_bits)
-                    }),
-                );
-                guided_velocity(
-                    self.pf,
-                    self.mode,
-                    dit,
-                    latent,
-                    self.videos,
-                    self.images,
-                    timestep,
-                    sigma,
-                    ctx_pos,
-                    ctx_neg,
-                    &g,
-                    mbufs,
-                )
-            }
-        }
-
         let latents = run_bernini_candle_stage2_driver(
             "bernini_candle_renderer_stage2_driver",
             sampler,
@@ -938,12 +954,7 @@ impl BerniniRenderer {
             &init_noise,
             base_omegas,
             render_plan.omega_scale,
-            // The collapsed NAG pass runs no APG, so it carries no momentum.
-            if nag.is_some() {
-                0
-            } else {
-                num_momentum_buffers(mode)
-            },
+            renderer_momentum_buffers(mode, nag.is_some()),
             Defaults::MOMENTUM,
             seed,
             &req.cancel,
@@ -951,7 +962,8 @@ impl BerniniRenderer {
             RendererStage2Forward {
                 pf: &pf,
                 mode,
-                comps,
+                high: &comps.high,
+                low: &comps.low,
                 high_pos: &high_pos,
                 high_neg: &high_neg,
                 low_pos: &low_pos,
@@ -1195,6 +1207,24 @@ mod tests {
     use super::*;
     use candle_gen_wan::config::NUM_TRAIN_TIMESTEPS;
     use candle_gen_wan::scheduler::FlowScheduler;
+
+    /// SW-7522: the collapsed NAG pass runs no APG, so a NAG renderer denoise carries no momentum
+    /// buffer; without NAG every mode keeps its own.
+    #[test]
+    fn nag_renderer_denoise_carries_no_momentum() {
+        for (mode, buffers) in [
+            (Mode::T2v, 0),
+            (Mode::T2vApg, 1),
+            (Mode::V2v, 0),
+            (Mode::V2vChain, 0),
+            (Mode::V2vApg, 1),
+            (Mode::R2vApg, 2),
+            (Mode::Rv2v, 0),
+        ] {
+            assert_eq!(renderer_momentum_buffers(mode, false), buffers, "{mode:?}");
+            assert_eq!(renderer_momentum_buffers(mode, true), 0, "{mode:?}");
+        }
+    }
 
     #[test]
     fn registers_and_resolves_as_candle_video() {
