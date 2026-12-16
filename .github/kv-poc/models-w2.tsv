@@ -1,13 +1,7 @@
 # repo	revision	path	bytes	sha256
-# W2 (epic 20669 media window): every file the SC-20684 Krea six-cell and the SC-20686 Metal matrix read.
+# W2 (epic 20669 media window): every file the SC-20686 Metal matrix reads.
 # Sizes and LFS sha256 from the Hugging Face tree API at each exact revision (2026-09-29); small git-stored files
 # hashed from the dev-Mac cache after matching their git blob id. build.sh w2-models fetches only missing rows.
-# SceneWorks/krea-realtime-14b-mlx@e68e9a3d98187fdf6936838ffcf6df5aa48d6626: c: SC-20684 Krea Realtime (the only weights the six cells read; Q8/Q4 are KV-cache tiers)
-SceneWorks/krea-realtime-14b-mlx	e68e9a3d98187fdf6936838ffcf6df5aa48d6626	q4/config.json	1557	b7541eeead1cc801dfa113e125530235b16bfcc8b8fd8d24616c3a0d5f6a69ec
-SceneWorks/krea-realtime-14b-mlx	e68e9a3d98187fdf6936838ffcf6df5aa48d6626	q4/dit.safetensors	8378982809	fe93dd4be3f261cc05f27100a5e299c1c4ccc84269902f97d3ecb05c929569ed
-SceneWorks/krea-realtime-14b-mlx	e68e9a3d98187fdf6936838ffcf6df5aa48d6626	q4/t5_encoder.safetensors	11361845504	70e44fce2fef5e7bf70a519f65a6dfa3a16a000f489c8c492c913eea77167f0d
-SceneWorks/krea-realtime-14b-mlx	e68e9a3d98187fdf6936838ffcf6df5aa48d6626	q4/tokenizer.json	16837417	6e197b4d3dbd71da14b4eb255f4fa91c9c1f2068b20a2de2472967ca3d22602b
-SceneWorks/krea-realtime-14b-mlx	e68e9a3d98187fdf6936838ffcf6df5aa48d6626	q4/vae.safetensors	507591212	42159a8b571dbeb3ea40327b88a6161a5342c0511202af7c031360629757163d
 # SceneWorks/flux2-klein-9b-mlx@1902693279fcfb828919370dfac2b8922d99499a: d: flux2_klein_9b_edit (--flux-snapshot)
 SceneWorks/flux2-klein-9b-mlx	1902693279fcfb828919370dfac2b8922d99499a	q4/model_index.json	446	51a76cb1cf3ed37423a1128c79c22faee8e6fbe7f5aaeb737f0a258930dbaac0
 SceneWorks/flux2-klein-9b-mlx	1902693279fcfb828919370dfac2b8922d99499a	q4/scheduler/scheduler_config.json	486	067afb012cef64553a763447d1efd93daeffcc0123ca7e25b09f8de20b90762e

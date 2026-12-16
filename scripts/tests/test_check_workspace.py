@@ -776,7 +776,7 @@ class SnapshotPathDerivationTests(unittest.TestCase):
         failure = self.check(
             'fn snapshot() -> PathBuf {\n'
             '    PathBuf::from(std::env::var("HOME").unwrap())\n'
-            '        .join(".cache/mlx-gen-models/bernini_full_mlx_bf16")\n'
+            '        .join(".cache/mlx-gen-models/wan_full_mlx_bf16")\n'
             '}\n'
         )
         self.assertIsNotNone(failure)
@@ -797,8 +797,8 @@ class SnapshotPathDerivationTests(unittest.TestCase):
         )
 
     def test_a_bare_home_accessor_is_not_the_defect(self) -> None:
-        """The `mlx-gen-scail2` / `mlx-gen-krea-realtime` shape: the helper joins nothing, and its
-        callers wrap it in an override. Flagging it would make the gate wrong on 4 live files."""
+        """The `mlx-gen-scail2` (formerly also `mlx-gen-krea-realtime`) shape: the helper joins
+        nothing, and its callers wrap it in an override. Flagging it would make the gate wrong on 4 live files."""
         self.assertIsNone(
             self.check(
                 'fn home() -> PathBuf {\n'
@@ -1193,7 +1193,7 @@ class CrossBackendGeometryTests(unittest.TestCase):
 
     def test_an_indented_pub_const_is_compared(self) -> None:
         """`^pub const` was column-0-only, which left `bernini`'s nine `Defaults::*` guidance
-        scalars and minimax-h3's own `DitProjections::TENSOR_COUNT` unread on both sides at once."""
+        scalars (a family since retired in SW-F407) and minimax-h3's own `DitProjections::TENSOR_COUNT` unread on both sides at once."""
         failure = self.check(
             **{
                 "a/src/extra.rs": "impl Defaults {\n    pub const STEPS: usize = 40;\n}\n",
@@ -1551,8 +1551,8 @@ class CrossBackendGeometryTests(unittest.TestCase):
 
     def test_the_fixture_requirement_covers_every_listed_family_not_only_pinned_ones(self) -> None:
         """sc-19496 scoped the non-emptiness requirement to reference-pinned families, which left
-        `anima`, `bernini`, `krea` and `sana` — all four byte-identical-fixture families — free to
-        declare nothing. Dropping the reference block must not drop the requirement with it."""
+        `anima`, `bernini` (retired in SW-F407), `krea` and `sana` — then all four
+        byte-identical-fixture families — free to declare nothing. Dropping the reference block must not drop the requirement with it."""
         self.gate.CROSS_BACKEND_GEOMETRY_REFERENCE = {}
         failure = self.check(**{"a/tests/common/mod.rs": "// nothing shared here\n"})
         self.assertIsNotNone(failure)
@@ -1774,14 +1774,15 @@ class CrossBackendGeometryLiveTests(unittest.TestCase):
 
     def test_the_parser_reaches_indented_and_pub_crate_declarations_in_the_real_tree(self) -> None:
         """The column-0 restriction cost real coverage rather than hypothetical coverage, so the
-        proof is taken off the shipped crates. `bernini`'s guidance defaults sit in an `impl` block
+        proof is taken off the shipped crates. `sensenova`'s special-token ids sit in an `impl` block
         on both sides and minimax-h3 declares `TENSOR_COUNT` as an associated const; neither is at
-        column 0 in either crate."""
+        column 0 in either crate. (The original witness, `bernini`'s guidance defaults, retired with
+        that family in SW-F407.)"""
         families = {
             family: (candle, mlx)
             for family, candle, mlx in self.gate._dual_backend_families(self.metadata)
         }
-        for family, constant in (("bernini", "OMEGA_TXT"), ("minimax-h3", "TENSOR_COUNT")):
+        for family, constant in (("sensenova", "IMG_CONTEXT"), ("minimax-h3", "TENSOR_COUNT")):
             candle, mlx = families[family]
             left = self.gate._crate_pub_consts(candle, "src")
             right = self.gate._crate_pub_consts(mlx, "src")
@@ -1815,7 +1816,7 @@ class CrossBackendGeometryLiveTests(unittest.TestCase):
         }
         self.assertEqual(
             set(self.gate.CROSS_BACKEND_FIXTURE_FAMILIES),
-            {"anima", "bernini", "krea", "ltx", "minimax-h3", "sana"},
+            {"anima", "krea", "ltx", "minimax-h3", "sana"},
         )
         # The table must be exactly the families that share fixture bytes — not a subset someone
         # stopped extending. sc-19496 shipped covering one of the five; four dual-backend families

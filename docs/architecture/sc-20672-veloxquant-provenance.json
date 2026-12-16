@@ -63,12 +63,6 @@
       "finding": "gather-then-SDPA, not scattered compressed attention"
     },
     {
-      "path": "crates/media/mlx-gen/mlx-gen-krea-realtime/src/causal.rs",
-      "symbol": "CausalKvCache::window_prev",
-      "sourceNeedle": "fn window_prev",
-      "finding": "packed group-affine cache dequantizes the read window before dense SDPA"
-    },
-    {
       "path": "crates/media/mlx-gen/mlx-gen-flux2/src/kv_cache.rs",
       "symbol": "Flux2KvCache::apply",
       "sourceNeedle": "fn apply",

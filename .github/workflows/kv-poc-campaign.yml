@@ -18,15 +18,15 @@ name: KV PoC campaigns (epic 20669, W1 + W2)
 #     metrics (teacher-forced agreement, stream-scored perplexity delta), one guarded worker per
 #     row under llm.json; per-row JSON + sealed summary.json in evidence/sc20669-noise-floor.
 #     nf_only_coordinate (run json or dispatch input) runs one row into its own -only-<name> dirs.
-#   W2 (mode=w2), the media campaigns (docs/architecture/SC_20684_*.md, SC_20686_*.md):
-#     C  SC-20684 Krea Realtime six-cell (T2V/I2V/V2V x Q8/Q4 KV) -> D SC-20686 Metal matrix (18
+#   W2 (mode=w2), the media campaign (docs/architecture/SC_20686_*.md; the SC-20684 Krea Realtime
+#     six-cell phase C was retired with the provider in SW-F407): D SC-20686 Metal matrix (18
 #     coordinates incl. the A14B Lightning default, normal + cancel arms) -> D-control (the same
 #     matrix's --schedule-control arm). Policy .github/kv-poc/policies/media-64.json (64 GiB child
 #     cap + 16 GiB host reserve, 3600 s arm deadline). Its jobs: w2-assets (disk check FIRST, then
 #     only the missing pinned files of .github/kv-poc/models-w2.tsv, sha256-verified; the assembled
 #     VACE snapshots; the VACE fixtures of fixtures-w2.tsv) -> w2-build (sc20686_wan +
-#     sc20686_flux2_edit examples and the Krea `integration` test binary, release, sealed in
-#     $KV_ROOT/<sha>/frozen-w2) -> c -> d -> d-control. `phases: none` = assets + build only.
+#     sc20686_flux2_edit examples, release, sealed in
+#     $KV_ROOT/<sha>/frozen-w2) -> d -> d-control. `phases: none` = assets + build only.
 #
 # TRIGGERS
 #   * push to `kv-poc-run/**`: parameters come from `.github/kv-poc-run.json` on the pushed commit
@@ -78,7 +78,7 @@ name: KV PoC campaigns (epic 20669, W1 + W2)
 # branch and wait.
 #
 # TIMEOUTS. Each campaign job has a SOFT budget (KV_SOFT_BUDGET_MIN: a1/a2 660, a3 60, b 60, nf 240 min;
-# c 240, d 360, d-control 240 min): when it is spent the watcher requests a safe stop, exactly like
+# d 360, d-control 240 min): when it is spent the watcher requests a safe stop, exactly like
 # the stop branch, and a re-dispatch resumes. The HARD `timeout-minutes` is that budget PLUS the
 # policy's own row deadline (llm.json rowDeadlineSeconds 18000 = 300 min; capture.json 1800 = 30 min;
 # media-64.json deadlineSeconds 3600 = 60 min) plus 20 min (W1) or 30 min (W2: the SC-20686 adapter
@@ -116,7 +116,7 @@ on:
         options: [rw-krea, nax]
         default: rw-krea
       phases:
-        description: "Empty = the mode's default phases (w1: a2,b; w2: c,d,d-control). w1: subset of a1,a2,b,nf (a3 is refused at schedule v3) (nf = dense noise floor, opt-in); w2: subset of c,d,d-control, or none (assets + build only). Run order is fixed."
+        description: "Empty = the mode's default phases (w1: a2,b; w2: d,d-control). w1: subset of a1,a2,b,nf (a3 is refused at schedule v3) (nf = dense noise floor, opt-in); w2: subset of d,d-control, or none (assets + build only). Run order is fixed."
         type: string
         default: ""
       baseline_evidence_ref:
@@ -522,53 +522,12 @@ jobs:
       - name: Build, freeze and seal the W2 campaign binaries
         run: bash .github/kv-poc/build.sh w2-binaries
 
-  c:
-    name: "C Krea Realtime six-cell (sc20684)"
-    needs: [config, probe, w2-build]
-    if: >-
-      ${{ github.event_name == 'workflow_dispatch' && !cancelled() && needs.config.outputs.mode == 'w2' && contains(needs.config.outputs.phases, ',c,')
-      && needs.w2-build.result == 'success' }}
-    runs-on: ${{ fromJSON(needs.config.outputs.runs_on) }}
-    timeout-minutes: 330
-    outputs:
-      stopped: ${{ steps.run.outputs.stopped }}
-    env:
-      INFERENCE_SHA: ${{ needs.config.outputs.inference_sha }}
-      KV_EXPECTED_RUNNER: ${{ needs.probe.outputs.runner_name }}
-      KV_HF_HUB_OVERRIDE: ${{ needs.config.outputs.hf_hub_override }}
-      SCENEWORKS_SHA: ${{ needs.config.outputs.sceneworks_sha }}
-      KV_SOFT_BUDGET_MIN: "240"
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
-        with:
-          sparse-checkout: |
-            .github
-            scripts/ci
-          fetch-depth: 1
-          persist-credentials: false
-      - shell: python3.12 -I "scripts/ci/inference_metal_launcher.py" --wait-seconds 19800 -- /bin/bash --noprofile --norc -eo pipefail {0}
-        name: Precheck and run C
-        id: run
-        run: bash .github/kv-poc/phase.sh run c
-      - name: Collect C evidence
-        if: ${{ always() }}
-        run: bash .github/kv-poc/phase.sh collect c
-      - name: Upload C evidence
-        if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: kv-poc-c-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/kv-poc-artifact/c/
-          if-no-files-found: warn
-          retention-days: 30
-
   d:
     name: "D SC-20686 Metal matrix (sc20686)"
-    needs: [config, probe, w2-build, c]
+    needs: [config, probe, w2-build]
     if: >-
       ${{ github.event_name == 'workflow_dispatch' && !cancelled() && needs.config.outputs.mode == 'w2' && contains(needs.config.outputs.phases, ',d,')
-      && needs.w2-build.result == 'success'
-      && (needs.c.result == 'success' || needs.c.result == 'skipped') && needs.c.outputs.stopped != 'true' }}
+      && needs.w2-build.result == 'success' }}
     runs-on: ${{ fromJSON(needs.config.outputs.runs_on) }}
     timeout-minutes: 450
     outputs:
@@ -605,11 +564,10 @@ jobs:
 
   d-control:
     name: "D-control SC-20686 schedule-control arm"
-    needs: [config, probe, w2-build, c, d]
+    needs: [config, probe, w2-build, d]
     if: >-
       ${{ github.event_name == 'workflow_dispatch' && !cancelled() && needs.config.outputs.mode == 'w2' && contains(needs.config.outputs.phases, ',d-control,')
       && needs.w2-build.result == 'success'
-      && (needs.c.result == 'success' || needs.c.result == 'skipped') && needs.c.outputs.stopped != 'true'
       && (needs.d.result == 'success' || needs.d.result == 'skipped') && needs.d.outputs.stopped != 'true' }}
     runs-on: ${{ fromJSON(needs.config.outputs.runs_on) }}
     timeout-minutes: 330
@@ -647,7 +605,7 @@ jobs:
 
   cleanup:
     name: Delete the run's HF hub override
-    needs: [config, probe, build, a1, a3, a2, b, nf, w2-assets, w2-build, c, d, d-control]
+    needs: [config, probe, build, a1, a3, a2, b, nf, w2-assets, w2-build, d, d-control]
     if: ${{ always() && needs.config.result == 'success' && needs.config.outputs.hf_hub_override != '' }}
     runs-on: ${{ fromJSON(needs.config.outputs.runs_on) }}
     timeout-minutes: 30

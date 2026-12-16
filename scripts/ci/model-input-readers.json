@@ -228,12 +228,6 @@
         "reader-binding"
       ]
     },
-    "candle-gen-bernini::config::BerniniKnobs::from_dir/configuration": {
-      "role": "configuration",
-      "grades": [
-        "reader-binding"
-      ]
-    },
     "candle-gen-chroma::pipeline::Pipeline::transformer_group_size/configuration": {
       "role": "configuration",
       "grades": [
@@ -1198,30 +1192,6 @@
         "reader-binding"
       ]
     },
-    "crates/media/mlx-gen/mlx-gen-bernini/src/config.rs::read_knob_sidecar::std::fs::read@3856": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "crates/media/mlx-gen/mlx-gen-bernini/src/convert.rs::planner_knobs::std::fs::read@12350": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "crates/media/mlx-gen/mlx-gen-bernini/src/memory_strategy.rs::quant_manifest::std::fs::read@72701": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "crates/media/mlx-gen/mlx-gen-bernini/src/qwen2_5_vl.rs::from_config_json::std::fs::read@3425": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
     "crates/media/mlx-gen/mlx-gen-flux/src/artifact_inventory.rs::quant_marker_at::std::fs::read@16685": {
       "role": "artifact-input",
       "grades": [
@@ -1732,12 +1702,6 @@
       ]
     },
     "crates/media/mlx-gen/mlx-gen-wan/src/config.rs::from_model_dir::std::fs::read_to_string@31397": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "crates/media/mlx-gen/mlx-gen-wan/src/convert.rs::bernini_renderer_knobs::std::fs::read@35049": {
       "role": "artifact-input",
       "grades": [
         "reader-binding"
@@ -3645,14 +3609,6 @@
       "selector": "mlx-gen-krea::text_encoder::KreaTeConfig::from_snapshot/select_layers_manifest",
       "condition": "Conditional model_index.json original if-let read/parse/field/nonempty guards; missing/malformed/empty keeps existing layer defaults. This raw read receipt is NOT alternative evidence for required architecture. Raw successful UTF-8 reader binding only; no parse-success or content-integrity claim."
     },
-    "gen-core::model_input_proof::read_configuration_to_string#mlx-gen-krea-realtime::config::KreaRealtimeConfig::from_model_dir": {
-      "role": "configuration",
-      "grades": [
-        "reader-binding"
-      ],
-      "selector": "mlx-gen-krea-realtime::config::KreaRealtimeConfig::from_model_dir",
-      "condition": "Locally exists-guarded API default unchanged. Whole-case required in exactly three registered runtime/style cases: memory_strategy PACKED_FILES and BF16_FILES require CONFIG via required_direct_files; no obligation inferred for other callers. Raw successful UTF-8 reader binding only; no parse-success or content-integrity claim."
-    },
     "mlx-gen::Weights::from_file#sensenova/runtime-base/merge-planned": {
       "role": "model-weights",
       "grades": [
@@ -3685,30 +3641,6 @@
       "selector": "sensenova/converter-fast/distill",
       "condition": "Source-owned captured plan/purpose on the original successful physical reader. Scope entry emits none; base OR qualified only, not both. Lazy/header reader binding only; no payload-integrity/materialization/NN success claim."
     },
-    "mlx-gen::Weights::from_file#krea-realtime/rehost-source/delete-planned": {
-      "role": "model-weights",
-      "grades": [
-        "reader-binding"
-      ],
-      "selector": "krea-realtime/rehost-source/delete-planned",
-      "condition": "Source-owned captured plan/purpose on the original successful physical reader. Scope entry emits none; base OR qualified only, not both. Lazy/header reader binding only; no payload-integrity/materialization/NN success claim."
-    },
-    "mlx-gen::Weights::from_file#krea-realtime/rehost-source/retain-planned": {
-      "role": "model-weights",
-      "grades": [
-        "reader-binding"
-      ],
-      "selector": "krea-realtime/rehost-source/retain-planned",
-      "condition": "Source-owned captured plan/purpose on the original successful physical reader. Scope entry emits none; base OR qualified only, not both. Lazy/header reader binding only; no payload-integrity/materialization/NN success claim."
-    },
-    "mlx-gen::Weights::from_file#krea-realtime/rehost-shard-readback": {
-      "role": "model-weights",
-      "grades": [
-        "reader-binding"
-      ],
-      "selector": "krea-realtime/rehost-shard-readback",
-      "condition": "Source-owned captured plan/purpose on the original successful physical reader. Scope entry emits none; base OR qualified only, not both. Lazy/header reader binding only; no payload-integrity/materialization/NN success claim."
-    },
     "mlx-gen::Weights::from_paths#sensenova/runtime-base/merge-planned": {
       "role": "model-weights",
       "grades": [
@@ -3739,30 +3671,6 @@
         "reader-binding"
       ],
       "selector": "sensenova/converter-fast/source",
-      "condition": "Source-owned captured plan/purpose on the original successful physical reader. Scope entry emits none; base OR qualified only, not both. Lazy/header reader binding only; no payload-integrity/materialization/NN success claim."
-    },
-    "mlx-gen::Weights::from_paths#krea-realtime/rehost-source/delete-planned": {
-      "role": "model-weights",
-      "grades": [
-        "reader-binding"
-      ],
-      "selector": "krea-realtime/rehost-source/delete-planned",
-      "condition": "Source-owned captured plan/purpose on the original successful physical reader. Scope entry emits none; base OR qualified only, not both. Lazy/header reader binding only; no payload-integrity/materialization/NN success claim."
-    },
-    "mlx-gen::Weights::from_paths#krea-realtime/rehost-source/retain-planned": {
-      "role": "model-weights",
-      "grades": [
-        "reader-binding"
-      ],
-      "selector": "krea-realtime/rehost-source/retain-planned",
-      "condition": "Source-owned captured plan/purpose on the original successful physical reader. Scope entry emits none; base OR qualified only, not both. Lazy/header reader binding only; no payload-integrity/materialization/NN success claim."
-    },
-    "mlx-gen::Weights::from_paths#krea-realtime/rehost-retained-output": {
-      "role": "model-weights",
-      "grades": [
-        "reader-binding"
-      ],
-      "selector": "krea-realtime/rehost-retained-output",
       "condition": "Source-owned captured plan/purpose on the original successful physical reader. Scope entry emits none; base OR qualified only, not both. Lazy/header reader binding only; no payload-integrity/materialization/NN success claim."
     },
     "mlx-gen::Weights::from_file#minimax-h3/adapter-source": {
