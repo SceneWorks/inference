@@ -30,33 +30,41 @@ def metrics(frames, start, joined):
 
 def receipt():
     takes = []
-    for index, name in enumerate((*evidence.TAKES, 'reset')):
-        parent = None if index == 0 else takes[{"repeat": 4, "reset": 5}.get(name, 0)]["state_digest"]
-        start = {"parent": 0, "repeat": 170, "reset": 255}.get(name, 85)
+    for index, name in enumerate(evidence.RECEIPT_ORDER):
+        parent = None if index == 0 else takes[{"repeat": 4, "reset": 5, "control_repeat": 1, "gentle_repeat": 8}.get(name, 0)]["state_digest"]
+        start = {"parent": 0, "repeat": 170, "reset": 255, "control_repeat": 170, "gentle_repeat": 170}.get(name, 85)
+        front = [2, 3] if name in ("anchor", "noise", "protected", "repeat", "gentle", "gentle_repeat") else []
+        trailing = list(range(4)) if name in ("anchor", "noise", "protected", "repeat") else []
+        noised = list(range(4)) if name in ("noise", "protected", "repeat") else []
+        balanced = evidence.BLOCKS if name in ("protected", "repeat") else []
         takes.append({
             "name": name,
             "seed": evidence.SEEDS[index],
-            "prompt": {"repeat": "moving subject", "reset": "a new scene"}.get(name, "moving camera"),
+            "prompt": ("moving subject" if name in ("repeat", "control_repeat", "gentle_repeat")
+                       else "a new scene" if name == "reset" else "moving camera"),
             "elapsed_seconds": 1.0,
             "start_frame": start,
             "state_digest": f"{index:064x}",
             "parent_digest": parent,
             "settings": deepcopy(evidence.SETTINGS[name]),
-            "observed_protection": None if index < 2 else {
-                "front_evaluations": 2 if index < 6 else 0,
-                "trailing_evaluations": 4 if index < 6 else 0,
-                "noised_evaluations": 4 if 3 <= index < 6 else 0,
-                "balanced_blocks": 52 if 4 <= index < 6 else 0,
-                "front_steps": [2, 3] if index < 6 else [],
-                "trailing_steps": list(range(4)) if index < 6 else [],
-                "noised_steps": list(range(4)) if 3 <= index < 6 else [],
-                "balanced_layers_by_step": ([evidence.BLOCKS] if 4 <= index < 6 else [[]]) * 4,
+            "observed_protection": None if name in ("parent", "control", "control_repeat") else {
+                "front_evaluations": len(front),
+                "trailing_evaluations": len(trailing),
+                "noised_evaluations": len(noised),
+                "balanced_blocks": len(balanced) * 4,
+                "front_steps": front,
+                "trailing_steps": trailing,
+                "noised_steps": noised,
+                "balanced_layers_by_step": [balanced] * 4,
             },
             "metrics": metrics(124, start, index != 0),
         })
-    reset = takes.pop()
-    reset["scene_reset_verified"] = True
-    return {"schema_version": 1, "backend": "mlx", **evidence.GEOMETRY, "takes": takes, "reset": reset}
+    takes[6]["scene_reset_verified"] = True
+    takes[8]["metrics"]["mean_adjacent_luma_delta"] = 0.375
+    takes[9]["metrics"]["mean_adjacent_luma_delta"] = 0.3125
+    return {"schema_version": 1, "backend": "mlx", **evidence.GEOMETRY,
+            "takes": takes[:6], "reset": takes[6], "comparison": takes[7:]}
+
 
 
 class H3ProtectionEvidence(unittest.TestCase):
@@ -64,7 +72,10 @@ class H3ProtectionEvidence(unittest.TestCase):
         data = receipt()
         data["takes"][4]["metrics"]["mean_origin_histogram_distance"] = 0.125
         rows = evidence.verify_receipt(data, "mlx")
-        self.assertEqual(set(rows), {"anchor", "noise", "attention", "matched_full"})
+        self.assertEqual(set(rows), {"anchor", "noise", "attention", "matched_full",
+                                     "matched_full_repeat", "gentle", "gentle_repeat"})
+        self.assertEqual(rows["gentle"]["mean_adjacent_luma_delta"], 0.125)
+        self.assertEqual(rows["gentle_repeat"]["mean_adjacent_luma_delta"], 0.0625)
         self.assertEqual(rows["attention"]["mean_origin_histogram_distance"], -0.125)
         self.assertEqual(rows["noise"]["mean_origin_histogram_distance"], 0.0)
 
@@ -82,6 +93,26 @@ class H3ProtectionEvidence(unittest.TestCase):
                 data["takes"][4][key] = value
                 with self.assertRaises(ValueError):
                     evidence.verify_receipt(data, "mlx")
+
+    def test_rejects_mismatched_gentle_inputs_and_missing_effect(self):
+        for index, key, value in (
+            (0, "prompt", "wrong repeat prompt"),
+            (0, "parent_digest", "0" * 64),
+            (1, "seed", 7534),
+            (1, "settings", evidence.SETTINGS["anchor"]),
+            (2, "start_frame", 85),
+            (2, "parent_digest", "2" * 64),
+            (2, "observed_protection", None),
+        ):
+            with self.subTest(take=index, key=key):
+                data = receipt()
+                data["comparison"][index][key] = value
+                with self.assertRaises(ValueError):
+                    evidence.verify_receipt(data, "mlx")
+        data = receipt()
+        data["comparison"][1]["metrics"] = deepcopy(data["takes"][1]["metrics"])
+        with self.assertRaisesRegex(ValueError, "no distinct observed video change"):
+            evidence.verify_receipt(data, "mlx")
 
     def test_rejects_a_requested_protection_without_native_observations(self):
         data = receipt()
@@ -126,12 +157,13 @@ class H3ProtectionEvidence(unittest.TestCase):
                 return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
 
             image = directory / "protection_contact_sheet.png"
-            raw = (b"\x01" + bytes([72, 19, 111]) + bytes((768 - 1) * 3)) * 784
+            width, height = 768, 1120
+            raw = (b"\x01" + bytes([72, 19, 111]) + bytes((width - 1) * 3)) * height
             png = (b"\x89PNG\r\n\x1a\n"
-                   + chunk(b"IHDR", struct.pack(">IIBBBBB", 768, 784, 8, 2, 0, 0, 0))
+                   + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
                    + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
             image.write_bytes(png)
-            self.assertEqual(evidence.decode_contact_sheet(png), bytes([72, 19, 111]) * 768 * 784)
+            self.assertEqual(evidence.decode_contact_sheet(png), bytes([72, 19, 111]) * width * height)
 
             frames = 165_334
             data_size = frames * 8

@@ -12,20 +12,25 @@ import zlib
 
 
 TAKES = ("parent", "control", "anchor", "noise", "protected", "repeat")
+COMPARISON = ("control_repeat", "gentle", "gentle_repeat")
+RECEIPT_ORDER = (*TAKES, "reset", *COMPARISON)
+PREDECESSORS = {"repeat": "protected", "reset": "repeat", "control_repeat": "control", "gentle_repeat": "gentle"}
+WINDOW_INDEX = {"parent": 0, "repeat": 2, "reset": 3, "control_repeat": 2, "gentle_repeat": 2}
+CONTACT_SHEET_SIZE = (768, 112 * len(RECEIPT_ORDER))
 BLOCKS = [31, 32, 33, *range(36, 45), 47]
 SETTINGS = {
     name: {
-        "front_start_step": 2 if name in ("anchor", "noise", "protected", "repeat") else None,
+        "front_start_step": 2 if name in ("anchor", "noise", "protected", "repeat", "gentle", "gentle_repeat") else None,
         "trailing_start_step": 0 if name in ("anchor", "noise", "protected", "repeat") else None,
         "context_noise": 0.15 if name in ("noise", "protected", "repeat") else 0.0,
         "attention_balance": 10.0 if name in ("protected", "repeat") else None,
         "attention_blocks": BLOCKS if name in ("protected", "repeat") else [],
     }
-    for name in (*TAKES, 'reset')
+    for name in RECEIPT_ORDER
 }
 GEOMETRY = {"width": 384, "height": 224, "frames": 124, "fps": 24, "steps": 4,
             "overlap_frames": 39, "regenerate_frames": 17}
-SEEDS = (7532, 7533, 7533, 7533, 7533, 7534, 7535)
+SEEDS = (7532, 7533, 7533, 7533, 7533, 7534, 7535, 7534, 7533, 7534)
 FEATURES = (
     "mean_luma", "mean_chroma", "mean_spatial_luma_delta",
     "mean_origin_histogram_distance", "final_origin_histogram_distance",
@@ -82,7 +87,7 @@ def verify_settings(value, name: str) -> None:
 
 def verify_observed_protection(take: dict, name: str) -> None:
     observed = take.get("observed_protection")
-    if name in ("parent", "control"):
+    if name in ("parent", "control", "control_repeat"):
         if "observed_protection" not in take or observed is not None:
             raise ValueError(f"H3 protection take {name} must execute the ordinary sampling path")
         return
@@ -119,9 +124,12 @@ def verify_receipt(value: dict, backend: str) -> dict:
     takes = value.get("takes")
     if not isinstance(takes, list) or len(takes) != len(TAKES):
         raise ValueError("H3 protection proof needs all six matched takes")
+    comparison = value.get("comparison")
+    if not isinstance(comparison, list) or len(comparison) != len(COMPARISON):
+        raise ValueError("H3 protection proof needs all three matched front-only comparison takes")
     by_name = {}
     advance = GEOMETRY["frames"] - GEOMETRY["overlap_frames"]
-    for take, name, seed in zip([*takes, value.get("reset")], (*TAKES, "reset"), SEEDS, strict=True):
+    for take, name, seed in zip([*takes, value.get("reset"), *comparison], RECEIPT_ORDER, SEEDS, strict=True):
         if (not isinstance(take, dict) or take.get("name") != name or take.get("seed") != seed
                 or not isinstance(take.get("prompt"), str) or not take["prompt"].strip()
                 or not isinstance(take.get("state_digest"), str) or not SHA256.fullmatch(take["state_digest"])
@@ -129,11 +137,11 @@ def verify_receipt(value: dict, backend: str) -> dict:
             raise ValueError(f"H3 protection take {name} lacks exact matched-run provenance")
         verify_settings(take.get("settings"), name)
         verify_observed_protection(take, name)
-        predecessor = {"repeat": "protected", "reset": "repeat"}.get(name, "parent")
+        predecessor = PREDECESSORS.get(name, "parent")
         parent = None if name == "parent" else by_name[predecessor]["state_digest"]
         if "parent_digest" not in take or take["parent_digest"] != parent:
             raise ValueError(f"H3 protection take {name} is not linked to its declared native carry")
-        start = {"parent": 0, "repeat": 2 * advance, "reset": 3 * advance}.get(name, advance)
+        start = WINDOW_INDEX.get(name, 1) * advance
         if type(take.get("start_frame")) is not int or take["start_frame"] != start:
             raise ValueError(f"H3 protection take {name} starts at the wrong absolute frame")
         verify_metrics(take.get("metrics"), GEOMETRY["frames"], start, joined=(name != "parent"))
@@ -147,8 +155,19 @@ def verify_receipt(value: dict, backend: str) -> dict:
     if (reset.get("scene_reset_verified") is not True or reset["prompt"] in (prompt, by_name["repeat"]["prompt"])
             or reset["state_digest"] == reset["parent_digest"]):
         raise ValueError("H3 protection proof is missing an observed new scene after reset")
+    for baseline, treatment in (("control", "gentle"), ("control_repeat", "gentle_repeat")):
+        unprotected, gentle = by_name[baseline], by_name[treatment]
+        if unprotected["prompt"] != gentle["prompt"]:
+            raise ValueError(f"H3 protection {treatment} must match its unprotected prompt")
+        if (unprotected["state_digest"] == gentle["state_digest"]
+                or all(unprotected["metrics"][key] == gentle["metrics"][key] for key in FEATURES)):
+            raise ValueError(f"H3 protection {treatment} has no distinct observed video change")
+    if by_name["control_repeat"]["prompt"] != by_name["repeat"]["prompt"]:
+        raise ValueError("H3 protection unprotected repeat must use the original repeat prompt")
     comparisons = (("anchor", "control", "anchor"), ("noise", "anchor", "noise"),
-                   ("attention", "noise", "protected"), ("matched_full", "control", "protected"))
+                   ("attention", "noise", "protected"), ("matched_full", "control", "protected"),
+                   ("matched_full_repeat", "control_repeat", "repeat"),
+                   ("gentle", "control", "gentle"), ("gentle_repeat", "control_repeat", "gentle_repeat"))
     return {key: delta(by_name[before]["metrics"], by_name[after]["metrics"])
             for key, before, after in comparisons}
 
@@ -162,7 +181,7 @@ def paeth(left: int, up: int, corner: int) -> int:
 
 def decode_contact_sheet(data: bytes) -> bytes:
     """Decode the bounded noninterlaced RGB8 PNG produced by the native helper."""
-    width, height = 768, 784
+    width, height = CONTACT_SHEET_SIZE
     if not data.startswith(b"\x89PNG\r\n\x1a\n"):
         raise ValueError("H3 protection contact sheet is missing its PNG signature")
     offset, compressed = 8, bytearray()
@@ -175,7 +194,7 @@ def decode_contact_sheet(data: bytes) -> bytes:
         if zlib.crc32(kind + payload) != struct.unpack_from(">I", data, end - 4)[0]:
             raise ValueError("H3 protection contact sheet PNG CRC mismatch")
         if offset == 8 and (kind != b"IHDR" or payload != struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)):
-            raise ValueError("H3 protection contact sheet is not the seven-by-four RGB preview")
+            raise ValueError("H3 protection contact sheet is not the ten-by-four RGB preview")
         if kind == b"IDAT":
             compressed.extend(payload)
         elif kind not in (b"IHDR", b"IEND") and not (kind[0] & 32):
