@@ -119,7 +119,7 @@ pub(crate) struct LtxVideoNag<'a> {
 
 fn host_mask(mask: &Array) -> Result<Vec<f32>> {
     let mask = mask.as_dtype(Dtype::Float32)?.reshape(&[-1])?;
-    mask.eval()?;
+    mlx_gen::exec_policy::materialize(&mask)?;
     Ok(mask.as_slice::<f32>().to_vec())
 }
 
