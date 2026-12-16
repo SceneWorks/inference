@@ -1938,7 +1938,9 @@ mod tests {
                     assert!(matches!(
                         admit(&positive),
                         Err(gen_core::Error::Unsupported(message))
-                            if message.contains("prompt contains reserved internal image marker")
+                            if message == format!(
+                                "{id}: prompt contains reserved internal image marker {marker}"
+                            )
                     ));
                 }
                 let on = request(active.phi, active.alpha, "a red fox");
