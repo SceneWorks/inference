@@ -357,7 +357,7 @@ impl Generator for MiniMaxH3 {
             let geometry = request_geometry(req)?;
             let (task, resolution) = MiniMaxH3Task::resolve_request(req)?;
             let cfg = self.task_dit_config(task)?;
-            self.prepare_continuity(req, &geometry, &cfg, resolution.checkpoint)?;
+            self.prepare_continuity(req, &geometry, &cfg, task, resolution.checkpoint)?;
         }
         Ok(())
     }

@@ -16,9 +16,10 @@ impl MiniMaxH3 {
         req: &GenerationRequest,
         geometry: &RequestGeometry,
         cfg: &crate::dit::config::MiniMaxH3DitConfig,
+        task: MiniMaxH3Task,
         checkpoint: mlx_gen::gen_core::H3Checkpoint,
     ) -> Result<Option<gen_core_h3::h3_continuity::H3CarryPlan>> {
-        use gen_core_h3::h3_continuity::{prepare_with_weights, weights_identity};
+        use gen_core_h3::h3_continuity::{prepare_with_weights, weights_identity_with_sources};
         use mlx_gen::gen_core::h3_continuity::H3CarryGeometry;
 
         if !uses_continuity(req) {
@@ -48,7 +49,10 @@ impl MiniMaxH3 {
             audio_features: cfg.audio_in_channels as usize,
         };
         Ok(prepare_with_weights(req, &geometry, checkpoint, || {
-            weights_identity(&self.load_spec)
+            // A split installation's reference DiT is a sibling of the configured base
+            // component and may not be covered by the LoadSpec's declared inventory.
+            let selected = self.task_dit_dir(task);
+            weights_identity_with_sources(&self.load_spec, &[("selected_dit", &selected)])
         })?)
     }
 }
