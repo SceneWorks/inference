@@ -317,6 +317,55 @@ impl GatedResidual {
         }
     }
 
+    pub(super) fn collect_frozen_tensors(&self, out: &mut Vec<Tensor>) -> Result<()> {
+        out.push(self.norm.clone());
+        for p in [&self.down, &self.up].into_iter().chain(&self.inject) {
+            match p {
+                Projection::Dense(l) => {
+                    out.push(l.weight().clone());
+                    if let Some(b) = l.bias() {
+                        out.push(b.clone());
+                    }
+                }
+                other => {
+                    return Err(Error::Unsupported(format!(
+                        "Qwen4 training requires dense residual mixer projections, got {:?}",
+                        other.kind()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn ensure_dense_base_dtype(&self, allow_f32: bool) -> Result<()> {
+        for (name, p) in [
+            ("input_mix_weight_down", Some(&self.down)),
+            ("input_mix_weight_up", Some(&self.up)),
+            ("block_inject_weight", self.inject.as_ref()),
+        ] {
+            if let Some(p) = p {
+                match p {
+                    Projection::Dense(l) => {
+                        let dt = l.weight().dtype();
+                        if dt != DType::BF16 && !(allow_f32 && dt == DType::F32) {
+                            return Err(Error::Unsupported(format!(
+                                "native LoRA training requires dense BF16 base weights; Qwen4 residual `{name}` has dtype {dt:?}"
+                            )));
+                        }
+                    }
+                    other => {
+                        return Err(Error::Unsupported(format!(
+                            "native LoRA training requires dense base weights; Qwen4 residual `{name}` is {:?}",
+                            other.kind()
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The streams' mix `[B, S, hidden]`, and the normalized streams it was made from.
     fn mix_normed(&self, streams: &Tensor) -> Result<(Tensor, Tensor)> {
         let _timed = part("residual mix", streams.device());
@@ -504,6 +553,30 @@ impl LayerStreams {
         }
     }
 
+    pub(super) fn collect_frozen_tensors(&self, out: &mut Vec<Tensor>) -> Result<()> {
+        self.attention.collect_frozen_tensors(out)?;
+        self.mlp.collect_frozen_tensors(out)?;
+        if let Some(lookup) = &self.lookup {
+            lookup.collect_frozen_tensors(out)?;
+        }
+        if let Some(index) = &self.index {
+            index.collect_frozen_tensors(out)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn ensure_dense_base_dtype(&self, allow_f32: bool) -> Result<()> {
+        self.attention.ensure_dense_base_dtype(allow_f32)?;
+        self.mlp.ensure_dense_base_dtype(allow_f32)?;
+        if let Some(lookup) = &self.lookup {
+            lookup.ensure_dense_base_dtype(allow_f32)?;
+        }
+        if let Some(index) = &self.index {
+            index.ensure_dense_base_dtype(allow_f32)?;
+        }
+        Ok(())
+    }
+
     /// One decoder layer over the streams: `lookup` if the layer has one, then `mixer` and `mlp`,
     /// each between a mix and a write-back.
     pub(super) fn forward(
@@ -585,6 +658,64 @@ impl Lookup {
         {
             census.record_tensor(t);
         }
+    }
+
+    fn collect_frozen_tensors(&self, out: &mut Vec<Tensor>) -> Result<()> {
+        for p in [&self.key, &self.value] {
+            match p {
+                Projection::Dense(l) => {
+                    out.push(l.weight().clone());
+                    if let Some(b) = l.bias() {
+                        out.push(b.clone());
+                    }
+                }
+                other => {
+                    return Err(Error::Unsupported(format!(
+                        "Qwen4 training requires dense lookup projections, got {:?}",
+                        other.kind()
+                    )));
+                }
+            }
+        }
+        for t in [&self.norm_key, &self.norm_query, &self.norm_conv]
+            .into_iter()
+            .chain(&self.conv)
+        {
+            out.push(t.clone());
+        }
+        Ok(())
+    }
+
+    fn ensure_dense_base_dtype(&self, allow_f32: bool) -> Result<()> {
+        for (name, p) in [("ple.key_proj", &self.key), ("ple.value_proj", &self.value)] {
+            match p {
+                Projection::Dense(l) => {
+                    let dt = l.weight().dtype();
+                    if dt != DType::BF16 && !(allow_f32 && dt == DType::F32) {
+                        return Err(Error::Unsupported(format!(
+                            "native LoRA training requires dense BF16 base weights; Qwen4 `{name}` has dtype {dt:?}"
+                        )));
+                    }
+                }
+                other => {
+                    return Err(Error::Unsupported(format!(
+                        "native LoRA training requires dense base weights; Qwen4 `{name}` is {:?}",
+                        other.kind()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Differentiable full-sequence forward from position 0 (no prior conv tail) using frozen
+    /// pre-fetched table rows `[B, S, embed_dim]`.
+    pub(super) fn forward_full(&self, streams: &Tensor, rows: &Tensor) -> Result<Tensor> {
+        let (gated, input) = self.gated(streams, rows)?;
+        let window = input
+            .to_dtype(DType::F32)?
+            .pad_with_zeros(1, self.reach(), 0)?;
+        self.convolve(&gated, &window)
     }
 
     /// Convolution inputs before a token that its output reads.
@@ -716,6 +847,58 @@ impl GroupIndex {
         census.projections.record(&self.qk);
         census.record_tensor(&self.q_norm);
         census.record_tensor(&self.k_norm);
+    }
+
+    fn collect_frozen_tensors(&self, out: &mut Vec<Tensor>) -> Result<()> {
+        match &self.qk {
+            Projection::Dense(l) => {
+                out.push(l.weight().clone());
+                if let Some(b) = l.bias() {
+                    out.push(b.clone());
+                }
+            }
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "Qwen4 training requires dense indexer projection, got {:?}",
+                    other.kind()
+                )));
+            }
+        }
+        out.push(self.q_norm.clone());
+        out.push(self.k_norm.clone());
+        Ok(())
+    }
+
+    fn ensure_dense_base_dtype(&self, allow_f32: bool) -> Result<()> {
+        match &self.qk {
+            Projection::Dense(l) => {
+                let dt = l.weight().dtype();
+                if dt != DType::BF16 && !(allow_f32 && dt == DType::F32) {
+                    return Err(Error::Unsupported(format!(
+                        "native LoRA training requires dense BF16 base weights; Qwen4 indexer has dtype {dt:?}"
+                    )));
+                }
+                Ok(())
+            }
+            other => Err(Error::Unsupported(format!(
+                "native LoRA training requires dense base weights; Qwen4 indexer is {:?}",
+                other.kind()
+            ))),
+        }
+    }
+
+    /// Compute frozen sparse-attention selections for a full `[B, S, hidden]` sequence starting
+    /// at position 0 (all indexer ops run on detached `x` so selection indices stay frozen).
+    pub(super) fn select_full(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Vec<Option<Selection>>> {
+        let (b, _, _) = x.dims3()?;
+        let mut owned: Vec<IndexState> = vec![IndexState::default(); b];
+        let mut refs: Vec<&mut IndexState> = owned.iter_mut().collect();
+        self.select(&x.detach(), cos, sin, &mut refs, 0)
     }
 
     /// Add the tokens of `x` (the attention layer's own input, with its RoPE tables) to `states`,
@@ -1835,6 +2018,20 @@ impl Decoder {
             Ok(Tensor::from_vec(values, shape, device)?.to_dtype(dtype)?)
         };
         self.tables.iter().map(read).collect()
+    }
+
+    /// Pre-fetch frozen n-gram table rows `[B, S, embed_dim]` for a full batch starting at
+    /// position 0 (no prior sequence history).
+    pub(super) fn table_rows_full(
+        &self,
+        qwen4: &Qwen4Moe,
+        ids: &[&[u32]],
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Vec<Tensor>> {
+        let empty: Vec<State> = (0..ids.len()).map(|_| State::new(qwen4, 0)).collect();
+        let refs: Vec<&State> = empty.iter().collect();
+        self.table_rows(&refs, ids, dtype, device)
     }
 }
 

@@ -137,6 +137,7 @@ impl TextLlm for StubTextLlm {
                     decode: None,
                     finish_reason: Some(FinishReason::Cancelled),
                     kv_cache: None,
+                    policy_trace: None,
                 });
             }
             state = state
@@ -179,6 +180,7 @@ impl TextLlm for StubTextLlm {
             decode: None,
             finish_reason: Some(FinishReason::Length),
             kv_cache: None,
+            policy_trace: None,
         })
     }
 }

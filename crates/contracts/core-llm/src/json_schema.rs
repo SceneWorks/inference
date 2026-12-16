@@ -126,6 +126,42 @@ impl JsonSchema {
         &self.source
     }
 
+    /// Whether bounded insignificant whitespace is permitted by this compiled schema.
+    pub fn allows_whitespace(&self) -> bool {
+        self.program.whitespace
+    }
+
+    /// Deterministic lowercase SHA-256 hex digest over this schema's canonical JSON structure and
+    /// whitespace mode (`SW-7298`).
+    pub fn canonical_digest_sha256(&self) -> String {
+        fn canonicalize_value(value: &Value) -> Value {
+            match value {
+                Value::Object(map) => {
+                    let mut keys: Vec<&String> = map.keys().collect();
+                    keys.sort();
+                    let mut out = Map::with_capacity(map.len());
+                    for k in keys {
+                        out.insert(k.clone(), canonicalize_value(&map[k]));
+                    }
+                    Value::Object(out)
+                }
+                Value::Array(items) => Value::Array(items.iter().map(canonicalize_value).collect()),
+                other => other.clone(),
+            }
+        }
+        let canonical = canonicalize_value(&self.source);
+        let payload = serde_json::json!({
+            "kind": "json_schema",
+            "whitespace": self.program.whitespace,
+            "source": canonical,
+        });
+        let bytes = serde_json::to_vec(&payload).expect("canonical json_schema serializes");
+        let mut tagged = Vec::with_capacity(32 + bytes.len());
+        tagged.extend_from_slice(b"core_llm.constraint.json_schema.v1\n");
+        tagged.extend_from_slice(&bytes);
+        crate::training::sha256_bytes_hex(&tagged)
+    }
+
     /// The initial state: nothing emitted yet.
     pub fn start(&self) -> SchemaState {
         let mut s = SchemaState::default();

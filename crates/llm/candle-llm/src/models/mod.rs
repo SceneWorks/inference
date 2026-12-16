@@ -50,7 +50,8 @@ pub use qwen25_vision::{
     Qwen25VisionModel, VisionGrid,
 };
 pub use qwen35::{
-    Qwen35Cache, Qwen35Config, Qwen35Model, Qwen35Mtp, Qwen35MtpCache, Qwen35PrefixState,
+    training as qwen_training, Qwen35Cache, Qwen35Config, Qwen35Model, Qwen35Mtp, Qwen35MtpCache,
+    Qwen35PrefixState,
 };
 pub use qwen35_vision::{
     Qwen35VisionConfig, Qwen35VisionModel, Qwen35VisionOutput, Qwen35VisionWeights,

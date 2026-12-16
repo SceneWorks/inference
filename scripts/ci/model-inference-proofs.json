@@ -326717,7 +326717,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "Official gated Ideogram 4.6 Dev BF16 snapshot with a procedurally generated target and caption. Four optimizer updates at native 256×256 on four independently targeted modules.",
+    "fixture_identity": "Official gated Ideogram 4.6 Dev BF16 snapshot with a procedurally generated target and caption. Four optimizer updates at native 256\u00d7256 on four independently targeted modules.",
     "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs::ideogram_4_6_training_real::trains_captioned_and_reloads and gen-core-testkit::ideogram_4_6_training_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"
@@ -326826,7 +326826,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "Official gated Ideogram 4.6 Dev BF16 snapshot with a procedurally generated ordered reference, target and edit instruction. Four optimizer updates at native 256×256 on four independently targeted modules.",
+    "fixture_identity": "Official gated Ideogram 4.6 Dev BF16 snapshot with a procedurally generated ordered reference, target and edit instruction. Four optimizer updates at native 256\u00d7256 on four independently targeted modules.",
     "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_training_real.rs::ideogram_4_6_training_real::trains_edit_pair_and_reloads and gen-core-testkit::ideogram_4_6_training_probe",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"
@@ -326936,7 +326936,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "Official Ideogram 4.6 Dev BF16, raw prompt, seed 42, 4096×4096 native output and default 12-step schedule. Sequential residency, 512-pixel decode tiles with 64-pixel overlap, 67108864 attention score elements and a four-block DiT window.",
+    "fixture_identity": "Official Ideogram 4.6 Dev BF16, raw prompt, seed 42, 4096\u00d74096 native output and default 12-step schedule. Sequential residency, 512-pixel decode tiles with 64-pixel overlap, 67108864 attention score elements and a four-block DiT window.",
     "configuration_source": "crates/media/candle-gen/candle-gen-ideogram/tests/ideogram_4_6_real_weights.rs::ideogram_4_6_real_weights::verifies_registered_4096_generation and gen-core-testkit::ideogram_4_6_probe::run_4k",
     "required_environment": [
       "IDEOGRAM_4_6_SNAPSHOT"
@@ -326949,7 +326949,7 @@
       }
     ],
     "device_witness": "Selected device at the successful learned backend tensor boundary.",
-    "output_contract": "Complete the native schedule and save one non-uniform RGB image of exactly 4096×4096.",
+    "output_contract": "Complete the native schedule and save one non-uniform RGB image of exactly 4096\u00d74096.",
     "output_artifacts": [
       "generation-4096.png"
     ],
@@ -327045,6 +327045,1200 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-ideogram/src/transformer/model.rs::transformer::model::nag_tests::nag_guides_only_image_rows_of_a_tiny_ideogram_dit",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::qwen35::training::tests::qwen38_micro_reference_forward_loss_and_gradient_parity",
+    "source": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen38_micro_reference_forward_loss_and_gradient_parity; source-defined Qwen3.8 dense micro-reference (release/qwen38-lora-micro-reference.json) differentiable forward logits, f64 masked CE loss, checkpointed-vs-monolithic VJP, exhaustive central FD over all 1,232 LoRA scalars, and frozen-base SHA256 check",
+    "configuration_source": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen38_micro_reference_forward_loss_and_gradient_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cpu",
+    "configurations": {
+      "source-fixed-candle-cpu": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen38_micro_reference_forward_loss_and_gradient_parity/source-fixed-candle-cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      },
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen38_micro_reference_forward_loss_and_gradient_parity/source-fixed-candle-cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen38_micro_reference_forward_loss_and_gradient_parity",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::qwen35::training::tests::qwen4_35b_a3b_bf16_cuda_checkpointed_training_step_proof",
+    "source": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "product-pinned Hub snapshot staged into the runner Hub cache and bound by path: Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920 (QWEN4_35B_A3B_SNAPSHOT); verifies pre-load training memory admission, bf16 load without vision/MTP/n-gram tables, F32 LoRA attachment across all Qwen4 targets, manual per-layer segmented VJP gradient checkpointing fitting a 96 GB CUDA card, finite loss & positive grad norm, and bit-for-bit frozen base weights",
+    "configuration_source": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_35b_a3b_bf16_cuda_checkpointed_training_step_proof",
+    "required_environment": [
+      "QWEN4_35B_A3B_SNAPSHOT"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary on Candle CUDA with real Qwen4-35B-A3B BF16 weights",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cuda",
+    "configurations": {
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_35b_a3b_bf16_cuda_checkpointed_training_step_proof/source-fixed-candle-cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including Qwen4-35B-A3B BF16 pre-load admission, bf16 load, F32 LoRA initialization, checkpointed VJP forward/backward step, VRAM counters, and frozen base weight verification.",
+        "required_work": [
+          "Entire selected source test body including Qwen4-35B-A3B BF16 pre-load admission, bf16 load, F32 LoRA initialization, checkpointed VJP forward/backward step, VRAM counters, and frozen base weight verification."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_35b_a3b_bf16_cuda_checkpointed_training_step_proof",
+      "requirements": [
+        {
+          "slot": "target-weights",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "hub_snapshots": [
+      {
+        "environment": "QWEN4_35B_A3B_SNAPSHOT",
+        "pin": "Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920"
+      }
+    ]
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::qwen35::training::tests::qwen4_tiny_above_sparse_limit_forward_loss_and_gradient_parity",
+    "source": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_above_sparse_limit_forward_loss_and_gradient_parity; source-defined Qwen4 tiny fixture (crates/llm/testdata/qwen4/tiny, S=64 above sparse attention limit) differentiable forward logits vs Transformers & PEFT 0.22 inference, f64 masked CE loss, checkpointed-vs-monolithic VJP, central FD across all 14 QwenLoraProjection::QWEN4 targets, and frozen-base SHA256 check",
+    "configuration_source": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_above_sparse_limit_forward_loss_and_gradient_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cpu",
+    "configurations": {
+      "source-fixed-candle-cpu": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_above_sparse_limit_forward_loss_and_gradient_parity/source-fixed-candle-cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      },
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_above_sparse_limit_forward_loss_and_gradient_parity/source-fixed-candle-cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_above_sparse_limit_forward_loss_and_gradient_parity",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::qwen35::training::tests::qwen4_tiny_below_sparse_limit_forward_loss_and_gradient_parity",
+    "source": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_below_sparse_limit_forward_loss_and_gradient_parity; source-defined Qwen4 tiny fixture (crates/llm/testdata/qwen4/tiny, S=12 below sparse attention limit) differentiable forward logits vs Transformers & PEFT 0.22 inference, f64 masked CE loss, checkpointed-vs-monolithic VJP, central FD across all 14 QwenLoraProjection::QWEN4 targets, and frozen-base SHA256 check",
+    "configuration_source": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_below_sparse_limit_forward_loss_and_gradient_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cpu",
+    "configurations": {
+      "source-fixed-candle-cpu": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_below_sparse_limit_forward_loss_and_gradient_parity/source-fixed-candle-cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      },
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_below_sparse_limit_forward_loss_and_gradient_parity/source-fixed-candle-cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_below_sparse_limit_forward_loss_and_gradient_parity",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "provider::policy_trace_proofs::mlx_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
+    "source": "crates/llm/mlx-llm/src/provider/policy_trace_proofs.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/provider/policy_trace_proofs.rs::provider::policy_trace_proofs::mlx_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof; checked-in tiny Qwen4 checkpoint in crates/llm/testdata/qwen4/tiny with exported PEFT LoRA adapter and synthetic tiny 2-layer Qwen3.8 checkpoint",
+    "configuration_source": "crates/llm/mlx-llm/src/provider/policy_trace_proofs.rs::provider::policy_trace_proofs::mlx_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/provider/policy_trace_proofs.rs::provider::policy_trace_proofs::mlx_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-metal"
+    ]
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::tests::policy_trace_proofs::candle_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
+    "source": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs::provider::tests::policy_trace_proofs::candle_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof; checked-in tiny Qwen4 checkpoint in crates/llm/testdata/qwen4/tiny with exported PEFT LoRA adapter and synthetic tiny 2-layer Qwen3.8 checkpoint",
+    "configuration_source": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs::provider::tests::policy_trace_proofs::candle_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cpu",
+    "configurations": {
+      "source-fixed-candle-cpu": {
+        "source_identity": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs::provider::tests::policy_trace_proofs::candle_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof/source-fixed-candle-cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs::provider::tests::policy_trace_proofs::candle_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "provider::tests::policy_trace_proofs::candle_cuda_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
+    "source": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs::provider::tests::policy_trace_proofs::candle_cuda_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof; checked-in tiny Qwen4 checkpoint in crates/llm/testdata/qwen4/tiny with exported PEFT LoRA adapter and synthetic tiny 2-layer Qwen3.8 checkpoint",
+    "configuration_source": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs::provider::tests::policy_trace_proofs::candle_cuda_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/provider/tests/policy_trace_proofs.rs::provider::tests::policy_trace_proofs::candle_cuda_policy_trace_qwen4_and_qwen38_filtered_multiturn_and_adapter_proof",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::qwen35::training::tests::qwen4_tiny_differentiable_parity_below_sparse_limit_mlx",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_differentiable_parity_below_sparse_limit_mlx; checked-in tiny Qwen4 checkpoint and HF reference in crates/llm/testdata/qwen4 (S=12 below sparse limit, all QwenLoraProjection::QWEN4 targets + central FD oracle + bf16 step)",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_differentiable_parity_below_sparse_limit_mlx",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_differentiable_parity_below_sparse_limit_mlx",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::qwen35::training::tests::qwen4_tiny_differentiable_parity_above_sparse_limit_mlx",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_differentiable_parity_above_sparse_limit_mlx; checked-in tiny Qwen4 checkpoint in crates/llm/testdata/qwen4/tiny (S=64 above sparse attention limit and sorted MoE dispatch, all QwenLoraProjection::QWEN4 targets + central FD oracle)",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_differentiable_parity_above_sparse_limit_mlx",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_tiny_differentiable_parity_above_sparse_limit_mlx",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::qwen35::training::tests::qwen38_micro_differentiable_parity_mlx",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen38_micro_differentiable_parity_mlx; checked-in Qwen3.8 micro reference in release/qwen38-lora-micro-reference.json (all_projections_rslora across QwenLoraProjection::ALL + central FD oracle)",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen38_micro_differentiable_parity_mlx",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen38_micro_differentiable_parity_mlx",
+      "requirements": []
+    },
+    "expected_devices": [
+      "mlx-cpu"
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "Pre-load admission refusal (64 GiB) and acceptance (128 GiB), checkpointed bf16 forward + masked CE loss + backward over QwenLoraProjection::QWEN4, measured base/active/peak/cache memory, finite grad norm, frozen base checksum parity, late static actual-FQN BODY, and runtime-stream device witness.",
+    "fqn": "models::qwen35::training::tests::qwen4_35b_a3b_bf16_training_memory_and_step_proof_mlx",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs",
+    "fixture_identity": "Product-pinned bf16 Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920 base snapshot (MLX_LLM_QWEN4_TRAINING_SNAPSHOT); verifies pre-load memory refusal/admission and per-layer gradient checkpointed bf16 LoRA training step within 128 GB Mac unified memory",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_35b_a3b_bf16_training_memory_and_step_proof_mlx",
+    "required_environment": [
+      "MLX_LLM_QWEN4_TRAINING_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "MLX_LLM_QWEN4_TRAIN_SEQ_LEN"
+    ],
+    "external_asset_environment": [
+      "MLX_LLM_QWEN4_TRAINING_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "MLX_LLM_QWEN4_TRAINING_SNAPSHOT",
+        "pin": "Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/training/tests.rs::models::qwen35::training::tests::qwen4_35b_a3b_bf16_training_memory_and_step_proof_mlx",
+      "requirements": [
+        {
+          "slot": "base-model-weight-collections",
+          "role": "model-weights",
+          "readers": [
+            "mlx-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::qwen35::training::supervised::tests::candle_supervised_lora_qwen4_and_qwen38_cancel_resume_and_serving_load_proof",
+    "source": "crates/llm/candle-llm/src/models/qwen35/training/supervised.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/models/qwen35/training/supervised.rs::models::qwen35::training::supervised::tests::candle_supervised_lora_qwen4_and_qwen38_cancel_resume_and_serving_load_proof; source-defined tiny Qwen4 MoE (crates/llm/testdata/qwen4/tiny) and tiny Qwen3.8 dense (release/qwen38-lora-micro-reference.json) 3-step masked supervised LoRA jobs, cooperative cancellation, cancelled-resume refusal, committed resume parity, frozen-base SHA-256 audit, clean PEFT export, and serving candle_llm::LlamaProvider::load + generate",
+    "configuration_source": "crates/llm/candle-llm/src/models/qwen35/training/supervised.rs::models::qwen35::training::supervised::tests::candle_supervised_lora_qwen4_and_qwen38_cancel_resume_and_serving_load_proof",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cpu",
+    "configurations": {
+      "source-fixed-candle-cpu": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/supervised.rs::models::qwen35::training::supervised::tests::candle_supervised_lora_qwen4_and_qwen38_cancel_resume_and_serving_load_proof/source-fixed-candle-cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      },
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/supervised.rs::models::qwen35::training::supervised::tests::candle_supervised_lora_qwen4_and_qwen38_cancel_resume_and_serving_load_proof/source-fixed-candle-cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls and expected refusal/cancel branches; no matrix/body rewriting."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/supervised.rs::models::qwen35::training::supervised::tests::candle_supervised_lora_qwen4_and_qwen38_cancel_resume_and_serving_load_proof",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::qwen35::training::supervised::tests::candle_cuda_qwen4_35b_a3b_bf16_supervised_lora_job_proof",
+    "source": "crates/llm/candle-llm/src/models/qwen35/training/supervised.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "product-pinned Hub snapshot staged into the runner Hub cache and bound by path: Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920 (QWEN4_35B_A3B_SNAPSHOT); verifies real 2-step masked supervised LoRA job, cancel + committed resume, clean PEFT export, frozen base invariance, VRAM telemetry, and serving candle_llm::LlamaProvider::load on CUDA",
+    "configuration_source": "crates/llm/candle-llm/src/models/qwen35/training/supervised.rs::models::qwen35::training::supervised::tests::candle_cuda_qwen4_35b_a3b_bf16_supervised_lora_job_proof",
+    "required_environment": [
+      "QWEN4_35B_A3B_SNAPSHOT"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary on Candle CUDA with real Qwen4-35B-A3B BF16 weights",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cuda",
+    "configurations": {
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/supervised.rs::models::qwen35::training::supervised::tests::candle_cuda_qwen4_35b_a3b_bf16_supervised_lora_job_proof/source-fixed-candle-cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including Qwen4-35B-A3B BF16 supervised LoRA job, cancel/committed resume, PEFT export, serving LlamaProvider::load, and VRAM telemetry.",
+        "required_work": [
+          "Entire selected source test body including Qwen4-35B-A3B BF16 supervised LoRA job, cancel/committed resume, PEFT export, serving LlamaProvider::load, and VRAM telemetry."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/supervised.rs::models::qwen35::training::supervised::tests::candle_cuda_qwen4_35b_a3b_bf16_supervised_lora_job_proof",
+      "requirements": [
+        {
+          "slot": "target-weights",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "hub_snapshots": [
+      {
+        "environment": "QWEN4_35B_A3B_SNAPSHOT",
+        "pin": "Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920"
+      }
+    ]
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::qwen35::training::supervised::tests::candle_cuda_qwen38_27b_bf16_supervised_lora_job_proof",
+    "source": "crates/llm/candle-llm/src/models/qwen35/training/supervised.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "product-pinned Hub snapshot staged into the runner Hub cache and bound by path: Qwen/Qwen3.8-27B@1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0 (QWEN38_27B_SNAPSHOT); verifies real 2-step masked supervised LoRA job, cancel + committed resume, clean PEFT export, frozen base invariance, VRAM telemetry, and serving candle_llm::LlamaProvider::load on CUDA",
+    "configuration_source": "crates/llm/candle-llm/src/models/qwen35/training/supervised.rs::models::qwen35::training::supervised::tests::candle_cuda_qwen38_27b_bf16_supervised_lora_job_proof",
+    "required_environment": [
+      "QWEN38_27B_SNAPSHOT"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary on Candle CUDA with real Qwen3.8-27B BF16 weights",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cuda",
+    "configurations": {
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/supervised.rs::models::qwen35::training::supervised::tests::candle_cuda_qwen38_27b_bf16_supervised_lora_job_proof/source-fixed-candle-cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including Qwen3.8-27B BF16 supervised LoRA job, cancel/committed resume, PEFT export, serving LlamaProvider::load, and VRAM telemetry.",
+        "required_work": [
+          "Entire selected source test body including Qwen3.8-27B BF16 supervised LoRA job, cancel/committed resume, PEFT export, serving LlamaProvider::load, and VRAM telemetry."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/supervised.rs::models::qwen35::training::supervised::tests::candle_cuda_qwen38_27b_bf16_supervised_lora_job_proof",
+      "requirements": [
+        {
+          "slot": "target-weights",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "hub_snapshots": [
+      {
+        "environment": "QWEN38_27B_SNAPSHOT",
+        "pin": "Qwen/Qwen3.8-27B@1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"
+      }
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::qwen35::training::supervised::tests::mlx_supervised_lora_qwen4_and_qwen38_cancel_resume_and_serving_load_proof",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/training/supervised.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/models/qwen35/training/supervised.rs::models::qwen35::training::supervised::tests::mlx_supervised_lora_qwen4_and_qwen38_cancel_resume_and_serving_load_proof; source-defined tiny Qwen4 MoE (crates/llm/testdata/qwen4/tiny) and tiny Qwen3.8 dense (release/qwen38-lora-micro-reference.json) 3-step masked supervised LoRA jobs, cooperative cancellation, cancelled-resume refusal, committed resume parity, frozen-base SHA-256 audit, clean PEFT export, and serving mlx_llm::LlamaProvider::load + generate",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/training/supervised.rs::models::qwen35::training::supervised::tests::mlx_supervised_lora_qwen4_and_qwen38_cancel_resume_and_serving_load_proof",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/training/supervised.rs::models::qwen35::training::supervised::tests::mlx_supervised_lora_qwen4_and_qwen38_cancel_resume_and_serving_load_proof",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "output_contract": "Pre-load admission, 2-step masked bf16 supervised LoRA job + cancel/committed resume + clean PEFT export + serving mlx_llm::LlamaProvider::load on Qwen4-35B-A3B, measured memory telemetry, frozen base invariance, late static actual-FQN BODY, and runtime-stream device witness.",
+    "fqn": "models::qwen35::training::supervised::tests::mlx_qwen4_35b_a3b_bf16_supervised_lora_job_proof",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/training/supervised.rs",
+    "fixture_identity": "Product-pinned bf16 Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920 base snapshot (QWEN4_35B_A3B_SNAPSHOT); verifies real 2-step masked supervised LoRA job, cancel + committed resume, clean PEFT export, frozen base invariance, memory telemetry, and serving mlx_llm::LlamaProvider::load",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/training/supervised.rs::models::qwen35::training::supervised::tests::mlx_qwen4_35b_a3b_bf16_supervised_lora_job_proof",
+    "required_environment": [
+      "QWEN4_35B_A3B_SNAPSHOT"
+    ],
+    "external_asset_environment": [
+      "QWEN4_35B_A3B_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "QWEN4_35B_A3B_SNAPSHOT",
+        "pin": "Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/training/supervised.rs::models::qwen35::training::supervised::tests::mlx_qwen4_35b_a3b_bf16_supervised_lora_job_proof",
+      "requirements": [
+        {
+          "slot": "base-model-weight-collections",
+          "role": "model-weights",
+          "readers": [
+            "mlx-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "output_contract": "Pre-load admission, 2-step masked bf16 supervised LoRA job + cancel/committed resume + clean PEFT export + serving mlx_llm::LlamaProvider::load on Qwen3.8-27B, measured memory telemetry, frozen base invariance, late static actual-FQN BODY, and runtime-stream device witness.",
+    "fqn": "models::qwen35::training::supervised::tests::mlx_qwen38_27b_bf16_supervised_lora_job_proof",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/training/supervised.rs",
+    "fixture_identity": "Product-pinned bf16 Qwen/Qwen3.8-27B@1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0 base snapshot (QWEN38_27B_SNAPSHOT); verifies real 2-step masked supervised LoRA job, cancel + committed resume, clean PEFT export, frozen base invariance, memory telemetry, and serving mlx_llm::LlamaProvider::load",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/training/supervised.rs::models::qwen35::training::supervised::tests::mlx_qwen38_27b_bf16_supervised_lora_job_proof",
+    "required_environment": [
+      "QWEN38_27B_SNAPSHOT"
+    ],
+    "external_asset_environment": [
+      "QWEN38_27B_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "QWEN38_27B_SNAPSHOT",
+        "pin": "Qwen/Qwen3.8-27B@1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/training/supervised.rs::models::qwen35::training::supervised::tests::mlx_qwen38_27b_bf16_supervised_lora_job_proof",
+      "requirements": [
+        {
+          "slot": "base-model-weight-collections",
+          "role": "model-weights",
+          "readers": [
+            "mlx-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::qwen35::training::grpo::tests::candle_grpo_reference_parity_and_closed_loop_qwen4_qwen38_proof",
+    "source": "crates/llm/candle-llm/src/models/qwen35/training/grpo.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/models/qwen35/training/grpo.rs::models::qwen35::training::grpo::tests::candle_grpo_reference_parity_and_closed_loop_qwen4_qwen38_proof; source-defined tiny Qwen4 MoE (crates/llm/testdata/qwen4/tiny) and tiny Qwen3.8 dense (release/qwen38-lora-micro-reference.json) GRPO advantage/loss/update parity, stale/mixed/incomplete/bad-outcome refusals, flat-reward no-update, committed policy+optimizer+RNG resume, and fresh closed-loop DevWorks GRPO with clean PEFT export and serving candle_llm::LlamaProvider::load + generate",
+    "configuration_source": "crates/llm/candle-llm/src/models/qwen35/training/grpo.rs::models::qwen35::training::grpo::tests::candle_grpo_reference_parity_and_closed_loop_qwen4_qwen38_proof",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cpu",
+    "configurations": {
+      "source-fixed-candle-cpu": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/grpo.rs::models::qwen35::training::grpo::tests::candle_grpo_reference_parity_and_closed_loop_qwen4_qwen38_proof/source-fixed-candle-cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls, expected refusal/flat-reward/cancel/resume branches, and closed-loop serving load; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls, expected refusal/flat-reward/cancel/resume branches, and closed-loop serving load; no matrix/body rewriting."
+        ]
+      },
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/grpo.rs::models::qwen35::training::grpo::tests::candle_grpo_reference_parity_and_closed_loop_qwen4_qwen38_proof/source-fixed-candle-cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including all source assertions/controls, expected refusal/flat-reward/cancel/resume branches, and closed-loop serving load; no matrix/body rewriting.",
+        "required_work": [
+          "Entire selected source test body including all source assertions/controls, expected refusal/flat-reward/cancel/resume branches, and closed-loop serving load; no matrix/body rewriting."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/grpo.rs::models::qwen35::training::grpo::tests::candle_grpo_reference_parity_and_closed_loop_qwen4_qwen38_proof",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::qwen35::training::grpo::tests::candle_cuda_qwen4_35b_a3b_bf16_closed_loop_devworks_grpo_proof",
+    "source": "crates/llm/candle-llm/src/models/qwen35/training/grpo.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "product-pinned Hub snapshot staged into the runner Hub cache and bound by path: Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920 (QWEN4_35B_A3B_SNAPSHOT); verifies fresh closed-loop DevWorks GRPO sampling, independent throwaway-workspace grading, native Candle CUDA checkpointed GRPO update, frozen base invariance, clean PEFT export, serving candle_llm::LlamaProvider::load + generate on CUDA, and VRAM/sampling/reward provenance",
+    "configuration_source": "crates/llm/candle-llm/src/models/qwen35/training/grpo.rs::models::qwen35::training::grpo::tests::candle_cuda_qwen4_35b_a3b_bf16_closed_loop_devworks_grpo_proof",
+    "required_environment": [
+      "QWEN4_35B_A3B_SNAPSHOT"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary on Candle CUDA with real Qwen4-35B-A3B BF16 weights",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "source-fixed-candle-cuda",
+    "configurations": {
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/grpo.rs::models::qwen35::training::grpo::tests::candle_cuda_qwen4_35b_a3b_bf16_closed_loop_devworks_grpo_proof/source-fixed-candle-cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including fresh Qwen4-35B-A3B closed-loop DevWorks GRPO rollout sampling, throwaway-workspace grading, native CUDA GRPO update, clean PEFT export, serving LlamaProvider::load + generate, and VRAM/sampling/reward provenance.",
+        "required_work": [
+          "Entire selected source test body including fresh Qwen4-35B-A3B closed-loop DevWorks GRPO rollout sampling, throwaway-workspace grading, native CUDA GRPO update, clean PEFT export, serving LlamaProvider::load + generate, and VRAM/sampling/reward provenance."
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/src/models/qwen35/training/grpo.rs::models::qwen35::training::grpo::tests::candle_cuda_qwen4_35b_a3b_bf16_closed_loop_devworks_grpo_proof",
+      "requirements": [
+        {
+          "slot": "target-weights",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "hub_snapshots": [
+      {
+        "environment": "QWEN4_35B_A3B_SNAPSHOT",
+        "pin": "Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920"
+      }
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "models::qwen35::training::grpo::tests::mlx_grpo_reference_parity_and_closed_loop_qwen4_qwen38_proof",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/training/grpo.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/models/qwen35/training/grpo.rs::models::qwen35::training::grpo::tests::mlx_grpo_reference_parity_and_closed_loop_qwen4_qwen38_proof; source-defined tiny Qwen4 MoE (crates/llm/testdata/qwen4/tiny) and tiny Qwen3.8 dense (release/qwen38-lora-micro-reference.json) GRPO advantage/loss/update parity, stale/mixed/incomplete/bad-outcome refusals, flat-reward no-update, committed policy+optimizer+RNG resume, and fresh closed-loop DevWorks GRPO with clean PEFT export and serving mlx_llm::LlamaProvider::load + generate",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/training/grpo.rs::models::qwen35::training::grpo::tests::mlx_grpo_reference_parity_and_closed_loop_qwen4_qwen38_proof",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/training/grpo.rs::models::qwen35::training::grpo::tests::mlx_grpo_reference_parity_and_closed_loop_qwen4_qwen38_proof",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "output_contract": "Fresh closed-loop DevWorks GRPO rollout sampling, throwaway-workspace grading, pre-load admission, native MLX bf16 checkpointed GRPO update, clean PEFT export, serving mlx_llm::LlamaProvider::load + generate on Qwen4-35B-A3B, measured memory/sampling/reward provenance, frozen base invariance, late static actual-FQN BODY, and runtime-stream device witness.",
+    "fqn": "models::qwen35::training::grpo::tests::mlx_qwen4_35b_a3b_bf16_closed_loop_devworks_grpo_proof",
+    "source": "crates/llm/mlx-llm/src/models/qwen35/training/grpo.rs",
+    "fixture_identity": "Product-pinned bf16 Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920 base snapshot (QWEN4_35B_A3B_SNAPSHOT); verifies fresh closed-loop DevWorks GRPO rollout sampling, throwaway-workspace grading, native MLX bf16 checkpointed GRPO update, frozen base invariance, clean PEFT export, serving mlx_llm::LlamaProvider::load + generate, and resource/sampling/reward provenance",
+    "configuration_source": "crates/llm/mlx-llm/src/models/qwen35/training/grpo.rs::models::qwen35::training::grpo::tests::mlx_qwen4_35b_a3b_bf16_closed_loop_devworks_grpo_proof",
+    "required_environment": [
+      "QWEN4_35B_A3B_SNAPSHOT"
+    ],
+    "external_asset_environment": [
+      "QWEN4_35B_A3B_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "QWEN4_35B_A3B_SNAPSHOT",
+        "pin": "Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/mlx-llm/src/models/qwen35/training/grpo.rs::models::qwen35::training::grpo::tests::mlx_qwen4_35b_a3b_bf16_closed_loop_devworks_grpo_proof",
+      "requirements": [
+        {
+          "slot": "base-model-weight-collections",
+          "role": "model-weights",
+          "readers": [
+            "mlx-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "mlx-llm",
+    "target": "mlx_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "fqn": "provider::tests::sequence_logits_streams_long_text_rows_without_materializing_full_vocab_matrix",
+    "source": "crates/llm/mlx-llm/src/provider/tests.rs",
+    "fixture_identity": "crates/llm/mlx-llm/src/provider/tests.rs::provider::tests::sequence_logits_streams_long_text_rows_without_materializing_full_vocab_matrix; synthetic Qwen3.5 VLM provider streaming >640 text-only sequence_logits rows across prefill chunks with single-step decode parity",
+    "configuration_source": "crates/llm/mlx-llm/src/provider/tests.rs::provider::tests::sequence_logits_streams_long_text_rows_without_materializing_full_vocab_matrix",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/src/provider/tests.rs::provider::tests::sequence_logits_streams_long_text_rows_without_materializing_full_vocab_matrix",
       "requirements": []
     }
   }

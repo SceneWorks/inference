@@ -492,6 +492,9 @@ pub(crate) fn note_gdn(plan: std::result::Result<(), GdnRefusal>) {
 /// `gdn_qkv`, `gdn_gates`) on `x`: a `BF16` tensor on a CUDA device whose kernels compile. They
 /// are bit-identical to the op chains they replace, so this is a pure speed choice.
 pub(crate) fn plan_fused_prep(x: &Tensor) -> std::result::Result<(), GdnRefusal> {
+    if candle_layers::op_mode::should_use_composable(x) {
+        return Err(GdnRefusal::Disabled);
+    }
     #[cfg(test)]
     if FORCE_UNFUSED_PREP.with(std::cell::Cell::get) {
         return Err(GdnRefusal::Disabled);
@@ -517,6 +520,9 @@ fn plan_fused_step(q: &Tensor, ssm: &Tensor, g: &Tensor) -> std::result::Result<
 }
 
 fn plan_fused_step_dtypes(q: &Tensor, dtypes_ok: bool) -> std::result::Result<(), GdnRefusal> {
+    if candle_layers::op_mode::should_use_composable(q) {
+        return Err(GdnRefusal::Disabled);
+    }
     #[cfg(test)]
     if FORCE_PER_TOKEN.with(std::cell::Cell::get) {
         return Err(GdnRefusal::Disabled);

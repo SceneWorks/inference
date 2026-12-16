@@ -43,7 +43,8 @@ impl Usage {
 }
 
 /// Why generation stopped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FinishReason {
     /// A stop / EOS token (or a stop string) ended generation.
     Stop,
@@ -96,6 +97,111 @@ pub enum StreamEvent {
     },
 }
 
+/// Native policy sampling trace captured during one model generation turn (`SW-7298`).
+///
+/// Every token drawn from the policy (including a terminating EOS/stop token when generation stops
+/// on a stop token) is recorded with its exact `ln P_processed(sampled_token_id)` computed from
+/// the identical post-constraint / post-penalty / post-temperature / post-top-k / post-top-p
+/// distribution used to sample that token.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PolicySampleTrace {
+    /// Exact rendered (and multimodal-expanded, when applicable) prompt token IDs fed to prefill.
+    pub prompt_token_ids: Vec<u32>,
+    /// Exact policy-sampled token IDs in draw order (including any sampled terminating stop token).
+    pub sampled_token_ids: Vec<u32>,
+    /// Exact `ln P_processed(sampled_token_id)` for each sampled token (finite and `<= 0.0`).
+    pub processed_logprobs: Vec<f32>,
+    /// Exact post-filter sampling support parameters matching `processed_logprobs`.
+    pub sampling_support: crate::training::SamplingSupport,
+    /// Per-token training action mask: `0` for every prompt / context / tool-output token, `1` for
+    /// every policy-sampled token. Exact length `prompt_token_ids.len() + sampled_token_ids.len()`.
+    pub action_mask: Vec<u8>,
+    /// Policy identity observed by the provider (base repo/revision/config digest, active adapter
+    /// digest, tokenizer/template identity, policy version), when available and valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_identity: Option<crate::training::PolicyIdentity>,
+    /// Rollout metadata context copied from [`TextLlmRequest::policy_trace_context`](crate::TextLlmRequest::policy_trace_context).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_context: Option<crate::request::PolicyTraceContext>,
+    /// Why generation stopped.
+    pub finish_reason: FinishReason,
+}
+
+impl PolicySampleTrace {
+    /// Convert this captured trace into a validated `devworks.rollout_interchange.v1`
+    /// [`RolloutTurn`](crate::training::RolloutTurn).
+    ///
+    /// Fail-closed validation:
+    /// - Refuses if [`policy_identity`](Self::policy_identity) is missing (`None`) or fails
+    ///   [`PolicyIdentity::validate`](crate::training::PolicyIdentity::validate).
+    /// - When `expected_policy` is `Some`, refuses any mismatch in base family/repo/revision/config,
+    ///   adapter digest, tokenizer/chat template identity, or policy version.
+    /// - Runs full [`RolloutTurn::validate`](crate::training::RolloutTurn::validate), refusing
+    ///   missing required sampling observations, non-finite/positive logprobs, mismatched lengths,
+    ///   non-zero prompt action masks, or invalid sampling support / tool receipts.
+    pub fn to_rollout_turn(
+        &self,
+        turn_index: u32,
+        context_epoch: u32,
+        attempt_id: impl Into<String>,
+        tool_receipts: Vec<crate::training::ToolReceiptRef>,
+        expected_policy: Option<&crate::training::PolicyIdentity>,
+    ) -> std::result::Result<crate::training::RolloutTurn, crate::training::TrainingContractError>
+    {
+        let policy = self.policy_identity.as_ref().ok_or_else(|| {
+            crate::training::TrainingContractError::InvalidField {
+                field: "policy_trace.policy_identity".to_string(),
+                reason: "missing policy_identity observation; cannot emit trainable RolloutTurn"
+                    .to_string(),
+            }
+        })?;
+        policy.validate()?;
+        if let Some(expected) = expected_policy {
+            expected.validate()?;
+            policy.check_compatible(expected)?;
+        }
+        let turn = crate::training::RolloutTurn {
+            turn_index,
+            context_epoch,
+            attempt_id: attempt_id.into(),
+            policy_version: policy.policy_version.clone(),
+            prompt_token_ids: self.prompt_token_ids.clone(),
+            sampled_token_ids: self.sampled_token_ids.clone(),
+            processed_logprobs: self.processed_logprobs.clone(),
+            sampling_support: self.sampling_support.clone(),
+            action_mask: self.action_mask.clone(),
+            tool_receipts,
+            finish_reason: self.finish_reason,
+        };
+        turn.validate(&policy.policy_version)?;
+        Ok(turn)
+    }
+
+    /// Convenience wrapper over [`Self::to_rollout_turn`] reading `turn_index`, `context_epoch`,
+    /// `attempt_id`, and `tool_receipts` from [`Self::trace_context`]. Refuses if `trace_context`
+    /// is missing or has an empty `attempt_id`.
+    pub fn to_rollout_turn_from_context(
+        &self,
+        expected_policy: Option<&crate::training::PolicyIdentity>,
+    ) -> std::result::Result<crate::training::RolloutTurn, crate::training::TrainingContractError>
+    {
+        let ctx = self.trace_context.as_ref().ok_or_else(|| {
+            crate::training::TrainingContractError::InvalidField {
+                field: "policy_trace.trace_context".to_string(),
+                reason: "missing policy_trace_context on captured PolicySampleTrace".to_string(),
+            }
+        })?;
+        let attempt_id = ctx.attempt_id.as_deref().unwrap_or("");
+        self.to_rollout_turn(
+            ctx.turn_index,
+            ctx.context_epoch,
+            attempt_id,
+            ctx.tool_receipts.clone(),
+            expected_policy,
+        )
+    }
+}
+
 /// The result of a generation (also recoverable by accumulating [`StreamEvent::Token`] text).
 ///
 /// Not `Eq` (only `PartialEq`): a [`tool_calls`](Self::tool_calls) argument is a `serde_json::Value`,
@@ -133,6 +239,9 @@ pub struct TextLlmOutput {
     pub kv_cache: Option<crate::kv_compression::KvCacheReport>,
     /// Why generation stopped (`None` only on a default-constructed value).
     pub finish_reason: Option<FinishReason>,
+    /// Native RL policy sample trace when [`TextLlmRequest::capture_policy_trace`](crate::TextLlmRequest::capture_policy_trace)
+    /// was enabled; `None` on ordinary serving (`SW-7298`).
+    pub policy_trace: Option<PolicySampleTrace>,
 }
 
 #[cfg(test)]
