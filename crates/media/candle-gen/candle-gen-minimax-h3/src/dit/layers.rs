@@ -630,7 +630,7 @@ impl DitAttention {
         veda: Option<(&crate::veda::VedaRuntime, usize, usize)>,
         cancel: Option<&CancelFlag>,
     ) -> Result<Tensor> {
-        self.forward_pag(x, rope, veda, cancel, None)
+        self.forward_pag(x, rope, veda, cancel, None, None)
     }
 
     /// [`Self::forward_veda`] with optional Perturbed-Attention Guidance (PAG, SW-7175).
@@ -648,6 +648,7 @@ impl DitAttention {
         veda: Option<(&crate::veda::VedaRuntime, usize, usize)>,
         cancel: Option<&CancelFlag>,
         pag_prefix_len: Option<usize>,
+        protection: Option<&gen_core_h3::h3_protection::H3ProtectionAttentionLayout>,
     ) -> Result<Tensor> {
         let s = x.dims();
         if s.len() != 3 {
@@ -822,11 +823,19 @@ impl DitAttention {
         let kh = k.transpose(1, 2)?;
         let vh = v.transpose(1, 2)?;
         let scale = 1.0 / (d as f64).sqrt();
-        let out = match veda {
-            Some((runtime, layer, step)) => {
+        let out = match (protection, veda) {
+            (Some(_), Some(_)) => {
+                return Err(CandleError::Msg(
+                    "minimax-h3: active Veda cannot apply scene attention".into(),
+                ));
+            }
+            (Some(protection), None) => {
+                crate::protection::attention(&qh, &kh, &vh, scale, protection, cancel)?
+            }
+            (None, Some((runtime, layer, step))) => {
                 runtime.attention_with_cancel(layer, step, &qh, &kh, &vh, scale, cancel)?
             }
-            None => sdpa_planned(&qh, &kh, &vh, scale, cancel)?,
+            (None, None) => sdpa_planned(&qh, &kh, &vh, scale, cancel)?,
         };
 
         let out = out

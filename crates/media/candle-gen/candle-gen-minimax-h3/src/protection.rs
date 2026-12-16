@@ -1,0 +1,394 @@
+//! Bounded native attention for latent scene protection.
+
+use std::ops::Range;
+
+use candle_gen::attention::AttentionBudget;
+use candle_gen::candle_core::{DType, Tensor};
+use candle_gen::gen_core::CancelFlag;
+use candle_gen::{CandleError, Result};
+use gen_core_h3::h3_continuity::H3CarryPlan;
+use gen_core_h3::h3_protection::{
+    H3ProtectionAttentionLayout, H3ProtectionPlan, H3_PROTECTION_SCORE_ELEMENTS,
+};
+
+use crate::continuity::{replace_rows, RowReplacement};
+use crate::denoise::{JointStep, PackedLayout, RowClass};
+use crate::dit::rope::MmRopeTables;
+
+/// Ordinary query regions retain the standard dispatcher, including FlashAttention. Only the
+/// selected target queries need explicit probabilities. Their score tensor is query-chunked under
+/// the same budget as the native dense fallback.
+pub(crate) fn attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f64,
+    layout: &H3ProtectionAttentionLayout,
+    cancel: Option<&CancelFlag>,
+) -> Result<Tensor> {
+    if layout.balance == 1.0 {
+        return crate::nn::sdpa_planned(q, k, v, scale, cancel);
+    }
+    let (batch, heads, query_rows, _) = q.dims4()?;
+    let keys = k.dim(2)?;
+    let groups = AttentionGroups::new(layout, keys)?;
+    if layout.queries.is_empty() || layout.queries.end > query_rows {
+        return Err(CandleError::Msg(
+            "minimax-h3: invalid protection attention queries".into(),
+        ));
+    }
+    let cap = crate::nn::attention_budget()
+        .max_score_elements()
+        .min(H3_PROTECTION_SCORE_ELEMENTS as u64);
+    let per_head = batch
+        .checked_mul(keys)
+        .filter(|&row| row != 0)
+        .ok_or_else(|| {
+            CandleError::Msg("minimax-h3: invalid protection attention row size".into())
+        })?;
+    let head_chunk = heads.min((cap / per_head as u64) as usize);
+    if head_chunk == 0 {
+        return Err(CandleError::Msg(
+            "minimax-h3: device budget cannot fit one protection attention row".into(),
+        ));
+    }
+    let budget = AttentionBudget::from_score_elements(cap, false);
+    let mut output = Vec::new();
+    if layout.queries.start > 0 {
+        let rows = q.narrow(2, 0, layout.queries.start)?;
+        output.push(crate::nn::sdpa_planned(&rows, k, v, scale, cancel)?);
+    }
+
+    let heads = (0..heads)
+        .step_by(head_chunk)
+        .map(|head_start| {
+            let count = head_chunk.min(heads - head_start);
+            balanced_head_group(
+                (
+                    &q.narrow(1, head_start, count)?,
+                    &k.narrow(1, head_start, count)?,
+                    &v.narrow(1, head_start, count)?,
+                ),
+                scale,
+                layout,
+                &groups,
+                budget,
+                cancel,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    output.push(Tensor::cat(&heads, 1)?);
+    drop(heads);
+
+    if layout.queries.end < query_rows {
+        let rows = q.narrow(2, layout.queries.end, query_rows - layout.queries.end)?;
+        output.push(crate::nn::sdpa_planned(&rows, k, v, scale, cancel)?);
+    }
+    Ok(Tensor::cat(&output, 2)?)
+}
+
+fn balanced_head_group(
+    (q, k, v): (&Tensor, &Tensor, &Tensor),
+    scale: f64,
+    layout: &H3ProtectionAttentionLayout,
+    groups: &AttentionGroups,
+    budget: AttentionBudget,
+    cancel: Option<&CancelFlag>,
+) -> Result<Tensor> {
+    let (batch, heads, _, _) = q.dims4()?;
+    let (block, elements) = crate::nn::materializing_chunk_shape(
+        batch,
+        heads,
+        layout.queries.len(),
+        k.dim(2)?,
+        budget,
+    )?;
+    let k_transposed = k.transpose(2, 3)?.to_dtype(DType::F32)?;
+    let v = v.contiguous()?;
+    let mut chunks = Vec::new();
+    let mut start = layout.queries.start;
+    while start < layout.queries.end {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(CandleError::Canceled);
+        }
+        let count = (block as usize).min(layout.queries.end - start);
+        let probabilities = {
+            let rows = q.narrow(2, start, count)?.to_dtype(DType::F32)?;
+            candle_gen::candle_nn::ops::softmax_last_dim(&(rows.matmul(&k_transposed)? * scale)?)?
+        };
+        let adjusted = groups.redistribute(&probabilities, layout.balance)?;
+        drop(probabilities);
+        chunks.push(adjusted.to_dtype(v.dtype())?.matmul(&v)?);
+        start += count;
+    }
+    crate::nn::record_attention_execution(true, block, elements)?;
+    Ok(Tensor::cat(&chunks, 2)?)
+}
+
+struct AttentionGroups {
+    ordered: Vec<(Range<usize>, bool)>,
+    keys: usize,
+}
+
+impl AttentionGroups {
+    fn new(layout: &H3ProtectionAttentionLayout, keys: usize) -> Result<Self> {
+        let mut ordered = vec![(layout.motion_keys.clone(), false)];
+        ordered.extend(
+            layout
+                .front_keys
+                .iter()
+                .chain(&layout.trailing_keys)
+                .map(|range| (range.clone(), true)),
+        );
+        ordered.sort_unstable_by_key(|(range, _)| range.start);
+        if ordered.len() < 2
+            || ordered
+                .iter()
+                .any(|(range, _)| range.is_empty() || range.end > keys)
+            || ordered
+                .windows(2)
+                .any(|pair| pair[0].0.end > pair[1].0.start)
+        {
+            return Err(CandleError::Msg(
+                "minimax-h3: invalid protection attention key groups".into(),
+            ));
+        }
+        Ok(Self { ordered, keys })
+    }
+
+    /// Multiply the scene odds within the two groups while preserving their original combined
+    /// share. Entries outside both groups pass through unchanged.
+    fn redistribute(&self, probabilities: &Tensor, balance: f32) -> Result<Tensor> {
+        let mut scene = None::<Tensor>;
+        let mut motion = None::<Tensor>;
+        for (range, is_scene) in &self.ordered {
+            let mass = probabilities
+                .narrow(3, range.start, range.len())?
+                .sum_keepdim(3)?;
+            let group = if *is_scene { &mut scene } else { &mut motion };
+            *group = Some(match group.take() {
+                Some(prior) => (&prior + &mass)?,
+                None => mass,
+            });
+        }
+        let (scene, motion) = scene.zip(motion).ok_or_else(|| {
+            CandleError::Msg("minimax-h3: protection attention groups are missing".into())
+        })?;
+        let combined = (&scene + &motion)?;
+        let weighed = ((scene * f64::from(balance))? + motion)?;
+        // A row where both groups underflow to zero remains unmodified. Avoid 0/0 without
+        // introducing an epsilon into any positive eligible probability mass.
+        let denominator = (&weighed + weighed.eq(0f32)?.to_dtype(DType::F32)?)?;
+        let motion_factor = (&combined / &denominator)?;
+        let scene_factor = (&motion_factor * f64::from(balance))?;
+        let mut output = Vec::with_capacity(self.ordered.len() * 2 + 1);
+        let mut start = 0;
+        for (range, is_scene) in &self.ordered {
+            if start < range.start {
+                output.push(probabilities.narrow(3, start, range.start - start)?);
+            }
+            let values = probabilities.narrow(3, range.start, range.len())?;
+            output.push(values.broadcast_mul(if *is_scene {
+                &scene_factor
+            } else {
+                &motion_factor
+            })?);
+            start = range.end;
+        }
+        if start < self.keys {
+            output.push(probabilities.narrow(3, start, self.keys - start)?);
+        }
+        Ok(Tensor::cat(&output, 3)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use candle_gen::candle_core::Device;
+
+    use super::*;
+
+    #[test]
+    fn protection_preserves_unrelated_key_probabilities_and_redistributes_scene_motion_mass() {
+        let groups = AttentionGroups {
+            ordered: vec![(1..2, true), (2..4, false), (5..6, true)],
+            keys: 6,
+        };
+        let input = [0.1f32, 0.1, 0.1, 0.3, 0.3, 0.1];
+        let input = Tensor::from_slice(&input, (1, 1, 1, 6), &Device::Cpu).unwrap();
+        // Scene share 0.2 and motion 0.4. Balance 2 makes the shares 0.3 each while
+        // maintaining the original distribution within each group.
+        let expected = [0.1f32, 0.15, 0.075, 0.225, 0.3, 0.15];
+        let result = groups
+            .redistribute(&input, 2.0)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert_eq!(result[0].to_bits(), expected[0].to_bits());
+        assert_eq!(result[4].to_bits(), expected[4].to_bits());
+        for (actual, expected) in result.into_iter().zip(expected) {
+            assert!((actual - expected).abs() <= 2.0 * f32::EPSILON);
+        }
+    }
+}
+
+pub(crate) struct TrailingScene {
+    pub(crate) layout: PackedLayout,
+    pub(crate) tables: MmRopeTables,
+    rows: Tensor,
+}
+
+/// Request-local native tensors and layout for temporary changes to the DiT inputs. The solver
+/// continues to own the original trajectory and restores the genuine held rows after every step.
+pub(crate) struct JointProtection {
+    plan: H3ProtectionPlan,
+    initial_video: Tensor,
+    motion: Range<usize>,
+    front: Option<Tensor>,
+    pub(crate) trailing: Option<TrailingScene>,
+    video_sigmas: Vec<f32>,
+}
+
+pub(crate) struct ProtectedStep {
+    pub(crate) video: Tensor,
+    pub(crate) classes: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ProtectionAttention<'a> {
+    pub(crate) plan: &'a H3ProtectionPlan,
+    pub(crate) step: usize,
+    pub(crate) first_video: usize,
+    pub(crate) trailing_start: Option<usize>,
+}
+
+impl JointProtection {
+    pub(crate) fn new(
+        plan: &H3CarryPlan,
+        layout: &PackedLayout,
+        initial_video: &Tensor,
+        video_sigmas: &[f32],
+        build_tables: impl FnOnce(&Tensor) -> Result<MmRopeTables>,
+    ) -> Result<Option<Self>> {
+        let Some(protection) = plan.protection() else {
+            return Ok(None);
+        };
+        let plane = layout.rows_per_frame();
+        let features = initial_video.dim(2)?;
+        let upload = |values: &[f32]| {
+            Tensor::from_slice(values, (1, plane, features), initial_video.device())
+        };
+        let front = protection.front(usize::MAX).map(upload).transpose()?;
+        let trailing = protection
+            .trailing(usize::MAX)
+            .map(|values| -> Result<_> {
+                let layout = layout.with_trailing_scene()?;
+                let tables = build_tables(layout.position_ids())?;
+                Ok(TrailingScene {
+                    layout,
+                    tables,
+                    rows: upload(values)?,
+                })
+            })
+            .transpose()?;
+        Ok(Some(Self {
+            plan: protection.clone(),
+            initial_video: initial_video.clone(),
+            motion: plan
+                .video_holds()
+                .first()
+                .map_or(0..0, |hold| hold.target.clone()),
+            front,
+            trailing,
+            video_sigmas: video_sigmas.to_vec(),
+        }))
+    }
+
+    pub(crate) fn trailing_at(&self, step: usize) -> Option<&TrailingScene> {
+        self.trailing
+            .as_ref()
+            .filter(|_| self.plan.trailing(step).is_some())
+    }
+
+    pub(crate) fn attention_at<'a>(
+        &'a self,
+        index: usize,
+        original: &PackedLayout,
+        trailing: Option<&TrailingScene>,
+    ) -> ProtectionAttention<'a> {
+        ProtectionAttention {
+            plan: &self.plan,
+            step: index,
+            first_video: original.generated_video_rows()[0] as usize,
+            trailing_start: trailing.map(|_| original.seq_len()),
+        }
+    }
+
+    pub(crate) fn prepare_step(
+        &self,
+        step: &JointStep<'_>,
+        layout: &PackedLayout,
+        trailing: Option<&TrailingScene>,
+    ) -> Result<ProtectedStep> {
+        let plane = layout.rows_per_frame();
+        let prefix = layout.num_condition_video_rows();
+        let first_video = layout.generated_video_rows()[0] as usize;
+        let front = self
+            .front
+            .as_ref()
+            .filter(|_| self.plan.front(step.index).is_some());
+        let mut classes = layout.row_classes().to_vec();
+        let mut replacements = Vec::with_capacity(2);
+        if let Some(front) = front {
+            replacements.push(RowReplacement {
+                target: prefix..prefix + plane,
+                values: front.clone(),
+            });
+            classes[first_video..first_video + plane].fill(RowClass::ConditionAudio as u32);
+        }
+
+        // Each weight is computed on the temporal lattice and broadcast over its spatial rows.
+        // The replacement is evaluated from the clean carried state and the original sampled noise,
+        // so no previous approximation or scene replacement leaks into the sampler's boundary.
+        let start = self.motion.start.max(usize::from(front.is_some()));
+        let sigma = self.video_sigmas[step.index];
+        let weights: Vec<_> = (start..self.motion.end)
+            .map(|time| {
+                self.plan
+                    .context_noise_weight(time - self.motion.start, sigma)
+            })
+            .collect();
+        if weights.iter().any(|&weight| weight > 0.0) {
+            for (offset, &weight) in weights.iter().enumerate() {
+                if weight > 0.0 {
+                    let packed = first_video + (start + offset) * plane;
+                    classes[packed..packed + plane].fill(RowClass::Video as u32);
+                }
+            }
+            let start = prefix + start * plane;
+            let count = weights.len() * plane;
+            let features = step.video_rows.dim(2)?;
+            let shape = (1, weights.len(), plane, features);
+            let clean = step.video_rows.narrow(1, start, count)?.reshape(shape)?;
+            let noise = self.initial_video.narrow(1, start, count)?.reshape(shape)?;
+            let weights = Tensor::from_vec(weights, (1, shape.1, 1, 1), clean.device())?;
+            let mixed = (&clean + (&noise - &clean)?.broadcast_mul(&weights)?)?;
+            let nonzero = weights.gt(0f32)?.broadcast_as(shape)?;
+            let values = nonzero
+                .where_cond(&mixed, &clean)?
+                .reshape((1, count, features))?;
+            replacements.push(RowReplacement {
+                target: start..start + count,
+                values,
+            });
+        }
+        let video = replace_rows(
+            step.video_rows,
+            &replacements,
+            trailing.map(|scene| &scene.rows),
+        )?;
+        Ok(ProtectedStep { video, classes })
+    }
+}
