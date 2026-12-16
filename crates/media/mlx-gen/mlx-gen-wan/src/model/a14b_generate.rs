@@ -420,6 +420,13 @@ impl Wan14b {
             seq_len(lat, cfg.patch_size),
             cfg.dim,
             true,
+            crate::nag::denoise_nag_workspace_bytes(
+                &self.descriptor,
+                req,
+                width,
+                height,
+                frames + trim_out,
+            )?,
         )?;
 
         // --- Stage 1: UMT5 text encode (loaded → used → freed) ---

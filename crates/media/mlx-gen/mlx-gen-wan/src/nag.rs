@@ -35,6 +35,29 @@ pub fn vace_fun_nag_capability() -> gen_core::NagCapability {
     gen_core_family::wan_nag::wan_vace_fun_nag_capability()
 }
 
+/// The extra denoise bytes an active NAG request needs on a Wan route: the route's declared
+/// workspace (the negative text K/V every block keeps, the packed branch outputs and the reducer)
+/// at the canvas and generated clip length the denoise runs. 0 without active NAG. The fit gate
+/// ([`crate::pipeline::preflight_denoise_memory_guard`]) and the admission estimate add it to the
+/// NAG-off denoise peak, so a guided request is priced before any weight loads.
+pub(crate) fn denoise_nag_workspace_bytes(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+    width: u32,
+    height: u32,
+    generated_frames: usize,
+) -> gen_core::Result<u64> {
+    let frames = u32::try_from(generated_frames).unwrap_or(u32::MAX);
+    Ok(gen_core::nag_request_workspace_bytes(
+        &descriptor.capabilities,
+        req,
+        gen_core::NagRequestShape::of(req)
+            .with_canvas(width, height)
+            .with_frames(frames),
+    )?
+    .unwrap_or(0))
+}
+
 /// The NAG receipt of a finished Wan render: the resolved controls and the executed steps.
 pub(crate) fn nag_execution_report(
     descriptor: &ModelDescriptor,

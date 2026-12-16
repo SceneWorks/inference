@@ -152,7 +152,7 @@ impl Wan {
         // --- Resolve request knobs against config defaults ---
         let vae = Ti2vProviderVae::VAE_TILING;
         let VideoDimensions {
-            frames: _,
+            frames,
             trim_out,
             width,
             height,
@@ -210,6 +210,13 @@ impl Wan {
             seq_len(lat, cfg.patch_size),
             cfg.dim,
             !cfg_disabled,
+            crate::nag::denoise_nag_workspace_bytes(
+                &self.descriptor,
+                req,
+                width,
+                height,
+                frames + trim_out,
+            )?,
         )?;
 
         // sc-4998 — pick the memory-budgeted z48 vae22 decode tiling now, so an over-budget decode

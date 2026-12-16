@@ -797,6 +797,7 @@ impl WanVace {
             vace_denoise_tokens(&self.config, req)?,
             base.dim,
             false,
+            vace_nag_workspace_bytes(&self.descriptor, &self.config, req)?,
         )?;
 
         // Single-expert guidance: a scalar request `guidance` overrides the config; CFG off ⇒ ≤ 1.0.
@@ -1499,6 +1500,7 @@ impl WanVaceFun {
             vace_denoise_tokens(&self.config, req)?,
             base.dim,
             false,
+            vace_nag_workspace_bytes(&self.descriptor, &self.config, req)?,
         )?;
 
         // A scalar request `guidance` overrides both experts; otherwise the config (low, high) pair.
@@ -1787,6 +1789,29 @@ fn validate_vace_clip(
 /// SC-20686 estimate-plus-reserve admission: the [`crate::model::DenoiseFacts`] the two VACE
 /// routes' generate-time fit gates price for `req` (single expert, or the MoE residency of the
 /// dual-expert VACE-Fun), from the load spec, the snapshot headers and the request alone.
+/// The VACE denoise geometry: the aligned canvas and the control clip's frame count (one frame
+/// without a clip), shared by the fit gate's NAG workspace and the admission estimate.
+fn vace_denoise_geometry(config: &WanVaceConfig, req: &GenerationRequest) -> (u32, u32, usize) {
+    let base = &config.base;
+    (
+        align_dim(req.width, base.patch_size.2, VAE_S),
+        align_dim(req.height, base.patch_size.1, VAE_S),
+        req.control_clip().map(|c| c.frames.len()).unwrap_or(1),
+    )
+}
+
+/// An active NAG request's declared workspace on a VACE route (SW-7522), at its denoise geometry.
+fn vace_nag_workspace_bytes(
+    descriptor: &ModelDescriptor,
+    config: &WanVaceConfig,
+    req: &GenerationRequest,
+) -> Result<u64> {
+    let (width, height, frames) = vace_denoise_geometry(config, req);
+    Ok(crate::nag::denoise_nag_workspace_bytes(
+        descriptor, req, width, height, frames,
+    )?)
+}
+
 pub(crate) fn vace_denoise_facts(
     route: &str,
     spec: &LoadSpec,
@@ -1824,7 +1849,14 @@ pub(crate) fn vace_denoise_facts(
         }
     };
     let base = &config.base;
-    let frames = req.control_clip().map(|c| c.frames.len()).unwrap_or(1);
+    let (width, height, frames) = vace_denoise_geometry(&config, req);
+    let descriptor = if route == MODEL_ID_VACE {
+        descriptor_vace()
+    } else {
+        descriptor_vace_fun()
+    };
+    let nag_workspace_bytes =
+        crate::nag::denoise_nag_workspace_bytes(&descriptor, req, width, height, frames)?;
     // A load-time quantization (the product's forced Q4 on VACE-Fun) builds each expert dense
     // first; its bf16 surface is live beside the packs while they materialize.
     let load_transient_bytes = if spec.quantize.is_none() {
@@ -1847,8 +1879,9 @@ pub(crate) fn vace_denoise_facts(
         dim: base.dim,
         // VACE CFG runs cond/uncond as two sequential B=1 forwards (vace.rs F-073).
         cfg_batched: false,
-        width: align_dim(req.width, base.patch_size.2, VAE_S),
-        height: align_dim(req.height, base.patch_size.1, VAE_S),
+        nag_workspace_bytes,
+        width,
+        height,
         frames: u32::try_from(frames)
             .map_err(|_| Error::Msg(format!("{route}: frame count overflows")))?,
     })
