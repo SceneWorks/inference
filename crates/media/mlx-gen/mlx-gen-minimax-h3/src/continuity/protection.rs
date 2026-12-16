@@ -1,6 +1,6 @@
 //! Model-call-only H3 scene conditions. The native solver state stays on the ordinary layout.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 
 use gen_core_h3::h3_continuity::H3CarryPlan;
 use gen_core_h3::h3_protection::H3ProtectionPlan;
@@ -19,11 +19,21 @@ struct TrailingScene {
     tables: MmRopeTables,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(crate) struct ProtectionExecution {
-    pub(crate) front_evaluations: usize,
-    pub(crate) trailing_evaluations: usize,
-    pub(crate) noised_evaluations: usize,
+    pub(crate) front_steps: Vec<usize>,
+    pub(crate) trailing_steps: Vec<usize>,
+    pub(crate) noised_steps: Vec<usize>,
+    pub(crate) balanced_layers_by_step: Vec<Vec<usize>>,
+}
+
+impl ProtectionExecution {
+    pub(crate) fn new(steps: usize) -> Self {
+        Self {
+            balanced_layers_by_step: vec![Vec::new(); steps],
+            ..Self::default()
+        }
+    }
 }
 
 pub(crate) struct ProtectedVideo {
@@ -32,8 +42,7 @@ pub(crate) struct ProtectedVideo {
     trailing: Option<TrailingScene>,
     prefix_noise: Option<Array>,
     sigmas: Vec<f32>,
-    pub(crate) applied: Cell<ProtectionExecution>,
-    pub(crate) balanced_blocks: Cell<usize>,
+    pub(crate) applied: RefCell<ProtectionExecution>,
 }
 
 pub(crate) struct ProtectionCall<'a> {
@@ -105,8 +114,7 @@ impl ProtectedVideo {
             trailing,
             prefix_noise,
             sigmas: schedule.video().sigmas().to_vec(),
-            applied: Cell::default(),
-            balanced_blocks: Cell::default(),
+            applied: RefCell::new(ProtectionExecution::new(schedule.num_evals())),
         }))
     }
 

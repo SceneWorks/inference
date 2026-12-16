@@ -320,7 +320,7 @@ impl MiniMaxH3 {
             self.veda_report.borrow_mut().terminal_telemetry = Some(probe.finish("mlx"));
         }
         drop(curved);
-        model.record_protection();
+        model.record_protection(carry.as_ref());
 
         release((model, video_rows, audio_rows, holds));
 
