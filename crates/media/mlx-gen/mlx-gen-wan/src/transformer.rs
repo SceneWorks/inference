@@ -1078,13 +1078,14 @@ impl AdaptableHost for WanTransformer {
 /// targets. Paired with [`WanTransformer::global_adaptable_mut`], which routes exactly these.
 ///
 /// Deliberately **not** folded into [`AdaptableHost::adaptable_paths`] for [`WanTransformer`]: that
-/// surface is also the LoRA **trainer**'s target enumeration ([`crate::training`]), so widening it would
-/// change what a Wan fine-tune can be pointed at. This is an opt-in *inference* surface a host composes
-/// in — `mlx-gen-krea-realtime` does, so a real Wan-T2V step-distill LoRA (lightx2v / FastWan) installs
-/// instead of hard-erroring as an unmatched target (sc-8446, S13). Those files carry genuine low-rank
-/// factors for **six** of these seven — `patch_embedding` ships only a `.diff_b` bias delta — which is
-/// why a real install reports 406 targets against a 407-wide surface. The list stays seven wide because
-/// it describes the Linears the model HAS, not the ones a given file happens to populate.
+/// surface is also the LoRA **trainer**'s target enumeration ([`crate::training`]), so widening it
+/// would change what a Wan fine-tune can be pointed at. This is an opt-in *inference* surface a
+/// host composes in — `mlx-gen-krea-realtime` did (until its SW-F407 retirement), so a real Wan-T2V
+/// step-distill LoRA (lightx2v / FastWan) installed instead of hard-erroring as an unmatched target
+/// (sc-8446, S13). Those files carry genuine low-rank factors for **six** of these seven —
+/// `patch_embedding` ships only a `.diff_b` bias delta — which is why a real install reports 406
+/// targets against a 407-wide surface. The list stays seven wide because it describes the Linears
+/// the model HAS, not the ones a given file happens to populate.
 pub const WAN_GLOBAL_ADAPTABLE_PATHS: &[&str] = &[
     "patch_embedding_proj",
     "text_embedding_0",
@@ -1114,10 +1115,11 @@ pub const WAN_BLOCK_NORM_DIFF_PATCH_TARGETS: &[(&str, DiffPatchPart)] = &[
 ];
 
 impl WanTransformer {
-    /// Route a diff-patch delta to the dense **norm** parameter at `path` (native converted naming),
-    /// the norm analog of [`global_adaptable_mut`](Self::global_adaptable_mut) (sc-15326). Composed in
-    /// by a host's [`AdaptableHost::diff_patch_param_mut`]; `mlx-gen-krea-realtime` does, so a lightx2v
-    /// step-distill LoRA's 200 `.diff` + 40 `norm3.diff_b` norm deltas land instead of being dropped.
+    /// Route a diff-patch delta to the dense **norm** parameter at `path` (native converted
+    /// naming), the norm analog of [`global_adaptable_mut`](Self::global_adaptable_mut) (sc-15326).
+    /// Composed in by a host's [`AdaptableHost::diff_patch_param_mut`]; `mlx-gen-krea-realtime` did
+    /// (until its SW-F407 retirement), so a lightx2v step-distill LoRA's 200 `.diff` + 40
+    /// `norm3.diff_b` norm deltas landed instead of being dropped.
     ///
     /// Every parameter reachable here is dense on **every** quant tier — the reference
     /// `_quantize_predicate` packs only the per-block attention/FFN Linears — so the fold is
@@ -2092,10 +2094,11 @@ impl WanTransformer {
     }
 
     /// Patch-embed one latent `[C, F, H, W]` (f32) into the DiT token stream `[1, L, dim]` (bf16) +
-    /// its patch grid `(f, h, w)` — the embedding half of [`Self::forward_cached`] exposed as a seam for the
-    /// Bernini renderer (sc-4706), which patch-embeds the noisy target **and** each conditioning source
-    /// separately (each with its own source-id RoPE) and concatenates them on the token axis before a
-    /// single packed forward. `L = f·h·w`.
+    /// its patch grid `(f, h, w)` — the embedding half of [`Self::forward_cached`] exposed as a
+    /// seam (introduced for the since-retired Bernini renderer, sc-4706) for a caller that
+    /// patch-embeds the noisy target **and** each conditioning source separately (each with its own
+    /// source-id RoPE) and concatenates them on the token axis before a single packed forward. `L =
+    /// f·h·w`.
     pub fn patch_embed_tokens(&self, latent: &Array) -> Result<(Array, (usize, usize, usize))> {
         let (tokens, grid) = patchify(latent, self.cfg.patch_size)?;
         let l = (grid.0 * grid.1 * grid.2) as i32;
@@ -2106,12 +2109,13 @@ impl WanTransformer {
 
     /// Run the block stack + output head over a **pre-embedded, pre-packed** token sequence
     /// `tokens` `[1, L, dim]` (bf16) with caller-supplied RoPE `cos`/`sin` `[L, 1, half_d]` and the
-    /// (scalar-timestep) cross-attention K/V cache — returning the per-token velocity
-    /// `[1, L, out_dim·∏patch]` (f32) **without** unpatchifying. This is [`Self::forward_cached`]'s body
-    /// minus the (single-latent) patchify in / unpatchify out, the seam the Bernini renderer (sc-4706)
-    /// uses: at batch 1 the packed `[sources…, target]` sequence is plain full self-attention (the
-    /// reference's varlen attention with a single `cu_seqlens` segment), so the caller assembles the
-    /// token + RoPE concat, calls this once, then slices the target tokens and unpatchifies them.
+    /// (scalar-timestep) cross-attention K/V cache — returning the per-token velocity `[1, L,
+    /// out_dim·∏patch]` (f32) **without** unpatchifying. This is [`Self::forward_cached`]'s body
+    /// minus the (single-latent) patchify in / unpatchify out (introduced for the since-retired
+    /// Bernini renderer, sc-4706): at batch 1 a packed `[sources…, target]` sequence is plain full
+    /// self-attention (the reference's varlen attention with a single `cu_seqlens` segment), so the
+    /// caller assembles the token + RoPE concat, calls this once, then slices the target tokens and
+    /// unpatchifies them.
     pub fn forward_packed(
         &self,
         tokens: &Array,

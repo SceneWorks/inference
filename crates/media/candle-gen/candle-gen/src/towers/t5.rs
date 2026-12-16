@@ -2,7 +2,7 @@
 //!
 //! Unifies:
 //! - HF T5 v1.1 encoders (FLUX BFL dense & diffusers packed, Mochi masked bf16/f32, Chroma, SD3, Supra2).
-//! - UMT5-XXL encoders with per-layer relative-position bias (Wan, Bernini, SCAIL-2).
+//! - UMT5-XXL encoders with per-layer relative-position bias (Wan, SCAIL-2).
 //!
 //! Eliminates all production `candle_transformers::models::t5` calls while preserving every
 //! checkpoint storage policy (`Dense` broadcasted BFL matmul vs `PackedDetect` `AdaptLinear` +
@@ -143,7 +143,7 @@ impl T5Config {
         }
     }
 
-    /// Standard HF `google/umt5-xxl` (Wan, Bernini, SCAIL-2).
+    /// Standard HF `google/umt5-xxl` (Wan, SCAIL-2).
     pub fn umt5_xxl() -> Self {
         Self {
             vocab_size: 256384,

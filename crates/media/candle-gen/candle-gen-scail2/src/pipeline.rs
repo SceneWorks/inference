@@ -1008,9 +1008,9 @@ impl Generator for Scail2 {
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
-        // Gate on `req.memory`, as SVD does. Running the exact Resident envelope for *every*
-        // request hard-rejected the documented `0x0` resolve-from-clip sentinel and the multi-
-        // character Reference/Mask pairs this pipeline still accepts.
+        // Gate on `req.memory`, as the since-retired SVD did. Running the exact Resident envelope
+        // for *every* request hard-rejected the documented `0x0` resolve-from-clip sentinel and the
+        // multi-character Reference/Mask pairs this pipeline still accepts.
         if req.memory.is_some() {
             let memory = self.memory_strategy.as_ref().ok_or_else(|| {
                 gen_core::Error::Unsupported(format!(

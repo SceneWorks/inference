@@ -8,6 +8,10 @@ This ADR is sealed by `sc-20674-compressed-kv-contract.json` and its SHA-256 sid
 
 `ContiguousKvCache::update` and `PagedKvCache::gather` return dense `[B,Hkv,S,D]` K/V to `sdpa`; Krea `CausalKvCache::window_prev` dequantizes packed storage before dense SDPA. Those dense routes remain authoritative. The planner chooses a route before any append, page allocation, trim, eviction, command encoding, or cancellation registration. An unsupported request records a stable reason then invokes the exact current dense operation with no partial compressed mutation.
 
+> SW-F407 retired the Krea Realtime provider (`mlx-gen-krea-realtime`), so its `CausalKvCache` seam
+> no longer exists; the two `causal.rs` source mappings were dropped from the sealed manifest and the
+> checker. The Krea rows below are kept as the historical decision record.
+
 ```rust
 // Proposal only; add after SC-20673 qualifies a representation.
 trait AttentionCache {

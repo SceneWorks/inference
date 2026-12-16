@@ -13,7 +13,7 @@
 #   $KV_ROOT/<inference_sha>/inference    stable inference clone (the bins' CARGO_MANIFEST_DIR)
 #   $KV_ROOT/<inference_sha>/SceneWorks   SCENEWORKS_ROOT
 #   $KV_ROOT/<inference_sha>/frozen       W1 bins + mlx.metallib + policies + prompt, SHA256SUMS, a-w
-#   $KV_ROOT/<inference_sha>/frozen-w2    W2 bins (sc20686_wan, sc20686_flux2_edit, krea-integration)
+#   $KV_ROOT/<inference_sha>/frozen-w2    W2 bins (sc20686_wan, sc20686_flux2_edit)
 #                                         + mlx.metallib + media policy + reference images, sealed alike
 #   $KV_ROOT/<inference_sha>-runs         resume dirs + evidence (a re-dispatch resumes here)
 #   $KV_ROOT/cargo-target                 persistent CARGO_TARGET_DIR
@@ -58,7 +58,7 @@ SCENEWORKS_URL="https://github.com/SceneWorks/SceneWorks"
 BINS="sc20671_kv_baseline sc20676_packed_evidence sc20677_capture_kv sc20677_kv_candidates"
 F2="$KV_ROOT/$INFERENCE_SHA/frozen-w2"
 W2_INPUTS="$KV_ROOT/w2-inputs"
-W2_BINS="sc20686_wan sc20686_flux2_edit krea-integration"
+W2_BINS="sc20686_wan sc20686_flux2_edit"
 
 # The eight pinned snapshots the W1 commands name (hub-cache layout on both Macs): each family's
 # 4-bit candidate and bf16 reference (campaign.rs benchmark_model; models.tsv).
@@ -74,7 +74,6 @@ Q8B="$KV_HF_HUB/models--mlx-community--Qwen3-8B-bf16/snapshots/85dd0f16bfe491bef
 # The W2 (media) snapshots, pinned file-by-file in models-w2.tsv. The q4 tier roots are passed as
 # is; the two VACE routes take the worker-assembled layout under $W2_INPUTS (build.sh w2-inputs).
 hub_snapshot() { printf '%s/models--%s/snapshots/%s' "$KV_HF_HUB" "$(printf '%s' "$1" | sed 's|/|--|g')" "$2"; }
-W2_KREA="$(hub_snapshot SceneWorks/krea-realtime-14b-mlx e68e9a3d98187fdf6936838ffcf6df5aa48d6626)/q4"
 W2_FLUX="$(hub_snapshot SceneWorks/flux2-klein-9b-mlx 1902693279fcfb828919370dfac2b8922d99499a)/q4"
 W2_FLUX_KV="$(hub_snapshot SceneWorks/flux2-klein-9b-kv-mlx bbf22de8d654789de3b177632d2e283cc4f77729)/q4"
 W2_TI2V="$(hub_snapshot SceneWorks/wan2.2-ti2v-5b-mlx bb1b055249614cf9d7cf4373fbdbc184b77dee88)/q4"
@@ -89,7 +88,6 @@ W2_VACE="$W2_INPUTS/assembled/wan_vace"
 W2_VACE_FUN="$W2_INPUTS/assembled/wan_vace_fun"
 W2_FIXTURES="$W2_INPUTS/fixtures/sc20686"
 W2_POLICY=media-64.json
-W2_KREA_OBSERVER="generate_smoke::sc20684_packed_campaign_observer"
 # The two reference images the SC-20686 coordinates read (FLUX --reference/--reference2, Wan I2V
 # --image, VACE --reference), copied from the frozen inference tree into $F2/inputs: path:sha256.
 W2_REFERENCES="tests/fixtures/iris/dog.jpg:164d8dfe707fb854e288ad2eea65c2db87e90af11f689c85502860eeaf3f4794
@@ -193,7 +191,7 @@ lms_idle() {
 # included -- into the job log. `ps -o comm` / `-o args` read the executable and argv only.
 busy_processes() {
   ps -axo pid=,comm= | awk '{ pid = $1; sub(/^ *[0-9]+ +/, ""); sub(/.*\//, "");
-    if ($0 ~ /^(cargo|rustc|sc2067.*|sc2068.*|krea-integration.*)$/) print pid " " $0 }'
+    if ($0 ~ /^(cargo|rustc|sc2067.*|sc2068.*)$/) print pid " " $0 }'
   # A Python interpreter (argv[0]) with MLX anywhere in its argv, e.g. `python -m mlx_lm ...`. Keyed
   # on argv[0] so a shell whose command line merely mentions python and mlx is not a match. Prints
   # the pid and interpreter only; argv can carry things that do not belong in a job log.

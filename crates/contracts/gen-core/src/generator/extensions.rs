@@ -382,6 +382,10 @@ impl LtxExtension {
 }
 
 /// SVD-XT micro-conditioning family extension (`REG-4`).
+///
+/// The SVD-XT providers were retired in SW-F407; the extension stays part of the wire contract
+/// because request-plan keys, the Wan/Iris unsupported-control rejections and downstream clients
+/// still read or populate it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SvdExtension {
     /// SVD `motion_bucket_id` micro-conditioning.

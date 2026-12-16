@@ -57,7 +57,7 @@ class ProductionTiming(TestCase):
             for ancestor in (wan.BASE, wan.FEATURE):
                 git.assert_any_call(["git", "merge-base", "--is-ancestor", ancestor, head], cwd=proof.ROOT, check=True)
             self.assertEqual((plan["base"], plan["head"], plan["cases"]), (wan.BASE, head, [wan.CASE]))
-            for updated in (dict(base=proof.BASE), dict(selection=proof.cohorts.MOCHI_SVD),
+            for updated in (dict(base=proof.BASE), dict(selection=proof.cohorts.MOCHI),
                             dict(policy=dict(policy, cudaDeviceUuid=proof.followup.CUDA_UUID))):
                 with self.assertRaises(ValueError):
                     proof.plan("candle-cuda", dict(request, **updated), head)

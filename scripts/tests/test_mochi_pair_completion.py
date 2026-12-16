@@ -45,8 +45,8 @@ def grade(guard, native):
 
 class MochiCompletionTests(unittest.TestCase):
     def test_pair_contains_two_fresh_exact_roles_and_the_retained_gpu0_receipt(self):
-        _, previous = contracts.TargetedCudaTests().binding(proof.cohorts.MOCHI_SVD, name=diagnostic.MOCHI_P1, uuid=UUID)
-        cases, extension = diagnostic.continuation(diagnostic.MOCHI_P1, proof.cohorts.MOCHI_SVD, previous)
+        _, previous = contracts.TargetedCudaTests().binding(proof.cohorts.MOCHI, name=diagnostic.MOCHI_P1, uuid=UUID)
+        cases, extension = diagnostic.continuation(diagnostic.MOCHI_P1, proof.cohorts.MOCHI, previous)
         self.assertEqual(cases, [boundary.CASE])
         self.assertEqual(list(proof.schedule(boundary.CASE, extension)), [
             (1, arm, f"{boundary.CASE}-memory-p1-{arm}", 1) for arm in ("base", "head")])

@@ -3147,7 +3147,7 @@ fn strict_with_diff_patch_tolerates_diff_only_and_errors_on_all_unmatched() {
 /// A host with one `[64,64]` biased Linear (quantizable — `in % group_size == 0`) plus an RMSNorm
 /// gain and an affine LayerNorm's weight+bias, exposed on the two DIFFERENT diff-patch surfaces:
 /// the Linear through `adaptable_mut`, the norms through `diff_patch_param_mut`. Mirrors the shape
-/// of the real Krea Realtime / Wan host, whose lightx2v step-distill deltas split the same way.
+/// of the real Wan host, whose lightx2v step-distill deltas split the same way.
 struct TierHost {
     lin: AdaptableLinear,
     norm_q: Array,
@@ -3192,7 +3192,8 @@ impl AdaptableHost for TierHost {
 /// **The sc-15326 decision, gated.** A `.diff_b` bias delta must fold IDENTICALLY over a packed Q4
 /// base and a dense one: `QuantizedLinear` packs only the weight, so `b += scale·δ_b` is the same
 /// arithmetic either way. This is what makes applying a lightx2v step-distill LoRA's 407 Linear
-/// bias deltas tier-independent — without it, switching Krea Realtime to the diff-patch installer
+/// bias deltas tier-independent — without it, switching Krea Realtime (since retired, SW-F407) to
+/// the diff-patch installer
 /// would have folded 7 of 647 keys at the default Q4 against 407 at bf16, i.e. the same LoRA
 /// rendering differently per tier on a product where the quant tier is a *creative* choice.
 ///
@@ -3541,7 +3542,7 @@ fn strict_with_diff_patch_reports_every_unapplied_delta_on_the_report() {
     let report = apply_adapters_strict_with_diff_patch(
         &mut host,
         &[AdapterSpec::new(mixed, 1.0, AdapterKind::Lora)],
-        "krea_realtime_14b",
+        "wan2_2_t2v_14b",
     )
     .unwrap();
     assert_eq!(report.applied, 1, "only the norm delta landed");
@@ -3570,7 +3571,7 @@ fn strict_with_diff_patch_reports_every_unapplied_delta_on_the_report() {
     let clean_report = apply_adapters_strict_with_diff_patch(
         &mut host2,
         &[AdapterSpec::new(clean, 1.0, AdapterKind::Lora)],
-        "krea_realtime_14b",
+        "wan2_2_t2v_14b",
     )
     .unwrap();
     assert!(

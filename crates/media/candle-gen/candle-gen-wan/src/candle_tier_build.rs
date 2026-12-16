@@ -27,7 +27,7 @@
 //! when it converts an already-published MLX-affine Wan tier).
 //!
 //! [`pack_transformer_component`] (the MLX-affine triple form) stays for its other callers (the
-//! Bernini converter and the packed-seam fixtures); tier builds use [`ggml_transformer_component`].
+//! packed-seam test fixtures); tier builds use [`ggml_transformer_component`].
 //!
 //! **What quantizes, what stays dense.** Only rank-2 `.weight` tensors in the transformer component(s):
 //! those are exactly the seam's Linear surface (attn `to_q/k/v/to_out.0`, ffn `net.0.proj/net.2`, the

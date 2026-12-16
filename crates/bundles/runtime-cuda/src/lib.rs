@@ -427,26 +427,17 @@ mod tests {
     #[test]
     fn bundle_exposes_engine_id_vae_geometry() {
         let tiling: super::gen_core::tiling::VaeTiling =
-            super::vae_tiling("bernini").expect("modelled video id");
+            super::vae_tiling("scail2_14b").expect("modelled video id");
         assert_eq!(tiling.full_res_channels, 96);
         assert!(tiling.causal_temporal);
         assert_eq!(
-            super::conservative_video_decode_memory_profile("bernini", 64, 64, 9).map(|profile| (
-                profile.working_set_bytes(),
-                profile.resident_decoder_bytes_included(),
-            )),
+            super::conservative_video_decode_memory_profile("scail2_14b", 64, 64, 9).map(
+                |profile| (
+                    profile.working_set_bytes(),
+                    profile.resident_decoder_bytes_included(),
+                )
+            ),
             Some((265_830_400, 0))
-        );
-
-        let svd = super::vae_tiling("svd_xt").expect("SVD decode geometry");
-        assert_eq!(svd, super::providers::svd::ProviderVae::VAE_TILING);
-        assert_eq!(svd.full_res_channels, 256);
-        assert_eq!(svd.writable_frame_cap(576, 1024), 14);
-        assert_eq!(svd.writable_frame_cap(1024, 576), 14);
-        assert_eq!(
-            super::conservative_video_decode_memory_profile("svd_xt", 1024, 576, 25),
-            None,
-            "the exact tiling geometry must not imply a budget-independent SVD peak profile"
         );
     }
 
@@ -759,8 +750,6 @@ mod tests {
             "qwen_image",
             "z_image",
             "z_image_turbo",
-            "bernini",
-            "bernini_renderer",
             "ltx_2_3_distilled",
             "ltx_2_5_distilled",
             "minimax_h3",

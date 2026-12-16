@@ -27,7 +27,7 @@ class FollowupTests(unittest.TestCase):
 
     def test_exact_repair_slots_and_fresh_child_counts(self):
         lanes = ((cohorts.WAN, "mlx", 48), (cohorts.WAN, "candle-cuda", 26),
-                 (cohorts.MOCHI_SVD, "candle-cuda", 46), (cohorts.SCAIL, "candle-cuda", 34))
+                 (cohorts.MOCHI, "candle-cuda", 6), (cohorts.SCAIL, "candle-cuda", 34))
         timing_cases, memory_slots = set(), 0
         for selection, backend, count in lanes:
             cases, head, binding = self.binding(selection, backend)
@@ -46,7 +46,8 @@ class FollowupTests(unittest.TestCase):
                         memory_slots += 1
                         self.assertEqual(binding["retained"][case]["dedicated_pairs"][slot-1], "inconclusive")
         self.assertEqual(timing_cases, followup.TIMING)
-        self.assertEqual(memory_slots, 17)
+        # 17 before SW-F407 retired the three SVD rows' 8 repair slots.
+        self.assertEqual(memory_slots, 9)
         with self.assertRaisesRegex(ValueError, "no authorized"):
             self.binding(cohorts.SCAIL, "mlx")
         with self.assertRaisesRegex(ValueError, "exact physical"):

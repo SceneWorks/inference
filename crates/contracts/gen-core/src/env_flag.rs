@@ -1,7 +1,7 @@
 //! One parser for boolean process-environment knobs (sc-27313).
 //!
-//! The measurement / experimental opt-ins (`SVD_FORCE_F16`, `SDXL_LORA_VENDORED`,
-//! `WAN_ATTN_SOFTMAX_BF16`, `PID_PIXEL_POS_ABS`, …) used to each parse their own variable: some
+//! The measurement / experimental opt-ins (`SDXL_LORA_VENDORED`, `WAN_ATTN_SOFTMAX_BF16`,
+//! `PID_PIXEL_POS_ABS`, …) used to each parse their own variable: some
 //! treated *any* value — including `=0` — as on, others accepted only an exact `"1"`. [`env_flag`] is
 //! the shared rule: a knob is on only for an explicit truthy spelling.
 

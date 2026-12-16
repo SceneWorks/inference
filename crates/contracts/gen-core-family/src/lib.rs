@@ -30,7 +30,6 @@ pub const Z_IMAGE_NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace
     image_patch_edge: 16,
 };
 
-pub mod bernini_plan;
 pub mod face_align;
 pub mod fx_program;
 pub mod ideogram_4_6;
@@ -45,7 +44,6 @@ pub mod sd3_encoder_artifacts;
 pub mod sd3_request;
 pub mod sdxl_ldm;
 pub mod seedvr2_video;
-pub mod svd;
 
 pub use sd3_encoder_artifacts::{
     resolve_sd3_text_encoder_artifacts, Sd3TextEncoderArtifactError, Sd3TextEncoderArtifacts,

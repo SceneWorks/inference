@@ -33,15 +33,12 @@
 //!
 //! # Reusing a module is not provenance
 //!
-//! Three ids — `bernini`, `wan_vace`, `scail2_14b` — drive the **same two** `candle-gen-wan`
-//! modules (`text_encoder::Umt5Encoder` at `TextEncoderConfig::umt5_xxl()`, `vae16::WanVae16` at
+//! Two ids — `wan_vace`, `scail2_14b` — drive the **same two** `candle-gen-wan` modules
+//! (`text_encoder::Umt5Encoder` at `TextEncoderConfig::umt5_xxl()`, `vae16::WanVae16` at
 //! `Vae16Config::wan21()`) over a `text_encoder/` and a `vae/` under their own snapshot root. Only
-//! the first two list `umt5_xxl` and `wan2_2_t2v_a14b`. That looks arbitrary and is not, so the
+//! the first lists `umt5_xxl` and `wan2_2_t2v_a14b`. That looks arbitrary and is not, so the
 //! reason is written here rather than left to be re-litigated:
 //!
-//! * `bernini` — `candle-gen-bernini/src/convert.rs` states the snapshot it builds copies the stock
-//!   Wan2.2 `text_encoder/`, `vae/` and `tokenizer/` **verbatim from a base Wan2.2-T2V-A14B
-//!   diffusers snapshot**. The upstream is named by the code that puts the files there.
 //! * `wan_vace` — `Wan-AI/Wan2.1-VACE-14B-diffusers` ships the transformer alone, so the encoder and
 //!   VAE a VACE run reads can only have been staged from a stock Wan snapshot.
 //! * `scail2_14b` — the loaded artifact is the converted `SceneWorks/scail2-mlx` re-host, which
@@ -51,7 +48,7 @@
 //!   candidates*. `scail2_umt5` and `scail2_wan2_1_vae` are therefore pinned holes, and the shared
 //!   [`SCAIL_2`](candle_gen::gen_core::license::components::SCAIL_2) row says so in as many words.
 //!
-//! The rule the three cases share: a component is keyed at an upstream when **something states that
+//! The rule the two cases share: a component is keyed at an upstream when **something states that
 //! upstream** — the crate, the converter, or the repository's contents. Sharing a Rust module is a
 //! fact about architecture. Keying SCAIL-2's bundled copies at the Wan rows on that basis is exactly
 //! the "plausible-looking substitute row" this table exists to refuse.
@@ -126,19 +123,6 @@ pub const PROVIDER_COMPONENTS: &[ProviderComponents] = &[
     ProviderComponents {
         provider_id: "anima_turbo",
         components: &["anima"],
-    },
-    // --- bernini ----------------------------------------------------------------------------
-    // `bernini` adds the planner, connector, ViT-decoder head and mask tokens, but all six
-    // prefixes come from the one `ByteDance/Bernini-Diffusers` index, so the two ids carry the
-    // same list. The converter deliberately reads the standalone stock-Wan UMT5/VAE/tokenizer in
-    // preference to Bernini's own bundled UMT5 copy (`candle-gen-bernini/src/convert.rs`).
-    ProviderComponents {
-        provider_id: "bernini",
-        components: &["bernini_diffusers", "umt5_xxl", "wan2_2_t2v_a14b"],
-    },
-    ProviderComponents {
-        provider_id: "bernini_renderer",
-        components: &["bernini_diffusers", "umt5_xxl", "wan2_2_t2v_a14b"],
     },
     // --- chroma -----------------------------------------------------------------------------
     // Each repository's own `vae/` rides its row; the T5-XXL inside its `text_encoder/` is keyed
@@ -442,10 +426,10 @@ pub const PROVIDER_COMPONENTS: &[ProviderComponents] = &[
     // --- scail2 -----------------------------------------------------------------------------
     // The DiT's own repository is the only settled component: the stock Wan2.1 VAE, the UMT5 tower
     // and the open-CLIP ViT-H visual tower this route loads are all pinned holes, because the code
-    // names the architecture and stops. **This is not the same case as `bernini` / `wan_vace`
-    // above** even though all three drive `candle-gen-wan`'s `Umt5Encoder` + `WanVae16` from a
-    // `text_encoder/` and `vae/` under their own snapshot root — see the module doc's
-    // "Reusing a module is not provenance" section for why the three diverge.
+    // names the architecture and stops. **This is not the same case as `wan_vace` below** even
+    // though both drive `candle-gen-wan`'s `Umt5Encoder` + `WanVae16` from a `text_encoder/` and
+    // `vae/` under their own snapshot root — see the module doc's "Reusing a module is not
+    // provenance" section for why the two diverge.
     ProviderComponents {
         provider_id: "scail2_14b",
         components: &["scail_2"],
@@ -556,12 +540,6 @@ pub const PROVIDER_COMPONENTS: &[ProviderComponents] = &[
     ProviderComponents {
         provider_id: "supra2_img",
         components: &["supra2_img", "flan_t5_base", "sd_vae_ft_mse"],
-    },
-    // --- svd --------------------------------------------------------------------------------
-    // UNet, temporal-decoder VAE and the ViT-H image encoder all ship in one ungated snapshot.
-    ProviderComponents {
-        provider_id: "svd_xt",
-        components: &["stable_video_diffusion_img2vid_xt"],
     },
     // --- wan --------------------------------------------------------------------------------
     // Candle registers five generators and one trainer. The GGUF re-host is a Candle-only
@@ -723,7 +701,7 @@ mod tests {
     /// failing.
     #[test]
     fn mapping_is_sorted_and_every_key_resolves() {
-        assert_eq!(PROVIDER_COMPONENTS.len(), 80);
+        assert_eq!(PROVIDER_COMPONENTS.len(), 77);
         let ids: Vec<&str> = PROVIDER_COMPONENTS.iter().map(|p| p.provider_id).collect();
         let mut sorted = ids.clone();
         sorted.sort_unstable();
@@ -755,8 +733,8 @@ mod tests {
         let registered = registered_ids();
         assert_eq!(
             registered.len(),
-            84,
-            "84 distinct Candle provider ids: 76 generators (including SW-6982 bespoke & Qwen Edit \
+            81,
+            "81 distinct Candle provider ids: 73 generators (including SW-6982 bespoke & Qwen Edit \
              registrations) + 20 trainers (16 also generator ids) + 1 captioner + 2 embedders + \
              2 transforms (iris_3b_restore, kandinsky_imagesr_2)"
         );
@@ -889,7 +867,7 @@ mod tests {
             ("qwen_image_edit_2511", &["qwen_image_qwen2_5_vl"]),
             ("qwen_image_edit_2511_lightning", &["qwen_image_qwen2_5_vl"]),
             // All three bundled auxiliaries stay holes; the module doc's "Reusing a module is not
-            // provenance" section is why this id is short where `bernini` and `wan_vace` are not.
+            // provenance" section is why this id is short where `wan_vace` is not.
             (
                 "scail2_14b",
                 &["scail2_umt5", "scail2_open_clip_vit_h", "scail2_wan2_1_vae"],
@@ -942,8 +920,6 @@ mod tests {
         assert_eq!(
             complete,
             vec![
-                "bernini",
-                "bernini_renderer",
                 "chroma1_base",
                 "chroma1_flash",
                 "chroma1_hd",
@@ -971,7 +947,6 @@ mod tests {
                 "sensenova_u1_8b",
                 "sensenova_u1_8b_fast",
                 "supra2_img",
-                "svd_xt",
                 "wan2_2_i2v_14b",
                 "wan2_2_t2v_14b",
                 "wan2_2_ti2v_5b",
@@ -1023,14 +998,17 @@ mod tests {
             .flat_map(|p| p.components.iter().copied())
             .collect();
         let pinned_elsewhere: BTreeSet<&str> = BTreeSet::from([
-            // Historical checkpoint attribution remains available after provider retirement.
+            // Historical checkpoint attribution remains available after provider retirement
+            // (Boogu/Lens in SW-F384; Bernini, Krea Realtime and SVD in SW-F407).
+            "bernini_diffusers",
             "boogu_image_0_1_base",
             "boogu_image_0_1_edit",
             "boogu_image_0_1_turbo",
             "gpt_oss_20b",
+            "krea_realtime_video",
+            "stable_video_diffusion_img2vid_xt",
             // MLX-registered generator ids with no Candle sibling.
             "flux2_klein_9b_kv",
-            "krea_realtime_video",
             "wan2_1_t2v_14b_diffusers",
             "wan2_1_vace_1_3b_diffusers",
             // Utility/overlay crates that register no media generator id on this backend.

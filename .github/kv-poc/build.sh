@@ -210,12 +210,11 @@ stage_binaries() {
   summary '```'
 }
 
-# W2: the two SC-20686 MLX entrypoints and the SC-20684 Krea observer (the crate's single
-# `integration` test binary), built release against the prebuilt MLX Release, then sealed in $F2 with
-# the metallib, the media policy and the reference images. A sealed $F2 that verifies is REUSED:
-# both campaign parents bind the executable bytes into their resume identities.
+# W2: the two SC-20686 MLX entrypoints, built release against the prebuilt MLX Release, then sealed
+# in $F2 with the metallib, the media policy and the reference images. A sealed $F2 that verifies is
+# REUSED: the campaign parent binds the executable bytes into its resume identities.
 stage_w2_binaries() {
-  local b entry path sha metallib_sha krea
+  local b entry path sha metallib_sha
   # Its own job: (re)establish the tree idempotently (reused when present, no fetch) instead of
   # assuming w2-assets' clone is still there.
   ensure_clone "$INFERENCE_URL" "$INF" "$INFERENCE_SHA"
@@ -237,22 +236,10 @@ stage_w2_binaries() {
   export CARGO_TARGET_DIR="$KV_TARGET"
   (cd "$INF" && rustc --version && cargo --version \
     && cargo build --locked --release -p mlx-gen-wan --example sc20686_wan -p mlx-gen-flux2 --example sc20686_flux2_edit)
-  # `--no-run` prints the test executable on the compiler-artifact message of the `integration` target.
-  krea="$(cd "$INF" && cargo test --locked --release -p mlx-gen-krea-realtime --test integration --no-run --message-format=json \
-    | python3.12 -c 'import json, sys
-found = [m["executable"] for m in map(json.loads, filter(str.strip, sys.stdin))
-         if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "integration"
-         and m.get("profile", {}).get("test") and m.get("executable")]
-print(found[-1] if len(found) == 1 else "")')"
-  [ -n "$krea" ] && [ -x "$krea" ] || { echo "::error title=krea observer not found::cargo test --no-run printed no single integration executable"; return 1; }
   verify_tree "$INF" "$INFERENCE_URL" "$INFERENCE_SHA"
 
   mkdir -p "$F2/policies" "$F2/inputs"
   cp "$CARGO_TARGET_DIR/release/examples/sc20686_wan" "$CARGO_TARGET_DIR/release/examples/sc20686_flux2_edit" "$F2/"
-  cp "$krea" "$F2/krea-integration"
-  # A here-string, not a pipe: `grep -q` exiting early would SIGPIPE the lister under pipefail.
-  grep -qx "$W2_KREA_OBSERVER: test" <<< "$("$F2/krea-integration" --list --ignored)" \
-    || { echo "::error title=krea observer missing::$krea does not list $W2_KREA_OBSERVER as an ignored test"; return 1; }
   cp "$PMETAL_METALLIB_PATH" "$F2/mlx.metallib"
   cp "$KV_DIR/policies/$W2_POLICY" "$F2/policies/"
   while IFS= read -r entry; do
@@ -265,7 +252,6 @@ print(found[-1] if len(found) == 1 else "")')"
   {
     echo "inference=$INFERENCE_SHA"
     echo "inference_tree=$INF"
-    echo "krea_observer_source=$krea"
     echo "prebuilt=$PMETAL_MLX_PREBUILT_DIR"
     echo "metallib_sha256=$metallib_sha"
     echo "rustc=$(cd "$INF" && rustc --version)"

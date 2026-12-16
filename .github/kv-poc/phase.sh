@@ -4,8 +4,7 @@
 #                 nf = SC-20669 dense noise floor: `sc20671_kv_baseline noise-floor-parent`, the dense
 #                 arm against two exact recomputations of itself (one-shot repeat, chunked prefill)
 #                 on all sixteen SC-20671 rows (four per family), per-row JSON + sealed summary.json
-#   W2 (media):   c  = SC-20684 Krea Realtime six-cell (T2V/I2V/V2V x Q8/Q4 KV), sc20684_krea_realtime_campaign.py
-#                 d  = SC-20686 Metal matrix (18 coordinates x normal/cancel), sc20686_campaign_adapter.py
+#   W2 (media):   d  = SC-20686 Metal matrix (18 coordinates x normal/cancel), sc20686_campaign_adapter.py
 #                 d-control = the same matrix's --schedule-control arm (one product-schedule arm each)
 #
 # `run` = precheck (fails, never kills) -> the exact launch command for the phase -> exit.
@@ -52,7 +51,7 @@ DENSE_BASELINE="$KV_ROOT/$BASELINE_SHA-runs/evidence/sc20671-dense"
 case "$phase" in
   a3) values="${KV_A3_BITS:-2}" ;;
   a2) values="${KV_A2_METHODS:-group-affine}" ;;
-  a1|b|nf|c|d|d-control) values="-" ;;
+  a1|b|nf|d|d-control) values="-" ;;
   *) echo "unknown phase $phase" >&2; exit 2 ;;
 esac
 values="${values//,/ }"
@@ -76,13 +75,12 @@ select_value() { # <value>: RESUME, OUT and LABEL of that invocation
       ONLY="${KV_NF_ONLY_COORDINATE:+-only-$KV_NF_ONLY_COORDINATE}"
       RESUME="$R/sc20669-noise-floor$ONLY-resume"; OUT="$R/evidence/sc20669-noise-floor$ONLY"
       LABEL="nf${KV_NF_ONLY_COORDINATE:+ --only-coordinate $KV_NF_ONLY_COORDINATE}" ;;
-    c) RESUME="$R/sc20684-resume"; OUT="$R/evidence/sc20684-krea" ;;
     d) RESUME="$R/sc20686-mlx-resume"; OUT="$R/evidence/sc20686-mlx" ;;
     d-control) RESUME="$R/sc20686-mlx-control-resume"; OUT="$R/evidence/sc20686-mlx-control" ;;
   esac
 }
 W2=0
-case "$phase" in c|d|d-control) W2=1 ;; esac
+case "$phase" in d|d-control) W2=1 ;; esac
 LOG_DIR="$R/logs"
 LOG="$LOG_DIR/$phase-run${GITHUB_RUN_ID:-local}-attempt${GITHUB_RUN_ATTEMPT:-1}.log"
 CTL="${RUNNER_TEMP:-/tmp}/kv-poc-ctl-$phase"
@@ -181,16 +179,13 @@ verify_tree "$INF" "$INFERENCE_URL" "$INFERENCE_SHA" || problems="$problems; inf
 if [ "$W2" = 1 ]; then
   # The W2 parents read the inference checkout (source identity, git HEAD), never SceneWorks.
   verify_frozen "$F2" || problems="$problems; W2 frozen dir does not verify"
-  case "$F2" in *[[:space:]]*) problems="$problems; $F2 contains whitespace (the Krea launcher shlex-splits its product command)" ;; esac
   python3.12 "$KV_DIR/models.py" --check-only --hub "$KV_HF_HUB" --pins "$KV_DIR/models-w2.tsv" \
     || problems="$problems; W2 pinned snapshots are missing or wrong"
-  if [ "$phase" != c ]; then
-    for route in wan_vace wan_vace_fun; do
-      problem="$(verify_w2_vace "$route")" || problems="$problems; assembled $route: $problem"
-    done
-    python3.12 "$KV_DIR/fixtures.py" verify --out "$W2_FIXTURES" --pins "$KV_DIR/fixtures-w2.tsv" \
-      || problems="$problems; VACE fixtures do not verify"
-  fi
+  for route in wan_vace wan_vace_fun; do
+    problem="$(verify_w2_vace "$route")" || problems="$problems; assembled $route: $problem"
+  done
+  python3.12 "$KV_DIR/fixtures.py" verify --out "$W2_FIXTURES" --pins "$KV_DIR/fixtures-w2.tsv" \
+    || problems="$problems; VACE fixtures do not verify"
 else
   verify_tree "$SW" "$SCENEWORKS_URL" "$SCENEWORKS_SHA" || problems="$problems; SceneWorks tree is not clean at $SCENEWORKS_SHA"
   verify_frozen || problems="$problems; frozen dir does not verify"
@@ -362,12 +357,6 @@ for v in $values; do
         # shellcheck disable=SC2086  # deliberate word splitting of the space-free --kv list
         run_cmd "$F/sc20677_kv_candidates" $kv --out "$cmp" || { rc=$?; break; }
       done
-      ;;
-    c)
-      # The launcher shlex-splits --product-command: $F2 must stay free of spaces (it is under $HOME).
-      run_cmd python3.12 "$INF/scripts/sc20684_krea_realtime_campaign.py" --snapshot "$W2_KREA" --output "$OUT" \
-        --safety-policy "$F2/policies/$W2_POLICY" --resume-dir "$RESUME" --stop-file "$CTL/stop-requested" \
-        --product-command "$F2/krea-integration --exact --ignored --nocapture $W2_KREA_OBSERVER" || rc=$?
       ;;
     d)
       run_cmd python3.12 "$INF/scripts/sc20686_campaign_adapter.py" "${D_ARGS[@]}" \

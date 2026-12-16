@@ -77,7 +77,7 @@ esac
 # listed, e.g. "phases": "nf" alone. W2 also takes `none`: run the asset prep and the build only
 # (e.g. to see a host's disk shortfall first).
 case "$mode" in
-  w2) order="c d d-control"; default_order="$order" ;;
+  w2) order="d d-control"; default_order="$order" ;;
   *) order="a1 a3 a2 b nf"; default_order="a2 b" ;;
 esac
 # Schedule v3 (sc-20688): A1 loads each row's bf16 reference, which for llama8b-fit-boundary prices
@@ -99,7 +99,7 @@ for p in ${requested[@]+"${requested[@]}"}; do
   case " $order " in *" $p "*) ;; *) fail "unknown phase '$p' for mode $mode (allowed: ${order// /,})" ;; esac
   [ "$mode" != w1 ] || [ "$p" != a3 ] || fail "phase a3 cannot run at SC-20671 schedule v3: it binds a published A1 at the same source closure, and an A1 campaign cannot complete (llama8b-fit-boundary's bf16 reference exceeds the 68 GiB child cap)"
 done
-# Run order is fixed (A1 -> A3 -> A2 -> B -> NF; C -> D -> D-control) whatever order the list was typed in.
+# Run order is fixed (A1 -> A3 -> A2 -> B -> NF; D -> D-control) whatever order the list was typed in.
 for p in $order; do
   for q in ${requested[@]+"${requested[@]}"}; do [ "$q" = "$p" ] && canonical="$canonical,$p" && break; done
 done

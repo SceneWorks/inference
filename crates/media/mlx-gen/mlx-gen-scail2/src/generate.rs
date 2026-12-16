@@ -68,7 +68,8 @@ fn decode_tiling(
 /// high-resolution OOM is the **VAE decode** (see the per-segment decode), not the DiT denoise — MLX's
 /// `scaled_dot_product_attention` is flash here, so the 40-layer denoise fits even un-chunked. These
 /// levers therefore bound the *denoise* peak for headroom + the larger buckets (1280×704) and are the
-/// shared-layer "practice" the story carries to Wan/Bernini; they are not what unblocks 832×480.
+/// shared-layer "practice" the story carries to Wan (and carried to the since-retired Bernini);
+/// they are not what unblocks 832×480.
 ///
 /// - `eval_cadence` — caps the peak at ~one block's activations instead of the whole 40-block lazy
 ///   graph. Bit-exact, near-zero cost.
@@ -155,7 +156,7 @@ pub struct Scail2Job<'a> {
 }
 
 /// Align a **resolved driving-clip** dimension to [`DIM_ALIGN`] (down, with a min-one-tile floor —
-/// this differs from wan/bernini's `align_dim`, which has no floor and would yield 0 for a sub-tile
+/// this differs from mlx-gen-wan's `align_dim`, which has no floor and would yield 0 for a sub-tile
 /// value). Explicit sizes are rejected before reaching this function unless already on-grid
 /// ([`SizeFloor::ResolvedDownstreamExplicitGrid`](mlx_gen::SizeFloor::ResolvedDownstreamExplicitGrid),
 /// sc-16198); only source-media geometry the caller did not choose may be adjusted here. The

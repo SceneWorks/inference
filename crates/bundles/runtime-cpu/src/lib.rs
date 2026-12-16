@@ -410,26 +410,17 @@ mod tests {
     #[test]
     fn bundle_exposes_engine_id_vae_geometry() {
         let tiling: super::gen_core::tiling::VaeTiling =
-            super::vae_tiling("bernini").expect("modelled video id");
+            super::vae_tiling("scail2_14b").expect("modelled video id");
         assert_eq!(tiling.full_res_channels, 96);
         assert!(tiling.causal_temporal);
         assert_eq!(
-            super::conservative_video_decode_memory_profile("bernini", 64, 64, 9).map(|profile| (
-                profile.working_set_bytes(),
-                profile.resident_decoder_bytes_included(),
-            )),
+            super::conservative_video_decode_memory_profile("scail2_14b", 64, 64, 9).map(
+                |profile| (
+                    profile.working_set_bytes(),
+                    profile.resident_decoder_bytes_included(),
+                )
+            ),
             Some((265_830_400, 0))
-        );
-
-        let svd = super::vae_tiling("svd_xt").expect("SVD decode geometry");
-        assert_eq!(svd, super::providers::svd::ProviderVae::VAE_TILING);
-        assert_eq!(svd.full_res_channels, 256);
-        assert_eq!(svd.writable_frame_cap(576, 1024), 14);
-        assert_eq!(svd.writable_frame_cap(1024, 576), 14);
-        assert_eq!(
-            super::conservative_video_decode_memory_profile("svd_xt", 1024, 576, 25),
-            None,
-            "the exact tiling geometry must not imply a budget-independent SVD peak profile"
         );
     }
 
@@ -932,8 +923,8 @@ mod tests {
                 .memory
                 .has_memory_contract
         );
-        // Every CUDA-gated behavior-bearing route (all 20 routes across flux, flux2, krea, lens,
-        // mage, qwen-image, z-image plus bernini, ltx, minimax-h3, wan) must report
+        // Every CUDA-gated behavior-bearing route (across flux, flux2, krea, qwen-image, z-image
+        // plus ltx, minimax-h3, wan) must report
         // `has_memory_behavior == true` in hosted `candle-cuda` export so it matches live
         // `runtime-cuda`.
         for route_id in [
@@ -949,8 +940,6 @@ mod tests {
             "qwen_image",
             "z_image",
             "z_image_turbo",
-            "bernini",
-            "bernini_renderer",
             "ltx_2_3_distilled",
             "ltx_2_5_distilled",
             "minimax_h3",
@@ -977,7 +966,7 @@ mod tests {
                 "conditioned-only route `{route_id}` must still advertise its real modes"
             );
         }
-        for route_id in ["wan2_2_i2v_14b", "svd_xt", "scail2_14b", "seedvr2"] {
+        for route_id in ["wan2_2_i2v_14b", "scail2_14b", "seedvr2"] {
             assert!(
                 !cuda_export.routes[route_id]
                     .modes
@@ -1150,14 +1139,14 @@ mod tests {
                 super::catalog().expect("cpu catalog"),
                 super::capabilities_export().expect("candle-cpu export"),
                 37usize,
-                40usize,
+                37usize,
             ),
             (
                 "candle-cuda",
                 super::cuda_descriptor_catalog().expect("cuda descriptor catalog"),
                 super::cuda_descriptor_capabilities_export().expect("candle-cuda export"),
                 37usize,
-                41usize,
+                38usize,
             ),
         ] {
             let mut eligible = 0usize;

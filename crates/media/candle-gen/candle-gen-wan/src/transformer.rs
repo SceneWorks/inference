@@ -94,7 +94,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Scope an explicit attention score-element budget for Wan/Bernini self- and cross-attention.
+/// Scope an explicit attention score-element budget for Wan self- and cross-attention.
 pub fn with_attention_budget<T>(budget: Option<usize>, f: impl FnOnce() -> T) -> T {
     struct Guard(Option<usize>);
     impl Drop for Guard {
@@ -1089,7 +1089,7 @@ impl WanTransformer {
         )
     }
 
-    /// Build a block-streamed Wan/Bernini DiT backed by [`candle_gen::block_stack::CandleBlockStack`].
+    /// Build a block-streamed Wan DiT backed by [`candle_gen::block_stack::CandleBlockStack`].
     pub fn new_streamed(
         cfg: &TransformerConfig,
         files: Vec<std::path::PathBuf>,
@@ -1299,9 +1299,10 @@ impl WanTransformer {
     /// RoPE `cos`/`sin [L,64]` → predicted velocity `[B,out_c,F,Hl,Wl]`.
     ///
     /// Composed from the three seams below (patch-embed → block-stack/head → unpatchify), byte-identical
-    /// to the previous monolithic body. The seams are exposed additively for the Bernini renderer's
-    /// token-axis packed conditioning (sc-11004), which patch-embeds the target + each source separately
-    /// and runs one packed [`forward_packed`](Self::forward_packed) over the concatenated token axis.
+    /// to the previous monolithic body. The seams were exposed additively for the since-retired
+    /// Bernini renderer's token-axis packed conditioning (sc-11004, retired in SW-F407), which
+    /// patch-embeds the target + each source separately and runs one packed
+    /// [`forward_packed`](Self::forward_packed) over the concatenated token axis.
     pub fn forward(
         &self,
         latents: &Tensor,
@@ -1450,11 +1451,12 @@ impl WanTransformer {
         self.unpatchify_tokens(&out, grid)
     }
 
-    /// Patch-embed `latents [B, in_channels, F, Hl, Wl]` into the DiT token stream `[B, L, dim]` (bf16)
-    /// plus the patch grid `(ppf, pph, ppw)` — the embedding half of [`forward`](Self::forward), exposed
-    /// as a seam for the Bernini renderer (sc-11004), which patch-embeds the noisy target **and** each
-    /// conditioning source separately (each with its own source-id RoPE) and concatenates them on the
-    /// token axis before a single packed forward. `L = ppf·pph·ppw`.
+    /// Patch-embed `latents [B, in_channels, F, Hl, Wl]` into the DiT token stream `[B, L, dim]`
+    /// (bf16) plus the patch grid `(ppf, pph, ppw)` — the embedding half of
+    /// [`forward`](Self::forward), exposed as a seam so a caller can patch-embed a noisy target
+    /// **and** each conditioning source separately (each with its own source-id RoPE) and
+    /// concatenate them on the token axis before a single packed forward (introduced for the
+    /// since-retired Bernini renderer, sc-11004). `L = ppf·pph·ppw`.
     pub fn patch_embed_tokens(&self, latents: &Tensor) -> Result<(Tensor, (usize, usize, usize))> {
         let (b, _c, f, hl, wl) = latents.dims5()?;
         let (pt, ph, pw) = self.cfg.patch;
@@ -1476,15 +1478,15 @@ impl WanTransformer {
         Ok((hidden, (ppf, pph, ppw)))
     }
 
-    /// Run the block stack + output head over a **pre-embedded, pre-packed** token sequence
-    /// `tokens [B, L, dim]` (bf16) with caller-supplied RoPE `cos`/`sin [L, head_dim/2]` and the
-    /// projected cross-attention `context [B, S, dim]` — returning the per-token velocity
-    /// `[B, L, out_channels·∏patch]` (this DiT's dtype) **without** unpatchifying. This is
-    /// [`forward`](Self::forward)'s body minus the patch-embed in / unpatchify out, the seam the Bernini
-    /// renderer (sc-11004) uses: at batch 1 the packed `[sources…, target]` sequence is plain full
-    /// self-attention (the reference's varlen attention with a single `cu_seqlens` segment), so the
-    /// caller assembles the token + RoPE concat, calls this once, then slices the target tokens and
-    /// [`unpatchify_tokens`](Self::unpatchify_tokens) them.
+    /// Run the block stack + output head over a **pre-embedded, pre-packed** token sequence `tokens
+    /// [B, L, dim]` (bf16) with caller-supplied RoPE `cos`/`sin [L, head_dim/2]` and the projected
+    /// cross-attention `context [B, S, dim]` — returning the per-token velocity `[B, L,
+    /// out_channels·∏patch]` (this DiT's dtype) **without** unpatchifying. This is
+    /// [`forward`](Self::forward)'s body minus the patch-embed in / unpatchify out (introduced for
+    /// the since-retired Bernini renderer, sc-11004): at batch 1 a packed `[sources…, target]`
+    /// sequence is plain full self-attention (the reference's varlen attention with a single
+    /// `cu_seqlens` segment), so the caller assembles the token + RoPE concat, calls this once,
+    /// then slices the target tokens and [`unpatchify_tokens`](Self::unpatchify_tokens) them.
     pub fn forward_packed(
         &self,
         tokens: &Tensor,
@@ -1776,7 +1778,8 @@ impl WanTransformer {
 
     /// Unpatchify a per-token velocity `[B, L, out_channels·∏patch]` (with `L = ppf·pph·ppw`) back to a
     /// spatial latent `[B, out_channels, F, Hl, Wl]` (f32) — the tail of [`forward`](Self::forward),
-    /// exposed so the Bernini renderer can unpatchify the **target-sliced** packed output (sc-11004).
+    /// exposed so a packed-conditioning caller can unpatchify the **target-sliced** packed output
+    /// (sc-11004).
     pub fn unpatchify_tokens(&self, out: &Tensor, grid: (usize, usize, usize)) -> Result<Tensor> {
         candle_gen::patchify::unpatchify_3d(
             out,

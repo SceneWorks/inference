@@ -28,9 +28,13 @@ class TargetedCudaTests(unittest.TestCase):
         return diagnostic.bind("controller", "candle-cuda", selection, tracked or read, prior)
 
     def test_continuation_has_three_independent_fixed_schedules_and_frozen_rank_interval(self):
+        # SW-F407: the Mochi cohort's only unresolved timing domain was the retired SVD case, so its
+        # timing continuation is refused, and its memory continuation keeps only the Mochi slots.
+        _, previous = self.binding(proof.cohorts.MOCHI)
+        with self.assertRaisesRegex(ValueError, "continuation case set"):
+            diagnostic.continuation(diagnostic.TIMING_CONTINUATION, proof.cohorts.MOCHI, previous)
         for cohort, name, count in ((proof.cohorts.WAN, diagnostic.TIMING_CONTINUATION, 80),
-                                    (proof.cohorts.MOCHI_SVD, diagnostic.TIMING_CONTINUATION, 80),
-                                    (proof.cohorts.MOCHI_SVD, diagnostic.MEMORY_CONTINUATION, 6)):
+                                    (proof.cohorts.MOCHI, diagnostic.MEMORY_CONTINUATION, 4)):
             _, previous = self.binding(cohort)
             cases, current = diagnostic.continuation(name, cohort, previous)
             self.assertEqual(len(proof.phases(cases, current)), count)
@@ -67,10 +71,12 @@ class TargetedCudaTests(unittest.TestCase):
 
     def test_gpu0_continuations_bind_fresh_card_and_preserve_original_gpu1_scope(self):
         gpu0 = diagnostic.GPU0_HARDWARE
+        _, previous = self.binding(proof.cohorts.MOCHI, name=diagnostic.GPU0_TIMING, uuid=gpu0["uuid"])
+        with self.assertRaisesRegex(ValueError, "continuation case set"):
+            diagnostic.continuation(diagnostic.GPU0_TIMING, proof.cohorts.MOCHI, previous)
         for cohort, fresh, old, count in (
             (proof.cohorts.WAN, diagnostic.GPU0_TIMING, diagnostic.TIMING_CONTINUATION, 80),
-            (proof.cohorts.MOCHI_SVD, diagnostic.GPU0_TIMING, diagnostic.TIMING_CONTINUATION, 80),
-            (proof.cohorts.MOCHI_SVD, diagnostic.GPU0_MEMORY, diagnostic.MEMORY_CONTINUATION, 6),
+            (proof.cohorts.MOCHI, diagnostic.GPU0_MEMORY, diagnostic.MEMORY_CONTINUATION, 4),
         ):
             _, previous = self.binding(cohort, name=fresh, uuid=gpu0["uuid"])
             cases, extension = diagnostic.continuation(fresh, cohort, previous)
@@ -220,8 +226,8 @@ class TargetedCudaTests(unittest.TestCase):
     def test_dedicated_only_retry_is_immediate_fresh_and_keeps_owned_pid_identity(self):
         from scripts.ci import wddm_process_memory as w
         from scripts.ci.scail_plural import wddm_retry
-        _, extension = self.binding(proof.cohorts.MOCHI_SVD)
-        adapter = extension["retained"]["cuda-svd-euler-cfg"]["dedicated_adapter"]
+        _, extension = self.binding(proof.cohorts.MOCHI)
+        adapter = extension["retained"]["cuda-mochi-masked-euler"]["dedicated_adapter"]
         policy = SimpleNamespace(poll_millis=125)
         for stamp, missing in ((110, 0), (104, 1), (100, 1)):
             with self.subTest(stamp=stamp), patch.object(w, "_query") as query, \
@@ -249,7 +255,7 @@ class TargetedCudaTests(unittest.TestCase):
 
     def test_exact_adjacent_schedule_and_retained_sources_across_all_cuda_cohorts(self):
         recovered, unresolved, original = 0, 0, 0
-        for cohort, nroles in ((proof.cohorts.WAN, 40), (proof.cohorts.MOCHI_SVD, 52), (proof.cohorts.SCAIL, 2)):
+        for cohort, nroles in ((proof.cohorts.WAN, 40), (proof.cohorts.MOCHI, 6), (proof.cohorts.SCAIL, 2)):
             cases, extension = self.binding(cohort)
             self.assertEqual(len(proof.phases(cases, extension)), nroles)
             for case, retained in extension["retained"].items():
@@ -271,7 +277,10 @@ class TargetedCudaTests(unittest.TestCase):
                     recovered += slot["source"] == "follow-up" and slot["verdict"] == "pass"
                     unresolved += slot["verdict"] == "inconclusive"
                     original += slot["source"] == "retained"
-        self.assertEqual((recovered, unresolved, original), (10, 7, 18))
+        # (10, 7, 18) before SW-F407 dropped the three retired SVD rows' (5, 3, 7).
+        self.assertEqual((recovered, unresolved, original), (5, 4, 11))
+        self.assertFalse(any("svd" in case for cohort in (proof.cohorts.WAN, proof.cohorts.MOCHI, proof.cohorts.SCAIL)
+                             for case in self.binding(cohort)[1]["retained"]))
 
     def test_manifest_and_actual_handle_source_are_frozen(self):
         for path in [diagnostic.MANIFEST, *diagnostic.ROOT_HANDLE_SOURCE]:

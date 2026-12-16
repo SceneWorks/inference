@@ -90,10 +90,10 @@ pub struct Capabilities {
     /// inspection rather than by dispatching a job and reading the failure — the same
     /// discoverability argument [`size_floor`](Self::size_floor) makes for the size axis.
     ///
-    /// The same argument carries the ceiling (sc-19559): SVD-XT refuses `steps > 200` in both
-    /// lanes' `validate`, but nothing said so on the advertised surface, so the only way to learn
-    /// the bound was to dispatch a job. A [`StepSupport::Range`] declaration makes the shared
-    /// floor the enforcing site and the descriptor the discoverable one.
+    /// The same argument carries the ceiling (sc-19559): the since-retired SVD-XT providers refused
+    /// `steps > 200` in both lanes' `validate`, but nothing said so on the advertised surface, so
+    /// the only way to learn the bound was to dispatch a job. A [`StepSupport::Range`] declaration
+    /// makes the shared floor the enforcing site and the descriptor the discoverable one.
     ///
     /// # Conformance coupling
     ///
@@ -1104,7 +1104,7 @@ impl Capabilities {
                     }
                     // The advertised RANGE (sc-19559). Distinct from the shared sanity cap above:
                     // that one is a footgun guard every model shares, this is the model's own
-                    // engine bound — SVD-XT's 200, Kolors' 1100 train timesteps — which used to
+                    // engine bound — ACE-Step's 200, Kolors' 1100 train timesteps — which used to
                     // live only inside a provider `validate` and so was undiscoverable
                     // weights-free.
                     StepSupport::Range { min, max } => format!(

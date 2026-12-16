@@ -19,8 +19,6 @@ REQUIRED_MAPPINGS = {
     ("crates/llm/mlx-llm/src/primitives/paged_kv_cache.rs", "pub struct PagedKvCache"),
     ("crates/llm/mlx-llm/src/primitives/paged_kv_cache.rs", "pub fn shareable_prefix_blocks"),
     ("crates/llm/mlx-llm/src/primitives/attention.rs", "pub fn sdpa_capped"),
-    ("crates/media/mlx-gen/mlx-gen-krea-realtime/src/causal.rs", "pub fn window_prev"),
-    ("crates/media/mlx-gen/mlx-gen-krea-realtime/src/causal.rs", "pub fn append"),
 }
 
 

@@ -993,9 +993,10 @@ fn validate_context_revision_shape(
 }
 
 /// Provider-owned digest of the *actual* animation carrier bytes: the character image, its paired
-/// color mask, and every driving frame/mask pair, each bound by geometry **and** pixel content.
-/// SVD hashes `reference.pixels` and Wan hashes every clip frame; SCAIL-2 previously bound only the
-/// caller-declared `WxH`, so two requests that differed only in pixel content shared one identity.
+/// color mask, and every driving frame/mask pair, each bound by geometry **and** pixel content. Wan
+/// hashes every clip frame (as the since-retired SVD hashed `reference.pixels`); SCAIL-2 previously
+/// bound only the caller-declared `WxH`, so two requests that differed only in pixel content shared
+/// one identity.
 pub fn carrier_source_digest(request: &GenerationRequest) -> gen_core::Result<String> {
     let carrier = request.scail2_animation_conditioning()?;
     let mut hasher = Sha256::new();
@@ -1034,7 +1035,7 @@ pub fn carrier_source_digest(request: &GenerationRequest) -> gen_core::Result<St
 }
 
 /// The one place the executing identity is derived, for both this provider and any admitting
-/// caller (the SVD/Wan `request_evidence_revision` shape). The carrier digest comes from the
+/// caller (the Wan `request_evidence_revision` shape). The carrier digest comes from the
 /// request's own bytes, never from the revision being checked.
 pub fn request_evidence_revision(
     evidence: &MemoryStructuralResidentEvidence,
@@ -1090,8 +1091,8 @@ fn validate_request_identity(
 
 /// Refuse a memory-managed generate whose request is not the one the admitted scope opened.
 /// `active_context` was armed and cleared but never read, so a crossed request could execute under
-/// another request's admission (SVD's `ACTIVE_EVIDENCE` and Wan's `ActiveEvidenceGuard` both
-/// enforce this).
+/// another request's admission (Wan's `ActiveEvidenceGuard` enforces this, as the since-retired
+/// SVD's `ACTIVE_EVIDENCE` did).
 pub(crate) fn validate_active_request(
     memory: &PreparedMemory,
     request: &GenerationRequest,
@@ -1273,8 +1274,8 @@ pub(crate) fn validate_generation_request(request: &GenerationRequest) -> gen_co
             .iter()
             .chain(carrier.driving_masks)
             .any(|frame| (frame.width, frame.height) != (request.width, request.height))
-        // A declared `WxH` with an empty or short buffer is not a carrier. SVD and Wan both verify
-        // `w*h*3 == pixels.len()`; without it a carrier of empty buffers validated.
+        // A declared `WxH` with an empty or short buffer is not a carrier. Wan (and formerly SVD)
+        // verify `w*h*3 == pixels.len()`; without it a carrier of empty buffers validated.
         || [carrier.character, carrier.character_mask]
             .into_iter()
             .chain(carrier.driving_frames)

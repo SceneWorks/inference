@@ -14,7 +14,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_MEMBER_COUNT = 138
+EXPECTED_MEMBER_COUNT = 133
 INTERNAL_PACKAGES = {
     "sceneworks-gen-backend",
     "sceneworks-gen-cv",
@@ -232,7 +232,7 @@ PRODUCTION_ENV_READS = frozenset({
     "SDXL_PREDICTION_BUDGET_BYTES", "MLX_GEN_SANA_DECODE_TILE", "ANIMA_SPLIT_FILES",
     # Numeric / behaviour A/B toggles (boolean ones go through `env_flag`).
     "FLUX2_IMG_GUIDANCE", "PID_PIXEL_POS_ABS", "SCAIL2_COMPUTE_BF16", "SDXL_LORA_VENDORED",
-    "SVD_FORCE_BF16", "SVD_FORCE_F16", "WAN_ATTN_SOFTMAX_BF16",
+    "WAN_ATTN_SOFTMAX_BF16",
     # Calibration / measurement / proof harness inputs and CI provenance.
     "MEMORY_EXPECTED_ABI", "MEMORY_EXPECTED_FINGERPRINT", "MODEL_INFERENCE_CASE_FQN", "GITHUB_SHA",
     "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "MOSS_CPU_RECEIPT_PATH", "MOSS_CUDA_UNIT_EXPECTED_GPU_UUID",
@@ -251,7 +251,7 @@ PRODUCTION_ENV_READS = frozenset({
     "SDXL_IOS_QUANTUM_CPU_BODY_DONE", "SDXL_IOS_QUANTUM_CPU_CHILD",
     # Debug output only (never numerics).
     "MOSS_CODEC_DEBUG", "MOSS_TTSD_CODEC_DEBUG", "PID_CAPTURE_LATENT", "SDXL_VAE_TRACE_TILE",
-    "SVD_DEBUG", "ZIMAGE_PRINT_ANCHOR", "ZIMAGE_PROOF_PRINT_ONLY",
+    "ZIMAGE_PRINT_ANCHOR", "ZIMAGE_PROOF_PRINT_ONLY",
 })
 
 # The crate that owns the shared PiD decode seam and, since sc-15775, the shared per-route decode
@@ -402,15 +402,6 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
         "same 64 Mi score-element budget (`67_108_864`) spelled as a literal on candle and via "
         "`mlx_gen::attention::CONSTRAINED_ATTN_SCORES_BUDGET as u32` on mlx; `_const_numbers` "
         "resolves same-crate names only (SW-7439)."
-    ),
-    ("bernini", "ATTENTION_CHUNK_SIZE"): (
-        "same 64 Mi score-element budget (`67_108_864`) spelled as a literal on candle and via "
-        "`mlx_gen::attention::CONSTRAINED_ATTN_SCORES_BUDGET as u32` on mlx; `_const_numbers` "
-        "resolves same-crate names only (SW-7439)."
-    ),
-    ("bernini", "TRANSFORMER_WINDOW_SIZE"): (
-        "per-backend rung-4 block-stream default window: candle's `CandleBlockStack` defaults to "
-        "window 1 for minimum CUDA/CPU residency; mlx's `MlxBlockStack` defaults to 10 (SW-7439)."
     ),
     ("catalog", "BESPOKE_UTILITY_CRATES"): (
         "each backend's own inventory of platform-owned crates, not a shared declaration: candle "
@@ -924,21 +915,11 @@ CROSS_BACKEND_FIXTURE_PREFIX = "SHARED_FIXTURE_"
 # encode reference. Each lane's `#[ignore]`d encode gate is sound against its own; they are simply not
 # one shared reference, and that is recorded here rather than gated, because nothing here can tell a
 # deliberate second dump from a drifted copy.
-#
-# `bernini` earns its place with the smallest surface of the five, and deliberately so: most of its
-# fixture geometry is carried in each golden's own safetensors `__metadata__` and read back by both
-# lanes, which needs no gate at all — one copy of a number cannot disagree with itself. Only what the
-# goldens do not record is declared as `SHARED_FIXTURE_*`.
 CROSS_BACKEND_FIXTURE_FAMILIES: dict[str, str] = {
     "anima": (
         "six committed golden JSONs, byte-identical on both sides. The synthetic-DiT golden records "
         "only `shape`/`count`/moments, so the tiny `DitConfig`, the FNV-1a-of-key seeds, the LCG "
         "recurrence and the synthetic inputs must agree or the two lanes summarise different models."
-    ),
-    "bernini": (
-        "ten byte-identical goldens. Most geometry rides each golden's `__metadata__` and is read by "
-        "both lanes; the assembly backbone shape, the ViT-guidance weights and the template task "
-        "matrix are the remainder both lanes hand-type."
     ),
     "krea": (
         "six byte-identical fixtures, including `variant5_native_keys.txt`. Both lanes hand-type the "
@@ -974,8 +955,8 @@ CROSS_BACKEND_GEOMETRY_TOLERANCE = 1e-12
 # The `^pub const` this replaced was column-0-only, which across the 33 swept families left 68
 # indented `pub const` and 257 `pub(crate) const` declarations unread — 24 of them declared under the
 # same name on *both* backends, and every one of those a cross-backend geometry or sampling default:
-# `bernini`'s nine `Defaults::{STEPS, NUM_FRAMES, OMEGA_*, ETA, MOMENTUM, NORM_THRESHOLD}`,
-# `sensenova`'s nine, `qwen-image`'s two, and one each in `ltx`, `krea`, `wan` and minimax-h3 itself
+# `bernini`'s nine `Defaults::{STEPS, NUM_FRAMES, OMEGA_*, ETA, MOMENTUM, NORM_THRESHOLD}` (that
+# family was retired in SW-F407), `sensenova`'s nine, `qwen-image`'s two, and one each in `ltx`, `krea`, `wan` and minimax-h3 itself
 # (`DitProjections::TENSOR_COUNT`). An associated const on a type is reached the same way, so
 # `WanVae16::VAE_TILING` is now compared as a value rather than only through the two `lib.rs`
 # re-exports that name it.
@@ -2741,8 +2722,8 @@ def check_snapshot_path_derivation(root: Path) -> None:
 
     1. It is **function-scoped**, so a resolver that reads its override in one function and joins
        ``$HOME`` in another reads as a derivation. No such site exists today — the accessor shapes
-       in `mlx-gen-scail2` and `mlx-gen-krea-realtime` join nothing and are excluded by the store
-       literal — but a future one would need the override moved into the joining function, or an
+       in `mlx-gen-scail2` (and the since-retired `mlx-gen-krea-realtime`) join nothing and are
+       excluded by the store literal — but a future one would need the override moved into the joining function, or an
        exemption argued here.
     2. It cannot tell a *derived cache* (correctly given a ``$HOME`` fallback) from a *provided
        input* (which should hard-fail with the epic-13657 message). Both satisfy it. Which of the
@@ -3136,9 +3117,6 @@ BESPOKE_MEMORY_SKELETONS: dict[tuple[str, str], str] = {
     ("candle-gen-supra2", "architecture_facts"): (
         "already a one-line delegate to the shared gen_core::supra2::memory_architecture_facts over the resolved bundle config"
     ),
-    ("candle-gen-svd", "safety_check"): (
-        "validates against the PreparedSvdMemory receipt"
-    ),
     ("candle-gen-wan", "architecture_facts"): (
         "I2V derivation is a per-route preset or loader parse keyed by WanI2vRoute, not a LoadSpec"
     ),
@@ -3146,10 +3124,6 @@ BESPOKE_MEMORY_SKELETONS: dict[tuple[str, str], str] = {
         "I2V admission is the shared gen_core::wan_i2v_memory::validate_context over a PreparedWanI2vMemory receipt"
     ),
     ("mlx-gen-anima", "architecture_facts"): _MLX_PRESET_ARCHITECTURE,
-    ("mlx-gen-bernini", "architecture_facts"): _MLX_PRESET_ARCHITECTURE,
-    ("mlx-gen-bernini", "registered_valid_fixture"): (
-        "multi-request v2v/r2v/rv2v/mv2v/ads2v fixture assembly with provider requests and reference receipts"
-    ),
     ("mlx-gen-chroma", "safety_check"): (
         "route gate reads the loaded LoadSpec (route mode, references, overlay, PiD overlay)"
     ),
@@ -3177,10 +3151,6 @@ BESPOKE_MEMORY_SKELETONS: dict[tuple[str, str], str] = {
     ("mlx-gen-krea", "registered_valid_fixture"): (
         "synthesizes executable requests per route set, with a raw-only phased route and per-route PiD permission"
     ),
-    ("mlx-gen-krea-realtime", "architecture_facts"): _MLX_PRESET_ARCHITECTURE,
-    ("mlx-gen-krea-realtime", "safety_check"): (
-        "re-derives the expected contract from the LoadSpec and binds sealed artifact and request receipts"
-    ),
     ("mlx-gen-ltx", "architecture_facts"): _MLX_PRESET_ARCHITECTURE,
     ("mlx-gen-ltx", "registered_safety_check"): (
         "gate binds the context to the loaded route's overlay receipt derived from the LoadSpec"
@@ -3201,10 +3171,6 @@ BESPOKE_MEMORY_SKELETONS: dict[tuple[str, str], str] = {
         "a pure function over a UNetConfig/VaeConfig pair shared with kolors: per-model config data, no skeleton"
     ),
     ("mlx-gen-sensenova", "architecture_facts"): _MLX_PRESET_ARCHITECTURE,
-    ("mlx-gen-svd", "architecture_facts"): _MLX_PRESET_ARCHITECTURE,
-    ("mlx-gen-svd", "safety_check"): (
-        "validates against the PreparedSvdMemory receipt"
-    ),
     ("mlx-gen-wan", "architecture_facts"): _MLX_PRESET_ARCHITECTURE,
     ("mlx-gen-wan", "safety_check"): (
         "I2V admission is the shared gen_core::wan_i2v_memory::validate_context over a PreparedWanI2vMemory receipt"
@@ -3890,7 +3856,7 @@ def check_cross_backend_geometry(metadata: dict, root: Path) -> None:
        values read out of the released checkpoint through diffusers, and both sides are held to them.
 
     4. **The test fixtures' geometry agrees too** (sc-19496). Every family in
-       ``CROSS_BACKEND_FIXTURE_FAMILIES`` — `anima`, `bernini`, `krea`, `ltx`, `minimax-h3`, `sana` —
+       ``CROSS_BACKEND_FIXTURE_FAMILIES`` — `anima`, `krea`, `ltx`, `minimax-h3`, `sana` —
        commits
        fixture files byte-identically on both sides and loads them through geometry each lane
        hand-types, so a drift in either config leaves both lanes internally consistent and both parity

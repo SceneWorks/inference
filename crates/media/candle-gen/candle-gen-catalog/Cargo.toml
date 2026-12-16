@@ -8,7 +8,6 @@ license = "Apache-2.0"
 [dependencies]
 candle-gen = { path = "../candle-gen" }
 candle-gen-anima = { path = "../candle-gen-anima" }
-candle-gen-bernini = { path = "../candle-gen-bernini" }
 candle-gen-chroma = { path = "../candle-gen-chroma" }
 candle-gen-clip = { path = "../candle-gen-clip" }
 candle-gen-flux = { path = "../candle-gen-flux" }
@@ -39,7 +38,6 @@ candle-gen-sdxl = { path = "../candle-gen-sdxl" }
 candle-gen-seedvr2 = { path = "../candle-gen-seedvr2" }
 candle-gen-sensenova = { path = "../candle-gen-sensenova" }
 candle-gen-supra2 = { path = "../candle-gen-supra2" }
-candle-gen-svd = { path = "../candle-gen-svd" }
 candle-gen-wan = { path = "../candle-gen-wan" }
 candle-gen-z-image = { path = "../candle-gen-z-image" }
 
@@ -53,7 +51,6 @@ default = []
 metal = [
     "candle-gen/metal",
     "candle-gen-anima/metal",
-    "candle-gen-bernini/metal",
     "candle-gen-chroma/metal",
     "candle-gen-clip/metal",
     "candle-gen-flux/metal",
@@ -84,14 +81,12 @@ metal = [
     "candle-gen-seedvr2/metal",
     "candle-gen-sensenova/metal",
     "candle-gen-supra2/metal",
-    "candle-gen-svd/metal",
     "candle-gen-wan/metal",
     "candle-gen-z-image/metal",
 ]
 cuda = [
     "candle-gen/cuda",
     "candle-gen-anima/cuda",
-    "candle-gen-bernini/cuda",
     "candle-gen-chroma/cuda",
     "candle-gen-clip/cuda",
     "candle-gen-flux/cuda",
@@ -122,7 +117,6 @@ cuda = [
     "candle-gen-seedvr2/cuda",
     "candle-gen-sensenova/cuda",
     "candle-gen-supra2/cuda",
-    "candle-gen-svd/cuda",
     "candle-gen-wan/cuda",
     "candle-gen-z-image/cuda",
 ]
