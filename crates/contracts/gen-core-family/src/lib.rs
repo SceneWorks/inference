@@ -81,19 +81,23 @@ pub const fn flux2_klein_nag_capability() -> gen_core::NagCapability {
 }
 
 pub mod bernini_plan;
+pub mod caption_bound;
 pub mod face_align;
 pub mod fx_program;
 pub mod ideogram_4_6;
 pub mod ideogram_scheduler;
 pub mod instantid_kps;
+pub mod krea_edit;
 pub mod krea_multiphase;
 pub mod krea_schedule;
 pub mod mochi;
 pub mod qwen_image_2_1;
+pub mod qwen_image_edit;
 pub mod scail2;
 pub mod sd3_encoder_artifacts;
 pub mod sd3_request;
 pub mod sdxl_ldm;
+pub mod sdxl_nag;
 pub mod seedvr2_video;
 pub mod sensenova_u1;
 pub mod svd;

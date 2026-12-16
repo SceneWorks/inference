@@ -47,15 +47,29 @@ pub(crate) fn denoise_nag_workspace_bytes(
     height: u32,
     generated_frames: usize,
 ) -> gen_core::Result<u64> {
+    Ok(wan_nag_workspace_bytes(descriptor, req, width, height, generated_frames)?.unwrap_or(0))
+}
+
+/// The route's declared NAG workspace for `req` at the canvas and generated clip length the
+/// denoise runs; `None` without active NAG. The one pricing core behind both the fit gate
+/// ([`denoise_nag_workspace_bytes`]) and every MLX Wan provider's
+/// `Generator::request_nag_workspace_bytes`, so the admitted price and the gated price cannot
+/// drift.
+pub(crate) fn wan_nag_workspace_bytes(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+    width: u32,
+    height: u32,
+    generated_frames: usize,
+) -> gen_core::Result<Option<u64>> {
     let frames = u32::try_from(generated_frames).unwrap_or(u32::MAX);
-    Ok(gen_core::nag_request_workspace_bytes(
+    gen_core::nag_request_workspace_bytes(
         &descriptor.capabilities,
         req,
         gen_core::NagRequestShape::of(req)
             .with_canvas(width, height)
             .with_frames(frames),
-    )?
-    .unwrap_or(0))
+    )
 }
 
 /// The NAG receipt of a finished Wan render: the resolved controls and the executed steps.

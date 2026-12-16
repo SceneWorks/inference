@@ -141,7 +141,7 @@
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/wan14b.rs",
               "symbol": "sc20686_observer::activate_requested",
-              "line": 1588
+              "line": 1630
             }
           ],
           "creation": [
@@ -184,7 +184,7 @@
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/wan14b.rs",
               "symbol": "sc20686_observer::activate_requested",
-              "line": 1588
+              "line": 1630
             }
           ],
           "creation": [
@@ -227,7 +227,7 @@
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/model_vace.rs",
               "symbol": "sc20686_observer::activate_requested",
-              "line": 554
+              "line": 551
             }
           ],
           "creation": [
@@ -270,7 +270,7 @@
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/model_vace_fun.rs",
               "symbol": "sc20686_observer::activate_requested",
-              "line": 691
+              "line": 693
             }
           ],
           "creation": [
@@ -684,7 +684,7 @@
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/model_vace.rs",
               "symbol": "sc20686::observe_generation",
-              "line": 1315
+              "line": 1323
             }
           ],
           "product_residency": "sequential",

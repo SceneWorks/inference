@@ -1470,6 +1470,18 @@ impl Generator for MossImage {
         memory_strategy::edit_request_peak(self.variant, &self.spec, request, edit_req.as_inputs())
             .map(Some)
     }
+    /// An edit's references ride in `extensions.moss_image.edit`, which the shared default never
+    /// reads; the guided attention reads them all as a shared span (SW-7522).
+    fn request_nag_workspace_bytes(
+        &self,
+        request: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        gen_core_moss_image::moss_image_edit::request_nag_workspace_bytes(
+            self.variant,
+            &self.descriptor.capabilities,
+            request,
+        )
+    }
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
     }
@@ -2374,6 +2386,51 @@ mod nag_capability_tests {
                 caps.resolve_nag(&request(other, None)),
                 Err(gen_core::Error::Msg(_))
             ));
+        }
+    }
+
+    /// `MossImage` loads weights at construction, so the override's shared law is checked against
+    /// both MLX descriptors' declared capabilities: an edit prices its typed references.
+    #[test]
+    fn nag_edit_prices_typed_references_with_the_mlx_descriptors() {
+        let side = 2048u32;
+        let mut req = GenerationRequest {
+            prompt: "make it night".into(),
+            width: 1024,
+            height: 1024,
+            count: 1,
+            guidance: Some(1.0),
+            ..Default::default()
+        };
+        req.features.nag = Some(gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        });
+        req.extensions.moss_image = Some(gen_core::MossImageExtension::from_edit(
+            gen_core::moss_image_edit::MossImageEditRequest {
+                references: vec![
+                    gen_core::Image {
+                        width: side,
+                        height: side,
+                        pixels: vec![0; (side * side * 3) as usize],
+                    };
+                    4
+                ],
+                reference_max_edge: 2048,
+                ..Default::default()
+            },
+        ));
+        let workspace = gen_core_moss_image::moss_image::MOSS_IMAGE_NAG_WORKSPACE;
+        for (variant, desc) in [
+            (MossImageVariant::Base, descriptor_base()),
+            (MossImageVariant::Sft, descriptor_sft()),
+        ] {
+            assert_eq!(
+                request_nag_workspace_bytes(variant, &desc.capabilities, &req).unwrap(),
+                Some(workspace.incremental_workspace_bytes(1024, 1024, 1, 4096, 4096, 65_536)),
+                "{}",
+                desc.id
+            );
         }
     }
 }

@@ -1235,6 +1235,54 @@ mod tests {
         }
     }
 
+    /// The NAG price (`gen_core_ltx::nag::ltx_dfr_round_tiles`) walks exactly the tiles, anchors
+    /// and slots this loop denoises, so a guided tile can never outgrow its price.
+    #[test]
+    fn nag_round_tiles_are_the_denoised_tiles() {
+        let video = ramp_latent(1, 16, 0.0);
+        let (carry_pos, carry_kf) = stage2_carry(1);
+        let calls = RefCell::new(Vec::new());
+        let seen = RefCell::new(Vec::new());
+        let mut inner = recording_denoiser(&calls);
+        let mut record = |job: &DfrTileJob| -> candle_gen::Result<DfrTileResult> {
+            seen.borrow_mut().push((
+                job.round,
+                job.tile.clone(),
+                job.anchor_positions_local.len(),
+                job.slot_positions_local.len(),
+            ));
+            inner(job)
+        };
+        run_temporal_rounds(
+            &video,
+            &carry_pos,
+            &carry_kf,
+            &[],
+            121,
+            24.0,
+            5,
+            2,
+            &mut fake_upsample,
+            &mut record,
+        )
+        .unwrap();
+        let priced: Vec<(u32, DfrTileRange, usize, usize)> =
+            gen_core_ltx::nag::ltx_dfr_round_tiles(&carry_pos, 121, 2)
+                .unwrap()
+                .into_iter()
+                .zip(1u32..)
+                .flat_map(|(tiles, round)| {
+                    tiles.into_iter().map(move |tile| {
+                        let (anchors, slots) =
+                            (tile.anchor_kf_global.len(), tile.slot_kf_global.len());
+                        (round, tile, anchors, slots)
+                    })
+                })
+                .collect();
+        assert_eq!(priced.len(), 6);
+        assert_eq!(*seen.borrow(), priced);
+    }
+
     /// Twin of the MLX inter-round continuity test: round-2 anchors must include seams that exist
     /// only because round-1 slots were merged into the carry bag, carrying round-1 tile content.
     #[test]

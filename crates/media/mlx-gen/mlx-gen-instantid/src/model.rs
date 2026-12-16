@@ -411,6 +411,19 @@ impl InstantIdReload {
 }
 
 impl InstantId {
+    /// The request-wide CLIP window count the resident tokenizer splits `prompt` and `negative`
+    /// into, for the NAG price (SW-7522); `None` while the tokenizer is released between staged
+    /// phases.
+    pub(crate) fn common_window_count(
+        &self,
+        prompt: &str,
+        negative: &str,
+    ) -> Option<Result<usize>> {
+        self.tokenizer
+            .as_ref()
+            .map(|tokenizer| tokenizer.window_count(prompt, Some(negative)))
+    }
+
     fn transition_memory_phase(&self, next: Option<MemoryPhase>) -> Result<()> {
         transition_shared_phase_observer(&self.active_phase_observer, next)
     }

@@ -106,7 +106,9 @@ use candle_gen::gen_core::{
 };
 use candle_gen::residency::Residency;
 use candle_gen::{CandleError as Error, Result};
-use gen_core_family::qwen_image_2_1::nag::qwen_image_2_1_nag_capability;
+use gen_core_family::qwen_image_2_1::nag::{
+    prompt_row_limit, qwen_image_2_1_nag_capability, qwen_image_2_1_request_nag_workspace_bytes,
+};
 use gen_core_family::qwen_image_2_1::pag::{
     qwen_image_2_1_pag_capability, qwen_image_2_1_turbo_pag_capability,
 };
@@ -736,6 +738,22 @@ impl Generator for QwenImage21 {
             req,
         )
         .map_err(|error| labelled(self.variant.id(), error.into()))
+    }
+
+    /// The NAG negative prefix holds the negative prompt and every reference's fitted rows, with
+    /// their K/V in every block: priced by the shared Qwen-Image 2.1 law over the same
+    /// `reference_target_size` fit the encode runs, not the text bound alone. Each prompt's text
+    /// rows are capped at what this generator's encode keeps: the tokenizer's
+    /// [`loader::MAX_PROMPT_TOKENS`] less the system prefix it drops.
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        qwen_image_2_1_request_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            req,
+            prompt_row_limit(loader::MAX_PROMPT_TOKENS, self.drop_count),
+        )
     }
 
     fn generate(
@@ -2181,6 +2199,149 @@ mod execution_policy_tests {
             // Without active NAG and with CFG off, no negative text is encoded.
             assert_eq!(off.negative_conditioning_prompt(false), None);
         }
+    }
+
+    /// The price `Generator::request_nag_workspace_bytes` returns, over each id's own descriptor
+    /// (the generator itself needs a snapshot on disk): inactive NAG is free, text-to-image is the
+    /// shared default, and a reference adds its fitted rows to the packed references and to the
+    /// retained negative prefix.
+    #[test]
+    fn nag_workspace_prices_the_negative_prefix_references() {
+        use candle_gen::gen_core::{nag_request_workspace_bytes, Conditioning, NagRequestShape};
+        use gen_core_family::qwen_image_2_1::nag::NAG_MAX_TEXT_TOKENS;
+        let nag = candle_gen::gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let request = |conditioning: Vec<Conditioning>, nag| {
+            let mut req = GenerationRequest {
+                prompt: "a red fox".into(),
+                width: 1024,
+                height: 1024,
+                conditioning,
+                ..Default::default()
+            };
+            req.features.nag = nag;
+            req
+        };
+        let reference = Conditioning::Reference {
+            image: candle_gen::gen_core::Image {
+                width: 819,
+                height: 5,
+                pixels: vec![0; 819 * 5 * 3],
+            },
+            strength: None,
+        };
+        // An illustrative system-prefix drop; a loaded generator derives its own from the tokenizer.
+        let limit = prompt_row_limit(loader::MAX_PROMPT_TOKENS, 13);
+        for desc in [descriptor(), descriptor_turbo()] {
+            let caps = &desc.capabilities;
+            let price = |req: &GenerationRequest| {
+                qwen_image_2_1_request_nag_workspace_bytes(caps, req, limit).unwrap()
+            };
+            assert_eq!(price(&request(vec![reference.clone()], None)), None);
+            let t2i = request(vec![], Some(nag.clone()));
+            assert_eq!(
+                price(&t2i),
+                nag_request_workspace_bytes(caps, &t2i, NagRequestShape::of(&t2i)).unwrap()
+            );
+            let edit = request(vec![reference.clone()], Some(nag.clone()));
+            let text = u64::from(NAG_MAX_TEXT_TOKENS);
+            let exact = NagRequestShape::of(&edit)
+                .with_positive_tokens(text)
+                .with_reference_tokens(4920)
+                .with_negative_tokens(text + 4920);
+            assert_eq!(
+                price(&edit),
+                nag_request_workspace_bytes(caps, &edit, exact).unwrap()
+            );
+            assert!(
+                price(&edit).unwrap()
+                    > nag_request_workspace_bytes(caps, &edit, NagRequestShape::of(&edit))
+                        .unwrap()
+                        .unwrap()
+            );
+            // A 3000-byte NAG negative keeps ~3000 rows (template, one reference group, caption).
+            let mut long = nag.clone();
+            long.negative_prompt = "a".repeat(3000);
+            let long_edit = request(vec![reference.clone()], Some(long));
+            let exact = NagRequestShape::of(&long_edit)
+                .with_positive_tokens(text)
+                .with_reference_tokens(4920)
+                .with_negative_tokens(19 + 10 + 3000 + 4920);
+            assert_eq!(
+                price(&long_edit),
+                nag_request_workspace_bytes(caps, &long_edit, exact).unwrap()
+            );
+        }
+    }
+
+    /// The trait-level override on a generator loaded from the committed tiny snapshot under
+    /// `Sequential` (no component is materialized before a render): it prices each prompt's text
+    /// rows against its own encode limit, `MAX_PROMPT_TOKENS` less the tokenizer's own system
+    /// prefix drop. Inactive NAG is `None`, a short prompt is the 1024-row floor, a ~3000-byte
+    /// negative its own ~3000 rows, and an overlong prompt and negative the truncation limit.
+    #[test]
+    fn loaded_generator_prices_nag_text_rows_at_its_own_encode_limit() {
+        use candle_gen::gen_core::{
+            nag_request_workspace_bytes, NagRequestShape, OffloadPolicy, WeightsSource,
+        };
+        let tiny = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../mlx-gen/mlx-gen-qwen-image-2-1/tests/fixtures/tiny-snapshot");
+        let spec = LoadSpec::new(WeightsSource::Dir(tiny.clone()))
+            .with_offload_policy(OffloadPolicy::Sequential);
+        let generator = load(&spec).expect("the tiny snapshot loads deferred");
+        let drop = system_prompt_drop_count(&loader::load_tokenizer(&tiny).unwrap()).unwrap();
+        assert!(drop > 0);
+        let limit = prompt_row_limit(loader::MAX_PROMPT_TOKENS, drop);
+        assert_eq!(limit, (4096 - drop) as u64);
+        let caps = &generator.descriptor().capabilities;
+        let request = |prompt: &str, negative: &str| {
+            let mut req = GenerationRequest {
+                prompt: prompt.into(),
+                width: 1024,
+                height: 1024,
+                ..Default::default()
+            };
+            req.features.nag = Some(candle_gen::gen_core::NagConfig {
+                negative_prompt: negative.into(),
+                ..Default::default()
+            });
+            req
+        };
+        let shape = |req: &GenerationRequest, positive: u64, negative: u64| {
+            nag_request_workspace_bytes(
+                caps,
+                req,
+                NagRequestShape::of(req)
+                    .with_positive_tokens(positive)
+                    .with_reference_tokens(0)
+                    .with_negative_tokens(negative),
+            )
+            .unwrap()
+        };
+
+        let mut off = request("a red fox", "blurry");
+        off.features.nag.as_mut().unwrap().phi = 0.0;
+        assert_eq!(generator.request_nag_workspace_bytes(&off).unwrap(), None);
+        off.features.nag = None;
+        assert_eq!(generator.request_nag_workspace_bytes(&off).unwrap(), None);
+
+        let short = request("a red fox", "blurry");
+        assert_eq!(
+            generator.request_nag_workspace_bytes(&short).unwrap(),
+            shape(&short, 1024, 1024)
+        );
+        let long = request("a red fox", &"a".repeat(3000));
+        assert_eq!(
+            generator.request_nag_workspace_bytes(&long).unwrap(),
+            shape(&long, 1024, 3019)
+        );
+        let overlong = request(&"x".repeat(50_000), &"y".repeat(50_000));
+        assert_eq!(
+            generator.request_nag_workspace_bytes(&overlong).unwrap(),
+            shape(&overlong, limit, limit)
+        );
     }
 
     #[test]

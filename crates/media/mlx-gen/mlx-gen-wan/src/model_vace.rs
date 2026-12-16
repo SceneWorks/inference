@@ -705,6 +705,13 @@ impl Generator for WanVace {
         validate_vace_clip(&self.descriptor, MODEL_ID_VACE, &self.config, req).map_err(Into::into)
     }
 
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<u64>> {
+        vace_request_nag_workspace_bytes(&self.descriptor, &self.config, req)
+    }
+
     fn generate(
         &self,
         req: &GenerationRequest,
@@ -1410,6 +1417,12 @@ impl Generator for WanVaceFun {
         validate_vace_clip(&self.descriptor, MODEL_ID_VACE_FUN, &self.config, req)
             .map_err(Into::into)
     }
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<u64>> {
+        vace_request_nag_workspace_bytes(&self.descriptor, &self.config, req)
+    }
     fn generate(
         &self,
         req: &GenerationRequest,
@@ -1806,10 +1819,24 @@ fn vace_nag_workspace_bytes(
     config: &WanVaceConfig,
     req: &GenerationRequest,
 ) -> Result<u64> {
+    Ok(vace_request_nag_workspace_bytes(descriptor, config, req)?.unwrap_or(0))
+}
+
+/// Extra live bytes an active NAG request adds to a VACE route's render, priced at
+/// [`vace_denoise_geometry`]: the canvas aligned down to the model grid and the control clip's
+/// frame count (one frame without a clip), never `req.frames`. Reference images keep the shared
+/// reference law. `Ok(None)` without active NAG. Shared by the fit gate, the admission estimate and
+/// both VACE providers' `Generator::request_nag_workspace_bytes`.
+fn vace_request_nag_workspace_bytes(
+    descriptor: &ModelDescriptor,
+    config: &WanVaceConfig,
+    req: &GenerationRequest,
+) -> mlx_gen::gen_core::Result<Option<u64>> {
+    if descriptor.capabilities.resolve_nag(req)?.is_none() {
+        return Ok(None);
+    }
     let (width, height, frames) = vace_denoise_geometry(config, req);
-    Ok(crate::nag::denoise_nag_workspace_bytes(
-        descriptor, req, width, height, frames,
-    )?)
+    crate::nag::wan_nag_workspace_bytes(descriptor, req, width, height, frames)
 }
 
 pub(crate) fn vace_denoise_facts(
@@ -1855,8 +1882,7 @@ pub(crate) fn vace_denoise_facts(
     } else {
         descriptor_vace_fun()
     };
-    let nag_workspace_bytes =
-        crate::nag::denoise_nag_workspace_bytes(&descriptor, req, width, height, frames)?;
+    let nag_workspace_bytes = vace_nag_workspace_bytes(&descriptor, &config, req)?;
     // A load-time quantization (the product's forced Q4 on VACE-Fun) builds each expert dense
     // first; its bf16 surface is live beside the packs while they materialize.
     let load_transient_bytes = if spec.quantize.is_none() {
@@ -2152,6 +2178,109 @@ mod tests {
             vace_denoise_tokens(&cfg, &clip_request(9, 79, 64, 0)).unwrap(),
             48
         );
+    }
+
+    /// SW-7522 (Codex finding 1): an active NAG request on either MLX VACE route is priced at
+    /// `vace_denoise_geometry`: the control clip's length whether `frames` is omitted or set to it
+    /// (one frame without a clip), the canvas aligned down to the grid, the reference image on the
+    /// shared reference law, a request `duration` changing nothing, and nothing without active NAG.
+    /// The fit gate reads the same core. Pure arithmetic: no weights load.
+    #[test]
+    fn vace_nag_workspace_prices_the_denoise_geometry() {
+        use mlx_gen::gen_core::{NagConfig, NagRequestShape};
+        let cfg = test_config();
+        for descriptor in [descriptor_vace(), descriptor_vace_fun()] {
+            let id = descriptor.id;
+            let request = |frames: Option<u32>, width: u32, height: u32| {
+                let mut req = clip_request(9, width, height, 1);
+                req.count = 1;
+                req.frames = frames;
+                req.guidance = Some(1.0);
+                req.features.nag = Some(NagConfig {
+                    negative_prompt: "blurry, distorted".into(),
+                    ..Default::default()
+                });
+                req
+            };
+            let price =
+                |req: &GenerationRequest| vace_request_nag_workspace_bytes(&descriptor, &cfg, req);
+            let shared = |req: &GenerationRequest| {
+                mlx_gen::gen_core::nag_request_workspace_bytes(
+                    &descriptor.capabilities,
+                    req,
+                    NagRequestShape::of(req),
+                )
+                .unwrap()
+            };
+
+            // 3. The clip drives the length: omitted == explicit clip length == the shared law.
+            let omitted = price(&request(None, 64, 64)).expect("an omitted clip is priced");
+            assert!(omitted.is_some_and(|bytes| bytes > 0), "{id}");
+            assert_eq!(omitted, price(&request(Some(9), 64, 64)).unwrap(), "{id}");
+            assert_eq!(omitted, shared(&request(Some(9), 64, 64)), "{id}");
+            let generator: Box<dyn Generator> = if id == MODEL_ID_VACE {
+                Box::new(WanVace {
+                    descriptor: descriptor_vace(),
+                    config: test_config(),
+                    root: PathBuf::new(),
+                    quantize: None,
+                    adapters: vec![],
+                    i2v_memory: None,
+                    adapter_reports: Default::default(),
+                })
+            } else {
+                Box::new(WanVaceFun {
+                    descriptor: descriptor_vace_fun(),
+                    config: test_config(),
+                    root: PathBuf::new(),
+                    quantize: None,
+                    adapters: vec![],
+                    offload_policy: OffloadPolicy::Resident,
+                    i2v_memory: None,
+                    adapter_outcomes: Default::default(),
+                })
+            };
+            assert_eq!(
+                generator
+                    .request_nag_workspace_bytes(&request(None, 64, 64))
+                    .unwrap(),
+                omitted,
+                "{id}: the generator's override prices through the route's own resolver"
+            );
+            assert_eq!(
+                omitted,
+                Some(vace_nag_workspace_bytes(&descriptor, &cfg, &request(None, 64, 64)).unwrap()),
+                "{id}: the fit gate reads the same price"
+            );
+
+            // 3. Without a clip the denoise runs one frame.
+            let mut no_clip = request(None, 64, 64);
+            no_clip
+                .conditioning
+                .retain(|c| !matches!(c, Conditioning::ControlClip { .. }));
+            let mut one_frame = no_clip.clone();
+            one_frame.frames = Some(1);
+            assert_eq!(price(&no_clip).unwrap(), shared(&one_frame), "{id}");
+
+            // 4. A canvas the route aligns down (79 -> 64) prices like the aligned canvas.
+            assert_eq!(price(&request(None, 79, 70)).unwrap(), omitted, "{id}");
+
+            // 6. Wan never derives frames from a duration.
+            let mut timed = request(None, 64, 64);
+            timed.duration = Some(1.0);
+            assert_eq!(price(&timed).unwrap(), omitted, "{id}");
+
+            // 5. Inactive NAG (absent, phi 0, alpha 0) costs nothing.
+            let mut absent = request(None, 64, 64);
+            absent.features.nag = None;
+            let mut phi = request(None, 64, 64);
+            phi.features.nag.as_mut().unwrap().phi = 0.0;
+            let mut alpha = request(None, 64, 64);
+            alpha.features.nag.as_mut().unwrap().alpha = 0.0;
+            for off in [absent, phi, alpha] {
+                assert_eq!(price(&off).unwrap(), None, "{id}");
+            }
+        }
     }
 
     /// sc-12459 — `validate_vace_clip` enforces the real frame ceiling (the gen-core floor only

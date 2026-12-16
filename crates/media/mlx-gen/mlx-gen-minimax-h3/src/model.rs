@@ -409,6 +409,24 @@ impl Generator for MiniMaxH3 {
         .map(mlx_gen::gen_core::RequestWorkspaceBound::SparseAttention))
     }
 
+    /// SW-7522: the NAG bytes the caller adds, and no more. With native allocation facts the H3 row
+    /// bound every native pricer reads already packs the negative caption and the NAG workspace
+    /// rows, so this is `Some(0)`; without them the whole clip law is reported. See
+    /// [`gen_core_h3::h3_image_nag::video_request_nag_workspace_bytes`].
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<u64>> {
+        gen_core_h3::h3_image_nag::video_request_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            req,
+            self.memory_strategy
+                .phase_facts
+                .as_ref()
+                .is_some_and(|facts| facts.native_quant.is_some()),
+        )
+    }
+
     fn memory_strategy_contract(&self) -> Option<&mlx_gen::gen_core::MemoryProviderContract> {
         Some(&self.memory_strategy)
     }

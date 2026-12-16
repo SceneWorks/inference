@@ -352,6 +352,18 @@ impl Generator for Wan {
         self.validate_impl(req).map_err(Into::into)
     }
 
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<u64>> {
+        dense_nag_workspace_bytes(
+            &self.descriptor,
+            &self.config,
+            Ti2vProviderVae::VAE_TILING,
+            req,
+        )
+    }
+
     fn generate(
         &self,
         req: &GenerationRequest,

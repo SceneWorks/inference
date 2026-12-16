@@ -900,6 +900,18 @@ impl Generator for MossImageGenerator {
         )
         .map(Some)
     }
+    /// An edit's references ride in `extensions.moss_image.edit`, which the shared default never
+    /// reads; the guided attention reads them all as a shared span (SW-7522).
+    fn request_nag_workspace_bytes(
+        &self,
+        request: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        gen_core_moss_image::moss_image_edit::request_nag_workspace_bytes(
+            self.variant(),
+            &self.descriptor.capabilities,
+            request,
+        )
+    }
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
     }

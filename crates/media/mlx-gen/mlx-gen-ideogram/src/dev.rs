@@ -419,6 +419,17 @@ impl Generator for Ideogram46 {
         self.validated(req).map(|_| ()).map_err(Into::into)
     }
 
+    /// SW-7522: price active NAG at the canvas and packed reference rows `plan_request` renders.
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        gen_core_family::ideogram_4_6::ideogram_4_6_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            req,
+        )
+    }
+
     fn generate(
         &self,
         req: &GenerationRequest,
@@ -1081,6 +1092,63 @@ mod tests {
                 assert_eq!(flat[packed], expected);
             }
         });
+    }
+
+    /// SW-7522: the provider prices active NAG through the shared planner, so a 0×0 request costs
+    /// its first reference's snapped canvas and rows rather than one row of each.
+    #[test]
+    fn dev_nag_workspace_prices_the_planned_canvas_and_reference_rows() {
+        let nag_request = |width, height| {
+            let mut req = GenerationRequest {
+                prompt: "Edit the first image".into(),
+                width,
+                height,
+                ..Default::default()
+            };
+            req.conditioning.push(mlx_gen::Conditioning::Reference {
+                image: Image {
+                    width: 1000,
+                    height: 700,
+                    pixels: vec![9; 1000 * 700 * 3],
+                },
+                strength: None,
+            });
+            req.features.nag = Some(gen_core::NagConfig {
+                negative_prompt: "blur".into(),
+                ..Default::default()
+            });
+            req
+        };
+        let capabilities = descriptor().capabilities;
+        let price = |req: &GenerationRequest| {
+            gen_core_family::ideogram_4_6::ideogram_4_6_nag_workspace_bytes(&capabilities, req)
+                .unwrap()
+        };
+        let auto = nag_request(0, 0);
+        let priced = price(&auto).expect("active NAG is priced");
+        assert_eq!(Some(priced), price(&nag_request(992, 672)));
+        assert_eq!(
+            Some(priced),
+            gen_core::nag_request_workspace_bytes(
+                &capabilities,
+                &auto,
+                gen_core::NagRequestShape::of(&auto)
+                    .with_canvas(992, 672)
+                    .with_reference_tokens(31 * 21),
+            )
+            .unwrap()
+        );
+        let default = gen_core::nag_request_workspace_bytes(
+            &capabilities,
+            &auto,
+            gen_core::NagRequestShape::of(&auto),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(priced > default);
+        let mut inactive = auto;
+        inactive.features.nag = None;
+        assert_eq!(price(&inactive), None);
     }
 
     #[test]

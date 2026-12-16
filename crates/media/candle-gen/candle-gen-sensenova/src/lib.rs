@@ -109,8 +109,6 @@ const DEFAULT_GUIDANCE_FAST: f32 = 1.0;
 /// `timestep_shift` (`NeoChatConfig::timestep_shift`, `1.0` for the shipped 8B-MoT). See
 /// [`NeoChatConfig::inference_timestep_shift`] for why the config field does *not* feed inference.
 const DEFAULT_TIMESTEP_SHIFT: f32 = 3.0;
-const REF_MIN_PIXELS: i64 = 512 * 512;
-const REF_MAX_PIXELS: i64 = 2048 * 2048;
 /// Cell = patch·merge: every side must be a multiple of this (the patchify grid).
 pub const SIZE_MULTIPLE: u32 = 32;
 /// Tokenizer-level sentinels owned by the internal image-prefix builder. Letting user text inject
@@ -471,6 +469,19 @@ impl Generator for SenseNovaGenerator {
         &self.descriptor
     }
 
+    /// The negative prefix holds the whole negative prompt (the query is never truncated) and every
+    /// source image at the size `image_to_chw01` encodes it, so both are priced per request
+    /// rather than at the text cap.
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        gen_core_family::sensenova_u1::request_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            req,
+        )
+    }
+
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
         Some(&self.memory_strategy)
     }
@@ -664,7 +675,8 @@ fn references(req: &GenerationRequest) -> Result<Vec<Tensor>> {
 }
 
 /// Decode one RGB8 reference to a smart-resized `[3,H,W]` f32 tensor in `[0,1]`, matching the MLX
-/// SenseNova request boundary and the checkpoint's understanding-vision preprocessing contract.
+/// SenseNova request boundary and the checkpoint's understanding-vision preprocessing contract. The
+/// size is [`gen_core_family::sensenova_u1::source_image_size`], the one the NAG price reads.
 fn image_to_chw01(image: &Image) -> Result<Tensor> {
     let (in_w, in_h) = (image.width as usize, image.height as usize);
     let expected =
@@ -680,13 +692,8 @@ fn image_to_chw01(image: &Image) -> Result<Tensor> {
             image.pixels.len()
         )));
     }
-    let (out_h, out_w) = smart_resize(
-        image.height as i32,
-        image.width as i32,
-        SIZE_MULTIPLE as i32,
-        REF_MIN_PIXELS,
-        REF_MAX_PIXELS,
-    );
+    let (out_h, out_w) =
+        gen_core_family::sensenova_u1::source_image_size(image.width, image.height);
     let resized = gen_core::imageops::resize_bicubic_u8(
         &image.pixels,
         in_h,
@@ -2219,10 +2226,126 @@ mod tests {
         assert!(height.is_multiple_of(SIZE_MULTIPLE as usize));
         assert!(width.is_multiple_of(SIZE_MULTIPLE as usize));
         let area = height * width;
-        assert!(area >= REF_MIN_PIXELS as usize);
-        assert!(area <= REF_MAX_PIXELS as usize);
+        assert!(area >= gen_core_family::sensenova_u1::SOURCE_MIN_PIXELS as usize);
+        assert!(area <= gen_core_family::sensenova_u1::SOURCE_MAX_PIXELS as usize);
         let values = tensor.flatten_all().unwrap().to_vec1::<f32>().unwrap();
         assert!(values.iter().all(|value| (0.0..=1.0).contains(value)));
+    }
+
+    /// SW-7522: the provider prices an active NAG request through the shared SenseNova law, which
+    /// reads the size [`image_to_chw01`] encodes each source at. Two 2048² sources put their rows in
+    /// the negative (and positive) prefix, a small source is floored at 512², inactive NAG is free,
+    /// and text-to-image keeps the shared default. Weight-free: the base id loads lazily from
+    /// nothing.
+    #[test]
+    fn nag_workspace_prices_source_rows_in_the_negative_prefix() {
+        use gen_core_family::sensenova_u1::{
+            source_image_size, NAG_MAX_TEXT_TOKENS, NAG_REFERENCE_TOKENS,
+            SENSENOVA_U1_NAG_WORKSPACE,
+        };
+        assert_eq!(SIZE_MULTIPLE, gen_core_family::sensenova_u1::CELL);
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
+        let generator = crate::provider_registry()
+            .unwrap()
+            .load(MODEL_ID, &spec)
+            .unwrap();
+        let source = |side: u32| Image {
+            width: side,
+            height: side,
+            pixels: vec![96; (side * side * 3) as usize],
+        };
+        let request = |sources: Vec<Image>, nag: Option<gen_core::NagConfig>| {
+            let mut req = GenerationRequest {
+                prompt: "make it night".into(),
+                width: 1024,
+                height: 1024,
+                count: 1,
+                guidance: Some(1.0),
+                ..Default::default()
+            };
+            if !sources.is_empty() {
+                req.conditioning = vec![Conditioning::MultiReference { images: sources }];
+            }
+            req.features.nag = nag;
+            req
+        };
+        let active = gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let text = u64::from(NAG_MAX_TEXT_TOKENS);
+        let law = |caption: u64| {
+            SENSENOVA_U1_NAG_WORKSPACE
+                .incremental_workspace_bytes(1024, 1024, 1, caption, caption, 0)
+        };
+
+        let two = request(vec![source(2048), source(2048)], Some(active.clone()));
+        assert!(generator.validate(&two).is_ok());
+        let caption = text + 2 * u64::from(NAG_REFERENCE_TOKENS);
+        assert_eq!(
+            generator.request_nag_workspace_bytes(&two).unwrap(),
+            Some(law(caption))
+        );
+
+        // A 64² source is encoded at the 512² floor, so its 16x16 grid is what is priced.
+        let small = source(64);
+        let encoded = image_to_chw01(&small).unwrap();
+        let (_, height, width) = encoded.dims3().unwrap();
+        assert_eq!((height as i32, width as i32), source_image_size(64, 64));
+        assert_eq!((height, width), (512, 512));
+        let caption = text + 16 * 16 + 16;
+        assert_eq!(
+            generator
+                .request_nag_workspace_bytes(&request(vec![small], Some(active.clone())))
+                .unwrap(),
+            Some(law(caption))
+        );
+
+        for inactive in [
+            None,
+            Some(gen_core::NagConfig {
+                phi: 0.0,
+                ..active.clone()
+            }),
+            Some(gen_core::NagConfig {
+                alpha: 0.0,
+                ..active.clone()
+            }),
+        ] {
+            let req = request(vec![source(2048)], inactive);
+            assert_eq!(generator.request_nag_workspace_bytes(&req).unwrap(), None);
+        }
+
+        let t2i = request(Vec::new(), Some(active.clone()));
+        let default = gen_core::nag_request_workspace_bytes(
+            &generator.descriptor().capabilities,
+            &t2i,
+            gen_core::NagRequestShape::of(&t2i),
+        )
+        .unwrap();
+        assert!(default.is_some());
+        assert_eq!(
+            generator.request_nag_workspace_bytes(&t2i).unwrap(),
+            default
+        );
+
+        // The negative query is never truncated: a 2000-byte negative prices the template and its
+        // 2000 rows in the negative branch, above the 1024-row price.
+        let long = gen_core::NagConfig {
+            negative_prompt: "blurry, ".repeat(250),
+            ..active
+        };
+        let negative = gen_core_family::sensenova_u1::QUERY_TEMPLATE_TOKENS + 2000;
+        assert_eq!(
+            generator
+                .request_nag_workspace_bytes(&request(Vec::new(), Some(long)))
+                .unwrap(),
+            Some(
+                SENSENOVA_U1_NAG_WORKSPACE
+                    .incremental_workspace_bytes(1024, 1024, 1, text, negative, 0)
+            )
+        );
+        assert!(negative > text);
     }
 
     /// sc-9029 / F-045: `options` must route the timestep shift through the checkpoint config, not a

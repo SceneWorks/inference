@@ -29,8 +29,9 @@ use crate::vae::QwenVae;
 
 /// Qwen2 pad token id (`<|endoftext|>`).
 const PAD_TOKEN_ID: i32 = 151643;
-/// The fork's `LanguageTokenizer` max_length for the `qwen` tokenizer.
-const MAX_LENGTH: usize = 1058;
+/// The fork's `LanguageTokenizer` max_length for the `qwen` tokenizer. The edit NAG price caps the
+/// negative caption's rows with it (`vl_tokenizer::edit_caption_encode`).
+pub(crate) const MAX_LENGTH: usize = 1058;
 
 /// Load the Qwen2 tokenizer with the Qwen-Image T2I template + padding policy (`padding="longest"`
 /// → no max-length padding for a single prompt). The snapshot must contain `tokenizer/tokenizer.json`

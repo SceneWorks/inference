@@ -34,7 +34,15 @@ pub(super) fn apply_predicted_frames(
 /// additionally pads to the shared DFR segment canvas so each temporal round has its real tile
 /// anchors.  The same plan drives noise allocation and the actual `generate_dfr_av_latents` call.
 pub(super) fn plan_dfr_request(req: &GenerationRequest) -> Result<Option<DfrPlan>> {
-    let requested_frames = req.frames.unwrap_or(1);
+    plan_dfr_geometry(req, req.frames.unwrap_or(1))
+}
+
+/// [`plan_dfr_request`] for an already resolved `requested_frames` (the NAG price resolves the
+/// frames an omitted or `auto_duration` request renders before any text encode).
+pub(super) fn plan_dfr_geometry(
+    req: &GenerationRequest,
+    requested_frames: u32,
+) -> Result<Option<DfrPlan>> {
     let ltx = req.extensions.ltx.as_ref();
     let generated_count = ltx.and_then(|ext| ext.num_generated_keyframes).unwrap_or(0);
     let temporal_upsample_rounds = ltx

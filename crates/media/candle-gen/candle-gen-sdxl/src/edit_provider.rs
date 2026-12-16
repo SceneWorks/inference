@@ -191,6 +191,12 @@ pub struct SdxlEdit {
 }
 
 impl SdxlEdit {
+    /// The request-wide CLIP window count the conditioner encodes `prompt` and `negative` at
+    /// (tokenizers only), for the NAG price (SW-7522).
+    pub(crate) fn common_window_count(&self, prompt: &str, negative: &str) -> Result<usize> {
+        self.conditioner.common_window_count(prompt, negative)
+    }
+
     /// Load the SDXL backbone: UNet (+ `add_embedding`), dual CLIP, the f16 VAE *decode*, and the f16
     /// VAE *encode* (the deterministic moments-encoder for the img2img init). No IP-Adapter K/V install
     /// and no `set_ip_context`, so [`UNet2DConditionModel::forward_instantid`] runs plain SDXL.

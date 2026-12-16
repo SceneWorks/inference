@@ -38,7 +38,7 @@ use crate::config::NeoChatConfig;
 use crate::distill::{resolve_distill_lora, DISTILL_MERGED_MARKER};
 use crate::loader::{check_coverage, load_raw_with_companion};
 use crate::qwen3::NagGuide;
-use crate::t2i::{request_phase_bounds, smart_resize, StepReporter, T2iModel, T2iOptions};
+use crate::t2i::{request_phase_bounds, StepReporter, T2iModel, T2iOptions};
 use crate::text::load_tokenizer;
 use gen_core_family::sensenova_u1::sensenova_u1_nag_capability;
 use mlx_gen::weights::Weights;
@@ -57,9 +57,6 @@ const DEFAULT_TIMESTEP_SHIFT: f32 = 3.0;
 /// pinned-engine stride SceneWorks ties each advertised SenseNova image bucket to (sc-12612).
 /// `validate_dims_and_steps` enforces exactly this value, so the const cannot drift from the check.
 pub const CELL: u32 = 32;
-/// Source-image preprocessing bounds (the reference `it2i_generate` `load_image_native`).
-const REF_MIN_PIXELS: i64 = 512 * 512;
-const REF_MAX_PIXELS: i64 = 2048 * 2048;
 /// Tokenizer-level sentinels owned by the internal image-prefix builder. Letting user text inject
 /// one would corrupt the token/grid relationship that the understanding path derives.
 const RESERVED_IMAGE_MARKERS: [&str; 3] = ["<IMG_CONTEXT>", "<img>", "</img>"];
@@ -918,6 +915,19 @@ impl Generator for SenseNova {
         &self.descriptor
     }
 
+    /// The negative prefix holds the whole negative prompt (the query is never truncated) and every
+    /// source image at the size `image_to_chw01` encodes it, so both are priced per request
+    /// rather than at the text cap. The same shared law as the Candle twin.
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        gen_core_family::sensenova_u1::request_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            req,
+        )
+    }
+
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
         // Use the descriptor's own id so the base and `_fast` variants attribute rejections to the
         // right model (F-143).
@@ -1195,10 +1205,11 @@ fn validate_dims_and_steps(id: &str, req: &GenerationRequest) -> Result<()> {
 }
 
 /// Decode an [`Image`] (RGB8 HWC) to a `[3,H,W]` f32 tensor in `[0,1]`, smart-resized to a
-/// 32-aligned bucket within `[512², 2048²]` pixels (the reference `load_image_native`).
+/// 32-aligned bucket within `[512², 2048²]` pixels (the reference `load_image_native`): the shared
+/// [`gen_core_family::sensenova_u1::source_image_size`], the one the NAG price reads.
 fn image_to_chw01(img: &Image) -> Result<Array> {
     let (in_w, in_h) = (img.width as i32, img.height as i32);
-    let (out_h, out_w) = smart_resize(in_h, in_w, CELL as i32, REF_MIN_PIXELS, REF_MAX_PIXELS);
+    let (out_h, out_w) = gen_core_family::sensenova_u1::source_image_size(img.width, img.height);
     // Resize (bicubic, PIL-faithful) → f32 HWC in [0,255].
     let hwc = resize_bicubic_u8(
         &img.pixels,
@@ -1540,6 +1551,102 @@ mod tests {
             assert!(refuse_direct_nag(&off).is_ok());
             assert!(refuse_direct_nag(&GenerationRequest::default()).is_ok());
         }
+    }
+
+    /// SW-7522: the provider's `request_nag_workspace_bytes` is the shared SenseNova law over its
+    /// descriptor, which reads the size [`image_to_chw01`] encodes each source at. The generator
+    /// itself needs weights to build, so this prices through the descriptor the override passes.
+    #[test]
+    fn nag_workspace_prices_source_rows_in_the_negative_prefix() {
+        use gen_core_family::sensenova_u1::{
+            request_nag_workspace_bytes, source_image_size, NAG_MAX_TEXT_TOKENS,
+            NAG_REFERENCE_TOKENS, SENSENOVA_U1_NAG_WORKSPACE,
+        };
+        assert_eq!(CELL, gen_core_family::sensenova_u1::CELL);
+        let source = |side: u32| Image {
+            width: side,
+            height: side,
+            pixels: vec![96; (side * side * 3) as usize],
+        };
+        let request = |sources: Vec<Image>, nag: Option<gen_core::NagConfig>| {
+            let mut req = GenerationRequest {
+                prompt: "make it night".into(),
+                width: 1024,
+                height: 1024,
+                count: 1,
+                guidance: Some(1.0),
+                ..Default::default()
+            };
+            if !sources.is_empty() {
+                req.conditioning = vec![Conditioning::MultiReference { images: sources }];
+            }
+            req.features.nag = nag;
+            req
+        };
+        let active = gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let text = u64::from(NAG_MAX_TEXT_TOKENS);
+        let law = |caption: u64| {
+            SENSENOVA_U1_NAG_WORKSPACE
+                .incremental_workspace_bytes(1024, 1024, 1, caption, caption, 0)
+        };
+        for desc in [descriptor(), descriptor_fast()] {
+            let caps = &desc.capabilities;
+            let two = request(vec![source(2048), source(2048)], Some(active.clone()));
+            assert_eq!(
+                request_nag_workspace_bytes(caps, &two).unwrap(),
+                Some(law(text + 2 * u64::from(NAG_REFERENCE_TOKENS)))
+            );
+            let small = request(vec![source(64)], Some(active.clone()));
+            assert_eq!(
+                request_nag_workspace_bytes(caps, &small).unwrap(),
+                Some(law(text + 16 * 16 + 16))
+            );
+            for inactive in [
+                None,
+                Some(gen_core::NagConfig {
+                    phi: 0.0,
+                    ..active.clone()
+                }),
+                Some(gen_core::NagConfig {
+                    alpha: 0.0,
+                    ..active.clone()
+                }),
+            ] {
+                let req = request(vec![source(2048)], inactive);
+                assert_eq!(request_nag_workspace_bytes(caps, &req).unwrap(), None);
+            }
+            let t2i = request(Vec::new(), Some(active.clone()));
+            let default = gen_core::nag_request_workspace_bytes(
+                caps,
+                &t2i,
+                gen_core::NagRequestShape::of(&t2i),
+            )
+            .unwrap();
+            assert!(default.is_some());
+            assert_eq!(request_nag_workspace_bytes(caps, &t2i).unwrap(), default);
+            // The negative query is never truncated: a 2000-byte negative prices the template
+            // and its 2000 rows in the negative branch, above the 1024-row price.
+            let long = gen_core::NagConfig {
+                negative_prompt: "blurry, ".repeat(250),
+                ..active.clone()
+            };
+            let negative = gen_core_family::sensenova_u1::QUERY_TEMPLATE_TOKENS + 2000;
+            assert!(negative > text);
+            assert_eq!(
+                request_nag_workspace_bytes(caps, &request(Vec::new(), Some(long))).unwrap(),
+                Some(
+                    SENSENOVA_U1_NAG_WORKSPACE
+                        .incremental_workspace_bytes(1024, 1024, 1, text, negative, 0)
+                )
+            );
+        }
+        // The encode resizes a 64² source to the 512² floor the price reads.
+        let encoded = image_to_chw01(&source(64)).unwrap();
+        assert_eq!(encoded.shape(), &[3, 512, 512]);
+        assert_eq!(source_image_size(64, 64), (512, 512));
     }
 
     /// A reserved marker in the stored NAG negative prompt is refused only when NAG is active.

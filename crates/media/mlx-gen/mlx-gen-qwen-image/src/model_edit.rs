@@ -377,6 +377,19 @@ impl Generator for QwenImageEdit {
         Some(&self.memory_strategy)
     }
 
+    /// Every reference packs at the condition size the dual-latent encode uses, not at the canvas
+    /// the default prices it at, and the negative edit caption carries the first reference's pads.
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        crate::vl_tokenizer::edit_request_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            &self.processor,
+            req,
+        )
+    }
+
     fn memory_strategy_safety_check(
         &self,
         context: &gen_core::MemoryRunContext,
@@ -1012,6 +1025,83 @@ mod tests {
             sealed_then_mutated_language_source(OffloadPolicy::Sequential);
         let residency = build_residency_with_source(&spec, source).unwrap();
         assert!(residency.is_sequential());
+    }
+
+    /// SW-7522: the loaded generator reports the condition-size NAG price, with the negative edit
+    /// caption's image pads, through `Generator::request_nag_workspace_bytes`. Loaded weight-free:
+    /// a bounded encoder fixture, header-only transformer/VAE files and a `Sequential` residency
+    /// that defers every component load.
+    #[test]
+    fn loaded_edit_generator_prices_nag_at_the_condition_size() {
+        let _guard = crate::scoped_bounded_encoder_contract();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("qwen-edit");
+        for component in ["transformer", "vae"] {
+            let dir = root.join(component);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut header =
+                br#"{"probe":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#.to_vec();
+            while !header.len().is_multiple_of(8) {
+                header.push(b' ');
+            }
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend(header);
+            bytes.extend([0_u8; 2]);
+            std::fs::write(dir.join("model.safetensors"), bytes).unwrap();
+        }
+        gen_core_testkit::write_multimodal_encoder_contract_fixture(
+            &root.join("text_encoder"),
+            crate::active_encoder_contract(),
+            crate::active_vision_encoder_contract(),
+        )
+        .unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir(root))
+            .with_offload_policy(OffloadPolicy::Sequential)
+            .with_load_shape(mlx_gen::LoadShape::DeferredMaterialization);
+        let generator = load(&spec).expect("a Sequential edit load defers every weight");
+
+        let mut req = GenerationRequest {
+            prompt: "relight portrait".into(),
+            width: 256,
+            height: 256,
+            count: 1,
+            guidance: Some(1.0),
+            conditioning: vec![Conditioning::Reference {
+                image: Image {
+                    width: 64,
+                    height: 64,
+                    pixels: vec![128; 64 * 64 * 3],
+                },
+                strength: None,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(generator.request_nag_workspace_bytes(&req).unwrap(), None);
+        req.features.nag = Some(gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        });
+        let priced = generator
+            .request_nag_workspace_bytes(&req)
+            .unwrap()
+            .expect("active NAG is priced");
+        // 576 condition rows for the reference; the negative caption's 1024 + 196 pad rows are
+        // capped at the 1058 - 64 = 994 rows the edit encode keeps.
+        assert_eq!(
+            priced,
+            crate::model::QWEN_IMAGE_NAG_WORKSPACE
+                .incremental_workspace_bytes(256, 256, 1, 2048, 994, 576)
+        );
+        let default = gen_core::nag_request_workspace_bytes(
+            &generator.descriptor().capabilities,
+            &req,
+            gen_core::NagRequestShape::of(&req),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(priced > default);
+        req.features.nag.as_mut().unwrap().phi = 0.0;
+        assert_eq!(generator.request_nag_workspace_bytes(&req).unwrap(), None);
     }
 
     #[test]

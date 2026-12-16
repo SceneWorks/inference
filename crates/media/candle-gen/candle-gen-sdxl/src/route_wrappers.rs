@@ -163,9 +163,42 @@ struct SdxlEditGenerator {
     model: SdxlEdit,
 }
 
+/// Extra live bytes an active NAG request adds above an SDXL-family route's NAG-off peak: both NAG
+/// captions at `77 x` the exact window count `common_windows` reports over `prompt` (the caption
+/// the route encodes) and the NAG negative, the loaded conditioner's own long-prompt chunk law
+/// (SW-7522).
+fn conditioner_nag_workspace_bytes(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+    prompt: &str,
+    common_windows: impl FnOnce(&str, &str) -> candle_gen::Result<usize>,
+) -> gen_core::Result<Option<u64>> {
+    gen_core_family::sdxl_nag::clip_windowed_nag_workspace_bytes(
+        &descriptor.capabilities,
+        req,
+        prompt,
+        |prompt, negative| {
+            Some(
+                common_windows(prompt, negative)
+                    .map(|windows| windows as u64)
+                    .map_err(gen_core::Error::from),
+            )
+        },
+    )
+}
+
 impl Generator for SdxlEditGenerator {
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
+    }
+
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        conditioner_nag_workspace_bytes(&self.descriptor, req, &req.prompt, |prompt, negative| {
+            self.model.common_window_count(prompt, negative)
+        })
     }
 
     fn generate_with_report(
@@ -366,9 +399,31 @@ struct SdxlDetailGenerator {
     model: SdxlDetail,
 }
 
+/// The caption the detail refinement encodes: the request's prompt, or the provider's default
+/// detail prompt when the request leaves it blank.
+fn detail_prompt(request: &GenerationRequest) -> String {
+    if request.prompt.trim().is_empty() {
+        SdxlDetailRequest::default().prompt
+    } else {
+        request.prompt.clone()
+    }
+}
+
 impl Generator for SdxlDetailGenerator {
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
+    }
+
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        conditioner_nag_workspace_bytes(
+            &self.descriptor,
+            req,
+            &detail_prompt(req),
+            |prompt, negative| self.model.common_window_count(prompt, negative),
+        )
     }
 
     fn generate_with_report(
@@ -415,11 +470,7 @@ impl Generator for SdxlDetailGenerator {
         self.validate(request)?;
         let (source, control, strength, cond_scale) = extract_detail_inputs(request)?;
         let defaults = SdxlDetailRequest::default();
-        let prompt = if request.prompt.trim().is_empty() {
-            defaults.prompt.clone()
-        } else {
-            request.prompt.clone()
-        };
+        let prompt = detail_prompt(request);
         let negative = request
             .negative_prompt
             .clone()
@@ -585,6 +636,15 @@ struct SdxlIpAdapterGenerator {
 impl Generator for SdxlIpAdapterGenerator {
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
+    }
+
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        conditioner_nag_workspace_bytes(&self.descriptor, req, &req.prompt, |prompt, negative| {
+            self.model.borrow().common_window_count(prompt, negative)
+        })
     }
 
     fn generate_with_report(
@@ -881,6 +941,84 @@ mod tests {
             .capabilities
             .validate_request("sdxl_detail", &ok)
             .is_ok());
+    }
+
+    /// SW-7522: the conditioner-holding routes (edit, detail, IP-Adapter) price both NAG captions at
+    /// `77 x` the conditioner's exact window count over the caption they encode and the NAG
+    /// negative; the reference rows keep the shared bound, and a short request is the old default.
+    #[test]
+    fn conditioner_routes_price_nag_at_the_window_count() {
+        for d in [
+            edit_descriptor(),
+            detail_descriptor(),
+            ip_adapter_descriptor(),
+        ] {
+            let req = nag_request(Some(0.5), Some(30));
+            let at = |rows: u64| {
+                gen_core::nag_request_workspace_bytes(
+                    &d.capabilities,
+                    &req,
+                    gen_core::NagRequestShape::of(&req)
+                        .with_positive_tokens(rows)
+                        .with_negative_tokens(rows),
+                )
+                .unwrap()
+            };
+            let mut seen = None;
+            let priced =
+                conditioner_nag_workspace_bytes(&d, &req, "encoded caption", |prompt, negative| {
+                    seen = Some((prompt.to_owned(), negative.to_owned()));
+                    Ok(4)
+                })
+                .unwrap();
+            assert_eq!(
+                seen,
+                Some(("encoded caption".to_owned(), "blurry".to_owned())),
+                "{}",
+                d.id
+            );
+            assert_eq!(priced, at(308), "{}", d.id);
+            let default = gen_core::nag_request_workspace_bytes(
+                &d.capabilities,
+                &req,
+                gen_core::NagRequestShape::of(&req),
+            )
+            .unwrap();
+            assert_eq!(default, at(77), "{}", d.id);
+            assert_eq!(
+                conditioner_nag_workspace_bytes(&d, &req, &req.prompt, |_, _| Ok(1)).unwrap(),
+                default,
+                "{}",
+                d.id
+            );
+            assert!(
+                conditioner_nag_workspace_bytes(&d, &req, &req.prompt, |_, _| {
+                    Err(candle_gen::CandleError::Msg("tokenizer".into()))
+                })
+                .is_err(),
+                "{}",
+                d.id
+            );
+            let mut off = req.clone();
+            off.features.nag.as_mut().unwrap().alpha = 0.0;
+            assert_eq!(
+                conditioner_nag_workspace_bytes(&d, &off, &off.prompt, |_, _| {
+                    panic!("inactive NAG counts no window")
+                })
+                .unwrap(),
+                None,
+                "{}",
+                d.id
+            );
+        }
+        // The detail route encodes its default prompt when the request leaves the caption blank.
+        let mut blank = nag_request(None, None);
+        blank.prompt = "  ".into();
+        assert_eq!(detail_prompt(&blank), SdxlDetailRequest::default().prompt);
+        assert_eq!(
+            detail_prompt(&nag_request(None, None)),
+            "studio portrait".to_owned()
+        );
     }
 
     #[test]

@@ -1315,7 +1315,7 @@ impl RenderKnobs {
                 .steps
                 .map(|s| s as usize)
                 .unwrap_or(DEFAULT_STEPS as usize),
-            frames: req.frames.unwrap_or(DEFAULT_FRAMES),
+            frames: resolved_frames(req),
             fps: req.fps.unwrap_or(DEFAULT_FPS),
             guidance: req.guidance.unwrap_or(DEFAULT_GUIDANCE) as f64,
             seed,
@@ -1432,7 +1432,7 @@ impl WanGenerator {
         }
         let nag = self.descriptor.capabilities.resolve_nag(req)?;
         run_serialized_request(&self.lifecycle, || {
-            let frames = req.frames.unwrap_or(DEFAULT_FRAMES);
+            let frames = resolved_frames(req);
             let (latent_frames, latent_height, latent_width) =
                 pipeline::latent_dims(frames, req.width, req.height);
             let _campaign = crate::sc20686_observer::activate_requested(
@@ -1517,6 +1517,32 @@ impl WanGenerator {
 /// Denoise steps a TI2V-5B request executes.
 fn ti2v_steps(req: &GenerationRequest) -> u32 {
     req.steps.unwrap_or(DEFAULT_STEPS)
+}
+
+/// The clip length a TI2V-5B request renders: its `frames`, or the route default when unset. The
+/// render, the keyframe bounds check and the NAG workspace price all read this one value.
+fn resolved_frames(req: &GenerationRequest) -> u32 {
+    req.frames.unwrap_or(DEFAULT_FRAMES)
+}
+
+/// Extra live bytes an active NAG request adds to a TI2V-5B render (SW-7522), priced at the
+/// geometry the render runs: the validated canvas (exact, on the [`SIZE_MULTIPLE`] lattice) and the
+/// clip [`resolved_frames`] gives, so an omitted `frames` is priced at the route default rather than
+/// refused. `Ok(None)` without active NAG; a request the route refuses returns the route's error
+/// instead of a price for a geometry that never runs.
+fn ti2v_nag_workspace_bytes(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<u64>> {
+    if descriptor.capabilities.resolve_nag(req)?.is_none() {
+        return Ok(None);
+    }
+    validate_dense_request(descriptor, req)?;
+    gen_core::nag_request_workspace_bytes(
+        &descriptor.capabilities,
+        req,
+        gen_core::NagRequestShape::of(req).with_frames(resolved_frames(req)),
+    )
 }
 
 fn needs_ti2v_encoder(req: &GenerationRequest) -> bool {
@@ -1627,7 +1653,7 @@ fn validate_dense_request(
         ));
     }
     if !req.keyframes().is_empty() {
-        let frames = req.frames.unwrap_or(DEFAULT_FRAMES) as usize;
+        let frames = resolved_frames(req) as usize;
         let t_lat = (frames - 1) / config::VAE_STRIDE_TEMPORAL as usize + 1;
         for keyframe in req.keyframes() {
             let index = if keyframe.frame_idx < 0 {
@@ -1688,6 +1714,13 @@ impl Generator for WanGenerator {
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
         validate_dense_request(&self.descriptor, req)
+    }
+
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        ti2v_nag_workspace_bytes(&self.descriptor, req)
     }
 
     fn generate_with_report(
@@ -2379,6 +2412,90 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    /// The request with its NAG made inactive three ways: absent, `phi` 0 and `alpha` 0.
+    pub(crate) fn inactive_nag_requests(req: &GenerationRequest) -> [GenerationRequest; 3] {
+        let mut absent = req.clone();
+        absent.features.nag = None;
+        let mut phi = req.clone();
+        phi.features
+            .nag
+            .as_mut()
+            .expect("an active NAG request")
+            .phi = 0.0;
+        let mut alpha = req.clone();
+        alpha
+            .features
+            .nag
+            .as_mut()
+            .expect("an active NAG request")
+            .alpha = 0.0;
+        [absent, phi, alpha]
+    }
+
+    /// SW-7522 (Codex finding 1): an active NAG request on TI2V-5B is priced at the geometry the
+    /// render runs. An omitted `frames` prices the route's default clip exactly like the explicit
+    /// default (the shared default law would refuse it), a request `duration` changes nothing (Wan
+    /// never derives frames from it), inactive NAG costs nothing, and an off-grid canvas the route
+    /// refuses is never priced. Pure arithmetic: no weights load.
+    #[test]
+    fn ti2v_nag_workspace_prices_the_rendered_clip() {
+        let descriptor = descriptor();
+        let request = |frames: Option<u32>| GenerationRequest {
+            width: 832,
+            height: 480,
+            count: 1,
+            frames,
+            ..nag_request(Some(1.0))
+        };
+        let price = |req: &GenerationRequest| ti2v_nag_workspace_bytes(&descriptor, req);
+
+        let omitted = price(&request(None)).expect("an omitted clip is priced");
+        assert!(omitted.is_some_and(|bytes| bytes > 0));
+        assert_eq!(omitted, price(&request(Some(DEFAULT_FRAMES))).unwrap());
+        let generator = crate::provider_registry()
+            .unwrap()
+            .load(
+                MODEL_ID,
+                &LoadSpec::new(WeightsSource::Dir("/nonexistent".into())),
+            )
+            .unwrap();
+        assert_eq!(
+            generator
+                .request_nag_workspace_bytes(&request(None))
+                .unwrap(),
+            omitted,
+            "the generator's override prices through the route's own resolver"
+        );
+        assert!(
+            gen_core::nag_request_workspace_bytes(
+                &descriptor.capabilities,
+                &request(None),
+                gen_core::NagRequestShape::of(&request(None)),
+            )
+            .is_err(),
+            "the shared default law refuses the omitted clip the override resolves"
+        );
+        assert!(
+            price(&request(Some(5))).unwrap() < omitted,
+            "the clip length drives the price"
+        );
+
+        let mut timed = request(None);
+        timed.duration = Some(1.0);
+        assert_eq!(price(&timed).unwrap(), omitted);
+
+        for off in inactive_nag_requests(&request(None)) {
+            assert_eq!(price(&off).unwrap(), None);
+        }
+
+        let mut off_grid = request(None);
+        (off_grid.width, off_grid.height) = (838, 486);
+        assert!(
+            !matches!(price(&off_grid), Ok(Some(_))),
+            "a canvas the route refuses is never priced"
+        );
     }
 
     /// SW-7522: every Candle Wan route declares NAG on its denoiser through the shared route

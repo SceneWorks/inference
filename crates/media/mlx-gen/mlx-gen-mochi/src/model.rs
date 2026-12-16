@@ -715,6 +715,17 @@ impl mlx_gen::Generator for Mochi {
     fn descriptor(&self) -> &mlx_gen::ModelDescriptor {
         &self.descriptor
     }
+    /// The active NAG workspace at the clip this provider renders: an omitted `frames` is the
+    /// default clip, never refused or priced as one frame. The caller adds it to the peak it admits.
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<u64>> {
+        gen_core_family::mochi::mochi_request_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            req,
+        )
+    }
     fn validate(&self, req: &mlx_gen::GenerationRequest) -> mlx_gen::gen_core::Result<()> {
         validate_request(&self.descriptor.capabilities, req)?;
         memory_strategy::execution_for_request(
@@ -865,6 +876,57 @@ mod tests {
             ..base_req()
         };
         validate_request(&caps, &req).expect("guidance/negative are advertised");
+    }
+
+    /// Codex review: an active NAG request without `frames` renders the default 19-frame clip, so
+    /// the provider prices it there on its real capabilities instead of the shared video guard
+    /// refusing it; a refused clip length returns the provider's refusal; inactive NAG is free.
+    #[test]
+    fn nag_workspace_prices_the_default_clip_and_the_provider_refusal() {
+        let caps = descriptor().capabilities;
+        let nag = |frames, phi, alpha| GenerationRequest {
+            frames,
+            guidance: Some(1.0),
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blurry, distorted".into(),
+                    phi,
+                    alpha,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..base_req()
+        };
+        let price = |req: &GenerationRequest| {
+            gen_core_family::mochi::mochi_request_nag_workspace_bytes(&caps, req)
+        };
+        let omitted = price(&nag(None, 4.0, 0.25)).unwrap();
+        assert!(omitted.is_some());
+        assert_eq!(omitted, price(&nag(Some(19), 4.0, 0.25)).unwrap());
+        // The generator's override prices through the route's own resolver (no weights read).
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent/mochi".into()));
+        let unloaded = Mochi {
+            load_binding: RenderLoadBinding::from_video_spec(&spec),
+            load_spec: spec.clone(),
+            root: "/nonexistent/mochi".into(),
+            te_root: "/nonexistent/mochi".into(),
+            vae_root: "/nonexistent/mochi".into(),
+            dit_cfg: MochiDitConfig::default(),
+            compute_dtype: Dtype::Bfloat16,
+            descriptor: descriptor(),
+            vae_config: MochiVaeConfig::default(),
+            memory_strategy: None,
+            resident: RefCell::new(None),
+        };
+        assert_eq!(
+            Generator::request_nag_workspace_bytes(&unloaded, &nag(None, 4.0, 0.25)).unwrap(),
+            omitted
+        );
+        assert!(price(&nag(Some(25), 4.0, 0.25)).unwrap() > omitted);
+        assert!(price(&nag(Some(20), 4.0, 0.25)).is_err(), "not 1 + 6k");
+        assert_eq!(price(&nag(None, 0.0, 0.25)).unwrap(), None);
+        assert_eq!(price(&base_req()).unwrap(), None);
     }
 
     #[test]

@@ -78,7 +78,7 @@ use crate::load::{
 use crate::{ProviderVae, VAE_TILING};
 
 /// z16 Wan VAE temporal compression (a latent frame decodes to `TEMPORAL_STRIDE` output frames).
-const TEMPORAL_STRIDE: usize = VAE_TILING.temporal_scale as usize;
+pub(crate) const TEMPORAL_STRIDE: usize = VAE_TILING.temporal_scale as usize;
 /// Model-local ceiling for the full latent clip allocated by the AR loop. The z16 temporal mapping
 /// means this accepts at most 1,028 source/output frames (`ceil(frames / 4) == 257`).
 pub(crate) const MAX_LATENT_FRAMES: usize = 257;

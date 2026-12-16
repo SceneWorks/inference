@@ -135,15 +135,16 @@ pub fn resolve_segments(
     Ok(segments)
 }
 
-/// Describe the registered render, including the physical frames returned by each z16 decoder.
-/// Both providers materialize one f32 noise tensor on the 16-channel, spatially 8x-compressed lattice.
-pub fn video_layout(
+/// The output geometry and physical windows of a registered render: the resolved `size`, every
+/// driving frame and `character_count` characters, cut by `tail` into [`SEGMENT_LEN`] windows.
+/// [`video_layout`] and [`request_nag_workspace_bytes`] both read this, so the admitted plan and
+/// the NAG price see the same windows.
+fn registered_segments(
     tail: SegmentTail,
-    domain: gen_core::MemoryBudgetDomain,
     size: (u32, u32),
     character_count: usize,
     driving: gen_core::ControlClipRef<'_>,
-) -> Result<gen_core::VideoPlanLayout> {
+) -> Result<(MemoryGeometry, Vec<Scail2Segment>)> {
     if driving.frames.len() != driving.mask.len() {
         return Err(Error::Unsupported(
             "scail2: driving frames need an equal number of masks".into(),
@@ -159,6 +160,92 @@ pub fn video_layout(
             .map_err(|_| Error::Unsupported("scail2: too many character references".into()))?,
     };
     let segments = resolve_segments(tail, geometry, SEGMENT_LEN, SEGMENT_OVERLAP)?;
+    Ok((geometry, segments))
+}
+
+/// Reference rows one guided SCAIL-2 forward packs beside its `latent_frames` target token frames.
+/// The DiT packs `[extra characters | reference | video | pose]` on the token axis
+/// ([`crate::wan_nag::scail2_query_spans`]): `character_count` one-frame character latents at the
+/// `size` canvas (the model's `(addref + 1) x ref_length`), and the window's driving poses,
+/// encoded at half width and height and `latent_frames` deep (the model's
+/// `l_total - reference_rows - seq_length`). Both are unguided, but every one of them is a query
+/// row of the guided cross-attention.
+pub fn nag_reference_rows(
+    workspace: &gen_core::NagWorkspace,
+    size: (u32, u32),
+    character_count: usize,
+    latent_frames: u32,
+) -> u64 {
+    let characters = workspace
+        .frame_target_rows(size.0, size.1)
+        .saturating_mul(u64::try_from(character_count).unwrap_or(u64::MAX));
+    let poses = workspace
+        .frame_target_rows(size.0 / 2, size.1 / 2)
+        .saturating_mul(u64::from(latent_frames));
+    characters.saturating_add(poses)
+}
+
+/// The resolved inputs a provider's own registered resolver produces for a request: the render
+/// canvas, the number of consumed characters and the driving clip.
+pub type RegisteredNagInputs<'a> = ((u32, u32), usize, gen_core::ControlClipRef<'a>);
+
+/// Extra live bytes an active NAG request adds to a registered SCAIL-2 render (SW-7522), on
+/// either backend: the provider's `Generator::request_nag_workspace_bytes`.
+///
+/// `Ok(None)` without doing any other work when the request carries no active NAG or the route
+/// declares no workspace; a request the route's NAG policy refuses returns that typed error.
+/// Otherwise `resolve` is the provider's own registered resolver (the one its generate path and
+/// video plan use), so a `0x0` request is priced at the canvas resolved from the driving clip and
+/// an unset `frames` at the clip, and a request the provider refuses returns the provider's error.
+///
+/// Windows run one after another, so the price is the largest window's: its canvas, its frames
+/// as the guided target and [`nag_reference_rows`] beside them.
+pub fn request_nag_workspace_bytes<'a>(
+    capabilities: &gen_core::Capabilities,
+    req: &'a gen_core::GenerationRequest,
+    tail: SegmentTail,
+    resolve: impl FnOnce() -> Result<RegisteredNagInputs<'a>>,
+) -> Result<Option<u64>> {
+    let Some(config) = capabilities.resolve_nag(req)? else {
+        return Ok(None);
+    };
+    let Some(workspace) = capabilities.nag.and_then(|nag| nag.workspace) else {
+        return Ok(None);
+    };
+    if !config.is_active() {
+        return Ok(None);
+    }
+    let (size, character_count, driving) = resolve()?;
+    let (_, segments) = registered_segments(tail, size, character_count, driving)?;
+    let largest = segments
+        .iter()
+        .max_by_key(|segment| segment.latent_frames)
+        .ok_or_else(|| Error::Unsupported("scail2: the driving clip renders no window".into()))?;
+    gen_core::nag_request_workspace_bytes(
+        capabilities,
+        req,
+        gen_core::NagRequestShape::of(req)
+            .with_canvas(size.0, size.1)
+            .with_frames(largest.identity.geometry.frames)
+            .with_reference_tokens(nag_reference_rows(
+                &workspace,
+                size,
+                character_count,
+                largest.latent_frames,
+            )),
+    )
+}
+
+/// Describe the registered render, including the physical frames returned by each z16 decoder.
+/// Both providers materialize one f32 noise tensor on the 16-channel, spatially 8x-compressed lattice.
+pub fn video_layout(
+    tail: SegmentTail,
+    domain: gen_core::MemoryBudgetDomain,
+    size: (u32, u32),
+    character_count: usize,
+    driving: gen_core::ControlClipRef<'_>,
+) -> Result<gen_core::VideoPlanLayout> {
+    let (geometry, segments) = registered_segments(tail, size, character_count, driving)?;
     let admission = segments[0].identity.geometry;
     let last = segments.last().unwrap();
     let consumed_frames = last.source.end as u32;
@@ -456,6 +543,39 @@ mod tests {
             let joined = plan(tail, 17, 5).unwrap();
             assert_eq!(joined[0].history_frames, 0);
             assert_eq!(joined[1].history_frames, 5);
+        }
+    }
+
+    /// SW-7522: the reference rows follow the model's packed span law: `(addref + 1) x ref_length`
+    /// character rows at the canvas (`ref_length = (h / 16) x (w / 16)` on the z16 VAE with a 2x2
+    /// patch) plus the half-resolution pose latent, one token frame per target latent frame.
+    #[test]
+    fn nag_reference_rows_match_the_packed_scail2_token_stream() {
+        let workspace = crate::wan_nag::WAN_14B_NAG_WORKSPACE;
+        let (w, h) = (832u32, 480u32);
+        let ref_length = u64::from((h / 16) * (w / 16));
+        assert_eq!(ref_length, 1_560);
+        let pose_frame = u64::from((h / 2 / 16) * (w / 2 / 16));
+        for (characters, latent_frames) in [(1usize, 12u32), (2, 12), (6, 21), (1, 1)] {
+            let rows = nag_reference_rows(&workspace, (w, h), characters, latent_frames);
+            assert_eq!(
+                rows,
+                characters as u64 * ref_length + u64::from(latent_frames) * pose_frame
+            );
+            // Every row the guided forward carries beside the generated video is a shared span.
+            let spans = crate::wan_nag::scail2_query_spans(
+                characters * ref_length as usize,
+                latent_frames as usize,
+                ref_length as usize,
+                0,
+                latent_frames as usize * pose_frame as usize,
+            );
+            let shared: usize = spans
+                .iter()
+                .filter(|span| span.role == gen_core::nag::NagSpan::shared(1).role)
+                .map(|span| span.rows)
+                .sum();
+            assert_eq!(shared as u64, rows);
         }
     }
 

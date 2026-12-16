@@ -653,6 +653,42 @@ impl SdxlTokenizers {
         );
         Ok(Self { tok_l, tok_g })
     }
+
+    /// The request-wide CLIP window count [`Pipeline::text_embeddings`] encodes `prompt` and
+    /// `uncond` at: the same plans (the SDXL `StableDiffusionConfig` CLIP configs, whose window does
+    /// not depend on the canvas) and the same [`long_prompt::common_chunks`]. Tokenizer only, no
+    /// weights; the NAG price reads it (SW-7522).
+    pub(crate) fn common_window_count(&self, prompt: &str, uncond: &str) -> Result<usize> {
+        let (plan_l, plan_g) =
+            sdxl_chunk_plans(&StableDiffusionConfig::sdxl(None, None, None), self)?;
+        long_prompt::common_chunks(
+            &[(&plan_l, &self.tok_l), (&plan_g, &self.tok_g)],
+            &[uncond, prompt],
+        )
+    }
+}
+
+/// The per-encoder [`ChunkPlan`] pair for `config`'s CLIP encoders (`pad_with` +
+/// `max_position_embeddings`), built from the cached tokenizers. Cheap — no weights, no tensors.
+fn sdxl_chunk_plans(
+    config: &StableDiffusionConfig,
+    toks: &SdxlTokenizers,
+) -> Result<(ChunkPlan, ChunkPlan)> {
+    let clip2 = config
+        .clip2
+        .as_ref()
+        .ok_or_else(|| CandleError::Msg("sdxl config missing clip2".into()))?;
+    let plan_l = ChunkPlan::new(
+        &toks.tok_l,
+        config.clip.pad_with.as_deref(),
+        config.clip.max_position_embeddings,
+    )?;
+    let plan_g = ChunkPlan::new(
+        &toks.tok_g,
+        clip2.pad_with.as_deref(),
+        clip2.max_position_embeddings,
+    )?;
+    Ok((plan_l, plan_g))
 }
 
 /// A txt2img pipeline handle. sc-4987 made loading **staged**: this carries only the
@@ -919,22 +955,7 @@ impl Pipeline {
     /// The per-encoder [`ChunkPlan`] pair for this pipeline's CLIP configs (`pad_with` +
     /// `max_position_embeddings`), built from the cached tokenizers. Cheap — no weights, no tensors.
     fn chunk_plans(&self, toks: &SdxlTokenizers) -> Result<(ChunkPlan, ChunkPlan)> {
-        let clip2 = self
-            .config
-            .clip2
-            .as_ref()
-            .ok_or_else(|| CandleError::Msg("sdxl config missing clip2".into()))?;
-        let plan_l = ChunkPlan::new(
-            &toks.tok_l,
-            self.config.clip.pad_with.as_deref(),
-            self.config.clip.max_position_embeddings,
-        )?;
-        let plan_g = ChunkPlan::new(
-            &toks.tok_g,
-            clip2.pad_with.as_deref(),
-            clip2.max_position_embeddings,
-        )?;
-        Ok((plan_l, plan_g))
+        sdxl_chunk_plans(&self.config, toks)
     }
 
     /// Load one CLIP encoder, encode `[uncond, cond]` through it (each text split into `chunks`

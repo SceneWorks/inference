@@ -3162,6 +3162,24 @@ impl Generator for MiniMaxH3 {
         )
     }
 
+    /// SW-7522: the NAG bytes the caller adds, and no more. With native allocation facts the H3 row
+    /// bound every native pricer reads already packs the negative caption and the NAG workspace
+    /// rows, so this is `Some(0)`; without them the whole clip law is reported. See
+    /// [`gen_core_h3::h3_image_nag::video_request_nag_workspace_bytes`].
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> candle_gen::gen_core::Result<Option<u64>> {
+        gen_core_h3::h3_image_nag::video_request_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            req,
+            self.contract
+                .phase_facts
+                .as_ref()
+                .is_some_and(|facts| facts.native_quant.is_some()),
+        )
+    }
+
     fn memory_strategy_contract(&self) -> Option<&MemoryProviderContract> {
         Some(&self.contract)
     }
@@ -5622,6 +5640,59 @@ mod tests {
         candle_gen::gen_core::Conditioning::Reference {
             image: ref_image(64, 64),
             strength: Some(1.0),
+        }
+    }
+
+    /// SW-7522: the loaded generator's NAG price is the shared H3 law, keyed on whether its contract
+    /// carries the native allocation facts whose row bound already packs the NAG rows. NAG off
+    /// prices nothing; without native facts a negative longer than the 4096-row cap prices its rows
+    /// over the whole clip, never below the one-frame shared default. Metadata only.
+    #[test]
+    fn video_nag_price_follows_the_native_row_bound() {
+        use candle_gen::gen_core::{NagConfig, NagRequestShape};
+        let tmp = tempfile::tempdir().unwrap();
+        let generator = load(&LoadSpec::new(WeightsSource::Dir(
+            staged_root_with_reference(&tmp),
+        )))
+        .unwrap();
+        let native = generator
+            .memory_strategy_contract()
+            .and_then(|contract| contract.phase_facts.as_ref())
+            .is_some_and(|facts| facts.native_quant.is_some());
+        let mut req = GenerationRequest {
+            prompt: "a cellist on a rooftop".into(),
+            width: 1344,
+            height: 768,
+            frames: Some(124),
+            ..Default::default()
+        };
+        assert_eq!(generator.request_nag_workspace_bytes(&req).unwrap(), None);
+        req.features.nag = Some(NagConfig {
+            negative_prompt: "a".repeat(5000),
+            ..Default::default()
+        });
+        let capabilities = &generator.descriptor().capabilities;
+        let price = generator.request_nag_workspace_bytes(&req).unwrap();
+        assert_eq!(
+            price,
+            gen_core_h3::h3_image_nag::video_request_nag_workspace_bytes(
+                capabilities,
+                &req,
+                native
+            )
+            .unwrap()
+        );
+        if native {
+            assert_eq!(price, Some(0));
+        } else {
+            let default = candle_gen::gen_core::nag_request_workspace_bytes(
+                capabilities,
+                &req,
+                NagRequestShape::of(&req),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(price.unwrap() > default);
         }
     }
 

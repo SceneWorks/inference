@@ -23,6 +23,14 @@ pub struct NagRequestShape {
     /// bound from the request: every memory reference at the canvas, plus the guided token frames
     /// of every packed reference clip on a video route.
     pub reference_tokens: Option<u64>,
+    /// Rows of the positive caption the guided attention reads. `None` prices the declared cap:
+    /// [`crate::NagWorkspace::max_edit_text_tokens`] when the request carries references, else
+    /// [`crate::NagWorkspace::max_text_tokens`].
+    pub positive_tokens: Option<u64>,
+    /// Rows of the negative caption whose K/V the guided attention keeps. `None` prices
+    /// [`crate::NagWorkspace::max_text_tokens`]. A route whose negative also carries image rows
+    /// (vision pads of a grounded caption, or a negative prefix holding the references) sets it.
+    pub negative_tokens: Option<u64>,
 }
 
 impl NagRequestShape {
@@ -33,6 +41,8 @@ impl NagRequestShape {
             height: req.height,
             frames: req.frames,
             reference_tokens: None,
+            positive_tokens: None,
+            negative_tokens: None,
         }
     }
 
@@ -55,6 +65,20 @@ impl NagRequestShape {
         self.reference_tokens = Some(tokens);
         self
     }
+
+    /// The rows the positive caption actually carries, when the route knows them exactly or they
+    /// exceed the declared cap.
+    pub fn with_positive_tokens(mut self, tokens: u64) -> Self {
+        self.positive_tokens = Some(tokens);
+        self
+    }
+
+    /// The rows the negative caption actually carries, for a route whose negative holds more than
+    /// the text cap (image pads, reference rows).
+    pub fn with_negative_tokens(mut self, tokens: u64) -> Self {
+        self.negative_tokens = Some(tokens);
+        self
+    }
 }
 
 /// Extra live bytes `req` needs for its active NAG at `shape`, above the route's NAG-off peak.
@@ -62,9 +86,10 @@ impl NagRequestShape {
 /// `Ok(None)` when the request carries no active NAG (absent, `phi` 0 or `alpha` 0) or the route
 /// declares no workspace. A request the route's NAG policy refuses returns that typed error.
 ///
-/// Caption rows are the declared caps: the positive caption at the edit cap when the request
+/// Caption rows default to the declared caps: the positive caption at the edit cap when the request
 /// carries references, the negative at the text cap, so the bound never falls short of a caption
-/// the route accepts. `req.count` multiplies the price. A video route needs `shape.frames`: an
+/// the route accepts. A route whose captions carry image rows beyond those caps (a grounded negative
+/// with vision pads, a negative prefix holding the references) sets them on the shape. `req.count` multiplies the price. A video route needs `shape.frames`: an
 /// unset clip length is refused rather than priced as one frame.
 pub fn nag_request_workspace_bytes(
     capabilities: &Capabilities,
@@ -95,18 +120,25 @@ pub fn nag_request_workspace_bytes(
     let reference_tokens = shape.reference_tokens.unwrap_or_else(|| {
         request_reference_rows(&capability, &workspace, req, shape.width, shape.height)
     });
-    let positive_tokens = if req.memory_reference_count() > 0 || reference_tokens > 0 {
-        workspace.max_edit_text_tokens
-    } else {
-        workspace.max_text_tokens
-    };
+    let positive_tokens = shape.positive_tokens.unwrap_or_else(|| {
+        u64::from(
+            if req.memory_reference_count() > 0 || reference_tokens > 0 {
+                workspace.max_edit_text_tokens
+            } else {
+                workspace.max_text_tokens
+            },
+        )
+    });
+    let negative_tokens = shape
+        .negative_tokens
+        .unwrap_or(u64::from(workspace.max_text_tokens));
     Ok(capability.incremental_workspace_bytes(
         shape.width,
         shape.height,
         shape.frames,
         req.count.max(1),
-        u64::from(positive_tokens),
-        u64::from(workspace.max_text_tokens),
+        positive_tokens,
+        negative_tokens,
         reference_tokens,
     ))
 }
@@ -275,6 +307,45 @@ mod tests {
             WORKSPACE.incremental_workspace_bytes(128, 128, 1, 16, 16, 0)
         );
         assert!(larger > price(&caps, &req).unwrap());
+    }
+
+    /// A route whose captions carry image rows prices them exactly: the negative grows linearly with
+    /// its rows, and the positive can be set below or above the declared cap.
+    #[test]
+    fn caption_rows_override_the_declared_caps() {
+        let caps = capabilities(None);
+        let req = request(Some(active()));
+        let at = |shape: NagRequestShape| {
+            nag_request_workspace_bytes(&caps, &req, shape)
+                .unwrap()
+                .unwrap()
+        };
+        let base = at(NagRequestShape::of(&req));
+        assert_eq!(
+            base,
+            at(NagRequestShape::of(&req)
+                .with_negative_tokens(u64::from(WORKSPACE.max_text_tokens)))
+        );
+        let negative = at(NagRequestShape::of(&req).with_negative_tokens(64));
+        assert_eq!(
+            negative,
+            WORKSPACE.incremental_workspace_bytes(64, 64, 1, 16, 64, 0)
+        );
+        assert!(negative > base);
+        let positive = at(NagRequestShape::of(&req).with_positive_tokens(40));
+        assert_eq!(
+            positive,
+            WORKSPACE.incremental_workspace_bytes(64, 64, 1, 40, 16, 0)
+        );
+        assert_eq!(
+            nag_request_workspace_bytes(
+                &caps,
+                &request(None),
+                NagRequestShape::of(&req).with_negative_tokens(64)
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]

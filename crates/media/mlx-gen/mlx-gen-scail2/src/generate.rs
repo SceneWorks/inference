@@ -22,7 +22,8 @@
 use mlx_gen::gen_core::render::video::{run_video_steps, VideoDenoisePhase};
 use mlx_gen::gen_core::{MemoryGeometry, PhaseObserver};
 
-use gen_core_family::scail2::{resolve_segments, Scail2Segment, SegmentTail};
+use crate::pipeline::SEGMENT_TAIL;
+use gen_core_family::scail2::{resolve_segments, Scail2Segment};
 use std::path::Path;
 
 use mlx_gen::array::scalar;
@@ -926,7 +927,7 @@ pub(crate) fn job_segments(job: &Scail2Job) -> mlx_gen::gen_core::Result<Vec<Sca
             mlx_gen::gen_core::Error::Unsupported("scail2: too many character images".into())
         })?;
     resolve_segments(
-        SegmentTail::FullWindows,
+        SEGMENT_TAIL,
         MemoryGeometry {
             width: job.width,
             height: job.height,
@@ -949,7 +950,7 @@ mod tests {
         overlap: usize,
     ) -> mlx_gen::gen_core::Result<Vec<super::Scail2Segment>> {
         super::resolve_segments(
-            super::SegmentTail::FullWindows,
+            super::SEGMENT_TAIL,
             super::MemoryGeometry {
                 width: 32,
                 height: 32,

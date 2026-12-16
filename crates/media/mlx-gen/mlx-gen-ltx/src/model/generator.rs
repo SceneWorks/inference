@@ -88,6 +88,19 @@ impl Generator for Ltx25 {
         Ok(())
     }
 
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<u64>> {
+        ltx_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            gen_core_ltx::LtxModelFamily::Ltx25,
+            self.variant,
+            self.descriptor.capabilities.max_temporal_upsample_rounds > 0,
+            req,
+        )
+    }
+
     fn generate(
         &self,
         req: &GenerationRequest,
@@ -193,6 +206,41 @@ pub(super) fn nag_execution_report(
         .resolve_nag(req)?
         .filter(|_| steps > 0)
         .map(|config| config.execution_report(steps)))
+}
+
+/// Extra live bytes `req`'s active NAG adds to this provider's render (SW-7522), from the geometry
+/// its generate path runs: the frames it resolves (one frame when omitted, the `auto_duration`
+/// bound), the render plan it builds and, on LTX-2.5, its own DFR plan ([`plan_dfr_geometry`]).
+pub(super) fn ltx_nag_workspace_bytes(
+    capabilities: &Capabilities,
+    family: gen_core_ltx::LtxModelFamily,
+    variant: TransformerVariant,
+    has_temporal_upsampler: bool,
+    req: &GenerationRequest,
+) -> mlx_gen::gen_core::Result<Option<u64>> {
+    let route = gen_core_ltx::nag::LtxNagRoute {
+        family,
+        variant: match variant {
+            TransformerVariant::Distilled => gen_core_ltx::LtxVariant::Distilled,
+            TransformerVariant::Dev => gen_core_ltx::LtxVariant::Dev,
+        },
+        domain: gen_core_ltx::MemoryBudgetDomainKey::UnifiedMemory,
+        fps: Ltx::fps(req),
+        omitted_frames: 1,
+        has_temporal_upsampler,
+    };
+    gen_core_ltx::nag::ltx_request_nag_workspace_bytes(capabilities, route, req, |frames| {
+        // `Ltx::dfr_plan`: only the 2.5 execution plans DFR.
+        if family != gen_core_ltx::LtxModelFamily::Ltx25 {
+            return Ok(None);
+        }
+        Ok(plan_dfr_geometry(req, frames)
+            .map_err(mlx_gen::gen_core::Error::from)?
+            .map(|plan| gen_core_ltx::nag::LtxDfrCanvas {
+                canvas_frames: plan.canvas_frames,
+                keyframe_positions: plan.keyframe_positions,
+            }))
+    })
 }
 
 pub(super) fn validate_request_with_route(
@@ -514,6 +562,23 @@ impl Generator for Ltx {
             crate::memory_strategy_2_5::validate_request_memory(contract, memory)?;
         }
         Ok(())
+    }
+
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<u64>> {
+        let (family, has_temporal_upsampler) = match &self.execution {
+            LtxExecution::Ltx23 => (gen_core_ltx::LtxModelFamily::Ltx23, false),
+            LtxExecution::Ltx25(_) => (gen_core_ltx::LtxModelFamily::Ltx25, true),
+        };
+        ltx_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            family,
+            self.transformer_variant(),
+            has_temporal_upsampler,
+            req,
+        )
     }
 
     fn generate(

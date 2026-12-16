@@ -26,7 +26,7 @@ use crate::denoise::{
     ControlContext,
 };
 use crate::loaders::{load_instantid_unet_with_adapters, load_sdxl_controlnet, load_sdxl_vae};
-use crate::pipeline::{lightning_policy, sdxl_alpha_schedule, SdxlComponents};
+use crate::pipeline::{lightning_policy, sdxl_alpha_schedule, SdxlComponents, SdxlTokenizers};
 use crate::unet::{ControlNet, ControlResiduals, UNet2DConditionModel};
 use crate::{SdxlArtifactSeal, SdxlVaeDecoder, MODEL_ID, SIZE_MULTIPLE};
 
@@ -114,6 +114,9 @@ pub(super) struct SdxlControlGenerator {
     file_pin_spec: LoadSpec,
     components: Mutex<Option<ControlComponents>>,
     conditioner: Mutex<Option<Arc<SdxlConditioner>>>,
+    /// The dual CLIP tokenizers alone, cached for the NAG price (SW-7522): the conditioner above
+    /// carries the CLIP weights and is dropped between staged requests, the tokenizers carry none.
+    tokenizers: Mutex<Option<Arc<SdxlTokenizers>>>,
     request: Mutex<()>,
     memory_contract: Option<gen_core::MemoryProviderContract>,
     artifact_seal: Option<SdxlArtifactSeal>,
@@ -164,6 +167,7 @@ impl SdxlControlGenerator {
             file_pin_spec: spec.clone(),
             components: Mutex::new(None),
             conditioner: Mutex::new(None),
+            tokenizers: Mutex::new(None),
             request: Mutex::new(()),
             memory_contract,
             artifact_seal,
@@ -214,6 +218,18 @@ impl SdxlControlGenerator {
                 )
             })?;
             Ok(Arc::new(load_sdxl_vae(source, &self.device, DTYPE)?))
+        })
+    }
+
+    /// The cached dual CLIP tokenizers, loaded from the staged components on a miss.
+    fn tokenizers(&self) -> gen_core::Result<Arc<SdxlTokenizers>> {
+        self.file_pin_spec.read_prepared_files_unchanged(|| {
+            candle_gen::cached(&self.tokenizers, || {
+                Ok(Arc::new(SdxlTokenizers::load(
+                    &self.component_paths.tokenizer_clip_l,
+                    &self.component_paths.tokenizer_clip_bigg,
+                )?))
+            })
         })
     }
 
@@ -425,6 +441,25 @@ impl Generator for SdxlControlGenerator {
 
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
+    }
+
+    /// The long-prompt chunker reads `77 x windows` caption rows on both NAG captions; price the
+    /// exact request-wide window count from the cached tokenizers (no weights).
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        gen_core_family::sdxl_nag::clip_windowed_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            req,
+            &req.prompt,
+            |prompt, negative| {
+                Some(
+                    self.tokenizers()
+                        .and_then(|toks| Ok(toks.common_window_count(prompt, negative)? as u64)),
+                )
+            },
+        )
     }
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {

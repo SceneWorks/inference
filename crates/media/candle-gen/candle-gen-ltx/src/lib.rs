@@ -1524,23 +1524,8 @@ impl Pipeline {
         req: &GenerationRequest,
         frames: u32,
     ) -> CResult<(i64, Vec<i64>, pipeline::TwoStageGeometry)> {
-        let (canvas_frames, _, mut keyframe_positions) =
-            gen_core_ltx::ltx_dfr::resolve_canvas(frames as i64, config::TEMPORAL_SCALE as i64)
-                .map_err(|e| CandleError::Msg(e.to_string()))?;
-        if let Some(count) = req
-            .extensions
-            .ltx
-            .as_ref()
-            .and_then(|ltx| ltx.num_generated_keyframes)
-            .filter(|count| *count > 0)
-        {
-            keyframe_positions.extend(gen_core_ltx::ltx_dfr::evenly_spaced_keyframe_positions(
-                count,
-                canvas_frames,
-            ));
-            keyframe_positions.sort_unstable();
-            keyframe_positions.dedup();
-        }
+        let (canvas_frames, keyframe_positions) =
+            dfr_canvas_layout(req, frames).map_err(|e| CandleError::Msg(e.to_string()))?;
         let geometry = pipeline::two_stage_geometry(canvas_frames as u32, req.width, req.height);
         Ok((canvas_frames, keyframe_positions, geometry))
     }
@@ -2183,13 +2168,7 @@ impl Pipeline {
             fps as f32,
             comps.temporal_upsampler.is_some(),
         )?;
-        let uses_dfr = ltx
-            .and_then(|ext| ext.num_generated_keyframes)
-            .is_some_and(|count| count > 0)
-            || ltx
-                .and_then(|ext| ext.temporal_upsample_rounds)
-                .is_some_and(|rounds| rounds > 0);
-        if uses_dfr {
+        if request_uses_dfr(req) {
             let output = self.render_dfr(
                 req,
                 comps,
@@ -2329,13 +2308,7 @@ impl Pipeline {
             fps as f32,
             self.split_bundle.is_some(),
         )?;
-        let ltx = req.extensions.ltx.as_ref();
-        let uses_dfr = ltx
-            .and_then(|ext| ext.num_generated_keyframes)
-            .is_some_and(|count| count > 0)
-            || ltx
-                .and_then(|ext| ext.temporal_upsample_rounds)
-                .is_some_and(|rounds| rounds > 0);
+        let uses_dfr = request_uses_dfr(req);
 
         // Phase 1b: optional conditioning VAE encoder ONLY -> encode -> explicit drop + sync.
         let (dfr_canvas, dfr_keyframes, keyframes, stage2_keyframes, clips) = if uses_dfr {
@@ -2545,6 +2518,74 @@ impl LtxGenerator {
 
 fn needs_ltx_vae_encoder(req: &GenerationRequest) -> bool {
     !req.conditioning.is_empty()
+}
+
+/// Whether `req` takes the DFR branch: a generated-keyframe count or a temporal round.
+fn request_uses_dfr(req: &GenerationRequest) -> bool {
+    let ltx = req.extensions.ltx.as_ref();
+    ltx.and_then(|ext| ext.num_generated_keyframes)
+        .is_some_and(|count| count > 0)
+        || ltx
+            .and_then(|ext| ext.temporal_upsample_rounds)
+            .is_some_and(|rounds| rounds > 0)
+}
+
+/// The DFR canvas this provider renders for `frames`: the padded segment canvas and its seam
+/// positions, plus the evenly spaced generated-keyframe slots of a count request, sorted and
+/// deduplicated. The render path and the NAG price both read it.
+fn dfr_canvas_layout(req: &GenerationRequest, frames: u32) -> gen_core::Result<(i64, Vec<i64>)> {
+    let (canvas_frames, _, mut keyframe_positions) =
+        gen_core_ltx::ltx_dfr::resolve_canvas(frames as i64, config::TEMPORAL_SCALE as i64)?;
+    if let Some(count) = req
+        .extensions
+        .ltx
+        .as_ref()
+        .and_then(|ltx| ltx.num_generated_keyframes)
+        .filter(|count| *count > 0)
+    {
+        keyframe_positions.extend(gen_core_ltx::ltx_dfr::evenly_spaced_keyframe_positions(
+            count,
+            canvas_frames,
+        ));
+        keyframe_positions.sort_unstable();
+        keyframe_positions.dedup();
+    }
+    Ok((canvas_frames, keyframe_positions))
+}
+
+/// Extra live bytes `req`'s active NAG adds to this provider's render (SW-7522), from the
+/// geometry its render path runs: the frames it resolves (`DEFAULT_FRAMES` when omitted, the
+/// `auto_duration` bound), the render plan it builds and its own DFR canvas ([`dfr_canvas_layout`]).
+fn ltx_nag_workspace_bytes(
+    capabilities: &Capabilities,
+    family: gen_core_ltx::LtxModelFamily,
+    variant: TransformerVariant,
+    has_temporal_upsampler: bool,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<u64>> {
+    let route = gen_core_ltx::nag::LtxNagRoute {
+        family,
+        variant: match variant {
+            TransformerVariant::Distilled => gen_core_ltx::LtxVariant::Distilled,
+            TransformerVariant::Dev => gen_core_ltx::LtxVariant::Dev,
+        },
+        domain: gen_core_ltx::MemoryBudgetDomainKey::DeviceVram,
+        fps: req.fps.unwrap_or(DEFAULT_FPS) as f32,
+        omitted_frames: DEFAULT_FRAMES,
+        has_temporal_upsampler,
+    };
+    gen_core_ltx::nag::ltx_request_nag_workspace_bytes(capabilities, route, req, |frames| {
+        if !request_uses_dfr(req) {
+            return Ok(None);
+        }
+        let (canvas_frames, keyframe_positions) = dfr_canvas_layout(req, frames)?;
+        Ok(Some(gen_core_ltx::nag::LtxDfrCanvas {
+            canvas_frames: u32::try_from(canvas_frames).map_err(|_| {
+                gen_core::Error::Msg(format!("ltx dfr: canvas of {canvas_frames} frames"))
+            })?,
+            keyframe_positions,
+        }))
+    })
 }
 
 pub(crate) use gen_core_ltx::nag::LTX_DEV_NAG_REFUSAL;
@@ -2836,6 +2877,19 @@ impl Generator for LtxGenerator {
             false,
         )?;
         Ok(())
+    }
+
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        ltx_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            gen_core_ltx::LtxModelFamily::Ltx23,
+            TransformerVariant::Distilled,
+            false,
+            req,
+        )
     }
 
     fn generate_with_report(
@@ -3760,6 +3814,19 @@ impl Generator for Ltx25Generator {
         Ok(())
     }
 
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        ltx_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            gen_core_ltx::LtxModelFamily::Ltx25,
+            self.transformer_variant,
+            self.descriptor.capabilities.max_temporal_upsample_rounds > 0,
+            req,
+        )
+    }
+
     fn generate_with_report(
         &self,
         req: &GenerationRequest,
@@ -4274,6 +4341,186 @@ mod tests {
             ..nag_request(0.0)
         })
         .unwrap();
+    }
+
+    fn nag_price_request(frames: Option<u32>, phi: f32) -> GenerationRequest {
+        GenerationRequest {
+            prompt: "a quiet moonlit harbor".into(),
+            width: 512,
+            height: 512,
+            frames,
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "static, blurry".into(),
+                    phi,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// The 2.5 distilled route's NAG price, through the same pure function its override calls.
+    fn nag_price_25(req: &GenerationRequest) -> gen_core::Result<Option<u64>> {
+        let descriptor = descriptor_25();
+        ltx_nag_workspace_bytes(
+            &descriptor.capabilities,
+            gen_core_ltx::LtxModelFamily::Ltx25,
+            TransformerVariant::Distilled,
+            descriptor.capabilities.max_temporal_upsample_rounds > 0,
+            req,
+        )
+    }
+
+    #[test]
+    fn nag_price_covers_the_default_clip_and_the_auto_duration_bound() {
+        // Omitted frames render DEFAULT_FRAMES on both routes; the shared default would refuse.
+        let omitted = nag_price_request(None, 4.0);
+        let explicit = nag_price_request(Some(DEFAULT_FRAMES), 4.0);
+        let d23 = descriptor();
+        let price_23 = |req: &GenerationRequest| {
+            ltx_nag_workspace_bytes(
+                &d23.capabilities,
+                gen_core_ltx::LtxModelFamily::Ltx23,
+                TransformerVariant::Distilled,
+                false,
+                req,
+            )
+        };
+        let priced = price_23(&omitted).unwrap().expect("active NAG is priced");
+        assert_eq!(Some(priced), price_23(&explicit).unwrap());
+        assert_eq!(
+            nag_price_25(&omitted).unwrap(),
+            nag_price_25(&explicit).unwrap()
+        );
+        assert!(gen_core::nag_request_workspace_bytes(
+            &d23.capabilities,
+            &omitted,
+            gen_core::NagRequestShape::of(&omitted)
+        )
+        .is_err());
+        // The override is what the trait dispatches to.
+        let generator = weights_free_ltx25_generator(TransformerVariant::Distilled);
+        assert_eq!(
+            Generator::request_nag_workspace_bytes(&generator, &omitted).unwrap(),
+            nag_price_25(&explicit).unwrap()
+        );
+
+        // auto_duration prices the frames of its max_seconds bound.
+        let range = gen_core::duration_head::AutoDurationRange {
+            min_seconds: 1.0,
+            max_seconds: 6.0,
+        };
+        let mut auto = nag_price_request(None, 4.0);
+        auto.extensions.ltx_mut().auto_duration = Some(range);
+        let bound = gen_core_ltx::duration_head::resolve_auto_duration_frames(
+            range.max_seconds,
+            DEFAULT_FPS as f32,
+            range,
+            config::TEMPORAL_SCALE as u32,
+        )
+        .unwrap()
+        .min(gen_core_ltx::LTX_MAX_FRAMES);
+        assert!(bound > DEFAULT_FRAMES);
+        let mut at_bound = auto.clone();
+        at_bound.frames = Some(bound);
+        assert_eq!(
+            nag_price_25(&auto).unwrap(),
+            nag_price_25(&at_bound).unwrap()
+        );
+        assert!(nag_price_25(&auto).unwrap() > nag_price_25(&explicit).unwrap());
+    }
+
+    #[test]
+    fn nag_price_reads_the_dfr_canvas_slots_and_ic_lora_clips_this_provider_runs() {
+        let plain = nag_price_25(&nag_price_request(Some(153), 4.0))
+            .unwrap()
+            .unwrap();
+        // A temporal-round request renders the padded 161-frame canvas, its seam slots and the
+        // round-one tiles.
+        let mut temporal = nag_price_request(Some(153), 4.0);
+        temporal.extensions.ltx_mut().temporal_upsample_rounds = Some(1);
+        let (canvas, positions) = dfr_canvas_layout(&temporal, 153).unwrap();
+        assert_eq!(canvas, 161);
+        assert!(nag_price_25(&temporal).unwrap().unwrap() > plain);
+        // This provider pads the canvas for a count-only request too (the plan keeps 153).
+        let mut keyframes = nag_price_request(Some(153), 4.0);
+        keyframes.extensions.ltx_mut().num_generated_keyframes = Some(1);
+        let (canvas, count_positions) = dfr_canvas_layout(&keyframes, 153).unwrap();
+        assert_eq!(canvas, 161);
+        assert_eq!(count_positions.len(), positions.len() + 1);
+        let forwards = gen_core_ltx::nag::ltx_nag_forwards(
+            &gen_core_ltx::nag::LTX_NAG_WORKSPACE,
+            &keyframes,
+            153,
+            Some(&gen_core_ltx::nag::LtxDfrCanvas {
+                canvas_frames: 161,
+                keyframe_positions: count_positions.clone(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            forwards[1].target_token_frames,
+            21 + count_positions.len() as u64
+        );
+        let keyframe_price = nag_price_25(&keyframes).unwrap().unwrap();
+        assert!(keyframe_price > plain);
+
+        // A replace-person control clip rides stage one at half resolution as shared rows: 8
+        // latent frames beside a 9-frame request's 2 outgrow stage two.
+        let img = Image {
+            width: 32,
+            height: 32,
+            pixels: vec![127; 32 * 32 * 3],
+        };
+        let short = nag_price_request(Some(9), 4.0);
+        let mut control = short.clone();
+        control.conditioning = vec![
+            Conditioning::ControlClip {
+                frames: vec![img.clone(); 57],
+                mask: vec![img.clone(); 57],
+                masking_strength: 1.0,
+                start_frame: 0,
+                mode: gen_core::ReplacementMode::FaceOnly,
+            },
+            Conditioning::MultiReference {
+                images: vec![img.clone()],
+            },
+        ];
+        assert!(nag_price_25(&control).unwrap().unwrap() > nag_price_25(&short).unwrap().unwrap());
+    }
+
+    #[test]
+    fn nag_price_is_none_when_inactive_and_refuses_dev_and_off_grid_frames() {
+        assert_eq!(nag_price_25(&nag_price_request(None, 0.0)).unwrap(), None);
+        assert_eq!(
+            nag_price_25(&GenerationRequest {
+                features: Default::default(),
+                ..nag_price_request(Some(49), 4.0)
+            })
+            .unwrap(),
+            None
+        );
+        let dev = descriptor_25_for_variant(TransformerVariant::Dev);
+        match ltx_nag_workspace_bytes(
+            &dev.capabilities,
+            gen_core_ltx::LtxModelFamily::Ltx25,
+            TransformerVariant::Dev,
+            true,
+            &nag_price_request(Some(49), 4.0),
+        ) {
+            Err(gen_core::Error::Unsupported(message)) => {
+                assert_eq!(message, LTX_DEV_NAG_REFUSAL)
+            }
+            other => panic!("dev NAG must refuse typed, got {other:?}"),
+        }
+        match nag_price_25(&nag_price_request(Some(50), 4.0)) {
+            Err(gen_core::Error::Msg(message)) => {
+                assert!(message.contains("frames % 8 == 1"), "{message}")
+            }
+            other => panic!("off-grid frames must return the plan's error, got {other:?}"),
+        }
     }
 
     #[test]

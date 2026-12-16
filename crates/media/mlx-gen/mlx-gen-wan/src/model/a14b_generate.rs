@@ -157,6 +157,18 @@ impl Generator for Wan14b {
         self.validate_impl(request).map_err(Into::into)
     }
 
+    fn request_nag_workspace_bytes(
+        &self,
+        request: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<u64>> {
+        dense_nag_workspace_bytes(
+            &self.descriptor,
+            &self.config,
+            A14bProviderVae::VAE_TILING,
+            request,
+        )
+    }
+
     fn generate(
         &self,
         request: &GenerationRequest,

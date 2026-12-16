@@ -100,6 +100,36 @@ pub fn mochi_nag_layout(
     ])
 }
 
+/// The clip length a Mochi render produces on either backend: the requested frames, else the
+/// route default. Mochi never derives frames from `duration`. [`MochiVideo::new`] and
+/// [`mochi_request_nag_workspace_bytes`] both read it, so admission prices the clip that runs.
+pub fn resolved_frames(req: &gen_core::GenerationRequest) -> u32 {
+    req.frames.unwrap_or(DEFAULT_FRAMES)
+}
+
+/// Extra live bytes an active NAG request adds on Mochi, on either backend, priced at the geometry
+/// the provider renders: the request canvas (exact, since [`validate_request`] requires multiples
+/// of [`SIZE_MULTIPLE`]) and the [`resolved_frames`] clip, so a request that omits `frames` prices
+/// the default clip instead of being refused. `Ok(None)` without an active NAG; a request the
+/// provider refuses returns that refusal.
+pub fn mochi_request_nag_workspace_bytes(
+    capabilities: &gen_core::Capabilities,
+    req: &gen_core::GenerationRequest,
+) -> gen_core::Result<Option<u64>> {
+    if !capabilities
+        .resolve_nag(req)?
+        .is_some_and(|config| config.is_active())
+    {
+        return Ok(None);
+    }
+    validate_request(capabilities, req)?;
+    gen_core::nag_request_workspace_bytes(
+        capabilities,
+        req,
+        gen_core::NagRequestShape::of(req).with_frames(resolved_frames(req)),
+    )
+}
+
 pub fn validate_request(
     caps: &gen_core::Capabilities,
     req: &gen_core::GenerationRequest,
@@ -180,7 +210,7 @@ impl MochiVideo {
         let phase = phase(
             req.width,
             req.height,
-            req.frames.unwrap_or(DEFAULT_FRAMES),
+            resolved_frames(req),
             temporal_ratio,
             req.steps.unwrap_or(DEFAULT_STEPS) as usize,
             MOCHI_SHIFT,
@@ -590,6 +620,107 @@ mod tests {
         let one_row = MOCHI_NAG_WORKSPACE.incremental_workspace_bytes(64, 64, 1, 0, 1, 0)
             - MOCHI_NAG_WORKSPACE.incremental_workspace_bytes(64, 64, 1, 0, 0, 0);
         assert!(one_row >= (4096 + 1 + 1536) * 4);
+    }
+
+    /// The NAG-relevant slice of the Mochi route's capabilities (both providers declare the same).
+    fn nag_capabilities() -> gen_core::Capabilities {
+        gen_core::Capabilities {
+            supports_negative_prompt: true,
+            supports_guidance: true,
+            supports_true_cfg: true,
+            min_size: SIZE_MULTIPLE,
+            max_size: 1280,
+            max_count: 1,
+            nag: Some(mochi_nag_capability()),
+            ..Default::default()
+        }
+    }
+
+    fn nag_request(frames: Option<u32>, phi: f32, alpha: f32) -> gen_core::GenerationRequest {
+        gen_core::GenerationRequest {
+            prompt: "a fox in the snow".into(),
+            width: 848,
+            height: 480,
+            frames,
+            count: 1,
+            guidance: Some(1.0),
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blurry, distorted".into(),
+                    phi,
+                    alpha,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Codex review: a Mochi NAG request without `frames` renders the default clip, so it is
+    /// priced at that clip instead of being refused by the shared video-route guard.
+    #[test]
+    fn nag_workspace_prices_the_default_clip_when_frames_are_omitted() {
+        let caps = nag_capabilities();
+        let omitted = mochi_request_nag_workspace_bytes(&caps, &nag_request(None, 4.0, 0.25))
+            .expect("an omitted clip length prices the default clip")
+            .expect("active NAG is priced");
+        let explicit = mochi_request_nag_workspace_bytes(&caps, &nag_request(Some(19), 4.0, 0.25))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved_frames(&nag_request(None, 4.0, 0.25)), 19);
+        assert_eq!(omitted, explicit);
+        // The same law the capability declares: 848x480, 19 frames, no references, both captions
+        // at the 256-token cap.
+        assert_eq!(
+            Some(explicit),
+            mochi_nag_capability().incremental_workspace_bytes(848, 480, Some(19), 1, 256, 256, 0)
+        );
+    }
+
+    #[test]
+    fn nag_workspace_grows_with_the_clip_and_ignores_duration() {
+        let caps = nag_capabilities();
+        let price = |req: &gen_core::GenerationRequest| {
+            mochi_request_nag_workspace_bytes(&caps, req)
+                .unwrap()
+                .unwrap()
+        };
+        let base = nag_request(Some(19), 4.0, 0.25);
+        assert!(price(&nag_request(Some(25), 4.0, 0.25)) > price(&base));
+        // Mochi never derives its clip from `duration`: an omitted clip stays the default.
+        for frames in [None, Some(19)] {
+            let timed = gen_core::GenerationRequest {
+                duration: Some(10.0),
+                fps: Some(30),
+                ..nag_request(frames, 4.0, 0.25)
+            };
+            assert_eq!(price(&timed), price(&base));
+        }
+    }
+
+    #[test]
+    fn nag_workspace_returns_the_provider_refusal_and_none_when_inactive() {
+        let caps = nag_capabilities();
+        let refused = mochi_request_nag_workspace_bytes(&caps, &nag_request(Some(20), 4.0, 0.25))
+            .expect_err("20 frames is not 1 + 6k");
+        assert!(
+            refused.to_string().contains("num_frames must be 1 + 6"),
+            "{refused}"
+        );
+        // Inactive NAG costs nothing and short-circuits before the provider's own validation.
+        for (frames, phi, alpha) in [(None, 0.0, 0.25), (None, 4.0, 0.0), (Some(20), 0.0, 0.25)] {
+            assert_eq!(
+                mochi_request_nag_workspace_bytes(&caps, &nag_request(frames, phi, alpha)).unwrap(),
+                None
+            );
+        }
+        let mut absent = nag_request(None, 4.0, 0.25);
+        absent.features.nag = None;
+        assert_eq!(
+            mochi_request_nag_workspace_bytes(&caps, &absent).unwrap(),
+            None
+        );
     }
 
     /// SW-7522: only the video rows are guided; each caption attends the video and only itself.

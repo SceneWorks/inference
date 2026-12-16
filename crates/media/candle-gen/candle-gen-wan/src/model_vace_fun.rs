@@ -563,11 +563,16 @@ impl WanVaceFunGenerator {
         })?)
     }
 
-    fn validate_request(&self, req: &GenerationRequest) -> gen_core::Result<()> {
-        self.descriptor
+    /// The VACE-Fun request contract, shared by [`Generator::validate`], the generate path and the
+    /// NAG workspace price.
+    fn validate_request(
+        descriptor: &ModelDescriptor,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<()> {
+        descriptor
             .capabilities
             .validate_request(MODEL_ID_VACE_FUN, req)?;
-        self.descriptor.capabilities.resolve_nag(req)?;
+        descriptor.capabilities.resolve_nag(req)?;
         if req.prompt.trim().is_empty() || req.steps == Some(0) {
             return Err(gen_core::Error::Msg(
                 "wan VACE-Fun requires a prompt and at least one step".into(),
@@ -670,15 +675,12 @@ impl WanVaceFunGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
         crate::sc20686_observer::observe("process-start", 0, 0, 0);
-        self.validate_request(req)?;
+        Self::validate_request(&self.descriptor, req)?;
         if let Some(prepared) = &self.i2v_memory {
             crate::i2v_memory_strategy::validate_active_request(prepared, req)?;
         }
         let nag = self.descriptor.capabilities.resolve_nag(req)?;
-        let frames = req
-            .control_clip()
-            .map(|clip| clip.frames.len() as u32)
-            .ok_or_else(|| gen_core::Error::Msg("missing control clip".into()))?;
+        let frames = crate::model_vace::control_clip_frames(req)?;
         let (latent_frames, latent_height, latent_width) =
             crate::wan14b::latent_dims(frames, req.width, req.height);
         let reference_count = u32::try_from(
@@ -894,7 +896,14 @@ impl Generator for WanVaceFunGenerator {
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
-        self.validate_request(req)
+        Self::validate_request(&self.descriptor, req)
+    }
+
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        crate::model_vace::vace_nag_workspace_bytes(&self.descriptor, req, Self::validate_request)
     }
 
     fn generate_with_report(
@@ -1210,6 +1219,85 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    /// SW-7522 (Codex finding 1): an active NAG request on VACE-Fun is priced at the clip the
+    /// ControlClip drives: omitting `frames` prices exactly what `frames` = clip length prices (the
+    /// shared default law refuses the omitted clip), a request `duration` changes nothing, inactive
+    /// NAG costs nothing, and a request the route refuses (no clip, an off-grid canvas) is never
+    /// priced. Pure arithmetic.
+    #[test]
+    fn vace_fun_nag_workspace_prices_the_control_clip() {
+        let descriptor = descriptor();
+        let nag_request = |frames: Option<u32>| GenerationRequest {
+            count: 1,
+            frames,
+            guidance: Some(1.0),
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blurry, distorted".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..request()
+        };
+        let price = |req: &GenerationRequest| {
+            crate::model_vace::vace_nag_workspace_bytes(
+                &descriptor,
+                req,
+                WanVaceFunGenerator::validate_request,
+            )
+        };
+
+        let omitted = price(&nag_request(None)).expect("an omitted clip is priced");
+        assert!(omitted.is_some_and(|bytes| bytes > 0));
+        let explicit = nag_request(Some(5));
+        assert_eq!(omitted, price(&explicit).unwrap());
+        assert_eq!(
+            omitted,
+            gen_core::nag_request_workspace_bytes(
+                &descriptor.capabilities,
+                &explicit,
+                gen_core::NagRequestShape::of(&explicit),
+            )
+            .unwrap()
+        );
+        let generator = crate::provider_registry()
+            .unwrap()
+            .load(
+                MODEL_ID_VACE_FUN,
+                &LoadSpec::new(WeightsSource::Dir("/nonexistent".into())),
+            )
+            .expect("VACE-Fun registration is lazy");
+        assert_eq!(
+            generator
+                .request_nag_workspace_bytes(&nag_request(None))
+                .unwrap(),
+            omitted,
+            "the generator's override prices through the route's own resolver"
+        );
+        assert!(gen_core::nag_request_workspace_bytes(
+            &descriptor.capabilities,
+            &nag_request(None),
+            gen_core::NagRequestShape::of(&nag_request(None)),
+        )
+        .is_err());
+
+        let mut timed = nag_request(None);
+        timed.duration = Some(1.0);
+        assert_eq!(price(&timed).unwrap(), omitted);
+
+        for off in crate::tests::inactive_nag_requests(&nag_request(None)) {
+            assert_eq!(price(&off).unwrap(), None);
+        }
+
+        let mut no_clip = nag_request(None);
+        no_clip.conditioning.clear();
+        assert!(!matches!(price(&no_clip), Ok(Some(_))));
+        let mut off_grid = nag_request(None);
+        (off_grid.width, off_grid.height) = (70, 70);
+        assert!(!matches!(price(&off_grid), Ok(Some(_))));
     }
 
     #[test]

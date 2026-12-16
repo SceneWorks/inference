@@ -519,6 +519,19 @@ impl InstantIdReload {
 }
 
 impl InstantId {
+    /// The request-wide CLIP window count the resident conditioner encodes `prompt` and `negative`
+    /// at (tokenizers only), for the NAG price (SW-7522); `None` while the conditioner is released
+    /// between staged phases.
+    pub(crate) fn common_window_count(
+        &self,
+        prompt: &str,
+        negative: &str,
+    ) -> Option<Result<usize>> {
+        self.conditioner
+            .as_ref()
+            .map(|conditioner| conditioner.common_window_count(prompt, negative))
+    }
+
     fn transition_memory_phase(&self, next: Option<MemoryPhase>) -> Result<()> {
         transition_shared_memory_observer(&self.active_memory_observer, next)
     }

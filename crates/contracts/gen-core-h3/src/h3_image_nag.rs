@@ -51,9 +51,22 @@ pub fn video_negative_rows_bound(negative_prompt: &str) -> usize {
     negative_prompt.len().saturating_add(64)
 }
 
-/// The NAG attention workspace of an audio+video request, in packed rows: the declared
-/// [`NagWorkspace`] law's bytes (both branches' gathered rows and outputs, the negative caption's
-/// text path and the reducer) at the law's own per-row width of six hidden-width activations.
+/// The declared [`NagWorkspace`] law of one guided audio+video forward, in bytes: both branches'
+/// gathered rows and outputs, the negative caption's text path and the reducer. `target_rows` are
+/// the generated video's rows, `context_rows` every other row of the positive side (caption,
+/// anchors, references, RefMods, soundtracks and the target audio) and `negative_rows` the
+/// negative caption's appended rows. H3 counts its own packed rows, so the law is priced over them
+/// directly. This is the one H3 video NAG law: [`video_nag_workspace_rows`] packs it into rows and
+/// [`video_request_nag_workspace_bytes`] reports it in bytes.
+pub fn video_nag_workspace_bytes(target_rows: u64, context_rows: u64, negative_rows: u64) -> u64 {
+    let Some(workspace) = minimax_h3_video_nag_capability().workspace else {
+        return u64::MAX;
+    };
+    workspace.incremental_target_workspace_bytes(target_rows, 1, context_rows, negative_rows, 0)
+}
+
+/// The NAG attention workspace of an audio+video request, in packed rows: the
+/// [`video_nag_workspace_bytes`] law at its own per-row width of six hidden-width activations.
 /// Added to the packed sequence, these rows are priced by H3's per-row denoise model like every
 /// other packed row, on every backend, without a second pricing path.
 ///
@@ -63,16 +76,107 @@ pub fn video_nag_workspace_rows(seq_rows: u64, target_rows: u64, negative_rows: 
     let Some(workspace) = minimax_h3_video_nag_capability().workspace else {
         return u64::MAX;
     };
-    // H3 counts its own packed rows, so it prices the law over them directly.
-    let bytes = workspace.incremental_target_workspace_bytes(
+    let bytes = video_nag_workspace_bytes(
         target_rows,
-        1,
         seq_rows.saturating_sub(target_rows.saturating_add(negative_rows)),
         negative_rows,
-        0,
     );
     let row = 6 * u64::from(workspace.hidden_size) * u64::from(workspace.activation_element_bytes);
     bytes.div_ceil(row)
+}
+
+/// [`gen_core::Generator::request_nag_workspace_bytes`] of the MiniMax-H3 audio+video routes, on
+/// both backends: the NAG bytes the caller must add to the peak it admits, and no more.
+///
+/// # Where H3's NAG is already priced
+///
+/// The shared H3 row bound ([`crate::veda::workspace::h3_row_bound`]) reads the active NAG's
+/// negative prompt from [`crate::veda::workspace::Request`] (whose `From<&GenerationRequest>` sets
+/// it) and packs the negative caption's rows plus [`video_nag_workspace_rows`] into the request's
+/// packed rows. Every native H3 pricer reads those rows: the provider's warm estimate and, in
+/// SceneWorks, the native allocation floor of the video admission (`native_quant_phase_floor`),
+/// which builds its request with `..Request::from(&request)` from the loaded contract's
+/// `phase_facts.native_quant`. That floor is the request-scoped upper envelope the worker takes the
+/// maximum of with its NAG-off evidence, so when the loaded contract carries native allocation
+/// facts (`rows_priced_natively`) the NAG workspace is already in the admitted peak. The price is
+/// then `Some(0)`: adding the law again would count it twice. The default
+/// ([`gen_core::nag_request_workspace_bytes`]) would also be wrong there in the other direction:
+/// the route declares no `NagVideoRows`, so it prices one frame of target rows and captions capped
+/// at 4096 rows, while H3 guides every token frame of the clip and encodes both prompts untruncated.
+///
+/// Without native facts no H3 pricer sees the NAG rows, so the whole law is reported, priced at the
+/// rows the forward packs: every token frame of the generated video as the target, every other
+/// packed row as the positive side and the negative caption at [`video_negative_rows_bound`]. Both
+/// captions are untruncated, so each is priced at the larger of its byte bound and the declared
+/// 4096-row cap, which keeps a short caption at the cap the default prices.
+///
+/// NAG absent, `phi` 0 or `alpha` 0 is `Ok(None)` before any geometry is read; a request the
+/// route's NAG policy refuses returns that typed error.
+pub fn video_request_nag_workspace_bytes(
+    capabilities: &gen_core::Capabilities,
+    req: &gen_core::GenerationRequest,
+    rows_priced_natively: bool,
+) -> Result<Option<u64>> {
+    let Some(config) = capabilities.resolve_nag(req)? else {
+        return Ok(None);
+    };
+    if !config.is_active() {
+        return Ok(None);
+    }
+    if rows_priced_natively {
+        return Ok(Some(0));
+    }
+    let request = crate::veda::workspace::Request::from(req);
+    let Some(negative) = request.nag_negative_prompt else {
+        return Ok(None);
+    };
+    let plain = crate::veda::workspace::Request {
+        nag_negative_prompt: None,
+        ..request
+    };
+    let (seq, _) = crate::veda::workspace::h3_row_bound(plain)?;
+    let (target, _) = crate::veda::workspace::h3_visual_grids(plain)?;
+    let target = target.iter().fold(1u64, |n, &axis| n.saturating_mul(axis));
+    let cap = gen_core::h3_image::MAX_PROMPT_TOKENS as u64;
+    let context = seq.saturating_sub(target).max(cap);
+    let negative = (video_negative_rows_bound(negative) as u64).max(cap);
+    Ok(Some(
+        video_nag_workspace_bytes(target, context, negative)
+            .saturating_mul(u64::from(request.count.max(1))),
+    ))
+}
+
+/// The NAG bytes a MiniMax-H3-Image request adds above its NAG-off denoise peak, on both backends:
+/// the negative caption's finished f32 context (`negative_rows` of the declared text width, which an
+/// edit's caption shares with the positive one up to its vision prefix) and the declared
+/// [`NagWorkspace`] law over the rendered `canvas`, the positive caption's `text_rows`, the negative
+/// prompt's own `negative_prompt_rows` and every reference slot's `slot_rows`. One image at a time:
+/// a `count` request renders its images in series over one DiT.
+///
+/// The denoise phase is where the NAG increment is largest (the conditioning and reference-encode
+/// phases add the negative context alone), so this bounds the increment of the request's peak.
+pub fn image_nag_workspace_bytes(
+    canvas: (u32, u32),
+    text_rows: u64,
+    negative_rows: u64,
+    negative_prompt_rows: u64,
+    slot_rows: u64,
+) -> u64 {
+    let Some(workspace) = gen_core::h3_image::minimax_h3_image_nag_capability().workspace else {
+        return u64::MAX;
+    };
+    // The context is carried f32, whatever the activation width.
+    let context = negative_rows
+        .saturating_mul(u64::from(workspace.text_embedding_width))
+        .saturating_mul(4);
+    context.saturating_add(workspace.incremental_workspace_bytes(
+        canvas.0,
+        canvas.1,
+        1,
+        text_rows,
+        negative_prompt_rows,
+        slot_rows,
+    ))
 }
 
 /// Refuse an audio+video request with an active NAG and Veda sparse attention enabled. NAG runs
@@ -283,6 +387,146 @@ mod tests {
                 NagSpan::negative(3),
             ])
             .unwrap()
+        );
+    }
+
+    fn video_caps() -> gen_core::Capabilities {
+        gen_core::Capabilities {
+            nag: Some(minimax_h3_video_nag_capability()),
+            ..Default::default()
+        }
+    }
+
+    fn video_request(negative: Option<&str>) -> gen_core::GenerationRequest {
+        let mut req = gen_core::GenerationRequest {
+            prompt: "a cellist on a rooftop".into(),
+            width: 1344,
+            height: 768,
+            frames: Some(124),
+            count: 1,
+            ..Default::default()
+        };
+        req.features.nag = negative.map(|negative| gen_core::NagConfig {
+            negative_prompt: negative.into(),
+            ..Default::default()
+        });
+        req
+    }
+
+    /// NAG absent, phi 0 or alpha 0 prices nothing before any geometry is read (an unresolved
+    /// canvas would be refused by the row bound), on either side of the native-facts switch.
+    #[test]
+    fn inactive_video_nag_is_none_before_any_geometry() {
+        let caps = video_caps();
+        let mut unresolved = video_request(None);
+        unresolved.width = 0;
+        for native in [false, true] {
+            assert_eq!(
+                video_request_nag_workspace_bytes(&caps, &unresolved, native).unwrap(),
+                None
+            );
+            for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
+                let mut req = video_request(Some("blurry"));
+                req.width = 0;
+                let nag = req.features.nag.as_mut().unwrap();
+                (nag.phi, nag.alpha) = (phi, alpha);
+                assert_eq!(
+                    video_request_nag_workspace_bytes(&caps, &req, native).unwrap(),
+                    None
+                );
+            }
+        }
+        // Active NAG on a route without NAG is the policy's typed refusal, not a price.
+        assert!(video_request_nag_workspace_bytes(
+            &gen_core::Capabilities::default(),
+            &video_request(Some("blurry")),
+            false
+        )
+        .is_err());
+    }
+
+    /// With native allocation facts, the H3 row bound every native pricer reads already packs the
+    /// negative caption and the law's rows: the seam adds nothing, so the caller cannot count it
+    /// twice.
+    #[test]
+    fn natively_priced_video_nag_adds_nothing_beyond_the_row_bound() {
+        let caps = video_caps();
+        let guided = video_request(Some("blurry, distorted"));
+        assert_eq!(
+            video_request_nag_workspace_bytes(&caps, &guided, true).unwrap(),
+            Some(0)
+        );
+        // The row bound the native pricers read is where it is priced.
+        let plain = video_request(None);
+        let (with, _) = crate::veda::workspace::h3_row_bound((&guided).into()).unwrap();
+        let (without, _) = crate::veda::workspace::h3_row_bound((&plain).into()).unwrap();
+        assert!(with > without);
+    }
+
+    /// Without native facts the whole law is reported at the rows the forward packs: every token
+    /// frame of the clip as the target, the negative at the larger of its byte bound and the cap.
+    #[test]
+    fn unpriced_video_nag_reports_the_clip_law_and_prices_a_long_negative() {
+        let caps = video_caps();
+        let price = |negative: &str| {
+            video_request_nag_workspace_bytes(&caps, &video_request(Some(negative)), false)
+                .unwrap()
+                .unwrap()
+        };
+        let plain = video_request(None);
+        let (seq, _) = crate::veda::workspace::h3_row_bound((&plain).into()).unwrap();
+        let (grid, _) = crate::veda::workspace::h3_visual_grids((&plain).into()).unwrap();
+        let target: u64 = grid.iter().product();
+        let cap = gen_core::h3_image::MAX_PROMPT_TOKENS as u64;
+        let context = (seq - target).max(cap);
+
+        // A short negative is priced at the declared cap, as the default prices it.
+        let short = price("blurry");
+        assert_eq!(short, price("b"));
+        assert_eq!(short, video_nag_workspace_bytes(target, context, cap));
+        // A negative longer than the cap prices its own rows.
+        let long = "a".repeat(5000);
+        let rows = video_negative_rows_bound(&long) as u64;
+        assert!(rows > cap);
+        assert_eq!(
+            price(&long),
+            video_nag_workspace_bytes(target, context, rows)
+        );
+        assert!(price(&long) > short);
+        // Never below the shared default, which prices one frame of target rows.
+        let guided = video_request(Some("blurry"));
+        let default = gen_core::nag_request_workspace_bytes(
+            &caps,
+            &guided,
+            gen_core::NagRequestShape::of(&guided),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(short > default, "{short} <= {default}");
+        // The packed-row form is the same law.
+        let workspace = minimax_h3_video_nag_capability().workspace.unwrap();
+        let row =
+            6 * u64::from(workspace.hidden_size) * u64::from(workspace.activation_element_bytes);
+        assert_eq!(
+            video_nag_workspace_rows(seq + rows, target, rows),
+            video_nag_workspace_bytes(target, seq - target, rows).div_ceil(row)
+        );
+    }
+
+    #[test]
+    fn the_image_nag_increment_is_the_negative_context_and_the_declared_law() {
+        let workspace = gen_core::h3_image::minimax_h3_image_nag_capability()
+            .workspace
+            .unwrap();
+        let (text, negative, prompt, slots) = (4096 + 1040, 68 + 1040, 68, 1024);
+        assert_eq!(
+            image_nag_workspace_bytes((2048, 2048), text, negative, prompt, slots),
+            negative * 5120 * 4
+                + workspace.incremental_workspace_bytes(2048, 2048, 1, text, prompt, slots)
+        );
+        assert!(
+            image_nag_workspace_bytes((2048, 2048), text, negative + 1, prompt + 1, slots)
+                > image_nag_workspace_bytes((2048, 2048), text, negative, prompt, slots)
         );
     }
 

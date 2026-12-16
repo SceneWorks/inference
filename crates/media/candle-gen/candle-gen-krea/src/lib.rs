@@ -904,6 +904,13 @@ impl Generator for KreaGenerator {
         validate_krea_request(&self.descriptor, req)
     }
 
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        krea_request_nag_workspace_bytes(&self.descriptor, req)
+    }
+
     fn generate(
         &self,
         req: &GenerationRequest,
@@ -984,6 +991,32 @@ fn low_res_start_report(
     plan: &gen_core::RenderPlan,
 ) -> gen_core::Result<Option<gen_core::LowResStartExecutionReport>> {
     plan.low_res_start_execution_report("f32", 4, "base_dit")
+}
+
+/// What an active NAG request adds above the route's NAG-off peak. The edit routes ground both
+/// captions on every reference's vision pads, so they price those captions and the packed references
+/// through [`gen_core_family::krea_edit`] with the edit encode's own vision-token law; the other
+/// routes read the shared default, which already bounds their text captions at the canvas.
+fn krea_request_nag_workspace_bytes(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<u64>> {
+    if !is_edit_route(descriptor.id) {
+        return gen_core::nag_request_workspace_bytes(
+            &descriptor.capabilities,
+            req,
+            gen_core::NagRequestShape::of(req),
+        );
+    }
+    gen_core_family::krea_edit::edit_request_nag_workspace_bytes(
+        &descriptor.capabilities,
+        req,
+        |image| {
+            vision::reference_vision_tokens(image.width as usize, image.height as usize)
+                .map(|tokens| tokens as u64)
+                .map_err(|error| gen_core::Error::Msg(format!("{}: {error}", descriptor.id)))
+        },
+    )
 }
 
 fn validate_krea_request(
@@ -7947,6 +7980,134 @@ mod tests {
         assert_eq!(g.descriptor().family, "krea_2");
         assert_eq!(g.descriptor().backend, "candle");
         assert!(!g.descriptor().capabilities.mac_only);
+    }
+
+    /// SW-7522: an active NAG edit prices both grounded captions with every reference's vision pads
+    /// and one canvas frame of rows per reference; the other routes keep the shared default.
+    #[test]
+    fn edit_nag_workspace_prices_grounded_captions_through_a_weightless_generator() {
+        use gen_core::{NagConfig, NagRequestShape};
+        use gen_core_family::krea_edit::{TEMPLATE_PREFIX_TOKENS, VISION_MARKER_TOKENS};
+        use gen_core_family::KREA_NAG_WORKSPACE as W;
+
+        // The shared law's constants are this crate's encode constants.
+        assert_eq!(TEMPLATE_PREFIX_TOKENS, tokenizer::PREFIX_TOKENS as u64);
+        assert_eq!(W.max_text_tokens as usize, pipeline::MAX_TEXT_TOKENS);
+        assert_eq!(W.max_edit_text_tokens as usize, pipeline::MAX_EDIT_TOKENS);
+
+        let fixture = tempfile::tempdir().unwrap();
+        let spec = valid_directory_spec(fixture.path());
+        let registry = crate::provider_registry().unwrap();
+        let image = |side: u32| Image {
+            width: side,
+            height: side,
+            pixels: vec![0; (side * side * 3) as usize],
+        };
+        let request = |references: Vec<Image>, nag: Option<NagConfig>| {
+            let mut req = GenerationRequest {
+                prompt: "make it autumn".into(),
+                width: 1024,
+                height: 1024,
+                count: 1,
+                guidance: Some(0.0),
+                conditioning: if references.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Conditioning::MultiReference { images: references }]
+                },
+                ..Default::default()
+            };
+            req.features.nag = nag;
+            req
+        };
+        let active = || NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let text = u64::from(W.max_text_tokens);
+        let frame = W.frame_target_rows(1024, 1024);
+        let law = |caption: u64, references: u64| {
+            W.incremental_workspace_bytes(1024, 1024, 1, caption, caption, references * frame)
+        };
+
+        for id in [KREA_2_EDIT_ID, KREA_2_TURBO_EDIT_ID] {
+            let generator = registry.load(id, &spec).expect("weightless edit generator");
+            // One 2048² reference: 4096 merged pads (plus its two markers) in BOTH captions.
+            let one = request(vec![image(2048)], Some(active()));
+            let caption = text + 4096 + VISION_MARKER_TOKENS;
+            let priced = generator.request_nag_workspace_bytes(&one).unwrap();
+            assert_eq!(priced, Some(law(caption, 1)), "{id}");
+            let default = gen_core::nag_request_workspace_bytes(
+                &generator.descriptor().capabilities,
+                &one,
+                NagRequestShape::of(&one),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                default,
+                W.incremental_workspace_bytes(
+                    1024,
+                    1024,
+                    1,
+                    u64::from(W.max_edit_text_tokens),
+                    text,
+                    frame
+                ),
+                "{id}: the default prices the negative at the text cap alone"
+            );
+
+            // Two references sum their pads and their packed rows.
+            let two = request(vec![image(1024), image(512)], Some(active()));
+            let caption = text + (1024 + 2) + (256 + 2);
+            assert_eq!(
+                generator.request_nag_workspace_bytes(&two).unwrap(),
+                Some(law(caption, 2)),
+                "{id}"
+            );
+
+            // Inactive NAG prices nothing.
+            for nag in [
+                None,
+                Some(NagConfig {
+                    phi: 0.0,
+                    ..active()
+                }),
+                Some(NagConfig {
+                    alpha: 0.0,
+                    ..active()
+                }),
+            ] {
+                let req = request(vec![image(2048)], nag);
+                assert_eq!(
+                    generator.request_nag_workspace_bytes(&req).unwrap(),
+                    None,
+                    "{id}"
+                );
+            }
+        }
+
+        // The text-to-image routes are unchanged: exactly the shared default.
+        for id in [KREA_2_TURBO_ID, KREA_2_RAW_ID] {
+            let generator = registry.load(id, &spec).expect("weightless t2i generator");
+            let req = request(Vec::new(), Some(active()));
+            let expected = gen_core::nag_request_workspace_bytes(
+                &generator.descriptor().capabilities,
+                &req,
+                NagRequestShape::of(&req),
+            )
+            .unwrap();
+            assert_eq!(
+                expected,
+                Some(W.incremental_workspace_bytes(1024, 1024, 1, text, text, 0)),
+                "{id}"
+            );
+            assert_eq!(
+                generator.request_nag_workspace_bytes(&req).unwrap(),
+                expected,
+                "{id}"
+            );
+        }
     }
 
     #[test]

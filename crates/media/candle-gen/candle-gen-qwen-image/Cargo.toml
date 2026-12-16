@@ -26,9 +26,12 @@ serde_json = { workspace = true }
 # drops the `__metadata__`. Already in the workspace lock via candle.
 safetensors = "0.7"
 sceneworks-gen-core-tokenizer = { workspace = true }
+# The edit reference geometry and NAG price both Qwen-Image providers share
+# (`gen_core_family::qwen_image_edit`).
+sceneworks-gen-core-family = { workspace = true }
 
 [features]
-model-inference-proof = ["candle-gen-pid/model-inference-proof", "candle-gen/model-inference-proof", "candle-llm/model-inference-proof", "sceneworks-gen-core-tokenizer/model-inference-proof"]
+model-inference-proof = ["candle-gen-pid/model-inference-proof", "candle-gen/model-inference-proof", "candle-llm/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof", "sceneworks-gen-core-tokenizer/model-inference-proof"]
 default = []
 metal = ["candle-gen/metal", "candle-llm/metal", "candle-gen-pid/metal"]
 cuda = ["candle-gen/cuda", "candle-llm/cuda", "candle-gen-pid/cuda"]

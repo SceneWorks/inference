@@ -1766,3 +1766,182 @@ fn nag_negative_text_reaches_every_distilled_route() {
         .expect("the staged text phase encodes the NAG negative prompt");
     assert!(refusal < encode, "the dev refusal precedes any NAG encode");
 }
+
+fn nag_price_request(frames: Option<u32>, phi: f32) -> GenerationRequest {
+    GenerationRequest {
+        frames,
+        features: mlx_gen::gen_core::FeatureParams {
+            nag: Some(mlx_gen::gen_core::NagConfig {
+                negative_prompt: "static, blurry".into(),
+                phi,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..ltx25_request("a quiet moonlit harbor")
+    }
+}
+
+/// The 2.5 distilled route's NAG price, through the same pure function its override calls.
+fn nag_price_25(req: &GenerationRequest) -> mlx_gen::gen_core::Result<Option<u64>> {
+    let descriptor = descriptor_25_for_variant(TransformerVariant::Distilled);
+    ltx_nag_workspace_bytes(
+        &descriptor.capabilities,
+        gen_core_ltx::LtxModelFamily::Ltx25,
+        TransformerVariant::Distilled,
+        descriptor.capabilities.max_temporal_upsample_rounds > 0,
+        req,
+    )
+}
+
+/// SW-7522: the NAG price reads the clip this provider renders: one frame when `frames` is omitted
+/// (where the shared default refuses), and the `auto_duration` max-duration bound validation plans.
+/// Pure arithmetic: no model or attention computation.
+#[test]
+fn nag_price_covers_the_default_clip_and_the_auto_duration_bound() {
+    let omitted = nag_price_request(None, 4.0);
+    let one = nag_price_request(Some(1), 4.0);
+    let d23 = descriptor();
+    let price_23 = |req: &GenerationRequest| {
+        ltx_nag_workspace_bytes(
+            &d23.capabilities,
+            gen_core_ltx::LtxModelFamily::Ltx23,
+            TransformerVariant::Distilled,
+            false,
+            req,
+        )
+    };
+    let priced = price_23(&omitted).unwrap().expect("active NAG is priced");
+    assert_eq!(Some(priced), price_23(&one).unwrap());
+    assert_eq!(nag_price_25(&omitted).unwrap(), nag_price_25(&one).unwrap());
+    assert!(mlx_gen::gen_core::nag_request_workspace_bytes(
+        &d23.capabilities,
+        &omitted,
+        mlx_gen::gen_core::NagRequestShape::of(&omitted)
+    )
+    .is_err());
+    // The override is what the trait dispatches to.
+    assert_eq!(
+        Generator::request_nag_workspace_bytes(
+            &weights_free_ltx25(TransformerVariant::Distilled),
+            &omitted
+        )
+        .unwrap(),
+        nag_price_25(&one).unwrap()
+    );
+
+    let range = mlx_gen::gen_core::duration_head::AutoDurationRange {
+        min_seconds: 1.0,
+        max_seconds: 6.0,
+    };
+    let mut auto = nag_price_request(None, 4.0);
+    auto.extensions.ltx_mut().auto_duration = Some(range);
+    let bound = gen_core_ltx::duration_head::resolve_auto_duration_frames(
+        range.max_seconds,
+        Ltx::fps(&auto),
+        range,
+        TEMPORAL_SCALE,
+    )
+    .unwrap()
+    .min(MAX_FRAMES);
+    assert!(bound > 49);
+    let mut at_bound = auto.clone();
+    at_bound.frames = Some(bound);
+    assert_eq!(
+        nag_price_25(&auto).unwrap(),
+        nag_price_25(&at_bound).unwrap()
+    );
+    assert!(
+        nag_price_25(&auto).unwrap() > nag_price_25(&nag_price_request(Some(49), 4.0)).unwrap()
+    );
+}
+
+/// SW-7522: the NAG price reads this provider's own DFR plan (a temporal request's padded canvas,
+/// a count request's evenly spaced slots) and its stage-one IC-LoRA clip rows. Pure arithmetic.
+#[test]
+fn nag_price_reads_the_dfr_plan_slots_and_ic_lora_clips_this_provider_runs() {
+    let plain = nag_price_25(&nag_price_request(Some(153), 4.0))
+        .unwrap()
+        .unwrap();
+    let mut temporal = nag_price_request(Some(153), 4.0);
+    temporal.extensions.ltx_mut().temporal_upsample_rounds = Some(1);
+    let plan = plan_dfr_geometry(&temporal, 153).unwrap().unwrap();
+    assert_eq!(plan.canvas_frames, 161);
+    assert!(nag_price_25(&temporal).unwrap().unwrap() > plain);
+
+    // A count-only request keeps the requested canvas here and appends exactly its slots.
+    let base = nag_price_request(Some(49), 4.0);
+    let mut keyframes = base.clone();
+    keyframes.extensions.ltx_mut().num_generated_keyframes = Some(2);
+    let plan = plan_dfr_geometry(&keyframes, 49).unwrap().unwrap();
+    assert_eq!(plan.canvas_frames, 49);
+    let forwards = gen_core_ltx::nag::ltx_nag_forwards(
+        &gen_core_ltx::nag::LTX_NAG_WORKSPACE,
+        &keyframes,
+        49,
+        Some(&gen_core_ltx::nag::LtxDfrCanvas {
+            canvas_frames: plan.canvas_frames,
+            keyframe_positions: plan.keyframe_positions.clone(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(forwards[1].target_token_frames, 7 + 2);
+    assert!(nag_price_25(&keyframes).unwrap() > nag_price_25(&base).unwrap());
+
+    // A replace-person control clip rides stage one at half resolution as shared rows: 8 latent
+    // frames beside a 9-frame request's 2 outgrow stage two.
+    let img = Image {
+        width: 32,
+        height: 32,
+        pixels: vec![127; 32 * 32 * 3],
+    };
+    let short = nag_price_request(Some(9), 4.0);
+    let mut control = short.clone();
+    control.conditioning = vec![
+        Conditioning::ControlClip {
+            frames: vec![img.clone(); 57],
+            mask: vec![img.clone(); 57],
+            masking_strength: 1.0,
+            start_frame: 0,
+            mode: mlx_gen::ReplacementMode::FaceOnly,
+        },
+        Conditioning::MultiReference {
+            images: vec![img.clone()],
+        },
+    ];
+    assert!(nag_price_25(&control).unwrap() > nag_price_25(&short).unwrap());
+}
+
+/// SW-7522: inactive NAG costs nothing, the dev guider refuses typed, and off-grid frames return
+/// the render plan's error. Pure arithmetic.
+#[test]
+fn nag_price_is_none_when_inactive_and_refuses_dev_and_off_grid_frames() {
+    assert_eq!(nag_price_25(&nag_price_request(None, 0.0)).unwrap(), None);
+    assert_eq!(
+        nag_price_25(&GenerationRequest {
+            features: Default::default(),
+            ..nag_price_request(Some(49), 4.0)
+        })
+        .unwrap(),
+        None
+    );
+    let dev = descriptor_25_for_variant(TransformerVariant::Dev);
+    match ltx_nag_workspace_bytes(
+        &dev.capabilities,
+        gen_core_ltx::LtxModelFamily::Ltx25,
+        TransformerVariant::Dev,
+        true,
+        &nag_price_request(Some(49), 4.0),
+    ) {
+        Err(mlx_gen::gen_core::Error::Unsupported(message)) => {
+            assert_eq!(message, gen_core_ltx::nag::LTX_DEV_NAG_REFUSAL)
+        }
+        other => panic!("dev NAG must refuse typed, got {other:?}"),
+    }
+    match nag_price_25(&nag_price_request(Some(50), 4.0)) {
+        Err(mlx_gen::gen_core::Error::Msg(message)) => {
+            assert!(message.contains("frames % 8 == 1"), "{message}")
+        }
+        other => panic!("off-grid frames must return the plan's error, got {other:?}"),
+    }
+}

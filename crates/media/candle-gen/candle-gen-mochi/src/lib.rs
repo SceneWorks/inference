@@ -339,6 +339,18 @@ impl Generator for MochiGenerator {
         &self.descriptor
     }
 
+    /// The active NAG workspace at the clip this provider renders: an omitted `frames` is the
+    /// default clip, never refused or priced as one frame. The caller adds it to the peak it admits.
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        gen_core_family::mochi::mochi_request_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            req,
+        )
+    }
+
     /// Reject a request Mochi cannot serve: the shared capability floor plus the model-specific
     /// constraints — non-empty prompt, 16-divisible width/height, and `num_frames = 1 + 6·k`.
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
@@ -873,6 +885,36 @@ mod nag_tests {
                         .is_none()
                 );
             }
+            // The workspace override prices an omitted clip at the default 19 frames on the
+            // route's real capabilities, never refusing it.
+            let price = |frames| {
+                gen_core_family::mochi::mochi_request_nag_workspace_bytes(
+                    &capabilities,
+                    &GenerationRequest {
+                        frames,
+                        ..active.clone()
+                    },
+                )
+            };
+            let omitted = price(None).unwrap();
+            assert!(omitted.is_some(), "{id}");
+            assert_eq!(omitted, price(Some(19)).unwrap(), "{id}");
+            let generator = registry
+                .load(
+                    id,
+                    &LoadSpec::new(WeightsSource::Dir("/nonexistent/mochi".into())),
+                )
+                .unwrap();
+            assert_eq!(
+                generator
+                    .request_nag_workspace_bytes(&GenerationRequest {
+                        frames: None,
+                        ..active.clone()
+                    })
+                    .unwrap(),
+                omitted,
+                "{id}: the generator's override prices through the route's own resolver"
+            );
             routes += 1;
         }
         assert!(routes > 0);

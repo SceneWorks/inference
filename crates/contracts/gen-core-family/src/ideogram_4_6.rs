@@ -4,7 +4,8 @@
 use std::borrow::Cow;
 
 use gen_core::{
-    Conditioning, Error, GenerationRequest, Image, MemoryReferenceResourceFacts, Result,
+    nag_request_workspace_bytes, Capabilities, Conditioning, Error, GenerationRequest, Image,
+    MemoryReferenceResourceFacts, NagRequestShape, Result,
 };
 
 use crate::ideogram_scheduler::LogitNormalSchedule;
@@ -198,31 +199,8 @@ pub fn plan_request(req: &GenerationRequest) -> Result<Plan<'_>> {
             "{MODEL_ID}: use ordered image references without an img2img source or strength"
         )));
     }
-    let mut images = Vec::new();
-    let unsupported_conditioning = || {
-        Error::Unsupported(format!(
-            "{MODEL_ID}: use ordered RGB image references with no per-reference strength"
-        ))
-    };
-    for condition in &req.conditioning {
-        match condition {
-            Conditioning::Reference { image, strength } if strength.is_none_or(|v| v == 1.0) => {
-                images.push(image);
-            }
-            Conditioning::MultiReference { images: ordered } if !ordered.is_empty() => {
-                images.extend(ordered);
-            }
-            _ => return Err(unsupported_conditioning()),
-        }
-    }
-    let original_sizes = images
-        .iter()
-        .enumerate()
-        .map(|(index, image)| {
-            validate_rgb(image, &format!("reference {} (before resize)", index + 1))?;
-            Ok((image.width, image.height))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let images = request_reference_images(req)?;
+    let original_sizes = reference_sizes(&images)?;
     let GeometryPlan {
         generation_size,
         output_size,
@@ -256,6 +234,75 @@ pub fn plan_request(req: &GenerationRequest) -> Result<Plan<'_>> {
             f64::from(options.alpha.unwrap_or(0.25)),
         ),
     })
+}
+
+/// The ordered reference images the renderer packs: every `Reference` and each image of every
+/// `MultiReference`, in request order. Anything else is refused.
+fn request_reference_images(req: &GenerationRequest) -> Result<Vec<&Image>> {
+    let mut images = Vec::new();
+    for condition in &req.conditioning {
+        match condition {
+            Conditioning::Reference { image, strength } if strength.is_none_or(|v| v == 1.0) => {
+                images.push(image);
+            }
+            Conditioning::MultiReference { images: ordered } if !ordered.is_empty() => {
+                images.extend(ordered);
+            }
+            _ => {
+                return Err(Error::Unsupported(format!(
+                    "{MODEL_ID}: use ordered RGB image references with no per-reference strength"
+                )))
+            }
+        }
+    }
+    Ok(images)
+}
+
+/// Original (width, height) of each validated RGB reference, in order.
+fn reference_sizes(images: &[&Image]) -> Result<Vec<Size>> {
+    images
+        .iter()
+        .enumerate()
+        .map(|(index, image)| {
+            validate_rgb(image, &format!("reference {} (before resize)", index + 1))?;
+            Ok((image.width, image.height))
+        })
+        .collect()
+}
+
+/// Original sizes of the ordered references [`plan_request`] plans, without the rest of its
+/// prompt and sampler validation.
+fn request_reference_sizes(req: &GenerationRequest) -> Result<Vec<Size>> {
+    reference_sizes(&request_reference_images(req)?)
+}
+
+/// Extra bytes an active NAG request adds, priced at the geometry the renderer runs (SW-7522).
+///
+/// A 0×0 request renders at its first reference's snapped canvas, and every reference packs its
+/// own 32-pixel grid of rows independently of the canvas, so the request's raw dimensions and
+/// reference count do not describe the guided forward. This resolves both through
+/// [`plan_geometry`], the planner [`plan_request`] renders with. Inactive NAG returns `Ok(None)`
+/// before any geometry is resolved.
+pub fn ideogram_4_6_nag_workspace_bytes(
+    capabilities: &Capabilities,
+    req: &GenerationRequest,
+) -> Result<Option<u64>> {
+    if !capabilities
+        .resolve_nag(req)?
+        .is_some_and(|config| config.is_active())
+    {
+        return Ok(None);
+    }
+    let sizes = request_reference_sizes(req)?;
+    let geometry = plan_geometry((req.width, req.height), &sizes)?;
+    let (width, height) = geometry.generation_size;
+    nag_request_workspace_bytes(
+        capabilities,
+        req,
+        NagRequestShape::of(req)
+            .with_canvas(width, height)
+            .with_reference_tokens(geometry.reference_tokens as u64),
+    )
 }
 
 /// Compile the same dimensions and reference token limits used by the native renderer.
@@ -572,6 +619,161 @@ mod tests {
         assert!(error
             .to_string()
             .contains("adding reference 2 requires 32768"));
+    }
+
+    /// The dev route's declared NAG law: 4608-wide DiT, 13 Qwen3-VL layers, 16-pixel rows.
+    const NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
+        hidden_size: 4608,
+        intermediate_size: 12288,
+        text_embedding_width: 13 * 4096,
+        max_text_tokens: MAX_TEXT_TOKENS as u32,
+        max_edit_text_tokens: MAX_TEXT_TOKENS as u32,
+        activation_element_bytes: 4,
+        image_patch_edge: 16,
+    };
+
+    fn nag_capabilities() -> Capabilities {
+        Capabilities {
+            nag: Some(gen_core::NagCapability::new(1.0, 1.0).with_workspace(NAG_WORKSPACE)),
+            ..Capabilities::default()
+        }
+    }
+
+    fn nag_request(width: u32, height: u32, conditioning: Vec<Conditioning>) -> GenerationRequest {
+        let mut req = GenerationRequest {
+            width,
+            height,
+            conditioning,
+            ..request()
+        };
+        req.features.nag = Some(gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        });
+        req
+    }
+
+    /// The contract's price at an explicit canvas and reference row count.
+    fn priced_at(req: &GenerationRequest, width: u32, height: u32, rows: u64) -> u64 {
+        nag_request_workspace_bytes(
+            &nag_capabilities(),
+            req,
+            NagRequestShape::of(req)
+                .with_canvas(width, height)
+                .with_reference_tokens(rows),
+        )
+        .unwrap()
+        .expect("active NAG is priced")
+    }
+
+    fn nag_price(req: &GenerationRequest) -> Result<Option<u64>> {
+        ideogram_4_6_nag_workspace_bytes(&nag_capabilities(), req)
+    }
+
+    fn default_nag_price(req: &GenerationRequest) -> u64 {
+        nag_request_workspace_bytes(&nag_capabilities(), req, NagRequestShape::of(req))
+            .unwrap()
+            .expect("active NAG is priced")
+    }
+
+    #[test]
+    fn nag_prices_an_omitted_canvas_at_the_first_reference_snap() {
+        let auto = nag_request(0, 0, vec![reference(1000, 700, 3)]);
+        let price = nag_price(&auto).unwrap().unwrap();
+        // 1000×700 snaps to 992×672: 62×42 target rows and 31×21 reference rows.
+        assert_eq!(price, priced_at(&auto, 992, 672, 31 * 21));
+        let explicit = nag_request(992, 672, vec![reference(1000, 700, 3)]);
+        assert_eq!(nag_price(&explicit).unwrap(), Some(price));
+        // The raw 0×0 request prices one target row and one reference row.
+        let old = default_nag_price(&auto);
+        let missing_rows = (62 * 42 - 1) + (31 * 21 - 1);
+        let packed_row_bytes = 6 * u64::from(NAG_WORKSPACE.hidden_size) * 4;
+        assert!(price - old >= missing_rows * packed_row_bytes);
+    }
+
+    #[test]
+    fn nag_prices_each_reference_at_its_own_grid_not_the_canvas() {
+        let req = nag_request(1024, 1024, vec![reference(2048, 2048, 0)]);
+        assert_eq!(
+            nag_price(&req).unwrap(),
+            Some(priced_at(&req, 1024, 1024, 64 * 64))
+        );
+        // A small canvas does not shrink the packed reference: 4096 rows, not the 16×16 the
+        // canvas-sized bound assumes.
+        let small = nag_request(256, 256, vec![reference(2048, 2048, 0)]);
+        let price = nag_price(&small).unwrap().unwrap();
+        assert_eq!(price, priced_at(&small, 256, 256, 4096));
+        assert!(price > default_nag_price(&small));
+    }
+
+    #[test]
+    fn nag_sums_every_ordered_reference() {
+        let req = nag_request(
+            1024,
+            1024,
+            vec![
+                reference(1000, 700, 1),
+                Conditioning::MultiReference {
+                    images: vec![rgb(256, 320, 2), rgb(320, 256, 3)],
+                },
+            ],
+        );
+        let rows = 31 * 21 + 8 * 10 + 10 * 8;
+        let geometry = plan_geometry((1024, 1024), &[(1000, 700), (256, 320), (320, 256)]).unwrap();
+        assert_eq!(geometry.reference_tokens as u64, rows);
+        assert_eq!(
+            nag_price(&req).unwrap(),
+            Some(priced_at(&req, 1024, 1024, rows))
+        );
+    }
+
+    #[test]
+    fn nag_returns_the_planner_errors_for_geometry_it_refuses() {
+        for (width, height, conditioning, sizes) in [
+            (0, 0, vec![], vec![]),
+            (0, 256, vec![reference(256, 256, 0)], vec![(256, 256)]),
+            (256, 0, vec![], vec![]),
+        ] {
+            let error = nag_price(&nag_request(width, height, conditioning)).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                plan_geometry((width, height), &sizes)
+                    .unwrap_err()
+                    .to_string()
+            );
+        }
+        let error = nag_price(&nag_request(1000, 704, vec![])).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            validate_output_size(1000, 704).unwrap_err().to_string()
+        );
+    }
+
+    #[test]
+    fn inactive_nag_costs_nothing_before_any_geometry() {
+        // Unplannable geometry proves the early return happens before the planner runs.
+        let mut req = nag_request(0, 0, vec![]);
+        req.features.nag = None;
+        assert_eq!(nag_price(&req).unwrap(), None);
+        req.features.nag = Some(gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            phi: 0.0,
+            ..Default::default()
+        });
+        assert_eq!(nag_price(&req).unwrap(), None);
+        // A route that declares no workspace adds nothing.
+        let mut planned = nag_request(256, 256, vec![]);
+        let undeclared = Capabilities {
+            nag: Some(gen_core::NagCapability::new(1.0, 1.0)),
+            ..Capabilities::default()
+        };
+        assert_eq!(
+            ideogram_4_6_nag_workspace_bytes(&undeclared, &planned).unwrap(),
+            None
+        );
+        // CFG on is refused by the route's NAG policy, as in the trait default.
+        planned.guidance = Some(7.0);
+        assert!(nag_price(&planned).is_err());
     }
 
     #[test]

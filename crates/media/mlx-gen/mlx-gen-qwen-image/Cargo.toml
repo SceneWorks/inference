@@ -27,6 +27,9 @@ mlx-gen-wan = { path = "../mlx-gen-wan", default-features = false }
 # Offline pre-quantization converter (sc-8670): annotate the packed tier's `config.json` with the
 # `quantization` block (HF/diffusers-compat; the loader auto-detects via `{base}.scales`).
 serde_json = { workspace = true }
+# The edit reference geometry and NAG price both Qwen-Image providers share
+# (`gen_core_family::qwen_image_edit`).
+sceneworks-gen-core-family = { workspace = true }
 
 [dev-dependencies]
 # Shared test comparison helpers (`mlx_gen::testing`, sc-27323).
@@ -49,4 +52,4 @@ name = "integration"
 path = "tests/main.rs"
 
 [features]
-model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-llm/model-inference-proof", "mlx-gen-pid/model-inference-proof", "mlx-gen-wan/model-inference-proof"]
+model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-llm/model-inference-proof", "mlx-gen-pid/model-inference-proof", "mlx-gen-wan/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof"]

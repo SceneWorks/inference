@@ -584,7 +584,7 @@ impl Pipeline {
         };
         RenderKnobs {
             steps,
-            frames: req.frames.unwrap_or(DEFAULT_FRAMES_14B),
+            frames: resolved_frames_14b(req),
             fps: req.fps.unwrap_or(DEFAULT_FPS_14B),
             seed: req.seed.unwrap_or_else(gen_core::default_seed),
             sampler: Sampler::parse(req.sampler.as_deref()),
@@ -1432,60 +1432,102 @@ impl Wan14bGenerator {
     }
 }
 
+/// The clip length an A14B request renders: its `frames`, or the route default when unset. The
+/// render knobs, the generate path and the NAG workspace price all read this one value.
+fn resolved_frames_14b(req: &GenerationRequest) -> u32 {
+    req.frames.unwrap_or(DEFAULT_FRAMES_14B)
+}
+
+/// Extra live bytes an active NAG request adds to an A14B render (SW-7522), priced at the geometry
+/// the render runs: the validated canvas (exact, on the [`SIZE_MULTIPLE_14B`] lattice) and the clip
+/// [`resolved_frames_14b`] gives, so an omitted `frames` is priced at the route default rather than
+/// refused. `Ok(None)` without active NAG; a request the route refuses returns the route's error.
+fn a14b_nag_workspace_bytes(
+    variant: Variant,
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<u64>> {
+    if descriptor.capabilities.resolve_nag(req)?.is_none() {
+        return Ok(None);
+    }
+    validate_a14b_request(variant, descriptor, req)?;
+    gen_core::nag_request_workspace_bytes(
+        &descriptor.capabilities,
+        req,
+        gen_core::NagRequestShape::of(req).with_frames(resolved_frames_14b(req)),
+    )
+}
+
+/// The A14B request contract of `variant`'s route, shared by [`Generator::validate`] and the NAG
+/// workspace price.
+fn validate_a14b_request(
+    variant: Variant,
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+) -> gen_core::Result<()> {
+    let id = variant.id();
+    descriptor.capabilities.validate_request(id, req)?;
+    descriptor.capabilities.resolve_nag(req)?;
+    if req.prompt.trim().is_empty() {
+        return Err(gen_core::Error::Msg(format!(
+            "{id}: prompt must not be empty"
+        )));
+    }
+    if req.steps == Some(0) {
+        return Err(gen_core::Error::Msg(format!("{id}: steps must be >= 1")));
+    }
+    if !req.width.is_multiple_of(SIZE_MULTIPLE_14B) || !req.height.is_multiple_of(SIZE_MULTIPLE_14B)
+    {
+        return Err(gen_core::Error::Msg(format!(
+            "{id}: width/height must be multiples of {SIZE_MULTIPLE_14B} (got {}x{})",
+            req.width, req.height
+        )));
+    }
+    // The A14B MoE keeps two resident 14B experts; an over-area request is a far-over-envelope run
+    // that fails opaquely (OOM). Reject past the documented cap with an actionable message (sc-9028).
+    let area = req.width as usize * req.height as usize;
+    if area > MAX_AREA_14B {
+        return Err(gen_core::Error::Msg(format!(
+            "{id}: width×height ({}×{} = {area} px) exceeds the max area {MAX_AREA_14B} px \
+             (1280×720); reduce the resolution",
+            req.width, req.height
+        )));
+    }
+    if let Some(f) = req.frames {
+        if f == 0 || f % 4 != 1 {
+            return Err(gen_core::Error::Msg(format!(
+                "{id}: frames must satisfy frames % 4 == 1 (got {f})"
+            )));
+        }
+        if f as usize > crate::MAX_WAN_FRAMES {
+            return Err(gen_core::Error::Msg(format!(
+                "{id}: frames {f} exceeds the maximum {}",
+                crate::MAX_WAN_FRAMES
+            )));
+        }
+    }
+    if variant == Variant::I2v && i2v_reference(req).is_none() {
+        return Err(gen_core::Error::Msg(format!(
+            "{id}: image-to-video requires a Reference conditioning image"
+        )));
+    }
+    Ok(())
+}
+
 impl Generator for Wan14bGenerator {
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
-        let id = self.variant.id();
-        self.descriptor.capabilities.validate_request(id, req)?;
-        self.descriptor.capabilities.resolve_nag(req)?;
-        if req.prompt.trim().is_empty() {
-            return Err(gen_core::Error::Msg(format!(
-                "{id}: prompt must not be empty"
-            )));
-        }
-        if req.steps == Some(0) {
-            return Err(gen_core::Error::Msg(format!("{id}: steps must be >= 1")));
-        }
-        if !req.width.is_multiple_of(SIZE_MULTIPLE_14B)
-            || !req.height.is_multiple_of(SIZE_MULTIPLE_14B)
-        {
-            return Err(gen_core::Error::Msg(format!(
-                "{id}: width/height must be multiples of {SIZE_MULTIPLE_14B} (got {}x{})",
-                req.width, req.height
-            )));
-        }
-        // The A14B MoE keeps two resident 14B experts; an over-area request is a far-over-envelope run
-        // that fails opaquely (OOM). Reject past the documented cap with an actionable message (sc-9028).
-        let area = req.width as usize * req.height as usize;
-        if area > MAX_AREA_14B {
-            return Err(gen_core::Error::Msg(format!(
-                "{id}: width×height ({}×{} = {area} px) exceeds the max area {MAX_AREA_14B} px \
-                 (1280×720); reduce the resolution",
-                req.width, req.height
-            )));
-        }
-        if let Some(f) = req.frames {
-            if f == 0 || f % 4 != 1 {
-                return Err(gen_core::Error::Msg(format!(
-                    "{id}: frames must satisfy frames % 4 == 1 (got {f})"
-                )));
-            }
-            if f as usize > crate::MAX_WAN_FRAMES {
-                return Err(gen_core::Error::Msg(format!(
-                    "{id}: frames {f} exceeds the maximum {}",
-                    crate::MAX_WAN_FRAMES
-                )));
-            }
-        }
-        if self.variant == Variant::I2v && i2v_reference(req).is_none() {
-            return Err(gen_core::Error::Msg(format!(
-                "{id}: image-to-video requires a Reference conditioning image"
-            )));
-        }
-        Ok(())
+        validate_a14b_request(self.variant, &self.descriptor, req)
+    }
+
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        a14b_nag_workspace_bytes(self.variant, &self.descriptor, req)
     }
 
     fn generate_with_report(
@@ -1575,7 +1617,7 @@ impl Wan14bGenerator {
             crate::i2v_memory_strategy::validate_active_request(prepared, req)?;
         }
         let nag = self.descriptor.capabilities.resolve_nag(req)?;
-        let frames = req.frames.unwrap_or(DEFAULT_FRAMES_14B);
+        let frames = resolved_frames_14b(req);
         let (latent_frames, latent_height, latent_width) =
             latent_dims(frames, req.width, req.height);
         let reference_count = u32::try_from(
@@ -2083,6 +2125,78 @@ candle_gen::register_generators! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SW-7522 (Codex finding 1): an active NAG request on T2V-A14B is priced at the geometry the
+    /// render runs. An omitted `frames` prices the route's default clip exactly like the explicit
+    /// default (the shared default law would refuse it), a request `duration` changes nothing,
+    /// inactive NAG costs nothing, and an off-grid canvas the route refuses is never priced. Pure
+    /// arithmetic: no weights load.
+    #[test]
+    fn a14b_nag_workspace_prices_the_rendered_clip() {
+        let descriptor = descriptor_t2v_14b();
+        let request = |frames: Option<u32>| GenerationRequest {
+            prompt: "a cat walking across a sunny garden".into(),
+            width: 832,
+            height: 480,
+            count: 1,
+            frames,
+            guidance: Some(1.0),
+            steps: Some(4),
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blurry, distorted".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let price =
+            |req: &GenerationRequest| a14b_nag_workspace_bytes(Variant::T2v, &descriptor, req);
+
+        let omitted = price(&request(None)).expect("an omitted clip is priced");
+        assert!(omitted.is_some_and(|bytes| bytes > 0));
+        assert_eq!(omitted, price(&request(Some(DEFAULT_FRAMES_14B))).unwrap());
+        let generator = crate::provider_registry()
+            .unwrap()
+            .load(
+                MODEL_ID_T2V_14B,
+                &LoadSpec::new(WeightsSource::Dir("/nonexistent".into())),
+            )
+            .unwrap();
+        assert_eq!(
+            generator
+                .request_nag_workspace_bytes(&request(None))
+                .unwrap(),
+            omitted,
+            "the generator's override prices through the route's own resolver"
+        );
+        assert!(
+            gen_core::nag_request_workspace_bytes(
+                &descriptor.capabilities,
+                &request(None),
+                gen_core::NagRequestShape::of(&request(None)),
+            )
+            .is_err(),
+            "the shared default law refuses the omitted clip the override resolves"
+        );
+        assert!(price(&request(Some(5))).unwrap() < omitted);
+
+        let mut timed = request(None);
+        timed.duration = Some(1.0);
+        assert_eq!(price(&timed).unwrap(), omitted);
+
+        for off in crate::tests::inactive_nag_requests(&request(None)) {
+            assert_eq!(price(&off).unwrap(), None);
+        }
+
+        let mut off_grid = request(None);
+        (off_grid.width, off_grid.height) = (838, 486);
+        assert!(
+            !matches!(price(&off_grid), Ok(Some(_))),
+            "a canvas the route refuses is never priced"
+        );
+    }
 
     /// SW-7522 A14B dual-expert NAG, weight-free: two tiny experts with their own weights run the
     /// high-noise range then the low-noise range of one schedule, the provider way (one slice per

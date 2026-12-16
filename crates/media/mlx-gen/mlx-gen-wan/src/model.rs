@@ -58,7 +58,7 @@ mod denoise_memory;
 mod descriptor;
 mod request;
 mod video_plan;
-use video_plan::{video_dimensions, video_layout, VideoDimensions};
+use video_plan::{dense_nag_workspace_bytes, video_dimensions, video_layout, VideoDimensions};
 mod ti2v;
 mod ti2v_generate;
 pub use a14b::*;

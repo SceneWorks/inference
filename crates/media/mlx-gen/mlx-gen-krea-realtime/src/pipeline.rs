@@ -371,6 +371,16 @@ impl Generator for KreaRealtime {
         &self.descriptor
     }
 
+    /// The NAG workspace at the clip this provider renders: an omitted `frames` resolves to the
+    /// duration-derived or default clip (`crate::plan::resolve_frames`), the same count the
+    /// pre-load plan reserves, rather than the shared default's refusal of an unset clip.
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<u64>> {
+        crate::plan::krea_realtime_nag_workspace_bytes(&self.descriptor.capabilities, req)
+    }
+
     fn memory_strategy_contract(&self) -> Option<&mlx_gen::gen_core::MemoryProviderContract> {
         Some(&self.memory_strategy)
     }
@@ -1501,6 +1511,46 @@ mod tests {
             .unwrap()
             .nag
             .is_none());
+    }
+
+    /// The loaded provider reports the workspace of the clip it renders through
+    /// `Generator::request_nag_workspace_bytes`: an omitted `frames` is the default clip the plan
+    /// reserves, not the shared default's refusal of an unset clip length.
+    #[test]
+    fn the_generator_reports_the_rendered_clip_nag_workspace() {
+        let provider = unloaded();
+        let req = nag_request(
+            GenerationRequest {
+                width: 832,
+                height: 480,
+                count: 1,
+                ..Default::default()
+            },
+            4.0,
+            0.25,
+        );
+        let reported = Generator::request_nag_workspace_bytes(&provider, &req).unwrap();
+        assert_eq!(
+            reported,
+            crate::plan::krea_realtime_nag_workspace_bytes(&provider.descriptor.capabilities, &req)
+                .unwrap()
+        );
+        assert_eq!(
+            reported,
+            Some(
+                provider
+                    .render_plan(&req)
+                    .unwrap()
+                    .nag
+                    .unwrap()
+                    .workspace_bytes
+            )
+        );
+        let off = nag_request(req.clone(), 0.0, 0.25);
+        assert_eq!(
+            Generator::request_nag_workspace_bytes(&provider, &off).unwrap(),
+            None
+        );
     }
 
     #[test]
