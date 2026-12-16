@@ -173,6 +173,8 @@ pub enum FamilyExtensionKind {
     H3Veda,
     /// MiniMax-H3 reference sizing / terminal telemetry controls (`H3Extension`).
     H3Reference,
+    /// MiniMax-H3 native video and audio latent continuity.
+    H3Continuity,
     /// MiniMax-H3 RefMod composition (`H3Extension::refmods`, SW-6059): retention, signed axes,
     /// scramble seed and the denoising-step curve. Honoured by the H3 video routes and by
     /// MiniMax-H3-Image.
@@ -320,6 +322,8 @@ pub struct H3Extension {
     /// The video DiT checkpoint the caller intends (SW-6060). `None` derives it from the
     /// conditioning; `Some` is honoured or refused, never silently replaced.
     pub checkpoint: Option<H3Checkpoint>,
+    /// Opt-in native H3 carry input, end anchor and capture.
+    pub continuity: Option<crate::h3_continuity::H3Continuity>,
 }
 
 impl H3Extension {
@@ -331,6 +335,7 @@ impl H3Extension {
             && self.reference_image_resize_mode.is_none()
             && self.refmods.is_none()
             && self.checkpoint.is_none()
+            && self.continuity.is_none()
     }
 
     pub fn first_nonfinite_float(&self) -> Option<(&'static str, f32)> {
@@ -342,6 +347,7 @@ impl H3Extension {
             reference_image_resize_mode: _,
             refmods,
             checkpoint: _,
+            continuity: _,
         } = self;
         image_sampler
             .and_then(|v| v.first_nonfinite_float())
