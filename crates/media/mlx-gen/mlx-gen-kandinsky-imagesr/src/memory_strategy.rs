@@ -28,14 +28,13 @@ use mlx_gen::gen_core::{
     MemoryArchitectureFacts, MemoryAssetFacts, MemoryBehaviorFixture, MemoryExecutionRegistration,
     MemoryFixtureMode, MemoryFixtureRoute, MemoryFormulaVariable, MemoryMode, MemoryNumericTier,
     MemoryProfileFixtures, MemoryProfileGates, MemoryProfileTier, MemoryProviderContract,
-    MemoryRegistration, MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy,
-    Precision, ProviderMemoryProfile, ResidentRequestMemory, Result as CoreResult,
-    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
-    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
-    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
-    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
-    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
-    RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
+    MemoryRunContext, MemoryRunHandle, MemorySafetyDecision, MemoryStrategy, Precision,
+    ProviderMemoryProfile, ResidentRequestMemory, Result as CoreResult, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
 };
 use mlx_gen::{AttentionBudget, AttentionPlan, CancelFlag};
 
@@ -254,7 +253,7 @@ pub(crate) fn runtime_facts(
 }
 
 /// Derive the production [`MemoryProviderContract`] from the route record and live snapshot facts.
-pub fn contract_for(spec: &LoadSpec) -> CoreResult<MemoryProviderContract> {
+pub fn contract(spec: &LoadSpec) -> CoreResult<MemoryProviderContract> {
     crate::transform::route()
         .derive_memory_contract(spec, gen_core::RouteMemoryDerivationMode::Production)
 }
@@ -453,9 +452,9 @@ pub(crate) fn resolve_attention_plan<'a>(
 }
 
 /// Composed memory-strategy registration paired with [`crate::transform::route`].
-pub const MEMORY_REGISTRATION: MemoryRegistration = MemoryRegistration {
+pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
     provider_id: MODEL_ID,
-    contract: contract_for,
+    contract,
     safety_check,
 };
 

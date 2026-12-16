@@ -14,7 +14,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_MEMBER_COUNT = 137
+EXPECTED_MEMBER_COUNT = 138
 INTERNAL_PACKAGES = {
     "sceneworks-gen-backend",
     "sceneworks-gen-cv",

@@ -602,6 +602,7 @@ dependencies = [
  "candle-gen-instantid",
  "candle-gen-iris",
  "candle-gen-joycaption",
+ "candle-gen-kandinsky-imagesr",
  "candle-gen-kolors",
  "candle-gen-krea",
  "candle-gen-ltx",
@@ -809,6 +810,18 @@ dependencies = [
  "candle-llm",
  "image",
  "sceneworks-gen-core-testkit",
+]
+
+[[package]]
+name = "candle-gen-kandinsky-imagesr"
+version = "0.0.0"
+dependencies = [
+ "candle-gen",
+ "candle-layers",
+ "sceneworks-gen-core-kandinsky-imagesr",
+ "sceneworks-gen-core-testkit",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
