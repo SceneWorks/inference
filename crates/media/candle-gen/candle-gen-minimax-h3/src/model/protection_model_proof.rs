@@ -642,18 +642,21 @@ fn h3_candle_protection_real() {
         );
     }
     verify_protection_validation(&generator, &parent, &protected);
-    let repeat = render(
-        &generator,
-        Take {
-            name: "repeat",
-            seed: 7534,
-            prompt: REPEAT_PROMPT,
-            source: Some(&protected),
-            protection: Some(protection(0.15, true)),
-        },
-        Some(origin),
-        &output,
-    );
+    let repeat_link = |name, source: &RenderedTake, protection| {
+        render(
+            &generator,
+            Take {
+                name,
+                seed: 7534,
+                prompt: REPEAT_PROMPT,
+                source: Some(source),
+                protection,
+            },
+            Some(origin),
+            &output,
+        )
+    };
+    let repeat = repeat_link("repeat", &protected, Some(protection(0.15, true)));
     for take in [&protected, &repeat] {
         assert!(same_bits(
             take.state.scene_tail().expect("captured scene tail"),
@@ -699,19 +702,50 @@ fn h3_candle_protection_real() {
         .expect("reset scene lineage");
     assert!(lineage.source.is_none() && lineage.has_tail);
     reset.receipt["scene_reset_verified"] = json!(true);
-    let mut samples = Vec::with_capacity(7);
+
+    let front_only = H3Protection {
+        front: Some(H3SceneAnchor {
+            frame: H3SceneFrame::Origin,
+            start_step: 2,
+        }),
+        ..Default::default()
+    };
+    let control_repeat = repeat_link("control_repeat", &control, None);
+    let gentle = first_link("gentle", Some(front_only.clone()));
+    let gentle_repeat = repeat_link("gentle_repeat", &gentle, Some(front_only));
+    for (baseline, candidate) in [(&control, &gentle), (&control_repeat, &gentle_repeat)] {
+        assert_eq!(
+            baseline.state.metadata().scene,
+            candidate.state.metadata().scene
+        );
+        assert!(same_bits(
+            parent.state.scene_origin(),
+            candidate.state.scene_origin(),
+        ));
+        assert!(
+            !same_bits(baseline.state.video_tail(), candidate.state.video_tail()),
+            "front-only protection did not change unheld video for {}",
+            candidate.receipt["name"],
+        );
+    }
+
+    let mut samples = Vec::with_capacity(10);
     let mut takes = Vec::with_capacity(6);
     for take in [parent, control, anchor, noise, protected, repeat] {
         samples.push(take.preview);
         takes.push(take.receipt);
     }
     samples.push(reset.preview);
+    let comparison = [control_repeat, gentle, gentle_repeat].map(|take| {
+        samples.push(take.preview);
+        take.receipt
+    });
     write_contact_sheet(&output.join("protection_contact_sheet.png"), &samples).unwrap();
     let receipt = json!({
         "schema_version": 1, "backend": "candle-cuda",
         "width": WIDTH, "height": HEIGHT, "frames": FRAMES, "fps": FPS, "steps": STEPS,
         "overlap_frames": OVERLAP, "regenerate_frames": REGENERATE, "takes": takes,
-        "reset": reset.receipt,
+        "reset": reset.receipt, "comparison": comparison,
     });
     std::fs::write(
         output.join("protection_receipt.json"),
@@ -723,7 +757,7 @@ fn h3_candle_protection_real() {
     spec.source_inventory()
         .expect("pinned proof inputs")
         .verify_unchanged()
-        .expect("Q8 fixture must stay unchanged across all seven renders");
+        .expect("Q8 fixture must stay unchanged across all ten renders");
 
     #[cfg(feature = "model-inference-proof")]
     println!(
