@@ -602,6 +602,7 @@ dependencies = [
  "candle-gen-instantid",
  "candle-gen-iris",
  "candle-gen-joycaption",
+ "candle-gen-kandinsky-imagesr",
  "candle-gen-kolors",
  "candle-gen-krea",
  "candle-gen-ltx",
@@ -809,6 +810,18 @@ dependencies = [
  "candle-llm",
  "image",
  "sceneworks-gen-core-testkit",
+]
+
+[[package]]
+name = "candle-gen-kandinsky-imagesr"
+version = "0.0.0"
+dependencies = [
+ "candle-gen",
+ "candle-layers",
+ "sceneworks-gen-core-kandinsky-imagesr",
+ "sceneworks-gen-core-testkit",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2622,6 +2635,7 @@ dependencies = [
  "mlx-gen-instantid",
  "mlx-gen-iris",
  "mlx-gen-joycaption",
+ "mlx-gen-kandinsky-imagesr",
  "mlx-gen-kolors",
  "mlx-gen-krea",
  "mlx-gen-krea-realtime",
@@ -2830,6 +2844,21 @@ dependencies = [
  "mlx-gen",
  "mlx-llm",
  "sceneworks-gen-core-testkit",
+]
+
+[[package]]
+name = "mlx-gen-kandinsky-imagesr"
+version = "0.0.0"
+dependencies = [
+ "image",
+ "mlx-gen",
+ "mlx-layers",
+ "pmetal-mlx-rs",
+ "sceneworks-gen-core",
+ "sceneworks-gen-core-kandinsky-imagesr",
+ "sceneworks-gen-core-testkit",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -4127,6 +4156,16 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "sceneworks-gen-core-kandinsky-imagesr"
+version = "0.1.0"
+dependencies = [
+ "sceneworks-gen-core",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

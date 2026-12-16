@@ -32,6 +32,7 @@ members = [
     "crates/contracts/gen-core-h3",
     "crates/contracts/gen-core-image",
     "crates/contracts/gen-core-iris",
+    "crates/contracts/gen-core-kandinsky-imagesr",
     "crates/contracts/gen-core-ltx",
     "crates/contracts/gen-core-memory-wan",
     "crates/contracts/gen-core-moss-image",
@@ -101,6 +102,7 @@ sceneworks-gen-core-flux3 = { path = "crates/contracts/gen-core-flux3" }
 sceneworks-gen-core-h3 = { path = "crates/contracts/gen-core-h3" }
 sceneworks-gen-core-image = { path = "crates/contracts/gen-core-image" }
 sceneworks-gen-core-iris = { path = "crates/contracts/gen-core-iris" }
+sceneworks-gen-core-kandinsky-imagesr = { path = "crates/contracts/gen-core-kandinsky-imagesr" }
 sceneworks-gen-core-ltx = { path = "crates/contracts/gen-core-ltx" }
 sceneworks-gen-core-memory-wan = { path = "crates/contracts/gen-core-memory-wan" }
 sceneworks-gen-core-moss-image = { path = "crates/contracts/gen-core-moss-image" }

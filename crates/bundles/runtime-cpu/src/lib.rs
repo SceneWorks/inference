@@ -1150,14 +1150,14 @@ mod tests {
                 super::catalog().expect("cpu catalog"),
                 super::capabilities_export().expect("candle-cpu export"),
                 37usize,
-                39usize,
+                40usize,
             ),
             (
                 "candle-cuda",
                 super::cuda_descriptor_catalog().expect("cuda descriptor catalog"),
                 super::cuda_descriptor_capabilities_export().expect("candle-cuda export"),
                 37usize,
-                40usize,
+                41usize,
             ),
         ] {
             let mut eligible = 0usize;

@@ -14,7 +14,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_MEMBER_COUNT = 135
+EXPECTED_MEMBER_COUNT = 138
 INTERNAL_PACKAGES = {
     "sceneworks-gen-backend",
     "sceneworks-gen-cv",
@@ -45,6 +45,7 @@ INTERNAL_PACKAGES = {
     "sceneworks-gen-core-h3",
     "sceneworks-gen-core-image",
     "sceneworks-gen-core-iris",
+    "sceneworks-gen-core-kandinsky-imagesr",
     "sceneworks-gen-core-ltx",
     "sceneworks-gen-core-memory-wan",
     "sceneworks-gen-core-moss-image",

@@ -273,6 +273,13 @@ pub const MLX_MEDIA_PROVIDER_COMPONENTS: &[ProviderComponents] = &[
         provider_id: "iris_3b_depth",
         components: &["iris_3b", "qwen3_vl_4b_instruct"],
     },
+    // --- kandinsky-imagesr -------------------------------------------------------------------
+    // Baked 50-block DiT (`kandinskylab/Kandinsky-ImageSR-2.0`, MIT) + bundled FLUX.1-schnell
+    // 16-channel `AutoencoderKL` (`black-forest-labs/FLUX.1-schnell`, Apache-2.0). Complete row.
+    ProviderComponents {
+        provider_id: "kandinsky_imagesr_2",
+        components: &["kandinsky_imagesr_2", "flux1_schnell"],
+    },
     // --- kolors ------------------------------------------------------------------------------
     // The shortest row relative to what the id loads: the `Kwai-Kolors/Kolors-diffusers` repository
     // that supplies the U-Net and the VAE is itself an AMBIGUOUS hole (sc-16662 U6), as are the
@@ -940,8 +947,9 @@ mod tests {
         // sc-24213: `supra2_img` registers with its own complete row (80 / 70).
         // SW-7090: `minimax_h3_image` registers with its own complete row (81 / 71).
         // SW-6982: `instantid` joins as a registered MLX generator (82 / 72).
-        assert_eq!(registered.len(), 71, "registered ids: {registered:?}");
-        assert_eq!(mapped.len(), 67);
+        // SW-7278: `kandinsky_imagesr_2` transform registers with its own complete row (73 / 69).
+        assert_eq!(registered.len(), 73, "registered ids: {registered:?}");
+        assert_eq!(mapped.len(), 69);
         assert_eq!(pinned.len(), IDS_WITHOUT_A_RESOLVABLE_COMPONENT.len());
         assert_eq!(pinned.len(), 4);
 
@@ -1008,12 +1016,12 @@ mod tests {
         );
         assert_eq!(
             mapped.difference(&incomplete).count(),
-            32,
+            34,
             "the complete ids are the mapped ids minus the pinned-incomplete ones \
              (qwen_image_2_1 joined the complete set in sc-24108, iris_3b in sc-25679, \
              iris_3b_restore in sc-25683, iris_3b_depth in sc-25687, qwen_image_2_1_turbo in \
              sc-25900, flux3_klein in sc-26234, flux3_klein_base in sc-26239; MOSS Base/SFT in sc-26323; \
-             supra2_img in sc-24213, minimax_h3_image in SW-7090)"
+             supra2_img in sc-24213, minimax_h3_image in SW-7090, kandinsky_imagesr_2 in SW-7278)"
         );
 
         for (id, missing) in INCOMPLETE_MAPPED_IDS {

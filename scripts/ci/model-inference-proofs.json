@@ -57365,6 +57365,141 @@
     }
   },
   {
+    "package": "candle-gen-kandinsky-imagesr",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "kandinsky_imagesr_synthetic_proof::synthetic_tiny_baked_transformer_and_pipeline_parity",
+    "source": "crates/media/candle-gen/candle-gen-kandinsky-imagesr/tests/kandinsky_imagesr_synthetic_proof.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-generated deterministic tiny Kandinsky ImageSR 2.0 baked/unbaked transformer and FLUX-layout 16-ch AutoencoderKl2d snapshot on explicit CPU; crates/media/candle-gen/candle-gen-kandinsky-imagesr/tests/kandinsky_imagesr_synthetic_proof.rs::kandinsky_imagesr_synthetic_proof::synthetic_tiny_baked_transformer_and_pipeline_parity",
+    "configuration_source": "crates/media/candle-gen/candle-gen-kandinsky-imagesr/tests/kandinsky_imagesr_synthetic_proof.rs::kandinsky_imagesr_synthetic_proof::synthetic_tiny_baked_transformer_and_pipeline_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-kandinsky-imagesr/tests/kandinsky_imagesr_synthetic_proof.rs::kandinsky_imagesr_synthetic_proof::synthetic_tiny_baked_transformer_and_pipeline_parity/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, baked vs unbaked visual modulation parity, 1x/2x/4x output dimensions, tile_batch_size 1 vs 2 parity, raw one_step_t vs creativity parity, progress, and mid-run cancellation"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-kandinsky-imagesr/tests/kandinsky_imagesr_synthetic_proof.rs::kandinsky_imagesr_synthetic_proof::synthetic_tiny_baked_transformer_and_pipeline_parity",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-kandinsky-imagesr",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "kandinsky_imagesr_real_weights::real_weights_kandinsky_imagesr_2_cuda_proof",
+    "source": "crates/media/candle-gen/candle-gen-kandinsky-imagesr/tests/kandinsky_imagesr_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Official ungated Kandinsky ImageSR 2.0 snapshot kandinskylab/Kandinsky-ImageSR-2.0@124c46dec91d01085e2f13cb791bb8ca04ff5722 (KANDINSKY_IMAGESR_2_SNAPSHOT); verifies odd/rectangular 257x193 x2, 160x128 x4 creativity 0 vs 8 delta, multi-tile 320x280 x4 seam continuity + tile_batch_size 1 vs 2 parity, raw one_step_t=0.15 vs creativity=4 parity, and mid-run cancellation on Candle CUDA",
+    "configuration_source": "crates/media/candle-gen/candle-gen-kandinsky-imagesr/tests/kandinsky_imagesr_real_weights.rs::kandinsky_imagesr_real_weights::real_weights_kandinsky_imagesr_2_cuda_proof",
+    "required_environment": [
+      "KANDINSKY_IMAGESR_2_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "MODEL_PROOF_OUTPUT_DIR"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary on Candle CUDA with real Kandinsky ImageSR 2.0 weights",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; exact dimensions, finiteness, creativity delta, seam continuity, tile_batch_size parity, raw one_step_t parity, and mid-run cancellation; preserves input/output PNGs and receipt.json.",
+    "output_artifacts": [
+      "case1_photo_257x193_in.png",
+      "case1_photo_514x386_x2.png",
+      "case2_illus_160x128_in.png",
+      "case2_illus_640x512_x4_c0.png",
+      "case2_illus_640x512_x4_c8.png",
+      "case3_grid_320x280_in.png",
+      "case3_grid_1280x1120_x4_c4_b1.png",
+      "case3_grid_1280x1120_x4_c4_b2.png",
+      "receipt.json"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "KANDINSKY_IMAGESR_2_SNAPSHOT",
+        "pin": "kandinskylab/Kandinsky-ImageSR-2.0@124c46dec91d01085e2f13cb791bb8ca04ff5722"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-kandinsky-imagesr/tests/kandinsky_imagesr_real_weights.rs::kandinsky_imagesr_real_weights::real_weights_kandinsky_imagesr_2_cuda_proof",
+      "requirements": [
+        {
+          "slot": "kandinsky-imagesr-transformer-weights",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "kandinsky-imagesr-vae-weights",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::loader::mmap_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
     "package": "candle-gen-kolors",
     "target": "candle_gen_kolors",
     "target_kind": "lib",
@@ -205757,6 +205892,101 @@
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/mlx-gen/mlx-gen-iris/src/train/model.rs::train::model::block_swap_tests::streamed_1_block_adapter_matches_resident_checkpointed_grads",
       "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-kandinsky-imagesr",
+    "target": "mlx_gen_kandinsky_imagesr",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::synthetic_tiny_baked_transformer_and_pipeline_parity",
+    "source": "crates/media/mlx-gen/mlx-gen-kandinsky-imagesr/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "mlx_gen_kandinsky_imagesr",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Deterministic tiny KandinskyImageSRBakedTransformer3DModel MLX fixture; crates/media/mlx-gen/mlx-gen-kandinsky-imagesr/src/transformer.rs::transformer::tests::synthetic_tiny_baked_transformer_and_pipeline_parity",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "Baked vs unbaked visual modulation parity in FP32, BF16 tile_batch_size=2 vs 1 parity, one_step_t vs creativity parity, unbaked timestep refusal, and end-only body/device markers",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kandinsky-imagesr/src/transformer.rs::transformer::tests::synthetic_tiny_baked_transformer_and_pipeline_parity",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-kandinsky-imagesr",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "kandinsky_imagesr_real_weights::real_weights_kandinsky_imagesr_2_mlx_proof",
+    "source": "crates/media/mlx-gen/mlx-gen-kandinsky-imagesr/tests/kandinsky_imagesr_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "kandinskylab/Kandinsky-ImageSR-2.0@124c46dec91d01085e2f13cb791bb8ca04ff5722, official BF16 baked transformer + FLUX 16ch VAE, source-defined deterministic RGB inputs (257x193 x2, 160x128 x4 creativity 0/8, 320x280 x4 multi-tile batch 1/2, raw one_step_t=0.15, mid-run cancel)",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-kandinsky-imagesr/tests/kandinsky_imagesr_real_weights.rs::kandinsky_imagesr_real_weights::real_weights_kandinsky_imagesr_2_mlx_proof",
+    "required_environment": [
+      "KANDINSKY_IMAGESR_2_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "KANDINSKY_IMAGESR_2_SNAPSHOT",
+        "pin": "kandinskylab/Kandinsky-ImageSR-2.0@124c46dec91d01085e2f13cb791bb8ca04ff5722"
+      }
+    ],
+    "device_witness": "Selected device at the successful learned backend tensor boundary.",
+    "output_contract": "Registered Kandinsky ImageSR 2.0 transform runs odd/rectangular x2, x4 creativity 0 vs 8 delta, multi-tile 320x280 x4 seam continuity, tile_batch_size 2 vs 1 parity, raw one_step_t=0.15 vs creativity=4 parity, and mid-run cancellation; preserves input/output PNGs and receipt.json.",
+    "output_artifacts": [
+      "input_photo_257x193.png",
+      "output_photo_x2_c4.png",
+      "input_illus_160x128.png",
+      "output_illus_x4_c0.png",
+      "output_illus_x4_c8.png",
+      "input_grid_320x280.png",
+      "output_grid_x4_c4_b1.png",
+      "output_grid_x4_c4_b2.png",
+      "receipt.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kandinsky-imagesr/tests/kandinsky_imagesr_real_weights.rs::kandinsky_imagesr_real_weights::real_weights_kandinsky_imagesr_2_mlx_proof",
+      "requirements": [
+        {
+          "slot": "kandinsky-imagesr-components",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
     }
   },
   {

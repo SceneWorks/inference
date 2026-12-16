@@ -983,8 +983,10 @@ mod tests {
             }
         }
         assert_eq!(media_eligible, 33, "macos-mlx eligible media route count");
+        // `media_ineligible` moved 35 -> 36 when `ideogram_4_6_dev` joined; `kandinsky_imagesr_2`
+        // (SW-7278) is a `Transform` exported under `export.transforms.image`.
         assert_eq!(
-            media_ineligible, 35,
+            media_ineligible, 36,
             "macos-mlx ineligible media route count"
         );
 
