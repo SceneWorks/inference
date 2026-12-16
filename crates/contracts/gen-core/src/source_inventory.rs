@@ -655,6 +655,38 @@ impl SourceInventory {
             .find(|pin| pin.loader_path() == absolute.as_path()))
     }
 
+    /// Digest a configured source and its relative member names using the retained seals.
+    /// Consumers verify the inventory against their load spec before deriving receipts.
+    pub fn source_digest(&self, path: &Path) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+
+        let path = std::path::absolute(path)?;
+        if !self.roots.contains(&path) {
+            return Err(Error::Unsupported(
+                "source is absent from retained inventory".into(),
+            ));
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"sceneworks-source-inventory-v1");
+        let mut found = false;
+        for pin in &self.pins {
+            if let Ok(relative) = pin.loader_path().strip_prefix(&path) {
+                let name = relative.as_os_str().as_encoded_bytes();
+                hash.update((name.len() as u64).to_le_bytes());
+                hash.update(name);
+                hash.update([u8::from(pin.is_identity_attested())]);
+                hash.update(pin.content_or_identity_digest());
+                found = true;
+            }
+        }
+        if !found {
+            return Err(Error::Unsupported(
+                "configured source contains no retained files".into(),
+            ));
+        }
+        Ok(hash.finalize().into())
+    }
+
     pub fn verify_for(&self, spec: &LoadSpec) -> Result<()> {
         let mut roots = spec
             .file_source_paths()
