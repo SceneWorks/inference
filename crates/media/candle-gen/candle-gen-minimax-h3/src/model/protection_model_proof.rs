@@ -421,6 +421,52 @@ fn required_path(key: &str) -> PathBuf {
         .into()
 }
 
+fn assert_transposed_f32_attention(device: &candle_gen::candle_core::Device) {
+    use candle_gen::candle_core::Tensor;
+    use candle_gen::candle_layers::attention::{AttentionBudget, AttentionOp, AttentionPlan};
+
+    let upload = |offset: usize| {
+        let values: Vec<_> = (0..24)
+            .map(|index| ((index + offset) % 11) as f32 / 5.0 - 1.0)
+            .collect();
+        Tensor::from_slice(&values, (1, 4, 2, 3), device)
+            .unwrap()
+            .transpose(1, 2)
+            .unwrap()
+    };
+    let q = upload(0);
+    let k = upload(3);
+    let v = upload(7);
+    assert!(!q.is_contiguous() && !k.is_contiguous() && !v.is_contiguous());
+    let contiguous = (
+        q.contiguous().unwrap(),
+        k.contiguous().unwrap(),
+        v.contiguous().unwrap(),
+    );
+    for cap in [8, 32] {
+        let plan = AttentionPlan::budgeted(AttentionBudget::from_score_elements(cap, false));
+        let attend = |inputs| {
+            AttentionOp::attend_partitioned_balance_bhsd(
+                inputs,
+                0.5,
+                std::slice::from_ref(&(0..1)),
+                1..3,
+                2.0,
+                plan,
+            )
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+        };
+        let reference = attend((&contiguous.0, &contiguous.1, &contiguous.2));
+        let actual = attend((&q, &k, &v));
+        assert!(actual.iter().all(|value| value.is_finite()));
+        assert!(same_bits(&actual, &reference));
+    }
+}
+
 fn assert_bf16_attention(device: &candle_gen::candle_core::Device) {
     use candle_gen::attention::AttentionBudget;
     use candle_gen::candle_core::{DType, Tensor};
@@ -557,6 +603,7 @@ fn h3_candle_protection_real() {
     #[cfg(feature = "model-inference-proof")]
     crate::protection::assert_probability_redistribution_for_proof(generator.device());
     assert_bf16_attention(generator.device());
+    assert_transposed_f32_attention(generator.device());
     let parent = render(
         &generator,
         Take {

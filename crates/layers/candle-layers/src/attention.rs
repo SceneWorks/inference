@@ -2963,11 +2963,19 @@ impl AttentionOp {
         let (b, h, sq, _) = q.dims4()?;
         let (k, v) = expand_kv_bhsd_if_grouped(q, k, v)?;
         let sk = k.dim(2)?;
-        let k_t = k.transpose(2, 3)?.to_dtype(DType::F32)?;
+        // F32 inputs keep their original strides on a no-op cast. Pack both matmul
+        // operands after conversion so transposed BHSD views also reach CUDA GEMM.
+        let k_t = k.transpose(2, 3)?.to_dtype(DType::F32)?.contiguous()?;
         let v = v.contiguous()?;
         let attend = |start: usize, len: usize| -> Result<Tensor> {
+            if plan.is_cancelled() {
+                return Err(CandleError::Canceled);
+            }
             let probs = {
-                let q = q.narrow(2, start, len)?.to_dtype(DType::F32)?;
+                let q = q
+                    .narrow(2, start, len)?
+                    .to_dtype(DType::F32)?
+                    .contiguous()?;
                 let scores = (q.matmul(&k_t)? * scale)?;
                 select_softmax(&scores, composable)?
             };
@@ -2975,15 +2983,13 @@ impl AttentionOp {
         };
         let block = plan.budget.query_block_rows((b * h * sk) as u64, sq as u64) as usize;
         if block >= sq {
+            let output = attend(0, sq)?;
             chunk_probe::record_chunk_count(1);
-            return attend(0, sq);
+            return Ok(output);
         }
         let mut blocks = Vec::new();
         let mut start = 0;
         while start < sq {
-            if plan.is_cancelled() {
-                return Err(CandleError::Canceled);
-            }
             let len = block.min(sq - start);
             blocks.push(attend(start, len)?);
             start += len;
