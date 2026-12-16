@@ -439,5 +439,10 @@ fn h3_native_continuity_real() {
         serde_json::to_vec_pretty(&receipt).unwrap(),
     )
     .expect("write continuity receipt");
+    #[cfg(feature = "model-inference-proof")]
+    spec.source_inventory()
+        .expect("pinned Q8 proof inputs")
+        .verify_unchanged()
+        .expect("proof weights remained unchanged");
     println!("\nMODEL_INFERENCE_BODY_COMPLETED continuity_real::h3_native_continuity_real");
 }
