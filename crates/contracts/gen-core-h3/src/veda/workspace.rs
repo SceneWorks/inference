@@ -649,6 +649,14 @@ fn layout_envelope_with_patch(req: Request<'_>, patch: [usize; 3]) -> Result<Lay
             .div_ceil(24)
             .saturating_mul(crate::h3_memory::AUDIO_OUTPUT_CHANNELS as usize),
     );
+    if req.trailing_scene {
+        let scene_rows = grid[1]
+            .checked_mul(grid[2])
+            .ok_or_else(|| bad("trailing scene grid overflows"))?;
+        globals = globals
+            .checked_add(scene_rows)
+            .ok_or_else(|| bad("trailing scene rows overflow"))?;
+    }
     let image_grid = |w: u32, h: u32| -> Result<[usize; 3]> {
         if w == 0 || h == 0 {
             return Err(bad("empty reference image"));

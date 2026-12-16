@@ -789,6 +789,7 @@ mod tests {
             reference_image_resize_mode: Some(gen_core::ReferenceImageResizeMode::Diffusers),
             refmods: None,
             checkpoint: None,
+            trailing_scene: false,
         }
     }
     /// SW-6059: a step curve prices its blurred rows, mixed prefix and re-assembled video rows

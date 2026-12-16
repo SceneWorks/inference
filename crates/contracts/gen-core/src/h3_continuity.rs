@@ -110,6 +110,76 @@ impl H3CarryGeometry {
     pub fn has_audio(self) -> bool {
         self.audio_channels != 0
     }
+
+    /// Exact packed capture counts without fabricating weight or sampling provenance.
+    pub fn capture_payload_counts(
+        self,
+        start_frame: u64,
+        tail_frames: usize,
+        head_frames: Option<usize>,
+        store_scene_tail: bool,
+    ) -> Result<[usize; 6]> {
+        self.validate()?;
+        let geometry = self;
+        let tail = video_latents_for_span(tail_frames, geometry.frames)?;
+        let head = match head_frames {
+            Some(frames) => video_latents_for_span(frames, geometry.frames)?,
+            None => 0,
+        };
+        let origin = product(&[geometry.video_rows_per_latent, geometry.video_features])?;
+        let audio_row = product(&[geometry.audio_channels, geometry.audio_features])?;
+        let counts = [
+            origin,
+            product(&[tail, origin])?,
+            product(&[
+                audio_tail_range(start_frame, geometry.frames, tail_frames)?.len(),
+                audio_row,
+            ])?,
+            product(&[head, origin])?,
+            product(&[
+                audio_head_range(geometry.frames, head_frames.unwrap_or(0))?.len(),
+                audio_row,
+            ])?,
+            if store_scene_tail { origin } else { 0 },
+        ];
+        if counts.iter().sum::<usize>() > MAX_VALUES {
+            return Err(invalid("capture exceeds the H3 state size limit"));
+        }
+        start_frame
+            .checked_add(geometry.frames as u64)
+            .ok_or_else(|| invalid("window crosses the end of the frame timeline"))?;
+        Ok(counts)
+    }
+
+    /// Largest packed payload across the three phases of the 40 Hz / 24 fps clock.
+    pub fn max_capture_payload_counts(
+        self,
+        tail_frames: usize,
+        head_frames: Option<usize>,
+        store_scene_tail: bool,
+    ) -> Result<[usize; 6]> {
+        let mut peak =
+            self.capture_payload_counts(0, tail_frames, head_frames, store_scene_tail)?;
+        for phase in 1..3 {
+            let candidate =
+                self.capture_payload_counts(phase, tail_frames, head_frames, store_scene_tail)?;
+            peak[2] = peak[2].max(candidate[2]);
+        }
+        Ok(peak)
+    }
+
+    /// Upper bound for one serialized capture, including version, metadata and digest.
+    pub fn max_capture_state_bytes(
+        self,
+        tail_frames: usize,
+        head_frames: Option<usize>,
+        store_scene_tail: bool,
+    ) -> Result<u64> {
+        let values = self.max_capture_payload_counts(tail_frames, head_frames, store_scene_tail)?;
+        let payload_bytes =
+            values.into_iter().sum::<usize>() as u64 * std::mem::size_of::<f32>() as u64;
+        Ok(payload_bytes + (MAGIC_V1.len() + 4 + MAX_METADATA + 32) as u64)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -153,8 +223,6 @@ impl H3CarryMetadata {
     /// Packed value counts in file order: origin, video tail, audio tail, video head, audio head,
     /// optional scene tail. A legacy capture uses zero values for the optional scene tail.
     pub fn value_counts(&self) -> Result<[usize; 6]> {
-        let geometry = self.geometry;
-        geometry.validate()?;
         if self.sampling.steps == 0
             || !self.sampling.guidance.is_finite()
             || !self.sampling.shift.is_finite()
@@ -162,34 +230,12 @@ impl H3CarryMetadata {
         {
             return Err(invalid("invalid effective H3 sampling settings"));
         }
-        let tail = video_latents_for_span(self.tail_frames, geometry.frames)?;
-        let head = match self.head_frames {
-            Some(frames) => video_latents_for_span(frames, geometry.frames)?,
-            None => 0,
-        };
-        let origin = product(&[geometry.video_rows_per_latent, geometry.video_features])?;
-        let audio_row = product(&[geometry.audio_channels, geometry.audio_features])?;
-        let counts = [
-            origin,
-            product(&[tail, origin])?,
-            product(&[
-                audio_tail_range(self.start_frame, geometry.frames, self.tail_frames)?.len(),
-                audio_row,
-            ])?,
-            product(&[head, origin])?,
-            product(&[
-                audio_head_range(geometry.frames, self.head_frames.unwrap_or(0))?.len(),
-                audio_row,
-            ])?,
-            if self.scene.is_some() { origin } else { 0 },
-        ];
-        if counts.iter().sum::<usize>() > MAX_VALUES {
-            return Err(invalid("capture exceeds the H3 state size limit"));
-        }
-        self.start_frame
-            .checked_add(geometry.frames as u64)
-            .ok_or_else(|| invalid("window crosses the end of the frame timeline"))?;
-        Ok(counts)
+        self.geometry.capture_payload_counts(
+            self.start_frame,
+            self.tail_frames,
+            self.head_frames,
+            self.scene.is_some(),
+        )
     }
 }
 
