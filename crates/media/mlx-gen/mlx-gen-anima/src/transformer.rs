@@ -734,6 +734,9 @@ impl Block {
         })
     }
 
+    /// The block without NAG. Only the training graphs and tests call it; inference goes through
+    /// [`Self::forward_quantum`], so a `training`-free library build (the iOS catalog) omits it.
+    #[cfg(any(test, feature = "training"))]
     pub(crate) fn forward(
         &self,
         hidden: &Array,
@@ -746,7 +749,8 @@ impl Block {
         self.forward_nag(hidden, encoder, embedded, temb, rope, plan, None)
     }
 
-    /// [`Self::forward`] with the NAG negative caption bound on the text cross-attention only.
+    /// One block with the NAG negative caption bound on the text cross-attention only; `None` is
+    /// the plain block.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_nag(
         &self,
