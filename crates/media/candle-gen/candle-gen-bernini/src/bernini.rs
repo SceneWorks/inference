@@ -922,7 +922,7 @@ impl Generator for Bernini {
     ) -> gen_core::Result<Option<u64>> {
         gen_core_family::wan_nag::bernini_request_nag_workspace_bytes(
             &self.descriptor.capabilities,
-            gen_core_family::wan_nag::BerniniSourceEncode::FullVae,
+            gen_core_family::wan_nag::BerniniSourceEncode::OutputCanvas,
             req,
         )
     }

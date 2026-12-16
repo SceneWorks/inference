@@ -153,8 +153,10 @@ pub const BERNINI_NAG_WORKSPACE: NagWorkspace = {
 /// packed target rows; the image, video and target omegas and the APG momentum are not used.
 ///
 /// The packed source segments (reference images, video clips, the source video of an edit) sit
-/// outside the target clip on the token axis, so the row law's `frames` does not count them: a
-/// consumer prices them as `reference_tokens`, through [`bernini_packed_source_rows`].
+/// outside the target clip on the token axis, so the row law's `frames` does not count them: they are
+/// priced as `reference_tokens` at the size each generator's VAE encodes them
+/// ([`bernini_request_source_rows`] with that generator's [`BerniniSourceEncode`]). A consumer asks
+/// the generator, through `Generator::request_nag_workspace_bytes`, rather than pricing them itself.
 ///
 /// The full route's semantic planner (the Qwen2.5-VL MAR loop that plans the ViT embeddings both
 /// DiT branches read) is outside the NAG and CFG law: its fixed planner-internal text and image ViT
@@ -167,32 +169,33 @@ pub const fn bernini_nag_capability() -> NagCapability {
 
 /// Packed source token rows of one Bernini forward for a `width` x `height` request: every reference
 /// image (one latent frame each) and every conditioning video clip (its Wan token frames), each
-/// encoded at the request's size and packed ahead of the target. This is the renderer route's
-/// source law ([`BerniniSourceEncode::RendererOutput`]); see [`bernini_request_source_rows`] for
-/// both. Pass as `reference_tokens` to [`NagCapability::incremental_workspace_bytes`]; the row
+/// encoded at the request's size and packed ahead of the target
+/// ([`BerniniSourceEncode::OutputCanvas`]); see [`bernini_request_source_rows`] for both laws. Pass as `reference_tokens` to [`NagCapability::incremental_workspace_bytes`]; the row
 /// law's `frames` counts the target only.
 pub fn bernini_packed_source_rows(width: u32, height: u32, conditioning: &[Conditioning]) -> u64 {
     bernini_request_source_rows(
-        BerniniSourceEncode::RendererOutput,
+        BerniniSourceEncode::OutputCanvas,
         width,
         height,
         conditioning,
     )
 }
 
-/// The size a Bernini route encodes its packed sources at.
+/// The size a Bernini generator's VAE encodes its packed sources at. This is a property of each
+/// backend's preprocessing, not of the route: each generator names the law its own encode applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BerniniSourceEncode {
-    /// The renderer route: every source is resized to the request's canvas.
-    RendererOutput,
-    /// Full Bernini and Bernini Image: every source keeps its own aspect, its long edge capped at
-    /// 624 and both edges snapped to 16 ([`bernini_full_vae_dims`]).
-    FullVae,
+    /// Every source is cover-resized to the request's canvas: the renderer route on both backends,
+    /// and Candle's full Bernini and Bernini Image (its `preprocess::encode_image` /
+    /// `encode_videoclip` take the output width and height).
+    OutputCanvas,
+    /// Every source keeps its own aspect, its long edge capped at 624 and both edges snapped to 16
+    /// ([`bernini_full_vae_dims`]): MLX's full Bernini and Bernini Image (`vae_transform_image`).
+    CappedSource,
 }
 
-/// The size the full Bernini route's VAE encodes a `width` x `height` source at:
-/// `MaxLongEdgeMinShortEdgeResize(max 624, min 1, stride 16)` with Python's banker's rounding, the
-/// law both backends' source preprocessing and memory scopes apply.
+/// The size the MLX full Bernini route's VAE encodes a `width` x `height` source at:
+/// `MaxLongEdgeMinShortEdgeResize(max 624, min 1, stride 16)` with Python's banker's rounding.
 pub fn bernini_full_vae_dims(width: u32, height: u32) -> (u32, u32) {
     const MAX: f64 = 624.0;
     const STRIDE: i64 = 16;
@@ -231,10 +234,8 @@ pub fn bernini_request_source_rows(
     conditioning: &[Conditioning],
 ) -> u64 {
     let rows = |source: &gen_core::Image| match encode {
-        BerniniSourceEncode::RendererOutput => {
-            BERNINI_NAG_WORKSPACE.frame_target_rows(width, height)
-        }
-        BerniniSourceEncode::FullVae => {
+        BerniniSourceEncode::OutputCanvas => BERNINI_NAG_WORKSPACE.frame_target_rows(width, height),
+        BerniniSourceEncode::CappedSource => {
             let (w, h) = bernini_full_vae_dims(source.width, source.height);
             BERNINI_NAG_WORKSPACE.frame_target_rows(w, h)
         }
@@ -674,7 +675,7 @@ mod tests {
         let price = |req: &GenerationRequest| {
             bernini_request_nag_workspace_bytes(
                 &capabilities,
-                BerniniSourceEncode::RendererOutput,
+                BerniniSourceEncode::OutputCanvas,
                 req,
             )
             .unwrap()
@@ -703,7 +704,7 @@ mod tests {
         cfg_on.guidance = Some(4.0);
         assert!(bernini_request_nag_workspace_bytes(
             &capabilities,
-            BerniniSourceEncode::RendererOutput,
+            BerniniSourceEncode::OutputCanvas,
             &cfg_on
         )
         .is_err());
@@ -712,7 +713,8 @@ mod tests {
         assert_eq!(price(&plain), None);
     }
 
-    /// The full route's VAE size law matches both backends' preprocessing: long edge capped at 624,
+    /// The capped law matches MLX's `vae_preprocess::resize_dims` (MLX full Bernini and Bernini
+    /// Image): long edge capped at 624,
     /// both edges snapped to 16 with banker's rounding, never upscaled past the source.
     #[test]
     fn bernini_full_vae_dims_follow_the_source_preprocessing() {
@@ -726,24 +728,48 @@ mod tests {
         assert_eq!(bernini_full_vae_dims(360, 640), (352, 624));
     }
 
-    /// Full Bernini and Bernini Image encode each source at its own capped size, not the canvas: a
-    /// 1280x720 source clip on a 480x272 request packs 624x352 rows per token frame, and a 1024²
-    /// reference on a 512² still packs 624x624 rows.
+    /// Each law prices sources at the size its encode puts them, whichever way the source and
+    /// output sizes differ. MLX's full route keeps the source's capped size: a 1280x720 clip on a
+    /// 480x272 request packs 624x352 rows per token frame, a 1024² reference on a 512² still 624x624.
+    /// Candle's full route (and both renderers) resizes to the canvas: a 64x64 77-frame clip on a
+    /// 1280x720 request packs 20 token frames of 80x45 rows, far more than the source's own size.
     #[test]
-    fn bernini_full_route_prices_sources_at_their_encode_size() {
+    fn bernini_sources_are_priced_at_their_encode_size() {
+        let small_clip = Conditioning::VideoClip {
+            frames: (0..77).map(|_| sized(64, 64)).collect(),
+            frame_idx: 0,
+            strength: 1.0,
+        };
+        let canvas = bernini_request_source_rows(
+            BerniniSourceEncode::OutputCanvas,
+            1280,
+            720,
+            std::slice::from_ref(&small_clip),
+        );
+        assert_eq!(canvas, 20 * 80 * 45);
+        assert_eq!(canvas, 72_000);
+        assert_eq!(
+            bernini_request_source_rows(
+                BerniniSourceEncode::CappedSource,
+                1280,
+                720,
+                std::slice::from_ref(&small_clip),
+            ),
+            20 * 4 * 4
+        );
         let clip = Conditioning::VideoClip {
             frames: (0..81).map(|_| sized(1280, 720)).collect(),
             frame_idx: 0,
             strength: 1.0,
         };
         let full = bernini_request_source_rows(
-            BerniniSourceEncode::FullVae,
+            BerniniSourceEncode::CappedSource,
             480,
             272,
             std::slice::from_ref(&clip),
         );
         let renderer = bernini_request_source_rows(
-            BerniniSourceEncode::RendererOutput,
+            BerniniSourceEncode::OutputCanvas,
             480,
             272,
             std::slice::from_ref(&clip),
@@ -757,7 +783,7 @@ mod tests {
         };
         assert_eq!(
             bernini_request_source_rows(
-                BerniniSourceEncode::FullVae,
+                BerniniSourceEncode::CappedSource,
                 512,
                 512,
                 std::slice::from_ref(&reference)
