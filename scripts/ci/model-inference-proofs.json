@@ -83065,18 +83065,19 @@
       "model-inference-proof"
     ],
     "cargo_profile": "release",
-    "fixture_identity": "Official MiniMax-H3 codec and tokenizer at 939557dc and provisioned Q8 base DiT and text encoder at 137ce668. Seeded base paired renders with a silent guide and independent video hold, no audio carry.",
+    "fixture_identity": "Official MiniMax-H3 codec and tokenizer at 939557dc and content-authenticated Q8 base DiT and text encoder at 137ce668. Seeded base paired renders with a generated stereo guide, independent prefix audio hold and no trailing audio hold.",
     "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/continuity_model_proof.rs::model::continuity_model_proof::h3_candle_paired_latent_continuity_real",
     "required_environment": [
       "MINIMAX_H3_SNAPSHOT",
       "MINIMAX_H3_REFMOD_DIT",
       "MINIMAX_H3_REFMOD_TE"
     ],
-    "output_contract": "Exactly one successful libtest summary and one late static BODY after the source validates two rendered takes, saved-state reload, held rows, replacement and end anchor. Exact in-scope DEVICE kind set and declared JSON and seam media files.",
+    "output_contract": "Exactly one successful libtest summary and one late static BODY after the source validates two rendered takes, saved-state reload, held rows, replacement and end anchor. Exact in-scope DEVICE kind set and declared JSON and seam media files. Include the frozen Q8 source projection and matching native inventory seals.",
     "output_artifacts": [
       "continuity_receipt.json",
       "parent_tail.png",
-      "child_head.png"
+      "child_head.png",
+      "h3-q8-source.json"
     ],
     "input_contract": {
       "fixture_kind": "external",
@@ -83110,6 +83111,28 @@
           "scope": "case",
           "readers": [
             "candle-gen::Weights::from_files_filtered"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-audio-codec-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::model::MiniMaxH3::audio_vae_config/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 3,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-audio-codec-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "candle-gen::Weights::from_files"
           ],
           "minimum_collections": 1,
           "minimum_items": 1,
@@ -227526,20 +227549,21 @@
       "model-inference-proof"
     ],
     "cargo_profile": "release",
-    "fixture_identity": "Official MiniMax-H3 codec and tokenizer at 939557dc and published MLX Q8 reference DiT and text encoder at 137ce668. Seeded paired renders with synthetic visual reference, video carry and independent audio hold.",
+    "fixture_identity": "Official MiniMax-H3 codec and tokenizer at 939557dc and content-authenticated Q8 reference DiT and text encoder at 137ce668. Seeded paired renders with a synthetic visual reference, video carry and independent audio hold.",
     "configuration_source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/continuity_real.rs::continuity_real::h3_native_continuity_real",
     "required_environment": [
       "MINIMAX_H3_SNAPSHOT",
       "MINIMAX_H3_REFMOD_DIT",
       "MINIMAX_H3_REFMOD_TE"
     ],
-    "output_contract": "Exactly one successful libtest summary and one late static BODY after the source validates two rendered takes, saved-state reload, held rows, replacement and end anchor. Exact in-scope DEVICE kind set and declared JSON and seam media files.",
+    "output_contract": "Exactly one successful libtest summary and one late static BODY after the source validates two rendered takes, saved-state reload, held rows, replacement and end anchor. Exact in-scope DEVICE kind set and declared JSON and seam media files. Include the frozen Q8 source projection and matching native inventory seals.",
     "output_artifacts": [
       "continuity_receipt.json",
       "parent_tail.png",
       "child_head.png",
       "parent.wav",
-      "child.wav"
+      "child.wav",
+      "h3-q8-source.json"
     ],
     "input_contract": {
       "fixture_kind": "external",
