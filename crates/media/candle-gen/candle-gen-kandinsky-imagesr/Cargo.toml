@@ -1,0 +1,35 @@
+[package]
+name = "candle-gen-kandinsky-imagesr"
+version = "0.0.0"
+edition = "2021"
+description = "Kandinsky ImageSR 2.0 (baked 50-block 3D DiT + FLUX.1 AutoencoderKL one-step flow super-resolution) provider crate for candle-gen."
+license = "Apache-2.0"
+repository = "https://github.com/SceneWorks/inference"
+keywords = ["candle", "cuda", "super-resolution", "kandinsky", "inference"]
+categories = ["science"]
+autotests = false
+
+[dependencies]
+candle-gen = { path = "../candle-gen" }
+candle-layers = { workspace = true }
+sceneworks-gen-core-kandinsky-imagesr = { workspace = true }
+serde_json = { workspace = true }
+
+[features]
+default = []
+metal = ["candle-gen/metal", "candle-layers/metal"]
+cuda = ["candle-gen/cuda", "candle-layers/cuda"]
+flash-attn = ["cuda", "candle-gen/flash-attn", "candle-layers/flash-attn"]
+model-inference-proof = [
+    "candle-gen/model-inference-proof",
+    "candle-layers/model-inference-proof",
+]
+
+[dev-dependencies]
+candle-gen = { path = "../candle-gen", features = ["testkit"] }
+sceneworks-gen-core-testkit = { workspace = true }
+tempfile = { workspace = true }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

@@ -20,6 +20,7 @@ candle-gen-ideogram = { path = "../candle-gen-ideogram" }
 candle-gen-instantid = { path = "../candle-gen-instantid" }
 candle-gen-iris = { path = "../candle-gen-iris" }
 candle-gen-joycaption = { path = "../candle-gen-joycaption" }
+candle-gen-kandinsky-imagesr = { path = "../candle-gen-kandinsky-imagesr" }
 candle-gen-kolors = { path = "../candle-gen-kolors" }
 candle-gen-krea = { path = "../candle-gen-krea" }
 candle-gen-ltx = { path = "../candle-gen-ltx" }
@@ -64,6 +65,7 @@ metal = [
     "candle-gen-iris/metal",
     "candle-gen-flux3/metal",
     "candle-gen-joycaption/metal",
+    "candle-gen-kandinsky-imagesr/metal",
     "candle-gen-kolors/metal",
     "candle-gen-krea/metal",
     "candle-gen-ltx/metal",
@@ -101,6 +103,7 @@ cuda = [
     "candle-gen-iris/cuda",
     "candle-gen-flux3/cuda",
     "candle-gen-joycaption/cuda",
+    "candle-gen-kandinsky-imagesr/cuda",
     "candle-gen-kolors/cuda",
     "candle-gen-krea/cuda",
     "candle-gen-ltx/cuda",
