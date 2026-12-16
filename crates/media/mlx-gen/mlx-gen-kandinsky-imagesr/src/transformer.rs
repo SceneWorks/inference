@@ -19,6 +19,7 @@ use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::quant::DEFAULT_GROUP_SIZE;
 use mlx_gen::weights::Weights;
 use mlx_gen::{AttentionPlan, Error, Result};
+use mlx_layers::adaln::modulate_eager;
 use mlx_layers::attention::{AttentionOp, AttnInputs, AttnPolicy};
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::mlp::{gelu_exact, silu};
@@ -218,10 +219,11 @@ impl KandinskyImageSRBakedBlock {
         // 1. Self-attention FP32 AdaLN: (layer_norm(x.f32) * (scale.f32 + 1.0) + shift.f32).type_as(x)
         let x_f32 = visual_embed.as_dtype(Dtype::Float32)?;
         let sa_normed = layer_norm_no_affine(&x_f32, LAYER_NORM_EPS)?;
-        let sa_scale_p1 = add(&sa_scale.as_dtype(Dtype::Float32)?, Array::from_f32(1.0))?;
-        let sa_in = add(
-            &multiply(&sa_normed, &sa_scale_p1)?,
+        let sa_in = modulate_eager(
+            &sa_normed,
+            &sa_scale.as_dtype(Dtype::Float32)?,
             &sa_shift.as_dtype(Dtype::Float32)?,
+            false,
         )?
         .as_dtype(in_dtype)?;
 
@@ -291,10 +293,11 @@ impl KandinskyImageSRBakedBlock {
         // 5. Feed-forward FP32 AdaLN.
         let x_ff_f32 = after_bias.as_dtype(Dtype::Float32)?;
         let ff_normed = layer_norm_no_affine(&x_ff_f32, LAYER_NORM_EPS)?;
-        let ff_scale_p1 = add(&ff_scale.as_dtype(Dtype::Float32)?, Array::from_f32(1.0))?;
-        let ff_in = add(
-            &multiply(&ff_normed, &ff_scale_p1)?,
+        let ff_in = modulate_eager(
+            &ff_normed,
+            &ff_scale.as_dtype(Dtype::Float32)?,
             &ff_shift.as_dtype(Dtype::Float32)?,
+            false,
         )?
         .as_dtype(in_dtype)?;
 
@@ -369,8 +372,7 @@ impl KandinskyImageSROutLayer {
         ])?;
 
         let normed = layer_norm_no_affine(&visual_embed.as_dtype(Dtype::Float32)?, LAYER_NORM_EPS)?;
-        let scale_p1 = add(&scale, Array::from_f32(1.0))?;
-        let modulated = add(&multiply(&normed, &scale_p1)?, &shift)?.as_dtype(in_dtype)?;
+        let modulated = modulate_eager(&normed, &scale, &shift, false)?.as_dtype(in_dtype)?;
 
         let x = self.out_layer.forward(&modulated)?;
         let sh = x.shape();

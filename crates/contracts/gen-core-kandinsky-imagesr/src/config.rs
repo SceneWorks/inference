@@ -515,7 +515,13 @@ fn require_regular_file(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn reject_unsupported_load_slots(spec: &LoadSpec) -> Result<()> {
+/// Refuse the seven [`LoadSpec`] slots unsupported by Kandinsky ImageSR 2.0 on every backend
+/// (`control`, `extra_controls`, `ip_adapter`, `adapters`, `pid`, `identity`, `text_encoder`).
+///
+/// Shared by `ImageSrResources::from_spec`, MLX `memory_strategy::validate_load`, and Candle
+/// `refuse_unsupported_spec` so backend-specific checks (such as quantization/precision) compose
+/// on top of one single owner.
+pub fn reject_unsupported_load_slots(spec: &LoadSpec) -> Result<()> {
     let unsupported = [
         ("control", spec.control.is_some()),
         ("extra_controls", !spec.extra_controls.is_empty()),

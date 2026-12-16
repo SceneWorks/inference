@@ -171,23 +171,7 @@ pub fn validate_load(provider_id: &str, spec: &LoadSpec) -> CoreResult<()> {
             spec.precision
         )));
     }
-    let unsupported = [
-        ("adapters", !spec.adapters.is_empty()),
-        ("control", spec.control.is_some()),
-        ("extra_controls", !spec.extra_controls.is_empty()),
-        ("ip_adapter", spec.ip_adapter.is_some()),
-        ("pid", spec.pid.is_some()),
-        ("identity", spec.identity.is_some()),
-        ("text_encoder", spec.text_encoder.is_some()),
-    ];
-    for (slot, set) in unsupported {
-        if set {
-            return Err(CoreError::Unsupported(format!(
-                "{MODEL_ID}: LoadSpec::{slot} is not supported by Kandinsky ImageSR 2.0"
-            )));
-        }
-    }
-    Ok(())
+    gen_core_kandinsky_imagesr::reject_unsupported_load_slots(spec)
 }
 
 fn is_fp32_transformer_tensor(name: &str) -> bool {

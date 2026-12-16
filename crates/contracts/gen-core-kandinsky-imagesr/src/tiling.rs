@@ -421,13 +421,23 @@ where
         }
 
         for (idx, &(row, col)) in chunk.iter().enumerate() {
+            // Treat any edge that does not overlap its neighbor (e.g. `overlap == 0.0`, where
+            // `stride == lq_tile`) as a flat boundary so pixel 0 of an abutting tile never gets
+            // zero Hanning weight and turns into a black seam. When tiles overlap by >= 1 pixel,
+            // this reduces identically to `(row == 0, row == last_row, col == 0, col == last_col)`.
+            let no_top_overlap = row == 0 || plan.tops[row - 1] + lq_tile <= plan.tops[row];
+            let no_bottom_overlap =
+                row == last_row || plan.tops[row] + lq_tile <= plan.tops[row + 1];
+            let no_left_overlap = col == 0 || plan.lefts[col - 1] + lq_tile <= plan.lefts[col];
+            let no_right_overlap =
+                col == last_col || plan.lefts[col] + lq_tile <= plan.lefts[col + 1];
             let window = boundary_aware_window(
                 tile_size,
                 tile_size,
-                row == 0,
-                row == last_row,
-                col == 0,
-                col == last_col,
+                no_top_overlap,
+                no_bottom_overlap,
+                no_left_overlap,
+                no_right_overlap,
             );
             let top_hr = plan.tops[row] * factor;
             let left_hr = plan.lefts[col] * factor;

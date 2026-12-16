@@ -940,3 +940,38 @@ fn nchw_f32_to_rgb8_matches_upstream_truncation() {
     let img = nchw_f32_to_rgb8(&[0.999, 1.0, 0.0], 1, 1).unwrap();
     assert_eq!(img.pixels, vec![254, 255, 0]);
 }
+
+#[test]
+fn zero_overlap_tiled_run_has_no_zero_weight_black_seam() {
+    let (mi, tr) = small_configs(32);
+    // 32x16 at 2x with tile_size=32 -> lq_tile=16, overlap=0.0 -> stride=16, lefts=[0, 16]
+    // (output tile starts at x=0 and x=32, abutting with zero overlap).
+    let mut req = make_request(32, 16, TargetSize::Scale(2.0));
+    req.kandinsky_imagesr = Some(gen_core::KandinskyImageSrOptions {
+        overlap: Some(0.0),
+        tile_size: Some(32),
+        ..Default::default()
+    });
+    let plan = ImageSrPlan::from_request(&req, &mi, &tr).unwrap();
+    assert_eq!(plan.lefts, vec![0, 16]);
+    assert_eq!(plan.tops, vec![0]);
+
+    let white = Image {
+        width: 32,
+        height: 16,
+        pixels: vec![255u8; 32 * 16 * 3],
+    };
+    let out = run_tiled_imagesr(
+        &white,
+        &plan,
+        &CancelFlag::new(),
+        &mut |_| {},
+        |tiles, _batch| Ok(tiles.to_vec()),
+    )
+    .expect("zero-overlap identity run succeeds");
+    assert_eq!((out.width, out.height), (64, 32));
+    assert!(
+        out.pixels.iter().all(|&b| b == 255),
+        "zero-overlap abutting tiles must not leave zero-weight dark seam pixels"
+    );
+}

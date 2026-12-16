@@ -58,6 +58,19 @@ fn compute_dtype(precision: Precision) -> Dtype {
     }
 }
 
+fn load_vae_from_weights(
+    mut vae_weights: Weights,
+    vae_cfg: &VaeConfig,
+    precision: Precision,
+) -> Result<AutoencoderKl2d> {
+    // Explicitly cast VAE weights to the selected compute dtype so an F32 VAE checkpoint loaded
+    // under `Precision::Bf16` matches `memory_strategy::asset_facts_for` and Candle's BF16 load
+    // instead of remaining F32 under `Kl2dComputeDtype::WeightDtypeOutputF32`.
+    vae_weights.cast_all(compute_dtype(precision))?;
+    let kl_cfg = vae_kl_config(vae_cfg, precision);
+    AutoencoderKl2d::from_weights(&vae_weights, kl_cfg)
+}
+
 fn vae_kl_config(vae: &VaeConfig, precision: Precision) -> Kl2dConfig {
     let mut kl_cfg = Kl2dConfig::kl2d_16ch(
         "kandinsky_imagesr_2_vae",
@@ -282,9 +295,7 @@ impl KandinskyImageSR {
         drop(tx_weights);
 
         let vae_weights = Weights::from_file(&resources.vae_weights_path)?;
-        let kl_cfg = vae_kl_config(&resources.vae, spec.precision);
-        let vae = AutoencoderKl2d::from_weights(&vae_weights, kl_cfg)?;
-        drop(vae_weights);
+        let vae = load_vae_from_weights(vae_weights, &resources.vae, spec.precision)?;
 
         let policy = MlxExecPolicy::new();
         let vae_arrays = vae.arrays();
@@ -627,5 +638,125 @@ mod tests {
 
         let fp32 = vae_kl_config(&vae_cfg, Precision::Fp32);
         assert_eq!(fp32.compute_dtype, Kl2dComputeDtype::ForceF32);
+    }
+
+    #[test]
+    fn bf16_load_downcasts_f32_vae_checkpoint_weights() {
+        use std::collections::HashMap;
+
+        let c: i32 = 4;
+        let z: i32 = 16;
+        let vae_cfg = VaeConfig::from_json_str(&format!(
+            r#"{{
+                "act_fn": "silu",
+                "block_out_channels": [{c}, {c}, {c}, {c}],
+                "in_channels": 3,
+                "out_channels": 3,
+                "latent_channels": {z},
+                "layers_per_block": 1,
+                "norm_num_groups": 2,
+                "scaling_factor": 0.3611,
+                "shift_factor": 0.1159,
+                "use_quant_conv": false,
+                "use_post_quant_conv": false
+            }}"#
+        ))
+        .expect("valid synthetic VAE config");
+
+        let mut tensors: HashMap<String, Array> = HashMap::new();
+        let f32_zeros = |shape: &[i32]| Array::zeros::<f32>(shape).unwrap();
+        let insert_resnet = |map: &mut HashMap<String, Array>, prefix: &str| {
+            for k in ["norm1", "norm2"] {
+                map.insert(format!("{prefix}.{k}.weight"), f32_zeros(&[c]));
+                map.insert(format!("{prefix}.{k}.bias"), f32_zeros(&[c]));
+            }
+            for k in ["conv1", "conv2"] {
+                map.insert(format!("{prefix}.{k}.weight"), f32_zeros(&[c, c, 3, 3]));
+                map.insert(format!("{prefix}.{k}.bias"), f32_zeros(&[c]));
+            }
+        };
+        let insert_attn = |map: &mut HashMap<String, Array>, prefix: &str| {
+            map.insert(format!("{prefix}.group_norm.weight"), f32_zeros(&[c]));
+            map.insert(format!("{prefix}.group_norm.bias"), f32_zeros(&[c]));
+            for proj in ["to_q", "to_k", "to_v", "to_out.0"] {
+                map.insert(format!("{prefix}.{proj}.weight"), f32_zeros(&[c, c]));
+                map.insert(format!("{prefix}.{proj}.bias"), f32_zeros(&[c]));
+            }
+        };
+
+        // Encoder (4 stages for 8x spatial downsample, all F32).
+        tensors.insert("encoder.conv_in.weight".into(), f32_zeros(&[c, 3, 3, 3]));
+        tensors.insert("encoder.conv_in.bias".into(), f32_zeros(&[c]));
+        for i in 0..4 {
+            insert_resnet(&mut tensors, &format!("encoder.down_blocks.{i}.resnets.0"));
+            if i < 3 {
+                tensors.insert(
+                    format!("encoder.down_blocks.{i}.downsamplers.0.conv.weight"),
+                    f32_zeros(&[c, c, 3, 3]),
+                );
+                tensors.insert(
+                    format!("encoder.down_blocks.{i}.downsamplers.0.conv.bias"),
+                    f32_zeros(&[c]),
+                );
+            }
+        }
+        insert_resnet(&mut tensors, "encoder.mid_block.resnets.0");
+        insert_resnet(&mut tensors, "encoder.mid_block.resnets.1");
+        insert_attn(&mut tensors, "encoder.mid_block.attentions.0");
+        tensors.insert("encoder.conv_norm_out.weight".into(), f32_zeros(&[c]));
+        tensors.insert("encoder.conv_norm_out.bias".into(), f32_zeros(&[c]));
+        tensors.insert(
+            "encoder.conv_out.weight".into(),
+            f32_zeros(&[2 * z, c, 3, 3]),
+        );
+        tensors.insert("encoder.conv_out.bias".into(), f32_zeros(&[2 * z]));
+
+        // Decoder (4 stages for 8x spatial upsample, all F32).
+        tensors.insert("decoder.conv_in.weight".into(), f32_zeros(&[c, z, 3, 3]));
+        tensors.insert("decoder.conv_in.bias".into(), f32_zeros(&[c]));
+        insert_resnet(&mut tensors, "decoder.mid_block.resnets.0");
+        insert_resnet(&mut tensors, "decoder.mid_block.resnets.1");
+        insert_attn(&mut tensors, "decoder.mid_block.attentions.0");
+        for i in 0..4 {
+            insert_resnet(&mut tensors, &format!("decoder.up_blocks.{i}.resnets.0"));
+            insert_resnet(&mut tensors, &format!("decoder.up_blocks.{i}.resnets.1"));
+            if i < 3 {
+                tensors.insert(
+                    format!("decoder.up_blocks.{i}.upsamplers.0.conv.weight"),
+                    f32_zeros(&[c, c, 3, 3]),
+                );
+                tensors.insert(
+                    format!("decoder.up_blocks.{i}.upsamplers.0.conv.bias"),
+                    f32_zeros(&[c]),
+                );
+            }
+        }
+        tensors.insert("decoder.conv_norm_out.weight".into(), f32_zeros(&[c]));
+        tensors.insert("decoder.conv_norm_out.bias".into(), f32_zeros(&[c]));
+        tensors.insert("decoder.conv_out.weight".into(), f32_zeros(&[3, c, 3, 3]));
+        tensors.insert("decoder.conv_out.bias".into(), f32_zeros(&[3]));
+
+        let vae_bf16 = load_vae_from_weights(
+            Weights::from_map(tensors.clone()),
+            &vae_cfg,
+            Precision::Bf16,
+        )
+        .expect("F32 VAE checkpoint loads under Precision::Bf16");
+        let bf16_arrays = vae_bf16.arrays();
+        assert!(!bf16_arrays.is_empty());
+        assert!(
+            bf16_arrays.iter().all(|a| a.dtype() == Dtype::Bfloat16),
+            "every loaded VAE weight must downcast to Bfloat16 under Precision::Bf16"
+        );
+
+        let vae_fp32 = load_vae_from_weights(Weights::from_map(tensors), &vae_cfg, Precision::Fp32)
+            .expect("F32 VAE checkpoint loads under Precision::Fp32");
+        assert!(
+            vae_fp32
+                .arrays()
+                .iter()
+                .all(|a| a.dtype() == Dtype::Float32),
+            "every loaded VAE weight must remain Float32 under Precision::Fp32"
+        );
     }
 }

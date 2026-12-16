@@ -69,23 +69,12 @@ pub fn compute_dtype_on(spec: &LoadSpec, device: &Device) -> DType {
 
 /// Refuse unsupported [`LoadSpec`] slots upfront before touching disk or memory contracts.
 pub(crate) fn refuse_unsupported_spec(spec: &LoadSpec) -> Result<()> {
-    let refusals: [(&str, bool); 8] = [
-        ("quantize", spec.quantize.is_some()),
-        ("adapters", !spec.adapters.is_empty()),
-        ("text_encoder", spec.text_encoder.is_some()),
-        ("control", spec.control.is_some()),
-        ("extra_controls", !spec.extra_controls.is_empty()),
-        ("ip_adapter", spec.ip_adapter.is_some()),
-        ("pid", spec.pid.is_some()),
-        ("identity", spec.identity.is_some()),
-    ];
-    for (field, set) in refusals {
-        if set {
-            return Err(Error::Unsupported(format!(
-                "{MODEL_ID}: LoadSpec::{field} is not supported by Candle Kandinsky ImageSR 2.0"
-            )));
-        }
+    if spec.quantize.is_some() {
+        return Err(Error::Unsupported(format!(
+            "{MODEL_ID}: LoadSpec::quantize is not supported by Candle Kandinsky ImageSR 2.0"
+        )));
     }
+    gen_core_kandinsky_imagesr::reject_unsupported_load_slots(spec)?;
     Ok(())
 }
 
