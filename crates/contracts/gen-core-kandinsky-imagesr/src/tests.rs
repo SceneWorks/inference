@@ -975,3 +975,40 @@ fn zero_overlap_tiled_run_has_no_zero_weight_black_seam() {
         "zero-overlap abutting tiles must not leave zero-weight dark seam pixels"
     );
 }
+
+#[test]
+fn small_positive_overlap_normalizes_tiny_positive_weights_without_darkening() {
+    let (mi, tr) = small_configs(1024);
+    // 1023x1023 at 2x with tile_size=1024 -> lq_tile=512, overlap=1/512 -> stride=511,
+    // tops/lefts = [0, 511] (output tile starts at 0 and 1022). At (1022, 1022), the
+    // accumulated Hanning weight is ~1.42e-9 (> 0.0, < 1e-6); normalizing by the actual
+    // positive sum preserves all-white output without darkening.
+    let mut req = make_request(1023, 1023, TargetSize::Scale(2.0));
+    req.kandinsky_imagesr = Some(gen_core::KandinskyImageSrOptions {
+        overlap: Some(1.0 / 512.0),
+        tile_size: Some(1024),
+        ..Default::default()
+    });
+    let plan = ImageSrPlan::from_request(&req, &mi, &tr).unwrap();
+    assert_eq!(plan.tops, vec![0, 511]);
+    assert_eq!(plan.lefts, vec![0, 511]);
+
+    let white = Image {
+        width: 1023,
+        height: 1023,
+        pixels: vec![255u8; 1023 * 1023 * 3],
+    };
+    let out = run_tiled_imagesr(
+        &white,
+        &plan,
+        &CancelFlag::new(),
+        &mut |_| {},
+        |tiles, _batch| Ok(tiles.to_vec()),
+    )
+    .expect("small-positive-overlap identity run succeeds");
+    assert_eq!((out.width, out.height), (2046, 2046));
+    assert!(
+        out.pixels.iter().all(|&b| b == 255),
+        "small positive overlap corner must normalize by actual positive weight without darkening"
+    );
+}

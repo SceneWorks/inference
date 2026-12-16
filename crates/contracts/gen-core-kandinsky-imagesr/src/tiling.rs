@@ -474,8 +474,10 @@ where
         return Err(Error::Canceled);
     }
 
-    // Divide by weights.max(1e-6), crop to exact scaled (orig_h * factor, orig_w * factor),
-    // and quantize via upstream `tensor_to_pil`: `(v * 255.0).clamp(0.0, 255.0) as u8`.
+    // Normalize by the actual positive accumulated weight (never clamping small positive sums
+    // like tiny-overlap Hanning corners up to 1e-6, which would darken valid pixels), crop to
+    // exact scaled (orig_h * factor, orig_w * factor), and quantize via upstream `tensor_to_pil`:
+    // `(v * 255.0).clamp(0.0, 255.0) as u8`.
     let out_h = plan.output.height as usize;
     let out_w = plan.output.width as usize;
     let mut pixels = vec![0u8; out_h * out_w * Image::CHANNELS];
@@ -483,11 +485,13 @@ where
         let canvas_row = y * out_canvas_w;
         let out_row = y * out_w;
         for x in 0..out_w {
-            let w = weights[canvas_row + x].max(1e-6);
-            let px_off = (out_row + x) * 3;
-            for c in 0..3 {
-                let v = accumulator[c * canvas_plane + canvas_row + x] / w;
-                pixels[px_off + c] = (v * 255.0).clamp(0.0, 255.0) as u8;
+            let w = weights[canvas_row + x];
+            if w > 0.0 {
+                let px_off = (out_row + x) * 3;
+                for c in 0..3 {
+                    let v = accumulator[c * canvas_plane + canvas_row + x] / w;
+                    pixels[px_off + c] = (v * 255.0).clamp(0.0, 255.0) as u8;
+                }
             }
         }
     }
