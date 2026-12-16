@@ -8,8 +8,8 @@ use mlx_gen::attention::{
 };
 use mlx_gen::{Error, Result};
 use mlx_rs::ops::{
-    add, concatenate_axis, divide, gt, logical_and, maximum, multiply, softmax_axis, subtract,
-    which,
+    add, concatenate_axis, exp, gt, logaddexp, logical_and, multiply, sigmoid, softmax_axis,
+    subtract, which,
 };
 use mlx_rs::{Array, Dtype};
 
@@ -123,46 +123,60 @@ fn narrow(array: &Array, axis: i32, range: &Range<usize>) -> Result<Array> {
     slice_axis(array, axis, range.start as i32, range.len() as i32)
 }
 
-/// Transfer mass within the scene and motion groups and keep an explicit unchanged
-/// result when either group underflows to zero.
+/// Transfer mass between the two groups. Normalize each group's conditional weights
+/// before multiplying by its values, so positive subnormal mass does not amplify a
+/// rounded probability-weighted sum or require a reciprocal of that mass.
 fn redistribute(
     scores: &Array,
     values: &Array,
     layout: &H3ProtectionAttentionLayout,
 ) -> Result<Array> {
-    let probs = softmax_axis(scores, -1, true)?;
-    let group = |range: &Range<usize>| -> Result<(Array, Array)> {
-        let p = narrow(&probs, 3, range)?;
-        let v = narrow(values, 2, range)?;
-        Ok((p.sum_axis(-1, true)?, p.matmul(&v)?))
+    let subset = |range: &Range<usize>| -> Result<(Array, Array)> {
+        Ok((narrow(scores, 3, range)?, narrow(values, 2, range)?))
     };
     let mut scene = [&layout.front_keys, &layout.trailing_keys]
         .into_iter()
         .flatten();
-    let (mut scene_mass, mut scene_value) = group(
+    let (mut scene_scores, mut scene_values) = subset(
         scene
             .next()
             .ok_or_else(|| Error::Msg("minimax-h3 protection: no scene keys".into()))?,
     )?;
     if let Some(range) = scene.next() {
-        let (mass, value) = group(range)?;
-        scene_mass = add(&scene_mass, &mass)?;
-        scene_value = add(&scene_value, &value)?;
+        let (extra_scores, extra_values) = subset(range)?;
+        scene_scores = concatenate_axis(&[scene_scores, extra_scores], 3)?;
+        scene_values = concatenate_axis(&[scene_values, extra_values], 2)?;
     }
-    let (motion_mass, motion_value) = group(&layout.motion_keys)?;
-    let weighted_scene = multiply(&scene_mass, Array::from_f32(layout.balance))?;
-    let combined = add(&weighted_scene, &motion_mass)?;
-    let floor = Array::from_f32(f32::MIN_POSITIVE);
-    let safe_combined = maximum(&combined, &floor)?;
-    let pool = add(&scene_mass, &motion_mass)?;
-    let updated_scene = multiply(&pool, &divide(&weighted_scene, &safe_combined)?)?;
-    let zero = Array::from_f32(0.0);
-    let nonzero_groups = logical_and(&gt(&scene_mass, &zero)?, &gt(&motion_mass, &zero)?)?;
-    let delta = subtract(&updated_scene, &scene_mass)?;
-    let conditional_scene = divide(&scene_value, &maximum(&scene_mass, &floor)?)?;
-    let conditional_motion = divide(&motion_value, &maximum(&motion_mass, &floor)?)?;
-    let correction = multiply(&delta, &subtract(&conditional_scene, &conditional_motion)?)?;
-    let ordinary = probs.matmul(values)?;
+    let (motion_scores, motion_values) = subset(&layout.motion_keys)?;
+    let full_norm = scores.logsumexp_axis(-1, true)?;
+    let scene_norm = scene_scores.logsumexp_axis(-1, true)?;
+    let motion_norm = motion_scores.logsumexp_axis(-1, true)?;
+    let mean_scene = softmax_axis(&scene_scores, -1, true)?.matmul(&scene_values)?;
+    let mean_motion = softmax_axis(&motion_scores, -1, true)?.matmul(&motion_values)?;
+    let ordinary = softmax_axis(scores, -1, true)?.matmul(values)?;
+
+    // Use the log-normalizers for odds. This retains a positive subnormal scene share
+    // even on a device that flushes exp(log_mass) to zero before applying a large balance.
+    let log_odds = subtract(&scene_norm, &motion_norm)?;
+    let original_share = sigmoid(&log_odds)?;
+    let shifted_share = sigmoid(&add(&log_odds, Array::from_f32(layout.balance.ln()))?)?;
+    let pool = exp(&subtract(
+        &logaddexp(&scene_norm, &motion_norm)?,
+        &full_norm,
+    )?)?;
+    let delta = multiply(&pool, &subtract(&shifted_share, &original_share)?)?;
+    let correction = multiply(&delta, &subtract(&mean_scene, &mean_motion)?)?;
     let updated = add(&ordinary, &correction)?;
+
+    // Round-to-nearest FP32 is zero at or below half of the smallest subnormal.
+    // Above this threshold either group's share can participate without flooring.
+    let log_half_min_subnormal = Array::from_f32(-150.0 * std::f32::consts::LN_2);
+    let nonzero_groups = logical_and(
+        &gt(&subtract(&scene_norm, &full_norm)?, &log_half_min_subnormal)?,
+        &gt(
+            &subtract(&motion_norm, &full_norm)?,
+            &log_half_min_subnormal,
+        )?,
+    )?;
     Ok(which(&nonzero_groups, &updated, &ordinary)?)
 }

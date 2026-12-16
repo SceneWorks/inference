@@ -37,7 +37,7 @@ use std::path::Path;
 
 use mlx_rs::{Array, Dtype};
 
-use crate::continuity::protection::ProtectedVideo;
+use crate::continuity::protection::{ProtectedVideo, ProtectionExecution};
 use crate::residency::DitBlockStream;
 use gen_core_h3::pruned_adaln::PruningIdentity;
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
@@ -604,7 +604,7 @@ struct ProtectionAttention<'a> {
     step: usize,
     first_target: usize,
     trailing_start: Option<usize>,
-    balanced_blocks: &'a std::cell::Cell<usize>,
+    applied: &'a std::cell::RefCell<ProtectionExecution>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -671,7 +671,7 @@ impl MiniMaxH3Dit {
             }
         }?;
         if let (Some(_), Some(scope)) = (scene, attention.protection) {
-            scope.balanced_blocks.set(scope.balanced_blocks.get() + 1);
+            scope.applied.borrow_mut().balanced_layers_by_step[scope.step].push(layer);
         }
         Ok(output)
     }
@@ -1227,18 +1227,33 @@ impl JointDit {
         Ok(())
     }
 
-    pub(crate) fn record_protection(&self) {
-        if let Some(protection) = &self.protected_video {
-            let applied = protection.applied.get();
+    pub(crate) fn record_protection(
+        &self,
+        carry: Option<&gen_core_h3::h3_continuity::H3CarryPlan>,
+    ) {
+        let reset = carry
+            .and_then(gen_core_h3::h3_continuity::H3CarryPlan::protection)
+            .is_some_and(gen_core_h3::h3_protection::H3ProtectionPlan::resets_scene);
+        let record = |applied: &ProtectionExecution| {
             mlx_gen::video_execution::policy(
                 "h3_scene_protection",
                 serde_json::json!({
-                    "front_evaluations": applied.front_evaluations,
-                    "trailing_evaluations": applied.trailing_evaluations,
-                    "noised_evaluations": applied.noised_evaluations,
-                    "balanced_blocks": protection.balanced_blocks.get(),
+                    "front_evaluations": applied.front_steps.len(),
+                    "trailing_evaluations": applied.trailing_steps.len(),
+                    "noised_evaluations": applied.noised_steps.len(),
+                    "balanced_blocks": applied.balanced_layers_by_step.iter().map(Vec::len).sum::<usize>(),
+                    "front_steps": applied.front_steps,
+                    "trailing_steps": applied.trailing_steps,
+                    "noised_steps": applied.noised_steps,
+                    "balanced_layers_by_step": applied.balanced_layers_by_step,
                 }),
             );
+        };
+        if let Some(protection) = &self.protected_video {
+            record(&protection.applied.borrow());
+        } else if reset {
+            // Reset affects captured lineage and deliberately does not alter model calls.
+            record(&ProtectionExecution::new(self.forwards));
         }
     }
 
@@ -1479,16 +1494,21 @@ impl JointVelocity for JointDit {
                     step: step.index,
                     first_target: layout.generated_video_rows()[0] as usize,
                     trailing_start: call.trailing_start,
-                    balanced_blocks: &protection.balanced_blocks,
+                    applied: &protection.applied,
                 }),
             },
         )?;
         if let Some((protection, call)) = protection {
-            let mut applied = protection.applied.get();
-            applied.front_evaluations += usize::from(call.front_applied);
-            applied.trailing_evaluations += usize::from(call.trailing_start.is_some());
-            applied.noised_evaluations += usize::from(call.context_noised);
-            protection.applied.set(applied);
+            let mut applied = protection.applied.borrow_mut();
+            if call.front_applied {
+                applied.front_steps.push(step.index);
+            }
+            if call.trailing_start.is_some() {
+                applied.trailing_steps.push(step.index);
+            }
+            if call.context_noised {
+                applied.noised_steps.push(step.index);
+            }
             return Ok((call.strip_trailing(video, &self.layout)?, audio));
         }
         Ok((video, audio))

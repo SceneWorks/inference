@@ -1,5 +1,7 @@
 //! Explicit paired real-weight scene-protection evidence on MLX.
 
+#![cfg(feature = "model-inference-proof")]
+
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -28,6 +30,9 @@ const CONTINUATION_PROMPT: &str =
     "The person in the red coat walks to the right, turns to look over one shoulder, and keeps speaking. The camera follows.";
 const REPEAT_PROMPT: &str =
     "The person in the red coat turns forward again and walks toward the doorway. The camera slowly pans closer as they speak.";
+
+const RESET_PROMPT: &str =
+    "The person leaves the doorway and crosses an outdoor stone courtyard. Daylight replaces the indoor lighting as the camera tracks sideways.";
 
 struct RenderedTake {
     state: H3CarryState,
@@ -58,6 +63,7 @@ struct Take<'a> {
     seed: u64,
     prompt: &'static str,
     from: Option<&'a RenderedTake>,
+    end: Option<&'a H3CarryState>,
     protection: Option<H3Protection>,
 }
 
@@ -73,8 +79,18 @@ impl Take<'_> {
                     regenerate_frames: REGENERATE,
                     audio_hold_frames: AUDIO_HOLD,
                 }),
-                capture: Some(capture(OVERLAP, OVERLAP, state)),
-                ..Default::default()
+                end: self.end.map(|end| H3EndAnchor {
+                    state: end.clone(),
+                    frames: OVERLAP,
+                    audio_hold_frames: 0,
+                }),
+                // A reset's unheld capstone at plane 24 lies outside the saved tail 25..37.
+                // Capture enough head context in this proof to compare its bits independently.
+                capture: Some(capture(
+                    OVERLAP,
+                    if self.end.is_some() { 107 } else { OVERLAP },
+                    state,
+                )),
             },
         );
         request.extensions.h3_mut().protection = self.protection.clone().map(Box::new);
@@ -114,24 +130,38 @@ impl Take<'_> {
         };
         let observed = &observed.expect("protection reached the provider")["value"];
         let steps = STEPS as usize;
-        assert_eq!(
-            observed["front_evaluations"],
-            steps - config.front.unwrap().start_step
-        );
-        assert_eq!(
-            observed["trailing_evaluations"],
-            steps - config.trailing.unwrap().start_step
-        );
-        assert_eq!(
-            observed["noised_evaluations"],
-            if config.context_noise > 0.0 { steps } else { 0 }
-        );
+        let front: Vec<_> = config
+            .front
+            .into_iter()
+            .flat_map(|anchor| anchor.start_step..steps)
+            .collect();
+        let trailing: Vec<_> = config
+            .trailing
+            .into_iter()
+            .flat_map(|anchor| anchor.start_step..steps)
+            .collect();
+        let noised: Vec<_> = (0..steps).filter(|_| config.context_noise > 0.0).collect();
+        let balanced: Vec<_> = (0..steps)
+            .map(|step| {
+                config
+                    .attention
+                    .as_ref()
+                    .filter(|a| {
+                        a.balance != 1.0 && (front.contains(&step) || trailing.contains(&step))
+                    })
+                    .map_or_else(Vec::new, |a| a.blocks.clone())
+            })
+            .collect();
+        assert_eq!(observed["front_steps"], json!(front));
+        assert_eq!(observed["trailing_steps"], json!(trailing));
+        assert_eq!(observed["noised_steps"], json!(noised));
+        assert_eq!(observed["balanced_layers_by_step"], json!(balanced));
+        assert_eq!(observed["front_evaluations"], front.len());
+        assert_eq!(observed["trailing_evaluations"], trailing.len());
+        assert_eq!(observed["noised_evaluations"], noised.len());
         assert_eq!(
             observed["balanced_blocks"],
-            config
-                .attention
-                .as_ref()
-                .map_or(0, |a| a.blocks.len() * steps)
+            balanced.iter().map(Vec::len).sum::<usize>()
         );
         observed.clone()
     }
@@ -155,7 +185,12 @@ fn assert_restored(req: &GenerationRequest, source: &H3CarryState, child: &H3Car
         &source.video_tail()[values(&span.source)],
         &child.video_head().expect("captured child head")[values(&span.target)],
     ));
-    assert!(same_bits(source.scene_origin(), child.scene_origin()));
+    if plan
+        .protection()
+        .is_none_or(|protection| !protection.resets_scene())
+    {
+        assert!(same_bits(source.scene_origin(), child.scene_origin()));
+    }
     let audio = plan.audio_hold().expect("audio hold");
     for channel in 0..2 {
         assert!(same_bits(
@@ -265,6 +300,7 @@ fn verify_protection_validation(
         seed: 7533,
         prompt: CONTINUATION_PROMPT,
         from: Some(protected),
+        end: None,
         protection: Some(protection(0.15, true)),
     };
     let mut sparse = case.request(&capture);
@@ -337,7 +373,6 @@ fn h3_native_protection_real() {
         mlx_rs::DeviceType::Gpu,
     ));
     crate::model_inference_device::record_model_inference_device();
-    #[cfg(feature = "model-inference-proof")]
     assert_explicit_attention();
 
     let parent = render(
@@ -347,6 +382,7 @@ fn h3_native_protection_real() {
             seed: 7532,
             prompt: PARENT_PROMPT,
             from: None,
+            end: None,
             protection: None,
         },
         None,
@@ -361,6 +397,7 @@ fn h3_native_protection_real() {
                 seed: 7533,
                 prompt: CONTINUATION_PROMPT,
                 from: Some(&parent),
+                end: None,
                 protection,
             },
             Some(origin),
@@ -389,6 +426,7 @@ fn h3_native_protection_real() {
             seed: 7534,
             prompt: REPEAT_PROMPT,
             from: Some(&protected),
+            end: None,
             protection: Some(protection(0.15, true)),
         },
         Some(origin),
@@ -398,24 +436,65 @@ fn h3_native_protection_real() {
         repeated.state.scene_tail().expect("inherited scene tail"),
         parent.state.last_video_plane(),
     ));
+    let reset = render(
+        generator.as_ref(),
+        Take {
+            name: "reset",
+            seed: 7535,
+            prompt: RESET_PROMPT,
+            from: Some(&repeated),
+            end: Some(&parent.state),
+            protection: Some(H3Protection {
+                scene: H3SceneSource::Reset,
+                ..Default::default()
+            }),
+        },
+        Some(origin),
+        &output,
+    );
+    assert_eq!(reset.state.metadata().start_frame, 255);
+    let stride = reset.state.scene_origin().len();
+    let head = reset
+        .state
+        .video_head()
+        .expect("capture reset's new planes");
+    assert!(same_bits(
+        reset.state.scene_origin(),
+        &head[7 * stride..8 * stride]
+    ));
+    assert!(!same_bits(
+        reset.state.scene_origin(),
+        repeated.state.scene_origin()
+    ));
+    assert!(same_bits(
+        reset.state.scene_tail().unwrap(),
+        &head[24 * stride..25 * stride]
+    ));
+    assert!(same_bits(
+        reset.state.video_tail(),
+        parent.state.video_head().unwrap()
+    ));
+    assert_eq!(reset.state.metadata().scene.as_ref().unwrap().source, None);
+    let mut reset_receipt = reset.receipt;
+    reset_receipt["scene_reset_verified"] = json!(true);
     let mut takes = Vec::with_capacity(6);
-    let mut samples = Vec::with_capacity(6);
+    let mut samples = Vec::with_capacity(7);
     for take in [parent, control, anchor, noise, protected, repeated] {
         takes.push(take.receipt);
         samples.push(take.preview);
     }
+    samples.push(reset.preview);
     write_contact_sheet(&output.join("protection_contact_sheet.png"), &samples).unwrap();
     let receipt = json!({
         "schema_version": 1, "backend": "mlx",
         "width": WIDTH, "height": HEIGHT, "frames": FRAMES, "fps": 24, "steps": STEPS,
-        "overlap_frames": OVERLAP, "regenerate_frames": REGENERATE, "takes": takes,
+        "overlap_frames": OVERLAP, "regenerate_frames": REGENERATE, "takes": takes, "reset": reset_receipt,
     });
     fs::write(
         output.join("protection_receipt.json"),
         serde_json::to_vec_pretty(&receipt).unwrap(),
     )
     .unwrap();
-    #[cfg(feature = "model-inference-proof")]
     spec.source_inventory()
         .expect("pinned proof inputs")
         .verify_unchanged()
@@ -424,7 +503,6 @@ fn h3_native_protection_real() {
 }
 
 /// The explicit probability oracle runs only on the proof's selected Metal stream.
-#[cfg(feature = "model-inference-proof")]
 fn assert_explicit_attention() {
     use gen_core_h3::h3_protection::{redistribute_probabilities, H3ProtectionAttentionLayout};
     use mlx_gen::attention::{
@@ -537,12 +615,59 @@ fn assert_explicit_attention() {
         attend_scene_protection_for_proof(&q, &k, &v, 1.0, &zero_motion, bounded).unwrap();
     let base = base.as_slice::<f32>();
     let protected = protected.as_slice::<f32>();
-    for query in zero_motion.queries {
+    for query in zero_motion.queries.clone() {
         let offset = query * HEAD_DIM;
         assert_eq!(&base[offset + 1..offset + 3], &[0.0, 0.0]);
         assert!(base[offset] > 0.0 && base[offset + 5] > 0.0);
         for feature in 0..HEAD_DIM {
             assert!((base[offset + feature] - protected[offset + feature]).abs() <= 1.0e-6);
+        }
+    }
+
+    // A positive subnormal motion share is distinct from zero. With zero scene odds it
+    // receives the whole scene+motion share, split equally between these tied keys.
+    let dim = [1, 1, 6, HEAD_DIM as i32];
+    keys[HEAD_DIM] = -100.0;
+    keys[2 * HEAD_DIM] = -100.0;
+    let tiny = (-100.0_f64).exp();
+    assert!(((tiny / (4.0 + 2.0 * tiny)) as f32).is_subnormal());
+    let k = Array::from_slice(&keys, &dim);
+    let shifted =
+        attend_scene_protection_for_proof(&q, &k, &v, 1.0, &zero_motion, bounded).unwrap();
+    let shifted = shifted.as_slice::<f32>();
+    for query in zero_motion.queries.clone() {
+        let offset = query * HEAD_DIM;
+        let expected = [0.0, 0.25, 0.25, 0.25, 0.25, 0.0];
+        for (got, wanted) in shifted[offset..offset + 6].iter().zip(expected) {
+            assert!(
+                (*got - wanted).abs() <= 1.0e-6,
+                "subnormal motion mass: {got} vs {wanted}"
+            );
+        }
+    }
+
+    // Amplifying a positive subnormal scene makes its odds observable without flooring.
+    keys.fill(0.0);
+    keys[0] = -100.0;
+    keys[5 * HEAD_DIM] = -100.0;
+    let k = Array::from_slice(&keys, &dim);
+    zero_motion.balance = f32::MAX;
+    let shifted =
+        attend_scene_protection_for_proof(&q, &k, &v, 1.0, &zero_motion, bounded).unwrap();
+    let shifted = shifted.as_slice::<f32>();
+    let pooled = (2.0 + 2.0 * tiny) / (4.0 + 2.0 * tiny);
+    let odds = tiny * f64::from(f32::MAX);
+    let scene = (pooled * odds / (1.0 + odds) / 2.0) as f32;
+    let motion = (pooled / (1.0 + odds) / 2.0) as f32;
+    assert!(scene > 1.0e-6);
+    for query in zero_motion.queries {
+        let offset = query * HEAD_DIM;
+        let expected = [scene, motion, motion, 0.25, 0.25, scene];
+        for (got, wanted) in shifted[offset..offset + 6].iter().zip(expected) {
+            assert!(
+                (*got - wanted).abs() <= 1.0e-6,
+                "subnormal scene mass: {got} vs {wanted}"
+            );
         }
     }
 }
