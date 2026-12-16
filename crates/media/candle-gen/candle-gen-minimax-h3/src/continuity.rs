@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use candle_gen::candle_core::{Device, Tensor};
 use candle_gen::{CandleError, Result};
-use gen_core_h3::h3_continuity::{H3CarryPlan, H3CarrySpan};
+use gen_core_h3::h3_continuity::{H3CarryPlan, H3CarryPublication, H3CarrySpan, H3CarryWeightSeal};
 
 use crate::audio_config::{AUDIO_LATENT_CHANNELS, AUDIO_OUTPUT_CHANNELS};
 use crate::denoise::PackedLayout;
@@ -12,6 +12,8 @@ use crate::drivers::CandleH3AvState;
 
 pub(crate) struct RenderContinuity {
     pub(crate) plan: H3CarryPlan,
+    pub(crate) weights: H3CarryWeightSeal,
+    pub(crate) device_bytes: u64,
     captured: Option<CapturedRows>,
 }
 
@@ -24,9 +26,11 @@ struct CapturedRows {
 }
 
 impl RenderContinuity {
-    pub(crate) fn new(plan: H3CarryPlan) -> Self {
+    pub(crate) fn new(plan: H3CarryPlan, weights: H3CarryWeightSeal, device_bytes: u64) -> Self {
         Self {
             plan,
+            weights,
+            device_bytes,
             captured: None,
         }
     }
@@ -80,21 +84,22 @@ impl RenderContinuity {
         Ok(())
     }
 
-    pub(crate) fn publish(self) -> Result<()> {
+    pub(crate) fn into_publication(self) -> Result<Option<H3CarryPublication>> {
         if let Some(rows) = self.captured {
-            self.plan.publish(
+            return Ok(Some(self.plan.build_publication(
                 rows.origin,
                 rows.video_tail,
                 rows.audio_tail,
                 rows.video_head,
                 rows.audio_head,
-            )?;
-        } else if self.plan.capture_layout().is_some() {
+            )?));
+        }
+        if self.plan.capture_layout().is_some() {
             return Err(CandleError::Msg(
                 "minimax-h3: requested continuity capture was not prepared".into(),
             ));
         }
-        Ok(())
+        Ok(None)
     }
 }
 

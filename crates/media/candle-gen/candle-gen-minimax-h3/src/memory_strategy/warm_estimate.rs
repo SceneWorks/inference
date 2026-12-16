@@ -90,6 +90,7 @@ pub fn video_warm_estimate(
     dit_hidden: u64,
     req: &GenerationRequest,
     evaluations: usize,
+    continuity_device_bytes: u64,
 ) -> candle_gen::gen_core::Result<VideoWarmEstimate> {
     let native = contract
         .phase_facts
@@ -199,7 +200,13 @@ pub fn video_warm_estimate(
     let sampler = mul(mul(rows.packed, dit_hidden)?, f32_bytes * 2)?;
     let overlay = contract.asset_facts.overlay_bytes;
     // SW-6059: the step curve's blurred rows, mixed prefix and per-step video-row copy.
-    let denoise = add_all([dit_peak, overlay, sampler, workspace.step_curve_bytes])?;
+    let denoise = add_all([
+        dit_peak,
+        overlay,
+        sampler,
+        workspace.step_curve_bytes,
+        continuity_device_bytes,
+    ])?;
 
     let phases = PhaseBytes {
         conditioning_work: te_work,
@@ -448,7 +455,9 @@ mod tests {
             frames: Some(124),
             ..Default::default()
         };
-        assert!(video_warm_estimate(&contract, Path::new("/nonexistent"), 5120, &req, 50).is_err());
+        assert!(
+            video_warm_estimate(&contract, Path::new("/nonexistent"), 5120, &req, 50, 0).is_err()
+        );
     }
 
     /// **Header-derived per-tier peaks on a real snapshot** — reads safetensors headers and
@@ -537,9 +546,15 @@ mod tests {
                         conditioning: conditioning.clone(),
                         ..Default::default()
                     };
-                    let e =
-                        video_warm_estimate(&contract, &te_dir, cfg.hidden_size as u64, &req, 50)
-                            .unwrap();
+                    let e = video_warm_estimate(
+                        &contract,
+                        &te_dir,
+                        cfg.hidden_size as u64,
+                        &req,
+                        50,
+                        0,
+                    )
+                    .unwrap();
                     let w = e.weights;
                     let gb = |b: u64| b as f64 / 1e9;
                     println!(
