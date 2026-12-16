@@ -214,18 +214,30 @@ fn h3_candle_paired_latent_continuity_real() {
         .as_mut()
         .unwrap()
         .overlap_frames -= 1;
-    assert!(generator
-        .generate(&malformed, &mut |_| panic!(
-            "malformed request started execution"
-        ))
-        .is_err());
+    let invalid_overlap = generator
+        .generate(&malformed, &mut |_| {
+            panic!("malformed request started execution")
+        })
+        .unwrap_err();
+    assert!(
+        invalid_overlap
+            .to_string()
+            .contains("overlap must be 17n + 5"),
+        "{invalid_overlap}"
+    );
     let mut incompatible = child.clone();
     incompatible.width += SPATIAL_STRIDE;
-    assert!(generator
-        .generate(&incompatible, &mut |_| panic!(
-            "incompatible request started execution"
-        ))
-        .is_err());
+    let invalid_geometry = generator
+        .generate(&incompatible, &mut |_| {
+            panic!("incompatible request started execution")
+        })
+        .unwrap_err();
+    assert!(
+        invalid_geometry
+            .to_string()
+            .contains("packed latent geometry is incompatible"),
+        "{invalid_geometry}"
+    );
     assert!(
         child_output.lock().unwrap().is_none(),
         "refusals must publish no state"
@@ -263,10 +275,16 @@ fn h3_candle_paired_latent_continuity_real() {
         &child_head[rows(overlap.target.clone())],
         &restored.video_tail()[rows(overlap.source.clone())],
     );
-    assert_ne!(
-        &child_head[overlap.target.end * stride..],
-        &restored.video_tail()[overlap.source.end * stride..],
-        "regenerated overlap must differ from the previous take",
+    let redrawn = &child_head[overlap.target.end * stride..];
+    let previous = &restored.video_tail()[overlap.source.end * stride..];
+    assert_eq!(redrawn.len(), REDRAW / 17 * 5 * stride);
+    assert_eq!(redrawn.len(), previous.len());
+    assert!(
+        redrawn
+            .iter()
+            .zip(previous)
+            .any(|(a, b)| a.to_bits() != b.to_bits()),
+        "regenerated overlap must differ from the previous take"
     );
     let end = plan.end_video_hold().unwrap();
     assert_eq!(end.target.len(), 2);
@@ -279,9 +297,8 @@ fn h3_candle_paired_latent_continuity_real() {
     assert_eq!(child_state.metadata().end_anchor, Some(restored.digest()));
     assert_eq!(child_state.metadata().sampling.seed, CHILD_SEED);
     assert_eq!(child_state.metadata().sampling.steps, STEPS as usize);
-    assert_ne!(
-        child_state.audio_head(),
-        restored.audio_tail(),
+    assert!(
+        child_state.audio_head().unwrap() != restored.audio_tail().unwrap(),
         "audio was independently generated"
     );
     let parent_pcm = parent_audio.samples.len() / usize::from(parent_audio.channels);
