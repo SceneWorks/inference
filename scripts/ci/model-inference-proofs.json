@@ -145078,6 +145078,60 @@
     "package": "candle-gen-z-image",
     "target": "candle_gen_z_image",
     "target_kind": "lib",
+    "fqn": "control::tests::control_pag_perturbs_only_conditional_main_layers_and_scale_zero_is_bit_identical",
+    "source": "crates/media/candle-gen/candle-gen-z-image/src/control.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_z_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic tiny Z-Image VACE control transformer (2 main layers, 2 refiner layers, dim 128, random VarMap weights): PAG on the control route vs the plain control forward, with and without CFG; crates/media/candle-gen/candle-gen-z-image/src/control.rs::control::tests::control_pag_perturbs_only_conditional_main_layers_and_scale_zero_is_bit_identical",
+    "configuration_source": "crates/media/candle-gen/candle-gen-z-image/src/control.rs::control::tests::control_pag_perturbs_only_conditional_main_layers_and_scale_zero_is_bit_identical",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-z-image/src/control.rs::control::tests::control_pag_perturbs_only_conditional_main_layers_and_scale_zero_is_bit_identical/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Complete original assertions: PAG off (none, zero scale, inactive step) bit-identical to the plain control forward, active-step PAG equal to eps + scale*(v_cond - v_perturbed) with and without CFG, and the perturbed pass keeping the control hints; no early-return or missing-body acceptance"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-z-image/src/control.rs::control::tests::control_pag_perturbs_only_conditional_main_layers_and_scale_zero_is_bit_identical",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-z-image",
+    "target": "candle_gen_z_image",
+    "target_kind": "lib",
     "fqn": "control_validate::real_weight_control",
     "source": "crates/media/candle-gen/candle-gen-z-image/src/control_validate.rs",
     "cargo_target_metadata": {

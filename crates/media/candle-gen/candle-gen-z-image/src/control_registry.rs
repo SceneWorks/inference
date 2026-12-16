@@ -104,25 +104,32 @@ impl Generator for ZImageControlGenerator {
         Ok(())
     }
 
+    /// The control report, PAG receipt included. `generate_with_execution_report` reaches this
+    /// through `capture_with`, so the trait default (a bare report rebuilt from `generate`'s
+    /// output) would drop the receipt from every unplanned control render.
+    fn generate_with_report(
+        &self,
+        request: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if request.features.chained_denoise_passes.is_some() {
+            if let Some(plan) = self.compile_control_plan(request)? {
+                return self.generate_planned_inner(request, &plan, None, None, on_progress);
+            }
+        }
+        self.generate_with_optional_run(request, None, on_progress)
+    }
+
     fn generate(
         &self,
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        if request.features.chained_denoise_passes.is_some() {
-            if let Some(plan) = self.compile_control_plan(request)? {
-                return self
-                    .generate_planned_inner(request, &plan, None, None, on_progress)?
-                    .output
-                    .ok_or_else(|| {
-                        gen_core::Error::Msg(format!(
-                            "{}: planned generator returned no output",
-                            self.descriptor.id
-                        ))
-                    });
-            }
-        }
-        self.generate_with_optional_run(request, None, on_progress)
+        self.generate_with_report(request, on_progress)?
+            .output
+            .ok_or_else(|| {
+                gen_core::Error::Msg(format!("{}: produced no output", self.descriptor.id))
+            })
     }
 }
 
@@ -143,9 +150,12 @@ impl ZImageControlGenerator {
         request: &GenerationRequest,
         run: Option<&gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<GenerationOutput> {
+    ) -> gen_core::Result<gen_core::GenerationReport> {
         self.validate(request)?;
         let (skeleton, cond_scale) = extract_control(request, self.descriptor.id)?;
+        // The top-level or MOSS-scoped PAG config (a conflict is a typed refusal); the model
+        // resolves it against the same capability this route's descriptor advertises.
+        let pag = request.effective_pag()?.cloned();
         let default_steps = if self.base {
             BASE_DEFAULT_STEPS
         } else {
@@ -162,6 +172,10 @@ impl ZImageControlGenerator {
             run.begin_rendering()?;
         }
         let mut images = Vec::with_capacity(request.count as usize);
+        // The PAG receipt of the denoise that ran; every image of the request shares it (only the
+        // seed differs). A planned run denoises the plan's spans over the same schedule, so the
+        // model's step count is the plan's. The route declares no NAG.
+        let mut pag_receipt = None;
         for idx in 0..request.count {
             if let Some(run) = run {
                 run.reset_image_denoise_phases();
@@ -182,12 +196,16 @@ impl ZImageControlGenerator {
                 memory: request.memory.unwrap_or_default(),
                 cancel: request.cancel.clone(),
                 preview: request.preview.clone(),
+                pag: pag.clone(),
             };
-            images.push(
-                self.model
-                    .generate_with_run(&control_req, skeleton, run, on_progress)
-                    .map_err(gen_core::Error::from)?,
-            );
+            let (image, image_pag) = self
+                .model
+                .generate_with_run(&control_req, skeleton, run, on_progress)
+                .map_err(gen_core::Error::from)?;
+            images.push(image);
+            if pag_receipt.is_none() {
+                pag_receipt = image_pag;
+            }
             if let Some(run) = run {
                 run.finish_image_denoise_phases()?;
             }
@@ -195,7 +213,10 @@ impl ZImageControlGenerator {
         if let Some(run) = run {
             run.finish_rendering();
         }
-        Ok(GenerationOutput::Images(images))
+        Ok(gen_core::GenerationReport {
+            pag: pag_receipt,
+            ..gen_core::GenerationReport::from_output(GenerationOutput::Images(images))
+        })
     }
 
     fn generate_planned_inner(
@@ -235,7 +256,6 @@ impl ZImageControlGenerator {
             req
         };
         self.generate_with_optional_run(effective_req, Some(&run), on_progress)
-            .map(gen_core::GenerationReport::from_output)
     }
 }
 
