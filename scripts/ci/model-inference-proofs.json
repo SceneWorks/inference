@@ -83057,7 +83057,6 @@
     "execution_role": "direct",
     "backend": "candle-cuda",
     "expected_devices": [
-      "candle-cpu",
       "candle-cuda"
     ],
     "cargo_features": [
@@ -83141,7 +83140,7 @@
       ]
     },
     "required_cuda_physical_index": 0,
-    "device_witness": "Successful learned tensor boundaries on the registered CUDA card and any registered host-side text gather."
+    "device_witness": "Successful learned tensor boundaries on the registered CUDA card. The pinned affine Q8 token table selects packed bytes on the host, then dequantizes and gathers the output rows on the CUDA index device."
   },
   {
     "package": "candle-gen-minimax-h3",

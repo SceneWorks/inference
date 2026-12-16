@@ -36,6 +36,21 @@ def row():
 
 
 class FeatureConfigurations(unittest.TestCase):
+    def test_h3_pinned_affine_q8_continuity_requires_exact_cuda_witnesses(self):
+        # This registered fixture's packed host row copies precede learned CUDA dequant/gather.
+        registry = json.loads(proof.REGISTRY_PATH.read_text(encoding='utf-8'))
+        selection = proof.H3_CONTINUITY_PROOFS['candle-cuda']
+        case = next(case for case in registry if proof.identity(case) == selection)
+        selected, = proof.select((case,), selection, 'candle-cuda')
+        witness = 'MODEL_INFERENCE_DEVICE ' + selected['fqn'] + ' '
+        complete = ('MODEL_INFERENCE_BODY_COMPLETED ' + selected['fqn'] + '\n'
+                    'test result: ok. 1 passed; 0 failed; 0 ignored;\n')
+        self.assertEqual(proof.verify_execution(selected, witness + 'candle-cuda\n' + complete)
+                         ['actual_devices'], ['candle-cuda'])
+        for devices in ((), ('candle-cpu',), ('candle-cuda', 'candle-cpu')):
+            with self.subTest(devices=devices), self.assertRaises(ValueError):
+                proof.verify_execution(selected, ''.join(witness + device + '\n' for device in devices) + complete)
+
     def test_flux3_cpu_oracles_require_the_completed_exact_child(self):
         # Real registrations, synthetic protocol text only: never invoke a native test.
         registry = json.loads((ROOT / 'scripts/ci/model-inference-proofs.json').read_text(encoding='utf-8'))
