@@ -138,7 +138,7 @@ pub(crate) struct HeldRows {
 impl HeldRows {
     pub(crate) fn new(
         plan: &H3CarryPlan,
-        layout: &PackedLayout,
+        layout: &mut PackedLayout,
         initial_video: &Tensor,
     ) -> Result<Self> {
         let mut video = Vec::new();
@@ -205,6 +205,10 @@ impl HeldRows {
                 )?);
             }
         }
+        layout.mark_clean_holds(
+            video.iter().map(|rows| rows.target.clone()),
+            audio.iter().map(|rows| rows.target.clone()),
+        )?;
         Ok(Self { video, audio })
     }
 

@@ -1658,7 +1658,7 @@ impl MiniMaxH3 {
             }
         };
         debug_assert_eq!(patch, prepared.dit().config().patch_size);
-        let layout = if anchors.is_empty() {
+        let mut layout = if anchors.is_empty() {
             t2va_layout(&geometry, context.dims()[1], patch, &self.device)?
         } else {
             fl2va_layout(&geometry, &text_tags, &anchors, patch, &self.device)?
@@ -1667,6 +1667,10 @@ impl MiniMaxH3 {
         let (video_rows, audio_rows) = initial_latents(&geometry, patch, seed, &self.device)?;
         // The anchors LEAD the video row stream; the scheduler then writes only the tail.
         let video_rows = prepend_condition_rows(&layout, condition_rows.as_ref(), &video_rows)?;
+        let held = continuity
+            .as_ref()
+            .map(|c| crate::continuity::HeldRows::new(&c.plan, &mut layout, &video_rows))
+            .transpose()?;
         let mut model = JointDit::from_prepared(prepared, layout.clone(), &context)?;
         // Per-layer (and, on the budgeted fallback, per-attention-chunk) cancellation: a forward
         // over a long packed sequence is minutes, far too coarse for a step-boundary check alone.
@@ -1726,6 +1730,7 @@ impl MiniMaxH3 {
             &mut on_step,
             h3_terminal_telemetry
                 .then_some(&mut observe_step as &mut dyn FnMut(usize, std::time::Duration)),
+            held,
             continuity.as_mut(),
         )?;
         phase.done();
@@ -2291,7 +2296,7 @@ impl MiniMaxH3 {
             }
         };
         debug_assert_eq!(patch, prepared.dit().config().patch_size);
-        let layout = composed_layout(
+        let mut layout = composed_layout(
             geometry,
             &text_tags,
             &anchor_geometries,
@@ -2305,6 +2310,10 @@ impl MiniMaxH3 {
         let video_rows = prepend_condition_rows(&layout, condition_video.as_ref(), &video_rows)?;
         let audio_rows =
             prepend_condition_audio_rows(&layout, condition_audio.as_ref(), &audio_rows)?;
+        let held = continuity
+            .as_ref()
+            .map(|c| crate::continuity::HeldRows::new(&c.plan, &mut layout, &video_rows))
+            .transpose()?;
         let mut model = JointDit::from_prepared(prepared, layout.clone(), &context)?;
         // Per-layer (and, on the budgeted fallback, per-attention-chunk) cancellation: a forward
         // over a long packed sequence is minutes, far too coarse for a step-boundary check alone.
@@ -2367,6 +2376,7 @@ impl MiniMaxH3 {
             &mut on_step,
             h3_terminal_telemetry
                 .then_some(&mut observe_step as &mut dyn FnMut(usize, std::time::Duration)),
+            held,
             continuity,
         )?;
         phase.done();
@@ -3008,11 +3018,11 @@ impl MiniMaxH3 {
             geometry.height,
             geometry.joint.num_frames as u32,
         )?;
-        if !req
+        if req
             .extensions
             .h3
             .as_ref()
-            .is_some_and(|h3| h3.continuity.is_some())
+            .is_none_or(|h3| h3.continuity.is_none())
         {
             return Ok(None);
         }
