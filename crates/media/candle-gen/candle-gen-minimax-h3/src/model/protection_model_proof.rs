@@ -7,7 +7,8 @@ use std::time::Instant;
 use candle_gen::lock_recover;
 use gen_core::generator::{ExecutionFact, ExecutionIdentity};
 use gen_core::h3_continuity::{
-    H3CarryCapture, H3CarryInput, H3CarrySink, H3CarryState, H3Continuity,
+    clock_boundary, H3CarryCapture, H3CarryInput, H3CarrySink, H3CarryState, H3Continuity,
+    H3EndAnchor,
 };
 use gen_core::h3_protection::{
     H3Protection, H3ProtectionAttention, H3SceneAnchor, H3SceneFrame, H3SceneSource,
@@ -37,6 +38,9 @@ const CHILD_PROMPT: &str =
     "The person in the red coat walks to the right, turns to look over one shoulder, and keeps speaking. The camera follows.";
 const REPEAT_PROMPT: &str =
     "The person in the red coat turns forward again and walks toward the doorway. The camera slowly pans closer as they speak.";
+
+const RESET_PROMPT: &str =
+    "The camera enters a cool, blue-lit room where a second person stands by the window and begins to speak.";
 
 struct RenderedTake {
     state: H3CarryState,
@@ -142,25 +146,26 @@ impl Take<'_> {
         assert_eq!(observed[0]["repetitions"], 1);
         let observed = &observed[0]["value"];
         let steps = STEPS as usize;
-        assert_eq!(
-            observed["front_evaluations"],
-            steps - config.front.unwrap().start_step
-        );
-        assert_eq!(
-            observed["trailing_evaluations"],
-            steps - config.trailing.unwrap().start_step
-        );
-        assert_eq!(
-            observed["noised_evaluations"],
-            if config.context_noise > 0.0 { steps } else { 0 }
-        );
-        assert_eq!(
-            observed["balanced_blocks"],
-            config
-                .attention
-                .as_ref()
-                .map_or(0, |a| a.blocks.len() * steps)
-        );
+        let anchor_steps = |anchor: Option<H3SceneAnchor>| -> Vec<usize> {
+            anchor.map_or_else(Vec::new, |anchor| (anchor.start_step..steps).collect())
+        };
+        let front = anchor_steps(config.front);
+        let trailing = anchor_steps(config.trailing);
+        let noise: Vec<_> = if config.context_noise > 0.0 {
+            (0..steps).collect()
+        } else {
+            Vec::new()
+        };
+        let blocks = config.attention.as_ref().map_or(&[][..], |a| &a.blocks);
+        let balanced = vec![blocks; steps];
+        assert_eq!(observed["front_steps"], json!(front));
+        assert_eq!(observed["trailing_steps"], json!(trailing));
+        assert_eq!(observed["noised_steps"], json!(noise));
+        assert_eq!(observed["balanced_layers_by_step"], json!(balanced));
+        assert_eq!(observed["front_evaluations"], front.len());
+        assert_eq!(observed["trailing_evaluations"], trailing.len());
+        assert_eq!(observed["noised_evaluations"], noise.len());
+        assert_eq!(observed["balanced_blocks"], blocks.len() * steps);
         observed.clone()
     }
 }
@@ -203,8 +208,6 @@ fn assert_restored(
         &source.video_tail()[video(&hold.source)],
         &child.video_head().expect("captured child head")[video(&hold.target)],
     ));
-    assert!(same_bits(source.scene_origin(), child.scene_origin()));
-
     let audio = plan.audio_hold().expect("independent audio hold");
     assert!(!audio.target.is_empty());
     let source_rows = source.audio_tail().expect("captured source soundtrack");
@@ -288,6 +291,13 @@ fn render(
     if let Some(source) = take.source {
         assert_eq!(state.metadata().parent, Some(source.state.digest()));
         assert_restored(&carry.plan, &source.state, &state);
+        let reset = take
+            .protection
+            .as_ref()
+            .is_some_and(|p| p.scene == H3SceneSource::Reset);
+        if !reset {
+            assert!(same_bits(source.state.scene_origin(), state.scene_origin()));
+        }
     }
     if matches!(take.name, "control" | "protected") {
         write_float_wav(&output.join(format!("{}.wav", take.name)), &audio).unwrap();
@@ -411,6 +421,113 @@ fn required_path(key: &str) -> PathBuf {
         .into()
 }
 
+fn assert_bf16_attention(device: &candle_gen::candle_core::Device) {
+    use candle_gen::attention::AttentionBudget;
+    use candle_gen::candle_core::{DType, Tensor};
+    use gen_core_h3::h3_protection::{redistribute_probabilities, H3ProtectionAttentionLayout};
+
+    const HEADS: usize = 2;
+    const ROWS: usize = 6;
+    const DIM: usize = 64;
+    const SCALE: f32 = 0.125;
+    let data: Vec<_> = (0..HEADS * ROWS * DIM)
+        .map(|index| (index % 13) as f32 / 10.0 - 0.6)
+        .collect();
+    let values: Vec<_> = (0..HEADS * ROWS * DIM)
+        .map(|index| (index % 7) as f32 / 7.0)
+        .collect();
+    let upload = |values: &[f32]| {
+        Tensor::from_slice(values, (1, HEADS, ROWS, DIM), device)
+            .unwrap()
+            .to_dtype(DType::BF16)
+            .unwrap()
+    };
+    let flat = |rows: &Tensor| {
+        rows.to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+    };
+    let q = upload(&data);
+    let v = upload(&values);
+    let q_values = flat(&q);
+    let v_values = flat(&v);
+    let attend = |queries: &Tensor| {
+        crate::nn::sdpa_planned(queries, &q, &v, f64::from(SCALE), None).unwrap()
+    };
+
+    // One query fits per exact score chunk on these two heads.
+    crate::nn::with_attention_budget(AttentionBudget::from_score_elements(12, true), || {
+        let base = flat(&attend(&q));
+        let prefix = flat(&attend(&q.narrow(2, 0, 3).unwrap()));
+        let suffix = flat(&attend(&q.narrow(2, 5, 1).unwrap()));
+        for balance in [0.0, 1.0, 10.0] {
+            let layout = H3ProtectionAttentionLayout {
+                queries: 3..5,
+                front_keys: Some(0..1),
+                motion_keys: 1..3,
+                trailing_keys: Some(5..6),
+                balance,
+            };
+            let actual = flat(
+                &crate::protection::attention(&q, &q, &v, f64::from(SCALE), &layout, None).unwrap(),
+            );
+            if balance == 1.0 {
+                assert!(same_bits(&base, &actual));
+                continue;
+            }
+            for head in 0..HEADS {
+                let offset = head * ROWS * DIM;
+                assert!(same_bits(
+                    &actual[offset..offset + 3 * DIM],
+                    &prefix[head * 3 * DIM..(head + 1) * 3 * DIM],
+                ));
+                assert!(same_bits(
+                    &actual[offset + 5 * DIM..offset + ROWS * DIM],
+                    &suffix[head * DIM..(head + 1) * DIM],
+                ));
+                for query in layout.queries.clone() {
+                    let start = offset + query * DIM;
+                    let query_row = &q_values[start..start + DIM];
+                    let mut probabilities = [0.0f32; ROWS];
+                    for (key, logit) in probabilities.iter_mut().enumerate() {
+                        let key_start = offset + key * DIM;
+                        *logit = query_row
+                            .iter()
+                            .zip(&q_values[key_start..key_start + DIM])
+                            .map(|(a, b)| a * b)
+                            .sum::<f32>()
+                            * SCALE;
+                    }
+                    let max = probabilities
+                        .iter()
+                        .copied()
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    for probability in &mut probabilities {
+                        *probability = (*probability - max).exp();
+                    }
+                    let total = probabilities.iter().sum::<f32>();
+                    for probability in &mut probabilities {
+                        *probability /= total;
+                    }
+                    redistribute_probabilities(&mut probabilities, &layout).unwrap();
+                    for (feature, native) in actual[start..start + DIM].iter().enumerate() {
+                        let reference = probabilities
+                            .iter()
+                            .enumerate()
+                            .map(|(key, weight)| weight * v_values[offset + key * DIM + feature])
+                            .sum::<f32>();
+                        assert!((native - reference).abs() <= 0.02,
+                            "head {head}, query {query}, feature {feature}, balance {balance}: {native} vs {reference}");
+                    }
+                }
+            }
+        }
+    });
+}
+
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn h3_candle_protection_real() {
@@ -439,6 +556,7 @@ fn h3_candle_protection_real() {
 
     #[cfg(feature = "model-inference-proof")]
     crate::protection::assert_probability_redistribution_for_proof(generator.device());
+    assert_bf16_attention(generator.device());
     let parent = render(
         &generator,
         Take {
@@ -495,17 +613,58 @@ fn h3_candle_protection_real() {
             parent.state.last_video_plane(),
         ));
     }
-    let mut samples = Vec::with_capacity(6);
+    let mut reset = render(
+        &generator,
+        Take {
+            name: "reset",
+            seed: 7535,
+            prompt: RESET_PROMPT,
+            source: Some(&repeat),
+            protection: Some(H3Protection {
+                scene: H3SceneSource::Reset,
+                ..Default::default()
+            }),
+        },
+        Some(origin),
+        &output,
+    );
+    let state = &reset.state;
+    let geometry = state.metadata().geometry;
+    let plane = geometry.video_rows_per_latent * geometry.video_features;
+    let first_unheld = gen_core::h3_continuity::video_latents_for_span(HELD, FRAMES).unwrap();
+    assert_eq!(first_unheld, 7);
+    assert!(same_bits(
+        state.scene_origin(),
+        &state.video_head().unwrap()[first_unheld * plane..(first_unheld + 1) * plane],
+    ));
+    assert!(!same_bits(
+        state.scene_origin(),
+        repeat.state.scene_origin()
+    ));
+    assert!(same_bits(
+        state.scene_tail().unwrap(),
+        state.last_video_plane()
+    ));
+    let lineage = state
+        .metadata()
+        .scene
+        .as_ref()
+        .expect("reset scene lineage");
+    assert!(lineage.source.is_none() && lineage.has_tail);
+    reset.receipt["scene_reset_verified"] = json!(true);
+    let mut samples = Vec::with_capacity(7);
     let mut takes = Vec::with_capacity(6);
     for take in [parent, control, anchor, noise, protected, repeat] {
         samples.push(take.preview);
         takes.push(take.receipt);
     }
+    samples.push(reset.preview);
     write_contact_sheet(&output.join("protection_contact_sheet.png"), &samples).unwrap();
     let receipt = json!({
         "schema_version": 1, "backend": "candle-cuda",
         "width": WIDTH, "height": HEIGHT, "frames": FRAMES, "fps": FPS, "steps": STEPS,
         "overlap_frames": OVERLAP, "regenerate_frames": REGENERATE, "takes": takes,
+        "reset": reset.receipt,
     });
     std::fs::write(
         output.join("protection_receipt.json"),
@@ -517,7 +676,7 @@ fn h3_candle_protection_real() {
     spec.source_inventory()
         .expect("pinned proof inputs")
         .verify_unchanged()
-        .expect("Q8 fixture must stay unchanged across all six renders");
+        .expect("Q8 fixture must stay unchanged across all seven renders");
 
     #[cfg(feature = "model-inference-proof")]
     println!(
