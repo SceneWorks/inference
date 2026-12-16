@@ -64,7 +64,8 @@ impl NagRequestShape {
 ///
 /// Caption rows are the declared caps: the positive caption at the edit cap when the request
 /// carries references, the negative at the text cap, so the bound never falls short of a caption
-/// the route accepts. `req.count` multiplies the price.
+/// the route accepts. `req.count` multiplies the price. A video route needs `shape.frames`: an
+/// unset clip length is refused rather than priced as one frame.
 pub fn nag_request_workspace_bytes(
     capabilities: &Capabilities,
     req: &GenerationRequest,
@@ -82,6 +83,15 @@ pub fn nag_request_workspace_bytes(
     let Some(workspace) = capability.workspace else {
         return Ok(None);
     };
+    // A video route's target rows grow with its clip, and a route's default clip is the
+    // provider's: pricing an unset length as one frame would fall short, so refuse it.
+    if capability.video.is_some() && shape.frames.is_none() {
+        return Err(Error::Msg(
+            "a NAG video request is priced at its clip length: set frames, or price it through \
+             the provider's own request_nag_workspace_bytes"
+                .to_owned(),
+        ));
+    }
     let reference_tokens = shape.reference_tokens.unwrap_or_else(|| {
         request_reference_rows(&capability, &workspace, req, shape.width, shape.height)
     });
@@ -271,6 +281,12 @@ mod tests {
     fn video_routes_grow_with_the_clip_and_count() {
         let caps = capabilities(Some(NagVideoRows::new(4, 1)));
         let mut req = request(Some(active()));
+        // No clip length: refused, never priced as one frame. NAG off still costs nothing.
+        assert!(matches!(
+            nag_request_workspace_bytes(&caps, &req, NagRequestShape::of(&req)),
+            Err(Error::Msg(_))
+        ));
+        assert_eq!(price(&caps, &request(None)), None);
         req.frames = Some(17);
         let clip = price(&caps, &req).unwrap();
         let one_frame =

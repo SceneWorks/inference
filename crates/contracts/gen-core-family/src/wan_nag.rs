@@ -167,23 +167,122 @@ pub const fn bernini_nag_capability() -> NagCapability {
 
 /// Packed source token rows of one Bernini forward for a `width` x `height` request: every reference
 /// image (one latent frame each) and every conditioning video clip (its Wan token frames), each
-/// encoded at the request's size and packed ahead of the target. Pass as `reference_tokens` to
-/// [`NagCapability::incremental_workspace_bytes`]; the row law's `frames` counts the target only.
+/// encoded at the request's size and packed ahead of the target. This is the renderer route's
+/// source law ([`BerniniSourceEncode::RendererOutput`]); see [`bernini_request_source_rows`] for
+/// both. Pass as `reference_tokens` to [`NagCapability::incremental_workspace_bytes`]; the row
+/// law's `frames` counts the target only.
 pub fn bernini_packed_source_rows(width: u32, height: u32, conditioning: &[Conditioning]) -> u64 {
-    let frames: u64 = conditioning
+    bernini_request_source_rows(
+        BerniniSourceEncode::RendererOutput,
+        width,
+        height,
+        conditioning,
+    )
+}
+
+/// The size a Bernini route encodes its packed sources at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BerniniSourceEncode {
+    /// The renderer route: every source is resized to the request's canvas.
+    RendererOutput,
+    /// Full Bernini and Bernini Image: every source keeps its own aspect, its long edge capped at
+    /// 624 and both edges snapped to 16 ([`bernini_full_vae_dims`]).
+    FullVae,
+}
+
+/// The size the full Bernini route's VAE encodes a `width` x `height` source at:
+/// `MaxLongEdgeMinShortEdgeResize(max 624, min 1, stride 16)` with Python's banker's rounding, the
+/// law both backends' source preprocessing and memory scopes apply.
+pub fn bernini_full_vae_dims(width: u32, height: u32) -> (u32, u32) {
+    const MAX: f64 = 624.0;
+    const STRIDE: i64 = 16;
+    fn round_half_even(value: f64) -> i64 {
+        let floor = value.floor();
+        let fraction = value - floor;
+        if fraction < 0.5 || (fraction == 0.5 && (floor as i64) % 2 == 0) {
+            floor as i64
+        } else {
+            floor as i64 + 1
+        }
+    }
+    let divisible = |value: f64| STRIDE.max(round_half_even(value / STRIDE as f64) * STRIDE);
+    let scaled = |w: f64, h: f64, scale: f64| {
+        (
+            divisible(round_half_even(w * scale) as f64),
+            divisible(round_half_even(h * scale) as f64),
+        )
+    };
+    let (w, h) = (f64::from(width.max(1)), f64::from(height.max(1)));
+    let scale = (MAX / w.max(h)).min(1.0).max(1.0 / w.min(h));
+    let (mut nw, mut nh) = scaled(w, h, scale);
+    if nw.max(nh) as f64 > MAX {
+        let scale = MAX / nw.max(nh) as f64;
+        (nw, nh) = scaled(nw as f64, nh as f64, scale);
+    }
+    (nw as u32, nh as u32)
+}
+
+/// Packed source token rows of one Bernini forward: each reference image is one latent frame and
+/// each conditioning video clip its Wan token frames, at the size `encode` puts them.
+pub fn bernini_request_source_rows(
+    encode: BerniniSourceEncode,
+    width: u32,
+    height: u32,
+    conditioning: &[Conditioning],
+) -> u64 {
+    let rows = |source: &gen_core::Image| match encode {
+        BerniniSourceEncode::RendererOutput => {
+            BERNINI_NAG_WORKSPACE.frame_target_rows(width, height)
+        }
+        BerniniSourceEncode::FullVae => {
+            let (w, h) = bernini_full_vae_dims(source.width, source.height);
+            BERNINI_NAG_WORKSPACE.frame_target_rows(w, h)
+        }
+    };
+    conditioning
         .iter()
         .map(|c| match c {
-            Conditioning::Reference { .. } => 1,
-            Conditioning::MultiReference { images } => images.len() as u64,
-            Conditioning::VideoClip { frames, .. } => {
-                WAN_VIDEO_ROWS.guided_token_frames(u32::try_from(frames.len()).unwrap_or(u32::MAX))
+            Conditioning::Reference { image, .. } => rows(image),
+            Conditioning::MultiReference { images } => {
+                images.iter().map(rows).fold(0u64, u64::saturating_add)
             }
+            Conditioning::VideoClip { frames, .. } => frames.first().map_or(0, |first| {
+                WAN_VIDEO_ROWS
+                    .guided_token_frames(u32::try_from(frames.len()).unwrap_or(u32::MAX))
+                    .saturating_mul(rows(first))
+            }),
             _ => 0,
         })
-        .fold(0u64, u64::saturating_add);
-    BERNINI_NAG_WORKSPACE
-        .frame_target_rows(width, height)
-        .saturating_mul(frames)
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Extra live bytes an active NAG request adds to a Bernini denoise, on either backend and every
+/// Bernini route: the declared workspace at the request's canvas and target clip (the planner's
+/// default clip when `frames` is unset), with every packed source segment priced as reference rows
+/// at the size `encode` puts it ([`bernini_request_source_rows`]). `Ok(None)` without active NAG.
+/// The Bernini generators report it through `Generator::request_nag_workspace_bytes`, which the
+/// caller adds to the peak it admits.
+pub fn bernini_request_nag_workspace_bytes(
+    capabilities: &gen_core::Capabilities,
+    encode: BerniniSourceEncode,
+    req: &GenerationRequest,
+) -> Result<Option<u64>> {
+    let frames = req
+        .frames
+        .unwrap_or(crate::bernini_plan::BERNINI_DEFAULT_FRAMES as u32)
+        .max(1);
+    gen_core::nag_request_workspace_bytes(
+        capabilities,
+        req,
+        gen_core::NagRequestShape::of(req)
+            .with_frames(frames)
+            .with_reference_tokens(bernini_request_source_rows(
+                encode,
+                req.width,
+                req.height,
+                &req.conditioning,
+            )),
+    )
 }
 
 /// The negative caption a Bernini route encodes for its DiT, on either backend: the NAG negative
@@ -464,6 +563,15 @@ mod tests {
         );
     }
 
+    /// A source of the given size whose pixels the pricing never reads.
+    fn sized(width: u32, height: u32) -> gen_core::Image {
+        gen_core::Image {
+            width,
+            height,
+            pixels: Vec::new(),
+        }
+    }
+
     fn frame(width: u32, height: u32) -> gen_core::Image {
         gen_core::Image {
             width,
@@ -528,6 +636,134 @@ mod tests {
         // The 81-frame source clip's 21 token frames, at six packed hidden-width rows each.
         assert_eq!(long - t2v, 21 * frame_rows * 6 * 5120 * 4);
         assert!(priced(&[reference]) > t2v);
+    }
+
+    /// SW-7522: the Bernini generators report an active NAG request's workspace at the target clip
+    /// (the planner's default when unset) with the packed sources as reference rows; phi 0, alpha 0
+    /// or no NAG report none, and a CFG-on request is refused as the route refuses it.
+    #[test]
+    fn bernini_request_nag_workspace_prices_target_and_sources() {
+        let capabilities = gen_core::Capabilities {
+            nag: Some(bernini_nag_capability()),
+            ..Default::default()
+        };
+        let clip = Conditioning::VideoClip {
+            frames: (0..17).map(|_| frame(8, 8)).collect(),
+            frame_idx: 0,
+            strength: 1.0,
+        };
+        let request = |phi: f32, alpha: f32, frames: Option<u32>| GenerationRequest {
+            prompt: "a fox".into(),
+            width: 832,
+            height: 480,
+            frames,
+            count: 1,
+            guidance: Some(1.0),
+            conditioning: vec![clip.clone()],
+            features: gen_core::FeatureParams {
+                nag: Some(NagConfig {
+                    negative_prompt: "blurry".into(),
+                    phi,
+                    alpha,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let price = |req: &GenerationRequest| {
+            bernini_request_nag_workspace_bytes(
+                &capabilities,
+                BerniniSourceEncode::RendererOutput,
+                req,
+            )
+            .unwrap()
+        };
+        let workspace = BERNINI_NAG_WORKSPACE;
+        let expected = |frames: u32| {
+            bernini_nag_capability().incremental_workspace_bytes(
+                832,
+                480,
+                Some(frames),
+                1,
+                u64::from(workspace.max_edit_text_tokens),
+                u64::from(workspace.max_text_tokens),
+                bernini_packed_source_rows(832, 480, std::slice::from_ref(&clip)),
+            )
+        };
+        assert_eq!(price(&request(4.0, 0.25, Some(33))), expected(33));
+        assert_eq!(
+            price(&request(4.0, 0.25, None)),
+            expected(crate::bernini_plan::BERNINI_DEFAULT_FRAMES as u32)
+        );
+        assert!(price(&request(4.0, 0.25, Some(33))).unwrap() > 0);
+        assert_eq!(price(&request(0.0, 0.25, Some(33))), None);
+        assert_eq!(price(&request(4.0, 0.0, Some(33))), None);
+        let mut cfg_on = request(4.0, 0.25, Some(33));
+        cfg_on.guidance = Some(4.0);
+        assert!(bernini_request_nag_workspace_bytes(
+            &capabilities,
+            BerniniSourceEncode::RendererOutput,
+            &cfg_on
+        )
+        .is_err());
+        let mut plain = request(4.0, 0.25, Some(33));
+        plain.features.nag = None;
+        assert_eq!(price(&plain), None);
+    }
+
+    /// The full route's VAE size law matches both backends' preprocessing: long edge capped at 624,
+    /// both edges snapped to 16 with banker's rounding, never upscaled past the source.
+    #[test]
+    fn bernini_full_vae_dims_follow_the_source_preprocessing() {
+        assert_eq!(bernini_full_vae_dims(200, 200), (192, 192));
+        assert_eq!(bernini_full_vae_dims(24, 24), (32, 32));
+        assert_eq!(bernini_full_vae_dims(1920, 1080), (624, 352));
+        assert_eq!(bernini_full_vae_dims(1280, 720), (624, 352));
+        assert_eq!(bernini_full_vae_dims(24, 625), (32, 624));
+        assert_eq!(bernini_full_vae_dims(320, 240), (320, 240));
+        assert_eq!(bernini_full_vae_dims(640, 360), (624, 352));
+        assert_eq!(bernini_full_vae_dims(360, 640), (352, 624));
+    }
+
+    /// Full Bernini and Bernini Image encode each source at its own capped size, not the canvas: a
+    /// 1280x720 source clip on a 480x272 request packs 624x352 rows per token frame, and a 1024²
+    /// reference on a 512² still packs 624x624 rows.
+    #[test]
+    fn bernini_full_route_prices_sources_at_their_encode_size() {
+        let clip = Conditioning::VideoClip {
+            frames: (0..81).map(|_| sized(1280, 720)).collect(),
+            frame_idx: 0,
+            strength: 1.0,
+        };
+        let full = bernini_request_source_rows(
+            BerniniSourceEncode::FullVae,
+            480,
+            272,
+            std::slice::from_ref(&clip),
+        );
+        let renderer = bernini_request_source_rows(
+            BerniniSourceEncode::RendererOutput,
+            480,
+            272,
+            std::slice::from_ref(&clip),
+        );
+        assert_eq!(full, 21 * (624 / 16) * (352 / 16));
+        assert_eq!(renderer, 21 * (480 / 16) * (272 / 16));
+        assert!(full > renderer);
+        let reference = Conditioning::Reference {
+            image: sized(1024, 1024),
+            strength: None,
+        };
+        assert_eq!(
+            bernini_request_source_rows(
+                BerniniSourceEncode::FullVae,
+                512,
+                512,
+                std::slice::from_ref(&reference)
+            ),
+            39 * 39
+        );
     }
 
     /// The DiT's negative caption is the NAG one while NAG is active, the CFG one otherwise; the

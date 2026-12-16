@@ -914,6 +914,19 @@ impl Generator for Bernini {
         &self.descriptor
     }
 
+    /// SW-7522: the packed source rows ride beside the target, so the shared Bernini law prices
+    /// them; the caller adds this to the peak it admits.
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        gen_core_family::wan_nag::bernini_request_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            gen_core_family::wan_nag::BerniniSourceEncode::FullVae,
+            req,
+        )
+    }
+
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
         self.render_plan(req)?;
         // NAG binds the planner's `max_sequence_length` context rows per branch; refuse one longer
