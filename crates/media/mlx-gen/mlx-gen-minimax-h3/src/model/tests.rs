@@ -2420,3 +2420,132 @@ fn turbo_shaped_refmod_request_through_the_provider() {
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::turbo_shaped_refmod_request_through_the_provider");
 }
+
+#[test]
+fn continuity_publication_respects_the_final_cancellation_boundary() {
+    use gen_core_h3::h3_continuity::prepare;
+    use mlx_gen::gen_core::h3_continuity::{
+        H3CarryCapture, H3CarryGeometry, H3CarrySink, H3Continuity,
+    };
+    use mlx_gen::gen_core::H3Checkpoint;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let cancel = mlx_gen::CancelFlag::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut request = GenerationRequest::default();
+    let call_count = Arc::clone(&calls);
+    let sink_cancel = cancel.clone();
+    request.extensions.h3_mut().continuity = Some(H3Continuity {
+        capture: Some(H3CarryCapture {
+            tail_frames: 1,
+            head_frames: None,
+            sink: H3CarrySink::new(move |_| {
+                call_count.fetch_add(1, Ordering::Relaxed);
+                sink_cancel.cancel();
+            }),
+        }),
+        ..Default::default()
+    });
+    let mut plan = prepare(
+        &request,
+        &H3CarryGeometry {
+            width: 32,
+            height: 32,
+            frames: 124,
+            video_rows_per_latent: 1,
+            video_features: 1,
+            audio_channels: 0,
+            audio_features: 0,
+        },
+        H3Checkpoint::Base,
+        [9; 32],
+    )
+    .unwrap()
+    .unwrap();
+    plan.record_sampling(1, 4, 1.0, 12.0);
+    let publication = || {
+        plan.build_publication(Some(vec![1.0]), vec![2.0], None, None, None)
+            .unwrap()
+    };
+
+    let canceled = mlx_gen::CancelFlag::default();
+    canceled.cancel();
+    assert!(matches!(
+        finish_generation((1, Some(publication())), true, &canceled),
+        Err(mlx_gen::gen_core::Error::Canceled)
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        finish_generation((1, Some(publication())), true, &cancel).unwrap(),
+        1
+    );
+    assert!(
+        cancel.is_cancelled(),
+        "the sink canceled only after the commit point"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn native_memory_prepare_prices_the_unified_carry_allowance_once() {
+    use mlx_gen::gen_core::{
+        h3_continuity::{H3CarryCapture, H3CarrySink, H3Continuity},
+        standard_memory_behavior_context, MemoryBehaviorRoute, MemoryMode, MemoryStrategy,
+    };
+
+    let model = generator_at("/snap/transformer");
+    let mut req = GenerationRequest {
+        prompt: "a lighthouse".into(),
+        width: 384,
+        height: 224,
+        frames: Some(124),
+        ..Default::default()
+    };
+    let mut context = standard_memory_behavior_context(
+        &model.memory_strategy,
+        MemoryStrategy::BoundedDecode,
+        model.memory_tier,
+        MemoryBehaviorRoute {
+            mode: MemoryMode::TextToImage,
+            reference_count: 0,
+            use_pid: false,
+            has_phases: true,
+            overlay: None,
+        },
+    )
+    .unwrap();
+    context.geometry.width = req.width;
+    context.geometry.height = req.height;
+    context.geometry.frames = req.frames.unwrap();
+    let baseline = context.predicted_peak_bytes;
+    req.extensions.h3_mut().continuity = Some(H3Continuity {
+        capture: Some(H3CarryCapture {
+            tail_frames: 39,
+            head_frames: None,
+            sink: H3CarrySink::new(|_| panic!("native memory preparation must not publish")),
+        }),
+        ..Default::default()
+    });
+    let allowance = crate::drivers::render_video_plan_for_request(&req)
+        .unwrap()
+        .continuity_memory_allowance()
+        .unwrap()
+        .combined_bytes();
+    assert!(allowance > 0);
+    context.budget.total_bytes = baseline + allowance - 1;
+    assert!(model
+        .prepare_memory_execution(&req, &context, None)
+        .is_err());
+    context.budget.total_bytes += 1;
+    let admitted = model
+        .prepare_memory_execution(&req, &context, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        admitted.execution().predicted_peak_bytes,
+        baseline + allowance
+    );
+}

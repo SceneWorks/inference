@@ -7,7 +7,7 @@ impl MiniMaxH3 {
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<GenerationOutput> {
+    ) -> Result<PendingGeneration<GenerationOutput>> {
         *self.veda_report.borrow_mut() = mlx_gen::gen_core::VedaExecutionReport {
             requested: req
                 .extensions
@@ -17,7 +17,7 @@ impl MiniMaxH3 {
                 .is_some_and(|v| v.enabled),
             ..Default::default()
         };
-        validate_request(&self.descriptor.capabilities, req)?;
+        let render_plan = validate_request(&self.descriptor.capabilities, req)?;
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
@@ -71,8 +71,12 @@ impl MiniMaxH3 {
         let (task, resolution) = MiniMaxH3Task::resolve_request(req)?;
         let cfg = self.task_dit_config(task)?;
         let patch = cfg.patch_size;
-        let mut carry =
-            self.prepare_continuity(req, &geometry, &cfg, task, resolution.checkpoint)?;
+        let (mut carry, weight_seal) = self
+            .prepare_continuity(req, &geometry, &cfg, task, resolution.checkpoint)?
+            .unzip();
+        if let Some(allowance) = render_plan.continuity_memory_allowance() {
+            crate::continuity::check_live_headroom(allowance.combined_bytes())?;
+        }
         if let Some(plan) = carry.as_mut() {
             plan.record_sampling(seed, schedule.num_evals(), 1.0, video_shift);
         }
@@ -85,7 +89,7 @@ impl MiniMaxH3 {
             serde_json::json!({"transformer_window":window,"dtype":format!("{:?}",self.dtype),"task":format!("{task:?}")}),
         );
         if resolution.is_composed() {
-            return self.generate_composed(
+            let completed = self.generate_composed(
                 req,
                 &resolution,
                 references.as_ref(),
@@ -96,7 +100,11 @@ impl MiniMaxH3 {
                 window,
                 carry.as_ref(),
                 on_progress,
-            );
+            )?;
+            if let Some(seal) = weight_seal {
+                seal.verify_unchanged()?;
+            }
+            return Ok(completed);
         }
         let anchors = keyframe_anchors(&keyframes, geometry.joint.num_frames)?;
         // Fitted ONCE, here, and shared by both keyframe paths. The vision tower and the VAE
@@ -324,7 +332,7 @@ impl MiniMaxH3 {
             .transpose()?;
         let frames = self.decode_video(req, &rendered.video)?;
         let audio = self.decode_audio(&rendered.audio)?;
-        let audio = fit_audio_to_video(audio, &geometry)?;
+        let audio = fit_audio_to_continuity(audio, &geometry, carry.as_ref())?;
         if audio.sample_rate != AUDIO_SAMPLE_RATE || audio.channels != AUDIO_OUTPUT_CHANNELS {
             return Err(Error::Msg(format!(
                 "{MODEL_ID}: the decoded soundtrack is {} Hz / {} channels, expected \
@@ -339,12 +347,18 @@ impl MiniMaxH3 {
                 geometry.joint.num_frames
             )));
         }
-        crate::continuity::publish(carry.as_ref(), captured, &req.cancel)?;
-        Ok(GenerationOutput::Video {
-            frames,
-            fps: crate::denoise::MINIMAX_H3_FPS as u32,
-            audio: Some(audio),
-        })
+        if let Some(seal) = weight_seal {
+            seal.verify_unchanged()?;
+        }
+        let publication = crate::continuity::prepare_publication(carry.as_ref(), captured)?;
+        Ok((
+            GenerationOutput::Video {
+                frames,
+                fps: crate::denoise::MINIMAX_H3_FPS as u32,
+                audio: Some(audio),
+            },
+            publication,
+        ))
     }
 }
 
