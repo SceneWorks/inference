@@ -1,6 +1,10 @@
 """Portable metric receipt coverage. These tests do not run a model."""
 
 from copy import deepcopy
+import json
+from pathlib import Path
+import struct
+import tempfile
 import unittest
 
 from scripts.ci import h3_protection_evidence as evidence
@@ -72,6 +76,30 @@ class H3ProtectionEvidence(unittest.TestCase):
         data["takes"][4]["metrics"]["audio"]["samples_per_channel"] = 165_333
         with self.assertRaisesRegex(ValueError, "absolute frame clock"):
             evidence.verify_receipt(data, "mlx")
+
+    def test_checks_preview_and_exact_wav_length_before_acceptance(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            (directory / "protection_receipt.json").write_text(json.dumps(receipt()), encoding="utf-8")
+            projection = (Path(evidence.__file__).resolve().parents[2] /
+                          "crates/contracts/gen-core-h3/src/h3_q8_proof_inventory.json")
+            (directory / "h3-q8-source.json").write_bytes(projection.read_bytes())
+            (directory / "protection_contact_sheet.png").write_bytes(
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR" + struct.pack(">IIBBBBB", 768, 672, 8, 2, 0, 0, 0))
+            frames = 165_334
+            data_size = frames * 8
+            for name in ("control", "protected"):
+                path = directory / f"{name}.wav"
+                with path.open("wb") as stream:
+                    stream.write(struct.pack("<4sI8sIHHIIHHH4sII4sI", b"RIFF", 50 + data_size,
+                                             b"WAVEfmt ", 18, 3, 2, 32_000, 256_000, 8, 32, 0,
+                                             b"fact", 4, frames, b"data", data_size))
+                    stream.truncate(58 + data_size)
+            self.assertIn("attention", evidence.verify_artifacts(directory, "mlx"))
+            with (directory / "protected.wav").open("r+b") as stream:
+                stream.truncate(58 + data_size - 1)
+            with self.assertRaisesRegex(ValueError, "protected WAV differs"):
+                evidence.verify_artifacts(directory, "mlx")
 
     def test_chain_uses_absolute_pcm_after_many_joins(self):
         control = []

@@ -1633,8 +1633,8 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
                     published['path'] = destination.relative_to(artifact).as_posix()
                     result['outputs'].append(published)
                 if identity(row) in H3_PROTECTION_PROOFS.values():
-                    media_receipt = json.loads((case_artifact / 'generated/protection_receipt.json').read_text(encoding='utf-8'))
-                    result['h3_protection_comparisons'] = h3_protection_evidence.verify_receipt(media_receipt, backend)
+                    result['h3_protection_comparisons'] = h3_protection_evidence.verify_artifacts(
+                        case_artifact / 'generated', backend)
                 if krea_recovery.applies(row) and krea_recovery.validate_binding(row):
                     krea_recovery.verify_metrics(row, json.loads((generated / 'krea_bounded_acceleration/metrics.json').read_text(encoding='utf-8')), result, expected)
                 if krea_paired.validate_binding(row):
@@ -1998,9 +1998,8 @@ def verify_artifacts(output: Path, temporary: Path, value: dict, expected: str,
         if identity(approved_rows[index]) in IRIS_QUANT_PROOFS:
             validate_iris_asset_receipt(case.get('asset_preflight'), backend)
         if identity(approved_rows[index]) in H3_PROTECTION_PROOFS.values():
-            path = root / f'{index:05d}/generated/protection_receipt.json'
-            media_receipt = json.loads(path.read_text(encoding='utf-8'))
-            if h3_protection_evidence.verify_receipt(media_receipt, backend) != case.get('h3_protection_comparisons'):
+            comparisons = h3_protection_evidence.verify_artifacts(root / f'{index:05d}/generated', backend)
+            if comparisons != case.get('h3_protection_comparisons'):
                 raise ValueError('H3 protection comparison differs from its verified media receipt')
         logs = [f'{index:05d}/body.stdout.log', f'{index:05d}/body.stderr.log']
         if any(name not in hashes for name in logs):
