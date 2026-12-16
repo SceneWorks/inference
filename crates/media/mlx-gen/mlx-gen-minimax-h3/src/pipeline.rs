@@ -635,9 +635,9 @@ pub fn render_latents_with_observer(
     Ok(rendered)
 }
 
-/// Apply continuity only to generated rows and capture those same rows before unpacking.
+/// Apply continuity only to generated rows and retain the packed result for any capture.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_latents_with_carry(
+pub(crate) fn render_latents_with_carry<'a>(
     model: &mut dyn JointVelocity,
     layout: &PackedLayout,
     schedule: &JointSchedule,
@@ -647,8 +647,11 @@ pub(crate) fn render_latents_with_carry(
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
     on_observed_step: Option<&mut dyn FnMut(usize, std::time::Duration)>,
-    carry: Option<&gen_core_h3::h3_continuity::H3CarryPlan>,
-) -> Result<(RenderedLatents, Option<crate::continuity::CapturedRows>)> {
+    carry: Option<&'a gen_core_h3::h3_continuity::H3CarryPlan>,
+) -> Result<(
+    RenderedLatents,
+    Option<crate::continuity::PendingCapture<'a>>,
+)> {
     let g = *layout.geometry();
     let holds = carry
         .map(|plan| crate::continuity::CarryRows::new(plan, layout, video_rows, audio_rows))
@@ -685,12 +688,6 @@ pub(crate) fn render_latents_with_carry(
         layout.num_condition_audio_rows(),
         audio.shape()[1],
     )?;
-    let captured = carry
-        .and_then(|plan| plan.capture_layout())
-        .map(|capture| {
-            crate::continuity::capture_rows(capture, &g, &generated_video, &generated_audio)
-        })
-        .transpose()?;
     let out = RenderedLatents {
         video: unpatchify_video_rows(
             &generated_video,
@@ -708,7 +705,15 @@ pub(crate) fn render_latents_with_carry(
         )?,
     };
     mlx_gen::exec_policy::materialize_all([&out.video, &out.audio])?;
-    Ok((out, captured))
+    let capture = carry.and_then(|plan| plan.capture_layout()).map(|layout| {
+        crate::continuity::PendingCapture {
+            layout,
+            geometry: g,
+            video: generated_video,
+            audio: generated_audio,
+        }
+    });
+    Ok((out, capture))
 }
 
 /// Build the packed layout for a plain `t2va` request — no keyframe anchors, no reference audio.
