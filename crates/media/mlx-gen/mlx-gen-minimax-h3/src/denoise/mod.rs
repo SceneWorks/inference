@@ -228,7 +228,34 @@ pub fn denoise_av_with_observer(
     audio: &Array,
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
+    on_observed_step: Option<&mut dyn FnMut(usize, std::time::Duration)>,
+) -> Result<(Array, Array)> {
+    denoise_av_with_holds(
+        model,
+        layout,
+        schedule,
+        adaln,
+        video,
+        audio,
+        cancel,
+        on_step,
+        on_observed_step,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn denoise_av_with_holds(
+    model: &mut dyn JointVelocity,
+    layout: &PackedLayout,
+    schedule: &JointSchedule,
+    adaln: &TimestepSchedule,
+    video: &Array,
+    audio: &Array,
+    cancel: &CancelFlag,
+    on_step: &mut dyn FnMut(usize),
     mut on_observed_step: Option<&mut dyn FnMut(usize, std::time::Duration)>,
+    holds: Option<&crate::continuity::CarryRows>,
 ) -> Result<(Array, Array)> {
     let total_steps = schedule.num_evals();
     let driver = crate::drivers::MlxH3JointDriver::borrowed(
@@ -241,6 +268,10 @@ pub fn denoise_av_with_observer(
     let initial = crate::drivers::MlxH3AvState {
         video: video.clone(),
         audio: audio.clone(),
+    };
+    let initial = match holds {
+        Some(holds) => holds.apply(initial)?,
+        None => initial,
     };
     let mut state = mlx_gen::driver::DriverRunState::new();
     let track_observed = on_observed_step.is_some();
@@ -266,7 +297,14 @@ pub fn denoise_av_with_observer(
         }
         Ok(())
     };
+    let mut post_step = |_: &mlx_gen::driver::DriverStepInfo, latent| match holds {
+        Some(holds) => holds.apply(latent).map_err(Into::into),
+        None => Ok(latent),
+    };
     let mut hooks = mlx_gen::driver::StepHooks::new(&mut progress);
+    if holds.is_some() {
+        hooks.on_post_step = Some(&mut post_step);
+    }
     hooks.on_observe = Some(&mut on_observe);
     hooks.on_materialize = Some(&mut on_materialize);
     let out = mlx_gen::run_mlx_driver_slices(

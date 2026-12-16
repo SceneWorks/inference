@@ -50,7 +50,7 @@ use crate::dit::adaln::AdaLnResidency;
 use crate::dit::model::{JointDit, MiniMaxH3Dit};
 use crate::pipeline::{
     fit_audio_to_video, fl2va_layout, frames_to_images, initial_latents, prepend_condition_rows,
-    render_latents_with_observer, resolve_geometry, revert_pixel_normalization, t2va_layout,
+    render_latents_with_carry, resolve_geometry, revert_pixel_normalization, t2va_layout,
     RequestGeometry, MAX_CANVAS_EDGE, MAX_DURATION_SECONDS, MIN_DURATION_SECONDS, SPATIAL_STRIDE,
 };
 use crate::reference::{Ref2VaReference, Ref2VaReferences, VideoReference};
@@ -209,6 +209,8 @@ pub struct MiniMaxH3 {
     /// installed (sc-19120). See [`resolve_text_encoder_dir`].
     text_encoder_dir: PathBuf,
     dtype: Dtype,
+    /// Source binding for opt-in durable continuation.
+    load_spec: LoadSpec,
     /// Adapter files to fold into whichever DiT partition a render maps (sc-18724). Held as specs,
     /// not as loaded factors: `t2va`/`fl2va` and `ref2va` run different checkpoints, and the DiT is
     /// mapped and released per render, so the install belongs beside the load rather than here.
@@ -350,7 +352,14 @@ impl Generator for MiniMaxH3 {
     }
 
     fn validate(&self, req: &GenerationRequest) -> mlx_gen::gen_core::Result<()> {
-        validate_request(&self.descriptor.capabilities, req).map_err(Into::into)
+        validate_request(&self.descriptor.capabilities, req)?;
+        if uses_continuity(req) {
+            let geometry = request_geometry(req)?;
+            let (task, resolution) = MiniMaxH3Task::resolve_request(req)?;
+            let cfg = self.task_dit_config(task)?;
+            self.prepare_continuity(req, &geometry, &cfg, resolution.checkpoint)?;
+        }
+        Ok(())
     }
 
     fn generate(

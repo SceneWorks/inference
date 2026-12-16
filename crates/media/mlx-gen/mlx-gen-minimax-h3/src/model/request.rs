@@ -3,6 +3,56 @@
 
 use super::*;
 
+pub(super) fn uses_continuity(req: &GenerationRequest) -> bool {
+    req.extensions
+        .h3
+        .as_ref()
+        .is_some_and(|options| options.continuity.is_some())
+}
+
+impl MiniMaxH3 {
+    pub(super) fn prepare_continuity(
+        &self,
+        req: &GenerationRequest,
+        geometry: &RequestGeometry,
+        cfg: &crate::dit::config::MiniMaxH3DitConfig,
+        checkpoint: mlx_gen::gen_core::H3Checkpoint,
+    ) -> Result<Option<gen_core_h3::h3_continuity::H3CarryPlan>> {
+        use gen_core_h3::h3_continuity::{prepare_with_weights, weights_identity};
+        use mlx_gen::gen_core::h3_continuity::H3CarryGeometry;
+
+        if !uses_continuity(req) {
+            return Ok(None);
+        }
+        let [pt, ph, pw] = cfg.patch_size;
+        let g = &geometry.joint;
+        if pt != 1
+            || ph <= 0
+            || pw <= 0
+            || g.latent_height % ph != 0
+            || g.latent_width % pw != 0
+            || cfg.in_channels != crate::config::LATENT_CHANNELS as i32
+            || cfg.audio_in_channels != crate::audio_config::AUDIO_LATENT_CHANNELS as i32
+        {
+            return Err(Error::Unsupported(format!(
+                "{MODEL_ID}: the selected checkpoint cannot use continuity for this latent geometry"
+            )));
+        }
+        let geometry = H3CarryGeometry {
+            width: geometry.width,
+            height: geometry.height,
+            frames: g.num_frames as usize,
+            video_rows_per_latent: ((g.latent_height / ph) * (g.latent_width / pw)) as usize,
+            video_features: cfg.video_patch_dim() as usize,
+            audio_channels: AUDIO_OUTPUT_CHANNELS.into(),
+            audio_features: cfg.audio_in_channels as usize,
+        };
+        Ok(prepare_with_weights(req, &geometry, checkpoint, || {
+            weights_identity(&self.load_spec)
+        })?)
+    }
+}
+
 /// Reject a request this model cannot serve, before any weight is read.
 pub(crate) fn validate_request(caps: &Capabilities, req: &GenerationRequest) -> Result<()> {
     if let Some(veda) = req.extensions.h3.as_ref().and_then(|h3| h3.veda.as_ref()) {

@@ -620,9 +620,42 @@ pub fn render_latents_with_observer(
     on_step: &mut dyn FnMut(usize),
     on_observed_step: Option<&mut dyn FnMut(usize, std::time::Duration)>,
 ) -> Result<RenderedLatents> {
+    let (rendered, _) = render_latents_with_carry(
+        model,
+        layout,
+        schedule,
+        video_rows,
+        audio_rows,
+        patch,
+        cancel,
+        on_step,
+        on_observed_step,
+        None,
+    )?;
+    Ok(rendered)
+}
+
+/// Apply continuity only to generated rows and capture those same rows before unpacking.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_latents_with_carry(
+    model: &mut dyn JointVelocity,
+    layout: &PackedLayout,
+    schedule: &JointSchedule,
+    video_rows: &Array,
+    audio_rows: &Array,
+    patch: [i32; 3],
+    cancel: &CancelFlag,
+    on_step: &mut dyn FnMut(usize),
+    on_observed_step: Option<&mut dyn FnMut(usize, std::time::Duration)>,
+    carry: Option<&gen_core_h3::h3_continuity::H3CarryPlan>,
+) -> Result<(RenderedLatents, Option<crate::continuity::CapturedRows>)> {
     let g = *layout.geometry();
+    let holds = carry
+        .map(|plan| crate::continuity::CarryRows::new(plan, layout, video_rows, audio_rows))
+        .transpose()?
+        .flatten();
     let adaln = adaln_schedule(schedule)?;
-    let (video, audio) = crate::denoise::denoise_av_with_observer(
+    let (video, audio) = crate::denoise::denoise_av_with_holds(
         model,
         layout,
         schedule,
@@ -632,7 +665,9 @@ pub fn render_latents_with_observer(
         cancel,
         on_step,
         on_observed_step,
+        holds.as_ref(),
     )?;
+    drop(holds);
 
     if cancel.is_cancelled() {
         return Err(Error::Canceled);
@@ -650,6 +685,12 @@ pub fn render_latents_with_observer(
         layout.num_condition_audio_rows(),
         audio.shape()[1],
     )?;
+    let captured = carry
+        .and_then(|plan| plan.capture_layout())
+        .map(|capture| {
+            crate::continuity::capture_rows(capture, &g, &generated_video, &generated_audio)
+        })
+        .transpose()?;
     let out = RenderedLatents {
         video: unpatchify_video_rows(
             &generated_video,
@@ -667,7 +708,7 @@ pub fn render_latents_with_observer(
         )?,
     };
     mlx_gen::exec_policy::materialize_all([&out.video, &out.audio])?;
-    Ok(out)
+    Ok((out, captured))
 }
 
 /// Build the packed layout for a plain `t2va` request — no keyframe anchors, no reference audio.

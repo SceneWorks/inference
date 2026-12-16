@@ -233,6 +233,7 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
         dit_dir,
         text_encoder_dir,
         dtype,
+        load_spec: spec.clone(),
         adapters: spec.adapters.clone(),
         load_shape: spec.load_shape,
         memory_strategy,

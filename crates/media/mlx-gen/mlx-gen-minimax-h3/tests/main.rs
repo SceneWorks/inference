@@ -51,6 +51,9 @@ mod bounded_attention;
 #[path = "bounded_attention_real.rs"]
 mod bounded_attention_real;
 
+#[path = "continuity_real.rs"]
+mod continuity_real;
+
 #[path = "convrot_int8.rs"]
 mod convrot_int8;
 
