@@ -9,8 +9,13 @@ use gen_core::generator::{ExecutionFact, ExecutionIdentity};
 use gen_core::h3_continuity::{
     H3CarryCapture, H3CarryInput, H3CarrySink, H3CarryState, H3Continuity,
 };
-use gen_core::h3_protection::{H3Protection, H3ProtectionAttention, H3SceneAnchor, H3SceneFrame};
-use gen_core::{Conditioning, GenerationMemory, H3Checkpoint, LoadShape, TransformerComponent};
+use gen_core::h3_protection::{
+    H3Protection, H3ProtectionAttention, H3SceneAnchor, H3SceneFrame, H3SceneSource,
+};
+use gen_core::{
+    AudioTrack, Conditioning, GenerationMemory, H3Checkpoint, LoadShape, TransformerComponent,
+    VedaRequest,
+};
 use gen_core_h3::h3_protection_proof::{summarize_take, write_contact_sheet, write_float_wav};
 use serde_json::{json, Value};
 
@@ -36,6 +41,7 @@ const REPEAT_PROMPT: &str =
 struct RenderedTake {
     state: H3CarryState,
     guide: Vec<Image>,
+    guide_audio: AudioTrack,
     last_retained: Image,
     preview: Vec<Image>,
     receipt: Value,
@@ -70,7 +76,7 @@ impl Take<'_> {
         if let Some(source) = self.source {
             req.conditioning.push(Conditioning::GuideClip {
                 frames: source.guide.clone(),
-                audio: None,
+                audio: Some(source.guide_audio.clone()),
                 frame_idx: 0,
                 trim_overlap: false,
             });
@@ -298,13 +304,105 @@ fn render(
         "composed_guide": task.is_composed(), "restored_video_planes": take.source.map_or(0, |_| 7),
         "restored_audio_channels": take.source.map_or(0, |_| 2),
     });
+    let boundary = |offset: usize| {
+        let absolute = clock_boundary(start + offset as u64, audio.sample_rate).unwrap();
+        let origin = clock_boundary(start, audio.sample_rate).unwrap();
+        (absolute - origin) as usize * usize::from(audio.channels)
+    };
+    let guide_audio = AudioTrack {
+        samples: audio.samples[boundary(ADVANCE)..boundary(ADVANCE + HELD)].to_vec(),
+        channels: audio.channels,
+        sample_rate: audio.sample_rate,
+        stems: Vec::new(),
+    };
     RenderedTake {
         state,
         guide: frames[ADVANCE..ADVANCE + HELD].to_vec(),
+        guide_audio,
         last_retained: frames[FRAMES - REGENERATE - 1].clone(),
         preview,
         receipt,
     }
+}
+
+fn verify_protection_validation(
+    generator: &MiniMaxH3,
+    parent: &RenderedTake,
+    protected: &RenderedTake,
+) {
+    let saved = Arc::new(Mutex::new(None));
+    let take = Take {
+        name: "validation",
+        seed: 7533,
+        prompt: CHILD_PROMPT,
+        source: Some(protected),
+        protection: Some(protection(0.15, true)),
+    };
+    let mut sparse = take.request(&saved);
+    sparse.extensions.h3_mut().veda = Some(VedaRequest {
+        enabled: true,
+        ..Default::default()
+    });
+    let refusal = generator
+        .generate(&sparse, &mut |_| {
+            panic!("incompatible selective attention reached model execution")
+        })
+        .unwrap_err();
+    assert!(
+        refusal.to_string().contains("requires exact attention"),
+        "{refusal}"
+    );
+
+    let mut reset = take.request(&saved);
+    let h3 = reset.extensions.h3_mut();
+    h3.protection = Some(Box::new(H3Protection {
+        scene: H3SceneSource::Reset,
+        ..Default::default()
+    }));
+    h3.continuity.as_mut().unwrap().end = Some(H3EndAnchor {
+        state: parent.state.clone(),
+        frames: OVERLAP,
+        audio_hold_frames: 0,
+    });
+    let reset = generator
+        .validate_video_request(&reset)
+        .unwrap()
+        .expect("reset plan");
+    let capture = reset.plan.capture_layout().expect("reset capture layout");
+    assert_eq!(
+        capture.origin_frame,
+        Some(reset.plan.video_holds()[0].target.end)
+    );
+    assert_eq!(
+        capture.scene_tail_frame,
+        Some(reset.plan.video_holds()[1].target.start - 1)
+    );
+
+    let mut replace = take.request(&saved);
+    replace
+        .extensions
+        .h3_mut()
+        .protection
+        .as_mut()
+        .unwrap()
+        .scene = H3SceneSource::Replace(parent.state.clone());
+    let replacement = generator
+        .validate_video_request(&replace)
+        .unwrap()
+        .expect("replacement plan");
+    let replacement_scene = replacement.plan.protection().unwrap();
+    assert!(same_bits(
+        replacement_scene.front(2).unwrap(),
+        parent.state.scene_origin()
+    ));
+    assert!(same_bits(
+        replacement_scene.trailing(0).unwrap(),
+        parent.state.last_video_plane()
+    ));
+    assert!(
+        lock_recover(&saved).is_none(),
+        "validation must not publish native carry"
+    );
 }
 
 fn required_path(key: &str) -> PathBuf {
@@ -378,6 +476,7 @@ fn h3_candle_protection_real() {
             "matched control did not affect generated video"
         );
     }
+    verify_protection_validation(&generator, &parent, &protected);
     let repeat = render(
         &generator,
         Take {
