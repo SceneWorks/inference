@@ -875,7 +875,7 @@ impl Capabilities {
                     "{id}: Veda attention requires MiniMax-H3"
                 )));
             }
-            if h3.continuity.is_some()
+            if (h3.continuity.is_some() || h3.protection.as_ref().is_some_and(|p| !p.is_identity()))
                 && !self.supports_family_extension(FamilyExtensionKind::H3Continuity)
             {
                 return Err(Error::Unsupported(format!(

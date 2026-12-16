@@ -324,6 +324,8 @@ pub struct H3Extension {
     pub checkpoint: Option<H3Checkpoint>,
     /// Opt-in native H3 carry input, end anchor and capture.
     pub continuity: Option<crate::h3_continuity::H3Continuity>,
+    /// Opt-in scene reference, delayed anchors, tapered carry noise and attention balance.
+    pub protection: Option<crate::h3_protection::H3Protection>,
 }
 
 impl H3Extension {
@@ -336,6 +338,10 @@ impl H3Extension {
             && self.refmods.is_none()
             && self.checkpoint.is_none()
             && self.continuity.is_none()
+            && self
+                .protection
+                .as_ref()
+                .is_none_or(|protection| protection.is_identity())
     }
 
     pub fn first_nonfinite_float(&self) -> Option<(&'static str, f32)> {
@@ -348,10 +354,12 @@ impl H3Extension {
             refmods,
             checkpoint: _,
             continuity: _,
+            protection,
         } = self;
         image_sampler
             .and_then(|v| v.first_nonfinite_float())
             .or_else(|| refmods.as_ref().and_then(|c| c.first_nonfinite_float()))
+            .or_else(|| protection.as_ref().and_then(|p| p.first_nonfinite_float()))
     }
 }
 
