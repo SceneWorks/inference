@@ -381,25 +381,33 @@ pub fn redistribute_probabilities(
     let sum = |range: &Range<usize>| {
         probabilities
             .get(range.clone())
-            .map(|values| values.iter().sum::<f32>())
+            .map(|values| values.iter().map(|value| f64::from(*value)).sum::<f64>())
             .ok_or_else(|| invalid("protected key range is outside attention probabilities"))
     };
     let scene_mass = scene
         .clone()
         .map(sum)
-        .try_fold(0.0, |acc, mass| Ok::<f32, Error>(acc + mass?))?;
+        .try_fold(0.0, |acc, mass| Ok::<f64, Error>(acc + mass?))?;
     let motion_mass = sum(&layout.motion_keys)?;
-    let delta = attention_mass_delta(scene_mass, motion_mass, layout.balance);
-    if delta != 0.0 {
-        for range in scene {
-            for weight in &mut probabilities[range.clone()] {
-                *weight *= 1.0 + delta / scene_mass;
-            }
-        }
-        for weight in &mut probabilities[layout.motion_keys.clone()] {
-            *weight *= 1.0 - delta / motion_mass;
+    if layout.balance == 1.0 || scene_mass == 0.0 || motion_mass == 0.0 {
+        return Ok(());
+    }
+    let desired_scene = f64::from(layout.balance) * scene_mass;
+    let eligible = scene_mass + motion_mass;
+    let denom = desired_scene + motion_mass;
+    let scene_share = eligible * (desired_scene / denom);
+    let motion_share = eligible * (motion_mass / denom);
+    // Normalize each probability before applying its target group share. Scaling the whole
+    // donor by an f32 ratio can overflow even when the desired probability is bounded.
+    for range in scene {
+        for weight in &mut probabilities[range.clone()] {
+            *weight = (f64::from(*weight) / scene_mass * scene_share) as f32;
         }
     }
+    for weight in &mut probabilities[layout.motion_keys.clone()] {
+        *weight = (f64::from(*weight) / motion_mass * motion_share) as f32;
+    }
+
     Ok(())
 }
 
@@ -455,5 +463,21 @@ mod tests {
         layout.balance = 10.0;
         redistribute_probabilities(&mut zero_mass, &layout).unwrap();
         assert_eq!(zero_mass.map(f32::to_bits), no_scene.map(f32::to_bits));
+    }
+    #[test]
+    fn zero_balance_moves_share_into_a_positive_subnormal_motion_group() {
+        let mut probabilities = [0.25, f32::from_bits(1), 0.75];
+        redistribute_probabilities(
+            &mut probabilities,
+            &H3ProtectionAttentionLayout {
+                queries: 2..3,
+                front_keys: Some(0..1),
+                trailing_keys: None,
+                motion_keys: 1..2,
+                balance: 0.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(probabilities, [0.0, 0.25, 0.75]);
     }
 }
