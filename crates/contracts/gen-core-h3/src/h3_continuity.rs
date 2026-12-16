@@ -359,6 +359,19 @@ impl H3CarryPlan {
         if let Some(end) = self.end_input().filter(|end| Some(*end) != self.input()) {
             host += end.metadata().value_counts()?.into_iter().sum::<usize>() as u64;
         }
+        if let Some(source) = self
+            .scene_source()
+            .filter(|source| Some(*source) != self.input() && Some(*source) != self.end_input())
+        {
+            host += source.metadata().value_counts()?.into_iter().sum::<usize>() as u64;
+        }
+        let protection_device_bytes = self.protection().map_or(0, |protection| {
+            protection.extra_device_bytes(
+                video_latents.saturating_mul(video_values),
+                (condition_video_rows as u64).saturating_mul(geometry.video_features as u64),
+                video_values,
+            )
+        });
         let mut capture_device = 0;
         if let Some(capture) = &self.options.capture {
             let counts = self.metadata(capture).value_counts()?;
@@ -372,7 +385,10 @@ impl H3CarryPlan {
         let f32_bytes = std::mem::size_of::<f32>() as u64;
         Ok(H3CarryMemoryAllowance {
             host_bytes: host.saturating_mul(f32_bytes),
-            device_bytes: replacement.max(capture_device).saturating_mul(f32_bytes),
+            device_bytes: replacement
+                .saturating_mul(f32_bytes)
+                .saturating_add(protection_device_bytes)
+                .max(capture_device.saturating_mul(f32_bytes)),
         })
     }
 

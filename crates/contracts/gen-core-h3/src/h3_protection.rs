@@ -30,6 +30,7 @@ pub struct H3ProtectionPlan {
     scene: Option<H3CarryState>,
     plane_rows: usize,
     target_video_planes: usize,
+    sequence_bound: u64,
     /// Half-open range of new target video planes. Audio holds are independent.
     new_video: Range<usize>,
 }
@@ -82,6 +83,21 @@ impl H3ProtectionPlan {
         {
             return Err(invalid("this legacy continuation has no original scene tail; select the first capture of the scene"));
         }
+        let veda = req
+            .extensions
+            .h3
+            .as_ref()
+            .and_then(|h3| h3.veda.as_ref())
+            .is_some_and(|veda| veda.enabled);
+        if veda
+            && options
+                .trailing
+                .is_some_and(|anchor| anchor.start_step != 0)
+        {
+            return Err(Error::Unsupported(
+                "minimax-h3 protection: delayed trailing scene changes the sparse layout; use an immediate trailing anchor or disable Veda".into(),
+            ));
+        }
         let requested_steps = req.steps.unwrap_or(H3_DEFAULT_VIDEO_STEPS);
         if !(1..=H3_MAX_VIDEO_STEPS).contains(&requested_steps) {
             return Err(invalid("invalid H3 denoise evaluation count"));
@@ -123,24 +139,43 @@ impl H3ProtectionPlan {
                 {
                     return Err(invalid("attention balance requires selected blocks, a scene anchor, held motion and new video"));
                 }
-                if req
-                    .extensions
-                    .h3
-                    .as_ref()
-                    .and_then(|h3| h3.veda.as_ref())
-                    .is_some_and(|veda| veda.enabled)
-                {
+                if veda {
                     return Err(Error::Unsupported(
                         "minimax-h3 protection: selective attention requires exact attention; disable Veda for this request".into(),
                     ));
                 }
             }
         }
+        let sequence_bound = if options
+            .attention
+            .as_ref()
+            .is_some_and(|attention| attention.balance != 1.0)
+        {
+            // The exact native allocator independently checks its actual packed shape. For a
+            // head-only estimate with no loaded patch metadata, unit spatial patches conservatively
+            // cover nonstandard source layouts.
+            let canonical_rows = (geometry.width as usize / 32) * (geometry.height as usize / 32);
+            let patch = if geometry.video_rows_per_latent == canonical_rows {
+                [1, 2, 2]
+            } else {
+                [1, 1, 1]
+            };
+            let rows = gen_core::veda::workspace::Request {
+                width: geometry.width,
+                height: geometry.height,
+                frames: geometry.frames as u32,
+                ..req.into()
+            };
+            crate::veda::workspace::h3_row_bound_with_patch(rows, patch)?.0
+        } else {
+            0
+        };
         Ok(Self {
             options: options.clone(),
             scene,
             plane_rows: geometry.video_rows_per_latent,
             target_video_planes,
+            sequence_bound,
             new_video,
         })
     }
@@ -176,6 +211,46 @@ impl H3ProtectionPlan {
         }
         let taper = (last - held_frame_index) as f32 / last as f32;
         (self.options.context_noise * sigma_video * taper).clamp(0.0, 1.0)
+    }
+
+    pub(crate) fn extra_device_bytes(
+        &self,
+        target_values: u64,
+        condition_values: u64,
+        plane_values: u64,
+    ) -> u64 {
+        let component_width = 56 * 128; // published attention projection width
+        let scene_planes =
+            u64::from(self.options.front.is_some()) + u64::from(self.options.trailing.is_some());
+        let model_view = if scene_planes != 0 || self.needs_context_noise() {
+            // One FP32 model-call copy plus the staged anchor planes and one packed noise
+            // replacement. The original trajectory is already in the native baseline.
+            target_values
+                .saturating_add(condition_values)
+                .saturating_add(plane_values.saturating_mul(scene_planes + 1))
+                .saturating_mul(4)
+        } else {
+            0
+        };
+        let appended = (self.extra_condition_video_rows() as u64)
+            .saturating_mul(4 * (12 * component_width + 2 * 14_336));
+        let attention = if self.has_selective_attention() {
+            let eligible = (self.new_video.len() as u64).saturating_mul(self.plane_rows as u64);
+            let scores = self
+                .sequence_bound
+                .saturating_mul(eligible)
+                .saturating_mul(56)
+                .min(H3_PROTECTION_SCORE_ELEMENTS as u64);
+            // Six FP32 score planes plus full projected K/V and two native output copies.
+            scores
+                .saturating_mul(24)
+                .saturating_add(self.sequence_bound.saturating_mul(4 * component_width * 4))
+        } else {
+            0
+        };
+        model_view
+            .saturating_add(appended)
+            .saturating_add(attention)
     }
 
     pub fn needs_context_noise(&self) -> bool {
