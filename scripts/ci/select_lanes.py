@@ -207,6 +207,7 @@ def select_lanes(paths: Iterable[str], force_all: bool = False) -> dict[str, boo
                 "gen-core-h3",
                 "gen-core-image",
                 "gen-core-iris",
+                "gen-core-kandinsky-imagesr",
                 "gen-core-ltx",
                 "gen-core-memory-wan",
                 "gen-core-moss-image",

@@ -1039,6 +1039,9 @@ mod tests {
             // The MiniMax-H3-Image prompt expander runs on the LLM lane (SW-7099), not as a media
             // provider id.
             "minimax_h3_image_pe",
+            // Kandinsky ImageSR 2.0 contract row landed ahead of the Candle provider registration
+            // (SW-7278 / SW-F380); remove this pin when the Candle transform registers.
+            "kandinsky_imagesr_2",
         ]);
         for elsewhere in &pinned_elsewhere {
             assert!(

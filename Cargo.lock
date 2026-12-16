@@ -4130,6 +4130,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sceneworks-gen-core-kandinsky-imagesr"
+version = "0.1.0"
+dependencies = [
+ "sceneworks-gen-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "sceneworks-gen-core-ltx"
 version = "0.1.0"
 dependencies = [
