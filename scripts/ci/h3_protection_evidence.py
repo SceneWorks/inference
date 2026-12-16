@@ -7,6 +7,7 @@ import json
 import math
 from pathlib import Path
 import re
+import struct
 
 
 TAKES = ("parent", "control", "anchor", "noise", "protected", "repeat")
@@ -116,6 +117,40 @@ def verify_receipt(value: dict, backend: str) -> dict:
                    ("attention", "noise", "protected"), ("matched_full", "control", "protected"))
     return {key: delta(by_name[before]["metrics"], by_name[after]["metrics"])
             for key, before, after in comparisons}
+
+
+
+def verify_artifacts(directory: Path, backend: str) -> dict:
+    """Recheck the published measurements, source projection and native preview formats."""
+    receipt = json.loads((directory / "protection_receipt.json").read_text(encoding="utf-8"))
+    comparisons = verify_receipt(receipt, backend)
+    projection_path = (Path(__file__).resolve().parents[2] /
+                       "crates/contracts/gen-core-h3/src/h3_q8_proof_inventory.json")
+    source = json.loads(projection_path.read_text(encoding="utf-8"))
+    if backend == "candle-cuda":
+        source["components"].pop("transformer_ref")
+    actual = json.loads((directory / "h3-q8-source.json").read_text(encoding="utf-8"))
+    if actual != source:
+        raise ValueError("H3 protection source evidence does not match the exact Q8 projection")
+
+    with (directory / "protection_contact_sheet.png").open("rb") as image:
+        header = image.read(29)
+    if (len(header) != 29 or header[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
+            or struct.unpack(">IIBB", header[16:26]) != (768, 672, 8, 2)):
+        raise ValueError("H3 protection contact sheet is not the six-by-four RGB preview")
+
+    for index, name in ((1, "control"), (4, "protected")):
+        path = directory / f"{name}.wav"
+        frames = receipt["takes"][index]["metrics"]["audio"]["samples_per_channel"]
+        data_bytes = frames * 8
+        # The source writer preserves the learned output as IEEE f32 stereo with an exact fact count.
+        expected = struct.pack("<4sI8sIHHIIHHH4sII4sI", b"RIFF", 50 + data_bytes, b"WAVEfmt ",
+                               18, 3, 2, 32_000, 256_000, 8, 32, 0, b"fact", 4, frames, b"data", data_bytes)
+        with path.open("rb") as wave:
+            header = wave.read(len(expected))
+        if header != expected or path.stat().st_size != len(expected) + data_bytes:
+            raise ValueError(f"H3 protection {name} WAV differs from the exact native sample receipt")
+    return comparisons
 
 
 def last_matched_frame(takes: list[dict]) -> int:
