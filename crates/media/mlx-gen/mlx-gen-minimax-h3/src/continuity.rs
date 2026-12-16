@@ -2,8 +2,8 @@
 
 use std::ops::Range;
 
-use gen_core_h3::h3_continuity::{H3CaptureLayout, H3CarryPlan, H3CarrySpan};
-use mlx_gen::{CancelFlag, Error, Result};
+use gen_core_h3::h3_continuity::{H3CaptureLayout, H3CarryPlan, H3CarryPublication, H3CarrySpan};
+use mlx_gen::{Error, Result};
 use mlx_rs::ops::concatenate_axis;
 use mlx_rs::Array;
 
@@ -258,22 +258,127 @@ fn read_rows(rows: &Array, start: i32, count: i32) -> Result<Vec<f32>> {
         })
 }
 
-pub(crate) fn publish(
+/// Direct generation can bypass an admitted execution handle. Check its incremental carry
+/// allocation against the current MLX unified-memory headroom before staging components.
+pub(crate) fn check_live_headroom(extra_bytes: u64) -> Result<()> {
+    let allocator_limit = mlx_rs::memory::get_memory_limit() as u64;
+    let total_bytes = match mlx_gen::memory::recommended_working_set_bytes() {
+        Some(recommended) if allocator_limit != 0 => recommended.min(allocator_limit),
+        Some(recommended) => recommended,
+        None => allocator_limit,
+    };
+    if total_bytes == 0 {
+        return Err(Error::Unsupported(
+            "minimax-h3 continuity: unified-memory capacity is unavailable".into(),
+        ));
+    }
+    let mut budget = mlx_gen::memory::training_budget(total_bytes);
+    budget.committed_bytes = mlx_rs::memory::get_active_memory() as u64;
+    if !budget.fits(extra_bytes) {
+        return Err(Error::Unsupported(format!(
+            "minimax-h3 continuity: carry needs {extra_bytes} additional unified-memory bytes but only {} are available",
+            budget.effective_bytes()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_publication(
     plan: Option<&H3CarryPlan>,
     captured: Option<CapturedRows>,
-    cancel: &CancelFlag,
-) -> Result<()> {
-    if let (Some(plan), Some(captured)) = (plan, captured) {
-        if cancel.is_cancelled() {
-            return Err(Error::Canceled);
-        }
-        plan.publish(
+) -> Result<Option<H3CarryPublication>> {
+    match (plan, captured) {
+        (Some(plan), Some(captured)) => Ok(Some(plan.build_publication(
             captured.origin,
             captured.video_tail,
             captured.audio_tail,
             captured.video_head,
             captured.audio_head,
-        )?;
+        )?)),
+        _ => Ok(None),
     }
-    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::denoise::{
+        adaln_schedule, denoise_av_with_holds, JointSchedule, JointStep, JointVelocity, TEXT_TAG,
+    };
+
+    #[test]
+    fn the_solver_restores_held_bits_before_each_evaluation_and_after_the_last_step() {
+        let mut layout = PackedLayout::build(
+            JointGeometry::new(124, 4, 6).unwrap(),
+            [1, 2, 2],
+            &[TEXT_TAG; 5],
+            2,
+            &[],
+        )
+        .unwrap();
+        let video_count = layout.video_indices().len();
+        let audio_count = layout.audio_indices().len();
+        let exact = [1.234_f32, -0.0_f32];
+        let bits = exact.map(f32::to_bits);
+        let holds = CarryRows {
+            video: vec![HeldRows {
+                target: 0..2,
+                values: Array::from_slice(&exact, &[1, 2, 1]),
+            }],
+            audio: vec![HeldRows {
+                target: 1..3,
+                values: Array::from_slice(&exact, &[1, 2, 1]),
+            }],
+        };
+        layout
+            .mark_clean_targets(std::iter::once(0..2), std::iter::once(1..3))
+            .unwrap();
+        let schedule = JointSchedule::new(5).unwrap();
+        let adaln = adaln_schedule(&schedule).unwrap();
+
+        // A constant velocity changes every unheld row. This stub does no learned compute.
+        struct Check {
+            calls: usize,
+            bits: [u32; 2],
+        }
+        impl JointVelocity for Check {
+            fn forward(&mut self, step: &JointStep<'_>) -> Result<(Array, Array)> {
+                assert_eq!(step.index, self.calls);
+                self.calls += 1;
+                for (rows, range) in [(step.video_rows, 0..2), (step.audio_rows, 1..3)] {
+                    assert!(rows.as_slice::<f32>()[range]
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .eq(self.bits));
+                }
+                let velocity =
+                    |rows: &Array| Array::from_slice(&vec![1.0_f32; rows.size()], rows.shape());
+                Ok((velocity(step.video_rows), velocity(step.audio_rows)))
+            }
+        }
+        let mut model = Check { calls: 0, bits };
+        let initial_video =
+            Array::from_slice(&vec![0.0_f32; video_count], &[1, video_count as i32, 1]);
+        let initial_audio =
+            Array::from_slice(&vec![0.0_f32; audio_count], &[1, audio_count as i32, 1]);
+        let (video, audio) = denoise_av_with_holds(
+            &mut model,
+            &layout,
+            &schedule,
+            &adaln,
+            &initial_video,
+            &initial_audio,
+            &mlx_gen::CancelFlag::default(),
+            &mut |_| {},
+            None,
+            Some(&holds),
+        )
+        .unwrap();
+        assert_eq!(model.calls, schedule.num_evals());
+        for (rows, held, unheld) in [(video, 0..2, 2usize), (audio, 1..3, 0)] {
+            let rows = rows.as_slice::<f32>();
+            assert_ne!(rows[unheld], 0.0);
+            assert!(rows[held].iter().map(|x| x.to_bits()).eq(bits));
+        }
+    }
 }

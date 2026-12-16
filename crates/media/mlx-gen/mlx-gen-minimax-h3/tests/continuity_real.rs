@@ -129,7 +129,8 @@ fn verify_media(
     index: usize,
     image_path: &Path,
     audio_path: &Path,
-) -> usize {
+    expected_pcm_frames: usize,
+) -> AudioTrack {
     let GenerationOutput::Video { frames, fps, audio } = output else {
         panic!("H3 must return video");
     };
@@ -153,11 +154,24 @@ fn verify_media(
     .expect("write preview");
     let audio = audio.expect("joint H3 generation returns a soundtrack");
     assert_eq!((audio.sample_rate, audio.channels), (32_000, 2));
-    assert_eq!(audio.samples.len(), 165_333 * usize::from(audio.channels));
+    assert_eq!(
+        audio.samples.len(),
+        expected_pcm_frames * usize::from(audio.channels)
+    );
     assert!(audio.samples.iter().all(|x| x.is_finite()));
     assert!(audio.samples.iter().any(|&x| x != 0.0));
     write_audio(audio_path, &audio).expect("write soundtrack");
+    audio
+}
+
+fn pcm_frames(audio: &AudioTrack) -> usize {
     audio.samples.len() / usize::from(audio.channels)
+}
+
+fn selected_pcm_frames(audio: &AudioTrack, samples: Range<u64>) -> usize {
+    let channels = usize::from(audio.channels);
+    audio.samples[samples.start as usize * channels..samples.end as usize * channels].len()
+        / channels
 }
 
 fn same_bits(a: &[f32], b: &[f32]) -> bool {
@@ -193,6 +207,16 @@ fn h3_native_continuity_real() {
         )
         .with_quant(Quant::Q8)
         .with_load_shape(LoadShape::DeferredMaterialization);
+    #[cfg(feature = "model-inference-proof")]
+    let spec = {
+        let mut spec = spec.with_component(
+            REFERENCE_DIT_PARTITION,
+            WeightsSource::Dir(reference_dir.clone()),
+        );
+        gen_core_h3::h3_proof_inputs::authenticate_q8(&mut spec, &out)
+            .expect("authenticate the pinned Q8 fixture");
+        spec
+    };
     let generator = mlx_gen_minimax_h3::load(&spec).expect("load the production provider");
     let parent_capture = Arc::new(Mutex::new(None));
     let parent_request = request(
@@ -219,11 +243,12 @@ fn h3_native_continuity_real() {
         .generate(&parent_request, &mut |_| {})
         .expect("render parent");
     let parent_peak = mlx_rs::memory::get_peak_memory();
-    let parent_samples = verify_media(
+    let parent_audio = verify_media(
         parent,
         (FRAMES as usize) - REGENERATE - 1,
         &out.join("parent_tail.png"),
         &out.join("parent.wav"),
+        165_333,
     );
 
     let parent = parent_capture
@@ -313,15 +338,20 @@ fn h3_native_continuity_real() {
         .output
         .expect("report carries video");
     let child_peak = mlx_rs::memory::get_peak_memory();
-    let child_samples = verify_media(
+    let child_audio = verify_media(
         child,
         OVERLAP - REGENERATE,
         &out.join("child_head.png"),
         &out.join("child.wav"),
+        165_334,
     );
     let child = child_capture.lock().unwrap().take().expect("capture child");
-    let reconciliation = next_audio.end - child_samples as u64;
-    assert_eq!(reconciliation, 1);
+    let parent_samples = pcm_frames(&parent_audio);
+    let child_samples = pcm_frames(&child_audio);
+    assert_eq!(next_audio.end, child_samples as u64);
+    let joined_samples = selected_pcm_frames(&parent_audio, prev_audio.clone())
+        + selected_pcm_frames(&child_audio, next_audio.clone());
+    assert_eq!(joined_samples, 278_667);
     assert!(same_bits(child.scene_origin(), parent.scene_origin()));
     let video_hold = &plan.video_holds()[0];
     let video_stride = video_rows_per_latent * video_features;
@@ -399,7 +429,8 @@ fn h3_native_continuity_real() {
         "raw_parent_pcm_sample_frames": parent_samples, "raw_child_pcm_sample_frames": child_samples,
         "previous_pcm_sample_range": [prev_audio.start, prev_audio.end],
         "incoming_pcm_sample_range": [next_audio.start, next_audio.end],
-        "incoming_pcm_assembly_reconciliation_samples_per_channel": reconciliation,
+        "incoming_pcm_assembly_reconciliation_samples_per_channel": 0,
+        "joined_pcm_sample_frames": joined_samples,
         "parent_allocator_peak_bytes": parent_peak, "child_allocator_peak_bytes": child_peak,
         "elapsed_seconds": started.elapsed().as_secs_f64(),
     });

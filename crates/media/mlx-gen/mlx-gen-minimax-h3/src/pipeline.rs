@@ -450,6 +450,15 @@ pub fn frames_to_images(video: &Array) -> Result<Vec<Image>> {
 /// `the_pad_join_is_faded_rather_than_stepped`, which measures the largest single-sample jump in the
 /// delivered track and is red at 1.0 without it.
 pub fn fit_audio_to_video(track: AudioTrack, geometry: &RequestGeometry) -> Result<AudioTrack> {
+    fit_audio_to_continuity(track, geometry, None)
+}
+
+/// Use the absolute window clock when H3 continues a captured scene.
+pub(crate) fn fit_audio_to_continuity(
+    track: AudioTrack,
+    geometry: &RequestGeometry,
+    carry: Option<&gen_core_h3::h3_continuity::H3CarryPlan>,
+) -> Result<AudioTrack> {
     let channels = usize::from(track.channels);
     if channels == 0 {
         return Err(Error::Msg(
@@ -464,7 +473,10 @@ pub fn fit_audio_to_video(track: AudioTrack, geometry: &RequestGeometry) -> Resu
         )));
     }
     let have = track.samples.len() / channels;
-    let want = geometry.delivered_audio_samples();
+    let want = match carry {
+        Some(plan) => plan.output_audio_samples(track.sample_rate)?,
+        None => geometry.delivered_audio_samples(),
+    };
     let drift = (have as f64 - want as f64) / f64::from(track.sample_rate.max(1));
     if drift.abs() > MAX_AV_DRIFT_SECONDS + 1e-6 {
         return Err(Error::Msg(format!(
