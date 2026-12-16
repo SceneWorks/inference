@@ -146,6 +146,7 @@ pub mod memory_strategy;
 pub mod model;
 pub mod nn;
 pub mod pipeline;
+mod protection;
 pub mod quant;
 pub mod reference;
 pub mod refmod;

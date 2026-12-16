@@ -677,7 +677,7 @@ impl PackedLayout {
             self.geometry.latent_height / 2,
             self.geometry.latent_width / 2,
         ];
-        let generated = &self.video_indices[self.num_condition_video_rows..];
+        let generated = self.generated_video_rows();
         let start = *generated
             .first()
             .ok_or_else(|| CandleError::Msg("Veda missing target rows".into()))?
@@ -777,6 +777,48 @@ impl PackedLayout {
         Ok(())
     }
 
+    /// Append a clean scene plane without changing the indices or positions of existing rows.
+    pub(crate) fn with_trailing_scene(&self) -> Result<Self> {
+        let first = self.generated_video_rows()[0] as usize;
+        let last_frame = self.seq_len - self.rows_per_frame;
+        let native_time = temporal_grid(
+            self.geometry.num_latent_frames + 1,
+            self.position_rows[first][0],
+        )?[self.geometry.num_latent_frames];
+        let seq_len = self.seq_len + self.rows_per_frame;
+        let mut positions = self.position_rows.clone();
+        positions.extend(
+            self.position_rows[last_frame..]
+                .iter()
+                .map(|&[_, h, w]| [native_time, h, w]),
+        );
+        let device = self.position_ids.device();
+        let position_ids = to_tensor(&positions, device)?;
+        let mut video_indices = self.video_indices.clone();
+        video_indices.extend((self.seq_len..seq_len).map(|i| i as u32));
+        // The extra scene remains a dense global row block if the rest uses Veda.
+        let mut layout = Self::assemble(
+            self.geometry,
+            self.num_text_tokens,
+            self.audio_channels,
+            self.rows_per_frame,
+            self.num_condition_video_rows,
+            self.num_condition_audio_rows,
+            seq_len,
+            positions,
+            position_ids,
+            self.condition_spans.clone(),
+            &self.token_tags[..self.num_text_tokens],
+            video_indices,
+            self.audio_indices.clone(),
+            self.text_indices.clone(),
+            device,
+        )?;
+        layout.row_classes[..self.seq_len].copy_from_slice(&self.row_classes);
+        layout.row_classes[self.seq_len..].fill(RowClass::ConditionAudio as u32);
+        Ok(layout)
+    }
+
     /// Rows the video stream owns: conditioning anchors first, then the target rows.
     pub fn video_indices(&self) -> &[u32] {
         &self.video_indices
@@ -840,7 +882,9 @@ impl PackedLayout {
 
     /// The generated (non-conditioning) tail of a video row block — the rows the scheduler writes.
     pub fn generated_video_rows(&self) -> &[u32] {
-        &self.video_indices[self.num_condition_video_rows..]
+        let start = self.num_condition_video_rows;
+        let target = self.geometry.num_latent_frames * self.rows_per_frame;
+        &self.video_indices[start..start + target]
     }
 
     /// The generated tail of an audio row block.

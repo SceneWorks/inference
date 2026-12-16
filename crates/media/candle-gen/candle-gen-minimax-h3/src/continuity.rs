@@ -71,8 +71,8 @@ impl RenderContinuity {
         };
         self.captured = Some(CapturedRows {
             origin: capture
-                .capture_origin
-                .then(|| video_latents(0..1))
+                .origin_frame
+                .map(|index| video_latents(index..index + 1))
                 .transpose()?,
             video_tail: video_latents(capture.video_tail.clone())?,
             audio_tail: audio_latents(capture.audio_tail.clone())?,
@@ -103,9 +103,9 @@ impl RenderContinuity {
     }
 }
 
-struct RowReplacement {
-    target: Range<usize>,
-    values: Tensor,
+pub(crate) struct RowReplacement {
+    pub(crate) target: Range<usize>,
+    pub(crate) values: Tensor,
 }
 
 impl RowReplacement {
@@ -226,16 +226,20 @@ impl HeldRows {
         state: CandleH3AvState,
     ) -> candle_gen::gen_core::Result<CandleH3AvState> {
         Ok(CandleH3AvState {
-            video: replace_rows(&state.video, &self.video)?,
-            audio: replace_rows(&state.audio, &self.audio)?,
+            video: replace_rows(&state.video, &self.video, None)?,
+            audio: replace_rows(&state.audio, &self.audio, None)?,
         })
     }
 }
 
 // Copy the held rows without floating-point arithmetic, preserving their exact bits. For each
 // modality a single concat allocates the destination and copies the untouched spans as views.
-fn replace_rows(rows: &Tensor, replacements: &[RowReplacement]) -> Result<Tensor> {
-    if replacements.is_empty() {
+pub(crate) fn replace_rows(
+    rows: &Tensor,
+    replacements: &[RowReplacement],
+    suffix: Option<&Tensor>,
+) -> Result<Tensor> {
+    if replacements.is_empty() && suffix.is_none() {
         return Ok(rows.clone());
     }
     let total = rows.dim(1)?;
@@ -256,5 +260,6 @@ fn replace_rows(rows: &Tensor, replacements: &[RowReplacement]) -> Result<Tensor
     if cursor < total {
         segments.push(rows.narrow(1, cursor, total - cursor)?);
     }
+    segments.extend(suffix.cloned());
     Ok(Tensor::cat(&segments, 1)?)
 }
