@@ -21,6 +21,9 @@ impl MiniMaxH3 {
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
+        if let Some(allowance) = render_plan.continuity_memory_allowance() {
+            crate::continuity::check_live_headroom(allowance.combined_bytes())?;
+        }
         let geometry = request_geometry(req)?;
         let evaluations = req.steps.unwrap_or(DEFAULT_STEPS) as usize;
         // `num_inference_steps` counts the terminal σ = 0, at which the model is never evaluated.
@@ -74,9 +77,6 @@ impl MiniMaxH3 {
         let (mut carry, weight_seal) = self
             .prepare_continuity(req, &geometry, &cfg, task, resolution.checkpoint)?
             .unzip();
-        if let Some(allowance) = render_plan.continuity_memory_allowance() {
-            crate::continuity::check_live_headroom(allowance.combined_bytes())?;
-        }
         if let Some(plan) = carry.as_mut() {
             plan.record_sampling(seed, schedule.num_evals(), 1.0, video_shift);
         }
