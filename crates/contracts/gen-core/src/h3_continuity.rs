@@ -198,6 +198,20 @@ pub struct H3CarrySampling {
 #[serde(deny_unknown_fields)]
 pub struct H3SceneLineage {
     pub source: Option<[u8; 32]>,
+    /// False when a selected legacy continuation kept only the original scene head.
+    #[serde(
+        default = "has_scene_tail",
+        skip_serializing_if = "keep_default_scene_tail"
+    )]
+    pub has_tail: bool,
+}
+
+fn has_scene_tail() -> bool {
+    true
+}
+
+fn keep_default_scene_tail(value: &bool) -> bool {
+    *value
 }
 
 /// Provenance of the window that produced these rows. The format version fixes the native
@@ -234,7 +248,7 @@ impl H3CarryMetadata {
             self.start_frame,
             self.tail_frames,
             self.head_frames,
-            self.scene.is_some(),
+            self.scene.as_ref().is_some_and(|scene| scene.has_tail),
         )
     }
 }
@@ -392,6 +406,10 @@ pub struct H3CarryBuffers {
 
 impl H3CarryState {
     pub fn new(metadata: H3CarryMetadata, buffers: H3CarryBuffers) -> Result<Self> {
+        let declared_scene_tail = metadata.scene.as_ref().is_some_and(|scene| scene.has_tail);
+        if declared_scene_tail != buffers.scene_tail.is_some() {
+            return Err(invalid("scene tail presence does not match its metadata"));
+        }
         let counts = metadata.value_counts()?;
         let mut state = State {
             metadata,

@@ -38,11 +38,14 @@ pub struct H3CaptureLayout {
     pub capture_origin: bool,
     /// Temporal plane in the restored target from which to establish a new scene.
     pub origin_frame: Option<usize>,
+    /// Additional last unheld scene plane needed outside the ordinary saved video tail.
+    pub scene_tail_frame: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct H3CarryJoin {
     previous_start_frame: u64,
+    previous_has_audio: bool,
     incoming_end_frame: u64,
     /// Start of the incoming untrimmed window on the absolute frame timeline.
     pub start_frame: u64,
@@ -56,11 +59,23 @@ impl H3CarryJoin {
     /// Sample frames retained from the previous untrimmed clip. Keep this range from original
     /// media; decoding identical latents in different VAE context can yield different PCM.
     pub fn previous_audio_samples(&self, sample_rate: u32) -> Result<Range<u64>> {
-        Ok(0..sample_span(
+        let retained = sample_span(
             self.previous_start_frame,
             self.audio_join_frame,
             sample_rate,
-        )?)
+        )?;
+        Ok(0..if self.previous_has_audio { retained } else { 0 })
+    }
+
+    /// Required silence in the retained previous window if its state contains only video.
+    /// Use this with the incoming samples so a silent source cannot shorten the AV timeline.
+    pub fn previous_silence_samples(&self, sample_rate: u32) -> Result<u64> {
+        let retained = sample_span(
+            self.previous_start_frame,
+            self.audio_join_frame,
+            sample_rate,
+        )?;
+        Ok(if self.previous_has_audio { 0 } else { retained })
     }
 
     /// Sample frames retained from the incoming untrimmed clip, local to its absolute window.
@@ -189,29 +204,44 @@ impl H3CarryPlan {
 
     fn scene_lineage(&self) -> Option<H3SceneLineage> {
         let source = self.scene_source();
-        if self.protection.is_none() && source.is_none_or(|state| state.metadata().scene.is_none())
+        if !self
+            .protection()
+            .is_some_and(H3ProtectionPlan::establishes_scene_lineage)
+            && source.is_none_or(|state| state.metadata().scene.is_none())
         {
             return None;
         }
         match source {
-            None => Some(H3SceneLineage { source: None }),
+            None => Some(H3SceneLineage {
+                source: None,
+                has_tail: true,
+            }),
             Some(state) => {
                 let upstream = state.metadata();
-                if upstream.scene.is_none() && upstream.parent.is_some() {
-                    // Legacy continued captures kept the origin but never stored its first
-                    // window's tail. Keep that distinction instead of substituting recent motion.
-                    return None;
-                }
                 let source = upstream
                     .scene
                     .as_ref()
                     .and_then(|scene| scene.source)
                     .unwrap_or_else(|| state.digest());
+                let has_tail = upstream
+                    .scene
+                    .as_ref()
+                    .map_or_else(|| upstream.parent.is_none(), |scene| scene.has_tail);
                 Some(H3SceneLineage {
                     source: Some(source),
+                    has_tail,
                 })
             }
         }
+    }
+
+    fn fresh_scene_tail_frame(&self) -> Result<usize> {
+        let end = match &self.end_video {
+            Some(hold) => hold.target.start,
+            None => video_latents_for_span(self.geometry.frames, self.geometry.frames)?,
+        };
+        end.checked_sub(1)
+            .ok_or_else(|| invalid("fresh scene has no unheld trailing plane"))
     }
 
     pub fn record_sampling(&mut self, seed: u64, steps: usize, guidance: f32, shift: f32) {
@@ -233,6 +263,21 @@ impl H3CarryPlan {
         video_head: Option<Vec<f32>>,
         audio_head: Option<Vec<f32>>,
     ) -> Result<H3CarryPublication> {
+        self.build_publication_with_scene_tail(
+            origin, video_tail, audio_tail, video_head, audio_head, None,
+        )
+    }
+
+    /// Build publication with the additional unheld plane requested by the capture layout.
+    pub fn build_publication_with_scene_tail(
+        &self,
+        origin: Option<Vec<f32>>,
+        video_tail: Vec<f32>,
+        audio_tail: Option<Vec<f32>>,
+        video_head: Option<Vec<f32>>,
+        audio_head: Option<Vec<f32>>,
+        extra_scene_tail: Option<Vec<f32>>,
+    ) -> Result<H3CarryPublication> {
         let capture = self
             .options
             .capture
@@ -251,19 +296,31 @@ impl H3CarryPlan {
         metadata.sampling = self
             .sampling
             .ok_or_else(|| invalid("missing effective sampling settings"))?;
-        let scene_tail = if metadata.scene.is_some() {
-            match self.scene_source() {
-                Some(state) => Some(
+        let layout = self
+            .capture_layout()
+            .ok_or_else(|| invalid("missing capture layout"))?;
+        if layout.scene_tail_frame.is_some() != extra_scene_tail.is_some() {
+            return Err(invalid(
+                "additional scene tail does not match the capture layout",
+            ));
+        }
+        let scene_tail = if metadata.scene.as_ref().is_some_and(|scene| scene.has_tail) {
+            match (self.scene_source(), extra_scene_tail) {
+                (Some(state), _) => Some(
                     state
                         .shared_scene_tail()
                         .unwrap_or_else(|| Arc::new(state.last_video_plane().to_vec())),
                 ),
-                None => {
-                    let first = video_tail
-                        .len()
-                        .checked_sub(origin.len())
-                        .ok_or_else(|| invalid("captured video tail is missing its final plane"))?;
-                    Some(Arc::new(video_tail[first..].to_vec()))
+                (None, Some(plane)) => Some(Arc::new(plane)),
+                (None, None) => {
+                    let frame = self.fresh_scene_tail_frame()?;
+                    let offset = (frame - layout.video_tail.start) * origin.len();
+                    let plane = video_tail
+                        .get(offset..offset + origin.len())
+                        .ok_or_else(|| {
+                            invalid("captured video tail is missing the last unheld plane")
+                        })?;
+                    Some(Arc::new(plane.to_vec()))
                 }
             }
         } else {
@@ -517,18 +574,18 @@ pub(crate) fn plan_layout(
         protection: None,
     };
     if let Some(input) = &options.input {
-        validate_source(&input.state, geometry, checkpoint)?;
+        validate_source(&input.state, geometry, checkpoint, input.audio_hold_frames)?;
         plan_overlaps(input, &mut plan)?;
     }
     if let Some(end) = &options.end {
-        validate_source(&end.state, geometry, checkpoint)?;
+        validate_source(&end.state, geometry, checkpoint, end.audio_hold_frames)?;
         plan_end(end, &mut plan)?;
     }
     if let Some(protection) = protection {
         let selected = match &protection.scene {
             H3SceneSource::Inherit => plan.input().cloned(),
             H3SceneSource::Replace(state) => {
-                validate_source(state, geometry, checkpoint)?;
+                validate_source(state, geometry, checkpoint, 0)?;
                 Some(state.clone())
             }
             H3SceneSource::Reset => None,
@@ -559,6 +616,7 @@ fn validate_source(
     state: &H3CarryState,
     mut geometry: H3CarryGeometry,
     checkpoint: H3Checkpoint,
+    audio_hold_frames: usize,
 ) -> Result<()> {
     let source = state.metadata();
     crate::h3_memory::validate_request_geometry(
@@ -568,6 +626,17 @@ fn validate_source(
         1,
     )?;
     geometry.frames = source.geometry.frames;
+    if !source.geometry.has_audio() {
+        if audio_hold_frames != 0 {
+            return Err(invalid(
+                "audio hold requires a soundtrack; the selected carry state is silent",
+            ));
+        }
+        // A video-only state carries no audio rows. Its video layout and model provenance
+        // are still validated against the current native render.
+        geometry.audio_channels = 0;
+        geometry.audio_features = 0;
+    }
     if source.geometry != geometry {
         return Err(invalid(
             "state canvas or packed latent geometry is incompatible",
@@ -608,6 +677,7 @@ fn plan_overlaps(input: &H3CarryInput, plan: &mut H3CarryPlan) -> Result<()> {
     plan.start_frame = start;
     plan.join = Some(H3CarryJoin {
         previous_start_frame: source.start_frame,
+        previous_has_audio: source.geometry.has_audio(),
         incoming_end_frame: checked_frame(start, incoming)?,
         start_frame: start,
         drop_previous_frames: regen,
@@ -730,8 +800,16 @@ fn capture_layout(plan: &H3CarryPlan, capture: &H3CarryCapture) -> Result<H3Capt
     } else {
         (0..0, 0..0)
     };
+    let video_tail = video_total - video_tail..video_total;
+    let scene_tail_frame = if plan.scene_source().is_none() && plan.scene_lineage().is_some() {
+        let frame = plan.fresh_scene_tail_frame()?;
+        (!video_tail.contains(&frame)).then_some(frame)
+    } else {
+        None
+    };
     Ok(H3CaptureLayout {
-        video_tail: video_total - video_tail..video_total,
+        video_tail,
+        scene_tail_frame,
         audio_tail,
         video_head: 0..video_head,
         audio_head,
@@ -1081,14 +1159,16 @@ mod tests {
                 .has_audio()
                 .then(|| vec![0.25; n * geometry.audio_channels * geometry.audio_features])
         };
-        plan.publish(
+        plan.build_publication_with_scene_tail(
             layout.capture_origin.then(|| video(1)),
             video(layout.video_tail.len()),
             audio(layout.audio_tail.len()),
             Some(video(layout.video_head.len())),
             audio(layout.audio_head.len()),
+            layout.scene_tail_frame.map(|_| video(1)),
         )
-        .unwrap();
+        .unwrap()
+        .commit();
         let state = stored.lock().unwrap().take().unwrap();
         state
     }
@@ -1309,8 +1389,9 @@ mod tests {
             panic!("weight lookup")
         });
         assert!(invalid_audio.err().unwrap().to_string().contains("silent"));
+        let wrong_canvas = H3CarryGeometry { width: 96, ..shape };
         let invalid_geometry =
-            prepare_with_weights(&supported, &geometry(124, true), H3Checkpoint::Base, || {
+            prepare_with_weights(&supported, &wrong_canvas, H3Checkpoint::Base, || {
                 panic!("weight lookup")
             });
         assert!(invalid_geometry
@@ -1344,6 +1425,85 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("17 frames"));
+    }
+
+    #[test]
+    fn video_only_state_can_continue_to_stereo_without_losing_timeline_silence() {
+        let state = capture(&mut request(H3Continuity::default()), geometry(124, false));
+        let stereo = H3CarryGeometry {
+            audio_features: usize::from(crate::h3_plan::H3_AUDIO_LATENT_CHANNELS),
+            ..geometry(124, true)
+        };
+        let mut options = continue_from(state.clone(), 0);
+        options.end = Some(H3EndAnchor {
+            state: state.clone(),
+            frames: 5,
+            audio_hold_frames: 0,
+        });
+        let plan = prepare(
+            &request(options.clone()),
+            &stereo,
+            H3Checkpoint::Base,
+            WEIGHTS,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(plan.audio_hold().is_none());
+        assert!(plan.end_audio_hold().is_none());
+        assert!(plan.end_video_hold().is_some());
+        let join = plan.join().unwrap();
+        assert_eq!(join.previous_audio_samples(32_000).unwrap(), 0..0);
+        assert_eq!(join.previous_silence_samples(32_000).unwrap(), 113_333);
+        assert_eq!(join.incoming_audio_samples(32_000).unwrap(), 0..165_334);
+        assert_eq!(plan.output_audio_samples(32_000).unwrap(), 165_334);
+
+        options.input.as_mut().unwrap().audio_hold_frames = 1;
+        let prefix = prepare_with_weights(
+            &request(options.clone()),
+            &stereo,
+            H3Checkpoint::Base,
+            || panic!("weight lookup"),
+        )
+        .unwrap_err();
+        assert!(prefix
+            .to_string()
+            .contains("selected carry state is silent"));
+        options.input.as_mut().unwrap().audio_hold_frames = 0;
+        options.end.as_mut().unwrap().audio_hold_frames = 1;
+        let end = prepare_with_weights(&request(options), &stereo, H3Checkpoint::Base, || {
+            panic!("weight lookup")
+        })
+        .unwrap_err();
+        assert!(end.to_string().contains("selected carry state is silent"));
+        let end_source = capture(&mut request(H3Continuity::default()), stereo);
+        let mut mixed = continue_from(state, 0);
+        mixed.end = Some(H3EndAnchor {
+            state: end_source,
+            frames: 5,
+            audio_hold_frames: 3,
+        });
+        let mut mixed = request(mixed);
+        mixed.prompt = "A held visual cut into new audio".into();
+        mixed.width = stereo.width;
+        mixed.height = stereo.height;
+        mixed.frames = Some(stereo.frames as u32);
+        assert!(prepare(&mixed, &stereo, H3Checkpoint::Base, WEIGHTS)
+            .unwrap()
+            .unwrap()
+            .end_audio_hold()
+            .is_some());
+        assert!(
+            crate::h3_plan::H3RenderPlan::from_video_generation_request(
+                &mixed,
+                crate::h3_plan::H3BudgetDomainKey::UnifiedMemory,
+                crate::h3_plan::H3EnvelopeSpec::m5_24gib(),
+            )
+            .unwrap()
+            .continuity_memory_allowance()
+            .unwrap()
+            .device_bytes
+                > 0
+        );
     }
 
     #[test]
@@ -1665,6 +1825,17 @@ mod tests {
         }));
         let neutral = capture(&mut req, shape);
         assert_eq!(ordinary.digest(), neutral.digest());
+
+        let mut front_only = request(continue_from(ordinary.clone(), 0));
+        front_only.extensions.h3_mut().protection = Some(Box::new(H3Protection {
+            front: Some(H3SceneAnchor {
+                frame: H3SceneFrame::Origin,
+                start_step: 0,
+            }),
+            ..Default::default()
+        }));
+        let front_only = capture(&mut front_only, shape);
+        assert!(front_only.metadata().scene.is_none());
 
         let mut anchor_only = GenerationRequest {
             conditioning: vec![Conditioning::GuideClip {

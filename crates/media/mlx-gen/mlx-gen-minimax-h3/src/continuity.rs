@@ -193,6 +193,7 @@ pub(crate) struct CapturedRows {
     audio_tail: Option<Vec<f32>>,
     video_head: Option<Vec<f32>>,
     audio_head: Option<Vec<f32>>,
+    scene_tail: Option<Vec<f32>>,
 }
 
 /// Retain only aliases of the final packed arrays until the caller releases the DiT.
@@ -243,6 +244,12 @@ impl PendingCapture<'_> {
                 .then(|| video_span(capture.video_head.clone()))
                 .transpose()?,
             audio_head: audio_span(capture.audio_head.clone())?,
+            // The shared planner requests an extra read only when the last unheld reset
+            // plane is outside the saved tail. Read exactly that one restored plane.
+            scene_tail: capture
+                .scene_tail_frame
+                .map(|frame| video_span(frame..frame + 1))
+                .transpose()?,
         })
     }
 }
@@ -290,12 +297,13 @@ pub(crate) fn prepare_publication(
     captured: Option<CapturedRows>,
 ) -> Result<Option<H3CarryPublication>> {
     match (plan, captured) {
-        (Some(plan), Some(captured)) => Ok(Some(plan.build_publication(
+        (Some(plan), Some(captured)) => Ok(Some(plan.build_publication_with_scene_tail(
             captured.origin,
             captured.video_tail,
             captured.audio_tail,
             captured.video_head,
             captured.audio_head,
+            captured.scene_tail,
         )?)),
         _ => Ok(None),
     }
