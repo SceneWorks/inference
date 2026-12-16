@@ -402,10 +402,14 @@ struct H3ContinuityMemory {
 
 impl H3ContinuityMemory {
     fn add_to(self, footprint: &mut H3MemoryFootprintSpec) {
-        footprint.host_staging_bytes += self.host_bytes;
-        footprint.joint_attention_workspace_bytes += self.device_bytes;
+        footprint.host_staging_bytes = footprint.host_staging_bytes.saturating_add(self.host_bytes);
+        footprint.joint_attention_workspace_bytes = footprint
+            .joint_attention_workspace_bytes
+            .saturating_add(self.device_bytes);
         if footprint.domain == H3BudgetDomainKey::UnifiedMemory {
-            footprint.joint_attention_workspace_bytes += self.host_bytes;
+            footprint.joint_attention_workspace_bytes = footprint
+                .joint_attention_workspace_bytes
+                .saturating_add(self.host_bytes);
         }
     }
 }
@@ -1640,7 +1644,18 @@ mod tests {
             }),
             ..Default::default()
         });
-        let device = summary(&req, H3BudgetDomainKey::DeviceVram);
+        let device_plan = H3RenderPlan::from_video_generation_request(
+            &req,
+            H3BudgetDomainKey::DeviceVram,
+            H3EnvelopeSpec::m5_24gib(),
+        )
+        .unwrap();
+        let round_trip = H3RenderPlan::from_json(&device_plan.to_json().unwrap()).unwrap();
+        assert_eq!(
+            round_trip.live_set_plan().unwrap(),
+            device_plan.live_set_plan().unwrap()
+        );
+        let device = device_plan.memory;
         let unified = summary(&req, H3BudgetDomainKey::UnifiedMemory);
         let host_extra = device.host_ram_peak_bytes - normal.host_ram_peak_bytes;
         assert!(host_extra > 0);
