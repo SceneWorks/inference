@@ -24,7 +24,8 @@ use gen_core_kandinsky_imagesr::{
 };
 use mlx_gen::array::scalar;
 use mlx_gen::codecs::kl2d::{
-    AutoencoderKl2d, Kl2dComputeDtype, Kl2dConfig, Kl2dKeyDialect, Kl2dOptionalLayer, NoopKl2dHooks,
+    AutoencoderKl2d, Kl2dAttention, Kl2dComputeDtype, Kl2dConfig, Kl2dHooks, Kl2dKeyDialect,
+    Kl2dOptionalLayer, Kl2dResnet,
 };
 use mlx_gen::weights::Weights;
 use mlx_gen::{
@@ -155,6 +156,103 @@ pub fn route() -> RouteRecord {
     }
 }
 
+/// Evaluates each KL-2D VAE stage/resnet in-place and releases Metal allocator cache across
+/// spatial scale transitions so 1024x1024 encode/decode does not retain a multi-GiB lazy graph.
+struct VaeStageEvalHooks;
+
+impl VaeStageEvalHooks {
+    fn eval_stage(build: &mut dyn FnMut() -> Result<Array>) -> Result<Array> {
+        let out = build()?;
+        MlxExecPolicy::new().materialize(&out)?;
+        Ok(out)
+    }
+
+    fn eval_scale_transition(build: &mut dyn FnMut() -> Result<Array>) -> Result<Array> {
+        let out = build()?;
+        MlxExecPolicy::new().materialize(&out)?;
+        mlx_rs::memory::clear_cache();
+        Ok(out)
+    }
+}
+
+impl Kl2dHooks for VaeStageEvalHooks {
+    fn run_decode_in(
+        &self,
+        _z: &Array,
+        _conv_in_w: &Array,
+        build: &mut dyn FnMut() -> Result<Array>,
+    ) -> Result<Array> {
+        Self::eval_stage(build)
+    }
+
+    fn run_decode_out(
+        &self,
+        _x: &Array,
+        _conv_out_w: &Array,
+        build: &mut dyn FnMut() -> Result<Array>,
+    ) -> Result<Array> {
+        Self::eval_stage(build)
+    }
+
+    fn run_encode_in(
+        &self,
+        _x: &Array,
+        _conv_in_w: &Array,
+        build: &mut dyn FnMut() -> Result<Array>,
+    ) -> Result<Array> {
+        Self::eval_stage(build)
+    }
+
+    fn run_encode_out(
+        &self,
+        _body: &Array,
+        _conv_out_w: &Array,
+        build: &mut dyn FnMut() -> Result<Array>,
+    ) -> Result<Array> {
+        Self::eval_stage(build)
+    }
+
+    fn run_resnet(
+        &self,
+        _is_encoder: bool,
+        _resnet: &Kl2dResnet,
+        _x: &Array,
+        _evaluated: bool,
+        build: &mut dyn FnMut() -> Result<Array>,
+    ) -> Result<Array> {
+        Self::eval_stage(build)
+    }
+
+    fn run_attention(
+        &self,
+        _is_encoder: bool,
+        _attn: &Kl2dAttention,
+        _x: &Array,
+        _plan: AttentionPlan<'_>,
+        build: &mut dyn FnMut() -> Result<Array>,
+    ) -> Result<Array> {
+        Self::eval_stage(build)
+    }
+
+    fn run_upsample(
+        &self,
+        _x: &Array,
+        _cw: &Array,
+        build: &mut dyn FnMut() -> Result<Array>,
+    ) -> Result<Array> {
+        Self::eval_scale_transition(build)
+    }
+
+    fn run_downsample(
+        &self,
+        _x: &Array,
+        _cw: &Array,
+        build: &mut dyn FnMut() -> Result<Array>,
+    ) -> Result<Array> {
+        Self::eval_scale_transition(build)
+    }
+}
+
 /// Loaded native MLX Kandinsky ImageSR 2.0 super-resolution transform.
 pub struct KandinskyImageSR {
     descriptor: TransformDescriptor,
@@ -240,8 +338,8 @@ impl KandinskyImageSR {
         )?)
     }
 
-    /// Run VAE encode -> baked DiT -> one-step correction -> VAE decode on one batch of NCHW tiles
-    /// `[batch, 3, tile_size, tile_size]` in `[0.0, 1.0]`.
+    /// Run per-tile VAE encode -> batched baked DiT -> one-step correction -> per-tile VAE decode
+    /// on one batch of NCHW tiles `[batch, 3, tile_size, tile_size]` in `[0.0, 1.0]`.
     fn infer_tiles_chunk(
         &self,
         tiles_nchw: &[f32],
@@ -255,69 +353,115 @@ impl KandinskyImageSR {
         }
         let policy = MlxExecPolicy::new();
         let tile_size = plan.tile_size as i32;
-        let b = batch as i32;
+        let tile_elements = 3 * (plan.tile_size as usize) * (plan.tile_size as usize);
+        if batch == 0 || tiles_nchw.len() != batch * tile_elements {
+            return Err(Error::Msg(format!(
+                "{MODEL_ID}: invalid tile chunk length {} for batch={batch} tile_size={tile_size}",
+                tiles_nchw.len()
+            )));
+        }
 
-        // 1. Pixels [0, 1] -> [-1, 1] in VAE dtype -> deterministic mean * scaling_factor (shift=0).
-        let pixels = Array::from_slice(tiles_nchw, &[b, 3, tile_size, tile_size]);
-        let vae_in =
-            subtract(&multiply(&pixels, scalar(2.0))?, scalar(1.0))?.as_dtype(self.vae.dtype())?;
-        let lq = self
-            .vae
-            .encode_mean_nchw(&vae_in, false, &NoopKl2dHooks)?
-            .as_dtype(Dtype::Float32)?;
-        policy.materialize(&lq)?;
+        // Stage 1: Per-tile VAE encode (`[1, 3, H, W]` -> `[1, 16, h, w]` F32) so pixel-space
+        // allocator cache stays bounded at B=1 and is flushed before the DiT stage.
+        let mut lq_tiles = Vec::with_capacity(batch);
+        for i in 0..batch {
+            if cancel.is_cancelled() {
+                return Err(Error::Canceled);
+            }
+            let tile_slice = &tiles_nchw[i * tile_elements..(i + 1) * tile_elements];
+            let lq_one = {
+                let pixels = Array::from_slice(tile_slice, &[1, 3, tile_size, tile_size]);
+                let vae_in = subtract(&multiply(&pixels, scalar(2.0))?, scalar(1.0))?
+                    .as_dtype(self.vae.dtype())?;
+                let encoded = self
+                    .vae
+                    .encode_mean_nchw(&vae_in, false, &VaeStageEvalHooks)?
+                    .as_dtype(Dtype::Float32)?;
+                policy.materialize(&encoded)?;
+                encoded
+            };
+            mlx_rs::memory::clear_cache();
+            lq_tiles.push(lq_one);
+        }
         if cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
 
-        // 2. NCHW [B, 16, h, w] -> [B, 1, h, w, 16] (optionally visual_cond concat) in model dtype.
-        let latent = lq.transpose_axes(&[0, 2, 3, 1])?.expand_dims(1)?;
-        let hidden_states = if self.transformer_config.visual_cond {
-            let lsh = latent.shape();
-            let mask = ones_dtype(&[lsh[0], lsh[1], lsh[2], lsh[3], 1], latent.dtype())?;
-            concatenate_axis(&[&latent, &latent, &mask], -1)?
+        let lq = if lq_tiles.len() == 1 {
+            lq_tiles.pop().expect("non-empty batch")
         } else {
-            latent
+            let refs: Vec<&Array> = lq_tiles.iter().collect();
+            let cat = concatenate_axis(&refs, 0)?;
+            policy.materialize(&cat)?;
+            drop(lq_tiles);
+            mlx_rs::memory::clear_cache();
+            cat
         };
-        let hidden_states = hidden_states.as_dtype(self.transformer.compute_dtype())?;
 
-        // 3. One-step baked transformer forward.
-        let pred = self
-            .transformer
-            .forward(&hidden_states, plan.timestep_index, attention_plan)?;
-        let pred_nchw = pred
-            .squeeze_axes(&[1])?
-            .transpose_axes(&[0, 3, 1, 2])?
-            .as_dtype(Dtype::Float32)?;
+        // Stage 2: Batched baked DiT forward + FP32 one-step rectified-flow correction.
+        let corrected = {
+            let latent = lq.transpose_axes(&[0, 2, 3, 1])?.expand_dims(1)?;
+            let hidden_states = if self.transformer_config.visual_cond {
+                let lsh = latent.shape();
+                let mask = ones_dtype(&[lsh[0], lsh[1], lsh[2], lsh[3], 1], latent.dtype())?;
+                concatenate_axis(&[&latent, &latent, &mask], -1)?
+            } else {
+                latent
+            };
+            let hidden_states = hidden_states.as_dtype(self.transformer.compute_dtype())?;
+            policy.materialize(&hidden_states)?;
 
-        // 4. One-step rectified-flow correction in FP32: `corrected = lq - t * pred`.
-        let corrected = subtract(&lq, &multiply(scalar(plan.timestep), &pred_nchw)?)?;
-        policy.materialize(&corrected)?;
+            let pred =
+                self.transformer
+                    .forward(&hidden_states, plan.timestep_index, attention_plan)?;
+            drop(hidden_states);
+
+            let pred_nchw = pred
+                .squeeze_axes(&[1])?
+                .transpose_axes(&[0, 3, 1, 2])?
+                .as_dtype(Dtype::Float32)?;
+            drop(pred);
+
+            let corrected = subtract(&lq, &multiply(scalar(plan.timestep), &pred_nchw)?)?;
+            policy.materialize(&corrected)?;
+            drop(pred_nchw);
+            drop(lq);
+            corrected
+        };
+        mlx_rs::memory::clear_cache();
         if cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
 
-        // 5. VAE decode (`AutoencoderKl2d::decode_nchw` divides by `scaling_factor`, `shift = 0.0`).
-        // With `Kl2dComputeDtype::WeightDtypeOutputF32` under `Precision::Bf16`, `decode_nchw`
-        // casts FP32 `corrected` to BF16, runs the decoder in BF16, and promotes outputs to FP32.
-        let decoded = self
-            .vae
-            .decode_nchw(&corrected, &NoopKl2dHooks)?
-            .as_dtype(Dtype::Float32)?;
-        let out = multiply(
-            &add(&clip(&decoded, (-1.0f32, 1.0f32))?, scalar(1.0))?,
-            scalar(0.5),
-        )?
-        .as_dtype(Dtype::Float32)?;
-        policy.materialize(&out)?;
-        if cancel.is_cancelled() {
-            return Err(Error::Canceled);
+        // Stage 3: Per-tile VAE decode (`[1, 16, h, w]` -> `[1, 3, H, W]` in `[0, 1]`) so
+        // pixel-space decode cache never overlaps with DiT or other batch tiles.
+        let mut host = Vec::with_capacity(batch * tile_elements);
+        for i in 0..batch {
+            if cancel.is_cancelled() {
+                return Err(Error::Canceled);
+            }
+            {
+                let corr_one = if batch == 1 {
+                    corrected.clone()
+                } else {
+                    mlx_layers::slice_axis(&corrected, 0, i as i32, 1)?
+                };
+                let decoded = self
+                    .vae
+                    .decode_nchw(&corr_one, &VaeStageEvalHooks)?
+                    .as_dtype(Dtype::Float32)?;
+                let out = multiply(
+                    &add(&clip(&decoded, (-1.0f32, 1.0f32))?, scalar(1.0))?,
+                    scalar(0.5),
+                )?
+                .as_dtype(Dtype::Float32)?;
+                let flat = out.reshape(&[tile_elements as i32])?;
+                policy.materialize(&flat)?;
+                host.extend_from_slice(flat.as_slice::<f32>());
+            }
+            mlx_rs::memory::clear_cache();
         }
-
-        let total = batch * 3 * (plan.tile_size as usize) * (plan.tile_size as usize);
-        let flat = out.reshape(&[total as i32])?;
-        policy.materialize(&flat)?;
-        let host = flat.as_slice::<f32>().to_vec();
+        drop(corrected);
         mlx_rs::memory::clear_cache();
         Ok(host)
     }

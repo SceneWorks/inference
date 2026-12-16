@@ -57452,7 +57452,18 @@
       "MODEL_PROOF_OUTPUT_DIR"
     ],
     "device_witness": "Source-owned successful learned Tensor boundary on Candle CUDA with real Kandinsky ImageSR 2.0 weights",
-    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; exact dimensions, finiteness, creativity delta, seam continuity, tile_batch_size parity, raw one_step_t parity, and mid-run cancellation",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; exact dimensions, finiteness, creativity delta, seam continuity, tile_batch_size parity, raw one_step_t parity, and mid-run cancellation; preserves input/output PNGs and receipt.json.",
+    "output_artifacts": [
+      "case1_photo_257x193_in.png",
+      "case1_photo_514x386_x2.png",
+      "case2_illus_160x128_in.png",
+      "case2_illus_640x512_x4_c0.png",
+      "case2_illus_640x512_x4_c8.png",
+      "case3_grid_320x280_in.png",
+      "case3_grid_1280x1120_x4_c4_b1.png",
+      "case3_grid_1280x1120_x4_c4_b2.png",
+      "receipt.json"
+    ],
     "hub_snapshots": [
       {
         "environment": "KANDINSKY_IMAGESR_2_SNAPSHOT",

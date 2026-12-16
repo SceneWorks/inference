@@ -195,6 +195,9 @@ fn real_weights_kandinsky_imagesr_2_mlx_proof() {
 
     // Case 1: Odd/rectangular photo-like 257x193 x2 (default creativity 4).
     let photo = make_photo_like_image(257, 193);
+    if let Some(dir) = &output_dir {
+        save_rgb_png(dir, "input_photo_257x193.png", &photo);
+    }
     let mut photo_steps = Vec::new();
     let req_photo = TransformRequest {
         image: photo.clone(),
@@ -212,16 +215,18 @@ fn real_weights_kandinsky_imagesr_2_mlx_proof() {
             }
         })
         .expect("case 1: 257x193 x2");
-    assert_eq!(
-        (completed_photo.image.width, completed_photo.image.height),
-        (514, 386)
-    );
+    let photo_out_dims = (completed_photo.image.width, completed_photo.image.height);
+    assert_eq!(photo_out_dims, (514, 386));
     assert!(!photo_steps.is_empty());
-    assert!(pixel_stddev(&completed_photo.image) > 5.0);
+    let photo_stddev = pixel_stddev(&completed_photo.image);
+    assert!(photo_stddev > 5.0);
+    if let Some(dir) = &output_dir {
+        save_rgb_png(dir, "output_photo_x2_c4.png", &completed_photo.image);
+    }
 
     // Case 4b: Raw one_step_t=0.15 must match creativity=4 on x2 exactly.
     let req_raw_t = TransformRequest {
-        image: photo.clone(),
+        image: photo,
         target: TargetSize::Scale(2.0),
         kandinsky_imagesr: Some(KandinskyImageSrOptions {
             one_step_t: Some(0.15),
@@ -238,9 +243,14 @@ fn real_weights_kandinsky_imagesr_2_mlx_proof() {
         raw_t_max_diff, 0,
         "one_step_t=0.15 must match creativity=4 exactly on x2 (mean={raw_t_mean_diff})"
     );
+    drop(completed_photo);
+    drop(out_raw_t);
 
     // Case 2: Small illustration 160x128 x4 at creativity=0 and creativity=8.
     let illus = make_illustration_image(160, 128);
+    if let Some(dir) = &output_dir {
+        save_rgb_png(dir, "input_illus_160x128.png", &illus);
+    }
     let out_illus_c0 = transform
         .apply(
             &TransformRequest {
@@ -255,10 +265,15 @@ fn real_weights_kandinsky_imagesr_2_mlx_proof() {
             &mut |_| {},
         )
         .expect("case 2a: 160x128 x4 creativity=0");
+    let illus_out_dims = (out_illus_c0.width, out_illus_c0.height);
+    assert_eq!(illus_out_dims, (640, 512));
+    if let Some(dir) = &output_dir {
+        save_rgb_png(dir, "output_illus_x4_c0.png", &out_illus_c0);
+    }
     let out_illus_c8 = transform
         .apply(
             &TransformRequest {
-                image: illus.clone(),
+                image: illus,
                 target: TargetSize::Scale(4.0),
                 kandinsky_imagesr: Some(KandinskyImageSrOptions {
                     creativity: Some(8),
@@ -269,17 +284,24 @@ fn real_weights_kandinsky_imagesr_2_mlx_proof() {
             &mut |_| {},
         )
         .expect("case 2b: 160x128 x4 creativity=8");
-    assert_eq!((out_illus_c0.width, out_illus_c0.height), (640, 512));
     assert_eq!((out_illus_c8.width, out_illus_c8.height), (640, 512));
+    if let Some(dir) = &output_dir {
+        save_rgb_png(dir, "output_illus_x4_c8.png", &out_illus_c8);
+    }
     let (creativity_mean_diff, creativity_max_diff) =
         mean_and_max_abs_diff(&out_illus_c0, &out_illus_c8);
     assert!(
         creativity_mean_diff > 0.1,
         "creativity 0 vs 8 produced negligible change: mean={creativity_mean_diff}, max={creativity_max_diff}"
     );
+    drop(out_illus_c0);
+    drop(out_illus_c8);
 
     // Case 3: Multi-tile fine grid+text pattern 320x280 x4 creativity=4 (2x2 = 4 tiles).
     let grid = make_grid_text_pattern(320, 280);
+    if let Some(dir) = &output_dir {
+        save_rgb_png(dir, "input_grid_320x280.png", &grid);
+    }
     let mut grid_b1_steps = Vec::new();
     let out_grid_b1 = transform
         .apply(
@@ -300,8 +322,12 @@ fn real_weights_kandinsky_imagesr_2_mlx_proof() {
             },
         )
         .expect("case 3: 320x280 x4 creativity=4 batch=1");
-    assert_eq!((out_grid_b1.width, out_grid_b1.height), (1280, 1120));
+    let grid_out_dims = (out_grid_b1.width, out_grid_b1.height);
+    assert_eq!(grid_out_dims, (1280, 1120));
     assert_eq!(grid_b1_steps, vec![(1, 4), (2, 4), (3, 4), (4, 4)]);
+    if let Some(dir) = &output_dir {
+        save_rgb_png(dir, "output_grid_x4_c4_b1.png", &out_grid_b1);
+    }
     // Tile 0 ends at HR y=1024 and x=1024 for 320x280 x4 (tops=[0, 24], lefts=[0, 64]).
     let (seam_y_ratio, seam_x_ratio) = seam_continuity_ratio(&out_grid_b1, 1023, 1023);
     assert!(
@@ -331,11 +357,16 @@ fn real_weights_kandinsky_imagesr_2_mlx_proof() {
         )
         .expect("case 4a: 320x280 x4 creativity=4 batch=2");
     assert_eq!(grid_b2_steps, vec![(2, 4), (4, 4)]);
+    if let Some(dir) = &output_dir {
+        save_rgb_png(dir, "output_grid_x4_c4_b2.png", &out_grid_b2);
+    }
     let (batch_mean_diff, batch_max_diff) = mean_and_max_abs_diff(&out_grid_b1, &out_grid_b2);
     assert!(
         batch_mean_diff < 1.0 && batch_max_diff <= 8,
         "tile_batch_size=2 vs 1 diverged: mean={batch_mean_diff:.4}, max={batch_max_diff}"
     );
+    drop(out_grid_b1);
+    drop(out_grid_b2);
 
     // Case 4c: Mid-run cooperative cancellation after chunk 1 on multi-tile 320x280 x4.
     let cancel = CancelFlag::new();
@@ -343,7 +374,7 @@ fn real_weights_kandinsky_imagesr_2_mlx_proof() {
     let cancel_err = transform
         .apply(
             &TransformRequest {
-                image: grid.clone(),
+                image: grid,
                 target: TargetSize::Scale(4.0),
                 cancel,
                 kandinsky_imagesr: Some(KandinskyImageSrOptions {
@@ -368,35 +399,26 @@ fn real_weights_kandinsky_imagesr_2_mlx_proof() {
     );
 
     if let Some(dir) = &output_dir {
-        save_rgb_png(dir, "input_photo_257x193.png", &photo);
-        save_rgb_png(dir, "output_photo_x2_c4.png", &completed_photo.image);
-        save_rgb_png(dir, "input_illus_160x128.png", &illus);
-        save_rgb_png(dir, "output_illus_x4_c0.png", &out_illus_c0);
-        save_rgb_png(dir, "output_illus_x4_c8.png", &out_illus_c8);
-        save_rgb_png(dir, "input_grid_320x280.png", &grid);
-        save_rgb_png(dir, "output_grid_x4_c4_b1.png", &out_grid_b1);
-        save_rgb_png(dir, "output_grid_x4_c4_b2.png", &out_grid_b2);
-
         let receipt = serde_json::json!({
             "model_id": "kandinsky_imagesr_2",
             "backend": "mlx",
             "cases": {
                 "photo_257x193_x2_c4": {
                     "input": [257, 193],
-                    "output": [completed_photo.image.width, completed_photo.image.height],
-                    "stddev": pixel_stddev(&completed_photo.image),
+                    "output": [photo_out_dims.0, photo_out_dims.1],
+                    "stddev": photo_stddev,
                     "raw_t_0_15_mean_diff": raw_t_mean_diff,
                     "raw_t_0_15_max_diff": raw_t_max_diff,
                 },
                 "illus_160x128_x4_c0_vs_c8": {
                     "input": [160, 128],
-                    "output": [out_illus_c0.width, out_illus_c0.height],
+                    "output": [illus_out_dims.0, illus_out_dims.1],
                     "creativity_mean_diff": creativity_mean_diff,
                     "creativity_max_diff": creativity_max_diff,
                 },
                 "grid_320x280_x4_c4_multitile": {
                     "input": [320, 280],
-                    "output": [out_grid_b1.width, out_grid_b1.height],
+                    "output": [grid_out_dims.0, grid_out_dims.1],
                     "seam_y_ratio": seam_y_ratio,
                     "seam_x_ratio": seam_x_ratio,
                     "batch2_vs_batch1_mean_diff": batch_mean_diff,

@@ -28,9 +28,12 @@ use mlx_layers::slice_axis;
 use mlx_rs::ops::{add, multiply, split};
 use mlx_rs::{Array, Dtype};
 
-/// Materialize intermediate hidden states every `MATERIALIZE_BLOCK_INTERVAL` blocks to keep lazy
-/// Metal graphs bounded across all 50 visual DiT blocks and keep cooperative cancellation responsive.
-const MATERIALIZE_BLOCK_INTERVAL: usize = 8;
+/// Materialize intermediate hidden states every `MATERIALIZE_BLOCK_INTERVAL` blocks and flush
+/// MLX's Metal allocator cache every `CLEAR_CACHE_BLOCK_INTERVAL` blocks to keep lazy Metal
+/// graphs and working memory bounded across all 50 visual DiT blocks (especially when `B > 1`)
+/// and keep cooperative cancellation responsive.
+const MATERIALIZE_BLOCK_INTERVAL: usize = 4;
+const CLEAR_CACHE_BLOCK_INTERVAL: usize = 16;
 
 fn load_linear_cast(w: &Weights, base: &str, bias: bool, dtype: Dtype) -> Result<AdaptableLinear> {
     let mut layer = mlx_gen::quant::lin(w, base, bias, DEFAULT_GROUP_SIZE)?;
@@ -597,6 +600,9 @@ impl KandinskyImageSRBakedTransformer3DModel {
             )?;
             if (idx + 1) % MATERIALIZE_BLOCK_INTERVAL == 0 && idx + 1 < self.blocks.len() {
                 policy.materialize(&hidden)?;
+                if (idx + 1) % CLEAR_CACHE_BLOCK_INTERVAL == 0 {
+                    mlx_rs::memory::clear_cache();
+                }
             }
         }
         if attention_plan.is_cancelled() {
