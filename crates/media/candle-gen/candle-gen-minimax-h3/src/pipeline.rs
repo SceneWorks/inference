@@ -536,6 +536,7 @@ pub fn render_latents_with_observer(
         on_step,
         on_observed_step,
         None,
+        None,
     )
 }
 
@@ -551,6 +552,7 @@ pub(crate) fn render_latents_with_continuity(
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
     on_observed_step: Option<&mut dyn FnMut(usize, std::time::Duration)>,
+    held: Option<crate::continuity::HeldRows>,
     continuity: Option<&mut crate::continuity::RenderContinuity>,
 ) -> Result<RenderedLatents> {
     let g = *layout.geometry();
@@ -565,10 +567,6 @@ pub(crate) fn render_latents_with_continuity(
         "flow_velocity",
     );
     let adaln = adaln_schedule(schedule)?;
-    let held = continuity
-        .as_ref()
-        .map(|c| crate::continuity::HeldRows::new(&c.plan, layout, video_rows))
-        .transpose()?;
     let (video, audio) = crate::denoise::denoise_av_with_holds(
         model,
         layout,
