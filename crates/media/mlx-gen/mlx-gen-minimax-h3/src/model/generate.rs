@@ -17,7 +17,7 @@ impl MiniMaxH3 {
                 .is_some_and(|v| v.enabled),
             ..Default::default()
         };
-        self.validate(req)?;
+        validate_request(&self.descriptor.capabilities, req)?;
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
@@ -69,7 +69,12 @@ impl MiniMaxH3 {
         // byte-different and structurally identical, so this is the only thing standing between a
         // request and a plausible render off the wrong 66 GB. See [`MiniMaxH3Task`].
         let (task, resolution) = MiniMaxH3Task::resolve_request(req)?;
-        let patch = self.task_dit_config(task)?.patch_size;
+        let cfg = self.task_dit_config(task)?;
+        let patch = cfg.patch_size;
+        let mut carry = self.prepare_continuity(req, &geometry, &cfg, resolution.checkpoint)?;
+        if let Some(plan) = carry.as_mut() {
+            plan.record_sampling(seed, schedule.num_evals(), 1.0, video_shift);
+        }
         // The rung-4 admission (sc-18662), resolved once and carried to every heavy phase — the
         // conditioning and denoise residency must agree, or half the request streams while the
         // other half quietly holds a resident stack.
@@ -88,6 +93,7 @@ impl MiniMaxH3 {
                 &schedule,
                 seed,
                 window,
+                carry.as_ref(),
                 on_progress,
             );
         }
@@ -280,7 +286,7 @@ impl MiniMaxH3 {
             _ => None,
         };
         let mut curved = crate::step_curve::StepCurveVelocity::new(&mut model, curved);
-        let rendered = render_latents_with_observer(
+        let (rendered, captured) = render_latents_with_carry(
             &mut curved,
             &layout,
             &schedule,
@@ -291,6 +297,7 @@ impl MiniMaxH3 {
             &mut on_step,
             h3_terminal_telemetry
                 .then_some(&mut observe_step as &mut dyn FnMut(usize, std::time::Duration)),
+            carry.as_ref(),
         )?;
         if let Some(probe) = terminal_probe {
             self.veda_report.borrow_mut().terminal_telemetry = Some(probe.finish("mlx"));
@@ -321,6 +328,7 @@ impl MiniMaxH3 {
                 geometry.joint.num_frames
             )));
         }
+        crate::continuity::publish(carry.as_ref(), captured, &req.cancel)?;
         Ok(GenerationOutput::Video {
             frames,
             fps: crate::denoise::MINIMAX_H3_FPS as u32,

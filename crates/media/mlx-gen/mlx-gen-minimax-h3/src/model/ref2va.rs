@@ -38,6 +38,7 @@ impl MiniMaxH3 {
         schedule: &JointSchedule,
         seed: u64,
         window: Option<u32>,
+        carry: Option<&gen_core_h3::h3_continuity::H3CarryPlan>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         use crate::conditioning::{
@@ -530,7 +531,7 @@ impl MiniMaxH3 {
         };
         let mut curved = crate::step_curve::StepCurveVelocity::new(&mut model, curved);
         release(blurred_rows);
-        let rendered = render_latents_with_observer(
+        let (rendered, captured) = render_latents_with_carry(
             &mut curved,
             &layout,
             schedule,
@@ -541,6 +542,7 @@ impl MiniMaxH3 {
             &mut on_step,
             h3_terminal_telemetry
                 .then_some(&mut observe_step as &mut dyn FnMut(usize, std::time::Duration)),
+            carry,
         )?;
         if let Some(probe) = terminal_probe {
             self.veda_report.borrow_mut().terminal_telemetry = Some(probe.finish("mlx"));
@@ -571,6 +573,7 @@ impl MiniMaxH3 {
             trim,
             crate::denoise::MINIMAX_H3_FPS,
         )?;
+        crate::continuity::publish(carry, captured, &req.cancel)?;
         Ok(GenerationOutput::Video {
             frames,
             fps: crate::denoise::MINIMAX_H3_FPS as u32,

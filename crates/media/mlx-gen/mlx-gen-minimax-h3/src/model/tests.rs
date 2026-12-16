@@ -22,12 +22,8 @@ fn render_wires_selected_patch_and_actual_reference_channels_before_conditioning
         "render conditioning cannot use the stock patch constant"
     );
     let compact: String = src.chars().filter(|c| !c.is_whitespace()).collect();
-    assert_eq!(
-        compact
-            .matches("letpatch=self.task_dit_config(task)?.patch_size;")
-            .count(),
-        2
-    );
+    assert!(compact.contains("letcfg=self.task_dit_config(task)?;letpatch=cfg.patch_size;"));
+    assert!(compact.contains("letpatch=self.task_dit_config(task)?.patch_size;"));
     // SW-6060: the composed body encodes every anchor and native reference through one visual
     // encoder closure, at the selected patch.
     assert_eq!(
@@ -61,7 +57,7 @@ fn render_wires_selected_patch_and_actual_reference_channels_before_conditioning
     );
     assert_eq!(
         compact
-            .matches("render_latents_with_observer(&mutcurved,")
+            .matches("render_latents_with_carry(&mutcurved,")
             .count(),
         2
     );
@@ -283,6 +279,7 @@ pub(crate) fn generator_with(dit_dir: &str, load_shape: mlx_gen::gen_core::LoadS
         load_shape,
         memory_strategy: crate::memory_strategy::contract_for(&spec).expect("contract"),
         memory_tier: crate::memory_strategy::numeric_tier(&spec),
+        load_spec: spec,
     }
 }
 
