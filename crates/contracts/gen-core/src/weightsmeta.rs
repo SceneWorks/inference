@@ -1065,12 +1065,13 @@ pub fn safetensors_dir_bytes(dir: impl AsRef<Path>) -> u64 {
 }
 
 /// On-disk `.safetensors` bytes at `path`, whether it is a **directory** (the recursive
-/// [`safetensors_dir_bytes`] sum) or a **single file** (its length, if a non-hidden `.safetensors`).
-/// The dispatcher behind [`crate::registry::PerComponentBytes::from_root_subdirs`], so a provider can
-/// name either a component *subdir* (`"text_encoder"`, `"transformer"`, `"vae"`) or a flat component
-/// *file* (`"t5_encoder.safetensors"`, `"low_noise_model.safetensors"` — the bernini / anima layouts,
-/// which put components in individual root-level files rather than diffusers subdirs). `0` when `path`
-/// is missing or is not a countable weight.
+/// [`safetensors_dir_bytes`] sum) or a **single file** (its length, if a non-hidden
+/// `.safetensors`). The dispatcher behind
+/// [`crate::registry::PerComponentBytes::from_root_subdirs`], so a provider can name either a
+/// component *subdir* (`"text_encoder"`, `"transformer"`, `"vae"`) or a flat component *file*
+/// (`"t5_encoder.safetensors"`, `"low_noise_model.safetensors"` — flat layouts such as anima's,
+/// which put components in individual root-level files rather than diffusers subdirs). `0` when
+/// `path` is missing or is not a countable weight.
 pub fn safetensors_path_bytes(path: impl AsRef<Path>) -> u64 {
     let path = path.as_ref();
     let Ok(meta) = std::fs::metadata(path) else {
@@ -2979,9 +2980,9 @@ mod tests {
         assert_eq!(safetensors_dir_bytes(root), 123);
     }
 
-    /// sc-10894: `safetensors_path_bytes` dispatches on kind — the recursive sum for a DIR, the file
-    /// length for a single non-hidden `.safetensors` FILE (the bernini/anima flat-component layout), and
-    /// `0` for a non-weight file or a `._*` sidecar file.
+    /// sc-10894: `safetensors_path_bytes` dispatches on kind — the recursive sum for a DIR, the
+    /// file length for a single non-hidden `.safetensors` FILE (a flat-component layout such as
+    /// anima's), and `0` for a non-weight file or a `._*` sidecar file.
     #[test]
     fn safetensors_path_bytes_handles_file_and_dir() {
         let tmp = fixture_dir("gencore_pathbytes_");

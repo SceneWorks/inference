@@ -6,10 +6,6 @@
       "rope": "shared: qkv::prepare RotateHalf (DiT, conditioner) + nn::apply_text_rope (text encoder); cos/sin (Cosmos 3-axis)",
       "modulate": "shared: nn::modulate (compiled glue, one_matches_scale=true)"
     },
-    "mlx-gen-bernini": {
-      "rope": "shared: nn::apply_text_rope (Qwen2.5-VL M-RoPE apply_mrope, SW-6140) + qkv::apply_rope_eager RotateHalf (vision tower, SW-6140); cos/sin (M-RoPE / 2-D vision)",
-      "modulate": "shared: nn::modulate_eager strong-f32 1 (clip_diff SimpleMLPAdaLN, SW-6140)"
-    },
     "mlx-gen-chroma": {
       "rope": "shared: qkv::prepare + qkv::apply_rope AdjacentPair (concat-then-RoPE); cos/sin (3-axis)",
       "modulate": "shared: nn::modulate (compiled glue, strong-f32 1)"

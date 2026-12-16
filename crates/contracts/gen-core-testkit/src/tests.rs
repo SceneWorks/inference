@@ -213,7 +213,8 @@ impl Stub {
         }
     }
 
-    /// sc-19559: a stub advertising a step RANGE rather than an exact menu — SVD's shape. The
+    /// sc-19559: a stub advertising a step RANGE rather than an exact menu — the shape the
+    /// since-retired SVD-XT providers declared. The
     /// `enforced = false` twin is the same defect as [`Stub::fixed_schedule`]'s: the descriptor
     /// declares the ceiling and `validate` never applies it, so a caller's over-ceiling `steps`
     /// reaches the engine.
@@ -474,7 +475,7 @@ fn advertising_a_fixed_schedule_without_enforcing_it_fails_validate_honesty() {
 }
 
 /// sc-19559 — the same honesty contract for the RANGE shape. A provider that advertises a ceiling
-/// and does not enforce it is the SVD defect the story names: `MAX_STEPS = 200` was real inside
+/// and does not enforce it is the SVD-XT defect the story names: `MAX_STEPS = 200` was real inside
 /// the engine but invisible on the surface, and the mirror failure — a surface that claims a
 /// bound the engine ignores — is what this catches.
 ///
@@ -767,8 +768,8 @@ fn registry_sweep_passes_for_the_registered_stub() {
     registry_conformance(&registry());
 }
 
-/// `check_progress_with` accepts a request-supplied run (the SVD/SeedVR2/renderer shape) and flags
-/// a resolved-total mismatch when `expected_total` is pinned.
+/// `check_progress_with` accepts a request-supplied run (the image→video/SeedVR2/renderer shape)
+/// and flags a resolved-total mismatch when `expected_total` is pinned.
 #[test]
 fn progress_with_checks_request_supplied_runs() {
     let g = Stub::new(STUB_ID, Behavior::good());

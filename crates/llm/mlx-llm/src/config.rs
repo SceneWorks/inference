@@ -140,7 +140,7 @@ impl ModelConfig {
         }
         // VLM wrappers (Qwen3-VL, Qwen2.5-VL, Gemma-3, Gemma 4) nest decoder fields under
         // `text_config` (`hidden_size`, `num_hidden_layers`, `rope_theta`, …), falling back to the
-        // top level for flat configs (e.g. Bernini `qwen2_5_vl_config.json`, standalone Gemma-3).
+        // top level for flat configs (e.g. a flat `qwen2_5_vl_config.json`, standalone Gemma-3).
         let v = if architecture.nests_text_config() {
             top.get("text_config").unwrap_or(top)
         } else {
@@ -1149,7 +1149,7 @@ mod tests {
         assert_eq!(cfg.layer_attention(5).rope_theta, 1_000_000.0);
         assert_eq!(cfg.layer_attention(5).sliding_window, None);
 
-        // Qwen2.5-VL-7B (flat config like Bernini `qwen2_5_vl_config.json`, chunked M-RoPE).
+        // Qwen2.5-VL-7B (a flat `qwen2_5_vl_config.json`, chunked M-RoPE).
         let qwen25 = json!({
             "architectures": ["Qwen2_5_VLForConditionalGeneration"],
             "model_type": "qwen2_5_vl",

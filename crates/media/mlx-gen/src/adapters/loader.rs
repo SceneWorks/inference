@@ -665,8 +665,8 @@ pub fn apply_adapters_strict(
 /// diff-patch targets are surfaced on `stderr` **and** returned on
 /// [`ApplyReport::diff_patch_unapplied`], so a provider can put a partial install in front of the user
 /// instead of leaving it in an engine log (sc-15326); a file that folds nothing **and** matches no
-/// low-rank target still errors via the combined guard. Krea's filter-bypass and Krea Realtime's
-/// step-distill entry.
+/// low-rank target still errors via the combined guard. Krea's filter-bypass entry (and formerly
+/// Krea Realtime's step-distill entry, retired in SW-F407).
 ///
 /// A spec at **scale 0** folds nothing (sc-15265 — a disabled adapter is byte-identical to an
 /// uninstalled one), but its resolved targets still relax the guard, so disabling a *pure* diff-patch

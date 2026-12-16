@@ -358,11 +358,12 @@ fn stochastic_draws_for_step(
 ///
 /// An engine supplies its [`gen_core::sampling::ModelSampling`] (`FlowModelSampling` for the
 /// rectified-flow cohort, `DiscreteModelSampling` for the ε/DDPM cohort — SDXL/Kolors,
-/// `EdmModelSampling` for the v-prediction outliers — SVD), its σ schedule, and its model forward (as
-/// `predict`). The `ModelSampling` recombines the raw model output into a denoised `x0` estimate and
-/// supplies the `c_in` input scaling, so the curated solver (Euler / Heun / DPM++ 2M·SDE / UniPC /
-/// ancestral / LCM / DDIM) never sees the prediction type — it integrates `x0` in k-diffusion sigma
-/// space regardless. This is what lets one solver library serve flow, EPS, and EDM engines alike.
+/// `EdmModelSampling` for the v-prediction outliers, e.g. the SVD preset), its σ schedule, and its
+/// model forward (as `predict`). The `ModelSampling` recombines the raw model output into a
+/// denoised `x0` estimate and supplies the `c_in` input scaling, so the curated solver (Euler /
+/// Heun / DPM++ 2M·SDE / UniPC / ancestral / LCM / DDIM) never sees the prediction type — it
+/// integrates `x0` in k-diffusion sigma space regardless. This is what lets one solver library
+/// serve flow, EPS, and EDM engines alike.
 ///
 /// - `sampler_name`: the canonical curated solver name. Unknown / `None` / a non-solver alias falls
 ///   back to plain Euler (N3 — never hard-fail a generation over a sampling knob).
@@ -3862,8 +3863,8 @@ mod tests {
 
 /// Real-backend (candle `Tensor`, CPU) parity for the gen-core guidance library over
 /// [`CandleLatentOps`] (sc-7440) — the candle twin of mlx-gen's `guidance_ops_tests`. Proves the
-/// trait impl reproduces the bespoke Lens/Bernini combine and `apg @ eta=1/nt=0/no-momentum == cfg`
-/// on real `Tensor`, not just `CpuLatentOps`.
+/// trait impl reproduces the bespoke (since-retired) Lens/Bernini combine and `apg @
+/// eta=1/nt=0/no-momentum == cfg` on real `Tensor`, not just `CpuLatentOps`.
 #[cfg(test)]
 mod guidance_ops_tests {
     use super::*;

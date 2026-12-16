@@ -21,7 +21,7 @@ use mlx_gen::{Error, Result};
 /// Used when a T2V/TI2V request omits its own negative prompt and CFG is active.
 pub const SAMPLE_NEG_PROMPT: &str = "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走";
 
-/// Resolution envelope for the **14B family** (T2V/I2V-A14B, SCAIL-2, VACE, Bernini): `1280·720`
+/// Resolution envelope for the **14B family** (T2V/I2V-A14B, SCAIL-2, VACE): `1280·720`
 /// = 921 600 px. Upstream's `MAX_AREA_CONFIGS` for `t2v-A14B` / `i2v-A14B` (Wan2.2) and `vace-14B`
 /// (Wan2.1). These ride the z16 VAE → a 16-px grid, so `720 = 45·16` is on-lattice and `1280×720`
 /// is the family's canonical 720p. Mirrors candle's `candle_gen_wan::config::MAX_AREA_14B`.
@@ -148,7 +148,7 @@ pub struct WanModelConfig {
 
     /// Resolution envelope in px (0 = no limit). Upstream's own per-task budget from
     /// `wan/configs/__init__.py`'s `MAX_AREA_CONFIGS`: **921 600** (`1280*720`) for the 14B family
-    /// (T2V/I2V-A14B, SCAIL-2, VACE, Bernini — z16 VAE, 16-px grid, so 720 is on-lattice) and
+    /// (T2V/I2V-A14B, SCAIL-2, VACE — z16 VAE, 16-px grid, so 720 is on-lattice) and
     /// **901 120** (`1280*704`) for the TI2V-5B, whose z48 VAE forces a 32-px grid that 720 misses.
     /// A request over the cap is **rejected** in `validate_impl`, never silently refit (sc-12308).
     pub max_area: usize,
@@ -445,13 +445,14 @@ ArtifactInput,
         }
         // `max_area` is deliberately NOT overlaid (sc-12308). It is an **engine-owned policy
         // constant**, not a property of the weights: nothing in a tensor snapshot determines a
-        // resolution budget, so — unlike `dim`/`vae_stride`/`in_dim`, which describe the checkpoint —
-        // it must come from the preset alone. Reading it back from `config.json` turned it into a
+        // resolution budget, so — unlike `dim`/`vae_stride`/`in_dim`, which describe the checkpoint
+        // — it must come from the preset alone. Reading it back from `config.json` turned it into a
         // constant distributed across every converted snapshot, and they drifted: the shipped
-        // `wan2.2-i2v-a14b-mlx` bakes `901120` (the TI2V-5B's budget), and `wan2.2-t2v-a14b-mlx` and
-        // `bernini-mlx` bake `0` (no cap). Overlaying those would silently re-impose the very values
-        // this fix removes, on every already-installed model, and no re-host could be trusted to
-        // dislodge them. The preset is the single source of truth; a stale baked key is now ignored.
+        // `wan2.2-i2v-a14b-mlx` bakes `901120` (the TI2V-5B's budget), and `wan2.2-t2v-a14b-mlx`
+        // and the since-retired `bernini-mlx` bake `0` (no cap). Overlaying those would silently
+        // re-impose the very values this fix removes, on every already-installed model, and no
+        // re-host could be trusted to dislodge them. The preset is the single source of truth; a
+        // stale baked key is now ignored.
         set_usize(v, "t5_vocab_size", &mut self.t5_vocab_size);
         set_usize(v, "t5_dim", &mut self.t5_dim);
         set_usize(v, "t5_dim_attn", &mut self.t5_dim_attn);
@@ -883,9 +884,9 @@ mod tests {
     /// sc-12308: `max_area` is engine-owned and a snapshot's baked value must NOT override it.
     ///
     /// The shipped snapshots really do carry stale values — `SceneWorks/wan2.2-i2v-a14b-mlx`'s
-    /// `config.json` bakes `901120` (the TI2V-5B's budget) and `wan2.2-t2v-a14b-mlx` / `bernini-mlx`
-    /// bake `0` (no cap). While the loader overlaid this key, correcting the presets alone was a
-    /// no-op on every already-installed model.
+    /// `config.json` bakes `901120` (the TI2V-5B's budget) and `wan2.2-t2v-a14b-mlx` (and the
+    /// since-retired `bernini-mlx`) bake `0` (no cap). While the loader overlaid this key,
+    /// correcting the presets alone was a no-op on every already-installed model.
     #[test]
     fn baked_max_area_does_not_override_the_preset() {
         // The exact stale key the shipped I2V snapshot carries, on an otherwise-I2V config.
@@ -897,7 +898,7 @@ mod tests {
             "a baked max_area must be ignored — the preset owns the envelope"
         );
 
-        // The shipped T2V/bernini snapshots bake `0`; that must not re-open the cap either.
+        // The shipped T2V snapshot bakes `0`; that must not re-open the cap either.
         let mut t = WanModelConfig::wan22_t2v_14b().to_json();
         t["max_area"] = serde_json::json!(0);
         assert_eq!(WanModelConfig::from_config_json(&t).max_area, MAX_AREA_14B);

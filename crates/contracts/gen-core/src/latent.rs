@@ -482,8 +482,9 @@ pub const SANA_LATENT_SPACE: LatentSpace = LatentSpace {
     normalization: LatentNormalization::affine(0.41407, 0.0),
 };
 
-/// Stable Video Diffusion's frame-preserving four-channel latent. Its temporal decoder mixes
-/// frames, but it consumes one latent frame per output frame rather than a compressed time grid.
+/// The SD-VAE four-channel latent (`stabilityai/sd-vae-ft-mse`, scale 0.18215) that Supra2-IMG
+/// decodes. Named for Stable Video Diffusion, whose (since-retired, SW-F407) temporal decoder first
+/// consumed it one latent frame per output frame; the name is kept because it is public API.
 pub const SVD_LATENT_SPACE: LatentSpace = LatentSpace {
     channels: 4,
     spatial_compression: SpatialCompression {

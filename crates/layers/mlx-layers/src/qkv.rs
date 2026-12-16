@@ -877,9 +877,4 @@ pub const EXEMPTIONS: &[Exemption] = &[
         deviation: "No QK-norm at all (a post-attention LayerNorm instead), RoPE on patch tokens \
                     only with the CLS token passed through, and an asymmetric q/v-only bias.",
     },
-    Exemption {
-        path: "mlx-gen-svd/src/..",
-        deviation: "No QK-norm, no RoPE, no adapters, no quantization — the primitive degenerates \
-                    to a no-op wrapper, so using it would be pure indirection.",
-    },
 ];

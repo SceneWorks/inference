@@ -1,6 +1,6 @@
 //! Canonical Qwen2.5-VL vision encoder (`Qwen2_5_VisionTransformerPretrainedModel`) for MLX.
 //!
-//! Single owner of the Qwen2.5-VL ViT shared across Qwen-Image-Edit and Bernini:
+//! Single owner of the Qwen2.5-VL ViT used by Qwen-Image-Edit:
 //! - **Patch embed**: bias-free `Conv3d` with kernel == stride == `[temporal, patch, patch]`,
 //!   standardized as a folded `[hidden_size, in_channels · temporal · patch · patch]` linear
 //!   projection (no 5-D `conv3d` transpose required on Hugging Face checkpoints).
@@ -36,8 +36,8 @@ pub const DEFAULT_ROPE_THETA: f32 = 10_000.0;
 /// How full-attention `cu_seqlens` partitions multi-frame grids `[t, h, w]`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CuSeqlensMode {
-    /// One attention boundary per frame: repeats `+= h * w` `t` times (HF Qwen2.5-VL / Bernini
-    /// multi-frame video).
+    /// One attention boundary per frame: repeats `+= h * w` `t` times (HF Qwen2.5-VL multi-frame
+    /// video).
     #[default]
     PerFrame,
     /// One attention boundary per grid entry: `+= t * h * w` (Qwen-Image-Edit fork). Identical

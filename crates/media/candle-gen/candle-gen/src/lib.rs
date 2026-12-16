@@ -86,7 +86,7 @@ pub use loader::{
 
 // Shared i32-overflow-safe scaled-dot-product attention (sc-9116 / epic 8979): the F-003 query-row
 // chunking guard — hoisted from the per-crate flux2/chroma/lens/qwen-image copies — so the remaining
-// audited DiT/VAE attention sites (sdxl/z-image/sd3/svd/scail2/ideogram/krea/lens-train + the
+// audited DiT/VAE attention sites (sdxl/z-image/sd3/scail2/ideogram/krea + the
 // chroma/flux2/qwen-image VAE mid-blocks) share ONE guarded copy. candle CUDA kernels index elements
 // with i32; a scores tensor over `i32::MAX` silently corrupts its tail at large render sizes.
 pub mod attention;

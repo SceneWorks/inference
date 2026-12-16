@@ -45,9 +45,6 @@ pub mod converters {
             convert, is_dit_quant_target, quantize_anima_dit,
         };
     }
-    pub mod bernini {
-        pub use mlx_gen_catalog::providers::bernini::convert;
-    }
     pub mod chroma {
         pub use mlx_gen_catalog::providers::chroma::convert;
     }
@@ -73,9 +70,6 @@ pub mod converters {
             load_from_native_dit_file, multiphase, reset_block_stream_diagnostics,
             BlockStreamDiagnostics, Krea2Config, KreaTokenizer,
         };
-    }
-    pub mod krea_realtime {
-        pub use mlx_gen_catalog::providers::krea_realtime::convert;
     }
     pub mod ltx {
         pub use mlx_gen_catalog::providers::ltx::{
@@ -142,9 +136,6 @@ pub mod memory_helpers {
     pub mod anima {
         pub use mlx_gen_catalog::providers::anima::memory_strategy;
     }
-    pub mod bernini {
-        pub use mlx_gen_catalog::providers::bernini::{memory_strategy, vae_tiling};
-    }
     pub mod chroma {
         pub use mlx_gen_catalog::providers::chroma::memory_strategy;
     }
@@ -173,9 +164,6 @@ pub mod memory_helpers {
     }
     pub mod krea {
         pub use mlx_gen_catalog::providers::krea::memory_strategy;
-    }
-    pub mod krea_realtime {
-        pub use mlx_gen_catalog::providers::krea_realtime::{memory_strategy, vae_tiling};
     }
     pub mod ltx {
         pub use mlx_gen_catalog::providers::ltx::{
@@ -225,9 +213,6 @@ pub mod memory_helpers {
     pub mod supra2 {
         pub use mlx_gen_catalog::providers::supra2::memory_strategy;
     }
-    pub mod svd {
-        pub use mlx_gen_catalog::providers::svd::memory_strategy;
-    }
     pub mod wan {
         pub use mlx_gen_catalog::providers::wan::{
             config, i2v_memory_strategy, memory_strategy, vae_tiling,
@@ -264,8 +249,8 @@ pub mod calibration {
         };
     }
     pub use crate::memory_helpers::{
-        anima, bernini, chroma, flux, flux3, ideogram, kolors, krea, krea_realtime, ltx,
-        minimax_h3, moss_image, qwen_image_2_1, sana, scail2, sd3, sdxl, supra2, svd, wan, z_image,
+        anima, chroma, flux, flux3, ideogram, kolors, krea, ltx, minimax_h3, moss_image,
+        qwen_image_2_1, sana, scail2, sd3, sdxl, supra2, wan, z_image,
     };
 }
 

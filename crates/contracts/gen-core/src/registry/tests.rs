@@ -4075,7 +4075,7 @@ fn per_component_bytes_from_spec_subdirs_and_file_guard() {
     assert!(PerComponentBytes::from_spec_subdirs(&file_spec, &["te"], &["dit"], &["vae"]).is_err());
 }
 
-/// sc-10894: `from_root_subdirs` sums a component named by a flat FILE (the bernini/anima layout —
+/// sc-10894: `from_root_subdirs` sums a component named by a flat FILE (a flat-file layout —
 /// `t5_encoder.safetensors` at the root, not a `text_encoder/` subdir) as well as a subdir, against
 /// an already-resolved root.
 #[test]
@@ -4085,7 +4085,7 @@ fn per_component_bytes_from_root_subdirs_handles_flat_files() {
         .tempdir()
         .expect("fixture temp dir");
     let root = tmp.path();
-    // bernini-style flat component files at the root.
+    // Flat component files at the root.
     std::fs::write(root.join("t5_encoder.safetensors"), vec![0u8; 2000]).unwrap();
     std::fs::write(root.join("low_noise_model.safetensors"), vec![0u8; 6000]).unwrap();
     std::fs::write(root.join("high_noise_model.safetensors"), vec![0u8; 6000]).unwrap();

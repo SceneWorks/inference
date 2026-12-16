@@ -46,7 +46,7 @@ impl PerComponentBytes {
     /// engine. A subdir that is absent contributes `0` ([`crate::safetensors_dir_bytes`]).
     ///
     /// Each name may be a component *subdir* OR a flat component *file* ([`safetensors_path_bytes`]),
-    /// so this also covers the bernini / anima flat-file layouts. Errors only when `spec.weights` is a
+    /// so this also covers flat-file layouts such as anima's. Errors only when `spec.weights` is a
     /// single [`WeightsSource::File`]: a one-file checkpoint has no component tree to split (the consumer
     /// then falls back to whole-file / resident accounting).
     pub fn from_spec_subdirs(

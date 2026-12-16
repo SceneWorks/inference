@@ -1,7 +1,7 @@
 //! Shared MLX T5 v1.1 / UMT5 encoder tower (`SW-7004`).
 //!
 //! Unifies the HF T5 v1.1 encoder (FLUX, Chroma, Mochi, SD3, Supra2) and the Wan-layout UMT5-XXL
-//! encoder (Wan, Krea-Realtime, SCAIL-2, Bernini) behind one parameterized implementation:
+//! encoder (Wan, SCAIL-2) behind one parameterized implementation:
 //! - Geometry: `num_layers`, `num_heads`, `head_dim`, `num_buckets`, `max_distance`, `layer_norm_eps`.
 //! - Relative position bias: [`RelPosBiasMode::SharedLayer0`] (HF T5) vs [`RelPosBiasMode::PerLayer`] (UMT5).
 //! - Key layout: [`T5KeyLayout::Hf`] (`shared`, `encoder.block.{i}.layer.*`, `encoder.final_layer_norm`)

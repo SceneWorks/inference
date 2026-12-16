@@ -15,9 +15,10 @@
 //!
 //! [`quantize_minimax_h3_dit`] therefore processes **one source shard at a time**: read shard `i`,
 //! pack it, force evaluation, write it, hand it to `on_shard`, drop it, drain the MLX allocator
-//! cache. Peak residency is one source shard plus its packed output (~7.5 GB at the shipped 14-shard
-//! layout) rather than the whole component, and `on_shard` can upload-and-delete so the peak *disk*
-//! footprint is bounded the same way (the `mlx_gen_krea_realtime::convert` `on_shard` contract).
+//! cache. Peak residency is one source shard plus its packed output (~7.5 GB at the shipped
+//! 14-shard layout) rather than the whole component, and `on_shard` can upload-and-delete so the
+//! peak *disk* footprint is bounded the same way (the `on_shard` contract of the since-retired
+//! `mlx_gen_krea_realtime::convert`).
 //!
 //! # What is packed, and what is deliberately left dense
 //!
