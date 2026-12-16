@@ -5991,14 +5991,18 @@ mod tests {
         let base = staged_tier_dit(&tiers, "q4", 4);
         let reference = base.with_file_name(REFERENCE_DIT_PARTITION);
         stage_component_at(&reference, Some(4));
+        let spec = LoadSpec::new(WeightsSource::Dir(root))
+            .with_quant(Quant::Q4)
+            .with_component(crate::tier::DIT_COMPONENT, WeightsSource::Dir(base.clone()));
+        let provider = MiniMaxH3::load(&spec).unwrap();
+
+        // Load the provider's paths from the existing metadata fixture, then stage tiny,
+        // valid source files for the identity check. These files only represent content
+        // identity, so the constructor need not price them as runnable checkpoint tensors.
         let shard = "model-00001-of-00001.safetensors";
         let reference_shard = reference.join(shard);
         write_continuity_fixture_shard(&base.join(shard), &[1]);
         write_continuity_fixture_shard(&reference_shard, &[2]);
-        let spec = LoadSpec::new(WeightsSource::Dir(root))
-            .with_quant(Quant::Q4)
-            .with_component(crate::tier::DIT_COMPONENT, WeightsSource::Dir(base));
-        let provider = MiniMaxH3::load(&spec).unwrap();
         let base_id = provider
             .continuity_weights_identity(MiniMaxH3Task::T2va)
             .unwrap();
