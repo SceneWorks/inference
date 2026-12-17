@@ -23,12 +23,19 @@ def receipt():
     uninterrupted = {
         "early_evaluations": pairs(evidence.EARLY), "late_evaluations": pairs(evidence.LATE),
         "scene_evaluations": [[0, 2], [0, 3]], "scene_front_applications": pairs(evidence.LATE),
+        "context_evaluations": [[1, 2], [1, 3]], "clean_av_context": pairs(evidence.CLEAN_AV_CONTEXT),
+        "front_target_evaluations": [],
+        "excluded_front_video_planes": [[window, step, (1, 2, 1)[window]] for window, step in sorted(evidence.LATE)],
+        "clean_origin": {"bootstrap_sha256": "d" * 64, "decode_input_sha256": "d" * 64},
         "fusions": pairs(evidence.FUSIONS), "max_weight_sum_error": 1e-7,
         "elapsed_seconds": 100.0, "output": output,
     }
     resumed = {
         "early_evaluations": [], "late_evaluations": [[0, 3], [1, 3], [2, 3]],
         "scene_evaluations": [], "scene_front_applications": [[0, 3], [1, 3], [2, 3]],
+        "context_evaluations": [], "clean_av_context": [], "front_target_evaluations": [],
+        "excluded_front_video_planes": [[0, 3, 1], [1, 3, 2], [2, 3, 1]],
+        "clean_origin": {"bootstrap_sha256": "d" * 64, "decode_input_sha256": "d" * 64},
         "fusions": [[1, 3], [2, 3]], "max_weight_sum_error": 1e-7,
         "elapsed_seconds": 20.0, "output": deepcopy(output),
     }
@@ -82,6 +89,34 @@ class H3WindowsEvidence(unittest.TestCase):
         data = receipt()
         data["scene_protection"]["start_step"] = 0
         with self.assertRaisesRegex(ValueError, "delayed front-only"):
+            evidence.verify_receipt(data, "mlx")
+
+    def test_rejects_missing_or_recomputed_clean_av_context(self):
+        for arm, key, wrong in (
+            ("uninterrupted", "context_evaluations", []),
+            ("uninterrupted", "clean_av_context", [[1, 0, 12, 64], *pairs(evidence.CLEAN_AV_CONTEXT)[1:]]),
+            ("resumed", "context_evaluations", [[1, 2], [1, 3]]),
+            ("resumed", "clean_av_context", [[2, 0, 12, 65]]),
+            ("resumed", "front_target_evaluations", [[0, 3]]),
+        ):
+            with self.subTest(arm=arm, key=key):
+                data = receipt()
+                data[arm][key] = wrong
+                with self.assertRaises(ValueError):
+                    evidence.verify_receipt(data, "mlx")
+
+    def test_rejects_a_contaminated_first_plane_and_unexcluded_velocity(self):
+        data = receipt()
+        data["uninterrupted"]["clean_origin"]["decode_input_sha256"] = "f" * 64
+        with self.assertRaisesRegex(ValueError, "exact clean bootstrap first plane"):
+            evidence.verify_receipt(data, "mlx")
+        data = receipt()
+        data["resumed"]["clean_origin"] = {"bootstrap_sha256": "f" * 64, "decode_input_sha256": "f" * 64}
+        with self.assertRaisesRegex(ValueError, "resumed clean bootstrap differs"):
+            evidence.verify_receipt(data, "mlx")
+        data = receipt()
+        data["resumed"]["excluded_front_video_planes"][1][-1] = 0
+        with self.assertRaisesRegex(ValueError, "excluded substituted velocity"):
             evidence.verify_receipt(data, "mlx")
 
     def test_rejects_uncropped_timeline_and_unverified_checkpoint(self):
@@ -148,7 +183,17 @@ class H3WindowsEvidence(unittest.TestCase):
                                  b"WAVEfmt ", 18, 3, 2, 32_000, 256_000, 8, 32, 0,
                                  b"fact", 4, frames, b"data", len(samples))
             wav.write_bytes(header + samples)
-            self.assertEqual(evidence.verify_artifacts(directory, "mlx")["frames"], 482)
+            verified = evidence.verify_artifacts(directory, "mlx")
+            self.assertEqual(verified["frames"], 482)
+            self.assertEqual(len(verified["audio_spans"]), 3)
+            self.assertEqual(verified["preview_motion_fraction"], [1.0, 1.0, 1.0])
+            first_end = evidence.sample_boundary(172)
+            with wav.open("r+b") as stream:
+                stream.seek(58)
+                stream.write(bytes(first_end * 8))
+            with self.assertRaisesRegex(ValueError, "silent channel in sample span"):
+                evidence.verify_artifacts(directory, "mlx")
+            wav.write_bytes(header + samples)
             q8_receipt["components"]["transformer_ref"] = reference
             asset_file.write_text(json.dumps(q8_receipt), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "exact Q8 projection"):
