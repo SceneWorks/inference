@@ -151,6 +151,7 @@ pub mod latent_codec;
 pub mod layer_kit;
 pub mod license;
 pub mod load_activity;
+pub mod ltx_continuity;
 mod macros;
 pub mod media;
 pub mod memory_phases;

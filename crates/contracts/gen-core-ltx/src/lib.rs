@@ -10,6 +10,7 @@
 pub mod duration_head;
 pub mod gemma_assets;
 pub mod ltx_checkpoint;
+pub mod ltx_continuity;
 pub mod ltx_dfr;
 pub mod ltx_plan;
 pub mod training_clip;

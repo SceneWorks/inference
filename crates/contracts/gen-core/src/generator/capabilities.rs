@@ -1140,6 +1140,16 @@ impl Capabilities {
         // does support the axis, say) runs its own check BEFORE calling the floor — that is what
         // `ltx_2_3` does, and why its typed refusals still name 2.5.
         if let Some(ltx) = &req.extensions.ltx {
+            if ltx
+                .continuity
+                .as_ref()
+                .is_some_and(|carry| !carry.is_empty())
+                && !self.supports_family_extension(FamilyExtensionKind::LtxContinuity)
+            {
+                return Err(Error::Unsupported(format!(
+                    "{id}: native LTX continuity requires an LTX-2.3 video provider"
+                )));
+            }
             if ltx.num_generated_keyframes.is_some_and(|n| n > 0)
                 && !self.supports_generated_keyframes
             {
