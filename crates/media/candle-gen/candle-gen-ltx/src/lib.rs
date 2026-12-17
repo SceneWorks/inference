@@ -249,6 +249,7 @@ struct Pipeline {
     transformer_variant: TransformerVariant,
     quant_mode: Ltx25QuantMode,
     use_diffusion_decoder: bool,
+    decoded_ic_lora: Option<gen_core::PinnedWeightsFile>,
 }
 
 fn ltx25_video_component(use_diffusion_decoder: bool) -> LtxComponent {
@@ -310,6 +311,7 @@ impl Pipeline {
             transformer_variant: TransformerVariant::Distilled,
             quant_mode: Ltx25QuantMode::Bf16,
             use_diffusion_decoder: false,
+            decoded_ic_lora: None,
         }
     }
 
@@ -361,6 +363,7 @@ impl Pipeline {
             transformer_variant,
             quant_mode,
             use_diffusion_decoder,
+            decoded_ic_lora: None,
         })
     }
 
@@ -404,7 +407,11 @@ impl Pipeline {
         } else {
             AvDiT::new(dit_root, &self.av_cfg)?
         };
-        adapters::install_ltx_adapters(&mut avdit, adapters)?;
+        if let Some(pin) = &self.decoded_ic_lora {
+            avdit.ic_lora_effect = Some(adapters::install_ic_lora(&mut avdit, adapters, pin)?);
+        } else {
+            adapters::install_ltx_adapters(&mut avdit, adapters)?;
+        }
         if let Some(chunk) = execution.attention_chunk_size {
             avdit.set_attention_budget(chunk as usize);
         }
@@ -1865,6 +1872,16 @@ impl Pipeline {
                     video_start,
                 )?;
             }
+            if let Some(effect) = avdit.ic_lora_effect {
+                candle_gen::execution::policy(
+                    "ltx_decoded_guide",
+                    serde_json::json!({
+                        "appended_video_tokens": state.latent.dim(1)? - state.target_tokens,
+                        "ic_lora_applied_projections": effect.projections,
+                        "ic_lora_applied_strength": effect.max_abs_stage_one_strength,
+                    }),
+                );
+            }
             let mut stage1_forward = || Ok(());
             let (state, audio) = pipeline::denoise_av_conditioned_with_scales(
                 avdit,
@@ -3114,17 +3131,22 @@ impl LtxGenerator {
     ) -> gen_core::Result<PendingCarry<GenerationOutput>> {
         let plan = self.validate_request(req)?;
         candle_gen::residency::check_cancel(&req.cancel)?;
-        let decoded_adapter = gen_core_ltx::clip_adapter::seal_clip_adapter(req, &self.adapters)?;
+        let decoded_adapter = gen_core_ltx::clip_adapter::seal_clip_adapter_with_spec(
+            req,
+            &self.adapters,
+            &self.load_spec,
+        )?;
         let adapter_digest = decoded_adapter
             .as_ref()
             .map(|pin| pin.require_content_sha256().copied())
             .transpose()?;
-        let pipe = Pipeline::load(
+        let mut pipe = Pipeline::load(
             &self.root,
             &self.device,
             self.gemma_override.clone(),
             self.upsampler_override.clone(),
         );
+        pipe.decoded_ic_lora = decoded_adapter.clone();
         let mut carry = plan
             .map(|plan| self.begin_carry(&pipe, plan, &req.cancel, req.seed))
             .transpose()?;

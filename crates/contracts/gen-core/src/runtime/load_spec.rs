@@ -85,6 +85,8 @@ pub struct LoadSpec {
     /// model — the seam, since `Generator::generate`/`Transform::apply` take `&self` and the frozen
     /// fork likewise applies adapters in its initializer. Changing the adapter set means reloading.
     pub adapters: Vec<AdapterSpec>,
+    /// Installed LTX-2.3 IC-LoRA roles declared by a trusted caller for exact prepared bytes.
+    ltx23_ic_lora_digests: BTreeMap<PathBuf, [u8; 32]>,
     /// Auxiliary **PiD** (NVIDIA Pixel-Diffusion) decoder weights overlaid at load time (epic 7840) —
     /// the optional super-resolving replacement for the model's VAE decode step. `None` for the plain
     /// VAE-decoding model; `Some` makes the PiD decoder *available*, after which the per-generation
@@ -235,6 +237,7 @@ impl LoadSpec {
             extra_controls,
             ip_adapter,
             adapters,
+            ltx23_ic_lora_digests,
             pid,
             identity,
             text_encoder,
@@ -275,6 +278,7 @@ impl LoadSpec {
                         _ => false,
                     }
             })
+            && ltx23_ic_lora_digests == &other.ltx23_ic_lora_digests
             && pid == &other.pid
             && identity == &other.identity
             && text_encoder == &other.text_encoder
@@ -326,6 +330,7 @@ impl LoadSpec {
             extra_controls: Vec::new(),
             ip_adapter: None,
             adapters: Vec::new(),
+            ltx23_ic_lora_digests: BTreeMap::new(),
             pid: None,
             identity: None,
             text_encoder: None,
@@ -852,6 +857,49 @@ impl LoadSpec {
             .pins
             .insert(index, (expected, prepared));
         Ok(())
+    }
+
+    /// Declare LTX-2.3's decoded-clip role after resolving an installed manifest entry
+    /// and verifying the exact selected adapter artifact. Caller-provided names or UI
+    /// routing hints alone are insufficient for this attestation.
+    pub fn set_ltx23_ic_lora(&mut self, pin: PinnedWeightsFile) -> crate::Result<()> {
+        let path = pin.loader_path().to_path_buf();
+        let digest = *pin.require_content_sha256()?;
+        let selected = self.adapters.iter().any(|adapter| {
+            adapter.kind == AdapterKind::Lora
+                && std::path::absolute(&adapter.path).is_ok_and(|candidate| candidate == path)
+        });
+        if !selected {
+            return Err(crate::Error::Unsupported(
+                "LTX-2.3 IC-LoRA declaration requires the exact selected LoRA artifact".into(),
+            ));
+        }
+        self.set_prepared_file_pin(&path, pin)?;
+        self.ltx23_ic_lora_digests.insert(path, digest);
+        Ok(())
+    }
+
+    /// Attested roles belong in the caller's loaded-generator cache key alongside the
+    /// exact effective adapter stack and its prepared source identities.
+    pub fn ltx23_ic_lora_digests(&self) -> &BTreeMap<PathBuf, [u8; 32]> {
+        &self.ltx23_ic_lora_digests
+    }
+
+    /// Borrow the original prepared file token for this exact attestation.
+    pub fn ltx23_ic_lora_pin(&self, path: &Path) -> crate::Result<Option<&PinnedWeightsFile>> {
+        let absolute = std::path::absolute(path)?;
+        let Some(digest) = self.ltx23_ic_lora_digests.get(&absolute) else {
+            return Ok(None);
+        };
+        let pin = self.prepared_file_pin_for(&absolute)?.ok_or_else(|| {
+            crate::Error::Unsupported("LTX-2.3 IC-LoRA has no prepared source".into())
+        })?;
+        if pin.require_content_sha256()? != digest {
+            return Err(crate::Error::Unsupported(
+                "prepared LTX-2.3 IC-LoRA bytes differ from their attested role".into(),
+            ));
+        }
+        Ok(Some(pin))
     }
 
     /// Pin every configured File source once, retaining any already attached caller token.
