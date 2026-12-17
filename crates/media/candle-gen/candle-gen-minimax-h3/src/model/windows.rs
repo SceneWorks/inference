@@ -105,18 +105,20 @@ impl WindowConditioning {
 /// An ephemeral conditioning cache, separate from the published and resumable denoise state.
 /// At most one offloaded conditioning block is loaded on the accelerator.
 struct ConditioningCache {
-    root: PathBuf,
+    root: tempfile::TempDir,
     media_origin: f64,
     slots: Vec<usize>,
 }
 
 impl ConditioningCache {
     fn path(&self, slot: usize) -> PathBuf {
-        self.root.join(format!("{slot}.safetensors"))
+        self.root.path().join(format!("{slot}.safetensors"))
     }
 }
 
 const CONDITIONING_SPILL: &str = "h3-candle-conditioning-v1";
+const ATTEMPT_PREFIX: &str = "attempt-";
+const ATTEMPT_ID_LENGTH: usize = 12;
 
 /// The shared scheduler holds the job lock. This directory is private to Candle,
 /// and only numeric conditioning slot files are owned by this cache.
@@ -124,7 +126,12 @@ fn clear_conditioning_slots(root: &Path) -> gen_core::Result<()> {
     if !fs_entry_is_directory(root)? {
         return Ok(());
     }
-    for entry in std::fs::read_dir(root)? {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
         let path = Path::new(&name);
@@ -136,12 +143,21 @@ fn clear_conditioning_slots(root: &Path) -> gen_core::Result<()> {
                     !stem.is_empty() && stem.bytes().all(|byte| byte.is_ascii_digit())
                 });
         if slot {
-            if !entry.file_type()?.is_file() {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{MODEL_ID}: conditioning spill slot is not a regular file"
-                )));
+            match entry.file_type() {
+                Ok(kind) if kind.is_file() => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+                Ok(_) => {
+                    return Err(gen_core::Error::Unsupported(format!(
+                        "{MODEL_ID}: conditioning spill slot is not a regular file"
+                    )))
+                }
             }
-            std::fs::remove_file(entry.path())?;
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
     }
     Ok(())
@@ -158,14 +174,28 @@ fn fs_entry_is_directory(path: &Path) -> gen_core::Result<bool> {
     }
 }
 
-impl Drop for ConditioningCache {
-    fn drop(&mut self) {
-        if let Err(error) = clear_conditioning_slots(&self.root) {
-            tracing::warn!(%error, "minimax-h3: clearing continuous conditioning scratch");
-        }
-        // A file outside this cache's owned slot pattern may keep the directory alive.
-        let _ = std::fs::remove_dir(&self.root);
+fn reclaim_conditioning_spill(root: &Path) -> gen_core::Result<()> {
+    if !fs_entry_is_directory(root)? {
+        return Ok(());
     }
+    clear_conditioning_slots(root)?;
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let owned = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(ATTEMPT_PREFIX))
+            .is_some_and(|id| {
+                id.len() == ATTEMPT_ID_LENGTH && id.bytes().all(|b| b.is_ascii_alphanumeric())
+            });
+        if owned {
+            let attempt = entry.path();
+            clear_conditioning_slots(&attempt)?;
+            // Leave unrelated entries alone, even within a recognized stale attempt.
+            let _ = std::fs::remove_dir(attempt);
+        }
+    }
+    Ok(())
 }
 
 fn has_timeline_anchors(req: &GenerationRequest) -> bool {
@@ -238,14 +268,17 @@ impl Blender<'_> {
     }
 
     fn condition(&mut self) -> Result<ConditioningCache> {
-        let root = self
-            .workspace
-            .as_ref()
-            .expect("locked window workspace")
-            .clone();
-        if !fs_entry_is_directory(&root)? {
-            std::fs::create_dir(&root).map_err(candle_gen::candle_core::Error::from)?;
+        let workspace = self.workspace.as_ref().expect("locked window workspace");
+        if !fs_entry_is_directory(workspace)? {
+            std::fs::create_dir(workspace).map_err(candle_gen::candle_core::Error::from)?;
         }
+        // The handle removes only this run's own scratch. A new run can take the job lock
+        // before this handle is dropped, so cleanup must never target a shared slot name.
+        let root = tempfile::Builder::new()
+            .prefix(ATTEMPT_PREFIX)
+            .rand_bytes(ATTEMPT_ID_LENGTH)
+            .tempdir_in(workspace)
+            .map_err(candle_gen::candle_core::Error::from)?;
         let mut cache = ConditioningCache {
             root,
             media_origin: 0.0,
@@ -519,7 +552,7 @@ impl Drop for Blender<'_> {
 impl H3WindowBackend for Blender<'_> {
     fn begin(&mut self, workspace: &Path) -> gen_core::Result<()> {
         let root = workspace.join(CONDITIONING_SPILL);
-        clear_conditioning_slots(&root)?;
+        reclaim_conditioning_spill(&root)?;
         self.workspace = Some(root);
         Ok(())
     }
@@ -882,8 +915,16 @@ mod tests {
         std::fs::write(root.join("0.safetensors"), b"aborted write").unwrap();
         std::fs::write(root.join("123.safetensors"), b"stale").unwrap();
         std::fs::write(root.join("notes.safetensors"), b"unrelated").unwrap();
+        let stale = root.join("attempt-0123456789ab");
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::write(stale.join("0.safetensors"), b"stale attempt").unwrap();
+        let unrelated = root.join("attempt-foreign");
+        std::fs::create_dir(&unrelated).unwrap();
+        std::fs::write(unrelated.join("0.safetensors"), b"unrelated folder").unwrap();
         std::fs::write(workspace.path().join("1.safetensors"), b"outside").unwrap();
-        clear_conditioning_slots(&root).unwrap();
+        reclaim_conditioning_spill(&root).unwrap();
+        assert!(!stale.exists());
+        assert!(unrelated.join("0.safetensors").is_file());
         assert!(!root.join("0.safetensors").exists());
         assert!(!root.join("123.safetensors").exists());
         assert!(root.join("notes.safetensors").is_file());
