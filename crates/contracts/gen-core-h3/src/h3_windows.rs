@@ -888,17 +888,14 @@ impl H3WindowPlan {
         } else {
             intersection(&span(window + 1), &current).len()
         };
-        let edge = |distance: usize, overlap: usize| {
-            ((distance + 1) as f64 / (overlap + 1) as f64).min(1.0)
-        };
-        let t = edge(row - current.start, left).min(edge(current.end - row - 1, right));
-        let raw = match self.blend {
-            VideoWindowBlend::Uniform => 1.0,
-            VideoWindowBlend::Linear => t,
-            VideoWindowBlend::Cosine => 0.5 - 0.5 * (std::f64::consts::PI * t).cos(),
-        };
-        let strength = f64::from(self.blend_strength);
-        (1.0 - strength) + strength * raw
+        gen_core::window_fusion::raw_overlap_weight(
+            row,
+            &current,
+            left,
+            right,
+            self.blend,
+            self.blend_strength,
+        )
     }
 }
 

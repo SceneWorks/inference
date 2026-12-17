@@ -5,6 +5,7 @@ use gen_core::video_windows::{
     VideoWindowChunk, VideoWindowCleanOrigin, VideoWindowEvaluation, VideoWindowFusion,
     VideoWindowRequest, VideoWindowRun, VideoWindowSink, VideoWindowStatus,
 };
+use gen_core::window_fusion::WindowAccumulator;
 use gen_core::{CancelFlag, Error, Result};
 use sha2::{Digest, Sha256};
 
@@ -522,8 +523,8 @@ impl Runner<'_> {
         relevant: Range<usize>,
     ) -> Result<(H3WindowLatents, VideoWindowFusion)> {
         let [video_width, _] = units(self.native)?;
-        let mut video = Accumulator::new(target.video_latents.clone(), video_width, 1)?;
-        let mut audio = Accumulator::new(
+        let mut video = WindowAccumulator::new(target.video_latents.clone(), video_width, 1)?;
+        let mut audio = WindowAccumulator::new(
             target.audio_latents.clone(),
             self.native.audio_features,
             self.native.audio_channels,
@@ -552,12 +553,18 @@ impl Runner<'_> {
                 self.plan.weight(neighbor, row, true)
             });
         }
-        let (video, video_overlap_rows, video_error) =
-            video.normalized(self.plan, false, video_weight)?;
-        let (audio, audio_overlap_rows, audio_error) =
-            audio.normalized(self.plan, true, |owner, row| {
-                self.plan.weight(owner, row, true)
-            })?;
+        let (video, video_overlap_rows, video_error) = video.normalized(|row, mass| {
+            self.plan
+                .owners(row..row + 1, false)
+                .map(|owner| video_weight(owner, row) / mass)
+                .sum()
+        })?;
+        let (audio, audio_overlap_rows, audio_error) = audio.normalized(|row, mass| {
+            self.plan
+                .owners(row..row + 1, true)
+                .map(|owner| self.plan.weight(owner, row, true) / mass)
+                .sum()
+        })?;
         Ok((
             H3WindowLatents { video, audio },
             VideoWindowFusion {
@@ -841,94 +848,6 @@ impl H3WindowPlan {
             }
         }
         digest(&[&shape])
-    }
-}
-
-struct Accumulator {
-    span: Range<usize>,
-    width: usize,
-    channels: usize,
-    sums: Vec<f64>,
-    masses: Vec<f64>,
-    owners: Vec<usize>,
-}
-
-impl Accumulator {
-    fn new(span: Range<usize>, width: usize, channels: usize) -> Result<Self> {
-        let count = span
-            .len()
-            .checked_mul(width)
-            .and_then(|values| values.checked_mul(channels))
-            .ok_or_else(|| invalid("fusion window allocation overflows"))?;
-        let len = span.len();
-        Ok(Self {
-            span,
-            width,
-            channels,
-            sums: vec![0.0; count],
-            masses: vec![0.0; len],
-            owners: vec![0; len],
-        })
-    }
-
-    fn add(&mut self, source_span: &Range<usize>, input: &[f32], weight: impl Fn(usize) -> f64) {
-        if self.channels == 0 {
-            return;
-        }
-        for global in intersection(source_span, &self.span) {
-            let local = global - self.span.start;
-            let source = global - source_span.start;
-            let mass = weight(global);
-            if mass == 0.0 {
-                continue;
-            }
-            self.masses[local] += mass;
-            self.owners[local] += 1;
-            for channel in 0..self.channels {
-                let output_base = (channel * self.span.len() + local) * self.width;
-                let source_base = (channel * source_span.len() + source) * self.width;
-                for channel_value in 0..self.width {
-                    self.sums[output_base + channel_value] +=
-                        f64::from(input[source_base + channel_value]) * mass;
-                }
-            }
-        }
-    }
-
-    fn normalized(
-        self,
-        plan: &H3WindowPlan,
-        audio: bool,
-        weight: impl Fn(usize, usize) -> f64,
-    ) -> Result<(Vec<f32>, usize, f64)> {
-        if self.channels == 0 {
-            return Ok((Vec::new(), 0, 0.0));
-        }
-        let mut max_error = 0.0f64;
-        let mut shared = 0;
-        for (local, &mass) in self.masses.iter().enumerate() {
-            if !mass.is_finite() || mass <= 0.0 {
-                return Err(invalid("overlap fusion left a global latent row uncovered"));
-            }
-            if self.owners[local] > 1 {
-                shared += 1;
-                let row = self.span.start + local;
-                let sum = plan
-                    .owners(row..row + 1, audio)
-                    .map(|owner| weight(owner, row) / mass)
-                    .sum::<f64>();
-                max_error = max_error.max((1.0 - sum).abs());
-            }
-        }
-        let values = self
-            .sums
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| {
-                (value / self.masses[(index / self.width) % self.span.len()]) as f32
-            })
-            .collect();
-        Ok((values, shared, max_error))
     }
 }
 
