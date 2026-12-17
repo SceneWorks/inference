@@ -386,6 +386,10 @@ impl JointProtection {
         }
     }
 
+    pub(crate) fn front_applied(&self, step: usize) -> bool {
+        self.front_steps.last() == Some(&step)
+    }
+
     pub(crate) fn record_execution(&self) {
         let layers = self.balanced_layers_by_step.borrow();
         candle_gen::execution::policy(

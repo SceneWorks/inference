@@ -1374,6 +1374,7 @@ impl MiniMaxH3 {
                         "{MODEL_ID}: video render did not finish"
                     )));
                 };
+                let output = *output;
                 let Some(continuity) = continuity else {
                     return Ok((output, None));
                 };
@@ -1860,7 +1861,7 @@ impl MiniMaxH3 {
         #[cfg(test)]
         if self.fixture {
             let frames = geometry.joint.num_frames;
-            return Ok(windows::VideoRender::Complete(GenerationOutput::Video {
+            return Ok(windows::VideoRender::complete(GenerationOutput::Video {
                 frames: crate::render_fixture::decode_video(frames, &rendered.video)?,
                 fps: MINIMAX_H3_FPS as u32,
                 audio: Some(finish_audio(
@@ -1924,7 +1925,7 @@ impl MiniMaxH3 {
                 geometry.joint.num_frames
             )));
         }
-        Ok(windows::VideoRender::Complete(GenerationOutput::Video {
+        Ok(windows::VideoRender::complete(GenerationOutput::Video {
             frames,
             fps: MINIMAX_H3_FPS as u32,
             audio: Some(audio),
@@ -2543,7 +2544,7 @@ impl MiniMaxH3 {
                 trim,
                 MINIMAX_H3_FPS,
             )?;
-            return Ok(windows::VideoRender::Complete(GenerationOutput::Video {
+            return Ok(windows::VideoRender::complete(GenerationOutput::Video {
                 frames,
                 fps: MINIMAX_H3_FPS as u32,
                 audio: Some(audio),
@@ -2603,7 +2604,7 @@ impl MiniMaxH3 {
         // SW-6060: drop the guided overlap the request asked to trim, picture and sound together.
         let (frames, audio) =
             gen_core_h3::h3_task::apply_output_trim(frames, audio, trim, MINIMAX_H3_FPS)?;
-        Ok(windows::VideoRender::Complete(GenerationOutput::Video {
+        Ok(windows::VideoRender::complete(GenerationOutput::Video {
             frames,
             fps: MINIMAX_H3_FPS as u32,
             audio: Some(audio),
