@@ -511,6 +511,44 @@ impl NativeWindows<'_> {
         let video_times = mask.token_timesteps(step.sigma)?;
 
         #[cfg(feature = "model-inference-proof")]
+        {
+            check_bits(
+                &window.video_position_seconds(0),
+                &vid_pos
+                    .narrow(1, 0, 1)?
+                    .narrow(2, 0, 1)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+                "first absolute causal video interval",
+            )?;
+            check_bits(
+                &window.audio_position_seconds(0),
+                &aud_pos.narrow(2, 0, 1)?.flatten_all()?.to_vec1::<f32>()?,
+                "first absolute causal audio interval",
+            )?;
+            if let Some(scene) = scene {
+                let row = scene.target_row * h * w;
+                let clean = pipeline::unflatten_latent(
+                    &video.clean_latent.narrow(1, row, h * w)?,
+                    1,
+                    h,
+                    w,
+                )?;
+                check_bits(&scene.video, &video_to_host(&clean)?, "inherited scene")?;
+                if video_times
+                    .narrow(1, row, h * w)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?
+                    .iter()
+                    .any(|&sigma| sigma != step.sigma * (1.0 - scene.strength))
+                {
+                    return Err(CandleError::Msg(
+                        "ltx: inherited scene sigma was not applied".into(),
+                    ));
+                }
+            }
+        }
+        #[cfg(feature = "model-inference-proof")]
         if let Some(clean) = clean_motion {
             if step.held_video_latents != 0 {
                 let held_tokens = step.held_video_latents * h * w;
@@ -716,6 +754,18 @@ impl LtxWindowBackend for NativeWindows<'_> {
             window.audio_latents.len(),
             &self.pipe.device,
         )?;
+        #[cfg(feature = "model-inference-proof")]
+        if window.index == 0 {
+            let plane = g
+                .video_plane_shape(LtxCarryStage::Stage2)
+                .iter()
+                .product::<usize>();
+            check_bits(
+                &latents.video[..plane],
+                &video_to_host(&video.narrow(2, 0, 1)?)?,
+                "clean origin at native decoder input",
+            )?;
+        }
         let (vae, diffusion, chain) = self
             .pipe
             .load_phase3_decoders(Some(self.plan.audio_enabled()))?;
@@ -836,5 +886,75 @@ impl LtxGenerator {
             sink,
             &req.cancel,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_spill_reclaims_only_owned_abandoned_attempts() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().join(SPILL_DIRECTORY);
+        fs::create_dir(&root).unwrap();
+        let abandoned = root.join("attempt-0123456789AB");
+        let unrelated = root.join("notes");
+        let regular_file = root.join("attempt-0123456789CD");
+        fs::create_dir(&abandoned).unwrap();
+        fs::create_dir(&unrelated).unwrap();
+        fs::write(abandoned.join("text-0.safetensors"), b"old native attempt").unwrap();
+        fs::write(&regular_file, b"caller-owned file").unwrap();
+
+        let attempt = job_spill(workspace.path()).unwrap();
+        let active = attempt.path().to_path_buf();
+        assert!(!abandoned.exists());
+        assert!(unrelated.is_dir() && regular_file.is_file() && active.is_dir());
+        drop(attempt);
+        assert!(!active.exists());
+        assert!(unrelated.is_dir() && regular_file.is_file());
+    }
+
+    #[test]
+    fn ltx_window_transport_preserves_time_major_prefixes_and_unheld_rows() {
+        let device = &Device::Cpu;
+        let video: Vec<f32> = (1..=12).map(|v| v as f32).collect();
+        let clean_video = [-0.0, -2.0, -3.0, -4.0];
+        let audio: Vec<f32> = (1..=3 * AUDIO_VALUES).map(|v| v as f32).collect();
+        let clean_audio: Vec<f32> = (0..AUDIO_VALUES).map(|v| -(v as f32)).collect();
+        let shape = [2, 1, 2];
+        let actual_video = video_to_host(
+            &pin_prefix(
+                &video_on_device(&video, 3, shape, device).unwrap(),
+                2,
+                Some(&video_on_device(&clean_video, 1, shape, device).unwrap()),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let actual_audio = audio_to_host(
+            &pin_prefix(
+                &audio_on_device(&audio, 3, device).unwrap(),
+                2,
+                Some(&audio_on_device(&clean_audio, 1, device).unwrap()),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for (actual, expected) in [
+            (
+                actual_video,
+                [&clean_video[..], &video[clean_video.len()..]].concat(),
+            ),
+            (
+                actual_audio,
+                [&clean_audio[..], &audio[clean_audio.len()..]].concat(),
+            ),
+        ] {
+            assert_eq!(
+                actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+        }
     }
 }
