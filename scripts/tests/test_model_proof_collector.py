@@ -476,7 +476,8 @@ class Collector(unittest.TestCase):
                 raise fail
             if backend == 'candle-cuda' and not discovery:
                 self.assertTrue(kwargs['retain_owned_completion'])
-                return source_safety.OwnedCudaRunResult(42, 0, 1024, None, 1000000000, None, .01, (), {'mode':'mock','originalClaimDeadlineMonotonic':kwargs['claim_deadline_monotonic']}, completion)
+                return source_safety.OwnedCudaRunResult(42, 0, 1024, None, 1000000000, None, .01, (), {'mode':'mock','cudaDeviceUuid':kwargs['policy'].cuda_device_uuid,
+                    'originalClaimDeadlineMonotonic':kwargs['claim_deadline_monotonic']}, completion)
             return safety.RunResult(42, 1 if fail and not discovery else 0, 1024, None,
                                     1000000000, None, 0.01, (), {'mode': 'mock'})
         @contextlib.contextmanager
@@ -579,6 +580,28 @@ class Collector(unittest.TestCase):
         request = {'policy': receipt['request_resource_policy']}
         with self.assertRaisesRegex(ValueError, 'visibility differs'):
             proof.executed_policy(stale, request, (row,))
+
+    def test_explicit_cuda_request_binds_claim_index_visibility_and_body_admission(self):
+        cards = resources.REGISTERED_CUDA_CARDS
+        for uuid, index in cards.items():
+            other = next(card for card in cards if card != uuid)
+            value = {'policy': {'backend': 'windows-cuda', 'cudaDeviceUuid': uuid}}
+            valid = {'physical_execution': {'device_uuid': uuid, 'physical_index': index},
+                     'configuration_environment': {'CUDA_VISIBLE_DEVICES': {'present': True, 'value': uuid}},
+                     'commands': [{'argv': ['cargo', 'test', '--list'], 'supervision': {'admission': {}}},
+                                  {'argv': ['cargo', 'test'], 'supervision': {'admission': {'cudaDeviceUuid': uuid}}}]}
+            self.assertEqual(proof.executed_policy({'cases': [valid]}, value), value['policy'])
+            for failure, mutate in (
+                ('claim holds a different card', lambda case: case['physical_execution'].update(
+                    device_uuid=other, physical_index=cards[other])),
+                ('physical index differs', lambda case: case['physical_execution'].update(physical_index=cards[other])),
+                ('visibility differs', lambda case: case['configuration_environment']['CUDA_VISIBLE_DEVICES'].update(value=other)),
+                ('body admission differs', lambda case: case['commands'][1]['supervision']['admission'].update(cudaDeviceUuid=other)),
+            ):
+                broken = copy.deepcopy(valid)
+                mutate(broken)
+                with self.subTest(uuid=uuid, failure=failure), self.assertRaisesRegex(ValueError, failure):
+                    proof.executed_policy({'cases': [broken]}, value)
 
     def test_an_index_only_case_selects_its_card_even_when_the_other_is_freer(self):
         # A registry case restricted by physical index alone (GPU 1), with no UUID.

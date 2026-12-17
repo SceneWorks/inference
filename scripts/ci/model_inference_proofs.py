@@ -725,10 +725,8 @@ def request(raw: str, backend: str) -> dict:
     if not isinstance(policy, dict) or policy.get('backend') != POLICY_BACKENDS[backend]:
         raise ValueError('resource policy backend must match the fixed workflow lane')
     if backend == 'candle-cuda' and value['selection'] == H3_WINDOWS_PROOFS[backend]:
-        from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS, card_free_policy
-        uuid = policy.get('cudaDeviceUuid')
-        if not card_free_policy(policy) and (not isinstance(uuid, str) or uuid not in REGISTERED_CUDA_CARDS):
-            raise ValueError('H3 continuous proof requires a registered CUDA UUID or automatic card selection')
+        from scripts.ci.model_proof_resources import require_registered_cuda_route
+        require_registered_cuda_route(policy)
     if value.get('selection') == SENSENOVA_PROOFS.get(backend):
         if not isinstance(value.get('sensenova_source_sha'), str) or not re.fullmatch(
             r'[0-9a-f]{40}', value['sensenova_source_sha']
@@ -759,8 +757,8 @@ def executed_policy(receipt: dict, value: dict, rows=()) -> dict:
     """The resource policy a proof ran under: the request's own, or for a card-free request the
     request's policy with the registered card the producer selected (and recorded), which every
     executed case's claim must hold."""
-    from scripts.ci.model_proof_resources import (SELECTION_REFUSAL, card_free_policy, executed_card_policy,
-                                                  planned_card_policy, require_claimed_card)
+    from scripts.ci.model_proof_resources import (REGISTERED_CUDA_CARDS, SELECTION_REFUSAL, card_free_policy,
+                                                  executed_card_policy, planned_card_policy, require_claimed_card)
     if card_free_policy(value['policy']) and receipt.get('request_resource_policy') != value['policy']:
         raise ValueError('card-free proof lacks its recorded most-free registered card selection')
     if not card_free_policy(value['policy']) and 'request_resource_policy' in receipt:
@@ -782,13 +780,23 @@ def executed_policy(receipt: dict, value: dict, rows=()) -> dict:
         if not unstarted:
             raise ValueError('a refused or unselected card cannot report executed or accepted cases')
         return planned_card_policy(value['policy'])
-    if card_free_policy(value['policy']):
+    if executed['backend'] == 'windows-cuda' and not multi_cuda.FIELDS.intersection(value):
+        uuid = executed['cudaDeviceUuid']
+        expected_index = REGISTERED_CUDA_CARDS.get(uuid)
         for case in claimed:
-            require_claimed_card(case['physical_execution'], executed)
-            # The recorded child visibility is the claimed card's, refreshed after any rebind.
+            physical = case['physical_execution']
+            require_claimed_card(physical, executed)
+            index = physical.get('physical_index')
+            if expected_index is not None and (type(index) is not int or index != expected_index):
+                raise ValueError('recorded CUDA physical index differs from the claimed registered card')
             visible = case.get('configuration_environment', {}).get('CUDA_VISIBLE_DEVICES', {})
-            if visible.get('value') != executed['cudaDeviceUuid']:
+            if not isinstance(visible, dict) or visible.get('present') is not True or visible.get('value') != uuid:
                 raise ValueError('recorded CUDA visibility differs from the claimed card')
+            for command_record in case.get('commands', []):
+                if '--list' not in command_record.get('argv', []):
+                    admission = command_record.get('supervision', {}).get('admission', {})
+                    if not isinstance(admission, dict) or admission.get('cudaDeviceUuid') != uuid:
+                        raise ValueError('recorded CUDA body admission differs from the claimed card')
     return executed
 
 
