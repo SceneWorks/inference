@@ -362,7 +362,7 @@ impl Ltx {
         if let Some(adapter) = clip_adapter {
             adapter.ensure_unchanged()?;
         }
-        let transformer = self.build_transformer(req)?;
+        let transformer = self.build_transformer(req, clip_adapter)?;
         if let Some(adapter) = clip_adapter {
             adapter.ensure_unchanged()?;
         }

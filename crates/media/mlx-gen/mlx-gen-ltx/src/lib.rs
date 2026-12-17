@@ -39,6 +39,9 @@ pub(crate) fn contiguous(x: &mlx_rs::Array) -> mlx_gen::Result<mlx_rs::Array> {
 pub mod adapters;
 pub mod audio_vae;
 pub mod bundle;
+#[cfg(feature = "model-inference-proof")]
+#[doc(hidden)]
+pub mod carry_proof;
 pub mod conditioning;
 pub mod config;
 pub mod connector;

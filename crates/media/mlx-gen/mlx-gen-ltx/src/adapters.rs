@@ -35,7 +35,10 @@ use mlx_gen::adapters::loader::{
     is_loha_keys, is_lokr, is_lokr_keys, parse_loha_thirdparty, parse_lokr, parse_lokr_thirdparty,
 };
 use mlx_gen::adapters::read_scalar_alpha;
-use mlx_gen::gen_core::weightsmeta::{LoraAdapterMeta, LORA_ADAPTER_METADATA_KEY};
+use mlx_gen::gen_core::{
+    weightsmeta::{LoraAdapterMeta, LORA_ADAPTER_METADATA_KEY},
+    PinnedWeightsFile,
+};
 use mlx_gen::runtime::{AdapterKind, AdapterSpec};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -297,15 +300,58 @@ fn ltx25_factor_rank(declared_rank: i32, in_features: i32, out_features: i32) ->
     declared_rank.min(in_features).min(out_features)
 }
 
-/// Install one LoRA file's residuals onto `host` at `spec`'s strength, accumulating into `report`.
+#[derive(Clone, Copy)]
+enum LoraInstall {
+    Ltx23,
+    DecodedGuide,
+    Ltx25(Ltx25Scale),
+}
+
+#[derive(Default)]
+struct GuideProjections {
+    active_count: usize,
+    max_abs_scale: f32,
+}
+
+impl GuideProjections {
+    fn record(&mut self, scale: f32) {
+        if scale != 0.0 {
+            self.active_count += 1;
+            self.max_abs_scale = self.max_abs_scale.max(scale.abs());
+        }
+    }
+
+    fn require_active(&self, spec: &AdapterSpec) -> Result<()> {
+        if self.active_count == 0 || self.max_abs_scale == 0.0 {
+            return Err(Error::Unsupported(format!(
+                "LTX-2.3 IC-LoRA {} contributes no active stage-one LoRA projection",
+                spec.path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn require_guide_lora_format(spec: &AdapterSpec, weights: &Weights) -> Result<()> {
+    if is_lokr(weights) || is_lokr_keys(weights) || is_loha_keys(weights) {
+        return Err(Error::Unsupported(format!(
+            "LTX-2.3 IC-LoRA {} must use LoRA A/B projections; mixed LoKr or LoHa weights cannot guide a decoded clip",
+            spec.path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Install one LoRA file's residuals at the effective strength of each native pass.
 fn apply_one(
     host: &mut impl LtxAdaptable,
     w: &Weights,
     spec: &AdapterSpec,
     num_passes: usize,
-    strict_25: Option<Ltx25Scale>,
+    install: LoraInstall,
     report: &mut LtxLoraReport,
-) -> Result<()> {
+) -> Result<GuideProjections> {
+    let mut guide_projections = GuideProjections::default();
     // Group factors by normalized module path.
     let mut groups: BTreeMap<String, LoraParts> = BTreeMap::new();
     for key in w.keys().map(str::to_string).collect::<Vec<_>>() {
@@ -315,7 +361,7 @@ fn apply_one(
         else {
             continue; // not a LoRA factor key (base weight / bundled extra) — ignore.
         };
-        let path = if strict_25.is_some() {
+        let path = if matches!(install, LoraInstall::Ltx25(_)) {
             normalize_ltx25_key(stem)
         } else {
             normalize_ltx_key(stem)
@@ -358,8 +404,8 @@ fn apply_one(
         // rank (today's default). The denominator honors the blob `r`/`rank_pattern` when given
         // (always `> 0`), else the stored `down` leading dim (which equals it for a well-formed file).
         let (cfg_alpha, cfg_rank) = cfg.as_ref().map_or((None, None), |c| c.effective(&path));
-        let (rank, alpha) = match strict_25 {
-            Some(contract) => {
+        let (rank, alpha) = match install {
+            LoraInstall::Ltx25(contract) => {
                 let expected = ltx25_factor_rank(contract.rank, down.shape()[1], up.shape()[0]);
                 if down.shape()[0] != expected {
                     return Err(Error::Msg(format!(
@@ -373,7 +419,7 @@ fn apply_one(
                 }
                 (contract.rank as f32, contract.alpha)
             }
-            None => {
+            _ => {
                 let rank = cfg_rank.unwrap_or(down.shape()[0] as f32);
                 let alpha = parts.alpha.or(cfg_alpha).unwrap_or(rank);
                 (rank, alpha)
@@ -382,11 +428,11 @@ fn apply_one(
         let scales = pass_scales(spec, alpha, rank, num_passes)?;
         match host.adaptable_mut(&segs) {
             Some(lin) => {
-                if strict_25.is_some() {
+                if !matches!(install, LoraInstall::Ltx23) {
                     let base = lin.base_shape();
                     if down.shape()[1] != base[1] || up.shape()[0] != base[0] {
                         return Err(Error::Msg(format!(
-                            "ltx_2_5 adapter {} target `{path}` factor shapes {:?} / {:?} do not match base {:?}",
+                            "LTX adapter {} target `{path}` factor shapes {:?} / {:?} do not match base {:?}",
                             spec.path.display(),
                             down.shape(),
                             up.shape(),
@@ -396,13 +442,17 @@ fn apply_one(
                 }
                 // Residual form: a = Aᵀ [in, rank], b = Bᵀ [rank, out]; factors keep their loaded
                 // (bf16) dtype so the residual promotes against the activation like the reference.
+                let stage_one_scale = scales[0];
                 lin.push_lora(down.t(), up.t(), scales);
                 report.applied += 1;
+                if matches!(install, LoraInstall::DecodedGuide) {
+                    guide_projections.record(stage_one_scale);
+                }
             }
             None => report.skipped.push(path),
         }
     }
-    Ok(())
+    Ok(guide_projections)
 }
 
 /// Install one LoKr file's residuals onto `host` at `spec`'s per-pass strength (sc-2393 — net-new,
@@ -477,6 +527,15 @@ pub fn apply_ltx_adapters(
     specs: &[AdapterSpec],
     num_passes: usize,
 ) -> Result<LtxLoraReport> {
+    apply_ltx_adapters_for_guide(host, specs, num_passes, None)
+}
+
+pub(crate) fn apply_ltx_adapters_for_guide(
+    host: &mut impl LtxAdaptable,
+    specs: &[AdapterSpec],
+    num_passes: usize,
+    mut guide: Option<&PinnedWeightsFile>,
+) -> Result<LtxLoraReport> {
     if !specs.is_empty() {
         let surface = crate::model::route().structure.adapters;
         let _plan = mlx_gen::adapters::loader::enforce_adapter_install_policy(
@@ -486,8 +545,43 @@ pub fn apply_ltx_adapters(
     let mut report = LtxLoraReport::default();
     for spec in specs {
         let applied_before = report.applied;
-        let w = Weights::from_file(&spec.path)?;
+        // The shared admission chooses an active adapter with the verified guide role.
+        // An earlier inactive occurrence of the same file must not displace that slot.
+        let selected = if let Some(pin) = guide {
+            (spec.kind == AdapterKind::Lora
+                && spec.moe_expert.is_none()
+                && pass_strengths(spec, num_passes)?[0] != 0.0
+                && std::path::absolute(&spec.path)? == pin.loader_path())
+            .then_some(pin)
+        } else {
+            None
+        };
+        if let Some(pin) = selected {
+            pin.ensure_unchanged()?;
+        }
+        let path = selected.map_or(spec.path.as_path(), PinnedWeightsFile::loader_path);
+        let w = Weights::from_file(path)?;
         w.materialize()?;
+        if let Some(pin) = selected {
+            require_guide_lora_format(spec, &w)?;
+            let projections = apply_one(
+                host,
+                &w,
+                spec,
+                num_passes,
+                LoraInstall::DecodedGuide,
+                &mut report,
+            )?;
+            projections.require_active(spec)?;
+            pin.ensure_unchanged()?;
+            #[cfg(feature = "model-inference-proof")]
+            crate::carry_proof::observe_guide_install(
+                projections.active_count,
+                projections.max_abs_scale,
+            );
+            guide = None;
+            continue;
+        }
         // The file's metadata is authoritative; the spec kind is an additional hint. A spec that
         // declares Lora but whose file says `networkType=lokr` is a caller error (the LoRA loader
         // would find no `lora_A/B` and apply nothing) — route by the file so it is never mis-applied.
@@ -515,9 +609,14 @@ pub fn apply_ltx_adapters(
                 &mut report,
             )?;
         } else {
-            apply_one(host, &w, spec, num_passes, None, &mut report)?;
+            apply_one(host, &w, spec, num_passes, LoraInstall::Ltx23, &mut report)?;
         }
         require_spec_applied(spec, applied_before, report.applied)?;
+    }
+    if guide.is_some() {
+        return Err(Error::Unsupported(
+            "LTX-2.3 IC-LoRA did not resolve to an installed stage-one adapter slot".into(),
+        ));
     }
     mlx_gen::video_execution::adapter_stack(
         "ltx_applied_adapters",
@@ -566,7 +665,14 @@ pub fn apply_ltx25_adapters(
         )?;
         let applied_before = report.applied;
         let skipped_before = report.skipped.len();
-        apply_one(host, &w, spec, num_passes, Some(contract), &mut report)?;
+        apply_one(
+            host,
+            &w,
+            spec,
+            num_passes,
+            LoraInstall::Ltx25(contract),
+            &mut report,
+        )?;
         require_spec_applied(spec, applied_before, report.applied)?;
         if report.skipped.len() != skipped_before {
             return Err(Error::Msg(format!(
@@ -835,6 +941,74 @@ mod tests {
 
         let overflow = AdapterSpec::new("overflow.safetensors".into(), f32::MAX, AdapterKind::Lora);
         assert!(pass_scales(&overflow, f32::MAX, 1.0, 2).is_err());
+    }
+
+    #[test]
+    fn decoded_guide_requires_a_resolved_nonzero_stage_one_projection() {
+        use crate::transformer::Linear;
+
+        struct Target(Linear);
+        impl LtxAdaptable for Target {
+            fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut Linear> {
+                (path == ["transformer_blocks", "0", "attn1", "to_q"]).then_some(&mut self.0)
+            }
+            fn set_lora_pass(&self, _: usize) {}
+        }
+
+        let key = "diffusion_model.transformer_blocks.0.attn1.to_q";
+        let spec = AdapterSpec::new("guide.safetensors".into(), -0.5, AdapterKind::Lora);
+        let mut w = Weights::empty();
+        w.insert(
+            format!("{key}.lora_A.weight"),
+            Array::from_slice(&[1f32, 2.], &[1, 2]),
+        );
+        w.insert(
+            format!("{key}.lora_B.weight"),
+            Array::from_slice(&[1f32, 2.], &[2, 1]),
+        );
+        let mut host = Target(Linear::from_dense(
+            Array::zeros::<f32>(&[2, 2]).unwrap(),
+            None,
+        ));
+        for (alpha, active_count, max_abs_scale) in [(0.0f32, 0, 0.0), (0.5, 1, 0.25)] {
+            w.insert(format!("{key}.alpha"), Array::from_slice(&[alpha], &[1]));
+            let mut report = LtxLoraReport::default();
+            let effect = apply_one(
+                &mut host,
+                &w,
+                &spec,
+                2,
+                LoraInstall::DecodedGuide,
+                &mut report,
+            )
+            .unwrap();
+            assert_eq!(report.applied, 1, "even a zero-strength pair can resolve");
+            assert_eq!(effect.active_count, active_count);
+            assert_eq!(effect.max_abs_scale, max_abs_scale);
+            assert_eq!(effect.require_active(&spec).is_ok(), active_count != 0);
+        }
+    }
+
+    #[test]
+    fn mixed_lokr_and_ab_weights_cannot_satisfy_a_bound_guide_slot() {
+        let spec = AdapterSpec::new("mixed.safetensors".into(), 1.0, AdapterKind::Lora);
+        let mut w = Weights::empty();
+        let key = "diffusion_model.transformer_blocks.0.attn1.to_q";
+        for suffix in ["lora_A.weight", "lora_B.weight"] {
+            w.insert(
+                format!("{key}.{suffix}"),
+                Array::from_slice(&[1f32], &[1, 1]),
+            );
+        }
+        require_guide_lora_format(&spec, &w).unwrap();
+        w.insert(
+            format!("{key}.lokr_w1"),
+            Array::from_slice(&[1f32], &[1, 1]),
+        );
+        assert!(matches!(
+            require_guide_lora_format(&spec, &w),
+            Err(Error::Unsupported(_))
+        ));
     }
 
     #[test]
