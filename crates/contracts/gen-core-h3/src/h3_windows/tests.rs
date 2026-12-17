@@ -105,7 +105,7 @@ fn all_overlapping_owners_have_normalized_weights_and_noise() {
         ..Mock.shape(&windows[0])
     };
     let draws = plan.initial_latents(&windows[0], wide).unwrap().video;
-    let cell = |row, feature| draws[row * 8 + feature];
+    let cell = |row: usize, feature: usize| draws[row * 8 + feature];
     assert_ne!(cell(2, 5), cell(5, 2));
     assert_ne!(cell(1, 1), cell(2, 2));
     let shared = plan

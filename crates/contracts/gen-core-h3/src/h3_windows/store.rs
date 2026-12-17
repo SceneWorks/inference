@@ -19,6 +19,23 @@ pub(super) enum Slot {
 }
 
 impl Slot {
+    fn parse(name: &str) -> Option<Self> {
+        if name == "scene.bin" {
+            return Some(Self::Scene);
+        }
+        let mut fields = name.strip_suffix(".bin")?.split('-');
+        let stage = fields.next()?;
+        let window = fields.next()?.parse().ok()?;
+        let step = fields.next()?.parse().ok()?;
+        let slot = match stage {
+            "early" => Self::Early(window, step),
+            "prediction" => Self::Prediction(window, step),
+            "blended" => Self::Blended(window, step),
+            _ => return None,
+        };
+        (fields.next().is_none() && slot.name() == name).then_some(slot)
+    }
+
     fn name(self) -> String {
         match self {
             Self::Early(window, step) => format!("early-{window}-{step}.bin"),
@@ -43,13 +60,45 @@ impl Checkpoint {
     }
 }
 
+pub(super) struct StoreLayout<'a> {
+    pub counts: &'a [[usize; 2]],
+    pub handoff: usize,
+    pub evaluations: usize,
+    pub scene_values: Option<usize>,
+}
+
+impl StoreLayout<'_> {
+    fn counts(&self, slot: Slot) -> Option<[usize; 2]> {
+        match slot {
+            Slot::Early(window, step) if step <= self.handoff => self.counts.get(window).copied(),
+            Slot::Prediction(window, step) if (self.handoff..self.evaluations).contains(&step) => {
+                self.counts.get(window).copied()
+            }
+            Slot::Blended(window, step)
+                if (self.handoff + 1..=self.evaluations).contains(&step) =>
+            {
+                self.counts.get(window).copied()
+            }
+            Slot::Scene => self.scene_values.map(|values| [values, 0]),
+            _ => None,
+        }
+    }
+}
+
 pub(super) struct Store {
     root: PathBuf,
     _lock: File,
+    used_bytes: u64,
+    limit: Option<u64>,
 }
 
 impl Store {
-    pub fn open(job: &Path) -> Result<Self> {
+    pub fn open(
+        job: &Path,
+        layout: &StoreLayout<'_>,
+        limit: Option<u64>,
+        strict_resume: bool,
+    ) -> Result<Self> {
         if job.as_os_str().is_empty() {
             return Err(invalid("checkpoint directory is missing"));
         }
@@ -80,7 +129,41 @@ impl Store {
         if check_file(&pending)? {
             fs::remove_file(pending)?;
         }
-        Ok(Self { root, _lock: lock })
+        let mut used_bytes = 0u64;
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let slot = name.to_str().and_then(Slot::parse);
+            let file_type = entry.file_type()?;
+            if !file_type.is_file() {
+                if slot.is_some() {
+                    return Err(invalid("checkpoint store contains a non-regular slot"));
+                }
+                continue;
+            }
+            let bytes = entry.metadata()?.len();
+            if let Some(slot) = slot {
+                let expected = layout.counts(slot).map(file_bytes).transpose()?;
+                if !strict_resume && expected != Some(bytes) {
+                    fs::remove_file(entry.path())?;
+                    continue;
+                }
+            }
+            used_bytes = used_bytes
+                .checked_add(bytes)
+                .ok_or_else(|| invalid("retained checkpoint bytes overflow"))?;
+        }
+        if limit.is_some_and(|limit| used_bytes > limit) {
+            return Err(invalid(
+                "retained checkpoints already exceed the job's storage reserve",
+            ));
+        }
+        Ok(Self {
+            root,
+            _lock: lock,
+            used_bytes,
+            limit,
+        })
     }
 
     pub fn workspace(&self) -> &Path {
@@ -168,7 +251,7 @@ impl Store {
     }
 
     pub fn write(
-        &self,
+        &mut self,
         slot: Slot,
         key: [u8; 32],
         counts: [usize; 2],
@@ -180,7 +263,20 @@ impl Store {
             ));
         }
         let dest = self.root.join(slot.name());
-        check_file(&dest)?;
+        let replaced = if check_file(&dest)? {
+            fs::metadata(&dest)?.len()
+        } else {
+            0
+        };
+        let staged = self
+            .used_bytes
+            .checked_add(file_bytes(counts)?)
+            .ok_or_else(|| invalid("staged checkpoint bytes overflow"))?;
+        if self.limit.is_some_and(|limit| staged > limit) {
+            return Err(invalid(
+                "atomic checkpoint write would exceed the job's storage reserve",
+            ));
+        }
         let pending = self.root.join("pending.bin");
         let mut file = OpenOptions::new()
             .write(true)
@@ -219,6 +315,7 @@ impl Store {
             }
         };
         fs::rename(&pending, dest)?;
+        self.used_bytes = staged - replaced;
         #[cfg(unix)]
         File::open(&self.root)?.sync_all()?;
         Ok(Checkpoint {
@@ -228,6 +325,11 @@ impl Store {
             counts,
         })
     }
+}
+
+fn file_bytes(counts: [usize; 2]) -> Result<u64> {
+    u64::try_from((counts[0] as u128 + counts[1] as u128) * 4 + HEADER_LIMIT as u128)
+        .map_err(|_| invalid("checkpoint file size overflows"))
 }
 
 fn check_file(path: &Path) -> Result<bool> {

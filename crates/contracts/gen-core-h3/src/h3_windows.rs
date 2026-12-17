@@ -88,6 +88,25 @@ impl H3Window {
         self.audio_latents.start as f32
     }
 
+    pub fn condition_video_time(&self, local_frame: usize) -> Result<f64> {
+        let frame = self.condition_absolute_frame(local_frame)?;
+        Ok(frame as f64 * f64::from(H3_CONTINUITY_AUDIO_HZ) / f64::from(H3_CONTINUITY_FPS))
+    }
+
+    pub fn condition_audio_time(&self, local_frame: usize) -> Result<f64> {
+        Ok(clock_boundary(
+            self.condition_absolute_frame(local_frame)?,
+            H3_CONTINUITY_AUDIO_HZ,
+        )? as f64)
+    }
+
+    fn condition_absolute_frame(&self, local_frame: usize) -> Result<u64> {
+        if local_frame >= self.frames {
+            return Err(invalid("conditioning frame is outside its physical window"));
+        }
+        Ok(self.start_frame + local_frame as u64)
+    }
+
     /// Canonical position of one target video plane on the shared 40 Hz rotary clock.
     /// Absolute five-plane groups carry 17 frames with the native [1,4,4,4,4] cadence.
     /// Accept the next virtual plane for a temporary trailing scene condition.
@@ -170,6 +189,13 @@ pub trait H3WindowBackend {
 
     fn decode(&mut self, window: &H3Window, latents: &H3WindowLatents) -> Result<H3WindowDecoded>;
 
+    /// Actual conditioning policy and input inventory for the last successful model call.
+    fn conditioning_observation(
+        &self,
+    ) -> Option<gen_core::video_windows::VideoWindowConditioningObservation> {
+        None
+    }
+
     /// Actual model-view observation for the last successful call at this evaluation.
     fn applied_scene_front(&self, _step: usize) -> bool {
         false
@@ -204,6 +230,24 @@ impl H3WindowAllowance {
 }
 
 #[derive(Debug)]
+struct FrameAttachment {
+    index: usize,
+    absolute: Range<u64>,
+    digest: [u8; 32],
+}
+
+impl FrameAttachment {
+    fn local_frame(&self, window: &H3Window) -> Option<i32> {
+        let physical_end = window.start_frame + window.frames as u64;
+        if self.absolute.start >= window.start_frame && self.absolute.end <= physical_end {
+            Some((self.absolute.start - window.start_frame) as i32)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct H3WindowPlan {
     windows: Vec<H3Window>,
     total_frames: u64,
@@ -216,6 +260,10 @@ pub struct H3WindowPlan {
     checkpoint: H3Checkpoint,
     job_digest: [u8; 32],
     protection_sequence_rows: u64,
+    attachments: Vec<FrameAttachment>,
+    attachment_keys: Vec<[u8; 32]>,
+    conditioning_count: usize,
+    canvas: (u32, u32),
 }
 
 impl H3WindowPlan {
@@ -341,15 +389,20 @@ impl H3WindowPlan {
                 output_frames: 0..0,
             });
         }
-        let guides = crate::h3_task::request_guides(&req.conditioning);
-        let keyframes = req.keyframes();
-        for frames in [windows[0].frames, windows[count - 1].frames] {
-            crate::h3_task::plan_guides(&guides, frames)?;
-            crate::h3_keyframe::resolve_keyframe_slots(
-                keyframes.iter().map(|key| key.frame_idx),
-                frames,
-            )?;
-        }
+        let attachments = plan_attachments(req, job.total_frames as u64, &windows)?;
+        let attachment_keys = windows
+            .iter()
+            .map(|window| {
+                let mut hash = Sha256::new();
+                for attachment in &attachments {
+                    if let Some(frame) = attachment.local_frame(window) {
+                        hash.update(attachment.digest);
+                        hash.update(frame.to_le_bytes());
+                    }
+                }
+                hash.finalize().into()
+            })
+            .collect();
         let mut start = 0;
         for index in 0..windows.len() {
             let end = match windows.get(index + 1) {
@@ -376,32 +429,33 @@ impl H3WindowPlan {
                 windows.len(),
             )?;
         }
+        let canvas = timeline_canvas(req)?;
         let protection_sequence_rows = if protection.is_some() {
-            let (width, height) = if req.width == 0 && req.height == 0 {
-                let keys = req.keyframes();
-                if let Some(first) = keys.first() {
-                    crate::h3_keyframe::resolve_keyframe_canvas(
-                        first.image.width,
-                        first.image.height,
-                    )?
-                } else {
-                    (
-                        crate::h3_plan::H3_CANVAS_DEFAULT_WIDTH,
-                        crate::h3_plan::H3_CANVAS_DEFAULT_HEIGHT,
-                    )
-                }
-            } else {
-                (req.width, req.height)
-            };
+            // Price all attachments simultaneously at the largest native size. As the
+            // window bindings can only remove attachments, this bounds any mapped window.
+            let conditioning = req
+                .conditioning
+                .iter()
+                .cloned()
+                .map(|mut entry| {
+                    match &mut entry {
+                        Conditioning::Keyframe { frame_idx, .. }
+                        | Conditioning::GuideClip { frame_idx, .. } => *frame_idx = 0,
+                        _ => {}
+                    }
+                    entry
+                })
+                .collect::<Vec<_>>();
             let prompt = windows
                 .iter()
                 .max_by_key(|window| window.prompt.len())
                 .map_or(req.prompt.as_str(), |window| window.prompt.as_ref());
             let request = gen_core::veda::workspace::Request {
-                width,
-                height,
+                width: canvas.0,
+                height: canvas.1,
                 frames: job.window_frames as u32,
                 prompt,
+                conditioning: &conditioning,
                 ..req.into()
             };
             // Unit spatial patch bounds runtime rows even when provider metadata is not available here.
@@ -422,6 +476,10 @@ impl H3WindowPlan {
             checkpoint: crate::h3_task::request_task(req)?.checkpoint,
             job_digest: job_digest(job),
             protection_sequence_rows,
+            attachments,
+            attachment_keys,
+            conditioning_count: req.conditioning.len(),
+            canvas,
         };
         plan.validate_pause(job)?;
         Ok(plan)
@@ -455,6 +513,50 @@ impl H3WindowPlan {
 
     pub fn windows(&self) -> &[H3Window] {
         &self.windows
+    }
+
+    pub fn checkpoint(&self) -> H3Checkpoint {
+        self.checkpoint
+    }
+
+    pub fn canvas(&self) -> (u32, u32) {
+        self.canvas
+    }
+
+    /// Assign frame-bound conditioning on the logical timeline to every complete native
+    /// owner. Shared reference and RefMod context stays in the caller's original order.
+    pub fn conditioning_for(
+        &self,
+        req: &GenerationRequest,
+        window: &H3Window,
+    ) -> Result<Vec<Conditioning>> {
+        if req.conditioning.len() != self.conditioning_count
+            || self.windows.get(window.index) != Some(window)
+        {
+            return Err(invalid(
+                "conditioning does not belong to the planned window",
+            ));
+        }
+        let mut attachments = self.attachments.iter().peekable();
+        let mut out = Vec::with_capacity(req.conditioning.len());
+        for (index, input) in req.conditioning.iter().enumerate() {
+            if attachments.peek().is_some_and(|entry| entry.index == index) {
+                let binding = attachments.next().expect("matching attachment");
+                let Some(frame) = binding.local_frame(window) else {
+                    continue;
+                };
+                let mut local = input.clone();
+                match &mut local {
+                    Conditioning::Keyframe { frame_idx, .. }
+                    | Conditioning::GuideClip { frame_idx, .. } => *frame_idx = frame,
+                    _ => return Err(invalid("condition type changed after timeline planning")),
+                }
+                out.push(local);
+            } else {
+                out.push(input.clone());
+            }
+        }
+        Ok(out)
     }
 
     pub fn schedule(&self) -> &JointSchedule {
@@ -699,6 +801,134 @@ impl H3WindowPlan {
         let strength = f64::from(self.blend_strength);
         (1.0 - strength) + strength * raw
     }
+}
+
+fn timeline_canvas(req: &GenerationRequest) -> Result<(u32, u32)> {
+    if req.width != 0 || req.height != 0 {
+        return Ok((req.width, req.height));
+    }
+    let keys = req.keyframes();
+    if let Some(first) = keys.first() {
+        crate::h3_keyframe::resolve_keyframe_canvas(first.image.width, first.image.height)
+    } else {
+        Ok((
+            crate::h3_plan::H3_CANVAS_DEFAULT_WIDTH,
+            crate::h3_plan::H3_CANVAS_DEFAULT_HEIGHT,
+        ))
+    }
+}
+
+/// Validate and sort at most two physical-local H3 keyframe positions for native windows.
+/// Returned pairs are (frame, original index), preserving image-to-anchor binding.
+pub fn resolve_window_keyframes(
+    indices: impl IntoIterator<Item = i32>,
+    frames: usize,
+) -> Result<Vec<(usize, usize)>> {
+    let mut placements = Vec::with_capacity(2);
+    for (index, position) in indices.into_iter().enumerate() {
+        if position < 0 || position as usize >= frames || placements.len() == 2 {
+            return Err(invalid(
+                "continuous H3 needs at most two distinct physical-local keyframes",
+            ));
+        }
+        placements.push((position as usize, index));
+    }
+    placements.sort_unstable();
+    if placements.len() == 2 && placements[0].0 == placements[1].0 {
+        return Err(invalid(
+            "continuous H3 keyframes cannot occupy the same position",
+        ));
+    }
+    Ok(placements)
+}
+
+fn plan_attachments(
+    req: &GenerationRequest,
+    total: u64,
+    windows: &[H3Window],
+) -> Result<Vec<FrameAttachment>> {
+    let mut attachments = Vec::new();
+    let mut keys = Vec::with_capacity(2);
+    for (index, entry) in req.conditioning.iter().enumerate() {
+        let (position, span, key) = match entry {
+            Conditioning::Keyframe {
+                frame_idx,
+                strength,
+                ..
+            } => {
+                if *strength != 1.0 {
+                    return Err(invalid("native keyframe strength must be 1"));
+                }
+                (*frame_idx, 1, true)
+            }
+            Conditioning::GuideClip {
+                frames,
+                audio,
+                frame_idx,
+                ..
+            } => {
+                let picture = crate::h3_task::guide_kept_frames(frames.len()) as u64;
+                let sound = if let Some(audio) = audio {
+                    if audio.sample_rate != AUDIO_RATE
+                        || audio.channels == 0
+                        || audio.samples.is_empty()
+                        || !audio
+                            .samples
+                            .len()
+                            .is_multiple_of(usize::from(audio.channels))
+                    {
+                        return Err(invalid("guide soundtrack requires nonempty aligned H3 PCM"));
+                    }
+                    let frames = ((audio.samples.len() / usize::from(audio.channels)) as u128
+                        * u128::from(H3_CONTINUITY_FPS))
+                    .div_ceil(u128::from(audio.sample_rate));
+                    u64::try_from(frames).map_err(|_| invalid("guide duration overflows"))?
+                } else {
+                    0
+                };
+                let span = picture.max(sound);
+                if span == 0 {
+                    return Err(invalid("guide needs video frames or a soundtrack"));
+                }
+                (*frame_idx, span, false)
+            }
+            _ => continue,
+        };
+        let start = if position < 0 {
+            total as i64 + i64::from(position)
+        } else {
+            i64::from(position)
+        };
+        let start = u64::try_from(start)
+            .map_err(|_| invalid("conditioning anchor is before the logical timeline"))?;
+        let end = start
+            .checked_add(span)
+            .ok_or_else(|| invalid("conditioning span overflows"))?;
+        if end > total {
+            return Err(invalid("conditioning span exceeds the logical timeline"));
+        }
+        if key {
+            if keys.len() == 2 || keys.contains(&start) {
+                return Err(invalid(
+                    "continuous H3 needs at most two distinct logical keyframes",
+                ));
+            }
+            keys.push(start);
+        }
+        let binding = FrameAttachment {
+            index,
+            absolute: start..end,
+            digest: crate::h3_continuity::window_attachment_digest(entry)?,
+        };
+        if !windows
+            .iter()
+            .any(|window| binding.local_frame(window).is_some())
+        {
+            return Err(invalid("no physical H3 window covers the complete attached conditioning span; enlarge the window or reposition the attachment"));
+        }
+        attachments.push(binding);
+    }
+    Ok(attachments)
 }
 
 fn job_digest(job: &VideoWindowRequest) -> [u8; 32] {

@@ -952,11 +952,11 @@ fn request_digest(
     options: &H3Continuity,
     protection: Option<&H3ProtectionPlan>,
 ) -> Result<[u8; 32]> {
-    request_digest_with_prompt(req, &req.prompt, options, protection)
+    request_digest_with_prompt(req, &req.prompt, options, protection, false)
 }
 
 pub(crate) fn window_inputs_digest(req: &GenerationRequest) -> Result<[u8; 32]> {
-    let inputs = request_digest_with_prompt(req, "", &H3Continuity::default(), None)?;
+    let inputs = request_digest_with_prompt(req, "", &H3Continuity::default(), None, true)?;
     let mut hash = Sha256::new();
     hash.update(b"sceneworks-h3-window-inputs-v1");
     hash.update(inputs);
@@ -1033,6 +1033,7 @@ fn request_digest_with_prompt(
     prompt: &str,
     options: &H3Continuity,
     protection: Option<&H3ProtectionPlan>,
+    skip_window_attachments: bool,
 ) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
     hash.update(b"sceneworks-h3-continuity-invocation-v1");
@@ -1097,56 +1098,76 @@ fn request_digest_with_prompt(
         }
     }
     for condition in &req.conditioning {
-        hash_config(&mut hash, format_args!("{:?}", condition.kind()));
-        match condition {
-            Conditioning::Reference { image, strength } => {
-                hash_config(&mut hash, format_args!("{strength:?}"));
-                hash_images(&mut hash, std::slice::from_ref(image));
-            }
-            Conditioning::ReferenceAudio { audio, strength } => {
-                hash_config(&mut hash, format_args!("{strength:?}"));
-                hash_audio(&mut hash, Some(audio));
-            }
-            Conditioning::ReferenceVideo { frames, fps, audio } => {
-                hash.update(fps.to_le_bytes());
-                hash_images(&mut hash, frames);
-                hash_audio(&mut hash, audio.as_ref());
-            }
-            Conditioning::Keyframe {
-                image,
-                frame_idx,
-                strength,
-            } => {
-                hash.update(frame_idx.to_le_bytes());
-                hash.update(strength.to_le_bytes());
-                hash_images(&mut hash, std::slice::from_ref(image));
-            }
-            Conditioning::GuideClip {
-                frames,
-                audio,
-                frame_idx,
-                trim_overlap,
-            } => {
-                hash.update(frame_idx.to_le_bytes());
-                hash.update([u8::from(*trim_overlap)]);
-                hash_images(&mut hash, frames);
-                hash_audio(&mut hash, audio.as_ref());
-            }
-            Conditioning::RefModLatent {
-                latent,
-                strength,
-                options,
-            } => {
-                hash_config(
-                    &mut hash,
-                    format_args!("{:?}:{strength}:{options:?}", latent.shape()),
-                );
-                hash_floats(&mut hash, latent.data());
-            }
-            _ => return Err(invalid("unsupported conditioning for native H3 continuity")),
+        if skip_window_attachments
+            && matches!(
+                condition,
+                Conditioning::GuideClip { .. } | Conditioning::Keyframe { .. }
+            )
+        {
+            continue;
         }
+        hash_conditioning(&mut hash, condition)?;
     }
     Ok(hash.finalize().into())
+}
+
+pub(crate) fn window_attachment_digest(condition: &Conditioning) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    hash.update(b"h3-window-frame-attachment-v1");
+    hash_conditioning(&mut hash, condition)?;
+    Ok(hash.finalize().into())
+}
+
+fn hash_conditioning(hash: &mut Sha256, condition: &Conditioning) -> Result<()> {
+    hash_config(hash, format_args!("{:?}", condition.kind()));
+    match condition {
+        Conditioning::Reference { image, strength } => {
+            hash_config(hash, format_args!("{strength:?}"));
+            hash_images(hash, std::slice::from_ref(image));
+        }
+        Conditioning::ReferenceAudio { audio, strength } => {
+            hash_config(hash, format_args!("{strength:?}"));
+            hash_audio(hash, Some(audio));
+        }
+        Conditioning::ReferenceVideo { frames, fps, audio } => {
+            hash.update(fps.to_le_bytes());
+            hash_images(hash, frames);
+            hash_audio(hash, audio.as_ref());
+        }
+        Conditioning::Keyframe {
+            image,
+            frame_idx,
+            strength,
+        } => {
+            hash.update(frame_idx.to_le_bytes());
+            hash.update(strength.to_le_bytes());
+            hash_images(hash, std::slice::from_ref(image));
+        }
+        Conditioning::GuideClip {
+            frames,
+            audio,
+            frame_idx,
+            trim_overlap,
+        } => {
+            hash.update(frame_idx.to_le_bytes());
+            hash.update([u8::from(*trim_overlap)]);
+            hash_images(hash, frames);
+            hash_audio(hash, audio.as_ref());
+        }
+        Conditioning::RefModLatent {
+            latent,
+            strength,
+            options,
+        } => {
+            hash_config(
+                hash,
+                format_args!("{:?}:{strength}:{options:?}", latent.shape()),
+            );
+            hash_floats(hash, latent.data());
+        }
+        _ => return Err(invalid("unsupported conditioning for native H3 continuity")),
+    }
+    Ok(())
 }
 
 fn hash_config(hash: &mut Sha256, args: std::fmt::Arguments<'_>) {
