@@ -43,6 +43,7 @@ struct RenderedTake {
     last_retained: Image,
     preview: Vec<Image>,
     receipt: Value,
+    metric_origin_digest: String,
 }
 
 fn protection(context_noise: f32, attention: bool) -> H3Protection {
@@ -219,6 +220,15 @@ fn render(
     origin: Option<&Image>,
     output: &Path,
 ) -> RenderedTake {
+    render_with_metric_origin(generator, take, origin.into(), output)
+}
+
+fn render_with_metric_origin(
+    generator: &dyn Generator,
+    take: Take<'_>,
+    origin: gen_core_testkit::long_chain::MetricOrigin<'_>,
+    output: &Path,
+) -> RenderedTake {
     let captured = Arc::new(Mutex::new(None));
     let req = take.request(&captured);
     let started = std::time::Instant::now();
@@ -261,8 +271,8 @@ fn render(
     let prev = take
         .from
         .map(|previous| (&previous.last_retained, incoming));
-    let metrics =
-        summarize_take(&frames, Some(&audio), origin.unwrap_or(&frames[0]), prev).unwrap();
+    let origin = origin.frame(&frames);
+    let metrics = summarize_take(&frames, Some(&audio), origin, prev).unwrap();
     assert!(
         metrics["moving_pairs"].as_u64().unwrap() > 0,
         "{} froze",
@@ -291,6 +301,7 @@ fn render(
         last_retained: frames[outgoing].clone(),
         preview,
         receipt,
+        metric_origin_digest: gen_core_testkit::long_chain::metric_origin_digest(origin),
     }
 }
 
@@ -771,7 +782,7 @@ fn h3_native_long_chain_real() {
     let (_, receipt) = run(
         &output,
         fixture,
-        |link, previous, parent: Option<&RenderedTake>| {
+        |link, previous: Option<&RenderedTake>, origin| {
             let protection = if link.reset {
                 Some(H3Protection {
                     scene: H3SceneSource::Reset,
@@ -790,7 +801,7 @@ fn h3_native_long_chain_real() {
                     Arm::Parent | Arm::Control => None,
                 }
             };
-            let mut completed = render(
+            let mut completed = render_with_metric_origin(
                 generator.as_ref(),
                 Take {
                     name: &link.id,
@@ -800,7 +811,7 @@ fn h3_native_long_chain_real() {
                     end: None,
                     protection,
                 },
-                parent.map(|take| &take.preview[0]),
+                origin,
                 &output,
             );
             let mut saved = tempfile::NamedTempFile::new_in(scratch.path()).unwrap();
@@ -809,6 +820,7 @@ fn h3_native_long_chain_real() {
                 H3CarryState::read_from(std::io::BufReader::new(saved.reopen().unwrap())).unwrap();
             assert_eq!(reopened.digest(), completed.state.digest());
             completed.state = reopened;
+            completed.receipt["metric_origin_digest"] = json!(completed.metric_origin_digest);
             completed.receipt["scene_digest"] = json!(hash_rows(completed.state.scene_origin()));
             completed.receipt["unheld_video_digest"] =
                 json!(hash_rows(completed.state.video_tail()));

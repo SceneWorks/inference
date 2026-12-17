@@ -69,17 +69,53 @@ pub fn write_preview_row(path: &Path, frames: [&Image; 4]) {
     sheet.save(path).unwrap();
 }
 
-const BEATS: [&str; 9] = [
-    "Keep moving right and make the recurring sound. Turn to look over one shoulder as the camera follows.",
-    "Turn forward and approach the doorway. Keep the audible cue going as the camera pulls back.",
-    "Move behind a narrow column, briefly disappearing, and reappear still moving. Keep the audible cue steady.",
-    "Walk into blue side light while the camera moves to a lower angle. Pause the audible cue and then resume it.",
-    "Pass through the backlit doorway into warm sunlight. Keep the subject and the recurring sound recognizable.",
-    "Move back toward the camera against a busier background. Keep the sound audible over the background noise.",
-    "Stop, turn toward the camera, and resume moving in the opposite direction. The same sound follows the movement.",
-    "Move through a shadow toward a bright window. Hold the directional change as the camera tracks laterally.",
-    "Move to the right again while the camera pushes in, with the same audible cue in close perspective.",
-];
+#[derive(Clone, Copy)]
+pub enum MetricOrigin<'a> {
+    Existing(&'a Image),
+    Current(usize),
+}
+
+impl<'a> MetricOrigin<'a> {
+    pub fn frame<'frames>(self, frames: &'frames [Image]) -> &'frames Image
+    where
+        'a: 'frames,
+    {
+        match self {
+            Self::Existing(frame) => frame,
+            Self::Current(index) => &frames[index],
+        }
+    }
+}
+
+impl<'a> From<Option<&'a Image>> for MetricOrigin<'a> {
+    fn from(frame: Option<&'a Image>) -> Self {
+        frame.map_or(Self::Current(0), Self::Existing)
+    }
+}
+
+pub fn metric_origin_digest(frame: &Image) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(&frame.pixels))
+}
+
+struct ReferenceFrame {
+    frame: Image,
+    take: usize,
+    local_frame: usize,
+}
+
+impl ReferenceFrame {
+    fn verify(&self, record: &mut Value) {
+        assert_eq!(
+            record["metric_origin_digest"],
+            metric_origin_digest(&self.frame)
+        );
+        record["metric_origin_index"] = json!(self.take);
+        record["metric_origin_frame"] = json!(self.local_frame);
+    }
+}
+
+const PROMPT_FIXTURE: &str = include_str!("long_chain_prompts.json");
 
 pub fn private_scratch(out: &Path) -> tempfile::TempDir {
     let configured =
@@ -104,9 +140,17 @@ pub fn take_count(fixture: Fixture) -> usize {
 pub fn run<T: Take>(
     out: &Path,
     fixture: Fixture,
-    mut render: impl FnMut(&Link<'_>, Option<&T>, Option<&T>) -> T,
+    render: impl FnMut(&Link<'_>, Option<&T>, MetricOrigin<'_>) -> T,
 ) -> (T, Value) {
-    let count = take_count(fixture);
+    run_counted(out, fixture, take_count(fixture), render)
+}
+
+fn run_counted<T: Take>(
+    out: &Path,
+    fixture: Fixture,
+    count: usize,
+    mut render: impl FnMut(&Link<'_>, Option<&T>, MetricOrigin<'_>) -> T,
+) -> (T, Value) {
     let reset_index = if count == 20 { 10 } else { count - 1 };
     let mut sheet = RgbImage::new(
         768,
@@ -120,8 +164,16 @@ pub fn run<T: Take>(
         prompt: fixture.parent_prompt,
         reset: false,
     };
-    let parent = render(&parent_link, None, None);
+    let parent = render(&parent_link, None, MetricOrigin::Current(0));
+    let starting_frame = parent.previews(None)[0];
+    let original = || ReferenceFrame {
+        frame: starting_frame.clone(),
+        take: 0,
+        local_frame: 0,
+    };
+    let mut references = [original(), original()];
     let mut root = verify_take(&mut sheet, 0, fixture, &parent_link, &parent, None);
+    references[0].verify(&mut root);
     let half_segment = (fixture.sample_rate / 4) as usize * 2;
     let first_segment = &parent.audio().samples[..half_segment * 2];
     root["metrics"]["audio"]["join_pcm_sha256"] = json!(hash_rows(first_segment));
@@ -134,11 +186,22 @@ pub fn run<T: Take>(
     let mut arms = [vec![root.clone()], vec![root]];
     let mut row = 1;
     let mut predecessors = [None, None];
-    let mut subjects = Vec::with_capacity(BEATS.len() + 1);
-    for beat in BEATS {
-        subjects.push(format!("{} {beat}", fixture.subject));
-    }
-    let reset_prompt = format!("{} Cut to a different location: an open courtyard under white daylight. The subject changes direction and makes the same recurring sound again.", fixture.subject);
+    let prompts: Value =
+        serde_json::from_str(PROMPT_FIXTURE).expect("canonical long-chain prompts");
+    assert_eq!(prompts["parent"][fixture.family], fixture.parent_prompt);
+    assert_eq!(prompts["subject"][fixture.family], fixture.subject);
+    let subjects = prompts["beats"]
+        .as_array()
+        .expect("continuation beats")
+        .iter()
+        .map(|beat| format!("{} {}", fixture.subject, beat.as_str().unwrap()))
+        .collect::<Vec<_>>();
+    let reset_prompt = format!(
+        "{} {}",
+        fixture.subject,
+        prompts["reset_beat"].as_str().unwrap()
+    );
+    let first_unheld_frame = fixture.overlap - fixture.regenerate;
     for index in 1..count {
         let reset = index == reset_index;
         let text = if reset {
@@ -156,8 +219,27 @@ pub fn run<T: Take>(
                 prompt: text,
                 reset,
             };
-            let take = render(&link, Some(previous), Some(&parent));
+            let reference = &mut references[branch];
+            let metric_origin = if reset {
+                MetricOrigin::Current(first_unheld_frame)
+            } else {
+                MetricOrigin::Existing(&reference.frame)
+            };
+            let take = render(&link, Some(previous), metric_origin);
             let mut observed = verify_take(&mut sheet, row, fixture, &link, &take, Some(previous));
+            if reset {
+                let fresh = take.previews(Some(previous))[1];
+                assert_ne!(
+                    metric_origin_digest(fresh),
+                    metric_origin_digest(&reference.frame)
+                );
+                *reference = ReferenceFrame {
+                    frame: fresh.clone(),
+                    take: index,
+                    local_frame: first_unheld_frame,
+                };
+            }
+            reference.verify(&mut observed);
             row += 1;
             let start = index * (fixture.frames - fixture.overlap);
             let predecessor_start = start - (fixture.frames - fixture.overlap);
@@ -200,8 +282,9 @@ pub fn run<T: Take>(
             prompt: &subjects[0],
             reset: false,
         };
-        let take = render(&link, Some(&parent), Some(&parent));
-        let observed = verify_take(&mut sheet, row, fixture, &link, &take, Some(&parent));
+        let take = render(&link, Some(&parent), MetricOrigin::Existing(starting_frame));
+        let mut observed = verify_take(&mut sheet, row, fixture, &link, &take, Some(&parent));
+        original().verify(&mut observed);
         take.retire();
         observed
     });
@@ -497,5 +580,108 @@ mod tests {
         );
         assert_eq!(pcm_boundary(85, 32_000), 113_333);
         assert_eq!(pcm_boundary(85 + 13, 32_000), 130_667);
+    }
+
+    #[test]
+    fn long_chain_metrics_keep_each_arms_new_origin_after_reset() {
+        struct MockTake {
+            frames: Vec<Image>,
+            audio: AudioTrack,
+            evidence: Value,
+        }
+        impl Take for MockTake {
+            fn record(&self) -> &Value {
+                &self.evidence
+            }
+
+            fn previews<'a>(&'a self, prior: Option<&'a Self>) -> [&'a Image; 4] {
+                [
+                    prior.map_or(&self.frames[0], |take| &take.frames[19]),
+                    &self.frames[6],
+                    &self.frames[12],
+                    &self.frames[23],
+                ]
+            }
+
+            fn audio(&self) -> &AudioTrack {
+                &self.audio
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = Fixture {
+            family: "h3", backend: "mlx-metal", width: 1, height: 1,
+            frames: 24, overlap: 10, regenerate: 4, audio_hold: 6,
+            sample_rate: 24, steps: &[4], seed: 7545,
+            parent_prompt: "A person in a red coat walks toward the right as the camera tracks them. Natural indoor light. They speak calmly.",
+            subject: "A person in a red coat keeps speaking calmly while moving.",
+            takes_env: "H3_LONG_CHAIN_TAKES", full_ablation: true,
+        };
+        let frame = |value| Image {
+            width: 1,
+            height: 1,
+            pixels: vec![value; 3],
+        };
+        let (_, receipt) = run_counted(
+            directory.path(),
+            fixture,
+            20,
+            |link, prior: Option<&MockTake>, reference| {
+                let scene = if link.index < 10 {
+                    2
+                } else if link.arm == Arm::Control {
+                    90
+                } else {
+                    170
+                };
+                let mut frames = vec![frame(scene); fixture.frames];
+                if link.reset {
+                    frames[..6].fill(frame(2));
+                }
+                let metric_origin = reference.frame(&frames);
+                let evidence = json!({
+                    "seed": link.seed, "prompt": link.prompt,
+                    "start_frame": link.index * (fixture.frames - fixture.overlap),
+                    "state_digest": link.id, "parent_digest": prior.map(|take| &take.evidence["state_digest"]),
+                    "scene_digest": scene, "unheld_video_digest": link.id,
+                    "metric_origin_digest": metric_origin_digest(metric_origin),
+                    "metrics": video_metrics(&frames, metric_origin, None).unwrap(),
+                });
+                let audio = AudioTrack {
+                    samples: vec![0.25; 2 * fixture.frames],
+                    sample_rate: fixture.sample_rate,
+                    channels: 2,
+                    stems: Vec::new(),
+                };
+                MockTake {
+                    frames,
+                    audio,
+                    evidence,
+                }
+            },
+        );
+        for (arm, reset_color) in [("control", 90), ("protected", 170)] {
+            let records = receipt[arm].as_array().unwrap();
+            assert_eq!(records[9]["metric_origin_index"], 0);
+            assert_eq!(
+                records[9]["metric_origin_digest"],
+                metric_origin_digest(&frame(2))
+            );
+            for take in &records[10..] {
+                assert_eq!(take["metric_origin_index"], 10);
+                assert_eq!(take["metric_origin_frame"], 6);
+                assert_eq!(
+                    take["metric_origin_digest"],
+                    metric_origin_digest(&frame(reset_color))
+                );
+                assert_eq!(take["metrics"]["final_origin_histogram_distance"], 0.0);
+            }
+        }
+        let ablation = &receipt["full_ablation"];
+        assert_eq!(ablation["metric_origin_index"], 0);
+        assert_eq!(ablation["metric_origin_frame"], 0);
+        assert_eq!(
+            ablation["metric_origin_digest"],
+            metric_origin_digest(&frame(2))
+        );
     }
 }
