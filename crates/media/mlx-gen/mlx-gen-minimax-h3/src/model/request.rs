@@ -108,6 +108,21 @@ pub(crate) fn validate_request(
     caps: &Capabilities,
     req: &GenerationRequest,
 ) -> Result<H3RenderPlan> {
+    validate_video_request(caps, req, false)
+}
+
+pub(super) fn validate_window_request(
+    caps: &Capabilities,
+    req: &GenerationRequest,
+) -> Result<H3RenderPlan> {
+    validate_video_request(caps, req, true)
+}
+
+fn validate_video_request(
+    caps: &Capabilities,
+    req: &GenerationRequest,
+    timeline: bool,
+) -> Result<H3RenderPlan> {
     if let Some(veda) = req.extensions.h3.as_ref().and_then(|h3| h3.veda.as_ref()) {
         veda.validate(50, req.steps.unwrap_or(DEFAULT_STEPS) as usize)
             .map_err(Error::Msg)?;
@@ -186,6 +201,17 @@ pub(crate) fn validate_request(
         geometry.joint.num_frames.max(0) as usize,
     )?;
     gen_core_h3::h3_task::output_trim(&guides, geometry.joint.num_frames.max(0) as usize)?;
+    if timeline {
+        return H3RenderPlan::from_window_video_request_with_geometry(
+            req,
+            geometry.width,
+            geometry.height,
+            geometry.joint.num_frames as u32,
+            gen_core_h3::h3_plan::H3BudgetDomainKey::UnifiedMemory,
+            gen_core_h3::h3_plan::H3EnvelopeSpec::m5_24gib(),
+        )
+        .map_err(Into::into);
+    }
     crate::drivers::render_video_plan_for_request_geometry(
         req,
         geometry.width,

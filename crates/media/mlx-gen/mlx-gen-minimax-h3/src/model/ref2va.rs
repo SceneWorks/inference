@@ -53,6 +53,7 @@ impl MiniMaxH3 {
             geometry,
             patch,
             window,
+            false,
             on_progress,
         )?;
         let trim = prepared.trim;
@@ -200,6 +201,7 @@ impl MiniMaxH3 {
         geometry: &RequestGeometry,
         patch: [i32; 3],
         window: Option<u32>,
+        timeline: bool,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<PreparedVideoConditioning> {
         use crate::conditioning::{
@@ -218,36 +220,36 @@ impl MiniMaxH3 {
 
         // --- 0a. anchors: first/last keyframes, then guide clips, fitted to the target canvas -----
         let keyframes = req.keyframes();
-        let slots = if keyframes.is_empty() {
-            None
+        let ordered = if timeline {
+            // The shared window plan already resolved these positions on the logical timeline.
+            let mut ordered: Vec<_> = keyframes
+                .iter()
+                .map(|keyframe| (keyframe.frame_idx as usize, keyframe.image))
+                .collect();
+            ordered.sort_by_key(|(frame, _)| *frame);
+            ordered
         } else {
-            Some(keyframe_slots(&keyframes, geometry.joint.num_frames)?)
-        };
-        let fitted_keyframes = match &slots {
-            None => Vec::new(),
-            Some(slots) => {
-                let images: Vec<&mlx_gen::media::Image> =
-                    slots.order().iter().map(|&i| keyframes[i].image).collect();
-                // Beside native references every keyframe is a cover-cropped guide (upstream
-                // AddGuide); otherwise the fl2va fit.
-                gen_core_h3::h3_task::fit_anchor_keyframes(
-                    &images,
-                    geometry.width,
-                    geometry.height,
-                    resolution.presentation,
-                )?
-            }
-        };
-        let keyframe_frames: Vec<usize> = slots.as_ref().map_or_else(Vec::new, |slots| {
+            let slots = keyframe_slots(&keyframes, geometry.joint.num_frames)?;
             slots
-                .anchors()
-                .into_iter()
-                .map(|a| match a {
-                    crate::dit::positions::KeyframeAnchor::First => 0,
-                    crate::dit::positions::KeyframeAnchor::Last => num_frames - 1,
+                .order()
+                .iter()
+                .zip(slots.anchors())
+                .map(|(&index, anchor)| {
+                    let frame = match anchor {
+                        crate::dit::positions::KeyframeAnchor::First => 0,
+                        crate::dit::positions::KeyframeAnchor::Last => num_frames - 1,
+                    };
+                    (frame, keyframes[index].image)
                 })
                 .collect()
-        });
+        };
+        let (keyframe_frames, images): (Vec<_>, Vec<_>) = ordered.into_iter().unzip();
+        let fitted_keyframes = gen_core_h3::h3_task::fit_anchor_keyframes(
+            &images,
+            geometry.width,
+            geometry.height,
+            resolution.presentation,
+        )?;
         let guide_clips = gen_core_h3::h3_task::request_guides(&req.conditioning);
         let guide_plans = gen_core_h3::h3_task::plan_guides(&guide_clips, num_frames)?;
         let trim = gen_core_h3::h3_task::output_trim(&guide_plans, num_frames)?;

@@ -11,16 +11,18 @@ use gen_core_h3::h3_protection_proof::{write_window_contact_sheet, WindowAudioWr
 use gen_core_h3::h3_windows::H3WindowPlan;
 use mlx_gen::gen_core::h3_protection::{H3Protection, H3SceneAnchor, H3SceneFrame};
 use mlx_gen::gen_core::video_windows::{
-    VideoWindowBlend, VideoWindowChunk, VideoWindowEvaluation, VideoWindowEvaluationPhase,
-    VideoWindowFusion, VideoWindowOverride, VideoWindowRequest, VideoWindowRun, VideoWindowSink,
-    VideoWindowStatus,
+    VideoWindowBlend, VideoWindowChunk, VideoWindowConditioningObservation, VideoWindowEvaluation,
+    VideoWindowEvaluationPhase, VideoWindowFusion, VideoWindowOverride, VideoWindowRequest,
+    VideoWindowRun, VideoWindowSink, VideoWindowStatus,
 };
-use mlx_gen::gen_core::{Error, GenerationRequest, Result};
+use mlx_gen::gen_core::{
+    Error, GenerationMemory, GenerationRequest, H3Checkpoint, Result, TransformerComponent,
+};
 use mlx_gen::media::Image;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::continuity_real::{proof_spec, request, required_path, HEIGHT, STEPS, WIDTH};
+use super::continuity_real::{proof_spec, required_path, HEIGHT, STEPS, WIDTH};
 
 const TIMELINE: usize = 482;
 const WINDOW: usize = 192;
@@ -150,6 +152,7 @@ struct MediaSink<'a> {
     events: Events,
     output: Option<Value>,
     native_peak: u64,
+    native_conditioning: [Option<VideoWindowConditioningObservation>; 3],
 }
 
 impl<'a> MediaSink<'a> {
@@ -166,10 +169,12 @@ impl<'a> MediaSink<'a> {
             events: Events::default(),
             output: None,
             native_peak: 0,
+            native_conditioning: Default::default(),
         }
     }
 
     fn receipt(&mut self, started: Instant, resumed: bool) -> Value {
+        assert!(self.native_conditioning.iter().all(Option::is_some));
         self.events.verify(resumed);
         json!({
             "early_evaluations": self.events.early,
@@ -226,6 +231,18 @@ impl VideoWindowSink for MediaSink<'_> {
         self.native_peak = self
             .native_peak
             .max(mlx_rs::memory::get_peak_memory() as u64);
+        Ok(())
+    }
+
+    fn conditioning(
+        &mut self,
+        window: usize,
+        actual: VideoWindowConditioningObservation,
+    ) -> Result<()> {
+        assert_eq!(actual.checkpoint, "base");
+        assert_eq!(actual.task, "t2va");
+        assert_eq!(actual.count, 0);
+        self.native_conditioning[window] = Some(actual);
         Ok(())
     }
 
@@ -356,9 +373,24 @@ fn verify_wav(path: &Path, expected: &Value) -> Result<()> {
 }
 
 fn matched_request() -> GenerationRequest {
-    let mut req = request(PROMPTS[0], 7534, Default::default());
-    req.frames = Some(WINDOW as u32);
-    req.extensions.h3_mut().continuity = None;
+    let mut req = GenerationRequest {
+        prompt: PROMPTS[0].into(),
+        width: WIDTH,
+        height: HEIGHT,
+        frames: Some(WINDOW as u32),
+        steps: Some(STEPS),
+        memory: Some(GenerationMemory {
+            stage_residency: true,
+            stream_transformer_blocks: true,
+            transformer_window_size: Some(
+                mlx_gen_minimax_h3::memory_strategy::TRANSFORMER_WINDOW_SIZE,
+            ),
+            transformer_window_component: Some(TransformerComponent::Both),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    req.extensions.h3_mut().checkpoint = Some(H3Checkpoint::Base);
     req.extensions.h3_mut().protection = Some(Box::new(H3Protection {
         front: Some(H3SceneAnchor {
             frame: H3SceneFrame::Origin,
@@ -539,10 +571,14 @@ fn h3_native_windows_real() {
     )
     .unwrap();
     fs::rename(&baseline_audio, output.join("continuous.wav")).unwrap();
+    let actual = baseline.native_conditioning[0]
+        .as_ref()
+        .expect("native Base conditioning");
     let receipt = json!({
         "schema_version": 1, "backend": "mlx", "width": WIDTH, "height": HEIGHT, "fps": 24,
         "frames": TIMELINE, "steps": STEPS, "early_steps": HANDOFF, "overlap_frames": OVERLAP,
         "windows": windows,
+        "conditioning": {"checkpoint": actual.checkpoint, "task": actual.task, "inputs": []},
         "scene_protection": { "front_frame": "origin", "start_step": HANDOFF },
         "checkpoint": {
             "completed_late_steps": 1, "sha256": checkpoint.digest, "bytes": checkpoint.bytes,
